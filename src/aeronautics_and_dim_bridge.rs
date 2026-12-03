@@ -46,6 +46,17 @@ use create_adapter::subworld_physics_data::{
 };
 use mod_adapter_core::data_loader as mod_data;
 use mod_adapter_core::dimension_mod as dim_mod;
+// Portal coupling is `mod_offload` code, and `mod-offload` is only a linked
+// dependency under `mod-suite`; `create-offload` alone (which is what pulls
+// this file in) must therefore compile none of it. Both halves of the gate —
+// the kernel below and every portal symbol in this file — sit behind the same
+// `mod-suite` predicate, so a build without it carries zero portal bytes.
+#[cfg(feature = "mod-suite")]
+use mod_offload::portal_link::{
+    quaternion_apply as adb_quaternion_apply, BodyCrossingOutcome, HalfSpaceClip,
+    PassengerEyeCrossing, PortalGateLink, PortalLinkError, PortalLinkTable, PortalPlaneFrame,
+    PostCrossStraddle, RigidBodyPose, DEFAULT_CROSSING_HYSTERESIS,
+};
 
 /// Multi-airship Save v2 bridge codec: `"MSAE"` + version byte, then VarInt
 /// ship count and `(u64 id, u32 len, AERO snapshot)` records in `subworld_id`
@@ -186,6 +197,168 @@ fn adb_processing_recipe_serializer(
     recipe.serializer_id().to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Portal crossing: airship hulls and their mounted riders
+// ---------------------------------------------------------------------------
+
+/// Skin kept between a reflected hull and the frame it just hit, so the next
+/// tick reads a pose that is strictly clear of the plane instead of
+/// re-detecting the same contact forever.
+#[cfg(feature = "mod-suite")]
+const ADB_PORTAL_CONTACT_SKIN: f64 = 1.0e-3;
+
+/// Fraction of the inward normal speed a hull keeps after hitting a portal
+/// frame. The obsidian frame is a solid block wall, not a trampoline: the hull
+/// loses most of its approach speed and is pushed back out of the opening.
+#[cfg(feature = "mod-suite")]
+const ADB_PORTAL_FRAME_RESTITUTION: f64 = 0.2;
+
+/// One airship caught across a portal plane: the half-space clip that keeps the
+/// authoritative half, the clip that keeps the mirrored half in the other
+/// dimension, and the pose that mirrored half is drawn from.
+///
+/// Both clips travel as one record on purpose. The server's two-sided collision
+/// and the client's oblique GPU clip have to agree plane-for-plane, and the
+/// mirrored pose is where the second half is rendered from; a straddle whose
+/// halves are derived separately is exactly the seam bleed this record exists
+/// to prevent.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AirshipPortalStraddle {
+    /// Hull this record describes.
+    pub ship_id: u64,
+    /// Gate the hull is caught in.
+    pub gate_id: u64,
+    /// `true` when the authoritative half is the gate's destination side.
+    pub reverse: bool,
+    /// Clip keeping the authoritative half; `primary_clip.dim` is the hull's
+    /// current dimension.
+    pub primary_clip: HalfSpaceClip,
+    /// Dimension the mirrored half lives in.
+    pub mirror_dim: i32,
+    /// The hull mapped into `mirror_dim`.
+    pub mirror_pose: RigidBodyPose,
+    /// Clip keeping the mirrored half.
+    pub mirror_clip: HalfSpaceClip,
+}
+
+/// A mounted rider whose camera crossed a gate plane this tick.
+///
+/// The hull stays authoritative: this record is the *only* thing the crossing
+/// produces for a rider, and it carries `ship_id` so the caller can commit the
+/// dimension switch for the player and re-attach them to the same hull in one
+/// atomic step. Nothing here detaches the mount — dropping the rider's
+/// attachment is the caller's decision, never a side effect of the camera
+/// crossing the plane.
+#[cfg(feature = "mod-suite")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AirshipPassengerPortalTransfer {
+    /// Riding player.
+    pub player_eid: i32,
+    /// Hull the player is still mounted on.
+    pub ship_id: u64,
+    /// Gate whose plane the eye crossed.
+    pub gate_id: u64,
+    /// Dimension the eye landed in.
+    pub target_dim: i32,
+    /// Eye position mapped into `target_dim`.
+    pub target_eye: [f64; 3],
+    /// Hull heading mapped through the gate: the basis the rider's camera
+    /// cross-fades onto.
+    pub target_forward: [f64; 3],
+    /// `true` when the eye travelled destination -> source.
+    pub reverse: bool,
+}
+
+/// Body-frame half extents of a hull, measured from its own center of mass.
+///
+/// The hull's extent is read from the blocks the ship actually carries (each
+/// cell spans one block from `cell` to `cell + 1`) and folded per axis as the
+/// farthest corner from the center of mass when `pos` places the body box at
+/// the center of mass. A single block never answers less than its own half
+/// block, so a one-cell ship is still a body rather than a point.
+#[cfg(feature = "mod-suite")]
+fn adb_ship_half_extents(ship: &RigidBodySubWorld) -> [f64; 3] {
+    let com = ship.center_of_mass;
+    let mut half = [0.5f64; 3];
+    for cell in ship.blocks.keys() {
+        for (axis, slot) in half.iter_mut().enumerate() {
+            let low = f64::from(cell[axis]) - com[axis];
+            *slot = slot.max(low.abs()).max((low + 1.0).abs());
+        }
+    }
+    half
+}
+
+/// The hull as the portal kernel sees it: authoritative dimension, pose,
+/// velocity, orientation and its own box.
+#[cfg(feature = "mod-suite")]
+fn adb_ship_portal_pose(ship: &RigidBodySubWorld) -> RigidBodyPose {
+    RigidBodyPose {
+        dim: ship.parent_dim as i32,
+        pos: ship.pos,
+        vel: ship.vel,
+        omega: ship.omega,
+        quat: ship.quat,
+        half_extents: adb_ship_half_extents(ship),
+    }
+}
+
+/// The aperture `gate` owns on `dim`'s side, or `None` when the gate does not
+/// touch that dimension.
+#[cfg(feature = "mod-suite")]
+fn adb_gate_frame_for(gate: PortalGateLink, dim: u32) -> Option<PortalPlaneFrame> {
+    let dim = dim as i32;
+    if dim == gate.source_dim {
+        Some(gate.source_frame)
+    } else if dim == gate.target_dim {
+        Some(gate.target_frame)
+    } else {
+        None
+    }
+}
+
+/// Pose-aware eye height for rider `eid` standing at `feet`.
+///
+/// A sneaking, crawling or swimming rider crosses a portal plane on a
+/// different tick than a standing one, so the height comes from the canonical
+/// pose resolver with the rider's own flags. Riders with no client entry (a
+/// mob, or a server without that player) fall back to the standing eye height
+/// the resolver itself pins.
+#[cfg(feature = "mod-suite")]
+fn adb_rider_eye_height(audience: &[Arc<Client>], eid: i32, dim: DimId, feet: [f64; 3]) -> f64 {
+    if let Some(me) = audience.iter().find(|client| client.eid == eid) {
+        return client_eye_y(me, dim, feet[0], feet[1], feet[2]) - feet[1];
+    }
+    f64::from(player_eye_height_for_pose(PlayerEyePose::Standing))
+}
+
+/// The rider's carried heading mapped through `gate`: the direction the hull
+/// points once it is on the other side, which is the basis the rider's camera
+/// cross-fades onto.
+#[cfg(feature = "mod-suite")]
+fn adb_rider_portal_forward(
+    gate: Option<&PortalGateLink>,
+    quat: [f64; 4],
+    reverse: bool,
+) -> [f64; 3] {
+    let Some(forward) = adb_quaternion_apply(quat, [0.0, 0.0, 1.0]) else {
+        return [0.0, 0.0, 1.0];
+    };
+    let Some(gate) = gate else {
+        // Unreachable through the crossing path: the eye was classified
+        // against this same table, so its gate is live. Keeping the hull's own
+        // heading is the only answer that cannot invent a stale basis.
+        return forward;
+    };
+    let mapped = if reverse {
+        gate.map_vector_reverse(forward)
+    } else {
+        Some(gate.map_vector_forward(forward))
+    };
+    mapped.unwrap_or(forward)
+}
+
 /// Everything the aeronautics side of the bridge owns at runtime: the shared
 /// `create:*` + addon block registry every sub-world's embedded
 /// [`CreateFactory`] is built from, the live ship fleet, passenger
@@ -232,6 +405,17 @@ struct AeronauticsRuntimeBridge {
     unsupported_addon_serializers: BTreeSet<String>,
     /// Per-dimension atmosphere and transition rules for the active fleet.
     orbital_router: OrbitalTransitionRouter,
+    /// Live portal gates the fleet may straddle or cross. Empty on a world
+    /// with no portals, and the only cost a gate-free world pays is the
+    /// emptiness check at the head of `step_portal_crossings`.
+    #[cfg(feature = "mod-suite")]
+    portal_links: PortalLinkTable,
+    /// Hulls currently spanning a gate plane, both halves of each.
+    #[cfg(feature = "mod-suite")]
+    straddling_ships: BTreeMap<u64, AirshipPortalStraddle>,
+    /// Rider camera crossings waiting for the protocol layer to commit.
+    #[cfg(feature = "mod-suite")]
+    pending_passenger_transfers: Vec<AirshipPassengerPortalTransfer>,
 }
 
 impl AeronauticsRuntimeBridge {
@@ -254,6 +438,12 @@ impl AeronauticsRuntimeBridge {
             ship_block_entities: BTreeMap::new(),
             unsupported_addon_serializers: BTreeSet::new(),
             orbital_router: OrbitalTransitionRouter::new(),
+            #[cfg(feature = "mod-suite")]
+            portal_links: PortalLinkTable::new(),
+            #[cfg(feature = "mod-suite")]
+            straddling_ships: BTreeMap::new(),
+            #[cfg(feature = "mod-suite")]
+            pending_passenger_transfers: Vec::new(),
         }
     }
 
@@ -590,6 +780,334 @@ impl AeronauticsRuntimeBridge {
                     from_pos, from_quat, to_pos, to_quat, *offset,
                 ),
             );
+        }
+        // Portal pass, after the physics and the carry grants that describe
+        // this tick: hulls first (so the dimension swap is authoritative), then
+        // the riders whose camera crosses the same planes. A world with no
+        // gates returns at the head of the pass.
+        #[cfg(feature = "mod-suite")]
+        self.step_portal_crossings(&moved_ships);
+    }
+
+    /// Register (or replace) one portal gate the fleet may straddle or cross.
+    ///
+    /// `link`'s `source_dim` / `target_dim` are this bridge's dimension slots
+    /// (`DimId::raw()`), the same ids `RigidBodySubWorld::parent_dim` carries,
+    /// so a hull's authoritative dimension and the gate it interacts with are
+    /// always expressed in one space. Replacing a live gate also drops the
+    /// straddle records it produced: their clips point at the old aperture.
+    #[cfg(feature = "mod-suite")]
+    fn upsert_portal_gate(&mut self, link: PortalGateLink) -> Result<(), PortalLinkError> {
+        let gate_id = link.gate_id;
+        self.portal_links.upsert_gate(link)?;
+        self.straddling_ships
+            .retain(|_, straddle| straddle.gate_id != gate_id);
+        Ok(())
+    }
+
+    /// Drop one gate (and any straddle it produced); `true` when it was live.
+    #[cfg(feature = "mod-suite")]
+    fn remove_portal_gate(&mut self, gate_id: u64) -> bool {
+        self.straddling_ships
+            .retain(|_, straddle| straddle.gate_id != gate_id);
+        self.portal_links.remove_gate(gate_id)
+    }
+
+    /// The live gate table the fleet crosses against.
+    #[cfg(feature = "mod-suite")]
+    fn portal_links(&self) -> &PortalLinkTable {
+        &self.portal_links
+    }
+
+    /// The straddle record for `ship_id`, when that hull spans a gate plane.
+    #[cfg(feature = "mod-suite")]
+    fn straddling_ship(&self, ship_id: u64) -> Option<&AirshipPortalStraddle> {
+        self.straddling_ships.get(&ship_id)
+    }
+
+    /// Take every rider camera crossing the last portal pass produced.
+    #[cfg(feature = "mod-suite")]
+    fn drain_passenger_portal_transfers(&mut self) -> Vec<AirshipPassengerPortalTransfer> {
+        std::mem::take(&mut self.pending_passenger_transfers)
+    }
+
+    /// One portal pass: classify every hull against the gate table, resolve the
+    /// straddles/crossings it answers, and record the rider cameras that
+    /// crossed a plane this tick.
+    ///
+    /// `stepped_hulls` is the set of hulls whose committed start/end poses
+    /// describe *this* tick — the same set the carry grant used. A hull the
+    /// physics pass skipped (asleep, no awake peer in its dimension) keeps the
+    /// committed poses of an older tick, and re-reading those would re-fire a
+    /// rider's crossing on every following tick; rider cameras are therefore
+    /// only resolved for hulls that actually stepped.
+    #[cfg(feature = "mod-suite")]
+    fn step_portal_crossings(&mut self, stepped_hulls: &BTreeSet<u64>) {
+        if self.portal_links.is_empty() {
+            return;
+        }
+        self.track_passenger_eye_crossings(stepped_hulls);
+        let ship_ids: Vec<u64> = self.airships.keys().copied().collect();
+        for ship_id in ship_ids {
+            self.cross_ship_through_portals(ship_id);
+        }
+    }
+
+    /// Classify one hull and apply exactly one kernel answer to it.
+    #[cfg(feature = "mod-suite")]
+    fn cross_ship_through_portals(&mut self, ship_id: u64) {
+        let Some(ship) = self.airships.get(&ship_id) else {
+            return;
+        };
+        let pose = adb_ship_portal_pose(ship);
+        match self
+            .portal_links
+            .evaluate_body_crossing(&pose, DEFAULT_CROSSING_HYSTERESIS)
+        {
+            BodyCrossingOutcome::Clear => {
+                self.straddling_ships.remove(&ship_id);
+            }
+            BodyCrossingOutcome::BlockedByPortalFrame {
+                gate_id,
+                excess_u,
+                excess_v,
+            } => {
+                self.reflect_ship_off_portal_frame(ship_id, gate_id, excess_u, excess_v);
+            }
+            BodyCrossingOutcome::Straddling {
+                gate_id,
+                reverse,
+                primary_clip,
+                mirror_dim,
+                mirror_pose,
+                mirror_clip,
+            } => {
+                self.straddling_ships.insert(
+                    ship_id,
+                    AirshipPortalStraddle {
+                        ship_id,
+                        gate_id,
+                        reverse,
+                        primary_clip,
+                        mirror_dim,
+                        mirror_pose,
+                        mirror_clip,
+                    },
+                );
+            }
+            BodyCrossingOutcome::Crossed {
+                gate_id,
+                reverse,
+                new_pose,
+                post_cross_straddling,
+            } => {
+                self.commit_ship_portal_crossing(
+                    ship_id,
+                    gate_id,
+                    reverse,
+                    &new_pose,
+                    post_cross_straddling,
+                );
+            }
+        }
+    }
+
+    /// An oversized hull hit the portal frame: reject the penetration against
+    /// the plane and rebound off it, so a ship wider than the opening bounces
+    /// off the obsidian instead of clipping through the portal blocks.
+    ///
+    /// The clamp is by corner, not by frame time, so a fast tick cannot leave
+    /// the hull half-inside the frame at the end of the pass; the carry grant
+    /// for this tick is rewritten to the pose the hull actually ends on, which
+    /// keeps a parked rider's anti-cheat delta equal to the motion committed.
+    #[cfg(feature = "mod-suite")]
+    fn reflect_ship_off_portal_frame(
+        &mut self,
+        ship_id: u64,
+        gate_id: u64,
+        excess_u: f64,
+        excess_v: f64,
+    ) {
+        let Some(gate) = self.portal_links.gate(gate_id).copied() else {
+            // The gate vanished between classification and response; the
+            // straddle record is stale and the next tick reclassifies.
+            self.straddling_ships.remove(&ship_id);
+            return;
+        };
+        let Some(ship) = self.airships.get_mut(&ship_id) else {
+            return;
+        };
+        let Some(frame) = adb_gate_frame_for(gate, ship.parent_dim) else {
+            self.straddling_ships.remove(&ship_id);
+            return;
+        };
+        let approach =
+            ship.vel[0] * frame.n[0] + ship.vel[1] * frame.n[1] + ship.vel[2] * frame.n[2];
+        if approach < 0.0 {
+            // Overshoot ratio of the opening: how much of the hull is wider
+            // than the aperture, against the aperture's own diagonal. The
+            // frame drags the tangential slip by it, so grazing the edge
+            // glances off while a clear oversize stops dead.
+            let overshoot = excess_u.hypot(excess_v);
+            let drag = (overshoot / (frame.half_u.hypot(frame.half_v) + overshoot)).clamp(0.0, 0.5);
+            let rebound = -ADB_PORTAL_FRAME_RESTITUTION * approach;
+            for (axis, slot) in ship.vel.iter_mut().enumerate() {
+                let tangential = *slot - approach * frame.n[axis];
+                *slot = tangential * (1.0 - drag) + rebound * frame.n[axis];
+            }
+        }
+        let pose = adb_ship_portal_pose(ship);
+        let deepest = pose
+            .corners()
+            .iter()
+            .map(|corner| frame.signed_distance(*corner))
+            .fold(f64::INFINITY, f64::min);
+        if deepest < 0.0 {
+            let push = -deepest + ADB_PORTAL_CONTACT_SKIN;
+            for (axis, slot) in ship.pos.iter_mut().enumerate() {
+                *slot += frame.n[axis] * push;
+            }
+        }
+        ship.wake();
+        let pose_after = (ship.pos, ship.quat);
+        if let Some(start) = self.committed_poses.get(&ship_id).copied() {
+            self.committed_poses
+                .insert(ship_id, (start.0, start.1, pose_after.0, pose_after.1));
+        }
+        self.straddling_ships.remove(&ship_id);
+    }
+
+    /// Commit a hull's authoritative dimension swap: dimension, position,
+    /// velocity, angular velocity and orientation all move together, and every
+    /// rider stays attached to `ship_id` — a crossing never unmounts anyone.
+    #[cfg(feature = "mod-suite")]
+    fn commit_ship_portal_crossing(
+        &mut self,
+        ship_id: u64,
+        gate_id: u64,
+        reverse: bool,
+        new_pose: &RigidBodyPose,
+        post_cross_straddling: Option<PostCrossStraddle>,
+    ) {
+        let Ok(new_dim) = u32::try_from(new_pose.dim) else {
+            // Gate dimensions are this bridge's dimension slots, which are
+            // non-negative by construction. A negative id would wrap into an
+            // unrelated dimension, so the hull keeps its pose and the straddle
+            // is dropped rather than committing a wrong dimension.
+            self.straddling_ships.remove(&ship_id);
+            return;
+        };
+        let Some(ship) = self.airships.get_mut(&ship_id) else {
+            return;
+        };
+        // `transfer_to_dimension` moves `parent_dim` + `pos` and re-keys the
+        // embedded kinetic network onto the new dimension; the momentum and
+        // orientation the kernel mapped ride on top of it so the crossing is
+        // one atomic pose change rather than a teleport plus a nudge.
+        ship.transfer_to_dimension(new_dim, new_pose.pos);
+        ship.vel = new_pose.vel;
+        ship.omega = new_pose.omega;
+        ship.quat = new_pose.quat;
+        ship.wake();
+        match post_cross_straddling {
+            Some((primary_clip, mirror_dim, mirror_pose, mirror_clip)) => {
+                self.straddling_ships.insert(
+                    ship_id,
+                    AirshipPortalStraddle {
+                        ship_id,
+                        gate_id,
+                        // The hull is now in the gate's destination dimension,
+                        // which is exactly what `reverse` means for a straddle.
+                        reverse: !reverse,
+                        primary_clip,
+                        mirror_dim,
+                        mirror_pose,
+                        mirror_clip,
+                    },
+                );
+            }
+            None => {
+                self.straddling_ships.remove(&ship_id);
+            }
+        }
+    }
+
+    /// Rider cameras: a mounted player's eye is not part of the hull's rigid
+    /// pose, so it can cross a gate plane a tick before or after the hull's
+    /// center does. Both eye positions are derived from the same committed
+    /// start/end hull poses the carry grant uses, so the crossing is detected
+    /// on the exact tick it happens and never re-fires on the next one.
+    #[cfg(feature = "mod-suite")]
+    fn track_passenger_eye_crossings(&mut self, stepped_hulls: &BTreeSet<u64>) {
+        if self.passengers.is_empty() || stepped_hulls.is_empty() {
+            return;
+        }
+        let audience = client_snapshot();
+        let mut crossings: Vec<AirshipPassengerPortalTransfer> = Vec::new();
+        for (&eid, &(ship_id, offset)) in &self.passengers {
+            if !stepped_hulls.contains(&ship_id) {
+                continue;
+            }
+            let Some(&(from_pos, from_quat, to_pos, to_quat)) = self.committed_poses.get(&ship_id)
+            else {
+                continue;
+            };
+            let Some(ship) = self.airships.get(&ship_id) else {
+                continue;
+            };
+            let feet = ship.local_to_world([
+                ship.center_of_mass[0] + offset[0],
+                ship.center_of_mass[1] + offset[1],
+                ship.center_of_mass[2] + offset[2],
+            ]);
+            let eye_height =
+                adb_rider_eye_height(&audience, eid, DimId::from_raw(ship.parent_dim), feet);
+            let eye_offset = [offset[0], offset[1] + eye_height, offset[2]];
+            let (Some(prev_rel), Some(curr_rel)) = (
+                adb_quaternion_apply(from_quat, eye_offset),
+                adb_quaternion_apply(to_quat, eye_offset),
+            ) else {
+                continue;
+            };
+            let prev_eye = [
+                from_pos[0] + prev_rel[0],
+                from_pos[1] + prev_rel[1],
+                from_pos[2] + prev_rel[2],
+            ];
+            let curr_eye = [
+                to_pos[0] + curr_rel[0],
+                to_pos[1] + curr_rel[1],
+                to_pos[2] + curr_rel[2],
+            ];
+            let Some(target) = PassengerEyeCrossing::evaluate_eye_crossing(
+                prev_eye,
+                curr_eye,
+                ship.parent_dim as i32,
+                &self.portal_links,
+            ) else {
+                continue;
+            };
+            crossings.push(AirshipPassengerPortalTransfer {
+                player_eid: eid,
+                ship_id,
+                gate_id: target.gate_id,
+                target_dim: target.target_dim,
+                target_eye: target.eye,
+                target_forward: adb_rider_portal_forward(
+                    self.portal_links.gate(target.gate_id),
+                    to_quat,
+                    target.reverse,
+                ),
+                reverse: target.reverse,
+            });
+        }
+        for crossing in crossings {
+            // One pending crossing per rider: a newer crossing supersedes an
+            // older one, which also bounds this queue by the fleet's rider
+            // count until the protocol layer drains it.
+            self.pending_passenger_transfers
+                .retain(|pending| pending.player_eid != crossing.player_eid);
+            self.pending_passenger_transfers.push(crossing);
         }
     }
 
@@ -2589,6 +3107,57 @@ fn aeronautics_bridge_step_and_drain_sync_frames(dt_secs: f32) -> Vec<(DimId, Ve
     drained
 }
 
+/// Register (or replace) one portal gate the airship fleet crosses against.
+///
+/// This is the seam the portal/gate registry calls once per aperture it
+/// discovers: `link`'s dimension ids are this bridge's dimension slots
+/// (`DimId::raw()`), matching `RigidBodySubWorld::parent_dim`. The gate is
+/// validated by the kernel before it is accepted — a broken aperture is an
+/// error for the caller to log, never a silently degraded gate.
+#[cfg(feature = "mod-suite")]
+pub fn aeronautics_bridge_upsert_portal_gate(link: PortalGateLink) -> Result<(), String> {
+    aeronautics_bridge()
+        .lock()
+        .map_err(|_| "aeronautics bridge lock poisoned".to_string())?
+        .upsert_portal_gate(link)
+        .map_err(|error| format!("aeronautics portal gate rejected: {error}"))
+}
+
+/// Drop one portal gate, and any straddle it produced; `true` when it was live.
+#[cfg(feature = "mod-suite")]
+pub fn aeronautics_bridge_remove_portal_gate(gate_id: u64) -> bool {
+    aeronautics_bridge()
+        .lock()
+        .is_ok_and(|mut bridge| bridge.remove_portal_gate(gate_id))
+}
+
+/// The live gate table the fleet crosses against, encoded for the client GPU
+/// layer (`PLK1`), or `None` while no gate exists.
+#[cfg(feature = "mod-suite")]
+pub fn aeronautics_bridge_portal_links_encoded() -> Option<Vec<u8>> {
+    let bridge = aeronautics_bridge().lock().ok()?;
+    (!bridge.portal_links().is_empty()).then(|| bridge.portal_links().encode())
+}
+
+/// The straddle record for `ship_id`: both halves' clips plus the mapped pose,
+/// for the sync layer to render one hull split across two dimensions.
+#[cfg(feature = "mod-suite")]
+pub fn aeronautics_bridge_portal_straddle(ship_id: u64) -> Option<AirshipPortalStraddle> {
+    let bridge = aeronautics_bridge().lock().ok()?;
+    bridge.straddling_ship(ship_id).copied()
+}
+
+/// Take the rider camera crossings the last portal pass produced. The caller
+/// commits each one as `MSP1 CommitTransfer` + the mount re-attachment for
+/// `transfer.ship_id` in the same atomic step; nothing here unmounts a rider.
+#[cfg(feature = "mod-suite")]
+pub fn aeronautics_bridge_drain_portal_transfers() -> Vec<AirshipPassengerPortalTransfer> {
+    aeronautics_bridge()
+        .lock()
+        .map(|mut bridge| bridge.drain_passenger_portal_transfers())
+        .unwrap_or_default()
+}
+
 fn aeronautics_bridge_ship_summaries() -> Vec<(u64, DimId, [f64; 3], [f64; 3])> {
     aeronautics_bridge()
         .lock()
@@ -4073,4 +4642,467 @@ mod aeronautics_and_dim_bridge_tests {
         assert!(bridge.client_join_baseline(13, 8).is_empty());
     }
 
+    // -----------------------------------------------------------------------
+    // Portal crossing (`mod_offload::portal_link`)
+    // -----------------------------------------------------------------------
+
+    /// A vanilla 2x3 vertical aperture in `source_dim` and the aperture it
+    /// opens onto in `target_dim`.
+    ///
+    /// `u` runs along the width, `v` points up, and `n = u x v` points at the
+    /// approaching side, so a frame built from `(u, v)` is the plane the hull
+    /// walks into. The destination aperture is built facing the other way —
+    /// the hull is seen through it from behind — which is what makes the two
+    /// kept half-spaces of a straddle opposite-facing.
+    #[cfg(feature = "mod-suite")]
+    fn portal_gate(
+        gate_id: u64,
+        source_dim: i32,
+        target_dim: i32,
+        source_center: [f64; 3],
+        target_center: [f64; 3],
+    ) -> PortalGateLink {
+        let source =
+            PortalPlaneFrame::new(source_center, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 1.0, 1.5)
+                .expect("a 2x3 vertical aperture is a valid frame");
+        let target =
+            PortalPlaneFrame::new(target_center, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 1.0, 1.5)
+                .expect("the mirrored aperture is a valid frame");
+        PortalGateLink::new(gate_id, source_dim, target_dim, source, target)
+            .expect("a 2x3 aperture pair is a valid link")
+    }
+
+    /// The hull set a portal pass trusts: one hull that stepped this tick.
+    #[cfg(feature = "mod-suite")]
+    fn stepped(ship_id: u64) -> BTreeSet<u64> {
+        BTreeSet::from([ship_id])
+    }
+
+    /// A two-cell hull under `subworld_id`: it fits a 2x3 aperture and spans a
+    /// full block either side of its own center of mass, so a few tenths of a
+    /// block of travel takes it from clear to straddling to crossed.
+    #[cfg(feature = "mod-suite")]
+    fn portal_test_ship(bridge: &mut AeronauticsRuntimeBridge, subworld_id: u64, dim: DimId) {
+        bridge.ensure_registry().expect("create registry builds");
+        let shaft = {
+            let registry = bridge.registry.as_ref().expect("registry just built");
+            canonical(registry, "create:shaft")
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert([0, 0, 0], shaft.clone());
+        cells.insert([1, 0, 0], shaft);
+        bridge
+            .assemble_airship(
+                subworld_id,
+                dim.raw(),
+                cells,
+                Some("createaeronautics"),
+                DEFAULT_BLOCK_MASS,
+            )
+            .expect("a two-cell hull assembles");
+    }
+
+    /// `Clear -> Straddling -> Crossed -> Clear` across a Nether aperture, with
+    /// both halves' clips recorded and no back-crossing afterwards.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn airship_crossing_a_nether_portal_records_both_halves_then_settles() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let source = [100.0, 70.0, 0.0];
+        let target = [500.0, 70.0, 0.0];
+        let mut bridge = adb_lock();
+        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        bridge
+            .upsert_portal_gate(portal_gate(
+                41,
+                DimId::Overworld.raw() as i32,
+                DimId::Nether.raw() as i32,
+                source,
+                target,
+            ))
+            .expect("gate accepted");
+
+        // Clear: the whole hull is still six blocks short of the plane.
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull assembled");
+            ship.pos = [source[0] - 6.0, source[1], source[2]];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        assert!(
+            bridge.straddling_ship(1).is_none(),
+            "a hull away from every aperture is Clear"
+        );
+
+        // Straddling: the hull spans the plane with its center still on the
+        // entry side, so both dimensions own half of it.
+        bridge.airships.get_mut(&1).expect("hull").pos = [source[0] - 0.3, source[1], source[2]];
+        bridge.step_portal_crossings(&stepped(1));
+        let straddle = *bridge
+            .straddling_ship(1)
+            .expect("a hull spanning the aperture straddles it");
+        assert_eq!(straddle.gate_id, 41);
+        assert!(
+            !straddle.reverse,
+            "the authoritative half is still on the entry side"
+        );
+        assert_eq!(straddle.primary_clip.dim, DimId::Overworld.raw() as i32);
+        assert_eq!(straddle.mirror_dim, DimId::Nether.raw() as i32);
+        assert_eq!(straddle.mirror_clip.dim, DimId::Nether.raw() as i32);
+        assert_eq!(straddle.mirror_pose.dim, DimId::Nether.raw() as i32);
+        for (primary, mirror) in straddle
+            .primary_clip
+            .keep_normal
+            .iter()
+            .zip(straddle.mirror_clip.keep_normal.iter())
+        {
+            assert!(
+                (primary + mirror).abs() < 1e-12,
+                "the two halves are kept by opposite-facing planes: {straddle:?}"
+            );
+        }
+
+        // Crossed: the center is past the plane by more than the hysteresis
+        // band, so authority moves with the pose, momentum and orientation.
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull");
+            ship.pos = [source[0] + 0.06, source[1], source[2]];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        {
+            let ship = bridge.airships.get(&1).expect("hull");
+            assert_eq!(
+                ship.parent_dim,
+                DimId::Nether.raw(),
+                "the hull's authoritative dimension flips on the crossing tick"
+            );
+            assert!(
+                (ship.pos[0] - (target[0] + 0.06)).abs() < 1e-9,
+                "position mapped through the gate: {:?}",
+                ship.pos
+            );
+            assert!(
+                (ship.vel[0] - 0.5).abs() < 1e-9,
+                "momentum rides through the crossing instead of stalling: {:?}",
+                ship.vel
+            );
+            let heading = adb_quaternion_apply(ship.quat, [0.0, 0.0, 1.0])
+                .expect("a unit hull orientation maps");
+            assert!(
+                (heading[2] + 1.0).abs() < 1e-9,
+                "the hull's heading is rotated by the gate, not left stale: {heading:?}"
+            );
+        }
+
+        // Still moving the way the gate sent it: the arrival aperture can never
+        // hand the hull back to the dimension it just left.
+        let (mut pos, vel) = {
+            let ship = bridge.airships.get(&1).expect("hull");
+            (ship.pos, ship.vel)
+        };
+        for tick in 0..4 {
+            pos = [pos[0] + vel[0], pos[1] + vel[1], pos[2] + vel[2]];
+            bridge.airships.get_mut(&1).expect("hull").pos = pos;
+            bridge.step_portal_crossings(&stepped(1));
+            assert_eq!(
+                bridge.airships.get(&1).expect("hull").parent_dim,
+                DimId::Nether.raw(),
+                "tick {tick}: no ping-pong back-crossing"
+            );
+        }
+        assert!(
+            bridge.straddling_ship(1).is_none(),
+            "a hull fully through the arrival aperture is Clear again"
+        );
+    }
+
+    /// A hull wider than the opening hits the obsidian frame and rebounds
+    /// instead of clipping through the portal blocks.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn oversized_airship_bounces_off_the_portal_frame() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let source = [100.0, 70.0, 0.0];
+        {
+            let mut bridge = adb_lock();
+            bridge.ensure_registry().expect("create registry builds");
+            let shaft = {
+                let registry = bridge.registry.as_ref().expect("registry just built");
+                canonical(registry, "create:shaft")
+            };
+            // Four blocks of beam cannot fit a two-block-wide opening; the
+            // aperture's own width axis is `u = +Z`.
+            let mut cells = BTreeMap::new();
+            for z in 0..4 {
+                cells.insert([0, 0, z], shaft.clone());
+            }
+            bridge
+                .assemble_airship(
+                    2,
+                    DimId::Overworld.raw(),
+                    cells,
+                    Some("createaeronautics"),
+                    DEFAULT_BLOCK_MASS,
+                )
+                .expect("a four-block-wide hull assembles");
+            bridge
+                .upsert_portal_gate(portal_gate(
+                    41,
+                    DimId::Overworld.raw() as i32,
+                    DimId::Nether.raw() as i32,
+                    source,
+                    [500.0, 70.0, 0.0],
+                ))
+                .expect("gate accepted");
+            let ship = bridge.airships.get_mut(&2).expect("hull");
+            ship.pos = [source[0] - 0.3, source[1], source[2]];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+
+        let mut bridge = adb_lock();
+        bridge.step_portal_crossings(&stepped(2));
+        {
+            let ship = bridge.airships.get(&2).expect("hull");
+            assert_eq!(
+                ship.parent_dim,
+                DimId::Overworld.raw(),
+                "an oversized hull never crosses"
+            );
+            assert!(
+                ship.vel[0] < 0.0,
+                "the frame reflects the approach instead of absorbing it: {:?}",
+                ship.vel
+            );
+            assert!(
+                ship.pos[0] < source[0] - 0.3,
+                "the hull is pushed back out of the opening: {:?}",
+                ship.pos
+            );
+        }
+        assert!(
+            bridge.straddling_ship(2).is_none(),
+            "a hull rejected by the frame carries no straddle record"
+        );
+
+        // Ramming it again never gets it through: the frame is a solid wall,
+        // not a slower portal.
+        for attempt in 0..8 {
+            {
+                let ship = bridge.airships.get_mut(&2).expect("hull");
+                ship.pos = [source[0] - 0.3, source[1], source[2]];
+                ship.vel = [0.5, 0.0, 0.0];
+            }
+            bridge.step_portal_crossings(&stepped(2));
+            assert_eq!(
+                bridge.airships.get(&2).expect("hull").parent_dim,
+                DimId::Overworld.raw(),
+                "attempt {attempt}: the portal frame blocks the hull"
+            );
+        }
+    }
+
+    /// A rider's camera crosses the plane on its own tick and keeps the mount.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn mounted_rider_eye_crossing_transfers_without_unmounting() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let rider = 771_003;
+        let mut bridge = adb_lock();
+        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        // Put the aperture at the rider's eye level on a hull at y = 0, so the
+        // segment the camera sweeps crosses the plane dead center.
+        let eye_y = f64::from(player_eye_height_for_pose(PlayerEyePose::Standing));
+        let source = [100.0, eye_y, 0.0];
+        let target = [500.0, eye_y, 0.0];
+        bridge
+            .upsert_portal_gate(portal_gate(
+                41,
+                DimId::Overworld.raw() as i32,
+                DimId::Nether.raw() as i32,
+                source,
+                target,
+            ))
+            .expect("gate accepted");
+        assert!(
+            bridge.attach_passenger(rider, 1, [0.0, 0.0, 0.0]),
+            "the rider is mounted at the hull's center"
+        );
+
+        // A tick where the camera stays on the entry side commits nothing.
+        bridge.committed_poses.insert(
+            1,
+            (
+                [99.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [99.7, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ),
+        );
+        bridge.airships.get_mut(&1).expect("hull").pos = [99.7, 0.0, 0.0];
+        bridge.step_portal_crossings(&stepped(1));
+        assert!(
+            bridge.drain_passenger_portal_transfers().is_empty(),
+            "a camera still on the entry side has not crossed"
+        );
+
+        // The tick the camera crosses: one commit, carrying the hull.
+        bridge.committed_poses.insert(
+            1,
+            (
+                [99.7, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [100.2, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ),
+        );
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull");
+            ship.pos = [100.2, 0.0, 0.0];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        let transfers = bridge.drain_passenger_portal_transfers();
+        assert_eq!(
+            transfers.len(),
+            1,
+            "exactly one camera commit on the crossing tick: {transfers:?}"
+        );
+        let transfer = transfers[0];
+        assert_eq!(transfer.player_eid, rider);
+        assert_eq!(
+            transfer.ship_id, 1,
+            "the record names the hull so one atomic step can keep the mount"
+        );
+        assert_eq!(transfer.gate_id, 41);
+        assert_eq!(transfer.target_dim, DimId::Nether.raw() as i32);
+        assert!(
+            (transfer.target_eye[0] - (target[0] + 0.2)).abs() < 1e-9,
+            "the eye is mapped through the gate: {:?}",
+            transfer.target_eye
+        );
+        assert!(
+            (transfer.target_forward[2] + 1.0).abs() < 1e-9,
+            "the carried heading is the hull's mapped one: {:?}",
+            transfer.target_forward
+        );
+        assert!(
+            bridge.passengers.contains_key(&rider),
+            "a camera crossing never silently unmounts the rider"
+        );
+        assert_eq!(
+            bridge.airships.get(&1).expect("hull").parent_dim,
+            DimId::Nether.raw(),
+            "the hull stays authoritative and moves with its rider"
+        );
+    }
+
+    /// A one-way rift lets a hull in and has no way back out.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn one_way_end_gate_allows_entry_and_blocks_the_return_crossing() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let source = [0.0, 70.0, 0.0];
+        let target = [300.0, 70.0, 0.0];
+        let mut bridge = adb_lock();
+        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        bridge
+            .upsert_portal_gate(
+                portal_gate(
+                    9,
+                    DimId::Overworld.raw() as i32,
+                    DimId::End.raw() as i32,
+                    source,
+                    target,
+                )
+                .with_one_way(true),
+            )
+            .expect("one-way gate accepted");
+
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull");
+            ship.pos = [source[0] + 0.06, source[1], source[2]];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        assert_eq!(
+            bridge.airships.get(&1).expect("hull").parent_dim,
+            DimId::End.raw(),
+            "an End-style rift admits the hull"
+        );
+
+        // The return leg: the hull drives at the arrival aperture and stays.
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull");
+            ship.pos = [target[0] + 0.06, source[1], source[2]];
+            ship.vel = [-0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        assert_eq!(
+            bridge.airships.get(&1).expect("hull").parent_dim,
+            DimId::End.raw(),
+            "a one-way rift has no reverse crossing"
+        );
+        assert!(
+            bridge.straddling_ship(1).is_none(),
+            "the return leg never even straddles the rift"
+        );
+        // The eye rule is the same one-way rule.
+        let eye_y = source[1] + f64::from(player_eye_height_for_pose(PlayerEyePose::Standing));
+        assert!(
+            PassengerEyeCrossing::evaluate_eye_crossing(
+                [target[0] + 0.5, eye_y, source[2]],
+                [target[0] - 0.5, eye_y, source[2]],
+                DimId::End.raw() as i32,
+                bridge.portal_links(),
+            )
+            .is_none(),
+            "a rider cannot cross a one-way rift's camera back either"
+        );
+    }
+
+    /// The production tick runs the portal pass: this is the path the server
+    /// calls every tick, not a helper invoked only by tests.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn portal_pass_runs_inside_the_production_tick() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        // A custom slot: the production tick reads terrain, and an
+        // unregistered dimension is cheap all-air terrain.
+        let dim = DimId::from_raw(9);
+        let destination = DimId::from_raw(10);
+        let source = [100.0, 70.0, 0.0];
+        {
+            let mut bridge = adb_lock();
+            portal_test_ship(&mut *bridge, 1, dim);
+            bridge
+                .upsert_portal_gate(portal_gate(
+                    41,
+                    dim.raw() as i32,
+                    destination.raw() as i32,
+                    source,
+                    [500.0, 70.0, 0.0],
+                ))
+                .expect("gate accepted");
+            bridge.airships.get_mut(&1).expect("hull").pos =
+                [source[0] - 0.3, source[1], source[2]];
+        }
+
+        aeronautics_bridge_tick(0.05, 9.81, SEA_LEVEL_AIR_DENSITY);
+        let bridge = adb_lock();
+        assert!(
+            bridge.straddling_ship(1).is_some(),
+            "the physics tick itself records the straddle"
+        );
+    }
 }

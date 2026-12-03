@@ -629,9 +629,12 @@ impl OverworldSpawnMob {
             | Self::Salmon
             | Self::Squid
             | Self::TropicalFish => SpawnPlacementType::InWater,
-            // SpawnPlacements registers the bat against NO_RESTRICTIONS so it
-            // can hang in unlit caves; its own rule gates the position.
-            Self::Bat => SpawnPlacementType::NoRestrictions,
+            // SpawnPlacements registers the bat against ON_GROUND
+            // (`buk.<clinit>` rows 10-11: `SpawnPlacementTypes.ON_GROUND` +
+            // `MOTION_BLOCKING_NO_LEAVES`, predicate
+            // `Bat.checkBatSpawnRules`). Its own rule gates depth and
+            // brightness on top of that support check; a bat hanging in unlit
+            // cave air still needs the floor `ON_GROUND` demands.
             _ => SpawnPlacementType::OnGround,
         };
         let heightmap = match self {
@@ -646,6 +649,33 @@ impl OverworldSpawnMob {
 
 /// BlockTags.AXOLOTLS_SPAWNABLE_ON in the pinned tag file.
 const AXOLOTLS_SPAWNABLE_ON: &str = "minecraft:axolotls_spawnable_on";
+
+/// The `#<mob>_spawnable_on` block tags the 1.21.1 per-type spawn predicates
+/// bind, read from `datapacks/vanilla/data/minecraft/tags/block/*.json` through
+/// [`OverworldSpawnQueries::block_in_tag`]. The membership is data; only the
+/// predicate → tag binding below is code.
+const ANIMALS_SPAWNABLE_ON: &str = "minecraft:animals_spawnable_on";
+const ARMADILLO_SPAWNABLE_ON: &str = "minecraft:armadillo_spawnable_on";
+const FOXES_SPAWNABLE_ON: &str = "minecraft:foxes_spawnable_on";
+const FROGS_SPAWNABLE_ON: &str = "minecraft:frogs_spawnable_on";
+const GOATS_SPAWNABLE_ON: &str = "minecraft:goats_spawnable_on";
+const MOOSHROOMS_SPAWNABLE_ON: &str = "minecraft:mooshrooms_spawnable_on";
+const PARROTS_SPAWNABLE_ON: &str = "minecraft:parrots_spawnable_on";
+const RABBITS_SPAWNABLE_ON: &str = "minecraft:rabbits_spawnable_on";
+const WOLVES_SPAWNABLE_ON: &str = "minecraft:wolves_spawnable_on";
+const POLAR_BEARS_SPAWNABLE_ON_ALTERNATE: &str = "minecraft:polar_bears_spawnable_on_alternate";
+/// BiomeTags.POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS: the `worldgen/biome` tag
+/// that switches the polar bear to the ice branch.
+const POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS: &str =
+    "minecraft:polar_bears_spawn_on_alternate_blocks";
+/// BlockTags.SAND, for `TurtleEggBlock.onSand` (suspicious sand included).
+const SAND: &str = "minecraft:sand";
+/// `Guardian.checkGuardianSpawnRules`' hidden-from-the-sky roll bound.
+const GUARDIAN_SPAWN_ROLL: i32 = 20;
+/// `PatrollingMonster.checkPatrollingMonsterSpawnRules`' block-light ceiling.
+const PATROLLING_BLOCK_LIGHT_MAX: i32 = 8;
+/// `Silverfish`/`Endermite` hostile-player exclusion radius.
+const PLAYER_EXCLUSION_DISTANCE: f64 = 5.0;
 
 /// DimensionType.MOON_BRIGHTNESS_PER_PHASE, indexed by the 8-phase cycle.
 const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
@@ -688,6 +718,13 @@ pub(crate) trait OverworldSpawnQueries {
     fn block_in_tag(&self, pos: NaturalSpawnPos, tag: &str) -> bool;
     /// FluidState.is(FluidTags.WATER): source or flowing water.
     fn fluid_is_water(&self, pos: NaturalSpawnPos) -> bool;
+    /// `Level.canSeeSkyFromBelowWater`: full sky light on a dimension with no
+    /// ceiling, or a water column whose surface reaches the cell. The live
+    /// adapter adds the surface-height branch; a fixture that models only
+    /// light answers from the sky nibble.
+    fn can_see_sky_from_below_water(&self, pos: NaturalSpawnPos) -> bool {
+        self.sky_light(pos) >= 15
+    }
     /// BlockState.isValidSpawn for the supporting block.
     fn is_valid_spawn(&self, pos: NaturalSpawnPos) -> bool;
     /// The raw sky-light nibble, 0-15, before ambient darkening.
@@ -829,6 +866,11 @@ impl OverworldSpawnRules {
     /// LevelReader.getRawBrightness(pos, 0): max(blockLight, skyLight).
     fn raw_brightness(pos: NaturalSpawnPos, world: &impl OverworldSpawnQueries) -> i32 {
         world.block_light(pos).max(world.sky_light(pos))
+    }
+
+    /// Animal.isBrightEnoughToSpawn (`cfe.a`): `getRawBrightness(pos, 0) > 8`.
+    fn bright_enough_to_spawn(pos: NaturalSpawnPos, world: &impl OverworldSpawnQueries) -> bool {
+        Self::raw_brightness(pos, world) > 8
     }
 
     /// LevelReader.canSeeSky: the sky-light nibble reaches getMaxLightLevel.
@@ -985,6 +1027,167 @@ impl OverworldSpawnRules {
             }
         }
     }
+
+    /// Guardian.checkGuardianSpawnRules (`cjz.b`): one `nextInt(20)` roll
+    /// against sky exposure, then difficulty and the two water cells. The roll
+    /// comes first, before the peaceful test, exactly as the bytecode draws it.
+    fn guardian_rules(
+        pos: NaturalSpawnPos,
+        world: &impl OverworldSpawnQueries,
+        draws: &mut dyn OverworldSpawnDraws,
+    ) -> bool {
+        let below = NaturalSpawnPos { y: pos.y - 1, ..pos };
+        (draws.next_int(GUARDIAN_SPAWN_ROLL) == 0 || !world.can_see_sky_from_below_water(pos))
+            && !world.is_peaceful()
+            && (world.spawn_is_spawner() || world.fluid_is_water(pos))
+            && world.fluid_is_water(below)
+    }
+
+    /// SpawnPlacements.checkSpawnRules for a spawner-table kind that carries no
+    /// [`OverworldSpawnMob`] row. Every arm is the predicate the pinned
+    /// `SpawnPlacements.<clinit>` registered for that entity, and every block
+    /// and biome tag it reads is answered by the datapack, so membership stays
+    /// data. `None` means this kind has no registration here and the caller
+    /// keeps the category fallback.
+    ///
+    /// The kind → predicate binding below is the one remaining hand-written
+    /// vanilla fact in this function: `buk.<clinit>` names the predicate method
+    /// and `BlockTags.<x>` names the tag, but no pinned artifact carries the
+    /// pair yet. The SP-0 extractor (`spawn_placements` plus
+    /// `spawn_predicate_params`) replaces these arms with a table read from
+    /// that artifact.
+    ///
+    /// `players` carries the player feet positions in the dimension, for the
+    /// two rows that exclude a nearby player.
+    pub(crate) fn table_rules(
+        &self,
+        kind: &str,
+        pos: NaturalSpawnPos,
+        world: &impl OverworldSpawnQueries,
+        draws: &mut dyn OverworldSpawnDraws,
+        players: &[[f64; 3]],
+    ) -> Option<bool> {
+        let below = NaturalSpawnPos { y: pos.y - 1, ..pos };
+        // Mob.checkMobSpawnRules: the support check alone.
+        let mob_rules = || world.is_valid_spawn(below);
+        // Monster.checkAnyLightMonsterSpawnRules (`ckd.c`): difficulty only.
+        let any_light_monster_rules = || !world.is_peaceful() && mob_rules();
+        // Animal.checkAnimalSpawnRules (`cfe.b`): bright enough at the cell and
+        // the per-type `#<mob>_spawnable_on` tag under it.
+        let animal_rules = |tag: &str| {
+            (world.ignores_light_requirements() || Self::bright_enough_to_spawn(pos, world))
+                && world.block_in_tag(below, tag)
+        };
+        Some(match kind {
+            // GUARDIAN and ELDER_GUARDIAN share checkGuardianSpawnRules.
+            "minecraft:guardian" | "minecraft:elder_guardian" => {
+                Self::guardian_rules(pos, world, draws)
+            }
+            "minecraft:armadillo" => animal_rules(ARMADILLO_SPAWNABLE_ON),
+            // Animal.checkAnimalSpawnRules rows.
+            "minecraft:cat"
+            | "minecraft:chicken"
+            | "minecraft:cow"
+            | "minecraft:donkey"
+            | "minecraft:horse"
+            | "minecraft:llama"
+            | "minecraft:mule"
+            | "minecraft:pig"
+            | "minecraft:sheep" => animal_rules(ANIMALS_SPAWNABLE_ON),
+            "minecraft:fox" => animal_rules(FOXES_SPAWNABLE_ON),
+            "minecraft:frog" => animal_rules(FROGS_SPAWNABLE_ON),
+            "minecraft:goat" => animal_rules(GOATS_SPAWNABLE_ON),
+            "minecraft:mooshroom" => animal_rules(MOOSHROOMS_SPAWNABLE_ON),
+            "minecraft:parrot" => animal_rules(PARROTS_SPAWNABLE_ON),
+            "minecraft:rabbit" => animal_rules(RABBITS_SPAWNABLE_ON),
+            "minecraft:wolf" => animal_rules(WOLVES_SPAWNABLE_ON),
+            // PolarBear.checkPolarBearSpawnRules: the ice branch in the biomes
+            // that allow alternate blocks, the plain animal rule elsewhere.
+            "minecraft:polar_bear" => {
+                if world.biome_in_tag(pos, POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS) {
+                    Self::bright_enough_to_spawn(pos, world)
+                        && world.block_in_tag(below, POLAR_BEARS_SPAWNABLE_ON_ALTERNATE)
+                } else {
+                    animal_rules(ANIMALS_SPAWNABLE_ON)
+                }
+            }
+            // SkeletonHorse/ZombieHorse.checkSkeletonHorseSpawnRules: a spawner
+            // skips the tag, and the natural pass is an ordinary animal.
+            "minecraft:skeleton_horse" | "minecraft:zombie_horse" => {
+                if world.spawn_is_spawner() {
+                    let lit = world.ignores_light_requirements()
+                        || Self::bright_enough_to_spawn(pos, world);
+                    lit && mob_rules()
+                } else {
+                    animal_rules(ANIMALS_SPAWNABLE_ON)
+                }
+            }
+            // Turtle.checkTurtleSpawnRules: `y < seaLevel + 4`, sand at the cell
+            // or under it, and bright enough to spawn.
+            "minecraft:turtle" => {
+                pos.y < world.sea_level() + 4
+                    && (world.block_in_tag(pos, SAND) || world.block_in_tag(below, SAND))
+                    && Self::bright_enough_to_spawn(pos, world)
+            }
+            // PatrollingMonster.checkPatrollingMonsterSpawnRules.
+            "minecraft:pillager" => {
+                world.block_light(pos) <= PATROLLING_BLOCK_LIGHT_MAX && any_light_monster_rules()
+            }
+            // Silverfish/Endermite.checkSilverfishSpawnRules: any-light monster
+            // rules with no player inside five blocks.
+            "minecraft:silverfish" | "minecraft:endermite" => {
+                any_light_monster_rules()
+                    && !player_within(pos, players, PLAYER_EXCLUSION_DISTANCE)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// `SpawnPlacements` placement type for a spawner-table kind. Water tables need
+/// a water cell; the guardian registrations name `IN_WATER` explicitly
+/// (`buk.<clinit>` rows 5 and 62); everything else that reaches the generic
+/// attempt is `ON_GROUND`, including the bat.
+pub(crate) fn table_placement(kind: &str, table_category: MobCategory) -> SpawnPlacementType {
+    match table_category {
+        MobCategory::Axolotls
+        | MobCategory::UndergroundWaterCreature
+        | MobCategory::WaterCreature
+        | MobCategory::WaterAmbient => SpawnPlacementType::InWater,
+        _ => match kind {
+            "minecraft:guardian" | "minecraft:elder_guardian" => SpawnPlacementType::InWater,
+            // `buk.<clinit>` registers `FOX` (row 1091) and `PANDA` (row 1125)
+            // against `NO_RESTRICTIONS` so snow/non-full `#*_spawnable_on`
+            // surfaces are not rejected by `ON_GROUND`'s sturdy-face test.
+            "minecraft:fox" | "minecraft:panda" => SpawnPlacementType::NoRestrictions,
+            _ => SpawnPlacementType::OnGround,
+        },
+    }
+}
+
+/// `SpawnPlacementTypes.<type>.isSpawnPositionOk` for one spawner-table kind:
+/// the site test the live generic attempt runs on the candidate cell.
+pub(crate) fn table_placement_allows(
+    kind: &str,
+    table_category: MobCategory,
+    site: SpawnPlacementContext,
+) -> bool {
+    table_placement(kind, table_category).allows(site)
+}
+
+/// `Level.getNearestPlayer(x+.5, y+.5, z+.5, distance, true) != null`: a player
+/// origin inside the axis-aligned box of half-size `distance` around the cell.
+fn player_within(pos: NaturalSpawnPos, players: &[[f64; 3]], distance: f64) -> bool {
+    let (cx, cy, cz) = (
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    );
+    players.iter().any(|&[px, py, pz]| {
+        (px - cx).abs() <= distance
+            && (py - cy).abs() <= distance
+            && (pz - cz).abs() <= distance
+    })
 }
 
 /// The spawn-probe vocabulary the chunk-spawn fixtures implement: the selected
@@ -1248,6 +1451,13 @@ impl OverworldSpawnQueries for LiveNaturalSpawnQueries<'_> {
             self.reg.fluid_name(self.state(pos)),
             "minecraft:water" | "minecraft:flowing_water"
         )
+    }
+
+    fn can_see_sky_from_below_water(&self, pos: NaturalSpawnPos) -> bool {
+        // `Level.canSeeSkyFromBelowWater`: full sky light, or the water column
+        // whose surface height reaches the cell.
+        self.sky_light(pos) >= 15
+            || (self.fluid_is_water(pos) && world_surface_dim(self.dim, pos.x, pos.z) <= pos.y)
     }
 
     fn is_valid_spawn(&self, pos: NaturalSpawnPos) -> bool {
@@ -2095,12 +2305,14 @@ pub(crate) fn spawn_natural_category_scratch(
                 }
                 let Some(mob_kind) = OverworldSpawnMob::from_id(&entry.kind) else {
                     // Biome tables can name mobs outside the Overworld enum
-                    // (custom dimensions especially): placement follows the
-                    // table category and the shared brightness/support rules.
+                    // (custom dimensions especially): the kind's own
+                    // `SpawnPlacements` row picks the placement and predicate,
+                    // and an unregistered kind falls back to the table
+                    // category.
                     if generic_spawn_attempt(
                         clients, dim, reg, &mut light_cache, category, pos,
                         cap_category, &mut caps, &mut costs, &entry.kind, chunk,
-                        nearby_players(&chunk_players, chunk),
+                        nearby_players(&chunk_players, chunk), &players,
                     ) {
                         spawned_total += 1;
                         chunk_spawned += 1;
@@ -2157,10 +2369,12 @@ fn nearby_players(
 }
 
 /// Placement + per-type rules for a spawner-table kind `OverworldSpawnMob`
-/// does not model: the site check follows the table category (water tables
-/// need water, the rest need ground support and two clear cells) and the
-/// brightness gate mirrors `Monster.checkMonsterSpawnRules` /
-/// `Animal.checkAnimalSpawnRules` for everything else.
+/// does not model. The site check uses the kind's own `SpawnPlacements`
+/// registration ([`table_placement`]) and the predicate uses
+/// [`OverworldSpawnRules::table_rules`], so an animal's `#*_spawnable_on` tag and
+/// a guardian's water cells are enforced here; a kind with no registration
+/// keeps the category fallback that mirrors `Monster.checkMonsterSpawnRules` /
+/// `Animal.checkAnimalSpawnRules`.
 #[expect(clippy::too_many_arguments, reason = "the pass state stays explicit")]
 fn generic_spawn_attempt<'a, F, B>(
     clients: &[Arc<Client>],
@@ -2175,6 +2389,7 @@ fn generic_spawn_attempt<'a, F, B>(
     kind: &'a str,
     chunk: (i32, i32),
     nearby: &[u64],
+    players: &[[f64; 3]],
 ) -> bool
 where
     F: FnMut(NaturalSpawnPos, (i32, i32)) -> Option<B>,
@@ -2198,15 +2413,10 @@ where
         above_redstone_conductor: reg.is_redstone_conductor(block_at_dim(dim, x, y + 1, z)),
         ..SpawnPlacementContext::default()
     };
-    let placement = match table_category {
-        MobCategory::Axolotls
-        | MobCategory::UndergroundWaterCreature
-        | MobCategory::WaterCreature
-        | MobCategory::WaterAmbient => SpawnPlacementType::InWater,
-        MobCategory::Ambient if kind == "minecraft:bat" => SpawnPlacementType::NoRestrictions,
-        _ => SpawnPlacementType::OnGround,
-    };
-    if !placement.allows(site) {
+    if !table_placement_allows(kind, table_category, site)
+        || (table_placement(kind, table_category) == SpawnPlacementType::NoRestrictions
+            && !(site.clear_here && site.clear_above))
+    {
         return false;
     }
     if !caps.can_spawn_for_type(pos, None) || !costs.can_spawn(kind, pos, chunk) {
@@ -2215,24 +2425,30 @@ where
     let sources = light_cache
         .entry(chunk)
         .or_insert_with(|| natural_spawn_light_sources(clients, dim, chunk.0, chunk.1));
+    static RULES: OnceLock<OverworldSpawnRules> = OnceLock::new();
+    let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
     let queries = LiveNaturalSpawnQueries {
         dim,
         reg,
         sources,
     };
-    let rules_ok = match cap_category {
-        MobCategory::Monster => {
-            static RULES: OnceLock<OverworldSpawnRules> = OnceLock::new();
-            let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
-            !queries.is_peaceful()
-                && rules.dark_enough(pos, &queries, &mut WorldRngDraws)
-                && queries.is_valid_spawn(NaturalSpawnPos { y: pos.y - 1, ..pos })
-        }
-        MobCategory::Creature => {
-            OverworldSpawnRules::max_local_raw_brightness(pos, &queries) > 8
-                && queries.is_valid_spawn(NaturalSpawnPos { y: pos.y - 1, ..pos })
-        }
-        _ => true,
+    let rules_ok = match rules.table_rules(kind, pos, &queries, &mut WorldRngDraws, players) {
+        Some(allowed) => allowed,
+        // Kinds with no registration here — datapack and custom-dimension ids
+        // the vanilla 74-row table never named — keep the category shape:
+        // monsters need the darkness roll, creatures the brightness test.
+        None => match cap_category {
+            MobCategory::Monster => {
+                !queries.is_peaceful()
+                    && rules.dark_enough(pos, &queries, &mut WorldRngDraws)
+                    && queries.is_valid_spawn(NaturalSpawnPos { y: pos.y - 1, ..pos })
+            }
+            MobCategory::Creature => {
+                OverworldSpawnRules::bright_enough_to_spawn(pos, &queries)
+                    && queries.is_valid_spawn(NaturalSpawnPos { y: pos.y - 1, ..pos })
+            }
+            _ => true,
+        },
     };
     if !rules_ok {
         return false;
@@ -3892,6 +4108,9 @@ fn try_spawn_mob_group(
         biome: Option<&'static str>,
         blocks: std::collections::HashMap<(i32, i32, i32), &'static str>,
         solid: std::collections::HashSet<(i32, i32, i32)>,
+        /// Literal `(cell, tag)` membership the datapack tag expansion would
+        /// produce, so a predicate that reads the wrong tag fails the test.
+        tagged: std::collections::HashSet<((i32, i32, i32), &'static str)>,
         sky: i32,
         light: i32,
         darken: i32,
@@ -3925,8 +4144,7 @@ fn try_spawn_mob_group(
                 .unwrap_or("minecraft:air")
         }
         fn block_in_tag(&self, pos: NaturalSpawnPos, tag: &str) -> bool {
-            tag == AXOLOTLS_SPAWNABLE_ON
-                && self.block_id(pos) == "minecraft:clay"
+            self.tagged.contains(&((pos.x, pos.y, pos.z), tag))
         }
         fn fluid_is_water(&self, pos: NaturalSpawnPos) -> bool {
             matches!(
@@ -4116,7 +4334,10 @@ fn try_spawn_mob_group(
         }
         assert_eq!(
             OverworldSpawnMob::Bat.placement(),
-            (SpawnPlacementType::NoRestrictions, HeightmapKind::MotionBlockingNoLeaves)
+            (
+                SpawnPlacementType::OnGround,
+                HeightmapKind::MotionBlockingNoLeaves
+            )
         );
         // The ocelot is the lone MOTION_BLOCKING registration.
         assert_eq!(
@@ -4381,18 +4602,351 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    fn bat_placement_is_on_ground_so_mid_air_cells_reject() {
+        // `buk.<clinit>` registers BAT with ON_GROUND + MOTION_BLOCKING_NO_LEAVES
+        // (predicate `Bat.checkBatSpawnRules`). The enum row and the live
+        // generic seam must agree, or a bat spawns floating in unlit cave air.
+        assert_eq!(
+            OverworldSpawnMob::Bat.placement().0,
+            SpawnPlacementType::OnGround
+        );
+        let mid_air = SpawnPlacementContext {
+            clear_here: true,
+            clear_above: true,
+            ..SpawnPlacementContext::default()
+        };
+        // The old registration admitted this cell, which is exactly the defect:
+        // ON_GROUND must not.
+        assert!(SpawnPlacementType::NoRestrictions.allows(mid_air));
+        assert!(!table_placement_allows(
+            "minecraft:bat",
+            MobCategory::Ambient,
+            mid_air
+        ));
+        let on_a_floor = SpawnPlacementContext {
+            ground_supports_spawn: true,
+            ..mid_air
+        };
+        assert!(table_placement_allows(
+            "minecraft:bat",
+            MobCategory::Ambient,
+            on_a_floor
+        ));
+    }
+
+    #[test]
+    fn guardian_needs_water_cells_and_the_hidden_sky_roll() {
+        // `cjz.b`: Guardian.checkGuardianSpawnRules, registered IN_WATER for
+        // both GUARDIAN and ELDER_GUARDIAN.
+        for kind in ["minecraft:guardian", "minecraft:elder_guardian"] {
+            assert_eq!(
+                table_placement(kind, MobCategory::Monster),
+                SpawnPlacementType::InWater,
+                "{kind}"
+            );
+        }
+        let dry_floor = SpawnPlacementContext {
+            ground_supports_spawn: true,
+            clear_here: true,
+            clear_above: true,
+            ..SpawnPlacementContext::default()
+        };
+        assert!(!table_placement_allows(
+            "minecraft:guardian",
+            MobCategory::Monster,
+            dry_floor
+        ));
+        let in_water = SpawnPlacementContext {
+            water_here: true,
+            ..dry_floor
+        };
+        assert!(table_placement_allows(
+            "minecraft:guardian",
+            MobCategory::Monster,
+            in_water
+        ));
+
+        let p = pos(0, 40, 0);
+        let below = (0, 39, 0);
+        let mut w = dark_world();
+        w.blocks.insert((0, 40, 0), "minecraft:water");
+        w.blocks.insert(below, "minecraft:water");
+        // Under open sky the one-in-twenty roll gates the spawn.
+        w.sky = 15;
+        assert!(rules()
+            .table_rules("minecraft:guardian", p, &w, &mut TestRng::ints(&[0]), &[])
+            .unwrap());
+        assert!(!rules()
+            .table_rules("minecraft:guardian", p, &w, &mut TestRng::ints(&[1]), &[])
+            .unwrap());
+        // A cell the sky cannot reach needs no roll.
+        w.sky = 0;
+        assert!(rules()
+            .table_rules("minecraft:elder_guardian", p, &w, &mut TestRng::ints(&[1]), &[])
+            .unwrap());
+        // Both water cells are mandatory.
+        w.blocks.insert(below, "minecraft:stone");
+        assert!(!rules()
+            .table_rules("minecraft:guardian", p, &w, &mut TestRng::ints(&[0]), &[])
+            .unwrap());
+        w.blocks.insert(below, "minecraft:water");
+        w.blocks.insert((0, 40, 0), "minecraft:stone");
+        assert!(!rules()
+            .table_rules("minecraft:guardian", p, &w, &mut TestRng::ints(&[0]), &[])
+            .unwrap());
+        w.blocks.insert((0, 40, 0), "minecraft:water");
+        // Peaceful rejects after the roll, exactly as the bytecode orders it.
+        w.peaceful = true;
+        assert!(!rules()
+            .table_rules("minecraft:guardian", p, &w, &mut TestRng::ints(&[0]), &[])
+            .unwrap());
+    }
+
+    /// Every `#*_spawnable_on` animal row: the tag under the cell must be the
+    /// one vanilla bound for that entity, and `Animal.isBrightEnoughToSpawn`
+    /// (`getRawBrightness(pos, 0) > 8`) must hold in addition.
+    #[test]
+    fn animal_table_rows_require_their_spawnable_on_tag_and_brightness() {
+        let p = pos(0, 70, 0);
+        let under = (0, 69, 0);
+        for (kind, tag) in [
+            ("minecraft:armadillo", ARMADILLO_SPAWNABLE_ON),
+            ("minecraft:cat", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:chicken", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:cow", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:donkey", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:fox", FOXES_SPAWNABLE_ON),
+            ("minecraft:frog", FROGS_SPAWNABLE_ON),
+            ("minecraft:goat", GOATS_SPAWNABLE_ON),
+            ("minecraft:horse", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:llama", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:mooshroom", MOOSHROOMS_SPAWNABLE_ON),
+            ("minecraft:mule", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:parrot", PARROTS_SPAWNABLE_ON),
+            ("minecraft:pig", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:rabbit", RABBITS_SPAWNABLE_ON),
+            ("minecraft:sheep", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:skeleton_horse", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:wolf", WOLVES_SPAWNABLE_ON),
+            ("minecraft:zombie_horse", ANIMALS_SPAWNABLE_ON),
+        ] {
+            let mut w = dark_world();
+            w.light = 9;
+            w.tagged.insert((under, tag));
+            assert!(
+                rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &[])
+                    .unwrap(),
+                "{kind} on its own spawnable-on tag"
+            );
+            // Another animal tag does not admit it: the predicate reads the tag
+            // vanilla registered for that entity, not any spawnable block.
+            let decoy = if tag == ANIMALS_SPAWNABLE_ON {
+                WOLVES_SPAWNABLE_ON
+            } else {
+                ANIMALS_SPAWNABLE_ON
+            };
+            w.tagged.clear();
+            w.tagged.insert((under, decoy));
+            assert!(
+                !rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &[])
+                    .unwrap(),
+                "{kind} on the wrong spawnable-on tag"
+            );
+            // Brightness is the second half of the predicate: raw 8 is not > 8.
+            w.tagged.clear();
+            w.tagged.insert((under, tag));
+            w.light = 8;
+            assert!(
+                !rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &[])
+                    .unwrap(),
+                "{kind} at raw brightness 8"
+            );
+        }
+    }
+
+    #[test]
+    fn turtle_needs_shallow_sand_and_brightness() {
+        let mut w = dark_world();
+        w.sea = 63;
+        w.light = 9;
+        // `TurtleEggBlock.onSand` tests the cell first, then the cell below.
+        let shallow = pos(0, 66, 0); // sea + 3
+        w.tagged.insert(((0, 66, 0), SAND));
+        assert!(rules()
+            .table_rules("minecraft:turtle", shallow, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        w.tagged.clear();
+        w.tagged.insert(((0, 65, 0), SAND));
+        assert!(rules()
+            .table_rules("minecraft:turtle", shallow, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        // `y < seaLevel + 4` is the ceiling.
+        let high = pos(0, 67, 0);
+        w.tagged.clear();
+        w.tagged.insert(((0, 67, 0), SAND));
+        assert!(!rules()
+            .table_rules("minecraft:turtle", high, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        // No sand, then no brightness.
+        w.tagged.clear();
+        assert!(!rules()
+            .table_rules("minecraft:turtle", shallow, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        w.tagged.insert(((0, 66, 0), SAND));
+        w.light = 8;
+        assert!(!rules()
+            .table_rules("minecraft:turtle", shallow, &w, &mut TestRng::default(), &[])
+            .unwrap());
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn polar_bear_takes_the_alternate_block_branch_in_frozen_oceans() {
+        let p = pos(0, 70, 0);
+        let under = (0, 69, 0);
+        let mut w = dark_world();
+        w.light = 9;
+        w.biome = Some("minecraft:frozen_ocean");
+        w.tagged.insert((under, POLAR_BEARS_SPAWNABLE_ON_ALTERNATE));
+        assert!(rules()
+            .table_rules("minecraft:polar_bear", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        // The alternate branch ignores the plain animal tag.
+        w.tagged.clear();
+        w.tagged.insert((under, ANIMALS_SPAWNABLE_ON));
+        assert!(!rules()
+            .table_rules("minecraft:polar_bear", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        // Everywhere else the plain animal rule applies.
+        w.biome = Some("minecraft:plains");
+        assert!(rules()
+            .table_rules("minecraft:polar_bear", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        w.biome = Some("minecraft:frozen_ocean");
+        w.tagged.clear();
+        w.tagged.insert((under, POLAR_BEARS_SPAWNABLE_ON_ALTERNATE));
+        w.light = 8;
+        assert!(!rules()
+            .table_rules("minecraft:polar_bear", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+    }
+
+    #[test]
+    fn patrolling_pillager_caps_block_light_without_a_darkness_roll() {
+        let p = pos(0, 70, 0);
+        let mut w = dark_world();
+        support_below(&mut w, p);
+        w.light = PATROLLING_BLOCK_LIGHT_MAX;
+        assert!(rules()
+            .table_rules("minecraft:pillager", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        w.light = PATROLLING_BLOCK_LIGHT_MAX + 1;
+        assert!(!rules()
+            .table_rules("minecraft:pillager", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        // Any-light monster rules: full sky light is fine, unlike a monster.
+        w.light = 0;
+        w.sky = 15;
+        assert!(rules()
+            .table_rules("minecraft:pillager", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+        w.peaceful = true;
+        assert!(!rules()
+            .table_rules("minecraft:pillager", p, &w, &mut TestRng::default(), &[])
+            .unwrap());
+    }
+
+    #[test]
+    fn silverfish_and_endermite_exclude_a_player_within_five_blocks() {
+        let p = pos(0, 70, 0);
+        let mut w = dark_world();
+        support_below(&mut w, p);
+        w.sky = 15; // any-light: darkness is not part of the rule
+        for kind in ["minecraft:silverfish", "minecraft:endermite"] {
+            assert!(
+                rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &[])
+                    .unwrap(),
+                "{kind} with no player nearby"
+            );
+            // The cell centre is (0.5, 70.5, 0.5); the exclusion is a box of
+            // half-size five around it.
+            let next_to_it = [[0.5, 70.5, 4.5]];
+            assert!(
+                !rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &next_to_it)
+                    .unwrap(),
+                "{kind} next to a player"
+            );
+            let six_blocks_away = [[0.5, 70.5, 6.5]];
+            assert!(
+                rules()
+                    .table_rules(kind, p, &w, &mut TestRng::default(), &six_blocks_away)
+                    .unwrap(),
+                "{kind} with the player six blocks away"
+            );
+        }
+    }
+
+    #[test]
+    fn unregistered_table_kinds_keep_the_category_fallback() {
+        // Vanilla's 74 registrations never name the camel or the sniffer, so the
+        // generic attempt has no per-type predicate to run and must say so
+        // instead of inventing an animal tag binding for them.
+        for kind in ["minecraft:camel", "minecraft:sniffer"] {
+            let w = dark_world();
+            assert!(
+                rules()
+                    .table_rules(kind, pos(0, 70, 0), &w, &mut TestRng::default(), &[])
+                    .is_none(),
+                "{kind}"
+            );
+        }
+    }
+
+    /// The tag ids the predicates bind must be real tags in the pinned datapack,
+    /// listing the block the 1.21.1 registration depends on.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn spawnable_on_tag_ids_exist_in_the_pinned_datapack() {
+        for (tag, member) in [
+            (ANIMALS_SPAWNABLE_ON, "minecraft:grass_block"),
+            (ARMADILLO_SPAWNABLE_ON, "minecraft:red_sand"),
+            (AXOLOTLS_SPAWNABLE_ON, "minecraft:clay"),
+            (FOXES_SPAWNABLE_ON, "minecraft:snow"),
+            (FROGS_SPAWNABLE_ON, "minecraft:mud"),
+            (GOATS_SPAWNABLE_ON, "minecraft:stone"),
+            (MOOSHROOMS_SPAWNABLE_ON, "minecraft:mycelium"),
+            (PARROTS_SPAWNABLE_ON, "minecraft:air"),
+            (POLAR_BEARS_SPAWNABLE_ON_ALTERNATE, "minecraft:ice"),
+            (RABBITS_SPAWNABLE_ON, "minecraft:sand"),
+            (SAND, "minecraft:red_sand"),
+            (WOLVES_SPAWNABLE_ON, "minecraft:podzol"),
+        ] {
+            assert!(
+                pinned_tag_contains("tags/block", tag, member),
+                "{tag} must list {member}"
+            );
+        }
+    }
+
+    #[test]
     fn axolotl_needs_the_spawnable_block_below() {
         let p = pos(0, 40, 0);
         let mut w = dark_world();
         w.blocks.insert((0, 40, 0), "minecraft:water");
         w.blocks.insert((0, 39, 0), "minecraft:clay");
+        w.tagged.insert(((0, 39, 0), AXOLOTLS_SPAWNABLE_ON));
         assert!(rules().allows(
             OverworldSpawnMob::Axolotl,
             p,
             &w,
             &mut TestRng::default()
         ));
-        w.blocks.insert((0, 39, 0), "minecraft:dirt");
+        w.tagged.clear();
         assert!(!rules().allows(
             OverworldSpawnMob::Axolotl,
             p,

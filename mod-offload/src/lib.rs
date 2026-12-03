@@ -15,6 +15,7 @@ pub mod logistics_graph;
 pub mod kernel_router;
 pub mod me_network;
 pub mod party_storage;
+pub mod portal_link;
 pub mod recipe_processor;
 pub mod region_scheduler;
 pub mod sleeping_transport;

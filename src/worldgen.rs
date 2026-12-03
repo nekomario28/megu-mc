@@ -10475,6 +10475,19 @@ impl Gen {
     /// the placement loop. `floor` is vanilla's lowest visited `y`; a chunk-backed column
     /// is the whole level, while this port bounds it to the window the scan classified.
     ///
+    /// The bound is the *first* parameter, and `buildSurface` passes it the scan context's
+    /// `b()` rather than the level's `getMinGenY`:
+    ///
+    /// ```text
+    /// dzp$g.b():  200: ayo.a(DDDDDD)D   // Mth.lerp2(fx, fz, the four heights)
+    ///             203: ayo.a(D)I        // Mth.floor
+    ///             211-218: iload 5 + Field t (runDepth) - 8
+    /// ```
+    ///
+    /// i.e. `Mth.floor(lerp2(...)) + runDepth - 8`, which is what this port files as
+    /// `est_min` and passes as `lo`. The loop therefore stops at the surface estimate,
+    /// not at `min_y`, and both the writes and the `noiseRandom` draws are bounded by it.
+    ///
     /// The loop raises the column in place: `snow_block` above `sea + 18` for at most
     /// `2 + nextInt(4)` cells, `packed_ice` everywhere else the column is air under the
     /// roof or water between the floor and sea level. Both arms draw from `ic.rand`
@@ -12762,6 +12775,29 @@ impl Gen {
         common.is_some()
     }
 
+    /// The highest `y` either column extension wrote in this chunk, or `i32::MIN` when this
+    /// preset carries neither.
+    ///
+    /// `frozenOceanExtension` and `erodedBadlandsExtension` are the only writers that put a
+    /// block *above* the column's density top: the iceberg's `start` (up to `sea + e^2 * 1.2`)
+    /// and the badlands roof pillar. `ChunkCols`' `ext_range` carries that reach per column,
+    /// so a section can ask whether an extension can put anything in it at all.
+    fn max_extension_top(&mut self, cc: &ChunkCols) -> i32 {
+        let e = self.ext;
+        if e.eroded_badlands.is_none() && e.frozen_ocean.is_none() && e.deep_frozen_ocean.is_none()
+        {
+            // No gate can fire, so `ext_range` stays at its `(i16::MAX, i16::MIN)` sentinel
+            // and the surface scan does not have to be built to answer.
+            return i32::MIN;
+        }
+        cc.surface_mats(self)
+            .ext_range
+            .iter()
+            .map(|&(_, high)| i32::from(high))
+            .max()
+            .unwrap_or(i32::MIN)
+    }
+
     /// Base (feature-free) rows for one section: the terrain half of `block_state_at`,
     /// with the columns already fetched.
     fn base_section_rows(
@@ -12789,7 +12825,16 @@ impl Gen {
                 .copied()
                 .max()
                 .unwrap_or((self.min_y - 1) as i16) as i32;
-            if sy > max_surf && self.aq_section_all_air(cx, sy, cz) {
+            // The shortcut is a claim about the *aquifer*, not about the column: vanilla's
+            // `buildSurface` writes into the finished chunk after the fill, so a section
+            // wholly above `max_surf` can still hold the extensions' ice or roof pillar.
+            // Native seed 0 chunk (-178,175) is exactly that shape -- solid top 50, iceberg
+            // `packed_ice` to y 98 -- so the reach of the two extensions has to be part of
+            // the gate.
+            if sy > max_surf
+                && sy > self.max_extension_top(cc)
+                && self.aq_section_all_air(cx, sy, cz)
+            {
                 self.aq_sched = false;
                 m3_elapsed(M3_FILL_NS, M3_FILL_N, t0);
                 return Vec::new();
@@ -20729,6 +20774,70 @@ mod wg_tests {
         assert!(
             run(0.0).is_empty(),
             "bottom 0.0 must suppress the water arm entirely"
+        );
+    }
+
+    /// `frozenOceanExtension` writes into the *finished* column, so its ice stands above the
+    /// density top: native seed 0 chunk (-178,175) carries `packed_ice` from y 63 up to 98
+    /// over a solid top of 50 (`/data/m2/targeted/native/seed0`). Every section wholly above
+    /// that top is therefore a section whose aquifer answers air and whose columns are all
+    /// below `surf`, and the empty-section shortcut used to answer air for the whole section:
+    /// the extension still ran and still drew its `noiseRandom`, so the shape below sea level
+    /// stayed right while every cell it placed above it was dropped.
+    ///
+    /// The shortcut has to be gated on the extension reach, and the fill has to agree
+    /// cell-for-cell with the one-cell rule, which never had the shortcut.
+    #[test]
+    fn frozen_ocean_iceberg_fills_sections_above_the_density_top() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let _guard = lock_gen();
+        let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
+        let packed_ice = g.ext.packed_ice.expect("packed_ice state");
+        let snow_block = g.ext.snow_block.expect("snow_block state");
+        let (cx, cz) = (-178, 175);
+        let cc = g.cols(cx, cz).expect("columns");
+        let max_surf = cc.surf.iter().copied().map(i32::from).max().unwrap();
+        assert!(
+            max_surf < 64,
+            "the fixture chunk has its solid top at {max_surf}; the sections below must be \
+             wholly above it"
+        );
+
+        // The two sections the shortcut skipped for this chunk, i.e. the ones that hold the
+        // iceberg's snow cap and the top of its body.
+        let first = (max_surf / 16 + 1) * 16;
+        let mut above = 0usize;
+        let mut compared = 0usize;
+        for sy in [first, first + 16] {
+            let mut arr = Box::new([0u32; 4096]);
+            g.base_section_rows(&cc, cx, sy, cz, &mut arr);
+            for ly in 0..16i32 {
+                let y = sy + ly;
+                for lz in 0..16i32 {
+                    for lx in 0..16i32 {
+                        let i = ((ly << 8) | (lz << 4) | lx) as usize;
+                        let x = cx * 16 + lx;
+                        let z = cz * 16 + lz;
+                        let (want, _) = g.terrain_cell_marked(&cc, x, y, z);
+                        assert_eq!(
+                            arr[i], want,
+                            "section sy={sy} cell ({x}, {y}, {z}): the section fill lost the \
+                             extension's write"
+                        );
+                        if arr[i] == packed_ice || arr[i] == snow_block {
+                            above += 1;
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 8192, "both sections must be inside the level");
+        assert!(
+            above > 0,
+            "no iceberg cell above the density top: the empty-section shortcut answered air \
+             for sections the extension fills"
         );
     }
 

@@ -17,11 +17,25 @@
 //!   cross-worker stealing plus a global injection queue, so there is no
 //!   single-mutex bottleneck. Workers spin at most 64 `spin_loop`s then
 //!   park on a `Condvar` (0% idle CPU) and are always joined on drop.
+//! * [`global_handle`] / [`shutdown_global_pool`] — the process-wide pool
+//!   for subsystems that want one resident pool per process. It is a
+//!   `Mutex<Option<MeguTaskPool>>`, not a `OnceLock`: a never-dropped static
+//!   has no owner left to join its workers, which is exactly how `megu-tp-*`
+//!   threads used to outlive the code that created them. Shutdown here is
+//!   explicit, idempotent, and observable through [`process_live_workers`].
 //! * [`TaskPoolHandle::scope_blocking`] and
 //!   [`TaskPoolHandle::par_for_each`] — scoped, stack-borrowing parallel
 //!   execution on the resident workers with caller help-stealing: even a
 //!   one-thread pool or a `(1, 1)` two-core topology cannot deadlock, and
 //!   dispatch avoids `std::thread::scope`-style OS thread spawn/join cost.
+//!
+//! Lifecycle is owned in one place: [`MeguTaskPool::shutdown`] — which
+//! `Drop` always runs — publishes the shutdown flag under every queue lock
+//! (so a racing submission either lands where the post-join drain finds it,
+//! or observes the flag and runs inline), wakes and joins every worker, then
+//! executes whatever was still queued. A pool drop is therefore
+//! deterministic: no hang on parked workers, no silently dropped job, and no
+//! worker thread outliving the pool.
 //!
 //! Everything is pure `std`, clock-free and panic-safe. The only `unsafe`
 //! in the module is the scoped-job lifetime erasure in [`Scope::spawn`]
@@ -53,6 +67,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Worker threads currently inside `worker_main` across every pool in this
+/// process. A pool that is dropped must return the count to its
+/// pre-creation value, so a lifecycle leak becomes a failing assertion
+/// instead of an invisible `megu-tp-*` thread nobody owns.
+static PROCESS_LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live task-pool worker threads in this process, across every pool that
+/// still exists.
+///
+/// [`MeguTaskPool::shutdown`] joins its workers and
+/// [`shutdown_global_pool`] does the same for the process-wide pool, so this
+/// returns to the value observed before those pools were created. Tests pin
+/// "no pool outlives its scope" on exactly that.
+pub fn process_live_workers() -> usize {
+    PROCESS_LIVE_WORKERS.load(Ordering::SeqCst)
+}
+
+/// Queue `job` unless the pool already began shutting down, in which case it
+/// is handed back to the caller to run inline.
+///
+/// Taking the queue lock *before* the shutdown flag is read is what makes
+/// shutdown lossless: [`MeguTaskPool::shutdown`] stores the flag under the
+/// same lock, so a submission either pushed before that store (and the
+/// post-join drain of [`PoolCore::drain_remaining`] finds it) or observes
+/// the flag here and runs on the submitting thread.
+fn enqueue_guarded(queue: &Mutex<VecDeque<Job>>, shutdown: &AtomicBool, job: Job) -> Option<Job> {
+    let mut queued = lock(queue);
+    if shutdown.load(Ordering::Acquire) {
+        return Some(job);
+    }
+    queued.push_back(job);
+    None
 }
 
 /// Scheduling lane a task is routed to.
@@ -252,10 +300,22 @@ impl PoolCore {
         }
     }
 
-    /// External fire-and-forget submission: lands on the global injector.
+    /// External fire-and-forget submission. Normally this lands on the
+    /// lane's global injector, but a lane with no resident workers — or a
+    /// pool that already began shutting down — has nothing that could ever
+    /// pick the job up, so it runs here, on the submitting thread, exactly
+    /// once instead of queueing work that would silently never happen.
     fn submit_external(&self, lane: TaskLane, job: Job) {
-        lock(&self.lane(lane).injector).push_back(job);
-        self.notify(lane);
+        let pool = self.lane(lane);
+        let refused = if pool.workers.is_empty() {
+            Some(job)
+        } else {
+            enqueue_guarded(&pool.injector, &self.shutdown, job)
+        };
+        match refused {
+            Some(job) => self.execute(job, true),
+            None => self.notify(lane),
+        }
     }
 
     /// Scoped submission: when the caller is one of this pool's workers on
@@ -263,17 +323,24 @@ impl PoolCore {
     /// for nested fan-out, stealable by peers); otherwise to the injector.
     /// A lane configured with zero workers always falls back to the
     /// injector so a blocked scope owner can still help-execute it.
+    ///
+    /// Once the pool is shutting down no worker will ever steal from those
+    /// queues again, so the job runs here instead: a scope owner waiting on
+    /// its latch must never block on work nothing can execute.
     fn submit_scoped(&self, lane: TaskLane, job: Job) {
         let pool = self.lane(lane);
         let target =
             WORKER_HOME.with(|home| home.get().filter(|h| h.pool == self.id() && h.lane == lane));
-        match target {
+        let refused = match target {
             Some(home) if home.index < pool.workers.len() => {
-                lock(&pool.workers[home.index].queue).push_back(job);
+                enqueue_guarded(&pool.workers[home.index].queue, &self.shutdown, job)
             }
-            _ => lock(&pool.injector).push_back(job),
+            _ => enqueue_guarded(&pool.injector, &self.shutdown, job),
+        };
+        match refused {
+            Some(job) => self.execute(job, true),
+            None => self.notify(lane),
         }
-        self.notify(lane);
     }
 
     /// Index of the calling thread's deque when it is a worker of this
@@ -352,6 +419,40 @@ impl PoolCore {
         false
     }
 
+    /// Execute every job still queued in either lane on the calling thread.
+    ///
+    /// [`MeguTaskPool::shutdown`] runs this after the workers joined. Workers
+    /// drain before they exit, so what is left here is a submission that
+    /// raced the shutdown flag into a queue no worker will scan again;
+    /// running it is what keeps "submitted exactly once" true across a drop
+    /// instead of turning the job into silent loss. Jobs submitted *by* these
+    /// jobs see the flag and run inline, so the loop terminates.
+    fn drain_remaining(&self) {
+        for lane in [TaskLane::Interactive, TaskLane::Background] {
+            while let Some(job) = self.next_queued(lane) {
+                self.execute(job, true);
+            }
+        }
+    }
+
+    /// Next queued job of `lane` in drain order: injector head, then every
+    /// worker deque. Each pop is bound to a local so its guard drops before
+    /// the next lock is taken and before [`PoolCore::execute`] runs.
+    fn next_queued(&self, lane: TaskLane) -> Option<Job> {
+        let pool = self.lane(lane);
+        let injected = lock(&pool.injector).pop_front();
+        if injected.is_some() {
+            return injected;
+        }
+        for worker in &pool.workers {
+            let queued = lock(&worker.queue).pop_front();
+            if queued.is_some() {
+                return queued;
+            }
+        }
+        None
+    }
+
     /// Block until `latch.remaining` reaches zero, help-stealing whenever
     /// there is queued work and parking on the lane condvar otherwise.
     ///
@@ -396,6 +497,7 @@ thread_local! {
 
 fn worker_main(core: Arc<PoolCore>, lane: TaskLane, index: usize) {
     core.live_workers.fetch_add(1, Ordering::SeqCst);
+    PROCESS_LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
     WORKER_HOME.with(|home| {
         home.set(Some(WorkerHome {
             pool: core.id(),
@@ -445,6 +547,7 @@ fn worker_main(core: Arc<PoolCore>, lane: TaskLane, index: usize) {
     }
     WORKER_HOME.with(|home| home.set(None));
     core.live_workers.fetch_sub(1, Ordering::SeqCst);
+    PROCESS_LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Scoped-spawn facade handed to the closure passed to
@@ -508,7 +611,12 @@ pub struct TaskPoolHandle {
 }
 
 impl TaskPoolHandle {
-    /// Queue a fire-and-forget job on `lane`'s global injection queue.
+    /// Queue a fire-and-forget job for `lane`'s workers.
+    ///
+    /// The job always runs exactly once: normally on a resident worker, but
+    /// on the calling thread when the lane has no resident worker or the pool
+    /// already began shutting down, so a handle that outlives its pool loses
+    /// nothing.
     pub fn spawn<F>(&self, lane: TaskLane, f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -618,18 +726,24 @@ impl TaskPoolHandle {
     }
 }
 
-/// Resident dual-lane work-stealing thread pool. Dropping it sets the
-/// shutdown flag, wakes every parked worker, lets each drain its lane, and
-/// joins every handle — zero leaked threads.
+/// Resident dual-lane work-stealing thread pool.
+///
+/// [`MeguTaskPool::shutdown`] — and therefore `Drop` — sets the shutdown
+/// flag, wakes every parked worker, lets each drain its lane, joins every
+/// handle, then runs whatever was still queued: zero leaked threads and no
+/// silently dropped submission.
 pub struct MeguTaskPool {
     handle: TaskPoolHandle,
     handles: Vec<JoinHandle<()>>,
+    closed: bool,
 }
 
 impl MeguTaskPool {
     /// Spawn the resident workers described by `cfg`. A lane may be
-    /// configured with zero workers (its jobs then run via scope
-    /// help-stealing only); a `(0, 0)` config is promoted to `(1, 1)`.
+    /// configured with zero workers (its scoped jobs then run through the
+    /// scope owner's help-stealing and its fire-and-forget `spawn` jobs run
+    /// inline on the submitting thread, because no worker could ever pick
+    /// them up); a `(0, 0)` config is promoted to `(1, 1)`.
     pub fn new(cfg: PoolTopologyConfig) -> Self {
         let (interactive, background) = if cfg.interactive_threads + cfg.background_threads == 0 {
             (1, 1)
@@ -646,26 +760,31 @@ impl MeguTaskPool {
             tasks_stolen: AtomicUsize::new(0),
             live_workers: Arc::new(AtomicUsize::new(0)),
         });
-        let mut handles = Vec::with_capacity(interactive + background);
-        let mut spawn_workers = |lane: TaskLane, count: usize| {
-            for index in 0..count {
-                let core = Arc::clone(&core);
-                let name = match lane {
-                    TaskLane::Interactive => format!("megu-tp-i{index}"),
-                    TaskLane::Background => format!("megu-tp-b{index}"),
-                };
-                let handle = thread::Builder::new()
-                    .name(name)
-                    .spawn(move || worker_main(core, lane, index))
-                    .expect("failed to spawn task pool worker");
-                handles.push(handle);
-            }
-        };
-        spawn_workers(TaskLane::Interactive, interactive);
-        spawn_workers(TaskLane::Background, background);
-        Self {
+        // Spawn through a finished `Self` so a mid-way spawn failure unwinds
+        // through `Drop` and still shuts down the workers that did start,
+        // instead of leaving them detached with no owner.
+        let mut pool = Self {
             handle: TaskPoolHandle { core },
-            handles,
+            handles: Vec::with_capacity(interactive + background),
+            closed: false,
+        };
+        pool.spawn_workers(TaskLane::Interactive, interactive);
+        pool.spawn_workers(TaskLane::Background, background);
+        pool
+    }
+
+    fn spawn_workers(&mut self, lane: TaskLane, count: usize) {
+        for index in 0..count {
+            let core = Arc::clone(&self.handle.core);
+            let name = match lane {
+                TaskLane::Interactive => format!("megu-tp-i{index}"),
+                TaskLane::Background => format!("megu-tp-b{index}"),
+            };
+            let handle = thread::Builder::new()
+                .name(name)
+                .spawn(move || worker_main(core, lane, index))
+                .expect("failed to spawn task pool worker");
+            self.handles.push(handle);
         }
     }
 
@@ -681,7 +800,9 @@ impl MeguTaskPool {
         self.handle.clone()
     }
 
-    /// Queue a fire-and-forget job on `lane`'s global injection queue.
+    /// Queue a fire-and-forget job for `lane`'s workers. A lane with no
+    /// resident worker, or a pool that already began shutting down, runs `f`
+    /// on the calling thread instead — see [`TaskPoolHandle::spawn`].
     pub fn spawn<F>(&self, lane: TaskLane, f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -737,14 +858,304 @@ impl MeguTaskPool {
     pub fn live_worker_counter(&self) -> Arc<AtomicUsize> {
         self.handle.live_worker_counter()
     }
+
+    /// Deterministic, idempotent shutdown: publish the shutdown flag, wake
+    /// every parked worker, join every worker handle, then execute whatever
+    /// was still queued.
+    ///
+    /// `Drop` always calls it, so dropping a pool is a full shutdown; calling
+    /// it earlier only makes the join explicit. A second call is a no-op.
+    /// Jobs submitted through a [`TaskPoolHandle`] afterwards still run —
+    /// inline on the submitting thread — so a handle that outlives its pool
+    /// loses nothing and can never park waiting for a worker that is gone.
+    pub fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let core = Arc::clone(&self.handle.core);
+        // Publish the flag under *every* queue lock — each lane's injector and
+        // every worker deque — because a submission pushes while holding one
+        // of them. A submission is therefore either pushed before this
+        // acquisition (and the post-join `drain_remaining` finds it) or
+        // acquires that lock afterwards, which synchronizes with the store
+        // here, so it observes the flag and runs the job on its own thread.
+        // The guards are taken one at a time and dropped immediately.
+        for lane in [TaskLane::Interactive, TaskLane::Background] {
+            let pool = core.lane(lane);
+            {
+                let _published = lock(&pool.injector);
+                core.shutdown.store(true, Ordering::Release);
+            }
+            for worker in &pool.workers {
+                let _published = lock(&worker.queue);
+                core.shutdown.store(true, Ordering::Release);
+            }
+        }
+        core.notify_all_lanes();
+        let current = thread::current().id();
+        for handle in self.handles.drain(..) {
+            // A worker can shut its own pool down — the process-wide pool is
+            // the realistic case, since `shutdown_global_pool` may be called
+            // from inside a job. Joining the calling thread would deadlock
+            // on itself, so that one handle is detached.
+            if handle.thread().id() == current {
+                continue;
+            }
+            let _ = handle.join();
+        }
+        core.drain_remaining();
+    }
 }
 
 impl Drop for MeguTaskPool {
     fn drop(&mut self) {
-        self.handle.core.shutdown.store(true, Ordering::Release);
-        self.handle.core.notify_all_lanes();
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        self.shutdown();
+    }
+}
+
+/// Process-wide pool slot.
+///
+/// Deliberately a `Mutex<Option<MeguTaskPool>>` and not a
+/// `OnceLock<MeguTaskPool>`: a `OnceLock` is never dropped, so nothing in the
+/// process owns the worker threads it started and nothing can join them —
+/// that is exactly how `megu-tp-*` threads ended up outliving the code that
+/// created them. Here the pool has an owner that can be shut down
+/// ([`shutdown_global_pool`]) and that then leaves the slot empty for a later
+/// [`global_handle`].
+static GLOBAL_POOL: Mutex<Option<MeguTaskPool>> = Mutex::new(None);
+
+/// Handle to the process-wide resident pool, creating it on first use.
+///
+/// Subsystems that want "one resident pool for the process" should hold the
+/// returned [`TaskPoolHandle`] instead of owning a `OnceLock<MeguTaskPool>`:
+/// the handle is cheap to clone, usable from `'static` jobs, and does not
+/// force the workers to outlive everything that can still call shutdown.
+pub fn global_handle() -> TaskPoolHandle {
+    // The slot lock is held only while the pool is created (or looked up).
+    // Workers never take it, so a job that asks for `global_handle` blocks
+    // for at most the creation of the pool it is about to use.
+    let mut slot = lock(&GLOBAL_POOL);
+    slot.get_or_insert_with(MeguTaskPool::for_host).handle()
+}
+
+/// Shut the process-wide pool down and join its workers. Idempotent: returns
+/// whether a pool was running.
+///
+/// A later [`global_handle`] starts a fresh pool, so this releases the threads
+/// now rather than latching the process into "no pool". The pool is taken out
+/// of the slot before it is dropped, so the join happens outside the slot
+/// lock and a job that shuts the pool down from inside a worker cannot
+/// deadlock it.
+pub fn shutdown_global_pool() -> bool {
+    let Some(pool) = lock(&GLOBAL_POOL).take() else {
+        return false;
+    };
+    drop(pool);
+    true
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    //! Lifecycle regressions: a pool joins every worker it started, a
+    //! shut-down pool still runs submitted work instead of losing it or
+    //! parking a scope owner forever, and the process-wide pool can be closed
+    //! and re-opened without leaking `megu-tp-*` threads.
+
+    use super::*;
+
+    /// Serializes this module's process-wide assertions: every test here
+    /// reads [`process_live_workers`], which counts pools owned by any test
+    /// in this binary.
+    static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Poison-tolerant, so a panicking test cannot cascade-fail its
+    /// neighbours with misleading errors.
+    fn serialize() -> MutexGuard<'static, ()> {
+        lock(&LIFECYCLE_LOCK)
+    }
+
+    /// Bounded wait: yields the CPU until `condition` holds, `false` after a
+    /// generous budget so a lifecycle bug fails the test instead of hanging
+    /// the suite.
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        for _ in 0..4_000_000u32 {
+            if condition() {
+                return true;
+            }
+            thread::yield_now();
         }
+        condition()
+    }
+
+    fn bump(counter: &Arc<AtomicUsize>) -> impl FnOnce() + Send + 'static {
+        let counter = Arc::clone(counter);
+        move || {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Shuts the process-wide pool down even when the test body panics, so a
+    /// failing run cannot leave `megu-tp-*` threads running for the rest of
+    /// the binary.
+    struct GlobalPoolGuard;
+
+    impl Drop for GlobalPoolGuard {
+        fn drop(&mut self) {
+            shutdown_global_pool();
+        }
+    }
+
+    #[test]
+    fn pool_drop_joins_every_worker_after_both_lanes_run() {
+        let _serialized = serialize();
+        let baseline = process_live_workers();
+
+        let pool = MeguTaskPool::new(PoolTopologyConfig::new(2, 2));
+        let live = pool.live_worker_counter();
+        assert!(
+            wait_until(|| live.load(Ordering::SeqCst) == 4),
+            "pool workers failed to start",
+        );
+
+        // Fire-and-forget work on both lanes, then scoped work on both lanes:
+        // the drop below has to join workers that ran, parked, and helped.
+        let interactive = Arc::new(AtomicUsize::new(0));
+        let background = Arc::new(AtomicUsize::new(0));
+        for _ in 0..8 {
+            pool.spawn(TaskLane::Interactive, bump(&interactive));
+            pool.spawn(TaskLane::Background, bump(&background));
+        }
+        let scoped = Arc::new(AtomicUsize::new(0));
+        for lane in [TaskLane::Interactive, TaskLane::Background] {
+            let scoped = Arc::clone(&scoped);
+            pool.scope_blocking(lane, move |scope| {
+                for _ in 0..4 {
+                    scope.spawn(bump(&scoped));
+                }
+            });
+        }
+        assert!(
+            wait_until(|| interactive.load(Ordering::Acquire) == 8),
+            "interactive lane did not run its jobs",
+        );
+        assert!(
+            wait_until(|| background.load(Ordering::Acquire) == 8),
+            "background lane did not run its jobs",
+        );
+        assert_eq!(
+            scoped.load(Ordering::Acquire),
+            8,
+            "scoped jobs did not all run",
+        );
+
+        drop(pool);
+        assert!(
+            wait_until(|| live.load(Ordering::SeqCst) == 0),
+            "the dropped pool still reports live workers",
+        );
+        assert!(
+            wait_until(|| process_live_workers() == baseline),
+            "worker threads outlived the pool: {} live, baseline {baseline}",
+            process_live_workers(),
+        );
+    }
+
+    #[test]
+    fn global_pool_shutdown_is_idempotent_and_joins_every_worker() {
+        let _serialized = serialize();
+        let _unwind_cleanup = GlobalPoolGuard;
+        let baseline = process_live_workers();
+
+        let handle = global_handle();
+        let residents = handle.interactive_threads() + handle.background_threads();
+        assert!(
+            wait_until(|| process_live_workers() == baseline + residents),
+            "the process-wide pool did not start {residents} workers",
+        );
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        for lane in [TaskLane::Interactive, TaskLane::Background] {
+            handle.spawn(lane, bump(&ran));
+        }
+        assert!(
+            wait_until(|| ran.load(Ordering::Acquire) == 2),
+            "the process-wide pool did not run its jobs",
+        );
+
+        assert!(
+            shutdown_global_pool(),
+            "the first shutdown must close a running pool",
+        );
+        assert!(!shutdown_global_pool(), "shutdown must be idempotent");
+        assert!(
+            wait_until(|| process_live_workers() == baseline),
+            "process-wide pool workers outlived shutdown",
+        );
+
+        // The handle intentionally outlives the pool: work routed through it
+        // must still run, and a scoped wait must not park on workers that no
+        // longer exist.
+        let after = Arc::new(AtomicUsize::new(0));
+        handle.spawn(TaskLane::Background, bump(&after));
+        assert_eq!(
+            after.load(Ordering::Acquire),
+            1,
+            "a post-shutdown spawn was dropped instead of run",
+        );
+        let scoped = Arc::clone(&after);
+        handle.scope_blocking(TaskLane::Interactive, move |scope| {
+            scope.spawn(bump(&scoped));
+        });
+        assert_eq!(
+            after.load(Ordering::Acquire),
+            2,
+            "a post-shutdown scoped job was dropped instead of run",
+        );
+
+        // A later request starts a fresh pool: shutdown releases the threads,
+        // it does not latch the process into "no pool".
+        let revived = global_handle();
+        assert_eq!(
+            revived.interactive_threads(),
+            handle.interactive_threads(),
+            "the recreated process-wide pool changed shape",
+        );
+        assert!(
+            wait_until(|| process_live_workers() == baseline + residents),
+            "the recreated process-wide pool did not start its workers",
+        );
+        assert!(shutdown_global_pool());
+        assert!(
+            wait_until(|| process_live_workers() == baseline),
+            "the recreated process-wide pool leaked its workers",
+        );
+    }
+
+    #[test]
+    fn workerless_lane_runs_spawned_jobs_inline_instead_of_queueing_forever() {
+        let _serialized = serialize();
+        let baseline = process_live_workers();
+
+        let pool = MeguTaskPool::new(PoolTopologyConfig::new(1, 0));
+        assert_eq!(
+            pool.background_threads(),
+            0,
+            "this config must leave lane B without residents",
+        );
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        pool.spawn(TaskLane::Background, bump(&ran));
+        assert_eq!(
+            ran.load(Ordering::Acquire),
+            1,
+            "a zero-worker lane silently queued a job nothing could run",
+        );
+
+        drop(pool);
+        assert!(
+            wait_until(|| process_live_workers() == baseline),
+            "the workerless-lane pool leaked its lane A worker",
+        );
     }
 }

@@ -27,6 +27,8 @@
 //   Llama/Horse           — uniform variant (+markings for horse).
 //   Slime/MagmaCube       — `1 << nextInt(3)` size with difficulty bonus.
 
+use megu_core::dye_and_items::DyeColor;
+
 /// Drop arbitrary excess rows from one eid-keyed store. `HashMap` order is
 /// unspecified, so which row goes is not a promise; any of them re-seeds on its
 /// next write.
@@ -553,8 +555,18 @@ pub(crate) fn sync_creeper_swell(eid: i32, swelling: bool) {
 }
 
 fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
+    // The explicit wool record is read *before* the memo lock: `roll_mob_meta`
+    // runs inside it, and `sheep_wool_color` takes the wool store first, so
+    // reaching for it from in there would nest the two guards the other way.
+    let wool_record = w1_wool_colors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+        .copied();
     let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
-    *rolls.entry(mob.eid).or_insert_with(|| roll_mob_meta(mob))
+    *rolls
+        .entry(mob.eid)
+        .or_insert_with(|| roll_mob_meta(mob, wool_record))
 }
 
 fn mob_biome_name(mob: &Mob) -> Option<String> {
@@ -909,6 +921,19 @@ const TROPICAL_FISH_COMMON: [(i32, i32, i32); 22] = [
     (1, 4, 4),
 ];
 
+/// `TropicalFish.Pattern` (`cge$b`, pinned 1.21.1 jar): the enum declares the
+/// six large-body patterns first (`KOB`, `SUNSTREAK`, `SNOOPER`, `DASHER`,
+/// `BRINELY`, `SPOTTY`, shape 0) and then the six small-body ones (`FLOPPER` ..
+/// `CLAYFISH`, shape 1), each with its own `index` 0..5. The constructor is
+/// `packed = shape.c | index << 8`, so ordinal 7 (`STRIPEY`, shape 1, index 1)
+/// packs to `257`.
+fn tropical_fish_pattern_packed(ordinal: u32) -> i32 {
+    const PATTERNS_PER_SHAPE: u32 = 6;
+    let shape = (ordinal / PATTERNS_PER_SHAPE) as i32;
+    let index = (ordinal % PATTERNS_PER_SHAPE) as i32;
+    shape | (index << 8)
+}
+
 fn tropical_fish_variant() -> i32 {
     if world_rng::next_f64() < 0.9 {
         let (pattern, c1, c2) =
@@ -917,10 +942,13 @@ fn tropical_fish_variant() -> i32 {
                 .min(TROPICAL_FISH_COMMON.len() - 1)];
         pattern | (c1 << 16) | (c2 << 24)
     } else {
-        // Uniform pattern (12) and two uniform dye colours (16).
-        let pattern_ty = (world_rng::next_below(2)) as i32;
-        let pattern_idx = world_rng::next_below(6) as i32;
-        let pattern = pattern_ty | (pattern_idx << 8);
+        // `TropicalFish.finalizeSpawn`'s 10% arm is `Util.getRandom(
+        // Pattern.values(), random)` — one `nextInt(12)` over the enum — then
+        // one `nextInt(16)` each for the base and spot dyes. The two-draw
+        // `nextInt(2)`/`nextInt(6)` decomposition it replaced encoded the same
+        // twelve patterns but consumed an extra int, which shifted every later
+        // draw on the world stream.
+        let pattern = tropical_fish_pattern_packed(world_rng::next_below(12));
         let c1 = world_rng::next_below(16) as i32;
         let c2 = world_rng::next_below(16) as i32;
         pattern | (c1 << 16) | (c2 << 24)
@@ -943,7 +971,105 @@ fn panda_gene_roll() -> u8 {
     }
 }
 
-fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
+/// The biome half of `Rabbit.getRandomRabbitType`, resolved once from the two
+/// spawn tags; which class a biome is in decides the answer, never whether the
+/// roll happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RabbitBiomeClass {
+    White,
+    Gold,
+    Default,
+}
+
+fn rabbit_biome_class(biome: Option<&str>) -> RabbitBiomeClass {
+    if biome_in_tag(biome, "spawns_white_rabbits") {
+        RabbitBiomeClass::White
+    } else if biome_in_tag(biome, "spawns_gold_rabbits") {
+        RabbitBiomeClass::Gold
+    } else {
+        RabbitBiomeClass::Default
+    }
+}
+
+/// `Rabbit.getRandomRabbitType` (`cfy.a(aqu,jd)`): the `nextInt(100)` pick is
+/// drawn **before** the biome branches, so a gold-rabbit biome answers gold and
+/// still consumes the int. Variant ids are the `Rabbit.Variant` ordinals the
+/// wire uses: 0 brown, 1 white, 2 black, 3 white_splotched, 4 gold, 5 salt.
+fn rabbit_type_from(class: RabbitBiomeClass, pick: u32) -> i32 {
+    match class {
+        RabbitBiomeClass::White => {
+            if pick < 80 {
+                1
+            } else {
+                3
+            }
+        }
+        RabbitBiomeClass::Gold => 4,
+        RabbitBiomeClass::Default => {
+            if pick < 50 {
+                0
+            } else if pick < 90 {
+                5
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// One `getRandomRabbitType` roll in a resolved biome class: the single
+/// `nextInt(100)` every rabbit draws, then the biome answer.
+fn roll_rabbit_type_in(class: RabbitBiomeClass) -> i32 {
+    rabbit_type_from(class, world_rng::next_below(100))
+}
+
+fn roll_rabbit_type(mob: &Mob) -> i32 {
+    roll_rabbit_type_in(rabbit_biome_class(mob_biome_name(mob).as_deref()))
+}
+
+/// `Llama.MAX_STRENGTH` (`chl.cc`): `setStrength` clamps into `1..=5`.
+const LLAMA_MAX_STRENGTH: i32 = 5;
+/// `Llama.setRandomStrength`'s edge: `nextFloat() < 0.04F` widens the bound.
+const LLAMA_STRENGTH_EDGE: f64 = 0.04;
+
+/// The `nextInt` bound `setRandomStrength` uses — 5 on the 4% edge, else 3, so
+/// a natural llama is strength 1..=3 ninety-six percent of the time and can
+/// only reach 4 or 5 through the edge roll.
+fn llama_strength_bound(edge: bool) -> u32 {
+    if edge {
+        LLAMA_MAX_STRENGTH as u32
+    } else {
+        3
+    }
+}
+
+/// `Llama.setRandomStrength` (`chl.b(ayw)`): `1 + nextInt(bound)`, clamped the
+/// way `setStrength` clamps into `1..=5`.
+fn llama_strength_from(bound: u32, pick: u32) -> i32 {
+    (1 + (pick % bound.max(1)) as i32).clamp(1, LLAMA_MAX_STRENGTH)
+}
+
+/// One `setRandomStrength` roll: the `nextFloat()` edge draw, then the
+/// `nextInt(bound)` — two draws, in that order.
+fn roll_llama_strength() -> i32 {
+    let edge = world_rng::next_f64() < LLAMA_STRENGTH_EDGE;
+    let bound = llama_strength_bound(edge);
+    llama_strength_from(bound, world_rng::next_below(bound))
+}
+
+/// `Llama.finalizeSpawn` (`chl.a(ddl,bqp,btr,buh)`): `setRandomStrength(random)`
+/// runs **first**, then the variant `Util.getRandom(Llama.Variant.values())`
+/// draw. `(strength, variant)`.
+fn roll_llama_spawn() -> (i32, i32) {
+    let strength = roll_llama_strength();
+    let variant = world_rng::next_below(4) as i32;
+    (strength, variant)
+}
+
+/// `roll_mob_meta` answers the `finalizeSpawn` rolls for one mob. `wool_record`
+/// is the sheep's explicit colour, already read before the memo lock — a sheep
+/// that carries one (bred, dyed, or wololo'd) answered `getColor` without a roll.
+fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
     let mut rolls = MobMetaRolls::default();
     let name = entity_spec_by_id(mob.etype)
         .map(|spec| spec.name)
@@ -954,12 +1080,12 @@ fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
     let biome = |mob: &Mob| mob_biome_name(mob);
     match short {
         "sheep" => {
-            // `Sheep.getRandomSheepColor`: 1/500 pink, else uniform dye.
-            rolls.sheep_wool = Some(if world_rng::next_below(500) == 0 {
-                6
-            } else {
-                world_rng::next_below(16) as u8
-            });
+            // `Sheep.getRandomSheepColor` is a `finalizeSpawn` roll; a bred
+            // newborn takes `getOffspringColor` instead and carries its record,
+            // so vanilla never draws this roll for one.
+            if wool_record.is_none() {
+                rolls.sheep_wool = Some(roll_random_sheep_color());
+            }
         }
         "cat" => rolls.cat_variant = cat_spawn_variant(mob),
         "wolf" => {
@@ -976,28 +1102,7 @@ fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
                 frog_variant_id("temperate")
             };
         }
-        "rabbit" => {
-            // `Rabbit.getRandomRabbitType`: white-rabbit biomes give white
-            // 80% / white_splotched 20%, gold-rabbit biomes always gold, else
-            // brown 50% / salt 40% / black 10%.
-            let at = biome(mob);
-            let at = at.as_deref();
-            rolls.rabbit_type = Some(if biome_in_tag(at, "spawns_white_rabbits") {
-                if world_rng::next_below(100) < 80 {
-                    1
-                } else {
-                    3
-                }
-            } else if biome_in_tag(at, "spawns_gold_rabbits") {
-                4
-            } else {
-                match world_rng::next_below(100) {
-                    r if r < 50 => 0,
-                    r if r < 90 => 5,
-                    _ => 2,
-                }
-            });
-        }
+        "rabbit" => rolls.rabbit_type = Some(roll_rabbit_type(mob)),
         "tropical_fish" => rolls.fish_variant = Some(tropical_fish_variant()),
         "axolotl" => {
             // `Axolotl.Variant.random`: uniform over the four natural variants
@@ -1022,8 +1127,11 @@ fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
             }
         }
         "llama" => {
-            rolls.llama_variant = Some(world_rng::next_below(4) as i32);
-            rolls.llama_strength = Some(1 + world_rng::next_below(5) as i32);
+            // `Llama.finalizeSpawn`: strength first (float edge + int draw),
+            // then the variant — the order the shared stream sees.
+            let (strength, variant) = roll_llama_spawn();
+            rolls.llama_strength = Some(strength);
+            rolls.llama_variant = Some(variant);
         }
         "horse" => {
             // `Horse.finalizeSpawn`: uniform colour (7) and markings (5);
@@ -1043,6 +1151,46 @@ fn roll_mob_meta(mob: &Mob) -> MobMetaRolls {
         _ => {}
     }
     rolls
+}
+
+/// The horse coat/markings pack (`colour | markings << 8`) this mob answers
+/// `Horse.getVariant`/`Horse.getMarkings` with — the spawn `finalizeSpawn` roll
+/// through the memo, so a bred newborn's recorded inheritance and a naturally
+/// spawned horse answer through the same seam.
+fn horse_variant_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob).horse_variant.unwrap_or(0)
+}
+
+/// Record a bred newborn horse's inherited coat/markings before it is tracked,
+/// so its first `set_entity_data` already carries them.
+fn set_horse_variant(eid: i32, variant: i32) {
+    mob_meta_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(eid)
+        .or_default()
+        .horse_variant = Some(variant);
+}
+
+/// `Llama.getStrength` (`chl.go`) — the spawn roll through the same memo.
+fn llama_strength_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob)
+        .llama_strength
+        .unwrap_or(LLAMA_MAX_STRENGTH)
+}
+
+/// `Llama.getVariant` (`chl.gv`) — the spawn roll through the same memo.
+fn llama_variant_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob).llama_variant.unwrap_or(0)
+}
+
+/// `Llama.getBreedOffspring`'s two `setStrength`/`setVariant` writes on the
+/// newborn, recorded before it is tracked.
+fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
+    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    let row = rolls.entry(eid).or_default();
+    row.llama_strength = Some(strength);
+    row.llama_variant = Some(variant);
 }
 
 /// `PetBehavior` fields this module reads, copied out while the state lock
@@ -1452,9 +1600,111 @@ fn broadcast_sheep_wool(eid: i32) {
     broadcast_mob_meta(eid, 17, MetaValue::Byte(sheep_wool_meta_byte(eid)));
 }
 
+/// `Sheep.getRandomSheepColor` (`cga.a(ayw)` in the pinned 1.21.1 jar):
+/// `nextInt(100)` below 5 answers black, below 10 gray, below 15 light gray and
+/// below 18 brown; the remaining 82% splits on `nextInt(500) == 0` into pink
+/// and white. `pink_roll` is `None` exactly where vanilla never draws it.
+fn random_sheep_color(pick: u32, pink_roll: Option<u32>) -> u8 {
+    match pick {
+        0..=4 => DyeColor::Black.id(),
+        5..=9 => DyeColor::Gray.id(),
+        10..=14 => DyeColor::LightGray.id(),
+        15..=17 => DyeColor::Brown.id(),
+        _ if pink_roll == Some(0) => DyeColor::Pink.id(),
+        _ => DyeColor::White.id(),
+    }
+}
+
+/// Whether the `nextInt(100)` draw lands on the pink/white tail — `i >= 18` at
+/// bytecode offsets 38-48, the only band that draws the `nextInt(500)` roll.
+fn sheep_color_tail(pick: u32) -> bool {
+    pick >= 18
+}
+
+/// One `getRandomSheepColor` draw: the band pick, then the tail roll only when
+/// the bands did not answer.
+fn roll_random_sheep_color() -> u8 {
+    let pick = world_rng::next_below(100);
+    if sheep_color_tail(pick) {
+        return random_sheep_color(pick, Some(world_rng::next_below(500)));
+    }
+    random_sheep_color(pick, None)
+}
+
+/// `Sheep.getBreedOffspring`'s colour (`cga.b(aqu,bsl)`, which calls
+/// `getOffspringColor(this, mate)`): the datapack dye mix of both parents'
+/// `getColor()`, else one parent's colour on `nextBoolean`. The newborn is
+/// stamped with the result before it is ever tracked, so the spawn
+/// `DATA_WOOL_ID` already carries it.
+fn sheep_breed_offspring_color(color_a: u8, color_b: u8) -> u8 {
+    if let Some(mixed) = sheep_dye_mix_color(color_a, color_b) {
+        return mixed;
+    }
+    // `Optional.orElseGet`: the 50/50 parent pick is the only draw here, and
+    // vanilla only reaches it when no recipe matched.
+    if world_rng::next_below(2) == 0 {
+        color_a
+    } else {
+        color_b
+    }
+}
+
+/// `Sheep.getOffspringColor`'s datapack half (`cga.a(cfe,cfe)`): `makeCraftInput`
+/// builds a two-cell `CraftingInput` from both parents' `DyeItem`s,
+/// `RecipeManager.getRecipeFor(RecipeType.CRAFTING, ...)` answers the loaded
+/// `crafting_shapeless` recipe (`<a>_dye` + `<b>_dye`) and the result is
+/// filtered to a `DyeItem`. The nine vanilla mixes are therefore pack data
+/// (`datapacks/vanilla/data/minecraft/recipe/*_dye*.json`), not a table here.
+fn sheep_dye_mix_color(color_a: u8, color_b: u8) -> Option<u8> {
+    let dyes = [DyeColor::by_id(color_a)?, DyeColor::by_id(color_b)?];
+    // `CraftingInput.of(2, 1, List.of(...))`: two cells, one item each, so a
+    // two-wide grid is the smallest faithful match input.
+    let mut grid: HashMap<i16, Stack> = HashMap::new();
+    for (cell, dye) in [1i16, 2].into_iter().zip(dyes) {
+        grid.insert(cell, (name_to_item(dye.item_id())?, 1, Vec::new()));
+    }
+    let out = json_craft_match(&grid, 2)?;
+    // `Optional.filter(item instanceof DyeItem).map(DyeItem::getDyeColor)`.
+    item_to_name(out.0)
+        .and_then(DyeColor::from_item)
+        .map(DyeColor::id)
+}
+
+/// `MushroomCow.getOffspringType` (`cfr.a(cfr)`): same-variant parents flip to
+/// the other variant on a `nextInt(1024) == 0` roll; otherwise the baby takes
+/// one parent's variant on `nextBoolean`. `same_variant_roll` is `None` when the
+/// parents already differ, where `if_acmpne` skips the 1024 draw entirely.
+fn mooshroom_offspring_brown(
+    brown_a: bool,
+    brown_b: bool,
+    same_variant_roll: Option<u32>,
+    pick_self: bool,
+) -> bool {
+    if same_variant_roll == Some(0) {
+        return !brown_a;
+    }
+    if pick_self {
+        brown_a
+    } else {
+        brown_b
+    }
+}
+
+/// One `getOffspringType` roll for a breeding `MushroomCow`: the 1/1024 flip
+/// only when the variants match, then the parent pick.
+fn roll_mooshroom_offspring_brown(brown_a: bool, brown_b: bool) -> bool {
+    let flip_roll = if brown_a == brown_b {
+        Some(world_rng::next_below(1024))
+    } else {
+        None
+    };
+    mooshroom_offspring_brown(brown_a, brown_b, flip_roll, world_rng::next_below(2) == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use megu_core::dye_and_items::DyeColor;
 
     /// The `entity_types` loader contract: one row per registration, keyed by
     /// the normalized `minecraft:` id, and nothing for an unregistered type. A
@@ -1610,6 +1860,296 @@ mod tests {
         assert_eq!(pkt, vec![7, 17, 0, 0x1a, 0xff]);
     }
 
+    /// `Sheep.getRandomSheepColor` (`cga.a(ayw)`, pinned 1.21.1 jar): every one
+    /// of the 100 `nextInt(100)` draws, expanded over the tail's `nextInt(500)`
+    /// range, lands on exactly six dye ids — 5 black, 5 gray, 5 light gray, 3
+    /// brown, and the 82-pick tail split one pink roll each into pink and the
+    /// other 499 into white.
+    #[test]
+    fn sheep_spawn_colour_bands_are_the_vanilla_roll() {
+        // ids: white 0, pink 6, gray 7, light_gray 8, brown 12, black 15.
+        let mut counts = [0usize; 16];
+        for pick in 0..100u32 {
+            if sheep_color_tail(pick) {
+                for roll in 0..500u32 {
+                    counts[random_sheep_color(pick, Some(roll)) as usize] += 1;
+                }
+            } else {
+                counts[random_sheep_color(pick, None) as usize] += 1;
+            }
+        }
+        assert_eq!(counts[DyeColor::Black.id() as usize], 5, "black: i < 5");
+        assert_eq!(counts[DyeColor::Gray.id() as usize], 5, "gray: i < 10");
+        assert_eq!(
+            counts[DyeColor::LightGray.id() as usize],
+            5,
+            "light gray: i < 15"
+        );
+        assert_eq!(counts[DyeColor::Brown.id() as usize], 3, "brown: i < 18");
+        assert_eq!(
+            counts[DyeColor::Pink.id() as usize],
+            82,
+            "the tail's nextInt(500) == 0 draw, one per tail pick"
+        );
+        assert_eq!(
+            counts[DyeColor::White.id() as usize],
+            82 * 499,
+            "the rest of the tail"
+        );
+        assert_eq!(counts.iter().sum::<usize>(), 18 + 82 * 500);
+        for (id, count) in counts.iter().enumerate() {
+            let reachable = [
+                DyeColor::White,
+                DyeColor::Pink,
+                DyeColor::Gray,
+                DyeColor::LightGray,
+                DyeColor::Brown,
+                DyeColor::Black,
+            ]
+            .iter()
+            .any(|color| color.id() as usize == id);
+            assert_eq!(*count == 0, !reachable, "dye {id} is unreachable");
+        }
+    }
+
+    /// The production [`roll_random_sheep_color`] consumes the band pick and,
+    /// only on the tail, the 1/500 pink roll — vanilla's draw order at
+    /// `cga.a(ayw)` offsets 0-67.
+    #[test]
+    fn sheep_spawn_colour_roll_draws_the_band_then_the_pink_tail() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_5EEB);
+        const N: usize = 20_000;
+        let mut counts = [0usize; 16];
+        for _ in 0..N {
+            counts[roll_random_sheep_color() as usize] += 1;
+        }
+        world_rng::restore(saved);
+        // 5% / 5% / 5% / 3%, then 0.164% pink and the rest white. The bounds
+        // survive a generator change but not a broken band.
+        for (color, want) in [
+            (DyeColor::Black, 1_000i64),
+            (DyeColor::Gray, 1_000i64),
+            (DyeColor::LightGray, 1_000i64),
+            (DyeColor::Brown, 600i64),
+        ] {
+            let got = counts[color.id() as usize] as i64;
+            assert!(
+                (got - want).abs() < want / 3,
+                "{color:?}: {got} of {N}, want about {want}"
+            );
+        }
+        let pink = counts[DyeColor::Pink.id() as usize] as i64;
+        assert!(pink > 5 && pink < 90, "pink {pink} of {N}, want about 33");
+        assert_eq!(counts.iter().sum::<usize>(), N);
+        // A uniform 16-colour roll — the shape this replaced — lights these up.
+        for color in [
+            DyeColor::Orange,
+            DyeColor::Magenta,
+            DyeColor::LightBlue,
+            DyeColor::Yellow,
+            DyeColor::Lime,
+            DyeColor::Cyan,
+            DyeColor::Purple,
+            DyeColor::Blue,
+            DyeColor::Green,
+            DyeColor::Red,
+        ] {
+            assert_eq!(
+                counts[color.id() as usize],
+                0,
+                "{color:?} is unreachable from the roll"
+            );
+        }
+    }
+
+    /// `Sheep.getOffspringColor` asks the loaded recipe manager for a
+    /// two-ingredient dye mix, so the nine vanilla mixes are pack data
+    /// (`datapacks/vanilla/data/minecraft/recipe/*_dye*.json`). A pair with no
+    /// recipe answers one parent — never a mix and never a third colour.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn sheep_breeding_dye_mix_comes_from_the_datapack_recipes() {
+        crate::test_support::require_vanilla_data();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        // Anchored at the manifest dir, not the cwd: a fixture that moves the
+        // cwd must not turn the pack lookup into an empty recipe store.
+        let packs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("datapacks");
+        crate::reload_datapacks(&packs, None, false).expect("vanilla datapacks load");
+
+        let pair = |a: DyeColor, b: DyeColor| (a.id(), b.id());
+        for (a, b, mixed) in [
+            (DyeColor::Red, DyeColor::Yellow, DyeColor::Orange),
+            (DyeColor::Blue, DyeColor::Red, DyeColor::Purple),
+            (DyeColor::Blue, DyeColor::Green, DyeColor::Cyan),
+            (DyeColor::Black, DyeColor::White, DyeColor::Gray),
+            (DyeColor::Gray, DyeColor::White, DyeColor::LightGray),
+            (DyeColor::Green, DyeColor::White, DyeColor::Lime),
+            (DyeColor::Blue, DyeColor::White, DyeColor::LightBlue),
+            (DyeColor::Red, DyeColor::White, DyeColor::Pink),
+            (DyeColor::Purple, DyeColor::Pink, DyeColor::Magenta),
+        ] {
+            let (first, second) = pair(a, b);
+            assert_eq!(
+                sheep_dye_mix_color(first, second),
+                Some(mixed.id()),
+                "{a:?} + {b:?}"
+            );
+            // A shapeless recipe is a multiset: the dye order cannot matter.
+            assert_eq!(
+                sheep_dye_mix_color(second, first),
+                Some(mixed.id()),
+                "{b:?} + {a:?}"
+            );
+            assert_eq!(sheep_breed_offspring_color(first, second), mixed.id());
+        }
+
+        // No vanilla recipe mixes orange with blue: the newborn is one parent.
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_D7E1);
+        let (orange, blue) = pair(DyeColor::Orange, DyeColor::Blue);
+        assert_eq!(sheep_dye_mix_color(orange, blue), None);
+        for _ in 0..64 {
+            let color = sheep_breed_offspring_color(orange, blue);
+            assert!(
+                color == orange || color == blue,
+                "orange + blue answered dye {color}"
+            );
+        }
+        // Identical parents have no recipe either: red + red stays red.
+        let (red, _) = pair(DyeColor::Red, DyeColor::Red);
+        assert_eq!(sheep_dye_mix_color(red, red), None);
+        assert_eq!(sheep_breed_offspring_color(red, red), red);
+        world_rng::restore(saved);
+    }
+
+    /// `MushroomCow.getOffspringType` (`cfr.a(cfr)`): a `nextInt(1024) == 0`
+    /// flip on same-variant parents, otherwise one parent's variant on
+    /// `nextBoolean` — and no 1024 draw at all when the variants differ.
+    #[test]
+    fn mooshroom_offspring_type_flips_once_in_1024_else_picks_a_parent() {
+        let (red, brown) = (false, true);
+        // Same variant and the 0 roll: the opposite variant.
+        assert!(mooshroom_offspring_brown(red, red, Some(0), false));
+        assert!(!mooshroom_offspring_brown(brown, brown, Some(0), true));
+        // Same variant, no flip: the shared variant, whichever parent the
+        // boolean picks — vanilla still draws that boolean here.
+        for roll in [1, 512, 1_023] {
+            for pick_self in [false, true] {
+                assert!(!mooshroom_offspring_brown(red, red, Some(roll), pick_self));
+                assert!(mooshroom_offspring_brown(
+                    brown,
+                    brown,
+                    Some(roll),
+                    pick_self
+                ));
+            }
+        }
+        // Different variants: `if_acmpne` skips the flip, the boolean decides.
+        assert!(mooshroom_offspring_brown(red, brown, None, false));
+        assert!(!mooshroom_offspring_brown(red, brown, None, true));
+    }
+
+    /// The production roll flips same-variant parents about once in 1024 and
+    /// splits different-variant parents evenly, so it never reaches a third
+    /// variant.
+    #[test]
+    fn mooshroom_offspring_type_roll_flips_about_once_in_1024() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_1024);
+        const N: usize = 40_000;
+        let flips = (0..N)
+            .filter(|_| roll_mooshroom_offspring_brown(false, false))
+            .count();
+        let picks = (0..N)
+            .filter(|_| roll_mooshroom_offspring_brown(false, true))
+            .count();
+        world_rng::restore(saved);
+        assert!(
+            (flips as i64 - (N as i64 / 1_024)).abs() < 30,
+            "{flips} flips of {N}, want about {}",
+            N / 1_024
+        );
+        let share = picks as f64 / N as f64;
+        assert!(
+            (0.4..0.6).contains(&share),
+            "different-variant parents picked the brown one {picks} of {N}"
+        );
+    }
+
+    /// A bred newborn sheep keeps the `getOffspringColor` dye on its spawn set
+    /// and pays no `getRandomSheepColor` roll — vanilla only rolls that in
+    /// `finalizeSpawn`, which `spawnChildFromBreeding` never runs.
+    #[test]
+    fn bred_sheep_newborn_carries_its_dye_without_a_spawn_roll() {
+        let _guard = world_guard();
+        let etype = name_to_etype("sheep").expect("sheep is a registered type");
+        let mob = new_live_mob(
+            etype,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            8.0,
+            None,
+        );
+        let dye = DyeColor::Purple.id();
+        w1_wool_colors()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, dye);
+        let before = world_rng::saved_state();
+        assert_eq!(
+            mob_spawn_meta_packet(&mob),
+            encode_set_entity_data_checked(mob.eid, &[MetaEntry::new(17, MetaValue::Byte(dye))])
+        );
+        assert_eq!(
+            world_rng::saved_state(),
+            before,
+            "a bred newborn must not draw the spawn colour roll"
+        );
+        forget_mob_meta(mob.eid);
+        w1_wool_colors()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mob.eid);
+    }
+
+    /// The bred variant reaches the wire: `MushroomCow.DATA_TYPE` (17, string)
+    /// carries `brown` on the newborn's spawn set, while `red` is the define
+    /// default and carries nothing.
+    #[test]
+    fn mooshroom_bred_brown_variant_rides_the_spawn_metadata() {
+        let _guard = world_guard();
+        let etype = name_to_etype("mooshroom").expect("mooshroom is a registered type");
+        let mob = new_live_mob(
+            etype,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            10.0,
+            None,
+        );
+        assert_eq!(
+            mob_spawn_meta_packet(&mob),
+            encode_set_entity_data_checked(mob.eid, &[])
+        );
+        mooshroom_brown()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid);
+        assert_eq!(
+            mob_spawn_meta_packet(&mob),
+            encode_set_entity_data_checked(
+                mob.eid,
+                &[MetaEntry::new(17, MetaValue::String("brown".to_string()))]
+            )
+        );
+        forget_mob_meta(mob.eid);
+    }
+
     #[test]
     fn remaining_serializer_layouts_encode() {
         // One entry per serializer this module can emit, proving the typed
@@ -1636,5 +2176,159 @@ mod tests {
         // eid(1) then each (index, serializer, payload) pair, terminator.
         assert_eq!(pkt.last(), Some(&0xff));
         assert!(pkt.len() > entries.len() * 2 + 2);
+    }
+
+    /// W1 `Rabbit.getRandomRabbitType`: the `nextInt(100)` is drawn before the
+    /// biome branches, so the gold class answers gold *and* consumes the int.
+    /// Seeding the stream twice and comparing against one explicit draw pins
+    /// both the answer and the draw count; the code this replaced skipped the
+    /// int in gold-rabbit biomes and left every later draw shifted.
+    #[test]
+    fn rabbit_variant_draws_the_band_int_in_every_biome_class() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        for class in [
+            RabbitBiomeClass::White,
+            RabbitBiomeClass::Gold,
+            RabbitBiomeClass::Default,
+        ] {
+            world_rng::seed(0x5EED_2ABB);
+            let got = roll_rabbit_type_in(class);
+            let after = world_rng::saved_state();
+            world_rng::seed(0x5EED_2ABB);
+            let pick = world_rng::next_below(100);
+            assert_eq!(got, rabbit_type_from(class, pick), "{class:?} answer");
+            assert_eq!(
+                after,
+                world_rng::saved_state(),
+                "{class:?} must draw exactly the one band int"
+            );
+        }
+        world_rng::restore(saved);
+    }
+
+    /// The band edges themselves: white 80/20, gold fixed, else 50/40/10.
+    #[test]
+    fn rabbit_variant_bands_are_the_vanilla_roll() {
+        let mut white = [0usize; 6];
+        let mut plain = [0usize; 6];
+        for pick in 0..100u32 {
+            white[rabbit_type_from(RabbitBiomeClass::White, pick) as usize] += 1;
+            plain[rabbit_type_from(RabbitBiomeClass::Default, pick) as usize] += 1;
+            assert_eq!(rabbit_type_from(RabbitBiomeClass::Gold, pick), 4);
+        }
+        assert_eq!((white[1], white[3]), (80, 20));
+        assert_eq!((plain[0], plain[5], plain[2]), (50, 40, 10));
+    }
+
+    /// W2 `Llama.setRandomStrength`: `nextFloat() < 0.04F` picks the bound
+    /// (5 on the edge, else 3) and `setStrength` clamps into `1..=5`, so 96% of
+    /// llamas stay in 1..=3. `Llama.finalizeSpawn` runs the whole strength roll
+    /// before the variant `nextInt(4)`.
+    #[test]
+    fn llama_strength_rolls_the_edge_bound_then_the_variant() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        assert_eq!(llama_strength_bound(false), 3);
+        assert_eq!(llama_strength_bound(true), 5);
+        assert_eq!(llama_strength_from(3, 0), 1);
+        assert_eq!(llama_strength_from(3, 2), 3);
+        assert_eq!(llama_strength_from(5, 3), 4);
+        assert_eq!(llama_strength_from(5, 4), 5);
+        assert_eq!(
+            llama_strength_from(5, 9),
+            LLAMA_MAX_STRENGTH,
+            "setStrength clamps at MAX_STRENGTH"
+        );
+        // Draw order and draw count against the shared stream: the edge float,
+        // the bounded int, then the variant int.
+        for seed in [1u64, 0x5EED_1A4A, 0xDEAD_BEEF] {
+            world_rng::seed(seed);
+            let edge = world_rng::next_f64() < LLAMA_STRENGTH_EDGE;
+            let bound = llama_strength_bound(edge);
+            let strength = llama_strength_from(bound, world_rng::next_below(bound));
+            let variant = world_rng::next_below(4) as i32;
+            world_rng::seed(seed);
+            assert_eq!(roll_llama_spawn(), (strength, variant), "seed {seed:#x}");
+        }
+        world_rng::restore(saved);
+    }
+
+    /// The distribution the old uniform `1 + next_below(5)` could not produce:
+    /// strength 4 and 5 are reachable only through the 4% edge, so roughly
+    /// `0.04 * 2/5 = 1.6%` of natural llamas are strong.
+    #[test]
+    fn llama_strength_reaches_four_or_five_only_on_the_edge() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_11AA);
+        const N: usize = 20_000;
+        let mut high = 0usize;
+        for _ in 0..N {
+            let strength = roll_llama_strength();
+            assert!(
+                (1..=LLAMA_MAX_STRENGTH).contains(&strength),
+                "strength {strength} outside 1..=5"
+            );
+            if strength >= 4 {
+                high += 1;
+            }
+        }
+        world_rng::restore(saved);
+        // About 320 of 20 000. A uniform 1..=5 roll would put 40% (8000) here,
+        // and a roll that never widened the bound would put none.
+        assert!(
+            (150..700).contains(&high),
+            "{high} of {N} reached 4-5, want about 320"
+        );
+    }
+
+    /// W3 `TropicalFish.finalizeSpawn`'s 10% arm: `Util.getRandom(
+    /// Pattern.values(), random)` is one `nextInt(12)` whose ordinal packs
+    /// through the enum constructor, then one `nextInt(16)` per dye — three
+    /// ints. The `nextInt(2)` + `nextInt(6)` decomposition it replaced encoded
+    /// the same twelve patterns in four.
+    #[test]
+    fn tropical_fish_rare_branch_is_one_pattern_draw_then_two_dyes() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        let packed: Vec<i32> = (0..12).map(tropical_fish_pattern_packed).collect();
+        assert_eq!(
+            packed,
+            vec![0, 256, 512, 768, 1024, 1280, 1, 257, 513, 769, 1025, 1281],
+            "the enum's six large-body patterns precede the six small-body ones"
+        );
+        for bundle in TROPICAL_FISH_COMMON {
+            assert!(
+                packed.contains(&bundle.0),
+                "predefined variant pattern {} is not a Pattern ordinal",
+                bundle.0
+            );
+        }
+        // A seed whose first draw takes the 10% arm, then the arm's own draws.
+        let mut seed = 1u64;
+        loop {
+            world_rng::seed(seed);
+            if world_rng::next_f64() >= 0.9 {
+                break;
+            }
+            seed += 1;
+        }
+        // Rewind: the probe above already consumed the branch draw.
+        world_rng::seed(seed);
+        let got = tropical_fish_variant();
+        let after = world_rng::saved_state();
+        world_rng::seed(seed);
+        let _common_arm = world_rng::next_f64();
+        let pattern = tropical_fish_pattern_packed(world_rng::next_below(12));
+        let base = world_rng::next_below(16) as i32;
+        let spot = world_rng::next_below(16) as i32;
+        assert_eq!(got, pattern | (base << 16) | (spot << 24), "seed {seed}");
+        assert_eq!(
+            after,
+            world_rng::saved_state(),
+            "the rare arm draws three ints, not four"
+        );
+        world_rng::restore(saved);
     }
 }

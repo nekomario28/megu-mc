@@ -44,6 +44,16 @@ visual facts, so production Rust never carries a hand-written table:
                        ordered `CreativeModeTab$Output.accept` item list its
                        display-items method emits, with each registry-driven
                        generator recorded at the position it fills
+  spawn_placements     every `SpawnPlacements.register` call: the type's registry
+                       id, the `SpawnPlacementTypes` and `Heightmap$Types`
+                       constant, and the predicate method the registration's
+                       bootstrap handle points at
+  finalize_spawn       every `finalizeSpawn` override with the baby rule it
+                       establishes (the `AgeableMobGroupData` subclass it builds
+                       and the chance that class stores, the group-size gate it
+                       tests, or its own `nextFloat` roll), the same facts
+                       resolved per mob type through its class chain, and
+                       `TropicalFish.COMMON_VARIANTS` as packed ids
 
 Two derivation tiers, both reproducible from pinned inputs:
 
@@ -168,6 +178,22 @@ CLASSES = {
     "creative_mode_tab_output": "net.minecraft.world.item.CreativeModeTab$Output",
     "display_items_generator": "net.minecraft.world.item.CreativeModeTab$DisplayItemsGenerator",
     "item_display_parameters": "net.minecraft.world.item.CreativeModeTab$ItemDisplayParameters",
+    "spawn_placements": "net.minecraft.world.entity.SpawnPlacements",
+    "spawn_placement_type": "net.minecraft.world.entity.SpawnPlacementType",
+    "spawn_placement_types": "net.minecraft.world.entity.SpawnPlacementTypes",
+    "spawn_predicate": "net.minecraft.world.entity.SpawnPlacements$SpawnPredicate",
+    "heightmap_types": "net.minecraft.world.level.levelgen.Heightmap$Types",
+    "spawn_group_data": "net.minecraft.world.entity.SpawnGroupData",
+    "mob_spawn_type": "net.minecraft.world.entity.MobSpawnType",
+    "difficulty_instance": "net.minecraft.world.DifficultyInstance",
+    "server_level_accessor": "net.minecraft.world.level.ServerLevelAccessor",
+    "ageable_group_data": "net.minecraft.world.entity.AgeableMob$AgeableMobGroupData",
+    "random_source": "net.minecraft.util.RandomSource",
+    "tropical_fish": "net.minecraft.world.entity.animal.TropicalFish",
+    "tropical_fish_variant": "net.minecraft.world.entity.animal.TropicalFish$Variant",
+    "tropical_fish_pattern": "net.minecraft.world.entity.animal.TropicalFish$Pattern",
+    "tropical_fish_base": "net.minecraft.world.entity.animal.TropicalFish$Base",
+    "dye_color": "net.minecraft.world.item.DyeColor",
 }
 
 # The variant tables the jar registers as a registry entry instead of an enum.
@@ -211,6 +237,13 @@ EXPECTED = {
         "can_pick_up_loot": 16,
         "persists_from_bucket": 6,
     },
+    # `SpawnPlacements.<clinit>` registers 74 types, 46 classes declare their own
+    # `finalizeSpawn`, 82 of the `DefaultAttributes` living types are `Mob`s that
+    # run one, and `TropicalFish.COMMON_VARIANTS` holds 22 triples.
+    "spawn_placements": 74,
+    "finalize_spawn_overrides": 46,
+    "finalize_spawn_mobs": 82,
+    "tropical_fish_common_variants": 22,
 }
 
 BIOME_CLIMATE_FIELDS = ("temperature", "downfall", "has_precipitation")
@@ -275,12 +308,28 @@ DERIVATION = {
                      "CreativeModeTab$Output.accept item resolved through "
                      "Items.<clinit>, and each registry-driven generator kept at "
                      "the position it contributes",
+    "spawn_placements": "bytecode: every SpawnPlacements.register call in "
+                        "SpawnPlacements.<clinit>, with the EntityType field "
+                        "resolved to its registry id, the placement and heightmap "
+                        "constants named through the pinned mappings, and the "
+                        "predicate the BootstrapMethods handle of the "
+                        "registration's invokedynamic points at",
+    "finalize_spawn": "bytecode: every class the mappings name as declaring "
+                      "finalizeSpawn, its super call, the AgeableMobGroupData "
+                      "subclass it builds (followed up that constructor chain to "
+                      "the stored shouldSpawnBaby and babySpawnChance), the "
+                      "group-size gate it tests, its own nextFloat() baby roll, and "
+                      "the per-type resolution through DefaultAttributes' class for "
+                      "that type; the tropical fish triples are "
+                      "TropicalFish.<clinit>'s COMMON_VARIANTS, packed with "
+                      "TropicalFish$Pattern.<init>'s base shape and index and "
+                      "DyeColor.<init>'s dye id",
 }
 
 # The sections that cannot be regenerated without the mappings input.
 BYTECODE_SECTIONS = ("map_decorations", "entity_types", "mob_variants",
                      "entity_shadow_radii", "entity_default_textures",
-                     "creative_tabs")
+                     "creative_tabs", "spawn_placements", "finalize_spawn")
 
 LOAD_KINDS = ("aload", "iload", "fload", "lload", "dload")
 STORE_KINDS = ("astore", "istore", "fstore", "lstore", "dstore")
@@ -2405,6 +2454,660 @@ def mob_variants(bytecode, mappings, obf):
     return variants
 
 
+# --- spawn placements and spawn finalisation --------------------------------
+
+BABY_RULES = ("group_data", "size_threshold", "flat_roll", "own_roll")
+
+# The two comparisons a group-size gate compiles to, and the pack index each one
+# requires. `ifle` skips the branch body when the group size is `<= 0`, so the
+# first member of a pack is never a baby; `if_icmplt N` skips when it is `< N`,
+# which is the Fox/Axolotl `groupSize >= 2` threshold.
+GROUP_SIZE_BRANCHES = {
+    "ifle": lambda constants: 1,
+    "if_icmplt": lambda constants: constants[0],
+}
+
+# The `Mob`/`AgeableMobGroupData` members the baby rules read, with the exact
+# descriptor each one has, so a same-named overload cannot be mistaken for them.
+GET_GROUP_SIZE = ("getGroupSize", "()I")
+BABY_SPAWN_CHANCE = ("getBabySpawnChance", "()F")
+NEXT_FLOAT = ("nextFloat", "()F")
+SET_BABY = ("setBaby", "(Z)V")
+
+
+def parent_class(bytecode, mappings, klass):
+    """The obf superclass of `klass` that this jar actually carries.
+
+    `superclass` reads the javap header, which prints `extends java.lang.Object`
+    for a subclass of `java/lang/Enum` and prints nothing for a direct subclass
+    of `Object`. Neither is a class the jar can be asked for, so both end the
+    chain here instead of failing inside javap.
+    """
+    parent = superclass(bytecode, klass, mappings.named_class(klass) or klass)
+    if parent is None or not bytecode.jar.has(parent + ".class"):
+        return None
+    return parent
+
+
+def enum_slug(name, where):
+    """`MOTION_BLOCKING_NO_LEAVES` -> `motion_blocking_no_leaves`."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name or ""):
+        fail(f"{where}: {name} is not an enum constant")
+    return name.lower()
+
+
+def virtual_member(bytecode, mappings, owner, member, descriptor):
+    """The official name of a call whose owner may be a declaring subclass.
+
+    javap prints the *static* owner of an `invokevirtual`, which is the class the
+    call is written against: `FoxGroupData.getGroupSize()` prints as `cfo$i.a`
+    even though `AgeableMobGroupData` declares the member. So the name resolves
+    on the owner and then up its superclass chain, and an unmapped member answers
+    None: a call that is not the member the reader is looking for is ordinary
+    body content, not a shape it has to reject.
+    """
+    klass = owner
+    while klass is not None:
+        name = mappings.try_overload_name(klass, member, descriptor)
+        if name is not None:
+            return name
+        klass = parent_class(bytecode, mappings, klass)
+    return None
+
+
+def calls_member(bytecode, mappings, klass, body, wanted):
+    """True when a body invokes the one member `wanted` names."""
+    name, descriptor = wanted
+    for opcode, operand in body:
+        if not opcode.startswith("invoke"):
+            continue
+        reference = call_ref(operand, klass)
+        if reference is None or reference[2] != descriptor:
+            continue
+        if virtual_member(bytecode, mappings, reference[0], reference[1],
+                          reference[2]) == name:
+            return True
+    return False
+
+
+def entity_id(identifiers, field, where):
+    """The registry id one `EntityType` field was registered under."""
+    path = identifiers.get(field)
+    if path is None:
+        fail(f"{where}: {CLASSES['entity_type']}.{field} is not a registered type")
+    return "minecraft:" + path
+
+
+def bootstrap_index(operand, where):
+    match = re.search(r"InvokeDynamic #(\d+)", operand)
+    if match is None:
+        fail(f"{where}: invokedynamic {operand!r} carries no bootstrap index")
+    return int(match.group(1))
+
+
+def spawn_placements(bytecode, mappings, obf, identifiers):
+    """Every `SpawnPlacements.register` call, in bytecode order.
+
+    One registration is four pushes and one call: `getstatic EntityType.X`,
+    `getstatic SpawnPlacementTypes.Y`, `getstatic Heightmap$Types.Z`, and an
+    `invokedynamic` whose BootstrapMethods handle is the predicate method. The
+    entity is the registry id the same `EntityType` field was registered under,
+    the two constants are named through the pinned mappings, and the predicate is
+    the method the handle points at, so the table carries no hand-written row.
+    """
+    owner = obf["spawn_placements"]
+    named = CLASSES["spawn_placements"]
+    entity = obf["entity_type"]
+    placement = obf["spawn_placement_types"]
+    heightmap = obf["heightmap_types"]
+    register = (f"(L{entity};L{obf['spawn_placement_type']};L{heightmap};"
+                f"L{obf['spawn_predicate']};)V")
+    where = f"{named}.<clinit>"
+    handles = bootstrap_handles(bytecode.verbose(owner))
+    rows = []
+    pending = []
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode == "getstatic":
+            pending.append(("field", field_ref(operand, owner)))
+            continue
+        if opcode == "invokedynamic":
+            pending.append(("dynamic", bootstrap_index(operand, where)))
+            continue
+        if not opcode.startswith("invoke"):
+            continue
+        reference = call_ref(operand, owner)
+        arguments, pending = pending, []
+        if reference is None or reference[2] != register:
+            continue
+        kinds = [kind for kind, _ in arguments]
+        if kinds != ["field", "field", "field", "dynamic"]:
+            fail(f"{where}: a registration pushes {kinds}")
+        (type_owner, type_field), (placement_owner, placement_field), \
+            (height_owner, height_field) = [value for _, value in arguments[:3]]
+        index = arguments[3][1]
+        if type_owner != entity:
+            fail(f"{where}: a registration names {type_owner}, not {entity}")
+        if placement_owner != placement or height_owner != heightmap:
+            fail(f"{where}: a registration pushes {placement_owner}, {height_owner}")
+        handle = handles.get(index)
+        if handle is None:
+            fail(f"{where}: bootstrap #{index} carries no static predicate handle")
+        predicate_owner = mappings.named_class(handle[0])
+        if predicate_owner is None:
+            fail(f"{where}: predicate owner {handle[0]} is not in the mappings")
+        predicate_method = virtual_member(bytecode, mappings, handle[0], handle[1],
+                                          handle[2])
+        if predicate_method is None:
+            fail(f"{where}: {handle} names no mapped predicate")
+        rows.append({
+            "entity": entity_id(identifiers, type_field, where),
+            "placement_type": enum_slug(
+                mappings.named_field(placement, placement_field), where),
+            "heightmap": enum_slug(
+                mappings.named_field(heightmap, height_field), where),
+            "predicate_owner": predicate_owner,
+            "predicate_method": predicate_method,
+        })
+    if len(rows) != len({row["entity"] for row in rows}):
+        fail(f"{where}: registers one entity type twice")
+    if len(rows) != EXPECTED["spawn_placements"]:
+        fail(f"{where}: registers {len(rows)} types, "
+             f"expected {EXPECTED['spawn_placements']}")
+    return {"count": len(rows), "rows": rows}
+
+
+def enum_by_field(bytecode, owner, named):
+    """{field: (constant, [int arguments], [field references])} for one enum.
+
+    `enum_rows` lists the constants in initialiser order and
+    `vanilla_graphics_facts.enum_constants` answers the same as a list of
+    name/ints rows; this is the field-keyed inverse, which is what a `getstatic`
+    in another class answers, and it keeps the field references too: the integers
+    after the ordinal are the ones the constructor stores, and a `getstatic`
+    among the arguments is the enum member the constant points at, which is how
+    `TropicalFish$Pattern.KOB` names its `Base`.
+    """
+    constants = {}
+    for field, declared, pending in store_groups(static_body(bytecode, owner, named),
+                                                 owner):
+        if field is None or not any(
+                opcode == "new" and class_ref(operand) == owner
+                for opcode, operand in pending):
+            continue
+        name = None
+        integers = []
+        references = []
+        for opcode, operand in pending:
+            value = pushed_value((opcode, operand))
+            if value is None:
+                if opcode == "getstatic":
+                    reference = field_ref(operand, owner)
+                    if reference is not None:
+                        references.append(reference)
+                continue
+            if value[0] == "string" and name is None:
+                name = value[1]
+            elif value[0] == "int":
+                integers.append(value[1])
+        if name is None:
+            fail(f"{named}.{field[1]} is built without a constant name")
+        constants[field[1]] = (name, integers, references)
+    if not constants:
+        fail(f"{named} registers no enum constant")
+    return constants
+
+
+def constant_entry(table, reference, owner, where):
+    """The enum constant a `getstatic` names, with the owner it must name."""
+    if reference is None or reference[0] != owner or reference[1] not in table:
+        fail(f"{where}: {reference} is not a constant of {owner}")
+    return table[reference[1]]
+
+
+def tropical_fish_variants(bytecode, obf):
+    """`TropicalFish.COMMON_VARIANTS` as the packed triple a spawn resolves to.
+
+    Each entry is `new TropicalFish$Variant(pattern, baseColor, patternColor)`.
+    `TropicalFish$Pattern.<init>` stores `base.shape | index << 8` as the
+    pattern's packed id and `DyeColor.<init>` stores the dye id, so the three
+    integers are read off the jar's own enum initialisers instead of being
+    written down here.
+    """
+    owner = obf["tropical_fish"]
+    named = CLASSES["tropical_fish"]
+    pattern_class = obf["tropical_fish_pattern"]
+    base_class = obf["tropical_fish_base"]
+    dye_class = obf["dye_color"]
+    variant = obf["tropical_fish_variant"]
+    record = f"(L{pattern_class};L{dye_class};L{dye_class};)V"
+    where = f"{named}.<clinit>"
+    patterns = enum_by_field(bytecode, pattern_class,
+                              CLASSES["tropical_fish_pattern"])
+    bases = enum_by_field(bytecode, base_class, CLASSES["tropical_fish_base"])
+    dyes = enum_by_field(bytecode, dye_class, CLASSES["dye_color"])
+    rows = []
+    pending = []
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode == "new":
+            pending = []
+            continue
+        if opcode == "getstatic":
+            pending.append(field_ref(operand, owner))
+            continue
+        if not opcode.startswith("invoke"):
+            continue
+        reference = call_ref(operand, owner)
+        fields, pending = pending, []
+        if reference is None or reference[0] != variant or reference[2] != record:
+            continue
+        if len(fields) != 3 or any(field is None for field in fields):
+            fail(f"{where}: a variant is built from {fields}")
+        pattern, base, colour = fields
+        name, integers, references = constant_entry(patterns, pattern, pattern_class,
+                                                   where)
+        if len(integers) != 2 or len(references) != 1:
+            fail(f"{where}: {name} carries {integers} and {references}")
+        shape = constant_entry(bases, references[0], base_class, where)[1][1]
+        base_name, base_integers, _ = constant_entry(dyes, base, dye_class, where)
+        colour_name, colour_integers, _ = constant_entry(dyes, colour, dye_class, where)
+        rows.append({
+            "pattern": name,
+            "pattern_packed": shape | (integers[1] << 8),
+            "base": base_name,
+            "base_id": base_integers[1],
+            "pattern_color": colour_name,
+            "pattern_color_id": colour_integers[1],
+        })
+    if len(rows) != EXPECTED["tropical_fish_common_variants"]:
+        fail(f"{where}: {len(rows)} common variants, "
+             f"expected {EXPECTED['tropical_fish_common_variants']}")
+    return rows
+
+
+def finalize_signature(obf):
+    """The descriptor every `Mob.finalizeSpawn` override declares."""
+    return (f"(L{obf['server_level_accessor']};L{obf['difficulty_instance']};"
+            f"L{obf['mob_spawn_type']};L{obf['spawn_group_data']};)"
+            f"L{obf['spawn_group_data']};")
+
+
+def finalize_body(bytecode, mappings, obf, klass, where):
+    """The one body `klass` declares under the `finalizeSpawn` descriptor."""
+    member = mappings.method_obf(klass, "finalizeSpawn")
+    signature = finalize_signature(obf)
+    bodies = [body for printed, body in bytecode.methods(klass).items()
+              if printed.split("(")[0].split()[-1] == member
+              and signature_descriptor(printed) == signature]
+    if len(bodies) != 1:
+        fail(f"{where}: {klass} declares {len(bodies)} finalizeSpawn bodies")
+    return bodies[0]
+
+
+def constructor_body(bytecode, klass, descriptor, where):
+    """The one constructor of `klass` declared at `descriptor`.
+
+    The descriptor comes from the call site, because a group-data class may
+    overload its constructor on the shape of the value it is handed
+    (`AgeableMobGroupData(boolean)` next to `AgeableMobGroupData(float)`).
+    """
+    simple = klass.rsplit(".", 1)[-1]
+    printed_bodies = [(printed, body) for printed, body in bytecode.methods(klass).items()
+                      if printed.split("(")[0].split()[-1] == simple]
+    bodies = [body for printed, body in printed_bodies
+              if parameters_match(descriptor, printed)]
+    if not bodies:
+        # javap prints a varargs parameter as `cgq$d...`, which the descriptor
+        # grammar does not spell, so the parameter count is the fallback and a
+        # second candidate still fails the run.
+        bodies = [body for printed, body in printed_bodies
+                  if param_count(printed) == descriptor_arity(descriptor)]
+    if len(bodies) != 1:
+        fail(f"{where}: {klass} declares {len(bodies)} constructors at {descriptor}")
+    return bodies[0]
+
+
+def forwarded_arguments(instructions, arguments, where):
+    """The values a constructor hands its super call.
+
+    A literal is the value the jar pushes; a load of slot `n` is the `n`-th
+    parameter of the constructor being read, substituted from `arguments`; an
+    argument the reader could not resolve is None and fails where it is used.
+    """
+    values = []
+    for instruction in instructions:
+        value = pushed_value(instruction)
+        if value is not None:
+            values.append(value[1])
+            continue
+        source = argument_source(instruction, None)
+        if source is None or source[0] != "param":
+            continue
+        slot = source[1]
+        if slot == 0:
+            continue
+        if arguments is None or slot - 1 >= len(arguments):
+            values.append(None)
+            continue
+        values.append(arguments[slot - 1])
+    return values
+
+
+def group_data_values(bytecode, mappings, klass, descriptor, arguments, where):
+    """(shouldSpawnBaby, babySpawnChance) of one group-data constructor.
+
+    The subclass constructors only forward; the values stop at
+    `AgeableMobGroupData`'s own constructor, which is the one that stores its
+    parameters into the fields the mappings name `shouldSpawnBaby` and
+    `babySpawnChance`. A subclass that is not reachable from that class is not a
+    group data this reader understands.
+    """
+    body = constructor_body(bytecode, klass, descriptor, where)
+    # A constructor forwards either to itself (`this(boolean, float)`, which is
+    # how the two public `AgeableMobGroupData` constructors reach the one that
+    # stores the fields) or to its superclass.
+    forwards = (klass, parent_class(bytecode, mappings, klass))
+    for index, (opcode, operand) in enumerate(body):
+        if opcode != "invokespecial":
+            continue
+        reference = call_ref(operand, klass)
+        if reference is None or reference[1] != "<init>":
+            continue
+        if reference[0] not in forwards:
+            continue
+        forwarded = forwarded_arguments(body[:index], arguments, where)
+        return group_data_values(bytecode, mappings, reference[0], reference[2],
+                                 forwarded, where)
+    stored = {}
+    for index, (opcode, operand) in enumerate(body):
+        if opcode != "putfield":
+            continue
+        reference = field_ref(operand, klass)
+        name = mappings.try_named_field(klass, reference[1]) if reference else None
+        if name is None or index == 0:
+            continue
+        source = argument_source(body[index - 1], klass)
+        if source is None or source[0] != "param":
+            continue
+        stored[name] = source[1] - 1
+    values = {}
+    for key in ("shouldSpawnBaby", "babySpawnChance"):
+        if key not in stored:
+            fail(f"{where}: {klass} stores no {key}")
+        position = stored[key]
+        if arguments is None or position >= len(arguments) or arguments[position] is None:
+            fail(f"{where}: {klass} takes its {key} from a value this reader cannot follow")
+        values[key] = arguments[position]
+    return bool(values["shouldSpawnBaby"]), float(values["babySpawnChance"])
+
+
+def is_subclass(bytecode, mappings, klass, ancestor):
+    """True when `klass` is `ancestor` or a subclass of it."""
+    current = klass
+    while current is not None:
+        if current == ancestor:
+            return True
+        current = parent_class(bytecode, mappings, current)
+    return False
+
+
+def group_data_construction(bytecode, mappings, obf, body, where):
+    """The ageable group data one `finalizeSpawn` body builds, or None."""
+    found = []
+    klass = None
+    pending = []
+    for opcode, operand in body:
+        if opcode == "new":
+            klass, pending = class_ref(operand), []
+            continue
+        if klass is None:
+            continue
+        if opcode == "invokespecial":
+            reference = call_ref(operand, klass)
+            if reference is not None and reference[1] == "<init>":
+                if reference[0] == klass and is_subclass(
+                        bytecode, mappings, klass, obf["ageable_group_data"]):
+                    found.append(group_data_values(
+                        bytecode, mappings, klass, reference[2],
+                        forwarded_arguments(pending, None, where), where))
+                klass = None
+            continue
+        pending.append((opcode, operand))
+    if len(found) > 1:
+        fail(f"{where}: builds {len(found)} ageable group data objects")
+    return found[0] if found else None
+
+
+def group_size_gate(bytecode, mappings, klass, body, where):
+    """(minimum pack index, whether the body then draws the baby chance).
+
+    The gate is the comparison the body applies to `getGroupSize()`; the draw
+    tells the two vanilla shapes apart: `AgeableMob` gates on `> 0` and then
+    rolls `nextFloat() <= babySpawnChance`, while Fox and Axolotl gate on `>= 2`
+    and set the age outright, so their third member is always a baby.
+    """
+    gates = []
+    instructions = list(body)
+    for index, (opcode, operand) in enumerate(instructions):
+        if not opcode.startswith("invoke"):
+            continue
+        reference = call_ref(operand, klass)
+        if reference is None or reference[2] != GET_GROUP_SIZE[1]:
+            continue
+        if virtual_member(bytecode, mappings, reference[0], reference[1],
+                          reference[2]) != GET_GROUP_SIZE[0]:
+            continue
+        constants = []
+        shape = None
+        for later in instructions[index + 1:]:
+            value = pushed_value(later)
+            if value is not None:
+                if value[0] != "int":
+                    fail(f"{where}: the group-size test pushes {value}")
+                constants.append(value[1])
+                continue
+            shape = GROUP_SIZE_BRANCHES.get(later[0])
+            if shape is None:
+                fail(f"{where}: the group-size test branches with {later[0]}")
+            break
+        if shape is None:
+            fail(f"{where}: the group-size test never compares its result")
+        gates.append(shape(constants))
+    if len(gates) > 1:
+        fail(f"{where}: tests the group size {len(gates)} times")
+    if not gates:
+        return None, False
+    return gates[0], calls_member(bytecode, mappings, klass, body, BABY_SPAWN_CHANCE)
+
+
+def flat_baby_roll(bytecode, mappings, klass, obf, body, where):
+    """The `nextFloat() < C` a body rolls straight into `setBaby(true)`.
+
+    Hoglin and Piglin set the age themselves instead of going through group
+    data, and the roll compiles to `nextFloat()`, the constant, a float compare,
+    a branch that skips the baby branch, and `setBaby(true)` as the fall-through.
+    Any other float compare in these bodies belongs to equipment, loot or a
+    variant roll and is not a baby roll, so it is not counted. The draw is
+    identified by the `RandomSource` role rather than by name, because the pinned
+    mappings carry no line numbers for an abstract interface member.
+    """
+    instructions = list(body)
+    rolls = []
+    # The roll is seven instructions wide (draw, constant, compare, branch, the
+    # `aload_0`/`iconst_1` pair and the setter), so a shorter tail cannot hold one.
+    for index in range(max(0, len(instructions) - 6)):
+        opcode, operand = instructions[index]
+        if not opcode.startswith("invoke"):
+            continue
+        reference = call_ref(operand, klass)
+        if (reference is None or reference[2] != NEXT_FLOAT[1]
+                or reference[0] != obf["random_source"]):
+            continue
+        step = index + 1
+        value = pushed_value(instructions[step])
+        if value is None or value[0] != "float":
+            continue
+        constant = value[1]
+        step += 1
+        if instructions[step][0] not in ("fcmpg", "fcmpl"):
+            continue
+        step += 1
+        if instructions[step][0] not in ("ifge", "ifgt"):
+            continue
+        if [code for code, _ in instructions[step + 1:step + 3]] != ["aload_0",
+                                                                     "iconst_1"]:
+            continue
+        call = instructions[step + 3]
+        if not call[0].startswith("invoke"):
+            continue
+        reference = call_ref(call[1], klass)
+        if reference is None or reference[2] != SET_BABY[1]:
+            continue
+        if virtual_member(bytecode, mappings, reference[0], reference[1],
+                          reference[2]) != SET_BABY[0]:
+            continue
+        rolls.append(constant)
+    if len(rolls) > 1:
+        fail(f"{where}: rolls {len(rolls)} baby chances directly")
+    return rolls[0] if rolls else None
+
+
+def baby_rule(group, gate, gate_draws, flat, sets_baby):
+    """The baby facts one `finalizeSpawn` body establishes."""
+    if gate is not None and not gate_draws:
+        return {"baby_rule": "size_threshold", "baby_chance": 1.0,
+                "min_group_index_for_baby": gate, "can_spawn_baby_naturally": True}
+    if group is not None:
+        should, chance = group
+        return {"baby_rule": "group_data",
+                "baby_chance": chance if should else 0.0,
+                "min_group_index_for_baby": gate,
+                "can_spawn_baby_naturally": bool(should and chance > 0)}
+    if flat is not None:
+        return {"baby_rule": "flat_roll", "baby_chance": flat,
+                "min_group_index_for_baby": None,
+                "can_spawn_baby_naturally": flat > 0}
+    return {"baby_rule": "own_roll", "baby_chance": None,
+            "min_group_index_for_baby": None,
+            "can_spawn_baby_naturally": sets_baby}
+
+
+def calls_super(klass, obf, body):
+    """True when the override forwards to the superclass `finalizeSpawn`."""
+    signature = finalize_signature(obf)
+    for opcode, operand in body:
+        if opcode != "invokespecial":
+            continue
+        reference = call_ref(operand, klass)
+        if reference is not None and reference[2] == signature:
+            return True
+    return False
+
+
+def own_baby_rule(bytecode, mappings, obf, klass, body, where):
+    """The baby facts one `finalizeSpawn` body establishes on its own."""
+    gate, gate_draws = group_size_gate(bytecode, mappings, klass, body, where)
+    return baby_rule(group_data_construction(bytecode, mappings, obf, body, where),
+                     gate, gate_draws,
+                     flat_baby_roll(bytecode, mappings, klass, obf, body, where),
+                     calls_member(bytecode, mappings, klass, body, SET_BABY))
+
+
+def spawn_baby_facts(bytecode, mappings, obf, klass, where):
+    """Every baby rule a spawn of `klass` runs, leaf class first.
+
+    `finalizeSpawn` is a virtual chain, not one roll: Hoglin rolls its own 20%
+    and then reaches `AgeableMob`'s pack chance, Horse builds its own group data
+    while Donkey only reaches `AbstractHorse`'s, and Wolf's pack data turns the
+    ageable chance off again. So the chain is kept whole and the caller picks the
+    rule that governs the type.
+    """
+    rules = []
+    current = klass
+    while current is not None:
+        if "finalizeSpawn" in mappings.declared_methods(current):
+            body = finalize_body(bytecode, mappings, obf, current, where)
+            rules.append({"class": mappings.named_class(current),
+                          **own_baby_rule(bytecode, mappings, obf, current, body, where)})
+        current = parent_class(bytecode, mappings, current)
+    if not rules:
+        fail(f"{where}: {klass} declares no finalizeSpawn in its chain")
+    return rules
+
+
+def finalize_spawn(bytecode, mappings, obf, types):
+    """Every `finalizeSpawn` override and the baby rule each mob resolves to.
+
+    `types` is `entity_types`, because the class a registration's factory names
+    is the class the type actually instantiates: a type that inherits its
+    attribute supplier still registers its own class, and `finalizeSpawn`
+    dispatches from that class.
+    """
+    named = CLASSES["mob"]
+    obf_of = {named_class: klass for klass, named_class in mappings.classes.items()}
+    by_class = {}
+    for row in types:
+        klass = obf_of.get(row["entity_class"])
+        if klass is None:
+            continue
+        by_class.setdefault(klass, []).append(row["id"])
+    overrides = []
+    for klass in sorted(owner for owner in mappings.classes
+                        if "finalizeSpawn" in mappings.declared_methods(owner)):
+        where = f"{named}.{klass}"
+        body = finalize_body(bytecode, mappings, obf, klass, where)
+        entities = by_class.get(klass, [])
+        overrides.append({
+            "class": mappings.named_class(klass),
+            "entity": entities[0] if len(entities) == 1 else None,
+            "calls_super": calls_super(klass, obf, body),
+            **own_baby_rule(bytecode, mappings, obf, klass, body, where),
+        })
+    mobs = {}
+    for klass, entities in by_class.items():
+        if not is_subclass(bytecode, mappings, klass, obf["mob"]):
+            continue
+        for identifier in entities:
+            chain = spawn_baby_facts(bytecode, mappings, obf, klass, identifier)
+            # The rule that governs the type is the leaf-most override that
+            # establishes one: an override that only sets a colour and forwards
+            # leaves the next class' rule in charge.
+            governing_index = next((index for index, row in enumerate(chain)
+                                    if row["baby_rule"] != "own_roll"), 0)
+            governing = chain[governing_index]
+            # A group data chance is consumed by the class that reads it, which
+            # is the override at or above the one that built the data, so its pack
+            # gate is looked up from there: Horse builds its own data and
+            # `AgeableMob` applies it to members after the first. A roll a class
+            # makes itself is not gated by the pack index at all.
+            gate = governing["min_group_index_for_baby"]
+            if gate is None and governing["baby_rule"] == "group_data":
+                gate = next((row["min_group_index_for_baby"]
+                             for row in chain[governing_index:]
+                             if row["min_group_index_for_baby"] is not None), None)
+            mobs[identifier] = {
+                "entity_class": mappings.named_class(klass),
+                "declaring_class": chain[0]["class"],
+                "overrides_finalize_spawn": chain[0]["class"]
+                                            == mappings.named_class(klass),
+                "baby_rule": governing["baby_rule"],
+                "baby_chance": governing["baby_chance"],
+                "min_group_index_for_baby": gate,
+                "can_spawn_baby_naturally": governing["can_spawn_baby_naturally"],
+                "finalize_chain": chain,
+            }
+    if len(overrides) != EXPECTED["finalize_spawn_overrides"]:
+        fail(f"{len(overrides)} finalizeSpawn overrides, "
+             f"expected {EXPECTED['finalize_spawn_overrides']}")
+    if len(mobs) != EXPECTED["finalize_spawn_mobs"]:
+        fail(f"{len(mobs)} mob types, expected {EXPECTED['finalize_spawn_mobs']}")
+    return {
+        "override_count": len(overrides),
+        "overrides": overrides,
+        "mobs": mobs,
+        "tropical_fish_common_variants": tropical_fish_variants(bytecode, obf),
+    }
+
+
 # --- creative tabs ---------------------------------------------------------
 
 def key_fields(bytecode, mappings, owner, named, key_class):
@@ -2742,8 +3445,10 @@ def build(jar_path, mappings_path, pack=None):
             "entity type's dimensions, category, fire immunity, client tracking range, "
             "sync interval, attribute supplier health and despawn/persistence/pickup "
             "behaviour, the mob variant registries and enums in registration order, "
-            "every entity renderer's shadow radius and default texture, and every "
-            "creative tab's ordered item list. "
+            "every entity renderer's shadow radius and default texture, every "
+            "creative tab's ordered item list, every spawn placement registration "
+            "with its predicate, and every finalizeSpawn override with the baby rule "
+            "it establishes. "
             "`derivation` names the tier of every section: `resource` reads jar members "
             "only, `bytecode` disassembles the jar's classes with javap and resolves "
             "them through the pinned official mappings. Nothing here is copied from "
@@ -2766,13 +3471,17 @@ def build(jar_path, mappings_path, pack=None):
         bytecode = Bytecode(payload, work)
         obf = facts["obf"]
         facts["map_decorations"] = map_decorations(bytecode, mappings, obf)
-        facts["entity_types"] = entity_behaviour(
-            bytecode, mappings, obf, entity_types(bytecode, mappings, obf))
+        types = entity_types(bytecode, mappings, obf)
+        facts["entity_types"] = entity_behaviour(bytecode, mappings, obf, types)
         facts["mob_variants"] = mob_variants(bytecode, mappings, obf)
         shadows, textures = entity_renderer_facts(bytecode, mappings, obf)
         facts["entity_shadow_radii"] = shadows
         facts["entity_default_textures"] = textures
         facts["creative_tabs"] = creative_tabs(bytecode, mappings, obf)
+        identifiers = entity_registration_ids(bytecode, mappings, obf)
+        facts["spawn_placements"] = spawn_placements(bytecode, mappings, obf,
+                                                     identifiers)
+        facts["finalize_spawn"] = finalize_spawn(bytecode, mappings, obf, types)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return facts, pack_state
@@ -3021,6 +3730,82 @@ def validate(facts):
         for marker in tab["generators"]:
             if not marker.get("generator"):
                 fail(f"artifact creative tab {tab['id']} has a nameless generator")
+    placements = facts["spawn_placements"]
+    if (placements["count"] != EXPECTED["spawn_placements"]
+            or len(placements["rows"]) != placements["count"]):
+        fail(f"artifact carries {len(placements['rows'])} spawn placements, expected "
+             f"{EXPECTED['spawn_placements']}")
+    registered = set()
+    for row in placements["rows"]:
+        for field in ("entity", "placement_type", "heightmap", "predicate_owner",
+                      "predicate_method"):
+            if not row.get(field):
+                fail(f"artifact spawn placement {row['entity']} misses {field}")
+        if row["entity"] in registered:
+            fail(f"artifact spawn placement {row['entity']} is registered twice")
+        registered.add(row["entity"])
+        for field in ("placement_type", "heightmap"):
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", row[field]):
+                fail(f"artifact spawn placement {row['entity']} carries {field} "
+                     f"{row[field]}")
+        if not row["predicate_owner"].startswith("net.minecraft."):
+            fail(f"artifact spawn placement {row['entity']} names no predicate owner")
+    finalise = facts["finalize_spawn"]
+    overrides = finalise["overrides"]
+    expected = EXPECTED["finalize_spawn_overrides"]
+    if len(overrides) != expected or finalise["override_count"] != expected:
+        fail(f"artifact carries {len(overrides)} finalizeSpawn overrides, "
+             f"expected {expected}")
+    for row in finalise["overrides"]:
+        if not row["class"].startswith("net.minecraft."):
+            fail(f"artifact finalizeSpawn override names no class: {row['class']}")
+        if not isinstance(row["calls_super"], bool):
+            fail(f"artifact finalizeSpawn override {row['class']} has no super call flag")
+    rules = [(f"overrides {row['class']}", row) for row in finalise["overrides"]]
+    for entity, row in finalise["mobs"].items():
+        rules.append((f"mobs {entity}", row))
+        if not row["finalize_chain"]:
+            fail(f"artifact finalizeSpawn mob {entity} carries no finalize chain")
+        if row["finalize_chain"][0]["class"] != row["declaring_class"]:
+            fail(f"artifact finalizeSpawn mob {entity} starts its chain at "
+                 f"{row['finalize_chain'][0]['class']}")
+        for index, step in enumerate(row["finalize_chain"]):
+            rules.append((f"mobs {entity} chain [{index}]", step))
+    for label, row in rules:
+        rule = row["baby_rule"]
+        if rule not in BABY_RULES:
+            fail(f"artifact finalizeSpawn {label} has no known baby rule: {rule}")
+        if rule == "own_roll" and row["baby_chance"] is not None:
+            fail(f"artifact finalizeSpawn {label} rolls a chance it does not model")
+        if rule != "own_roll" and not isinstance(row["baby_chance"], float):
+            fail(f"artifact finalizeSpawn {label} carries no baby chance")
+        if rule == "size_threshold" and row["min_group_index_for_baby"] != 2:
+            fail(f"artifact finalizeSpawn {label} has a size threshold of "
+                 f"{row['min_group_index_for_baby']}")
+        if rule == "group_data" and row["min_group_index_for_baby"] not in (None, 1):
+            fail(f"artifact finalizeSpawn {label} gates the ageable chance at "
+                 f"{row['min_group_index_for_baby']}")
+        if rule == "flat_roll" and row["min_group_index_for_baby"] is not None:
+            fail(f"artifact finalizeSpawn {label} gates its own roll by pack index")
+    for entity, row in finalise["mobs"].items():
+        if not entity.startswith("minecraft:"):
+            fail(f"artifact finalizeSpawn mob {entity} is unnamespaced")
+        if row["overrides_finalize_spawn"] != (row["declaring_class"]
+                                               == row["entity_class"]):
+            fail(f"artifact finalizeSpawn mob {entity} disagrees with its declaring "
+                 "class")
+        if (row["baby_rule"] == "group_data") and not row["can_spawn_baby_naturally"]:
+            if row["baby_chance"] != 0.0:
+                fail(f"artifact finalizeSpawn mob {entity} cannot spawn a baby but "
+                     f"carries chance {row['baby_chance']}")
+    variants = finalise["tropical_fish_common_variants"]
+    if len(variants) != EXPECTED["tropical_fish_common_variants"]:
+        fail(f"artifact carries {len(variants)} tropical fish variants, expected "
+             f"{EXPECTED['tropical_fish_common_variants']}")
+    for row in variants:
+        if row["pattern_packed"] >> 8 > 11 or row["base_id"] > 15 \
+                or row["pattern_color_id"] > 15:
+            fail(f"artifact tropical fish variant {row['pattern']} is out of range")
     return facts
 
 

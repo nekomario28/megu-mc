@@ -1351,6 +1351,46 @@ fn vault_block_entity(tag: &Tag) -> Tag {
     Tag::Compound(fields)
 }
 
+/// The banner family by block name: standing banners and wall banners alike (`*_wall_banner`
+/// ends in `_banner`, so one predicate covers both).
+fn banner_family(name: &str) -> bool {
+    name.ends_with("_banner")
+}
+
+/// `BannerBlockEntity.saveAdditional`'s saved form of a template's banner tag.
+///
+/// A banner's template compound is *almost* its saved record: `patterns` and `CustomName`
+/// are the only two keys `saveAdditional` writes, and the first one is conditional. Pinned
+/// 1.21.1 bytecode (`javap -c dpw`): `dpw.b(ub,jo$a)` loads `this.patterns`
+/// (`getfield #59 f:Ldpy;`), compares it against `BannerPatternLayers.EMPTY`
+/// (`getstatic #57 dpy.a:Ldpy; invokevirtual #103 dpy.equals`), and `ifne 55` jumps past the
+/// whole `patterns` encode when they are equal. `dpy` is a record over its `List` (so
+/// `equals` is the component's value equality) and its codec `dpy.b` is
+/// `dpy$b.a.listOf().xmap((Function)lambda, (Function)lambda)` (`dpy.<clinit>` 19–42), so
+/// a decoded empty list IS `EMPTY` and never survives a load/save round trip.
+/// `loadAdditional` (`dpw.a`) reads the key only when `ub.e("patterns")` is true, so
+/// omitting an empty list is lossless.
+///
+/// The woodland mansion pieces ship both cases: `1x2_a1` and `1x2_d3` carry
+/// `{patterns: [], id: "minecraft:banner"}`, which native saves as `{id}`, while `1x2_d1`
+/// carries `{patterns: [{color: white, pattern: minecraft:flower}], id}` and native saves
+/// that list back. This port carried the template bytes through, so the pinned 646-chunk M2
+/// comparison caught the extra empty `patterns` at all 24 mansion banners and no diff at the
+/// layered one.
+fn banner_block_entity(tag: &Tag) -> Tag {
+    let mut fields = match tag {
+        Tag::Compound(fields) => fields.clone(),
+        _ => BTreeMap::new(),
+    };
+    let empty_patterns = fields
+        .get(&NbtString::text("patterns"))
+        .is_some_and(|patterns| matches!(patterns, Tag::List(_, layers) if layers.is_empty()));
+    if empty_patterns {
+        fields.remove(&NbtString::text("patterns"));
+    }
+    Tag::Compound(fields)
+}
+
 fn write_template_block(
     ctx: &mut crate::generation_context::FC, reg: &BReg, placement: Placement,
     block: &BlockInfo, clip: [i32; 6], written: &mut Vec<Pos>,
@@ -1688,6 +1728,9 @@ impl Template {
     /// The block-entity families whose saved chunk record *is* the template's own
     /// compound: `saveAdditional` writes back exactly the keys `loadAdditional` read,
     /// so a verbatim carry is the whole round trip and no payload field can misfile it.
+    /// A banner is the one family whose round trip is not byte-for-byte — an empty
+    /// `patterns` list is never written — so its carry goes through
+    /// [`banner_block_entity`].
     ///
     /// Pinned 1.21.1 bytecode, one family each:
     ///
@@ -1702,9 +1745,7 @@ impl Template {
     /// A sign is *not* here even though its record is just as self-describing: the
     /// `Sign` payload also fills the live `signs()` store, so it keeps its own route.
     pub(crate) fn saved_record_is_template(name: &str) -> bool {
-        matches!(name, "minecraft:brewing_stand" | "minecraft:comparator")
-            || name.ends_with("_banner")
-            || name.ends_with("_wall_banner")
+        matches!(name, "minecraft:brewing_stand" | "minecraft:comparator") || banner_family(name)
     }
 
     /// The part of a template block entity's tag the generation payload has no field
@@ -1966,7 +2007,7 @@ impl Template {
         Ok(crate::generation_payload::GenerationPayload::SpawnerEntity(id))
     }
 
-    /// A trial spawner's or vault's block-entity NBT. These block entities are
+    /// A trial spawner's, a vault's or a banner's block-entity NBT. These block entities are
     /// configured by open-ended, data-driven compounds — the trial spawner's
     /// `normal_config`/`ominous_config`/`spawn_potentials` (which name the
     /// breeze/zombie/bogged a trial chamber spawns) and the vault's
@@ -1977,7 +2018,9 @@ impl Template {
     /// [`vault_block_entity`]) rather than the template's bytes: the pinned server
     /// saves a trial spawner's ominous config merged with its normal config and a
     /// vault's two default-empty data compounds, and carrying the template through
-    /// verbatim lost both.
+    /// verbatim lost both. A banner is the same story one key narrower: its
+    /// `saveAdditional` writes `patterns` only while the list is non-empty
+    /// ([`banner_block_entity`]).
     fn block_entity_payload(
         tag: &Tag,
         name: &str,
@@ -1986,6 +2029,7 @@ impl Template {
         let canonical = match name {
             "minecraft:trial_spawner" => trial_spawner_block_entity(tag),
             "minecraft:vault" => vault_block_entity(tag),
+            _ if banner_family(name) => banner_block_entity(tag),
             _ => tag.clone(),
         };
         let bytes = crate::nbt::write_named(&NbtString::text(""), &canonical)
@@ -5827,6 +5871,58 @@ mod tests {
                 crate::nbt::write_named(&NbtString::text(""), &tag).unwrap()
             )),
             "the banner record is the template's compound, verbatim"
+        );
+    }
+
+    /// A woodland mansion banner's template ships `{patterns: [], id}` (`1x2_a1`/`1x2_d3`),
+    /// and `BannerBlockEntity.saveAdditional` (`dpw.b`) skips the key while the layer list
+    /// equals `BannerPatternLayers.EMPTY`, so the staged record is `{id}` alone. The pinned
+    /// 646-chunk M2 comparison had that empty list saved at all 24 mansion
+    /// `brown_wall_banner`s while native wrote only `id`. A layered banner — `1x2_d1`'s
+    /// `white`/`flower`, the outpost's ominous banner — still rides through verbatim.
+    #[test]
+    fn a_patternless_banner_stages_only_its_id() {
+        use crate::generation_payload::GenerationPayload;
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:brown_wall_banner", None);
+        let patternless = tag_of(vec![
+            ("id", text_tag("minecraft:banner")),
+            // The mansion's pinned bytes: a `TAG_List` of `TAG_End`, length 0
+            // (`09 00 00 00 00 00 00 00`).
+            ("patterns", Tag::List(0, Vec::new())),
+        ]);
+        let Ok(GenerationPayload::BlockEntityNbt(bytes)) =
+            Template::staged_payload(&patternless, state, reg)
+        else {
+            panic!("a banner's record is its block-entity NBT");
+        };
+        assert_eq!(
+            decode(&bytes),
+            tag_of(vec![("id", text_tag("minecraft:banner"))]),
+            "an empty pattern list is not part of the record vanilla saves"
+        );
+        let layered = tag_of(vec![
+            ("id", text_tag("minecraft:banner")),
+            (
+                "patterns",
+                Tag::List(
+                    10,
+                    vec![tag_of(vec![
+                        ("pattern", text_tag("minecraft:rhombus")),
+                        ("color", text_tag("cyan")),
+                    ])],
+                ),
+            ),
+        ]);
+        let Ok(GenerationPayload::BlockEntityNbt(bytes)) =
+            Template::staged_payload(&layered, state, reg)
+        else {
+            panic!("a banner's record is its block-entity NBT");
+        };
+        assert_eq!(
+            decode(&bytes),
+            layered,
+            "a non-empty pattern list rides through verbatim"
         );
     }
 

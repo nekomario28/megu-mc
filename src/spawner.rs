@@ -4,13 +4,28 @@ use crate::{generation_math::Lcg, nbt::{NbtString, Tag}};
 type Pos=(i32,i32,i32);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LightRules {pub block:[i32;2],pub sky:[i32;2]}
+/// The entity type one spawner names, resolved from its `SpawnData.entity.id`.
+/// `BaseSpawner` never inspects the registry itself: `EntityType.by` answers the
+/// type, and every later query — the spawn AABB, the hit points, the
+/// `SpawnPlacements` rule — is made for that type. The runtime owns the answer,
+/// so a modded id it did not register stays inert here instead of failing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EntityRef(i64);
+impl EntityRef {
+    pub(crate) const fn new(id:i64)->Self {EntityRef(id)}
+    pub(crate) const fn id(self)->i64 {self.0}
+}
 pub(crate) trait World {
+    /// `EntityType.by(SpawnData.getEntityToSpawn())`: the type this spawner
+    /// names, or `None` when no registry holds it. Vanilla re-arms the delay and
+    /// returns before touching a position or a light level.
+    fn resolve(&mut self,entity_id:&str)->Option<EntityRef>;
     fn active(&mut self,origin:Pos,range:i32)->bool;
-    fn no_collision(&mut self,pos:[f64;3])->bool;
-    fn rules(&mut self,pos:[f64;3],custom:Option<LightRules>,random:&mut Lcg)->bool;
-    fn nearby(&mut self,origin:Pos,range:i32)->usize;
-    fn unobstructed(&mut self,pos:[f64;3])->bool;
-    fn insert(&mut self,pos:[f64;3],yaw:f32)->bool;
+    fn no_collision(&mut self,entity:EntityRef,pos:[f64;3])->bool;
+    fn rules(&mut self,entity:EntityRef,pos:[f64;3],custom:Option<LightRules>,random:&mut Lcg)->bool;
+    fn nearby(&mut self,entity:EntityRef,origin:Pos,range:i32)->usize;
+    fn unobstructed(&mut self,entity:EntityRef,pos:[f64;3])->bool;
+    fn insert(&mut self,entity:EntityRef,pos:[f64;3],yaw:f32)->bool;
     fn effects(&mut self,origin:Pos,pos:[f64;3]);
 }
 
@@ -239,8 +254,8 @@ fn weighted_pick<'a>(potentials: &'a [SpawnerPotential], random: &mut Lcg) -> Op
 /// Generated spawners use a single entry and empty potentials; edited spawners
 /// fail closed on a malformed entity id or malformed potentials. An entity id that
 /// is well formed but names nothing registered — a modded `mymod:shadow_knight`, or
-/// a vanilla type this port does not simulate — keeps the spawner's own
-/// `custom_spawn_rules` (or the runtime default) and simply finds nothing to insert.
+/// a vanilla type this port does not simulate — resolves to no type, so the
+/// spawner keeps its own delay armed and inserts nothing.
 pub(crate) fn tick(tag:&mut Tag,origin:Pos,world:&mut impl World,random:&mut Lcg)->Result<(),&'static str>{
     if !matches!(tag,Tag::Compound(_)){return Err("spawner NBT is not a compound");}
     let player_range=if tag.get("MaxNearbyEntities").is_some(){short(tag,"RequiredPlayerRange")}else{16};
@@ -254,6 +269,13 @@ pub(crate) fn tick(tag:&mut Tag,origin:Pos,world:&mut impl World,random:&mut Lcg
     let entity=data.get("entity").ok_or("spawner entity missing")?;
     validate_spawn_data_entity(entity)?;
     let custom=data.get("custom_spawn_rules").map(|v|Ok(LightRules{block:limits(v,"block_light_limit")?,sky:limits(v,"sky_light_limit")?})).transpose()?;
+    // `BaseSpawner.serverTick` (`dby.a`) reads `spawnData.getEntityToSpawn()` and
+    // `EntityType.by` at the head of every iteration (79-100): the type cannot
+    // change inside one cycle, so it is resolved once, and an id no registry
+    // holds re-arms the delay and returns before any position is drawn.
+    let entity_id=entity.get("id").and_then(Tag::string).ok_or("spawner entity id missing")?;
+    let entity_id=entity_id.to_utf8().map_err(|_|MALFORMED_SPAWN_ENTITY)?;
+    let Some(entity_type)=world.resolve(&entity_id) else {reset(tag,random);return Ok(());};
     let fixed=match entity.get("Pos") {Some(Tag::List(6,v))=>v.as_slice(),_=>&[]};
     if fixed.iter().any(|v|!matches!(v,Tag::Double(bits) if f64::from_bits(*bits).is_finite())){
         return Err("invalid spawner position");
@@ -272,11 +294,11 @@ pub(crate) fn tick(tag:&mut Tag,origin:Pos,world:&mut impl World,random:&mut Lcg
                 _=>origin.2 as f64+(random.next_f64()-random.next_f64())*range as f64+0.5,
             }};
         }
-        if !world.no_collision(p)||!world.rules(p,custom,random){continue;}
-        if world.nearby(origin,range) as i32>=max{reset(tag,random);return Ok(());}
+        if !world.no_collision(entity_type,p)||!world.rules(entity_type,p,custom,random){continue;}
+        if world.nearby(entity_type,origin,range) as i32>=max{reset(tag,random);return Ok(());}
         let yaw=random.next_f32()*360.;
-        if !world.unobstructed(p){continue;}
-        if !world.insert(p,yaw){reset(tag,random);return Ok(());}
+        if !world.unobstructed(entity_type,p){continue;}
+        if !world.insert(entity_type,p,yaw){reset(tag,random);return Ok(());}
         world.effects(origin,p);success=true;
     }
     if success{reset(tag,random);}
@@ -299,27 +321,31 @@ mod tests;
 mod mod_spawner_entity_tests {
     use super::*;
 
-    /// A world where every query passes, so a `tick` reaching the insert stage is
-    /// observable as `Ok`: the entity id is the only thing under test.
+    /// A world where every query passes and every well-formed id resolves, so a
+    /// `tick` reaching the insert stage is observable as `Ok`: the entity id is
+    /// the only thing under test.
     struct PermissiveWorld;
 
     impl World for PermissiveWorld {
+        fn resolve(&mut self, _: &str) -> Option<EntityRef> {
+            Some(EntityRef::new(0))
+        }
         fn active(&mut self, _: Pos, _: i32) -> bool {
             true
         }
-        fn no_collision(&mut self, _: [f64; 3]) -> bool {
+        fn no_collision(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn rules(&mut self, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
+        fn rules(&mut self, _: EntityRef, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
             true
         }
-        fn nearby(&mut self, _: Pos, _: i32) -> usize {
+        fn nearby(&mut self, _: EntityRef, _: Pos, _: i32) -> usize {
             0
         }
-        fn unobstructed(&mut self, _: [f64; 3]) -> bool {
+        fn unobstructed(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn insert(&mut self, _: [f64; 3], _: f32) -> bool {
+        fn insert(&mut self, _: EntityRef, _: [f64; 3], _: f32) -> bool {
             true
         }
         fn effects(&mut self, _: Pos, _: [f64; 3]) {}

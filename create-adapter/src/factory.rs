@@ -3,6 +3,13 @@
 //! Create Mod factory adapter bridging world block edits onto `mod-offload`'s
 //! region-isolated `KineticGraph`, `SleepingTransport`, `RecipeProcessor`, and
 //! `FluidNetwork` kernels across arbitrary dynamic dimensions (`dim: i32`).
+//!
+//! Regions isolate scheduled work, not kinetic topology. Vanilla
+//! `RotationPropagator` propagates rotation across chunk and region boundaries,
+//! so a kinetic component — not the block that happens to host it — owns the
+//! region whose graph solves it: every node of a connected network lives in the
+//! graph of the component's lowest block coordinate, and a boundary edit
+//! re-homes each resulting piece onto its own lowest region.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -17,6 +24,7 @@ use mod_adapter_core::capability_bus::{
 };
 use mod_offload::fluid_network::FluidError;
 use mod_offload::kinetic_graph::{GraphError, KineticNode, NetworkStatus, Solution};
+use mod_offload::portal_link::{PortalGateLink, PortalLinkError, PortalLinkTable};
 use mod_offload::recipe_processor::{Drive, Recipe, RecipeError, Stack};
 use mod_offload::region_scheduler::{
     BatchReport, RegionBudget, RegionKey, RegionReport, RegionScheduler, MAX_BATCH_BYTES,
@@ -26,6 +34,9 @@ use mod_offload::sleeping_transport::TransportError;
 
 use crate::blockstates::{CreateBlockRegistry, CreateBlockRole};
 use crate::create_compat::{create_gearbox_transfer_sign, CreateFace, CREATE_MAX_RPM};
+use crate::portal_coupling::{
+    create_portal_kinetic_candidates, PortalKineticBlock, PortalKineticEdge,
+};
 
 /// Create 6.0.x's default symmetric rotation-speed ceiling.
 pub const CREATE_MAX_ROTATION_RPM: f64 = CREATE_MAX_RPM as f64;
@@ -163,6 +174,9 @@ struct PlacedKinetic {
     powered: bool,
     stress_impact: f64,
     stress_capacity: f64,
+    /// Region whose `KineticGraph` holds this node. Shared by every node of a
+    /// connected component, and equal to the component's lowest block region.
+    home: RegionKey,
 }
 
 /// Per-tick region execution summary returned by [`CreateFactory::step_tick`].
@@ -183,7 +197,16 @@ pub struct CreateFactory {
     active_regions_last_tick: usize,
     next_node_id: u32,
     kinetics: HashMap<DimBlockPos, PlacedKinetic>,
+    /// Kinetic edges in canonical `(min, max)` orientation. The ratio is
+    /// stored as `speed[max] = speed[min] * ratio`, so a component that
+    /// changes region graph replays the identical bits.
     kinetic_edges: BTreeMap<(DimBlockPos, DimBlockPos), f64>,
+    /// Undirected adjacency mirror of [`Self::kinetic_edges`], letting a
+    /// component be walked in O(members) when its home region changes.
+    kinetic_neighbors: BTreeMap<DimBlockPos, BTreeSet<DimBlockPos>>,
+    /// Placed kinetic nodes grouped by the region whose graph holds them —
+    /// reconcile operates on one home region's node set at a time.
+    nodes_by_region: BTreeMap<RegionKey, BTreeSet<DimBlockPos>>,
     /// Per-node publish gate: the committed fingerprint of each block
     /// entity's last-exported [`Solution`], replacing a full `Solution`
     /// map with 64-bit entries. A re-solved state whose fingerprint
@@ -214,6 +237,11 @@ pub struct CreateFactory {
     reconcile_nodes: BoundedScratchVec<(DimBlockPos, PlacedKinetic)>,
     /// Reusable nominal-RPM snapshot for the same reconcile pass.
     reconcile_rpms: BoundedScratchVec<(PlacedKinetic, f64)>,
+    /// Live portal gates bridging this factory's kinetic blocks across
+    /// dimensions. Empty by default — with no gate registered every candidate
+    /// query is one `is_empty` check, so a world without portals pays nothing
+    /// and coincident coordinates in two dimensions stay unlinked.
+    portal_links: PortalLinkTable,
 }
 
 impl CreateFactory {
@@ -228,6 +256,8 @@ impl CreateFactory {
             next_node_id: 1,
             kinetics: HashMap::new(),
             kinetic_edges: BTreeMap::new(),
+            kinetic_neighbors: BTreeMap::new(),
+            nodes_by_region: BTreeMap::new(),
             update_gate: DirtyFingerprintGate::new(),
             update_batch: CoalescedDeltaBatch::new(),
             processors_by_pos: HashMap::new(),
@@ -238,6 +268,7 @@ impl CreateFactory {
             export_scratch,
             reconcile_nodes: BoundedScratchVec::new(),
             reconcile_rpms: BoundedScratchVec::new(),
+            portal_links: PortalLinkTable::new(),
         }
     }
 
@@ -318,7 +349,7 @@ impl CreateFactory {
 
     pub fn kinetic_solution(&self, pos: DimBlockPos) -> Option<Solution> {
         let placed = self.kinetics.get(&pos)?;
-        let region = self.scheduler.region(pos.region_key())?;
+        let region = self.scheduler.region(placed.home)?;
         region
             .kinetic
             .solution(placed.id)
@@ -328,16 +359,19 @@ impl CreateFactory {
     /// Place or replace a Create block at `pos`, updating the kinetic graph
     /// topology and returning only the nodes whose solved state changed.
     pub fn place_block(&mut self, pos: DimBlockPos, state_id: u32) -> Vec<KineticUpdateTag> {
-        if self.kinetics.contains_key(&pos) {
+        let removed_diffs = if self.kinetics.contains_key(&pos) {
             // Re-placement keeps the segment's controller designation: the
             // mark belongs to the belt line's slot, not the block entity,
             // and `set_belt_controller` relies on it surviving the swap.
             let was_controller = self.belt_controllers.contains(&pos);
-            let _ = self.remove_block(pos);
+            let diffs = self.remove_block(pos);
             if was_controller {
                 self.belt_controllers.insert(pos);
             }
-        }
+            diffs
+        } else {
+            Vec::new()
+        };
         let Some(entry) = self.registry.state(state_id) else {
             return Vec::new();
         };
@@ -370,9 +404,26 @@ impl CreateFactory {
             powered,
             stress_impact,
             stress_capacity: def.capacity_factor,
+            home: region_key,
         };
+        // Candidate links are pure geometry/role predicates: region membership
+        // never gates an edge, because vanilla `RotationPropagator` propagates
+        // rotation across chunk and region boundaries alike.
+        let candidates = self.candidate_links(pos, placed);
+
+        // The component, not the block, owns the region: the lowest block
+        // region among its members keeps the choice deterministic and
+        // independent of the order edits arrive in (a save replay sorts them).
+        let mut home = region_key;
+        for &(neighbor_pos, _) in &candidates {
+            if let Some(neighbor) = self.kinetics.get(&neighbor_pos) {
+                home = home.min(neighbor.home);
+            }
+        }
+        placed.home = home;
+
         let input = kinetic_node_input(placed, 1.0);
-        let region = self.scheduler.region_mut(region_key);
+        let region = self.scheduler.region_mut(home);
         // Draw ids until the graph accepts one: next_node_id wraps rather
         // than panicking past u32::MAX, and an id still live in the graph
         // is skipped (DuplicateNode) instead of panic-colliding. Any other
@@ -388,26 +439,43 @@ impl CreateFactory {
             }
         };
         self.kinetics.insert(pos, placed);
+        self.nodes_by_region.entry(home).or_default().insert(pos);
 
-        // Connect compatible adjacent nodes within the same region.
-        let candidates = self.candidate_links(pos, placed);
-        for (neighbor_pos, ratio) in candidates {
-            if neighbor_pos.region_key() != region_key {
+        // Move every joined component into `home` before wiring the new edges
+        // so both endpoints of each edge share one graph. Components are
+        // walked, not regions: two unrelated networks can already share a
+        // region, and only the ones this block joins may move.
+        let mut walked = BTreeSet::new();
+        for &(neighbor_pos, _) in &candidates {
+            if !walked.insert(neighbor_pos) {
                 continue;
             }
-            if let Some(&neighbor) = self.kinetics.get(&neighbor_pos) {
-                let edge_key = canonical_pair(pos, neighbor_pos);
-                if self.kinetic_edges.contains_key(&edge_key) {
-                    continue;
-                }
-                let reg = self.scheduler.region_mut(region_key);
-                if reg.kinetic.connect(placed.id, neighbor.id, ratio).is_ok() {
-                    self.kinetic_edges.insert(edge_key, ratio);
-                }
+            let Some(neighbor_home) = self.kinetics.get(&neighbor_pos).map(|node| node.home) else {
+                continue;
+            };
+            let members = self.kinetic_component_members(neighbor_pos);
+            walked.extend(members.iter().copied());
+            if neighbor_home != home {
+                self.relocate_kinetic_component(&members, home);
             }
         }
 
-        self.reconcile_stress_and_diffs(region_key)
+        for (neighbor_pos, ratio) in candidates {
+            self.connect_kinetic_edge(home, pos, neighbor_pos, ratio);
+        }
+
+        let placed_diffs = self.reconcile_stress_and_diffs(&BTreeSet::from([home]));
+        if removed_diffs.is_empty() {
+            return placed_diffs;
+        }
+        let mut merged = BTreeMap::new();
+        for tag in removed_diffs {
+            merged.insert(tag.pos, tag);
+        }
+        for tag in placed_diffs {
+            merged.insert(tag.pos, tag);
+        }
+        merged.into_values().collect()
     }
 
     /// Remove a placed Create block and re-solve affected components.
@@ -419,12 +487,48 @@ impl CreateFactory {
         self.update_batch.remove(&pos);
         self.belt_controllers.remove(&pos);
         self.oversped_nodes.remove(&pos);
-        self.kinetic_edges.retain(|&(a, b), _| a != pos && b != pos);
-        let region_key = pos.region_key();
-        if let Some(region) = self.scheduler.region_mut_if_present(region_key) {
+        let survivors = self.unlink_kinetic_edges(pos);
+        if let Some(region) = self.scheduler.region_mut_if_present(removed.home) {
             let _ = region.kinetic.remove_node(removed.id);
         }
-        self.reconcile_stress_and_diffs(region_key)
+        let emptied = match self.nodes_by_region.get_mut(&removed.home) {
+            Some(bucket) => {
+                bucket.remove(&pos);
+                bucket.is_empty()
+            }
+            None => false,
+        };
+        if emptied {
+            self.nodes_by_region.remove(&removed.home);
+        }
+
+        // Dropping one block splits its network: each surviving piece re-homes
+        // onto its own lowest block region, so a boundary link that breaks
+        // leaves the pieces solving (and reporting diffs) where they belong.
+        let mut homes = BTreeSet::new();
+        let mut walked = BTreeSet::new();
+        for survivor in survivors {
+            if !self.kinetics.contains_key(&survivor) || !walked.insert(survivor) {
+                continue;
+            }
+            let members = self.kinetic_component_members(survivor);
+            walked.extend(members.iter().copied());
+            let home = members
+                .iter()
+                .map(|member| member.region_key())
+                .min()
+                .unwrap_or(removed.home);
+            if self
+                .kinetics
+                .get(&survivor)
+                .is_some_and(|placed| placed.home != home)
+            {
+                self.relocate_kinetic_component(&members, home);
+            }
+            homes.insert(home);
+        }
+
+        self.reconcile_stress_and_diffs(&homes)
     }
 
     /// Cycle a block's rotation property (Create wrench action) and update
@@ -491,6 +595,41 @@ impl CreateFactory {
         )?;
         let diffs = self.place_block(pos, next_state);
         Some((next_state, diffs))
+    }
+
+    /// Register or replace one portal gate and reconcile the blocks already
+    /// standing in its apertures.
+    ///
+    /// Kinetic coupling is topology, not work scheduling: a gate that appears
+    /// after both sides were built has to join the two components now, so this
+    /// re-places every block whose step crosses this gate — the ordinary
+    /// placement path, portal branch included — and reports the nodes whose
+    /// solved state changed.
+    pub fn upsert_portal_gate(
+        &mut self,
+        gate: PortalGateLink,
+    ) -> Result<Vec<KineticUpdateTag>, PortalLinkError> {
+        let gate_id = gate.gate_id;
+        self.portal_links.upsert_gate(gate)?;
+        let touched = self.portal_touching_cells(|id| id == gate_id);
+        Ok(self.rebuild_cells(&touched))
+    }
+
+    /// Drop one portal gate, cutting every kinetic edge that crossed it.
+    ///
+    /// The affected blocks are collected before the gate goes away — once it is
+    /// gone its aperture no longer resolves — and then re-placed, which splits
+    /// each cross-dimension component back onto its own lowest region.
+    pub fn remove_portal_gate(&mut self, gate_id: u64) -> Vec<KineticUpdateTag> {
+        let touched = self.portal_touching_cells(|id| id == gate_id);
+        self.portal_links.remove_gate(gate_id);
+        self.rebuild_cells(&touched)
+    }
+
+    /// The live gate table. Empty unless a portal source registered a gate, and
+    /// persisted as the `PLK1` frame its owner already speaks.
+    pub fn portal_links(&self) -> &PortalLinkTable {
+        &self.portal_links
     }
 
     /// Register a sleeping belt/chute transport node in the region of `pos`.
@@ -856,123 +995,379 @@ impl CreateFactory {
             }
         }
 
+        // 5. Cross-gate splices: the same axial rule, one dimension over. The
+        //    table is empty unless a portal registered a gate, so a world
+        //    without portals stops at one `is_empty` check.
+        if !self.portal_links.is_empty() {
+            out.extend(
+                self.portal_kinetic_candidates(pos, placed)
+                    .into_iter()
+                    .map(PortalKineticEdge::into_pair),
+            );
+        }
+
         out
     }
 
-    /// Reconcile RPM-scaled Create stress loads (`|RPM| * stress_impact`) and
-    /// return UpdateTag diffs for every node in `region_key` whose solved state
-    /// changed.
-    fn reconcile_stress_and_diffs(&mut self, region_key: RegionKey) -> Vec<KineticUpdateTag> {
+    /// Cross-gate kinetic splices for one placed block. The adapter's existing
+    /// bevel-port sign is passed through, so the same-dimension rule stays the
+    /// only owner of that polarity.
+    fn portal_kinetic_candidates(
+        &self,
+        pos: DimBlockPos,
+        placed: PlacedKinetic,
+    ) -> Vec<PortalKineticEdge> {
+        create_portal_kinetic_candidates(
+            &self.portal_links,
+            PortalKineticBlock {
+                pos,
+                axis: placed.axis,
+                role: placed.role,
+                powered: placed.powered,
+            },
+            |cell| {
+                self.kinetics.get(&cell).map(|far| PortalKineticBlock {
+                    pos: cell,
+                    axis: far.axis,
+                    role: far.role,
+                    powered: far.powered,
+                })
+            },
+            gearbox_port_ratio,
+        )
+    }
+
+    /// Placed blocks whose cross-gate candidates run through a gate matching
+    /// `filter`, in sorted order — `HashMap` iteration order must not decide
+    /// which block a rebuild re-places first.
+    fn portal_touching_cells(&self, filter: impl Fn(u64) -> bool) -> BTreeSet<DimBlockPos> {
+        let mut cells = BTreeSet::new();
+        for (&pos, placed) in &self.kinetics {
+            if self
+                .portal_kinetic_candidates(pos, *placed)
+                .iter()
+                .any(|edge| filter(edge.coupling.gate_id))
+            {
+                cells.insert(pos);
+            }
+        }
+        cells
+    }
+
+    /// Re-place each cell with its own state and merge the diffs, so a node
+    /// re-solved by two rebuilds reports once.
+    fn rebuild_cells(&mut self, cells: &BTreeSet<DimBlockPos>) -> Vec<KineticUpdateTag> {
+        let mut merged = BTreeMap::new();
+        for &pos in cells {
+            let Some(state_id) = self.kinetics.get(&pos).map(|placed| placed.state_id) else {
+                continue;
+            };
+            for tag in self.place_block(pos, state_id) {
+                merged.insert(tag.pos, tag);
+            }
+        }
+        merged.into_values().collect()
+    }
+
+    /// Every placed node connected to `start`, sorted by position. Walks
+    /// [`Self::kinetic_neighbors`] so the cost is the component's size, which
+    /// is exactly the set that must share one region graph.
+    fn kinetic_component_members(&self, start: DimBlockPos) -> Vec<DimBlockPos> {
+        let mut members = Vec::new();
+        if !self.kinetics.contains_key(&start) {
+            return members;
+        }
+        let mut seen = BTreeSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(pos) = stack.pop() {
+            members.push(pos);
+            let Some(neighbors) = self.kinetic_neighbors.get(&pos) else {
+                continue;
+            };
+            for &neighbor in neighbors {
+                if self.kinetics.contains_key(&neighbor) && seen.insert(neighbor) {
+                    stack.push(neighbor);
+                }
+            }
+        }
+        members.sort_unstable();
+        members
+    }
+
+    /// Move a whole kinetic component into `target`'s region graph, keeping
+    /// every node id and edge ratio so the solve is bit-identical wherever the
+    /// component ends up. Consumer loads are re-seeded at zero; the reconcile
+    /// pass that follows recomputes every RPM-scaled load exactly.
+    fn relocate_kinetic_component(&mut self, members: &[DimBlockPos], target: RegionKey) {
+        let mut moved = Vec::with_capacity(members.len());
+        for &pos in members {
+            let Some(placed) = self.kinetics.get(&pos).copied() else {
+                continue;
+            };
+            if placed.home == target {
+                continue;
+            }
+            if let Some(region) = self.scheduler.region_mut_if_present(placed.home) {
+                let _ = region.kinetic.remove_node(placed.id);
+            }
+            let emptied = match self.nodes_by_region.get_mut(&placed.home) {
+                Some(bucket) => {
+                    bucket.remove(&pos);
+                    bucket.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                self.nodes_by_region.remove(&placed.home);
+            }
+            moved.push((pos, placed));
+        }
+        if moved.is_empty() {
+            return;
+        }
+
+        let mut moved_positions = BTreeSet::new();
+        for (pos, mut placed) in moved {
+            let input = kinetic_node_input(placed, 0.0);
+            let region = self.scheduler.region_mut(target);
+            // The node's own id is free in the target graph (ids are drawn
+            // globally), so reuse it and fall back to the allocator only if
+            // that assumption is ever violated.
+            let mut candidate = placed.id;
+            let id = loop {
+                match region.kinetic.add_node(candidate, input) {
+                    Ok(()) => break Some(candidate),
+                    Err(GraphError::DuplicateNode(_)) => {
+                        candidate = self.next_node_id;
+                        self.next_node_id = self.next_node_id.wrapping_add(1).max(1);
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let Some(id) = id else {
+                continue;
+            };
+            placed.id = id;
+            placed.home = target;
+            self.kinetics.insert(pos, placed);
+            self.nodes_by_region.entry(target).or_default().insert(pos);
+            moved_positions.insert(pos);
+        }
+
+        let mut edges = Vec::new();
+        for &(a, b) in self.kinetic_edges.keys() {
+            if moved_positions.contains(&a) && moved_positions.contains(&b) {
+                edges.push((a, b));
+            }
+        }
+        for (a, b) in edges {
+            self.replay_kinetic_edge(a, b);
+        }
+    }
+
+    /// Connect two placed nodes and record the edge in canonical orientation.
+    fn connect_kinetic_edge(
+        &mut self,
+        home: RegionKey,
+        a: DimBlockPos,
+        b: DimBlockPos,
+        ratio: f64,
+    ) -> bool {
+        let (lo, hi, canonical) = if a <= b {
+            (a, b, ratio)
+        } else {
+            (b, a, ratio.recip())
+        };
+        if self.kinetic_edges.contains_key(&(lo, hi)) {
+            return false;
+        }
+        let (Some(&lo_placed), Some(&hi_placed)) = (self.kinetics.get(&lo), self.kinetics.get(&hi))
+        else {
+            return false;
+        };
+        let connected = self
+            .scheduler
+            .region_mut(home)
+            .kinetic
+            .connect(lo_placed.id, hi_placed.id, canonical)
+            .is_ok();
+        if !connected {
+            return false;
+        }
+        self.kinetic_edges.insert((lo, hi), canonical);
+        self.kinetic_neighbors.entry(lo).or_default().insert(hi);
+        self.kinetic_neighbors.entry(hi).or_default().insert(lo);
+        true
+    }
+
+    /// Re-attach an already recorded edge to the graph that now owns both
+    /// endpoints — the migration half of [`Self::connect_kinetic_edge`].
+    fn replay_kinetic_edge(&mut self, a: DimBlockPos, b: DimBlockPos) {
+        let key = canonical_pair(a, b);
+        let Some(&ratio) = self.kinetic_edges.get(&key) else {
+            return;
+        };
+        let (Some(&lo_placed), Some(&hi_placed)) =
+            (self.kinetics.get(&key.0), self.kinetics.get(&key.1))
+        else {
+            return;
+        };
+        if lo_placed.home != hi_placed.home {
+            return;
+        }
+        let _ = self.scheduler.region_mut(lo_placed.home).kinetic.connect(
+            lo_placed.id,
+            hi_placed.id,
+            ratio,
+        );
+    }
+
+    /// Drop every recorded edge incident to `pos`, returning the surviving
+    /// neighbors: the split candidates of the component `pos` used to join.
+    fn unlink_kinetic_edges(&mut self, pos: DimBlockPos) -> Vec<DimBlockPos> {
+        let Some(neighbors) = self.kinetic_neighbors.remove(&pos) else {
+            return Vec::new();
+        };
+        for &neighbor in &neighbors {
+            let emptied = match self.kinetic_neighbors.get_mut(&neighbor) {
+                Some(set) => {
+                    set.remove(&pos);
+                    set.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                self.kinetic_neighbors.remove(&neighbor);
+            }
+            self.kinetic_edges.remove(&canonical_pair(pos, neighbor));
+        }
+        neighbors.into_iter().collect()
+    }
+
+    /// Reconcile RPM-scaled Create stress loads (`|RPM| * stress_impact`) for
+    /// every node homed in one of `homes` and return UpdateTag diffs for the
+    /// nodes whose solved state changed.
+    fn reconcile_stress_and_diffs(&mut self, homes: &BTreeSet<RegionKey>) -> Vec<KineticUpdateTag> {
         // `mem::take` the scratch vecs so the collection borrows don't
         // overlap the `self` field borrows below; both go back at the end
         // with their capacity intact for the next reconcile.
         let mut region_nodes = std::mem::take(&mut self.reconcile_nodes);
-        region_nodes.clear_bounded(RECONCILE_SCRATCH_RETAIN);
-        region_nodes.extend(
-            self.kinetics
-                .iter()
-                .filter(|(p, _)| p.region_key() == region_key)
-                .map(|(&p, &k)| (p, k)),
-        );
-        region_nodes.sort_by_key(|(p, _)| *p);
-
         let mut nominal_rpms = std::mem::take(&mut self.reconcile_rpms);
-        nominal_rpms.clear_bounded(RECONCILE_SCRATCH_RETAIN);
+        let mut diffs = Vec::new();
 
-        if let Some(region) = self.scheduler.region_mut_if_present(region_key) {
-            // Pass 1: clear consumer loads so KineticGraph computes exact
-            // kinematic RPMs even when a component was previously overstressed.
-            for &(_, placed) in region_nodes.iter() {
-                if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
-                    let _ = region
-                        .kinetic
-                        .update_node(placed.id, kinetic_node_input(placed, 0.0));
+        for &home in homes {
+            region_nodes.clear_bounded(RECONCILE_SCRATCH_RETAIN);
+            // `nodes_by_region` is a `BTreeSet`, so this snapshot is already in
+            // deterministic position order.
+            region_nodes.extend(
+                self.nodes_by_region
+                    .get(&home)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pos| self.kinetics.get(pos).map(|placed| (*pos, *placed))),
+            );
+
+            nominal_rpms.clear_bounded(RECONCILE_SCRATCH_RETAIN);
+
+            if let Some(region) = self.scheduler.region_mut_if_present(home) {
+                // Pass 1: clear consumer loads so KineticGraph computes exact
+                // kinematic RPMs even when a component was previously overstressed.
+                for &(_, placed) in region_nodes.iter() {
+                    if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
+                        let _ = region
+                            .kinetic
+                            .update_node(placed.id, kinetic_node_input(placed, 0.0));
+                    }
+                }
+                // Snapshot nominal kinematic RPMs before applying RPM-scaled
+                // loads. The unclamped solution is also the destructive
+                // over-speed check: vanilla `RotationPropagator` breaks any
+                // block whose propagated speed exceeds ±256 RPM.
+                for &(pos, placed) in region_nodes.iter() {
+                    let Some(raw) = region.kinetic.solution(placed.id) else {
+                        continue;
+                    };
+                    if raw.status == NetworkStatus::Running
+                        && raw.speed.abs() > CREATE_MAX_ROTATION_RPM
+                    {
+                        self.oversped_nodes.insert(pos);
+                    }
+                    let rpm = clamp_create_solution(raw).speed.abs();
+                    nominal_rpms.push((placed, rpm));
+                }
+                // Pass 2: apply exact `stress_impact * |nominal_rpm|` to consumers
+                // so Running vs Overstressed is deterministic and oscillation-free.
+                for &(placed, rpm) in nominal_rpms.iter() {
+                    if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
+                        let _ = region
+                            .kinetic
+                            .update_node(placed.id, kinetic_node_input(placed, rpm));
+                    }
                 }
             }
-            // Snapshot nominal kinematic RPMs before applying RPM-scaled
-            // loads. The unclamped solution is also the destructive
-            // over-speed check: vanilla `RotationPropagator` breaks any
-            // block whose propagated speed exceeds ±256 RPM.
+
             for &(pos, placed) in region_nodes.iter() {
-                let Some(raw) = region.kinetic.solution(placed.id) else {
+                let Some(sol) = self
+                    .scheduler
+                    .region(home)
+                    .and_then(|r| r.kinetic.solution(placed.id))
+                    .map(clamp_create_solution)
+                else {
                     continue;
                 };
-                if raw.status == NetworkStatus::Running
-                    && raw.speed.abs() > CREATE_MAX_ROTATION_RPM
-                {
-                    self.oversped_nodes.insert(pos);
+                // Sync any co-located mechanical processor drive to the solved
+                // RPM. The machine stays in its own block region's
+                // `RecipeProcessor` — only the kinetic node travels with the
+                // component's home region.
+                if let Some(&machine_id) = self.processors_by_pos.get(&pos) {
+                    let drive = match sol.status {
+                        NetworkStatus::Running => Drive::Mechanical {
+                            rpm: sol.speed.abs().round() as u32,
+                            overstressed: false,
+                        },
+                        NetworkStatus::Overstressed => Drive::Mechanical {
+                            rpm: 0,
+                            overstressed: true,
+                        },
+                        _ => Drive::Mechanical {
+                            rpm: 0,
+                            overstressed: false,
+                        },
+                    };
+                    let _ = self
+                        .scheduler
+                        .region_mut(pos.region_key())
+                        .set_processor_drive(machine_id, drive);
                 }
-                let rpm = clamp_create_solution(raw).speed.abs();
-                nominal_rpms.push((placed, rpm));
-            }
-            // Pass 2: apply exact `stress_impact * |nominal_rpm|` to consumers
-            // so Running vs Overstressed is deterministic and oscillation-free.
-            for &(placed, rpm) in nominal_rpms.iter() {
-                if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
-                    let _ = region
-                        .kinetic
-                        .update_node(placed.id, kinetic_node_input(placed, rpm));
+
+                // Fingerprint gate: a re-solved state identical to the last
+                // publish is skipped in O(1); a changed one commits and emits.
+                // `NaN != NaN` under `PartialEq`, so a NaN solution always
+                // diffs in the reference semantics — invalidate instead of
+                // committing to keep that exactly.
+                let changed = if sol.capacity.is_nan() || sol.load.is_nan() || sol.speed.is_nan() {
+                    self.update_gate.invalidate(&pos);
+                    true
+                } else {
+                    self.update_gate.observe(pos, solution_fingerprint(&sol))
+                };
+                if changed {
+                    let tag = KineticUpdateTag {
+                        pos,
+                        speed_rpm: sol.speed,
+                        stress_capacity: sol.capacity,
+                        stress_load: sol.load,
+                        overstressed: sol.status == NetworkStatus::Overstressed,
+                    };
+                    self.update_batch.record(pos, tag);
+                    diffs.push(tag);
                 }
             }
         }
 
-        let mut diffs = Vec::new();
-        for &(pos, placed) in region_nodes.iter() {
-            let Some(sol) = self
-                .scheduler
-                .region(region_key)
-                .and_then(|r| r.kinetic.solution(placed.id))
-                .map(clamp_create_solution)
-            else {
-                continue;
-            };
-            // Sync any co-located mechanical processor drive to the solved RPM.
-            if let Some(&machine_id) = self.processors_by_pos.get(&pos) {
-                let drive = match sol.status {
-                    NetworkStatus::Running => Drive::Mechanical {
-                        rpm: sol.speed.abs().round() as u32,
-                        overstressed: false,
-                    },
-                    NetworkStatus::Overstressed => Drive::Mechanical {
-                        rpm: 0,
-                        overstressed: true,
-                    },
-                    _ => Drive::Mechanical {
-                        rpm: 0,
-                        overstressed: false,
-                    },
-                };
-                let _ = self
-                    .scheduler
-                    .region_mut(region_key)
-                    .set_processor_drive(machine_id, drive);
-            }
-
-            // Fingerprint gate: a re-solved state identical to the last
-            // publish is skipped in O(1); a changed one commits and emits.
-            // `NaN != NaN` under `PartialEq`, so a NaN solution always
-            // diffs in the reference semantics — invalidate instead of
-            // committing to keep that exactly.
-            let changed = if sol.capacity.is_nan() || sol.load.is_nan() || sol.speed.is_nan() {
-                self.update_gate.invalidate(&pos);
-                true
-            } else {
-                self.update_gate.observe(pos, solution_fingerprint(&sol))
-            };
-            if changed {
-                let tag = KineticUpdateTag {
-                    pos,
-                    speed_rpm: sol.speed,
-                    stress_capacity: sol.capacity,
-                    stress_load: sol.load,
-                    overstressed: sol.status == NetworkStatus::Overstressed,
-                };
-                self.update_batch.record(pos, tag);
-                diffs.push(tag);
-            }
-        }
         self.reconcile_nodes = region_nodes;
         self.reconcile_rpms = nominal_rpms;
+        diffs.sort_by_key(|tag| tag.pos);
         diffs
     }
 }
@@ -1827,5 +2222,262 @@ mod tests {
             assert_eq!(region.fluid().tank(10).unwrap().amount, 2000);
             assert_eq!(region.fluid().tank(11).unwrap().amount, 2000);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Kinetic topology is not region-partitioned (vanilla RotationPropagator)
+    // ------------------------------------------------------------------
+
+    /// Water wheel -> shaft -> press laid out across a 32-block region
+    /// boundary, plus a pressing recipe that only progresses while the press
+    /// is actually driven.
+    struct CrossRegionLine {
+        factory: CreateFactory,
+        wheel: DimBlockPos,
+        shaft: DimBlockPos,
+        press: DimBlockPos,
+        shaft_state: u32,
+    }
+
+    fn cross_region_line(origin: i32) -> CrossRegionLine {
+        let reg = core_create_registry(DEFAULT_BASE_STATE_ID);
+        let wheel = reg
+            .with_property(
+                reg.default_state("create:water_wheel").unwrap(),
+                "facing",
+                "east",
+            )
+            .unwrap();
+        let shaft = reg
+            .with_property(reg.default_state("create:shaft").unwrap(), "axis", "x")
+            .unwrap();
+        let press = reg
+            .with_property(
+                reg.default_state("create:mechanical_press").unwrap(),
+                "facing",
+                "east",
+            )
+            .unwrap();
+
+        let mut factory = CreateFactory::new(reg);
+        let p_wheel = DimBlockPos::new(0, origin, 64, 0);
+        let p_shaft = DimBlockPos::new(0, origin + 1, 64, 0);
+        let p_press = DimBlockPos::new(0, origin + 2, 64, 0);
+        factory.place_block(p_wheel, wheel);
+        factory.place_block(p_shaft, shaft);
+        factory.place_block(p_press, press);
+        CrossRegionLine {
+            factory,
+            wheel: p_wheel,
+            shaft: p_shaft,
+            press: p_press,
+            shaft_state: shaft,
+        }
+    }
+
+    fn pressing_recipe() -> Recipe {
+        Recipe {
+            id: 31,
+            base_ticks: 4,
+            inputs: vec![Stack {
+                resource: Resource {
+                    kind: ResourceKind::Item,
+                    id: 41,
+                },
+                amount: 1,
+            }],
+            outputs: vec![Stack {
+                resource: Resource {
+                    kind: ResourceKind::Item,
+                    id: 42,
+                },
+                amount: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn kinetic_network_transmits_across_the_region_boundary() {
+        // `x = 31 -> 32` is one block past `REGION_SIDE_BLOCKS`; the second
+        // origin sits on a region boundary nine million blocks out so the
+        // behaviour is the boundary rule, not a small-coordinate accident.
+        for origin in [31, 8_999_999] {
+            let line = cross_region_line(origin);
+            assert_ne!(
+                line.wheel.region_key(),
+                line.shaft.region_key(),
+                "the shaft must sit in the next region: {origin}"
+            );
+            assert_eq!(line.shaft.region_key(), line.press.region_key());
+
+            let wheel = line.factory.kinetic_solution(line.wheel).unwrap();
+            let press = line.factory.kinetic_solution(line.press).unwrap();
+            assert_eq!(
+                press.status,
+                NetworkStatus::Running,
+                "the far side of the boundary is powered: {origin}"
+            );
+            assert_eq!(press.speed, 8.0, "RPM crosses the boundary: {origin}");
+            assert_eq!(press.capacity, 256.0, "wheel capacity: {origin}");
+            assert_eq!(press.load, 64.0, "8 SU/RPM press load at 8 RPM: {origin}");
+            assert_eq!(
+                press.component, wheel.component,
+                "one network, one component: {origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn far_region_machine_runs_on_cross_boundary_rpm() {
+        let mut line = cross_region_line(31);
+        let press = line.press;
+        let recipe = pressing_recipe();
+        let input = recipe.inputs[0];
+        let output = recipe.outputs[0];
+        line.factory
+            .add_processor(press, 20, 4, 4, vec![recipe])
+            .unwrap();
+        line.factory
+            .insert_processor_ingredient(press, 20, input)
+            .unwrap();
+        for tick in 1..=16 {
+            line.factory.step_tick(tick, 16, None).unwrap();
+        }
+        assert_eq!(
+            line.factory
+                .extract_processor_product(press, 20, output)
+                .unwrap(),
+            1,
+            "the press in the secondary region processed a full cycle"
+        );
+    }
+
+    #[test]
+    fn breaking_the_boundary_shaft_unpowers_the_far_region_only() {
+        let mut line = cross_region_line(31);
+        let diffs = line.factory.remove_block(line.shaft);
+
+        // The far node lives in the secondary region; its diff must survive.
+        let far = diffs
+            .iter()
+            .find(|tag| tag.pos == line.press)
+            .expect("far-region node diff is emitted");
+        assert_eq!(far.speed_rpm, 0.0);
+        assert!(!far.overstressed);
+
+        let press = line.factory.kinetic_solution(line.press).unwrap();
+        assert_eq!(press.status, NetworkStatus::Unpowered);
+        assert_eq!(press.speed, 0.0);
+
+        let wheel = line.factory.kinetic_solution(line.wheel).unwrap();
+        assert_eq!(wheel.status, NetworkStatus::Running);
+        assert_eq!(wheel.speed, 8.0, "the wheel keeps turning on its own side");
+
+        // Restoring the link re-powers the far machine.
+        line.factory.place_block(line.shaft, line.shaft_state);
+        assert_eq!(
+            line.factory.kinetic_solution(line.press).unwrap().speed,
+            8.0
+        );
+    }
+
+    #[test]
+    fn coincident_coordinates_in_another_dimension_never_link() {
+        let line = cross_region_line(31);
+        // Same `(x, y, z)` column as the shaft, one dimension over: rotation
+        // does not cross dimensions, so the nether shaft stays unpowered.
+        let nether_shaft = DimBlockPos::new(-1, line.shaft.x, line.shaft.y, line.shaft.z);
+        let mut factory = line.factory;
+        let shaft_state = line.shaft_state;
+        factory.place_block(nether_shaft, shaft_state);
+
+        let overworld = factory.kinetic_solution(line.wheel).unwrap();
+        let nether = factory.kinetic_solution(nether_shaft).unwrap();
+        assert_eq!(nether.status, NetworkStatus::Unpowered);
+        assert_ne!(
+            nether.component, overworld.component,
+            "a foreign dimension is its own network"
+        );
+        assert_eq!(overworld.speed, 8.0, "the overworld line is undisturbed");
+
+        // A generator in that same dimension does power it, so the isolation
+        // above is the dimension rule and not a broken link.
+        let reg = factory.registry();
+        let nether_wheel = reg
+            .with_property(
+                reg.default_state("create:water_wheel").unwrap(),
+                "facing",
+                "east",
+            )
+            .unwrap();
+        factory.place_block(DimBlockPos::new(-1, line.wheel.x, 64, 0), nether_wheel);
+        assert_eq!(
+            factory.kinetic_solution(nether_shaft).unwrap().speed,
+            8.0,
+            "same-dimension neighbours still link across the region boundary"
+        );
+    }
+
+    #[test]
+    fn cross_region_network_survives_a_save_replay_round_trip() {
+        // The bridge restores a factory by replaying its placement log in
+        // sorted position order into a fresh instance. The rebuilt network must
+        // match the live one, which here was built in the opposite edit order.
+        let registry = core_create_registry(DEFAULT_BASE_STATE_ID);
+        let wheel = registry
+            .with_property(
+                registry.default_state("create:water_wheel").unwrap(),
+                "facing",
+                "east",
+            )
+            .unwrap();
+        let shaft = registry
+            .with_property(registry.default_state("create:shaft").unwrap(), "axis", "x")
+            .unwrap();
+        let press = registry
+            .with_property(
+                registry.default_state("create:mechanical_press").unwrap(),
+                "facing",
+                "east",
+            )
+            .unwrap();
+        let placements = [
+            (DimBlockPos::new(0, 31, 64, 0), wheel),
+            (DimBlockPos::new(0, 32, 64, 0), shaft),
+            (DimBlockPos::new(0, 33, 64, 0), press),
+        ];
+
+        let mut live = CreateFactory::new(registry.clone());
+        for (pos, state) in placements.iter().rev() {
+            live.place_block(*pos, *state);
+        }
+        let mut replayed = CreateFactory::new(registry);
+        let mut save_order = placements.to_vec();
+        save_order.sort();
+        for (pos, state) in save_order {
+            replayed.place_block(pos, state);
+        }
+
+        assert_eq!(live.kinetic_node_count(), replayed.kinetic_node_count());
+        for (pos, _) in placements {
+            let left = live.kinetic_solution(pos).unwrap();
+            let right = replayed.kinetic_solution(pos).unwrap();
+            assert_eq!(left.status, right.status);
+            assert_eq!(left.speed.to_bits(), right.speed.to_bits());
+            assert_eq!(left.capacity.to_bits(), right.capacity.to_bits());
+            assert_eq!(left.load.to_bits(), right.load.to_bits());
+        }
+
+        // The rebuilt network is still one component that spans the boundary,
+        // so breaking the boundary shaft splits it exactly like the live world.
+        let boundary = DimBlockPos::new(0, 32, 64, 0);
+        let far = DimBlockPos::new(0, 33, 64, 0);
+        assert_eq!(replayed.kinetic_solution(far).unwrap().speed, 8.0);
+        let diffs = replayed.remove_block(boundary);
+        assert!(diffs.iter().any(|tag| tag.pos == far));
+        assert_eq!(
+            replayed.kinetic_solution(far).unwrap().status,
+            NetworkStatus::Unpowered
+        );
     }
 }

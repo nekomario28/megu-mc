@@ -160,7 +160,9 @@ fn camera_uses_the_vanilla_near_plane_and_four_times_depth_far() {
     assert!((vanilla_far_plane(32) - 2048.0).abs() < 1.0e-6);
     let camera = Camera::default();
     assert!((camera.near - 0.05).abs() < 1.0e-6);
-    assert!((camera.far - 768.0).abs() < 1.0e-6);
+    assert!((camera.far - 192.0).abs() < 1.0e-6);
+    assert!((camera.live_render_distance_blocks() - 192.0).abs() < 1.0e-6);
+    assert!((camera.with_vanilla_clip_planes().far - 768.0).abs() < 1.0e-6);
     // The live window pushes the render distance in blocks; the renderer
     // widens it to the vanilla depth far and pins the near plane.
     let live = Camera {

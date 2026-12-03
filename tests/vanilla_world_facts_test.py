@@ -117,6 +117,72 @@ TAB_TABLE = [
 ]
 
 
+# `SpawnPlacements.<clinit>` registers 74 types and 36 distinct predicates. The
+# anchors below are the rows a per-type table in the spawn code is most likely to
+# get wrong: bat is `ON_GROUND` in the jar (not `NO_RESTRICTIONS`), both guardians
+# are `IN_WATER`, strider is the only `IN_LAVA` row, and ocelot/parrot sample
+# `MOTION_BLOCKING` rather than `MOTION_BLOCKING_NO_LEAVES`.
+SPAWN_PLACEMENT_COUNT = 74
+SPAWN_PREDICATE_COUNT = 36
+SPAWN_PLACEMENT_ANCHORS = {
+    "minecraft:bat": ("on_ground", "motion_blocking_no_leaves"),
+    "minecraft:guardian": ("in_water", "motion_blocking_no_leaves"),
+    "minecraft:elder_guardian": ("in_water", "motion_blocking_no_leaves"),
+    "minecraft:strider": ("in_lava", "motion_blocking_no_leaves"),
+    "minecraft:ocelot": ("on_ground", "motion_blocking"),
+    "minecraft:parrot": ("on_ground", "motion_blocking"),
+    "minecraft:fox": ("no_restrictions", "motion_blocking_no_leaves"),
+    "minecraft:axolotl": ("in_water", "motion_blocking_no_leaves"),
+}
+SPAWN_PREDICATE_ANCHORS = {
+    "minecraft:bat": ("net.minecraft.world.entity.ambient.Bat", "checkBatSpawnRules"),
+    "minecraft:guardian": ("net.minecraft.world.entity.monster.Guardian",
+                           "checkGuardianSpawnRules"),
+    "minecraft:cow": ("net.minecraft.world.entity.animal.Animal",
+                      "checkAnimalSpawnRules"),
+    "minecraft:zombie": ("net.minecraft.world.entity.monster.Monster",
+                         "checkMonsterSpawnRules"),
+    "minecraft:villager": ("net.minecraft.world.entity.Mob", "checkMobSpawnRules"),
+}
+
+# 46 classes declare `finalizeSpawn`. The chances are the `AgeableMobGroupData`
+# constructor each type resolves to: `(boolean)` and `(float)` both end in the
+# same `(boolean, float)` store, whose default boolean form carries 0.05. Horse
+# and Llama build `super(true)` (0.05), Donkey and Mule only reach
+# `AbstractHorse`'s 0.2, Rabbit's group data is `super(1.0F)`, and Wolf's pack
+# data is `super(false)`, which is why natural baby wolves do not exist.
+FINALIZE_OVERRIDE_COUNT = 46
+FINALIZE_MOB_COUNT = 82
+BABY_CHANCE_ANCHORS = {
+    "minecraft:sheep": 0.05,
+    "minecraft:horse": 0.05,
+    "minecraft:llama": 0.05,
+    "minecraft:donkey": 0.2,
+    "minecraft:mule": 0.2,
+    "minecraft:rabbit": 1.0,
+    "minecraft:polar_bear": 1.0,
+    "minecraft:ocelot": 1.0,
+    "minecraft:panda": 0.2,
+    "minecraft:strider": 0.5,
+    "minecraft:wolf": 0.0,
+    "minecraft:parrot": 0.0,
+    "minecraft:villager": 0.0,
+    "minecraft:hoglin": 0.2,
+    "minecraft:piglin": 0.2,
+}
+# Fox and Axolotl do not roll a chance at all: their third pack member is always
+# a baby, which is the `groupSize >= 2` comparison in their own bodies.
+BABY_THRESHOLD_ANCHORS = {"minecraft:fox": 2, "minecraft:axolotl": 2}
+# `TropicalFish.COMMON_VARIANTS`, as `pattern.packed | base << 16 | colour << 24`.
+# The packed pattern is `Base.shape | index << 8` from `TropicalFish$Pattern`.
+TROPICAL_FISH_COMMON = [
+    (257, 1, 7), (1, 7, 7), (1, 7, 11), (1281, 0, 7), (256, 11, 7), (0, 1, 0),
+    (1280, 6, 3), (769, 10, 4), (1281, 0, 14), (1280, 0, 4), (513, 0, 7),
+    (1281, 0, 1), (768, 9, 6), (1024, 5, 3), (1025, 14, 0), (512, 7, 14),
+    (769, 14, 0), (1, 0, 4), (0, 14, 0), (256, 7, 0), (768, 9, 4), (1, 4, 4),
+]
+
+
 def load_artifact():
     return json.loads(ASSET.read_text())
 
@@ -571,6 +637,98 @@ class ArtifactFacts(unittest.TestCase):
                 self.assertNotIn("registry", marker, identifier)
 
 
+    def test_spawn_placements_are_the_registrations(self):
+        placements = self.facts["spawn_placements"]
+        self.assertEqual(placements["count"], SPAWN_PLACEMENT_COUNT)
+        self.assertEqual(len(placements["rows"]), SPAWN_PLACEMENT_COUNT)
+        rows = {row["entity"]: row for row in placements["rows"]}
+        self.assertEqual(len(rows), SPAWN_PLACEMENT_COUNT)
+        # 36 distinct predicates are shared by the 74 registrations; a reader that
+        # collapsed the bootstrap handles would answer far fewer.
+        predicates = {(row["predicate_owner"], row["predicate_method"])
+                      for row in rows.values()}
+        self.assertEqual(len(predicates), SPAWN_PREDICATE_COUNT)
+        for entity, (placement, heightmap) in SPAWN_PLACEMENT_ANCHORS.items():
+            self.assertEqual(rows[entity]["placement_type"], placement, entity)
+            self.assertEqual(rows[entity]["heightmap"], heightmap, entity)
+        for entity, (owner, method) in SPAWN_PREDICATE_ANCHORS.items():
+            self.assertEqual((rows[entity]["predicate_owner"],
+                              rows[entity]["predicate_method"]), (owner, method),
+                             entity)
+        # Strider is the only registration that uses the lava placement, and the
+        # two `MOTION_BLOCKING` rows are ocelot and parrot.
+        self.assertEqual([entity for entity, row in rows.items()
+                          if row["placement_type"] == "in_lava"],
+                         ["minecraft:strider"])
+        self.assertEqual(sorted(entity for entity, row in rows.items()
+                                if row["heightmap"] == "motion_blocking"),
+                         ["minecraft:ocelot", "minecraft:parrot"])
+
+    def test_finalize_spawn_lists_every_override(self):
+        finalise = self.facts["finalize_spawn"]
+        self.assertEqual(finalise["override_count"], FINALIZE_OVERRIDE_COUNT)
+        self.assertEqual(len(finalise["overrides"]), FINALIZE_OVERRIDE_COUNT)
+        classes = [row["class"] for row in finalise["overrides"]]
+        self.assertEqual(len(set(classes)), FINALIZE_OVERRIDE_COUNT)
+        for name in ("net.minecraft.world.entity.Mob",
+                     "net.minecraft.world.entity.AgeableMob",
+                     "net.minecraft.world.entity.animal.Fox",
+                     "net.minecraft.world.entity.animal.axolotl.Axolotl",
+                     "net.minecraft.world.entity.monster.piglin.Piglin"):
+            self.assertIn(name, classes)
+        # CaveSpider returns its group data untouched and never reaches `Mob`'s
+        # roll, which is the one override whose super call is absent.
+        cave_spider = next(row for row in finalise["overrides"]
+                           if row["class"].endswith("CaveSpider"))
+        self.assertFalse(cave_spider["calls_super"])
+
+    def test_finalize_spawn_resolves_each_mob_baby_rule(self):
+        mobs = self.facts["finalize_spawn"]["mobs"]
+        self.assertEqual(len(mobs), FINALIZE_MOB_COUNT)
+        for entity, chance in BABY_CHANCE_ANCHORS.items():
+            self.assertEqual(mobs[entity]["baby_chance"], chance, entity)
+        for entity, threshold in BABY_THRESHOLD_ANCHORS.items():
+            row = mobs[entity]
+            self.assertEqual(row["baby_rule"], "size_threshold", entity)
+            self.assertEqual(row["min_group_index_for_baby"], threshold, entity)
+        # Wolf's pack data disables the ageable roll outright, so the chance is
+        # zero and the type can never spawn a baby; sheep resolves the ageable
+        # default of 0.05 and applies it from the second pack member on.
+        self.assertFalse(mobs["minecraft:wolf"]["can_spawn_baby_naturally"])
+        self.assertEqual(mobs["minecraft:sheep"]["min_group_index_for_baby"], 1)
+        self.assertTrue(mobs["minecraft:sheep"]["can_spawn_baby_naturally"])
+        # Hoglin rolls its own 20% before it reaches `AgeableMob`, so its chain
+        # carries both rules in call order.
+        hoglin = mobs["minecraft:hoglin"]["finalize_chain"]
+        self.assertEqual([step["baby_rule"] for step in hoglin],
+                         ["flat_roll", "group_data", "own_roll"])
+        self.assertEqual([step["baby_chance"] for step in hoglin][:2], [0.2, 0.05])
+        for entity, row in mobs.items():
+            self.assertEqual(row["overrides_finalize_spawn"],
+                             row["declaring_class"] == row["entity_class"], entity)
+            self.assertEqual(row["finalize_chain"][0]["class"],
+                             row["declaring_class"], entity)
+
+    def test_tropical_fish_common_variants_are_the_jar_triples(self):
+        rows = self.facts["finalize_spawn"]["tropical_fish_common_variants"]
+        self.assertEqual([(row["pattern_packed"], row["base_id"],
+                           row["pattern_color_id"]) for row in rows],
+                         TROPICAL_FISH_COMMON)
+        # The packed pattern is `Base.shape | index << 8`: the twelve patterns
+        # split into two base shapes of six indices each, and the two dye halves
+        # are `DyeColor` ids.
+        self.assertEqual(len({row["pattern"] for row in rows}), 12)
+        for row in rows:
+            self.assertIn(row["pattern_packed"] & 0xFF, (0, 1), row["pattern"])
+            self.assertLessEqual(row["pattern_packed"] >> 8, 5, row["pattern"])
+            self.assertGreaterEqual(row["base_id"], 0)
+            self.assertLessEqual(row["base_id"], 15)
+            self.assertGreaterEqual(row["pattern_color_id"], 0)
+            self.assertLessEqual(row["pattern_color_id"], 15)
+            for field in ("pattern", "base", "pattern_color"):
+                self.assertRegex(row[field], r"^[A-Z][A-Z_]*$", field)
+
+
 class GeneratorParity(unittest.TestCase):
     """The committed pin must be exactly what the generator produces."""
 
@@ -785,12 +943,16 @@ class _Shim:
 class _MappingsShim:
     """Mapping lookups synthetic shapes need, without a 9 MB input."""
 
-    def __init__(self, fields, classes=None):
+    def __init__(self, fields, classes=None, methods=None):
         self._fields = fields
+        self._methods = methods or {}
         self.classes = classes or {}
         self.fields = {}
         for (owner, obf), named in fields.items():
             self.fields.setdefault(owner, {}).setdefault(obf, []).append(named)
+
+    def try_overload_name(self, owner, obf, descriptor):
+        return self._methods.get((owner, obf, descriptor))
 
     def named_class(self, obf):
         return self.classes.get(obf)
@@ -1243,6 +1405,49 @@ class BytecodeShapes(unittest.TestCase):
         with self.assertRaisesRegex(facts_module.FactsError,
                                    "no bootstrap method table"):
             facts_module.bootstrap_handles('public class gko {\n  static {};\n}\n')
+
+    def test_group_size_gate_rejects_an_unmodelled_comparison(self):
+        body = [("aload", "4"),
+                ("invokevirtual", "#9 // Method abc.a:()I"),
+                ("iconst_2", ""), ("if_icmpge", "14")]
+        mappings = _MappingsShim({}, methods={("abc", "a", "()I"): "getGroupSize"})
+        with self.assertRaisesRegex(facts_module.FactsError,
+                                    "group-size test branches with if_icmpge"):
+            facts_module.group_size_gate(None, mappings, "obf", body, "test")
+        # The two shapes the jar does use are the pack gates: `> 0` and `>= 2`.
+        self.assertEqual(facts_module.group_size_gate(
+            None, mappings, "obf",
+            [("invokevirtual", "#9 // Method abc.a:()I"), ("ifle", "14")], "test"),
+            (1, False))
+        self.assertEqual(facts_module.group_size_gate(
+            None, mappings, "obf",
+            [("invokevirtual", "#9 // Method abc.a:()I"), ("iconst_2", ""),
+             ("if_icmplt", "14")], "test"), (2, False))
+
+    def test_flat_baby_roll_only_counts_the_roll_that_sets_the_baby(self):
+        def roll(constant, between=()):
+            return ([("aload_1", ""),
+                     ("invokeinterface", "#1 // InterfaceMethod ayw.i:()F"),
+                     ("ldc", f"#2 // float {constant}"), *between,
+                     ("fcmpg", ""), ("ifge", "9"),
+                     ("aload_0", ""), ("iconst_1", ""),
+                     ("invokevirtual", "#3 // Method obj.a:(Z)V")])
+        obf = {"random_source": "ayw"}
+        mappings = _MappingsShim({}, methods={("obj", "a", "(Z)V"): "setBaby",
+                                              ("obj", "b", "(Z)V"): "setLeftHanded"})
+        self.assertEqual(facts_module.flat_baby_roll(None, mappings, "obj", obf,
+                                                     roll("0.2f"), "test"), 0.2)
+        # `nextFloat() < 0.55f * multiplier` is the pickup-loot roll, not a baby
+        # roll: the multiply between the constant and the compare rules it out.
+        self.assertIsNone(facts_module.flat_baby_roll(
+            None, mappings, "obj", obf, roll("0.55f", [("fmul", "")]), "test"))
+        # A compare that leads somewhere other than `setBaby(true)` is not one.
+        self.assertIsNone(facts_module.flat_baby_roll(
+            None, mappings, "obj", obf,
+            [("invokeinterface", "#1 // InterfaceMethod ayw.i:()F"),
+             ("ldc", "#2 // float 0.25f"), ("fcmpg", ""), ("ifge", "9"),
+             ("aload_0", ""), ("iconst_1", ""),
+             ("invokevirtual", "#3 // Method obj.b:(Z)V")], "test"))
 
     def test_static_field_fills_the_owner_and_keeps_the_type(self):
         self.assertEqual(facts_module.static_field("  #1 // Field akh.e:Lakq;", "obf"),

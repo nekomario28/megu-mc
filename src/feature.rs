@@ -3258,6 +3258,29 @@ fn bc_can_start(ctx: &mut FC, reg: &BReg, sea: i32, p: (i32, i32, i32)) -> bool 
     !reg.is_air(below_st) && !BC_CANNOT_PLACE_ON.contains(&reg.name_of(below_st))
 }
 
+/// `BlockPos.betweenClosed` (`jd.b(IIIIII)`) order for a single-`y` layer, i.e. one
+/// `BasaltColumnsFeature.placeColumn` footprint.
+///
+/// `jd$4.computeNext` derives the deltas from the flat index, not from nested loops:
+/// `x = minX + index % sizeX`, `y = minY + (index / sizeX) % sizeY`,
+/// `z = minZ + index / sizeX / sizeY`. With `sizeY == 1` that makes **x the fastest**
+/// axis and `z` the slowest, so the first `2 * reach + 1` cells walk along x before
+/// z advances. This is *not* the nesting `BasaltPillarFeature`'s 7x7 sweep uses
+/// (`ebj.a` is an explicit `for dx { for dz {` over -3..=3, i.e. z fastest); the two
+/// features disagree, and reversing this one changes which of two overlapping
+/// candidates writes a shared column first, which decides whether the next candidate
+/// sees air (walk down to a surface) or basalt (walk up past it).
+fn bc_layer_cells(
+    pos: (i32, i32, i32),
+    reach: i32,
+) -> impl Iterator<Item = ((i32, i32, i32), i32)> {
+    let size = 2 * reach + 1;
+    (0..size * size).map(move |i| {
+        let (dx, dz) = (i % size - reach, i / size - reach);
+        ((pos.0 + dx, pos.1, pos.2 + dz), dx.abs() + dz.abs())
+    })
+}
+
 /// `BasaltColumnsFeature.placeColumn`: the square of `reach` around a candidate, a surface per
 /// column, and basalt upward from it.
 fn bc_place_column(
@@ -3269,33 +3292,29 @@ fn bc_place_column(
     reach: i32,
 ) {
     let basalt = reg.state_of("minecraft:basalt", None);
-    for dx in -reach..=reach {
-        for dz in -reach..=reach {
-            let p = (pos.0 + dx, pos.1, pos.2 + dz);
-            let dist = dx.abs() + dz.abs();
-            // The native's condition here is the *air* test (`a(dcx,int,jd)`), not the
-            // can-start test: an air/ocean cell walks **down** to its surface, anything else
-            // walks **up** to the first air cell.
-            let surface = if bc_air_or_lava_ocean(ctx, reg, sea, p) {
-                bc_find_surface(ctx, reg, sea, p, dist)
-            } else {
-                bc_find_air(ctx, reg, p, dist)
-            };
-            let Some(mut m) = surface else { continue };
-            let mut left = remaining - dist / 2;
-            while left >= 0 {
-                if bc_air_or_lava_ocean(ctx, reg, sea, m) {
-                    if !ctx.out_of_h(m.1) {
-                        ctx.set(m.0, m.1, m.2, basalt);
-                    }
-                    m.1 += 1;
-                } else if reg.name_of(ctx.get(m.0, m.1, m.2)) == "minecraft:basalt" {
-                    m.1 += 1;
-                } else {
-                    break;
+    for (p, dist) in bc_layer_cells(pos, reach) {
+        // The native's condition here is the *air* test (`a(dcx,int,jd)`), not the
+        // can-start test: an air/ocean cell walks **down** to its surface, anything else
+        // walks **up** to the first air cell.
+        let surface = if bc_air_or_lava_ocean(ctx, reg, sea, p) {
+            bc_find_surface(ctx, reg, sea, p, dist)
+        } else {
+            bc_find_air(ctx, reg, p, dist)
+        };
+        let Some(mut m) = surface else { continue };
+        let mut left = remaining - dist / 2;
+        while left >= 0 {
+            if bc_air_or_lava_ocean(ctx, reg, sea, m) {
+                if !ctx.out_of_h(m.1) {
+                    ctx.set(m.0, m.1, m.2, basalt);
                 }
-                left -= 1;
+                m.1 += 1;
+            } else if reg.name_of(ctx.get(m.0, m.1, m.2)) == "minecraft:basalt" {
+                m.1 += 1;
+            } else {
+                break;
             }
+            left -= 1;
         }
     }
 }
@@ -3353,6 +3372,62 @@ mod basalt_sea_tests {
     #[cfg(megu_vanilla_data)]
     use super::*;
 
+    /// `placeColumn` writes as it walks, so the write log *is* the footprint order.
+    /// `BasaltPillarFeature`'s 7x7 sweep is an explicit `for dx { for dz {` (z fastest,
+    /// `ebj.a`), but this pass walks `BlockPos.betweenClosed`, which decodes its flat
+    /// index as `x = minX + i % sizeX`, `z = minZ + i / sizeX` - x fastest, z slowest.
+    /// The two nestings disagree, and the wrong one hands a candidate a column the
+    /// previous candidate already filled: the shared cell then reads basalt instead of
+    /// air, so `findSurface` (walk down) turns into `findAir` (walk up) and the column
+    /// lands at a different height.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn basalt_columns_walk_their_footprint_x_before_z() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let stone = reg.state_of("minecraft:stone", None);
+        let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let (y, ox, oz) = (40, 8, 8);
+        for x in ox - 2..=ox + 2 {
+            for z in oz - 2..=oz + 2 {
+                ctx.set(x, y - 1, z, stone);
+            }
+        }
+        ctx.test_writes = Some(Vec::new());
+        let mut rng = Xor::seed_worldgen(42);
+        // Height 0 keeps one basalt cell per column, so the log holds exactly one entry
+        // per footprint cell and the entry order is the traversal order; reach 1 is the
+        // 3x3 layer whose centre has `dist == 0` and writes nothing.
+        gen_basalt_columns(&mut ctx, &mut rng, (ox, y, oz), &IP::Const(0), &IP::Const(1));
+        let layer: Vec<(i32, i32, i32)> = ctx
+            .test_writes
+            .as_ref()
+            .expect("scripted writes")
+            .iter()
+            .map(|&(p, _)| p)
+            .filter(|p| p.1 == y)
+            .collect();
+        assert_eq!(
+            layer.len(),
+            4,
+            "only the four |dx| + |dz| == 1 cells of the 3x3 layer start a column"
+        );
+        let mut prev: Option<(i32, i32)> = None;
+        for p in layer {
+            if let Some(q) = prev {
+                assert!(
+                    (p.2, p.0) > q,
+                    "betweenClosed visits z slowest and x fastest, so {p:?} cannot be \
+                     written after (x,*,z) = {q:?}"
+                );
+            }
+            prev = Some((p.2, p.0));
+        }
+    }
+
     #[test]
     #[cfg(megu_vanilla_data)]
     fn basalt_columns_use_the_generators_sea_level() {
@@ -3392,6 +3467,31 @@ mod basalt_sea_tests {
             placed(45, 40) > 0,
             "the generator's sea level controls lava"
         );
+    }
+}
+
+#[cfg(test)]
+mod basalt_column_order_tests {
+    use super::bc_layer_cells;
+
+    /// The footprint decode itself, pinned against `jd$4.computeNext` without needing the
+    /// datapack: `x = minX + i % sizeX` means the row along x completes before z advances,
+    /// and the second tuple element is `p.distManhattan(origin)` with `p.y == origin.y`.
+    #[test]
+    fn basalt_column_footprint_walks_x_before_z() {
+        let pos = (8, 40, 8);
+        let cells: Vec<_> = bc_layer_cells(pos, 1).collect();
+        assert_eq!(cells.len(), 9, "a reach-1 footprint is the 3x3 layer");
+        assert_eq!(cells[0], ((7, 40, 7), 2), "the layer starts at (minX, minZ)");
+        assert_eq!(cells[1], ((8, 40, 7), 1), "x advances before z");
+        assert_eq!(cells[2], ((9, 40, 7), 2));
+        assert_eq!(
+            cells[3],
+            ((7, 40, 8), 1),
+            "z advances only once the x row ends"
+        );
+        assert_eq!(cells[4], ((8, 40, 8), 0), "the origin is the fifth cell");
+        assert_eq!(cells[8], ((9, 40, 9), 2), "the last cell is (maxX, maxZ)");
     }
 }
 

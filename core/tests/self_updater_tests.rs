@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use megu_core::crypto::sha256_hex;
 use megu_core::hash::crc32_ieee;
 use megu_core::self_updater::{
-    cleanup_stale_files, expected_sha256, extract_tar_gz_member, failed_path, is_sha256_hex,
-    is_trusted_download_url, launcher_mc_version, mc_version_compatible, parse_release_list,
-    parse_sha256sums, previous_path, rollback, rollback_launcher_sha256_pin, select_update,
-    staged_path, sync_launcher_sha256_pin, verify_bytes_sha256, verify_file_sha256,
-    AtomicBinarySwap, AtomicBundleSwap, PinSyncOutcome, ReleaseArch, ReleaseOs, SemVer,
-    TargetPlatform, UpdateChannel, UpdateComponent, UpdateError, MAX_MEMBER_BYTES, MAX_TAR_BYTES,
+    cleanup_stale_files, expected_sha256, extract_bundle_member, extract_tar_gz_member,
+    extract_zip_member, failed_path, is_sha256_hex, is_trusted_download_url, launcher_mc_version,
+    mc_version_compatible, parse_release_list, parse_sha256sums, previous_path, rollback,
+    rollback_launcher_sha256_pin, select_update, staged_path, sync_launcher_sha256_pin,
+    verify_bytes_sha256, verify_file_sha256, ArchiveKind, AtomicBinarySwap, AtomicBundleSwap,
+    PinSyncOutcome, ReleaseArch, ReleaseOs, SemVer, TargetPlatform, UpdateChannel, UpdateComponent,
+    UpdateError, MAX_MEMBER_BYTES, MAX_TAR_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -62,6 +63,11 @@ fn asset_json(tag: &str, name: &str) -> String {
 }
 
 fn release_json(tag: &str, draft: bool, prerelease: bool, assets: &[&str]) -> String {
+    let owned: Vec<String> = assets.iter().map(|name| (*name).to_owned()).collect();
+    release_json_owned(tag, draft, prerelease, &owned)
+}
+
+fn release_json_owned(tag: &str, draft: bool, prerelease: bool, assets: &[String]) -> String {
     let assets = assets
         .iter()
         .map(|name| asset_json(tag, name))
@@ -72,6 +78,29 @@ fn release_json(tag: &str, draft: bool, prerelease: bool, assets: &[&str]) -> St
          \"published_at\":\"2026-11-01T00:00:00Z\",\"assets\":[{assets}]}}"
     )
 }
+
+/// The four unversioned universal bundles every tag publishes, exactly as
+/// `.github/workflows/release.yml` maps them from its build-matrix labels.
+/// The names carry no version: the release workflow copies the verified
+/// per-target tarball to these public names and repacks Windows as a `.zip`.
+const UNIVERSAL_BUNDLES: [(&str, &str); 4] = [
+    ("linux-x64", "megu-linux-x64.tar.gz"),
+    ("linux-arm64", "megu-linux-arm64.tar.gz"),
+    ("windows-x64", "megu-windows-x64.zip"),
+    ("macos-universal", "megu-macos-universal.tar.gz"),
+];
+
+/// Opt-in `include_extra_targets` lanes: these keep the versioned
+/// `megu-<tag>-<target>.tar.gz` name instead of a universal bundle.
+const EXTRA_TARGETS: [&str; 7] = [
+    "linux-x86_64-musl",
+    "linux-arm64-musl",
+    "linux-x86_64-musl-client",
+    "linux-arm64-musl-client",
+    "freebsd-x86_64",
+    "linux-riscv64",
+    "windows-arm64",
+];
 
 fn platform(os: ReleaseOs, arch: ReleaseArch, musl: bool) -> TargetPlatform {
     TargetPlatform {
@@ -172,14 +201,14 @@ fn stable_channel_skips_prereleases() {
             "v0.1.1",
             false,
             false,
-            &["megu-v0.1.1-linux-x86_64.tar.gz", "SHA256SUMS-all.txt",]
+            &["megu-linux-x64.tar.gz", "SHA256SUMS-all.txt",]
         ),
         release_json(
             "v0.2.0-alpha.1",
             false,
             true,
             &[
-                "megu-v0.2.0-alpha.1-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -208,7 +237,7 @@ fn prerelease_channel_picks_newest_alpha() {
             false,
             true,
             &[
-                "megu-v0.1.0-alpha.4-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -218,7 +247,7 @@ fn prerelease_channel_picks_newest_alpha() {
             false,
             true,
             &[
-                "megu-v0.1.0-alpha.10-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -227,7 +256,7 @@ fn prerelease_channel_picks_newest_alpha() {
             false,
             true,
             &[
-                "megu-v0.1.0-alpha.2-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -258,7 +287,7 @@ fn stable_channel_on_prerelease_host_tracks_prereleases() {
             false,
             true,
             &[
-                "megu-v0.1.0-alpha.4-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -266,7 +295,7 @@ fn stable_channel_on_prerelease_host_tracks_prereleases() {
             "v0.1.0",
             false,
             false,
-            &["megu-v0.1.0-linux-x86_64.tar.gz", "SHA256SUMS-all.txt",]
+            &["megu-linux-x64.tar.gz", "SHA256SUMS-all.txt",]
         ),
     ))
     .unwrap();
@@ -293,14 +322,14 @@ fn drafts_and_older_releases_are_never_selected() {
             "v9.9.9",
             true,
             false,
-            &["megu-v9.9.9-linux-x86_64.tar.gz", "SHA256SUMS-all.txt",]
+            &["megu-linux-x64.tar.gz", "SHA256SUMS-all.txt",]
         ),
         release_json(
             "v0.1.0-alpha.2",
             false,
             true,
             &[
-                "megu-v0.1.0-alpha.2-linux-x86_64.tar.gz",
+                "megu-linux-x64.tar.gz",
                 "SHA256SUMS-all.txt",
             ]
         ),
@@ -322,49 +351,83 @@ fn drafts_and_older_releases_are_never_selected() {
 // release JSON parsing, asset mapping, URL allowlist
 // ---------------------------------------------------------------------------
 
-fn full_asset_release(tag: &str) -> String {
-    release_json(
-        tag,
-        false,
-        tag.contains('-'),
-        &[
-            "megu-vTAG-linux-x86_64.tar.gz",
-            "megu-vTAG-linux-x86_64-musl.tar.gz",
-            "megu-vTAG-linux-arm64.tar.gz",
-            "megu-vTAG-macos-arm64.tar.gz",
-            "megu-vTAG-windows-x86_64.tar.gz",
-            "megu-installer-windows-x86_64.exe",
-            "megu-vTAG-release-manifest.json",
-            "SHA256SUMS-all.txt",
-        ],
-    )
-    .replace("vTAG", tag)
+/// Every archive a tag publishes: the four universal bundles plus, when
+/// `extras` is set, the versioned opt-in lanes — the same asset set
+/// `.github/workflows/release.yml` attaches to a release.
+fn published_archives(tag: &str, extras: bool) -> Vec<String> {
+    let mut names: Vec<String> = UNIVERSAL_BUNDLES
+        .iter()
+        .map(|(_, asset)| (*asset).to_owned())
+        .collect();
+    if extras {
+        names.extend(
+            EXTRA_TARGETS
+                .iter()
+                .map(|target| format!("megu-{tag}-{target}.tar.gz")),
+        );
+    }
+    names
+}
+
+/// One standalone installer per published lane, exactly as `release.yml`
+/// extracts them out of the verified tarballs.
+fn published_installers(extras: bool) -> Vec<String> {
+    let mut lanes: Vec<&str> = UNIVERSAL_BUNDLES
+        .iter()
+        .map(|(target, _)| *target)
+        .collect();
+    if extras {
+        lanes.extend(EXTRA_TARGETS);
+    }
+    lanes
+        .into_iter()
+        .map(|target| {
+            let suffix = if target.starts_with("windows-") {
+                ".exe"
+            } else {
+                ""
+            };
+            format!("megu-installer-{target}{suffix}")
+        })
+        .collect()
+}
+
+fn full_asset_release(tag: &str, extras: bool) -> String {
+    let mut assets = published_archives(tag, extras);
+    assets.extend(published_installers(extras));
+    assets.push(format!("megu-{tag}-release-manifest.json"));
+    assets.push("SHA256SUMS.txt".to_owned());
+    assets.push("SHA256SUMS-all.txt".to_owned());
+    release_json_owned(tag, false, tag.contains('-'), &assets)
 }
 
 #[test]
 fn select_update_maps_real_release_asset_names() {
-    let releases =
-        parse_release_list(&format!("[{}]", full_asset_release("v0.1.0-alpha.4"))).unwrap();
+    let tag = "v0.1.0-alpha.4";
+    let releases = parse_release_list(&format!("[{}]", full_asset_release(tag, false))).unwrap();
     let current = SemVer::parse("0.1.0-alpha.3").unwrap();
 
-    let linux = platform(ReleaseOs::Linux, ReleaseArch::X86_64, false);
     let plan = select_update(
         &releases,
         &current,
         UpdateChannel::Prerelease,
-        linux,
+        platform(ReleaseOs::Linux, ReleaseArch::X86_64, false),
         UpdateComponent::Server,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(plan.asset_name, "megu-v0.1.0-alpha.4-linux-x86_64.tar.gz");
+    // The public bundle name carries no version: `megu-linux-x64.tar.gz`, not
+    // the pre-consolidation `megu-<tag>-linux-x86_64.tar.gz`.
+    assert_eq!(plan.asset_name, "megu-linux-x64.tar.gz");
     assert_eq!(
         plan.asset_url,
         "https://github.com/nekomario28/megu-mc/releases/download/\
-         v0.1.0-alpha.4/megu-v0.1.0-alpha.4-linux-x86_64.tar.gz"
+         v0.1.0-alpha.4/megu-linux-x64.tar.gz"
     );
+    assert_eq!(plan.archive_kind, Some(ArchiveKind::TarGz));
     assert_eq!(plan.checksums_name, "SHA256SUMS-all.txt");
-    assert_eq!(plan.archive_member, "megu-v0.1.0-alpha.4-linux-x86_64/megu");
+    // Inside the bundle the member prefix still carries version + target.
+    assert_eq!(plan.archive_member, "megu-v0.1.0-alpha.4-linux-x64/megu");
     assert_eq!(plan.binary_name, "megu");
     assert_eq!(
         plan.manifest_name.as_deref(),
@@ -372,158 +435,395 @@ fn select_update_maps_real_release_asset_names() {
     );
     assert_eq!(
         plan.summary(),
-        "v0.1.0-alpha.3 -> v0.1.0-alpha.4 (linux-x86_64, megu)"
+        "v0.1.0-alpha.3 -> v0.1.0-alpha.4 (linux-x64, megu)"
     );
 }
 
 #[test]
 fn select_update_covers_every_release_target() {
     let tag = "v0.1.0-alpha.4";
-    let assets = [
-        "megu-v0.1.0-alpha.4-linux-x86_64.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-x86_64-musl.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-arm64.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-arm64-musl.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-x86_64-musl-client.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-arm64-musl-client.tar.gz",
-        "megu-v0.1.0-alpha.4-freebsd-x86_64.tar.gz",
-        "megu-v0.1.0-alpha.4-linux-riscv64.tar.gz",
-        "megu-v0.1.0-alpha.4-macos-x86_64.tar.gz",
-        "megu-v0.1.0-alpha.4-macos-arm64.tar.gz",
-        "megu-v0.1.0-alpha.4-windows-x86_64.tar.gz",
-        "megu-v0.1.0-alpha.4-windows-arm64.tar.gz",
-        "megu-installer-linux-x86_64",
-        "megu-installer-linux-x86_64-musl",
-        "megu-installer-freebsd-x86_64",
-        "megu-installer-linux-riscv64",
-        "megu-installer-windows-arm64.exe",
-        "SHA256SUMS-all.txt",
-    ];
-    let releases =
-        parse_release_list(&format!("[{}]", release_json(tag, false, true, &assets))).unwrap();
+    let releases = parse_release_list(&format!("[{}]", full_asset_release(tag, true))).unwrap();
     let current = SemVer::parse("0.1.0-alpha.3").unwrap();
-    let cases = [
-        (
-            (ReleaseOs::Linux, ReleaseArch::X86_64, false),
-            "linux-x86_64",
-        ),
-        (
-            (ReleaseOs::Linux, ReleaseArch::X86_64, true),
-            "linux-x86_64-musl",
-        ),
-        ((ReleaseOs::Linux, ReleaseArch::Arm64, false), "linux-arm64"),
-        (
-            (ReleaseOs::Linux, ReleaseArch::Arm64, true),
-            "linux-arm64-musl",
-        ),
-        (
-            (ReleaseOs::Macos, ReleaseArch::X86_64, false),
-            "macos-x86_64",
-        ),
-        ((ReleaseOs::Macos, ReleaseArch::Arm64, false), "macos-arm64"),
-        (
-            (ReleaseOs::Windows, ReleaseArch::X86_64, false),
-            "windows-x86_64",
-        ),
-        (
-            (ReleaseOs::Windows, ReleaseArch::Arm64, false),
-            "windows-arm64",
-        ),
-    ];
-    for ((os, arch, musl), target) in cases {
-        let plan = select_update(
+    let plan_for = |host: TargetPlatform, component: UpdateComponent| {
+        select_update(
             &releases,
             &current,
             UpdateChannel::Prerelease,
-            platform(os, arch, musl),
-            UpdateComponent::Server,
+            host,
+            component,
         )
         .unwrap()
-        .unwrap_or_else(|| panic!("no plan for {target}"));
+    };
+    // (os, arch, musl, published `<target>` label, universal bundle?)
+    let lanes = [
+        (
+            ReleaseOs::Linux,
+            ReleaseArch::X86_64,
+            false,
+            "linux-x64",
+            true,
+        ),
+        (
+            ReleaseOs::Linux,
+            ReleaseArch::Arm64,
+            false,
+            "linux-arm64",
+            true,
+        ),
+        (
+            ReleaseOs::Windows,
+            ReleaseArch::X86_64,
+            false,
+            "windows-x64",
+            true,
+        ),
+        (
+            ReleaseOs::Macos,
+            ReleaseArch::Arm64,
+            false,
+            "macos-universal",
+            true,
+        ),
+        (
+            ReleaseOs::Macos,
+            ReleaseArch::X86_64,
+            false,
+            "macos-universal",
+            true,
+        ),
+        (
+            ReleaseOs::Linux,
+            ReleaseArch::X86_64,
+            true,
+            "linux-x86_64-musl",
+            false,
+        ),
+        (
+            ReleaseOs::Linux,
+            ReleaseArch::Arm64,
+            true,
+            "linux-arm64-musl",
+            false,
+        ),
+        (
+            ReleaseOs::FreeBsd,
+            ReleaseArch::X86_64,
+            false,
+            "freebsd-x86_64",
+            false,
+        ),
+        (
+            ReleaseOs::Linux,
+            ReleaseArch::Riscv64,
+            false,
+            "linux-riscv64",
+            false,
+        ),
+        (
+            ReleaseOs::Windows,
+            ReleaseArch::Arm64,
+            false,
+            "windows-arm64",
+            false,
+        ),
+    ];
+    for (os, arch, musl, target, universal) in lanes {
+        let expected_asset = if universal {
+            UNIVERSAL_BUNDLES
+                .iter()
+                .find(|(lane, _)| *lane == target)
+                .expect("universal lane")
+                .1
+                .to_owned()
+        } else {
+            // Opt-in lanes keep the versioned per-target archive name.
+            format!("megu-{tag}-{target}.tar.gz")
+        };
+        let expected_kind = if expected_asset.ends_with(".zip") {
+            ArchiveKind::Zip
+        } else {
+            ArchiveKind::TarGz
+        };
+        let plan = plan_for(platform(os, arch, musl), UpdateComponent::Server)
+            .unwrap_or_else(|| panic!("no server plan for {target}"));
+        let suffix = if os == ReleaseOs::Windows { ".exe" } else { "" };
+        assert_eq!(plan.release_target, target);
+        assert_eq!(plan.asset_name, expected_asset);
+        assert_eq!(plan.archive_kind, Some(expected_kind));
+        assert_eq!(plan.binary_name, format!("megu{suffix}"));
+        assert_eq!(
+            plan.archive_member,
+            format!("megu-{tag}-{target}/megu{suffix}")
+        );
+        assert_eq!(
+            plan.manifest_name.as_deref(),
+            Some("megu-v0.1.0-alpha.4-release-manifest.json")
+        );
+
+        // Every lane attaches one standalone installer under its own target.
+        let installer = plan_for(platform(os, arch, musl), UpdateComponent::Installer)
+            .unwrap_or_else(|| panic!("no installer plan for {target}"));
+        assert_eq!(
+            installer.asset_name,
+            format!("megu-installer-{target}{suffix}")
+        );
+        assert_eq!(installer.archive_kind, None);
+        assert_eq!(installer.archive_member, "");
+        assert_eq!(installer.binary_name, format!("megu-installer{suffix}"));
+    }
+
+    // Each universal desktop bundle also supplies the GPU client; on Windows
+    // the `.exe` basename is part of the `.zip` member path.
+    for (os, arch, target) in [
+        (ReleaseOs::Linux, ReleaseArch::X86_64, "linux-x64"),
+        (ReleaseOs::Linux, ReleaseArch::Arm64, "linux-arm64"),
+        (ReleaseOs::Windows, ReleaseArch::X86_64, "windows-x64"),
+        (ReleaseOs::Macos, ReleaseArch::Arm64, "macos-universal"),
+        (ReleaseOs::Macos, ReleaseArch::X86_64, "macos-universal"),
+    ] {
+        let client = plan_for(platform(os, arch, false), UpdateComponent::Client)
+            .unwrap_or_else(|| panic!("no client plan for {target}"));
+        assert_eq!(client.release_target, target);
+        let suffix = if os == ReleaseOs::Windows { ".exe" } else { "" };
+        assert_eq!(client.binary_name, format!("megu-client-gpu{suffix}"));
+        assert_eq!(
+            client.archive_member,
+            format!("megu-{tag}-{target}/megu-client-gpu{suffix}")
+        );
+        assert_eq!(
+            client.archive_kind,
+            Some(if os == ReleaseOs::Windows {
+                ArchiveKind::Zip
+            } else {
+                ArchiveKind::TarGz
+            })
+        );
+    }
+
+    // musl clients use the dedicated dynamic-musl GPU archives, never the
+    // static server archive or a glibc fallback.
+    for (arch, target) in [
+        (ReleaseArch::X86_64, "linux-x86_64-musl-client"),
+        (ReleaseArch::Arm64, "linux-arm64-musl-client"),
+    ] {
+        let plan = plan_for(
+            platform(ReleaseOs::Linux, arch, true),
+            UpdateComponent::Client,
+        )
+        .unwrap_or_else(|| panic!("no musl client plan for {target}"));
         assert_eq!(plan.release_target, target);
         assert_eq!(plan.asset_name, format!("megu-{tag}-{target}.tar.gz"));
+        assert_eq!(
+            plan.archive_member,
+            format!("megu-{tag}-{target}/megu-client-gpu")
+        );
     }
-    // Windows client binary carries the .exe suffix inside the archive.
-    let win = select_update(
-        &releases,
-        &current,
-        UpdateChannel::Prerelease,
-        platform(ReleaseOs::Windows, ReleaseArch::X86_64, false),
-        UpdateComponent::Client,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(win.binary_name, "megu-client-gpu.exe");
-    assert_eq!(
-        win.archive_member,
-        "megu-v0.1.0-alpha.4-windows-x86_64/megu-client-gpu.exe"
-    );
-    // The standalone installer is a raw download, not an archive member.
-    let inst = select_update(
-        &releases,
-        &current,
-        UpdateChannel::Prerelease,
-        platform(ReleaseOs::Windows, ReleaseArch::Arm64, false),
-        UpdateComponent::Installer,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(inst.asset_name, "megu-installer-windows-arm64.exe");
-    assert_eq!(inst.archive_member, "");
-    // musl clients now use the dedicated dynamic-musl GPU archives, never
-    // the static server archive or a glibc fallback.
-    let musl_client = select_update(
-        &releases,
-        &current,
-        UpdateChannel::Prerelease,
-        platform(ReleaseOs::Linux, ReleaseArch::X86_64, true),
-        UpdateComponent::Client,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(musl_client.release_target, "linux-x86_64-musl-client");
-    assert_eq!(
-        musl_client.archive_member,
-        "megu-v0.1.0-alpha.4-linux-x86_64-musl-client/megu-client-gpu"
-    );
 
     // FreeBSD and RISC-V publish server/installer artifacts, but no GPU
     // client; unsupported client selection fails closed.
-    for (os, arch, target) in [
-        (ReleaseOs::FreeBsd, ReleaseArch::X86_64, "freebsd-x86_64"),
-        (ReleaseOs::Linux, ReleaseArch::Riscv64, "linux-riscv64"),
+    for (os, arch) in [
+        (ReleaseOs::FreeBsd, ReleaseArch::X86_64),
+        (ReleaseOs::Linux, ReleaseArch::Riscv64),
     ] {
-        let server = select_update(
-            &releases,
-            &current,
-            UpdateChannel::Prerelease,
-            platform(os, arch, false),
-            UpdateComponent::Server,
-        )
-        .unwrap()
-        .unwrap_or_else(|| panic!("no server plan for {target}"));
-        assert_eq!(server.release_target, target);
-        assert!(select_update(
-            &releases,
-            &current,
-            UpdateChannel::Prerelease,
-            platform(os, arch, false),
-            UpdateComponent::Client,
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            plan_for(platform(os, arch, false), UpdateComponent::Client).is_none(),
+            "FreeBSD/RISC-V lanes ship no GPU client"
+        );
     }
     // RISC-V musl is not one of the published lanes (the matrix ships
     // riscv64gc-unknown-linux-gnu), so it must not receive the glibc artifact.
-    assert!(select_update(
-        &releases,
-        &current,
-        UpdateChannel::Prerelease,
+    assert!(plan_for(
         platform(ReleaseOs::Linux, ReleaseArch::Riscv64, true),
-        UpdateComponent::Server,
+        UpdateComponent::Server
     )
-    .unwrap()
     .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// release-workflow parity (the authoritative naming source)
+// ---------------------------------------------------------------------------
+
+/// `.github/workflows/release.yml`, read-only — the same file
+/// `website/check_site.py` validates the published bundles against.
+fn read_release_workflow() -> Option<String> {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../.github/workflows/release.yml"
+    ))
+    .ok()
+}
+
+/// The `primary = { 'target': 'asset' }` map the publish job copies each
+/// verified tarball to — the four universal bundles, verbatim.
+fn workflow_universal_bundles(workflow: &str) -> Vec<(String, String)> {
+    let Some(start) = workflow.find("primary = {") else {
+        return Vec::new();
+    };
+    let body = &workflow[start..];
+    let end = body.find('}').unwrap_or(body.len());
+    body[..end]
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\'').collect();
+            (fields.len() >= 4 && !fields[1].is_empty())
+                .then(|| (fields[1].to_owned(), fields[3].to_owned()))
+        })
+        .collect()
+}
+
+/// The `"target": "<slug>"` labels of one build-matrix plan list — the lines
+/// between `marker` and the bracket that closes it.
+fn matrix_targets_after(workflow: &str, marker: &str) -> Vec<String> {
+    let Some(start) = workflow.find(marker) else {
+        return Vec::new();
+    };
+    let body = &workflow[start + marker.len()..];
+    let mut end = body.len();
+    let mut offset = 0usize;
+    for line in body.lines() {
+        match line.trim() {
+            "]" | "];" => {
+                end = offset;
+                break;
+            }
+            _ => offset += line.len() + 1,
+        }
+    }
+    body[..end]
+        .split("\"target\":")
+        .skip(1)
+        .filter_map(|chunk| {
+            let rest = chunk.trim_start().strip_prefix('"')?;
+            Some(rest[..rest.find('"')?].to_owned())
+        })
+        .collect()
+}
+
+/// Every lane `TargetPlatform::release_lane` can return, discovered by
+/// enumerating the host/component space instead of restating the mapping.
+fn documented_lanes() -> Vec<(String, Option<String>)> {
+    let hosts = [
+        (ReleaseOs::Linux, ReleaseArch::X86_64, false),
+        (ReleaseOs::Linux, ReleaseArch::X86_64, true),
+        (ReleaseOs::Linux, ReleaseArch::Arm64, false),
+        (ReleaseOs::Linux, ReleaseArch::Arm64, true),
+        (ReleaseOs::Linux, ReleaseArch::Riscv64, false),
+        (ReleaseOs::Linux, ReleaseArch::Riscv64, true),
+        (ReleaseOs::FreeBsd, ReleaseArch::X86_64, false),
+        (ReleaseOs::Macos, ReleaseArch::Arm64, false),
+        (ReleaseOs::Macos, ReleaseArch::X86_64, false),
+        (ReleaseOs::Windows, ReleaseArch::X86_64, false),
+        (ReleaseOs::Windows, ReleaseArch::Arm64, false),
+    ];
+    let mut lanes: Vec<(String, Option<String>)> = Vec::new();
+    for (os, arch, musl) in hosts {
+        for component in [
+            UpdateComponent::Server,
+            UpdateComponent::Client,
+            UpdateComponent::Installer,
+        ] {
+            let Some(lane) = platform(os, arch, musl).release_lane(component) else {
+                continue;
+            };
+            if lanes.iter().any(|(target, _)| target == lane.target) {
+                continue;
+            }
+            lanes.push((lane.target.to_owned(), lane.bundle.map(str::to_owned)));
+        }
+    }
+    lanes
+}
+
+#[test]
+fn release_lanes_match_the_release_workflow() {
+    let Some(workflow) = read_release_workflow() else {
+        eprintln!("skipped: .github/workflows/release.yml is absent from this checkout");
+        return;
+    };
+    let bundles = workflow_universal_bundles(&workflow);
+    assert_eq!(
+        bundles.len(),
+        4,
+        "the workflow must publish exactly the four universal bundles: {bundles:?}"
+    );
+    let lanes = documented_lanes();
+    let universals: Vec<(String, String)> = lanes
+        .iter()
+        .filter_map(|(target, bundle)| {
+            bundle
+                .as_ref()
+                .map(|asset| (target.clone(), asset.clone()))
+        })
+        .collect();
+    // Bidirectional: the updater never asks for an asset the workflow does not
+    // publish, and never misses one it does. The pre-consolidation scheme
+    // (`megu-<tag>-<target>.tar.gz` for every lane) fails both directions.
+    for (target, asset) in &bundles {
+        assert!(
+            universals
+                .iter()
+                .any(|(lane, published)| lane == target && published == asset),
+            "updater lane {target:?} must publish {asset:?}; updater has {universals:?}"
+        );
+    }
+    for (target, asset) in &universals {
+        assert!(
+            bundles
+                .iter()
+                .any(|(lane, published)| lane == target && published == asset),
+            "updater publishes {asset:?} for {target:?}, which release.yml does not"
+        );
+    }
+    // The build matrix's always-on lanes map onto those bundles; its two macOS
+    // lanes are slices that only exist to be lipo'd into the universal bundle.
+    let primary = matrix_targets_after(&workflow, "primary = [");
+    assert!(!primary.is_empty(), "no primary matrix lanes parsed");
+    for target in &primary {
+        if target.starts_with("macos-") {
+            continue;
+        }
+        assert!(
+            universals.iter().any(|(lane, _)| lane == target),
+            "matrix lane {target:?} has no universal bundle in the updater"
+        );
+    }
+    for arch in [ReleaseArch::Arm64, ReleaseArch::X86_64] {
+        let lane = platform(ReleaseOs::Macos, arch, false)
+            .release_lane(UpdateComponent::Server)
+            .expect("every macOS arch maps to the universal bundle");
+        assert_eq!(lane.target, "macos-universal");
+    }
+    // Opt-in `include_extra_targets` lanes keep the versioned per-target name.
+    let extras = matrix_targets_after(&workflow, "extras = [");
+    assert!(!extras.is_empty(), "no opt-in matrix lanes parsed");
+    let versioned: Vec<&str> = lanes
+        .iter()
+        .filter(|(_, bundle)| bundle.is_none())
+        .map(|(target, _)| target.as_str())
+        .collect();
+    for target in &extras {
+        assert!(
+            versioned.contains(&target.as_str()),
+            "opt-in lane {target:?} is missing from the updater; it has {versioned:?}"
+        );
+    }
+    assert_eq!(
+        versioned.len(),
+        extras.len(),
+        "updater invents versioned lanes release.yml never builds: {versioned:?} vs {extras:?}"
+    );
+    // No lane may still carry a pre-consolidation target name.
+    for legacy in [
+        "linux-x86_64",
+        "windows-x86_64",
+        "macos-arm64",
+        "macos-x86_64",
+    ] {
+        assert!(
+            !lanes.iter().any(|(target, _)| target == legacy),
+            "{legacy} is the pre-consolidation lane name"
+        );
+    }
 }
 
 #[test]
@@ -566,7 +866,7 @@ fn untrusted_download_urls_fail_closed() {
     let current = SemVer::parse("0.1.0-alpha.3").unwrap();
     let bad = "[{\"tag_name\":\"v0.1.0-alpha.4\",\"draft\":false,\
         \"prerelease\":true,\"assets\":[\
-        {\"name\":\"megu-v0.1.0-alpha.4-linux-x86_64.tar.gz\",\"browser_download_url\":\"https://evil.example.com/x\"},\
+        {\"name\":\"megu-linux-x64.tar.gz\",\"browser_download_url\":\"https://evil.example.com/x\"},\
         {\"name\":\"SHA256SUMS-all.txt\",\"browser_download_url\":\"https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-alpha.4/SHA256SUMS-all.txt\"}]}]";
     let releases = parse_release_list(bad).unwrap();
     let err = select_update(
@@ -586,18 +886,18 @@ fn untrusted_download_urls_fail_closed() {
 #[test]
 fn sha256sums_parses_text_and_binary_modes() {
     let text = format!(
-        "{a}  megu-v1.0.0-linux-x86_64.tar.gz\n{b} *megu-installer-windows-x86_64.exe\n",
+        "{a}  megu-linux-x64.tar.gz\n{b} *megu-installer-windows-x64.exe\n",
         a = fixed_sha(0xa),
         b = fixed_sha(0xb),
     );
     let sums = parse_sha256sums(&text).unwrap();
     assert_eq!(sums.len(), 2);
     assert_eq!(
-        expected_sha256(&sums, "megu-v1.0.0-linux-x86_64.tar.gz").unwrap(),
+        expected_sha256(&sums, "megu-linux-x64.tar.gz").unwrap(),
         fixed_sha(0xa)
     );
     assert_eq!(
-        expected_sha256(&sums, "megu-installer-windows-x86_64.exe").unwrap(),
+        expected_sha256(&sums, "megu-installer-windows-x64.exe").unwrap(),
         fixed_sha(0xb)
     );
     assert!(matches!(
@@ -707,14 +1007,14 @@ fn make_tar_gz(member_name: &str, member: &[u8]) -> Vec<u8> {
 
 #[test]
 fn extract_tar_gz_member_round_trips_real_layout() {
-    let member_path = "megu-v0.1.0-alpha.4-linux-x86_64/megu";
+    let member_path = "megu-v0.1.0-alpha.4-linux-x64/megu";
     let binary = b"\x7fELF fake megu v2 binary";
     let gz = make_tar_gz(member_path, binary);
     let out = extract_tar_gz_member(&gz, member_path, MAX_MEMBER_BYTES, MAX_TAR_BYTES).unwrap();
     assert_eq!(out, binary);
     assert!(extract_tar_gz_member(
         &gz,
-        "megu-v0.1.0-alpha.4-linux-x86_64/megu-client",
+        "megu-v0.1.0-alpha.4-linux-x64/megu-client",
         MAX_MEMBER_BYTES,
         MAX_TAR_BYTES
     )
@@ -735,6 +1035,193 @@ fn extract_tar_gz_member_round_trips_real_layout() {
     let mut extra = gz.clone();
     extra.extend_from_slice(&gz);
     assert!(extract_tar_gz_member(&extra, member_path, MAX_MEMBER_BYTES, MAX_TAR_BYTES).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// .zip bundle extraction (the Windows lane) + container dispatch
+// ---------------------------------------------------------------------------
+
+fn w16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn w32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// One stored Deflate block (BFINAL=1, BTYPE=00) — a valid RFC 1951 stream, so
+/// the fixture takes the same method-8 path `release.yml` produces with
+/// `zipfile.ZIP_DEFLATED` without a compressor in the test.
+fn deflate_stored(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 65535, "one stored block only");
+    let mut out = vec![0x01];
+    let len = payload.len() as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Minimal deflate `.zip` writer with real CRC-32 fields, mirroring the archive
+/// `release.yml` builds: every member sits under one `megu-<tag>-<target>/`
+/// prefix, exactly like the Universal bundle it repacks.
+fn make_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    for (name, payload) in members {
+        offsets.push(out.len() as u32);
+        let stored = deflate_stored(payload);
+        w32(&mut out, 0x0403_4b50);
+        w16(&mut out, 20);
+        w16(&mut out, 0);
+        w16(&mut out, 8);
+        w16(&mut out, 0);
+        w16(&mut out, 0);
+        w32(&mut out, crc32_ieee(payload));
+        w32(&mut out, stored.len() as u32);
+        w32(&mut out, payload.len() as u32);
+        w16(&mut out, name.len() as u16);
+        w16(&mut out, 0);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&stored);
+    }
+    let cd_off = out.len() as u32;
+    for (index, (name, payload)) in members.iter().enumerate() {
+        let stored = deflate_stored(payload);
+        w32(&mut out, 0x0201_4b50);
+        w16(&mut out, 20);
+        w16(&mut out, 20);
+        w16(&mut out, 0);
+        w16(&mut out, 8);
+        w16(&mut out, 0);
+        w16(&mut out, 0);
+        w32(&mut out, crc32_ieee(payload));
+        w32(&mut out, stored.len() as u32);
+        w32(&mut out, payload.len() as u32);
+        w16(&mut out, name.len() as u16);
+        w16(&mut out, 0);
+        w16(&mut out, 0);
+        w16(&mut out, 0);
+        w16(&mut out, 0);
+        w32(&mut out, 0);
+        w32(&mut out, offsets[index]);
+        out.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = out.len() as u32 - cd_off;
+    w32(&mut out, 0x0605_4b50);
+    w16(&mut out, 0);
+    w16(&mut out, 0);
+    w16(&mut out, members.len() as u16);
+    w16(&mut out, members.len() as u16);
+    w32(&mut out, cd_size);
+    w32(&mut out, cd_off);
+    w16(&mut out, 0);
+    out
+}
+
+/// The Windows bundle `release.yml` repacks from the verified tarball: three
+/// end-user `.exe` members under the unchanged `megu-<tag>-windows-x64/` prefix.
+fn windows_bundle_fixture() -> Vec<u8> {
+    make_zip(&[
+        (
+            "megu-v0.1.0-alpha.4-windows-x64/megu.exe",
+            b"MZ fake megu server",
+        ),
+        (
+            "megu-v0.1.0-alpha.4-windows-x64/megu-client-gpu.exe",
+            b"MZ fake megu gpu client",
+        ),
+        (
+            "megu-v0.1.0-alpha.4-windows-x64/megu-installer.exe",
+            b"MZ fake megu installer",
+        ),
+    ])
+}
+
+#[test]
+fn zip_bundle_extraction_verifies_members_and_crc() {
+    let zip = windows_bundle_fixture();
+    let member = "megu-v0.1.0-alpha.4-windows-x64/megu-client-gpu.exe";
+    let out = extract_zip_member(&zip, member, MAX_MEMBER_BYTES).unwrap();
+    assert_eq!(out, b"MZ fake megu gpu client");
+    // A member under a different prefix (a stale per-target name) is absent,
+    // never fuzzy-matched.
+    assert!(matches!(
+        extract_zip_member(
+            &zip,
+            "megu-v0.1.0-alpha.4-windows-x86_64/megu.exe",
+            MAX_MEMBER_BYTES
+        ),
+        Err(UpdateError::Archive(_))
+    ));
+    // One flipped payload byte fails the CRC-32 check on that member.
+    let mut corrupted = zip.clone();
+    let at = corrupted
+        .windows(member.len())
+        .position(|window| window == member.as_bytes())
+        .expect("local header carries the name")
+        + member.len()
+        + 5; // past the one-byte deflate header + LEN/NLEN
+    corrupted[at] ^= 0x01;
+    assert!(matches!(
+        extract_zip_member(&corrupted, member, MAX_MEMBER_BYTES),
+        Err(UpdateError::Archive(_))
+    ));
+    // Not a ZIP at all, and an oversized-member cap, both fail closed.
+    assert!(extract_zip_member(b"not a zip", member, MAX_MEMBER_BYTES).is_err());
+    assert!(matches!(
+        extract_zip_member(&zip, member, 4),
+        Err(UpdateError::Archive(_))
+    ));
+}
+
+#[test]
+fn extract_bundle_member_dispatches_both_published_containers() {
+    let windows = windows_bundle_fixture();
+    let windows_member = "megu-v0.1.0-alpha.4-windows-x64/megu.exe";
+    assert_eq!(
+        extract_bundle_member(
+            &windows,
+            ArchiveKind::Zip,
+            windows_member,
+            MAX_MEMBER_BYTES,
+            MAX_TAR_BYTES
+        )
+        .unwrap(),
+        b"MZ fake megu server"
+    );
+    // Feeding the `.zip` bytes to the tarball path (a mislabelled
+    // `archive_kind`) fails closed instead of yielding garbage.
+    assert!(extract_bundle_member(
+        &windows,
+        ArchiveKind::TarGz,
+        windows_member,
+        MAX_MEMBER_BYTES,
+        MAX_TAR_BYTES
+    )
+    .is_err());
+
+    let linux_member = "megu-v0.1.0-alpha.4-linux-x64/megu";
+    let tar_gz = make_tar_gz(linux_member, b"\x7fELF fake megu");
+    assert_eq!(
+        extract_bundle_member(
+            &tar_gz,
+            ArchiveKind::TarGz,
+            linux_member,
+            MAX_MEMBER_BYTES,
+            MAX_TAR_BYTES
+        )
+        .unwrap(),
+        b"\x7fELF fake megu"
+    );
+    assert!(extract_bundle_member(
+        &tar_gz,
+        ArchiveKind::Zip,
+        linux_member,
+        MAX_MEMBER_BYTES,
+        MAX_TAR_BYTES
+    )
+    .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -832,14 +1319,14 @@ fn end_to_end_verified_archive_update() {
     let dir = TestDir::new("e2e");
     let bin = dir.path("megu");
     std::fs::write(&bin, b"megu v1").unwrap();
-    let member_path = "megu-v0.1.0-alpha.4-linux-x86_64/megu";
+    let member_path = "megu-v0.1.0-alpha.4-linux-x64/megu";
     let v2 = b"megu v0.1.0-alpha.4 binary";
     let archive = make_tar_gz(member_path, v2);
     let sums = format!(
-        "{}  megu-v0.1.0-alpha.4-linux-x86_64.tar.gz\n",
+        "{}  megu-linux-x64.tar.gz\n",
         sha256_hex(&archive)
     );
-    verify_bytes_sha256(&archive, &sums, "megu-v0.1.0-alpha.4-linux-x86_64.tar.gz").unwrap();
+    verify_bytes_sha256(&archive, &sums, "megu-linux-x64.tar.gz").unwrap();
     let payload =
         extract_tar_gz_member(&archive, member_path, MAX_MEMBER_BYTES, MAX_TAR_BYTES).unwrap();
     AtomicBinarySwap::install_verified(&bin, &payload).unwrap();
@@ -1069,7 +1556,7 @@ fn mc_version_boundary_blocks_silent_cross_version_update() {
     // Through the plan: a release targeting a different MC version is
     // refused in-place even when every other check passes.
     let releases =
-        parse_release_list(&format!("[{}]", full_asset_release("v0.2.0-alpha.1"))).unwrap();
+        parse_release_list(&format!("[{}]", full_asset_release("v0.2.0-alpha.1", false))).unwrap();
     let mut plan = select_update(
         &releases,
         &SemVer::parse("0.1.0").unwrap(),

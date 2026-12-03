@@ -1451,7 +1451,11 @@ fn read_packet(s: &mut TcpStream, deadline: Instant) -> Option<(i64, Vec<u8>)> {
     // is installed (108,512 bytes uncompressed in 1.21.1), so the test-side
     // reader uses the same generous ceiling as the other integration client
     // harness while production pre-play reads below keep their 64 KiB cap.
-    let max_frame = if cfg!(test) { 16 * 1024 * 1024 } else { 64 * 1024 };
+    let max_frame = if cfg!(test) {
+        16 * 1024 * 1024
+    } else {
+        connection_limits::MAX_PRELOGIN_FRAME_BYTES
+    };
     read_login_frame_cap(s, deadline, None, max_frame)
 }
 
@@ -1481,7 +1485,7 @@ fn read_login_frame(
     deadline: Instant,
     compression: Option<usize>,
 ) -> Option<(i64, Vec<u8>)> {
-    read_login_frame_cap(s, deadline, compression, 64 * 1024)
+    read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES)
 }
 
 fn read_login_frame_cap(

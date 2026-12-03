@@ -3,6 +3,10 @@
 
     tools/m3_worldgen_perf_proof.py --run --binary target/release/megu \
         --tick-log <live-streaming-server.log> --out <megu-receipt.json>
+    tools/m3_worldgen_perf_proof.py --run-vanilla --jar <server.jar> \
+        --out <vanilla-receipt.json> [--java <java>] [--fixture-base <dir>]
+    tools/m3_worldgen_perf_proof.py --interleaved --binary target/release/megu \
+        --jar <server.jar> --out-dir <dir> [--rounds 2] [--live-tick-seconds 20]
     tools/m3_worldgen_perf_proof.py --verify-receipt <megu.json> --vanilla <vanilla.json> \
         [--max-ratio 1.0] [--max-p99-tick-ms 50.0]
     tools/m3_worldgen_perf_proof.py --print-vanilla-runner
@@ -54,6 +58,41 @@ harness gates on the p99 **of the window maxima**, a statistic that is at least 
 of the individual tick costs, so passing it implies the real p99 passes. The `max_ms`
 gate then checks the single worst window.
 
+Two more modes close the other two halves of the comparison, because a baseline produced
+by a running server is a baseline measured against a moving world (`vanilla-receipt.json`
+drifted 177 non-air blocks on seed `0` between its two passes, which is why that receipt
+never verified):
+
+* **`--run-vanilla`** produces the baseline itself: the pinned 1.21.1 bundler, driven over
+  its own console exactly as `tools/carve-agent/native_fixture.sh` drives it (no agent, no
+  mod, no patched jar), with `VANILLA_RUNNER_RECIPE` in force - a fresh world directory per
+  arm, zero players, zero post-generation ticks, the mutation gamerules off. `phase_ms` is
+  the wall time from the console marker before the `forceload` of the window to the moment
+  every chunk of it answers `if loaded`, i.e. the same generation-only phase the port's own
+  `[wgdump]` line reports; JVM startup and the save are recorded beside it, never inside it.
+
+  A window the server already generated is not a generation measurement: vanilla builds its
+  spawn area during startup, so both modes take `--window-origin x,z` (the equal-work gate
+  compares it) and a window that answers `if loaded` before the forceload fails closed
+  instead of being timed.
+* **`--interleaved`** runs the two engines as **alternating A/B pairs per round**, with the
+  order swapped every round (ABBA), so a thermal or load drift on the host lands on both
+  engines instead of on whichever ran second. Each pair records its order and timestamps,
+  and the summary carries per-pair ratios, the median/mean ratio, and the 4% noise-floor
+  classification from `specs/PLAN.md` (`FASTER` below `0.96`, `WITHIN_NOISE` in
+  `0.96..=1.04`, `SLOWER` above `1.04`). With `--live-tick-seconds` it also launches the
+  built binary on an ephemeral port, captures its own `[tick]` telemetry into
+  `live-streaming-server.log`, and feeds that log into the 50 ms gate, so the tick evidence
+  comes from the same artifact as the throughput number.
+
+Both sides count non-air with **one** definition (`AIR_DEFINITION`): a cell whose state is
+not `minecraft:air`, `minecraft:cave_air` or `minecraft:void_air` - vanilla's own
+`isAir()` - over the dimension type's stored window (`worldgen/world_preset/normal.json`
+-> `dimension_type`), which is the window the port dumps by default
+(`MEGU_WG_DUMP_WINDOW=world`). The port's dump rows are filtered by their state name and
+the baseline's saved chunks are counted by `tools/chunk_triage.py`, so the totals are the
+same quantity and not two similar ones.
+
 `--run` never invokes cargo and never builds anything: it drives an already built
 binary through the environment variables the binary already reads (`MEGU_WG_DUMP*`,
 `MEGU_WG_PRESET`, `MEGU_SEED`, `MEGU_DATAPACK_CACHE_DIR`). The vanilla receipt is
@@ -75,21 +114,28 @@ import json
 import os
 import platform
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+import chunk_triage  # noqa: E402
+import m2_worldgen_parity_proof as m2  # noqa: E402
 import perf_bench  # noqa: E402
 import tick_spike_gate  # noqa: E402
+import vanilla_java  # noqa: E402
 
 SCHEMA = "megu-m3-worldgen-perf/1"
+INTERLEAVED_SCHEMA = "megu-m3-interleaved-ab/1"
 # The binary's own preset contract (`MEGU_WG_PRESET`), not a vanilla content list.
 PRESETS = (
     ("minecraft:overworld", "overworld"),
@@ -103,12 +149,51 @@ TICK_BUDGET_MS = 50.0
 DEFAULT_MAX_RATIO = 1.0
 DEFAULT_MAX_OVERRUN_RATE = 0.01
 MIN_SAMPLES = 3
+# `specs/PLAN.md`: the noise floor is 4%, and an improvement under x1.10 is not claimed.
+NOISE_FLOOR = 0.04
+CLAIM_RATIO = 0.90
+DEFAULT_ROUNDS = 2
+# The server reports `[tick]` once per 100 ticks, so three windows need >= 300 ticks
+# (~15 s at 20 TPS); 16 s is the smallest window that can satisfy the gate.
+TICK_WINDOW_TICKS = 100
+LIVE_TICK_MIN_WINDOWS = 3
+# 300 ticks is 15.0 s of wall clock at 20 TPS; the extra second is the tick the last window
+# is still completing, so a capture at the floor cannot end one window short.
+MIN_LIVE_TICK_SECONDS = TICK_WINDOW_TICKS * LIVE_TICK_MIN_WINDOWS / 20.0 + 1.0
+SPAWN_GUARD_REASON = (
+    "the chunk already answered `if loaded` before the forceload phase, so the server "
+    "generated it during spawn preparation. Timing it would measure a disk load, not "
+    "generation: move the window away from the world spawn with --window-origin x,z")
+SPAWN_CHUNK_HINT = (
+    "the window contains chunk (0,0), which is where the server anchors the world spawn and "
+    "generates its spawn area during startup; every chunk of that area would be timed as a "
+    "disk load instead of generation. Pass the same --window-origin x,z to the port's "
+    "measurement as well (the equal-work gate compares the window origin), for example "
+    "--window-origin 200,200; the runtime guard checks every chunk too")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 # `# chunk <cx>,<cz> min_y <y> height <h> cells <n>` — the header the binary's own
 # canonical dump writer emits (`src/main.rs`, `MEGU_WG_DUMP_CANON`).
 CANON_HEADER_RE = re.compile(
     r"^# chunk (-?\d+),(-?\d+) min_y (-?\d+) height (\d+) cells (\d+)$")
+
+# One definition of "air" for both engines. `minecraft:air`, `minecraft:cave_air` and
+# `minecraft:void_air` are the states vanilla's `isAir()` answers true for, and
+# `tools/chunk_triage.py` is where this tree already keeps that set; importing it keeps the
+# harness from growing a second, slightly different membership list.
+AIR_STATES = chunk_triage.AIR_STATES
+AIR_DEFINITION = (
+    "non-air = a cell whose block state is not one of " + ", ".join(AIR_STATES) +
+    " (vanilla `isAir()`), counted over the dimension type's stored window on both sides: "
+    "the port's canonical dump rows by state name, the baseline's saved chunks by "
+    "tools/chunk_triage.py")
+DEFAULT_JAVA_ARGS = ("-Xmx2G", "-Xms512M")
+JAVA_CANDIDATES = ("/usr/lib/jvm/java-21-openjdk/bin/java",)
+# One `if loaded` probe costs a tick of server work, so the phase clock is read at that
+# granularity; the receipt records it instead of pretending to sub-tick resolution.
+TICK_POLL_S = 0.01
+PROBE_REASK_S = 0.25
+PHASE_START_TOKEN = "MC_M3_PHASE_START"
 
 
 class PerfError(Exception):
@@ -124,6 +209,14 @@ def canonical_json(value):
 
 def sha256_file(path):
     digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha1_file(path):
+    digest = hashlib.sha1()
     with Path(path).open("rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
@@ -164,9 +257,22 @@ def window_chunks(window):
     return [(int(origin[0]) + dx, int(origin[1]) + dz) for dz in range(n) for dx in range(n)]
 
 
-def work_identity(dimension, seeds, window, total_chunks, non_air_blocks):
-    """The five fields two receipts must share before their timings may be compared."""
-    return {
+def window_pair(y_window):
+    """`(min_y, height)` from a recorded window dict, or `None` when it was not measured."""
+    if not y_window:
+        return None
+    return (int(y_window["min_y"]), int(y_window["height"]))
+
+
+def work_identity(dimension, seeds, window, total_chunks, non_air_blocks, y_window=None):
+    """The fields two receipts must share before their timings may be compared.
+
+    `y_window` is optional because it is only recorded where both sides can prove it (the
+    port's own dump header and the baseline's counted window); when it is present on both
+    receipts it is compared like every other field, since a totals equality over different
+    rectangles would be a coincidence rather than equal work.
+    """
+    identity = {
         "dimension": dimension,
         "seeds": sorted(int(seed) for seed in seeds),
         "chunk_window": {"origin": [int(window["origin"][0]), int(window["origin"][1])],
@@ -174,12 +280,20 @@ def work_identity(dimension, seeds, window, total_chunks, non_air_blocks):
         "total_chunks": int(total_chunks),
         "non_air_blocks": int(non_air_blocks),
     }
+    if y_window is not None:
+        identity["y_window"] = {"min_y": int(y_window[0]), "height": int(y_window[1])}
+    return identity
 
 
 def equal_work_findings(left, right, label, hint=""):
     """Compare two work identities field by field; any difference is a finding."""
     findings = []
-    for field in ("seeds", "chunk_window", "total_chunks", "non_air_blocks"):
+    for field in ("seeds", "chunk_window", "total_chunks", "non_air_blocks", "y_window"):
+        if field == "y_window" and (left.get(field) is None or right.get(field) is None):
+            # Compared only when both sides prove the rectangle. A receipt written before
+            # the window was recorded has none to disagree with, and an absent field is not
+            # unequal work; when both are present they must match.
+            continue
         if left.get(field) != right.get(field):
             findings.append(
                 f"{label}: unequal work on `{field}`: megu={left.get(field)!r} "
@@ -427,18 +541,25 @@ def dump_env(binary_env, preset, seed, dump_n, origin, cache_dir, dump_path, can
     return env
 
 
-def count_canon_cells(path):
+def count_canon_cells(path, window_out=None):
     """Non-air cells and chunk count of one canonical dump (`# chunk` header rows).
 
     Each chunk header declares its own `cells N`, and the count is cross-checked against
     it: a truncated or hand-edited dump would otherwise turn into a smaller non-air total
     and then into a fake "unequal work" finding instead of an unreadable measurement.
+
+    A row counts as non-air only when its state is not one of `AIR_STATES`, which is the
+    same predicate the baseline's saved chunks are counted with; counting every row would
+    make the port's total a different quantity the moment a feature writes `cave_air`.
+    The dump's own header window is handed back through `window_out`, so the port's y
+    rectangle is measured rather than assumed.
     """
     non_air = 0
     chunks = 0
     open_chunk = None
     declared = 0
     held = 0
+    header_window = None
     try:
         with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -456,9 +577,22 @@ def count_canon_cells(path):
                     declared = int(match.group(5))
                     held = 0
                     chunks += 1
+                    found = (int(match.group(3)), int(match.group(4)))
+                    if header_window is None:
+                        header_window = found
+                    elif header_window != found:
+                        raise PerfError(
+                            f"canonical dump {path} mixes y windows {header_window} and "
+                            f"{found}; the chunks are not one comparison rectangle")
                 elif line.split("\t", 1)[0].strip():
-                    non_air += 1
+                    fields = line.rstrip("\n").split("\t")
+                    if len(fields) < 4:
+                        raise PerfError(
+                            f"canonical dump {path} chunk {open_chunk} holds a cell row with "
+                            f"no state {line.strip()!r}; it cannot be counted as air or not")
                     held += 1
+                    if fields[3] not in AIR_STATES:
+                        non_air += 1
     except OSError as error:
         raise PerfError(f"canonical dump {path} is unreadable ({error})") from error
     finally:
@@ -467,6 +601,8 @@ def count_canon_cells(path):
         raise PerfError(
             f"canonical dump {path} chunk {open_chunk} declares {declared} cell(s) and holds "
             f"{held}; the dump is truncated")
+    if window_out is not None and header_window is not None:
+        window_out.update({"min_y": header_window[0], "height": header_window[1]})
     return {"chunks": chunks, "non_air_blocks": non_air}
 
 
@@ -507,7 +643,8 @@ def measure_arm(binary, binary_env, preset, seed, window, *, cold, workdir, time
     dump_bytes = Path(dump_path).stat().st_size if Path(dump_path).is_file() else 0
     dump_sha256 = sha256_file(dump_path) if dump_bytes else ""
     Path(dump_path).unlink(missing_ok=True)
-    counts = count_canon_cells(canon_path)
+    dump_window = {}
+    counts = count_canon_cells(canon_path, dump_window)
     if counts["chunks"] != len(chunks):
         raise PerfError(
             f"{preset} seed {seed}: canonical dump holds {counts['chunks']} chunk header(s), "
@@ -549,6 +686,7 @@ def measure_arm(binary, binary_env, preset, seed, window, *, cold, workdir, time
         "non_air_blocks": counts["non_air_blocks"],
         "dump_bytes": dump_bytes,
         "dump_sha256": dump_sha256,
+        "y_window": dump_window or None,
         "samples_ms": samples,
         "sample_count": len(samples),
     }
@@ -585,6 +723,988 @@ def pool_arms(arms):
     }
     pooled.update(distribution(samples))
     return pooled
+
+
+# ------------------------------------------------------------------ vanilla baseline
+
+# A baseline measured with a live server is a baseline measured against a moving world.
+
+
+def java_executable(preferred=None):
+    """`--java`, else the pinned JDK 21, else `java` on PATH, else exit 2.
+
+    The pinned 1.21.1 bundler needs a JDK 21 runtime; picking it explicitly keeps the
+    baseline's runtime out of "whatever PATH happens to hold today".
+    """
+    candidates = []
+    if preferred:
+        candidates.append(Path(preferred))
+    else:
+        found = shutil.which("java")
+        candidates.extend(Path(path) for path in JAVA_CANDIDATES)
+        if found:
+            candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise PerfError(
+        "no java runtime for the vanilla baseline: pass --java <path> (looked at "
+        + ", ".join(str(candidate) for candidate in candidates) + ")")
+
+
+def fixture_base_for(jar, fixture_base=None):
+    """The directory whose `libraries/` the pinned bundler extracts into.
+
+    `server.jar` is the bundler, not a plain jar: it reads `libraries/` beside itself, so a
+    run directory needs both. `--fixture-base`, then `CARVER_FIXTURE_BASE`, then the jar's
+    own directory - the same three shapes `tools/carve-agent/native_fixture.sh` accepts.
+    """
+    jar = Path(jar).resolve()
+    base = fixture_base or os.environ.get("CARVER_FIXTURE_BASE") or jar.parent
+    base = Path(base).resolve()
+    if not (base / "libraries").is_dir():
+        raise PerfError(
+            f"the pinned bundler needs `libraries/` beside server.jar and {base} has none; "
+            "pass --fixture-base <dir with server.jar, libraries/, versions/>")
+    return base
+
+
+def pin_jar(path):
+    """The baseline's jar identity, or a failed measurement: the bundler is pinned."""
+    jar = Path(path)
+    if not jar.is_file():
+        raise PerfError(f"--jar {jar} does not exist; the vanilla baseline cannot be measured")
+    digest = sha1_file(jar)
+    if digest != vanilla_java.JAR_SHA1:
+        raise PerfError(
+            f"--jar {jar} is not the pinned 1.21.1 bundler (sha1 {digest}, expected "
+            f"{vanilla_java.JAR_SHA1}); a different jar is a different baseline")
+    return {"path": str(jar.resolve()), "sha1": digest, "sha256": sha256_file(jar)}
+
+
+def vanilla_dimension_windows(packs=None):
+    """`{dimension_id: (min_y, height)}` from the pack's own preset and dimension types.
+
+    The port dumps this rectangle by default (`MEGU_WG_DUMP_WINDOW=world`), so a baseline
+    counted over the same rectangle is comparing the same cells. The window is read from
+    the datapack (`worldgen/world_preset/normal.json` -> `dimension_type`), never listed
+    here, and a missing one is exit 2 rather than a guessed default.
+    """
+    try:
+        inventory = m2.build_inventory(m2.resolve_packs(packs))
+    except m2.ProofError as error:
+        raise PerfError(f"the datapack's dimension windows are unreadable ({error}); "
+                        "--run-vanilla needs the pack to know which cells to count") from error
+    records = inventory.get("dimensions") or {}
+    windows = {dimension: (int(record["y_min"]), int(record["y_height"]))
+               for dimension, record in records.items()}
+    missing = [dimension for dimension, _preset in PRESETS if dimension not in windows]
+    if missing:
+        raise PerfError("the pack's world preset declares no window for "
+                        + ", ".join(missing))
+    return windows
+
+
+def server_properties_text(seed, recipe, *, level_name="world"):
+    """`server.properties` for one pure-worldgen arm, from the recipe and nothing else."""
+    props = recipe.get("server_properties") or {}
+    lines = [
+        f"level-name={level_name}",
+        f"level-seed={int(seed)}",
+        f"level-type={props.get('level-type', 'minecraft:normal')}",
+        "generate-structures="
+        + ("true" if props.get("generate-structures", True) else "false"),
+        "server-ip=127.0.0.1",
+        "server-port=0",
+        "online-mode=false",
+        "spawn-protection=" + str(int(props.get("spawn-protection", 0))),
+        "max-players=1",
+        "view-distance=" + str(int(props.get("view-distance", 10))),
+        "simulation-distance=" + str(int(props.get("simulation-distance", 10))),
+        # A bounded run must not be paused for having no players, and a tick that overruns
+        # must not be reported as a watchdog kill: the phase is measured, not survived.
+        "pause-when-empty-seconds=0",
+        "max-tick-time=-1",
+        "sync-chunk-writes=true",
+    ]
+    return "".join(line + "\n" for line in lines)
+
+
+def gamerule_commands(recipe):
+    """The recipe's gamerules as console lines (the mutation switches, applied verbatim)."""
+    commands = []
+    for name, value in sorted((recipe.get("gamerules") or {}).items()):
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        else:
+            text = str(value)
+        commands.append(f"gamerule {name} {text}")
+    return commands
+
+
+def prepare_server_dir(rundir, *, jar, base, seed, recipe):
+    """A fresh run directory: the pinned inputs linked in, no world, no player, no pack."""
+    rundir = Path(rundir)
+    rundir.mkdir(parents=True, exist_ok=True)
+    for name, target in (("server.jar", Path(jar).resolve()),
+                         ("libraries", Path(base) / "libraries"),
+                         ("versions", Path(base) / "versions")):
+        if not target.exists():
+            continue
+        link = rundir / name
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(target)
+    (rundir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (rundir / "server.properties").write_text(server_properties_text(seed, recipe),
+                                             encoding="utf-8")
+    return rundir
+
+
+def spawn_window_check(window):
+    """Refuse a window that covers the spawn anchor before spending a JVM launch on it.
+
+    The runtime guard (`SPAWN_GUARD_REASON`) is the authority: it observes which chunks the
+    server already generated. This check is the same finding one step earlier, at the only
+    place it can be fixed without a run - the window the caller asked for.
+    """
+    origin = (int(window["origin"][0]), int(window["origin"][1]))
+    n = int(window["n"])
+    if origin[0] <= 0 < origin[0] + n and origin[1] <= 0 < origin[1] + n:
+        raise PerfError(SPAWN_CHUNK_HINT)
+    return window
+
+
+def m2_window(window, dimension_id):
+    """The window dict the m2 console helpers take (`dimension` + `origin` + `n`)."""
+    return {"dimension": dimension_id,
+            "origin": (int(window["origin"][0]), int(window["origin"][1])),
+            "n": int(window["n"])}
+
+
+def read_vmhwm_mib(pid):
+    """`VmHWM` for one process, in MiB: the high-water mark, so one read at the end is the peak."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError as error:
+        raise PerfError(f"/proc/{pid}/status is unreadable ({error}); peak RSS is "
+                        "unmeasured") from error
+    raise PerfError(f"/proc/{pid}/status has no VmHWM; peak RSS unmeasured")
+
+
+def preset_for(dimension_id):
+    """The port's preset name for a dimension id (`minecraft:the_nether` -> `nether`)."""
+    for dimension, preset in PRESETS:
+        if dimension == dimension_id:
+            return preset
+    raise PerfError(f"{dimension_id!r} is not one of "
+                    f"{[dimension for dimension, _preset in PRESETS]}")
+
+
+def count_vanilla_window(world, dimension_id, chunks, min_y, height):
+    """Non-air cells of one saved window, counted by `tools/chunk_triage.py`.
+
+    The same `AIR_STATES` predicate as the port's dump (see `AIR_DEFINITION`) and the same
+    `min_y`/`height` rectangle, so a totals equality is equal work and not equal luck. The
+    dimension directory is resolved through the reader's own preset contract (`DIM-1`,
+    `DIM1`), so a Nether window can never be counted from the Overworld's region files.
+    """
+    try:
+        dimension_dir = chunk_triage.resolve_dimension_world(world, preset=preset_for(dimension_id))
+    except chunk_triage.TriageError as error:
+        raise PerfError(f"{world}: {error}") from error
+    non_air = 0
+    air_cells = Counter()
+    for cx, cz in chunks:
+        try:
+            chunk = chunk_triage.load_native_chunk(
+                dimension_dir, int(cx), int(cz),
+                min_y_override=int(min_y), height_override=int(height))
+        except chunk_triage.TriageError as error:
+            raise PerfError(
+                f"{dimension_id} chunk ({cx},{cz}) in {world}: {error}") from error
+        meta = chunk["meta"]
+        non_air += int(meta["non_air"])
+        for name in ("air", "cave_air", "void_air"):
+            air_cells[name] += int(meta[name])
+    return {
+        "chunks": len(chunks),
+        "non_air_blocks": non_air,
+        "air_cells": dict(air_cells),
+        "min_y": int(min_y),
+        "height": int(height),
+        "world": str(world),
+    }
+
+
+def _console_pid(console):
+    """The child pid of a `ConsoleProcess`; `/proc` needs it and it has no accessor."""
+    process = getattr(console, "_process", None)
+    if process is None:
+        raise PerfError("the server console is not running; there is nothing to read")
+    return process.pid
+
+
+def _wait_for(console, predicate, timeout, what, *, since=0, sleep=TICK_POLL_S):
+    """Wait for `predicate(lines[since:])`, failing closed on a dead or silent server."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if predicate(console.lines[since:]):
+            return True
+        process = getattr(console, "_process", None)
+        if process is not None and process.poll() is not None:
+            raise PerfError(
+                f"{what}: the server exited with {process.returncode}; last lines: "
+                f"{console.tail()}")
+        if time.monotonic() >= deadline:
+            raise PerfError(f"{what}: no answer within {float(timeout):g}s; last lines: "
+                            f"{console.tail()}")
+        time.sleep(sleep)
+
+
+def _loaded_tokens(console, window, chunks, *, settle_s):
+    """Probe the window once and report the chunks that answer `if loaded`.
+
+    A force-loaded chunk answers `if loaded` only after it reaches `minecraft:full`, so this
+    is the readiness contract the fixture drives. Before the phase it is also the spawn
+    guard: an already-answered chunk was generated by the server, not by the measurement.
+    """
+    mark = console.mark()
+    probes = m2.readiness_probes([window])
+    for probe in probes:
+        console.send(probe)
+    deadline = time.monotonic() + settle_s
+    while time.monotonic() < deadline:
+        tokens = m2.ready_tokens(console.lines[mark:])
+        if len(tokens) >= len(chunks):
+            return tokens
+        time.sleep(TICK_POLL_S)
+    return m2.ready_tokens(console.lines[mark:])
+
+
+def measure_vanilla_arm(java, jar, base, dimension_id, seed, window, *, arm_label, workdir,
+                        y_window, recipe=None, java_args=None, timeout_s=900,
+                        startup_timeout_s=None, phase_timeout_s=None, save_timeout_s=300.0):
+    """One pure-worldgen arm of the baseline: fresh world, zero ticks after the window.
+
+    `phase_ms` is the generation phase alone - the console marker immediately before the
+    window's `forceload` to the moment every chunk of the window answers `if loaded` - so it
+    is the same quantity as the port's `[wgdump] ... in T` line. Startup and the save are
+    recorded beside it (`startup_ms`, `save_ms`) and are not part of it.
+    """
+    recipe = json.loads(json.dumps(recipe or VANILLA_RUNNER_RECIPE))
+    startup_timeout_s = float(timeout_s if startup_timeout_s is None else startup_timeout_s)
+    phase_timeout_s = float(timeout_s if phase_timeout_s is None else phase_timeout_s)
+    console_window = m2_window(window, dimension_id)
+    chunks = m2.window_chunks(console_window)
+    min_y, height = int(y_window[0]), int(y_window[1])
+    rundir = prepare_server_dir(Path(workdir) / f"server-{arm_label}", jar=jar, base=base,
+                                seed=seed, recipe=recipe)
+    argv = [java, *(java_args or DEFAULT_JAVA_ARGS), "-jar", "server.jar", "nogui"]
+    console = m2.ConsoleProcess(argv, rundir, log_path=rundir / "run.log")
+    startup_ms = phase_ms = save_ms = None
+    peak_rss_mib = None
+    try:
+        console.start()
+        started = time.monotonic()
+        _wait_for(console, lambda lines: any("Done (" in line for line in lines),
+                  startup_timeout_s, f"{dimension_id} seed {seed}: server startup")
+        startup_ms = (time.monotonic() - started) * 1000.0
+        for command in gamerule_commands(recipe):
+            console.send(command)
+        preloaded = _loaded_tokens(console, console_window, chunks, settle_s=2.0)
+        if preloaded:
+            raise PerfError(f"{dimension_id} seed {seed} ({arm_label}): {SPAWN_GUARD_REASON}")
+
+        mark = console.mark()
+        console.send(f"say {PHASE_START_TOKEN}")
+        console.send(m2.forceload_command(console_window))
+        probes = m2.readiness_probes([console_window])
+        for probe in probes:
+            console.send(probe)
+        phase_started = None
+        ready = set()
+        deadline = time.monotonic() + phase_timeout_s
+        last_probe = time.monotonic()
+        process = getattr(console, "_process", None)
+        while True:
+            lines = console.lines[mark:]
+            if phase_started is None and any(PHASE_START_TOKEN in line for line in lines):
+                phase_started = time.monotonic()
+            ready = m2.ready_tokens(lines)
+            if phase_started is not None and len(ready) >= len(chunks):
+                phase_ms = (time.monotonic() - phase_started) * 1000.0
+                break
+            if process is not None and process.poll() is not None:
+                raise PerfError(
+                    f"{dimension_id} seed {seed} ({arm_label}): the server exited with "
+                    f"{process.returncode} during the generation phase; last lines: "
+                    f"{console.tail()}")
+            if time.monotonic() >= deadline:
+                raise PerfError(
+                    f"{dimension_id} seed {seed} ({arm_label}): {len(ready)} of "
+                    f"{len(chunks)} chunk(s) answered `if loaded` within "
+                    f"{phase_timeout_s:g}s; last lines: {console.tail()}")
+            # A probe answers for the tick that ran it, so a chunk that finished later needs
+            # a fresh one; re-asking too often would only add console work to the phase.
+            if time.monotonic() - last_probe > PROBE_REASK_S:
+                for probe in probes:
+                    console.send(probe)
+                last_probe = time.monotonic()
+            time.sleep(TICK_POLL_S)
+
+        peak_rss_mib = read_vmhwm_mib(_console_pid(console))
+        save_mark = console.mark()
+        save_started = time.monotonic()
+        console.send("save-all flush")
+        _wait_for(console, lambda lines: any("Saved the game" in line for line in lines),
+                  save_timeout_s, f"{dimension_id} seed {seed}: save-all flush",
+                  since=save_mark)
+        save_ms = (time.monotonic() - save_started) * 1000.0
+    finally:
+        console.close()
+
+    world = rundir / "world"
+    counts = count_vanilla_window(world, dimension_id, chunks, min_y, height)
+    arm = {
+        "wall_ms": float(phase_ms) + float(save_ms),
+        "phase_ms": float(phase_ms),
+        "startup_ms": startup_ms,
+        "save_ms": save_ms,
+        "chunks": counts["chunks"],
+        "chunks_per_sec": counts["chunks"] / (phase_ms / 1000.0) if phase_ms else None,
+        "ms_per_chunk": (phase_ms / counts["chunks"]) if counts["chunks"] else None,
+        "peak_rss_mib": peak_rss_mib,
+        "non_air_blocks": counts["non_air_blocks"],
+        "air_cells": counts["air_cells"],
+        "y_window": {"min_y": min_y, "height": height},
+        # The console protocol answers on a tick boundary, so a single chunk cannot be timed
+        # below ~50 ms; the aggregate phase is the comparable number and the distribution is
+        # declared unmeasured instead of being faked from that noise.
+        "samples_ms": [],
+        "sample_count": 0,
+        "distribution": {
+            "measured": False,
+            "reason": (f"the console protocol resolves a chunk at one {TICK_BUDGET_MS:.0f} ms "
+                       "tick, so per-chunk samples are not claimed; phase_ms is the whole "
+                       "window and is the number the ratio uses"),
+        },
+        "world": str(world),
+        "log": str(rundir / "run.log"),
+    }
+    return arm
+
+
+def _runner_record(recipe, *, jar_binding, java_path, java_args):
+    """`config.runner`: the recipe the baseline ran under, plus how it was measured."""
+    runner = json.loads(json.dumps(recipe))
+    runner["jar"] = jar_binding
+    runner["java"] = {"path": str(java_path), "args": list(java_args or DEFAULT_JAVA_ARGS)}
+    runner["measure"] = {
+        "phase": ("console `say` marker -> every window chunk answers `if loaded`"),
+        "phase_resolution_ms": TICK_BUDGET_MS,
+        "probe_interval_ms": TICK_POLL_S * 1000.0,
+        "distribution": "aggregate only (see the arm's `distribution`)",
+        "spawn_guard": SPAWN_GUARD_REASON,
+        "air_definition": AIR_DEFINITION,
+    }
+    return runner
+
+
+def build_vanilla_receipt(jar, *, java=None, fixture_base=None, seeds=SEEDS, window=CHUNK_WINDOW,
+                          dimensions=None, workdir_parent=None, timeout_s=900, java_args=None,
+                          packs=None, recipe=None, progress=None):
+    """Measure the baseline the way `VANILLA_RUNNER_RECIPE` declares it.
+
+    Both arms start from a world directory that did not exist: vanilla has no datapack
+    cache, so the second (warm) pass differs from the first only in the OS page cache of the
+    pinned jar and its libraries - never in generated chunks. That is what makes the two
+    passes comparable and what the previous baseline broke by reusing one world.
+    """
+    jar_binding = pin_jar(jar)
+    java_path = java_executable(java)
+    base = fixture_base_for(jar_binding["path"], fixture_base)
+    spawn_window_check(window)
+    windows = vanilla_dimension_windows(packs)
+    recipe = json.loads(json.dumps(recipe or VANILLA_RUNNER_RECIPE))
+    selected = [(dimension, preset) for dimension, preset in PRESETS
+                if dimensions is None or dimension in dimensions]
+    if not selected:
+        raise PerfError("no dimension selected; there is nothing to measure")
+    receipt = {
+        "schema": SCHEMA,
+        "engine": "vanilla",
+        "verdict": None,
+        "git_sha": perf_bench.git_rev(ROOT),
+        "jar": jar_binding,
+        "binary": {"path": jar_binding["path"], "sha256": jar_binding["sha256"]},
+        "host": perf_bench.host_cpu_info(),
+        "machine": {"platform": platform.platform(), "python": platform.python_version()},
+        "config": {
+            "seeds": sorted(int(seed) for seed in seeds),
+            "chunk_window": {"origin": [int(window["origin"][0]), int(window["origin"][1])],
+                             "n": int(window["n"])},
+            "presets": [preset for _dimension, preset in selected],
+            "tick_budget_ms": TICK_BUDGET_MS,
+            "air_definition": AIR_DEFINITION,
+            "dimension_windows": {dimension: {"min_y": windows[dimension][0],
+                                             "height": windows[dimension][1]}
+                                  for dimension, _preset in selected},
+            "cache_contract": ("vanilla has no datapack cache: each arm gets a fresh world "
+                               "directory, so the warm pass reuses only the OS page cache of "
+                               "the pinned jar and libraries, never a generated chunk"),
+            "runner": _runner_record(recipe, jar_binding=jar_binding, java_path=java_path,
+                                     java_args=java_args),
+        },
+        "dimensions": {},
+        "ticks": {"measured": False, "samples": 0, "ticks": 0},
+    }
+    totals = {"chunks": 0, "non_air_blocks": 0}
+    with tempfile.TemporaryDirectory(prefix="megu-m3-vanilla-", dir=workdir_parent) as workroot:
+        for dimension_id, preset in selected:
+            cold_arms = []
+            warm_arms = []
+            per_seed = {}
+            for seed in seeds:
+                workdir = Path(workroot) / preset / f"seed{seed}"
+                workdir.mkdir(parents=True, exist_ok=True)
+                for label, sink in (("cold", cold_arms), ("warm", warm_arms)):
+                    if progress is not None:
+                        progress(f"vanilla {dimension_id} seed {seed} {label}")
+                    sink.append(measure_vanilla_arm(
+                        java_path, jar_binding["path"], base, dimension_id, seed, window,
+                        arm_label=label, workdir=workdir, y_window=windows[dimension_id],
+                        recipe=recipe, java_args=java_args, timeout_s=timeout_s))
+                per_seed[str(seed)] = {
+                    label: {key: arm[key] for key in
+                            ("phase_ms", "wall_ms", "startup_ms", "save_ms", "chunks",
+                             "chunks_per_sec", "ms_per_chunk", "peak_rss_mib",
+                             "non_air_blocks", "sample_count", "y_window")}
+                    for label, arm in (("cold", cold_arms[-1]), ("warm", warm_arms[-1]))}
+            cold = pool_arms(cold_arms)
+            warm = pool_arms(warm_arms)
+            non_air = cold["non_air_blocks"]
+            chunks = cold["chunks"]
+            receipt["dimensions"][dimension_id] = {
+                "preset": preset,
+                "seeds": sorted(int(seed) for seed in seeds),
+                "work": work_identity(dimension_id, seeds, window, chunks, non_air,
+                                      windows[dimension_id]),
+                "cold": cold,
+                "warm": warm,
+                "per_seed": per_seed,
+            }
+            totals["chunks"] += chunks
+            totals["non_air_blocks"] += non_air
+    receipt["totals"] = totals
+    return receipt
+
+
+def vanilla_receipt_findings(receipt):
+    """What a baseline must show about itself before it may be compared with anything."""
+    findings = list(vanilla_runner_findings(receipt))
+    findings.extend(self_consistency_findings("vanilla", receipt.get("dimensions") or {}))
+    jar = receipt.get("jar") or {}
+    if jar.get("sha1") != vanilla_java.JAR_SHA1:
+        findings.append(
+            f"the baseline's jar sha1 is {jar.get('sha1')!r}, not the pinned "
+            f"{vanilla_java.JAR_SHA1}; the reference is not the artifact under test")
+    return findings
+
+
+# ------------------------------------------------------------------ live tick capture
+
+
+def free_port():
+    """An ephemeral loopback port, so a captured run cannot collide with a live server."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def capture_live_ticks(argv, seconds, log_path, *, env=None, cwd=None, listen_deadline=60.0,
+                       min_windows=LIVE_TICK_MIN_WINDOWS, workdir=None):
+    """Run the built binary briefly and capture its own `[tick]` telemetry.
+
+    The M3 tick gate may not read a log produced by something else: this launches *this*
+    artifact on an ephemeral loopback port with its own overlay directory, writes every
+    line it emits to `log_path`, stops it, and returns the parsed count. Three windows need
+    >= 300 ticks (the server reports once per 100), so a window shorter than `MIN_LIVE_TICK_SECONDS`
+    fails closed instead of producing a one-sample gate that proves nothing.
+    """
+    argv = [str(part) for part in argv]
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    owned = None
+    if workdir is None:
+        owned = tempfile.TemporaryDirectory(prefix="megu-m3-live-")
+        workdir = Path(owned.name)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    overlay = workdir / "overlay"
+    overlay.mkdir(parents=True, exist_ok=True)
+    child_env = {key: value for key, value in os.environ.items() if not key.startswith("MEGU_")}
+    child_env.update({
+        "MEGU_BIND_ADDR": "127.0.0.1",
+        "MEGU_PORT": str(free_port()),
+        "MEGU_OVERLAY_DIR": str(overlay),
+    })
+    child_env.update(env or {})
+    lines = []
+
+    def pump(handle, sink):
+        for line in handle:
+            sink(line.rstrip("\r\n"))
+
+    process = None
+    pump_thread = None
+    try:
+        process = subprocess.Popen(argv, cwd=str(workdir), env=child_env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True, errors="replace",
+                                   bufsize=1)
+        with log_path.open("w", encoding="utf-8") as log:
+            def keep(line):
+                lines.append(line)
+                log.write(line + "\n")
+                log.flush()
+
+            pump_thread = threading.Thread(target=pump, args=(process.stderr, keep), daemon=True)
+            pump_thread.start()
+            deadline = time.monotonic() + float(listen_deadline)
+            while not any(" listening " in line for line in lines):
+                if process.poll() is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise PerfError(
+                        f"no 'listening' banner within {listen_deadline:g}s from "
+                        f"{' '.join(argv)}; the live tick log would gate on nothing")
+                time.sleep(TICK_POLL_S)
+            if not any(" listening " in line for line in lines):
+                raise PerfError(
+                    f"{' '.join(argv)} exited before listening (code {process.poll()}); "
+                    f"last lines: {' | '.join(lines[-5:]) or '<none>'}")
+            collect_until = time.monotonic() + float(seconds)
+            while time.monotonic() < collect_until:
+                if process.poll() is not None:
+                    break
+                time.sleep(TICK_POLL_S)
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        if pump_thread is not None:
+            pump_thread.join(timeout=10)
+        if process is not None and process.stderr is not None:
+            try:
+                process.stderr.close()
+            except (OSError, ValueError):
+                pass
+        if owned is not None:
+            owned.cleanup()
+    metrics = tick_metrics(lines)
+    if metrics.get("samples", 0) < min_windows:
+        raise PerfError(
+            f"only {metrics.get('samples', 0)} `[tick]` window(s) in {float(seconds):g}s "
+            f"({metrics.get('ticks', 0)} tick(s)); the gate needs {min_windows} (the server "
+            f"reports once per {TICK_WINDOW_TICKS} ticks, i.e. ~{TICK_WINDOW_TICKS / 20.0:g}s "
+            f"each, so pass --live-tick-seconds {MIN_LIVE_TICK_SECONDS:g} or more)")
+    return {
+        "log": str(log_path),
+        "seconds": float(seconds),
+        "samples": metrics["samples"],
+        "ticks": metrics["ticks"],
+        "min_windows": min_windows,
+        "lines": len(lines),
+        "argv": argv,
+        "pid": process.pid if process is not None else None,
+    }
+
+
+# --------------------------------------------------------------- interleaved A/B pairs
+
+
+def noise_floor_class(ratio, floor=NOISE_FLOOR):
+    """`FASTER` / `WITHIN_NOISE` / `SLOWER` against the plan's 4% noise floor."""
+    if ratio is None:
+        return None
+    ratio = float(ratio)
+    if ratio < 1.0 - float(floor):
+        return "FASTER"
+    if ratio > 1.0 + float(floor):
+        return "SLOWER"
+    return "WITHIN_NOISE"
+
+
+def ratio_summary(values, floor=NOISE_FLOOR):
+    """Median/mean/min/max of a ratio sample and how many fell in each noise class."""
+    ratios = [float(value) for value in values if value is not None]
+    if not ratios:
+        return {"n": 0, "median": None, "mean": None, "min": None, "max": None,
+                "classifications": {}}
+    classes = Counter(noise_floor_class(value, floor) for value in ratios)
+    return {
+        "n": len(ratios),
+        "median": percentile(ratios, 50),
+        "mean": sum(ratios) / len(ratios),
+        "min": min(ratios),
+        "max": max(ratios),
+        "classifications": dict(sorted(classes.items())),
+        "noise_floor": float(floor),
+    }
+
+
+def interleaved_schedule(dimensions, seeds, rounds):
+    """The A/B schedule: one pair per (round, dimension, seed), order swapped every round.
+
+    Round 0 runs Megu then Vanilla, round 1 Vanilla then Megu (and the dimension and seed
+    order is reversed too), so neither engine is systematically the one measured into a
+    warmer host, and no (dimension, seed) is always measured first. An odd `rounds` would
+    leave that balance broken, which is why the caller refuses it.
+    """
+    dimensions = list(dimensions)
+    seeds = [int(seed) for seed in seeds]
+    if rounds < 2 or rounds % 2:
+        raise PerfError(f"--rounds must be an even number >= 2 (got {rounds}); an odd count "
+                        "leaves one engine first in every pair")
+    steps = []
+    for rnd in range(int(rounds)):
+        order = ("megu", "vanilla") if rnd % 2 == 0 else ("vanilla", "megu")
+        dims = dimensions if rnd % 2 == 0 else list(reversed(dimensions))
+        order_seeds = seeds if rnd % 2 == 0 else list(reversed(seeds))
+        for dimension in dims:
+            for seed in order_seeds:
+                steps.append({"round": rnd, "dimension": dimension, "seed": int(seed),
+                              "order": list(order),
+                              "cache_state": "cold" if rnd % 2 == 0 else "warm"})
+    return steps
+
+
+def combine_rounds(arms, *, label):
+    """One arm from the same (dimension, seed) measured in several rounds.
+
+    Chunks and non-air are the same work in every round, so they are taken from the first
+    arm and every other round has to agree: a disagreement is that engine mutating its own
+    window between rounds, which is not a timing difference. The timings are medians,
+    because the rounds are repeats of one measurement - summing them would claim work that
+    was never done twice over one window.
+    """
+    arms = [arm for arm in arms if arm]
+    if not arms:
+        return {}
+    work = [(int(arm["chunks"]), int(arm["non_air_blocks"])) for arm in arms]
+    if len(set(work)) != 1:
+        raise PerfError(
+            f"{label}: the same window produced different work in different rounds "
+            f"{sorted(set(work))}; the engine is not reproducible, so no ratio is claimed")
+    first = arms[0]
+    phases = [float(arm["phase_ms"]) for arm in arms]
+    walls = [float(arm["wall_ms"]) for arm in arms]
+    samples = [value for arm in arms for value in (arm.get("samples_ms") or [])]
+    combined = {
+        "phase_ms": percentile(phases, 50),
+        "wall_ms": percentile(walls, 50),
+        "chunks": work[0][0],
+        "chunks_per_sec": (work[0][0] / (percentile(phases, 50) / 1000.0)) if phases else None,
+        "ms_per_chunk": (percentile(phases, 50) / work[0][0]) if work[0][0] else None,
+        "peak_rss_mib": max(float(arm["peak_rss_mib"]) for arm in arms),
+        "non_air_blocks": work[0][1],
+        "rounds": len(arms),
+        "samples_ms": samples,
+        "sample_count": len(samples),
+        "y_window": first.get("y_window"),
+    }
+    for key in ("startup_ms", "save_ms", "dump_bytes", "air_cells", "distribution"):
+        if first.get(key) is not None:
+            combined[key] = first[key]
+    combined.update(distribution(samples))
+    if not samples:
+        # No per-chunk distribution on this engine (see the arm's own `distribution`).
+        combined["sample_count"] = 0
+    return combined
+
+
+def interleaved_summary(results, *, max_ratio=DEFAULT_MAX_RATIO, noise_floor=NOISE_FLOOR):
+    """Per-pair ratios in the order they ran, plus the noise-floor classification."""
+    pairs = []
+    for row in results:
+        mine = row.get("megu") or {}
+        theirs = row.get("vanilla") or {}
+        equal = ((mine.get("chunks"), mine.get("non_air_blocks"))
+                 == (theirs.get("chunks"), theirs.get("non_air_blocks")))
+        ratio = None
+        if equal and mine.get("phase_ms") and theirs.get("phase_ms"):
+            ratio = float(mine["phase_ms"]) / float(theirs["phase_ms"])
+        pairs.append({
+            "round": row.get("round"),
+            "dimension": row.get("dimension"),
+            "seed": row.get("seed"),
+            "order": row.get("order"),
+            "cache_state": row.get("cache_state"),
+            "equal_work": bool(equal),
+            "megu_started": row.get("megu_started"),
+            "vanilla_started": row.get("vanilla_started"),
+            "megu_phase_ms": mine.get("phase_ms"),
+            "vanilla_phase_ms": theirs.get("phase_ms"),
+            "megu_chunks": mine.get("chunks"),
+            "vanilla_chunks": theirs.get("chunks"),
+            "megu_non_air_blocks": mine.get("non_air_blocks"),
+            "vanilla_non_air_blocks": theirs.get("non_air_blocks"),
+            "ratio": ratio,
+            "classification": (noise_floor_class(ratio, noise_floor) if equal
+                               else "UNEQUAL_WORK"),
+        })
+    groups = {}
+    for pair in pairs:
+        if pair["ratio"] is None or not pair["equal_work"]:
+            continue
+        groups.setdefault(pair["dimension"], []).append(pair["ratio"])
+    findings = []
+    for pair in pairs:
+        if pair["equal_work"]:
+            continue
+        findings.append(
+            f"round {pair['round']} {pair['dimension']} seed {pair['seed']}: unequal work — "
+            f"chunks {pair['megu_chunks']} vs {pair['vanilla_chunks']}, non-air "
+            f"{pair['megu_non_air_blocks']} vs {pair['vanilla_non_air_blocks']}; the pair "
+            "reports no ratio")
+    per_dimension = {}
+    for dimension, ratios in sorted(groups.items()):
+        stats = ratio_summary(ratios, noise_floor)
+        per_dimension[dimension] = stats
+        if stats["median"] is not None and stats["median"] > float(max_ratio):
+            findings.append(
+                f"{dimension}: median ratio {stats['median']:.3f} over {stats['n']} "
+                f"pair(s) exceeds the {float(max_ratio):.3f} gate")
+    overall = ratio_summary([pair["ratio"] for pair in pairs
+                            if pair["ratio"] is not None and pair["equal_work"]], noise_floor)
+    if overall["median"] is not None and overall["median"] > float(max_ratio):
+        findings.append(f"overall median ratio {overall['median']:.3f} exceeds the "
+                        f"{float(max_ratio):.3f} gate")
+    return {
+        "schema": INTERLEAVED_SCHEMA,
+        "noise_floor": float(noise_floor),
+        "claim_ratio": CLAIM_RATIO,
+        "max_ratio": float(max_ratio),
+        "claim_rule": (f"an improvement under x{1.0 / CLAIM_RATIO:.2f} is not claimed "
+                       "(specs/PLAN.md); the 4% floor classifies every pair"),
+        "pairs": pairs,
+        "per_dimension": per_dimension,
+        "overall": overall,
+        "findings": findings,
+    }
+
+
+ARM_KEYS = ("phase_ms", "wall_ms", "chunks", "chunks_per_sec", "ms_per_chunk", "p50_ms",
+            "p95_ms", "p99_ms", "max_ms", "peak_rss_mib", "non_air_blocks", "sample_count",
+            "dump_sha256", "startup_ms", "save_ms", "rounds", "y_window")
+
+
+def _interleaved_engine_receipt(results, *, engine, window, seeds, selected, **binding):
+    """One engine's receipt, assembled from the interleaved rounds it contributed to."""
+    receipt = {
+        "schema": SCHEMA,
+        "engine": engine,
+        "verdict": None,
+        "git_sha": perf_bench.git_rev(ROOT),
+        "host": perf_bench.host_cpu_info(),
+        "machine": {"platform": platform.platform(), "python": platform.python_version()},
+        "config": {
+            "seeds": sorted(int(seed) for seed in seeds),
+            "chunk_window": {"origin": [int(window["origin"][0]), int(window["origin"][1])],
+                             "n": int(window["n"])},
+            "presets": [preset for _dimension, preset in selected],
+            "tick_budget_ms": TICK_BUDGET_MS,
+            "air_definition": AIR_DEFINITION,
+            "measured_by": "interleaved A/B pairs (interleaved-summary.json holds the order)",
+            "cache_contract": (
+                "cold = the even rounds, warm = the odd rounds; the port empties its "
+                "datapack cache on a cold round and reads it on a warm one, the baseline "
+                "always starts from a fresh world directory"),
+        },
+        "dimensions": {},
+        "ticks": {"measured": False, "samples": 0, "ticks": 0},
+    }
+    receipt.update(binding)
+    totals = {"chunks": 0, "non_air_blocks": 0}
+    for dimension_id, preset in selected:
+        cold_arms = []
+        warm_arms = []
+        per_seed = {}
+        for seed in sorted(int(seed) for seed in seeds):
+            by_state = {"cold": [], "warm": []}
+            for row in results:
+                if row["dimension"] != dimension_id or row["seed"] != seed:
+                    continue
+                if engine in row:
+                    by_state[row["cache_state"]].append(row[engine])
+            arms = {}
+            for state in ("cold", "warm"):
+                arms[state] = combine_rounds(
+                    by_state[state], label=f"{engine} {dimension_id} seed {seed} {state}")
+                if arms[state]:
+                    (cold_arms if state == "cold" else warm_arms).append(arms[state])
+            per_seed[str(seed)] = {
+                state: {key: arms[state][key] for key in ARM_KEYS if key in arms[state]}
+                for state in ("cold", "warm")}
+        # Each seed's own window is the proof the rectangle was the same everywhere; the
+        # pooled arm loses it, so it is taken from the arms before they are pooled.
+        y_windows = [window_pair(arm.get("y_window"))
+                     for arm in list(cold_arms) + list(warm_arms)]
+        y_window = next((pair for pair in y_windows if pair is not None), None)
+        cold = pool_arms(cold_arms)
+        warm = pool_arms(warm_arms)
+        measured = cold or warm
+        if not measured:
+            continue
+        non_air = int(measured["non_air_blocks"])
+        chunks = int(measured["chunks"])
+        receipt["dimensions"][dimension_id] = {
+            "preset": preset,
+            "seeds": sorted(int(seed) for seed in seeds),
+            "work": work_identity(dimension_id, seeds, window, chunks, non_air, y_window),
+            "cold": cold,
+            "warm": warm,
+            "per_seed": per_seed,
+        }
+        totals["chunks"] += chunks
+        totals["non_air_blocks"] += non_air
+    receipt["totals"] = totals
+    return receipt
+
+
+def build_interleaved(binary, jar, *, dimensions=None, seeds=SEEDS, window=CHUNK_WINDOW,
+                      rounds=DEFAULT_ROUNDS, workdir_parent=None, timeout_s=900, java=None,
+                      fixture_base=None, java_args=None, packs=None, recipe=None,
+                      binary_env=None, live_tick_seconds=None, live_tick_log=None,
+                      tick_log=None, max_ratio=DEFAULT_MAX_RATIO,
+                      max_p99_tick_ms=TICK_BUDGET_MS,
+                      max_overrun_rate=DEFAULT_MAX_OVERRUN_RATE, progress=None):
+    """Alternate the two engines per (round, dimension, seed) and report the pairs.
+
+    Returns `(megu_receipt, vanilla_receipt, summary)`. The receipts are the same schema the
+    verifier already reads (so the equal-work gate is unchanged), assembled from the rounds:
+    `cold` is the even rounds and `warm` the odd ones, which is also what proves each engine
+    reproduced its own window across the alternating order.
+    """
+    if rounds < 2 or rounds % 2:
+        raise PerfError(f"--rounds must be an even number >= 2 (got {rounds}); an odd count "
+                        "leaves one engine first in every pair")
+    if live_tick_seconds is not None and tick_log is not None:
+        raise PerfError("--live-tick-seconds and --tick-log both name the tick evidence; pass "
+                        "one, so the receipt's tick gate cannot read a log the run did not "
+                        "produce or ignore the one it did")
+    if live_tick_seconds is not None and float(live_tick_seconds) < MIN_LIVE_TICK_SECONDS:
+        # Checked before the (long) measurement: a capture too short for three windows would
+        # only be found after the whole interleaved run.
+        raise PerfError(
+            f"--live-tick-seconds {float(live_tick_seconds):g} is below the "
+            f"{MIN_LIVE_TICK_SECONDS:g}s floor: the server reports `[tick]` once per "
+            f"{TICK_WINDOW_TICKS} ticks, so {LIVE_TICK_MIN_WINDOWS} windows need ~"
+            f"{MIN_LIVE_TICK_SECONDS:g}s at 20 TPS")
+    binary = Path(binary).resolve()
+    if not binary.is_file():
+        raise PerfError(f"--binary {binary} does not exist; there is nothing to measure")
+    jar_binding = pin_jar(jar)
+    java_path = java_executable(java)
+    base = fixture_base_for(jar_binding["path"], fixture_base)
+    spawn_window_check(window)
+    windows = vanilla_dimension_windows(packs)
+    recipe = json.loads(json.dumps(recipe or VANILLA_RUNNER_RECIPE))
+    binary_env = dict(binary_env or {})
+    selected = [(dimension, preset) for dimension, preset in PRESETS
+                if dimensions is None or dimension in dimensions]
+    if not selected:
+        raise PerfError("no dimension selected; there is nothing to interleave")
+    preset_of = dict(PRESETS)
+    steps = interleaved_schedule([dimension for dimension, _preset in selected], seeds, rounds)
+    results = []
+    with tempfile.TemporaryDirectory(prefix="megu-m3-interleaved-",
+                                     dir=workdir_parent) as workroot:
+        for step in steps:
+            dimension = step["dimension"]
+            seed = step["seed"]
+            rnd = step["round"]
+            state = step["cache_state"]
+            preset = preset_of[dimension]
+            row = {"round": rnd, "dimension": dimension, "seed": seed,
+                   "order": list(step["order"]), "cache_state": state}
+            for engine in step["order"]:
+                if progress is not None:
+                    progress(f"round {rnd} {dimension} seed {seed} {engine}")
+                row[f"{engine}_started"] = datetime.now(timezone.utc).isoformat()
+                begin = time.monotonic()
+                if engine == "megu":
+                    arm = measure_arm(binary, binary_env, preset, seed, window,
+                                      cold=(state == "cold"),
+                                      workdir=Path(workroot) / "megu" / preset / f"seed{seed}",
+                                      timeout_s=timeout_s)
+                else:
+                    arm = measure_vanilla_arm(
+                        java_path, jar_binding["path"], base, dimension, seed, window,
+                        arm_label=f"{state}-round{rnd}",
+                        workdir=Path(workroot) / "vanilla" / preset / f"seed{seed}",
+                        y_window=windows[dimension], recipe=recipe, java_args=java_args,
+                        timeout_s=timeout_s)
+                row[engine] = arm
+                row[f"{engine}_finished"] = datetime.now(timezone.utc).isoformat()
+                row[f"{engine}_elapsed_ms"] = (time.monotonic() - begin) * 1000.0
+            results.append(row)
+
+    megu_receipt = _interleaved_engine_receipt(
+        results, engine="megu", window=window, seeds=seeds, selected=selected,
+        binary={"path": str(binary), "sha256": sha256_file(binary)})
+    vanilla_receipt = _interleaved_engine_receipt(
+        results, engine="vanilla", window=window, seeds=seeds, selected=selected,
+        jar=jar_binding,
+        binary={"path": jar_binding["path"], "sha256": jar_binding["sha256"]})
+    vanilla_receipt["config"]["runner"] = _runner_record(
+        recipe, jar_binding=jar_binding, java_path=java_path, java_args=java_args)
+    vanilla_receipt["config"]["dimension_windows"] = {
+        dimension: {"min_y": windows[dimension][0], "height": windows[dimension][1]}
+        for dimension, _preset in selected}
+
+    tick_source = None
+    live = None
+    if live_tick_seconds is not None:
+        if not live_tick_log:
+            raise PerfError("--live-tick-seconds needs a log path to write")
+        live = capture_live_ticks([str(binary)], float(live_tick_seconds), live_tick_log)
+        tick_source = live["log"]
+    if tick_log is not None:
+        tick_source = str(tick_log)
+    if tick_source is not None:
+        try:
+            lines = Path(tick_source).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as error:
+            raise PerfError(f"tick log {tick_source} is unreadable ({error})") from error
+        megu_receipt["ticks"] = tick_metrics(lines)
+        megu_receipt["ticks"]["source"] = tick_source
+        if live is not None:
+            megu_receipt["ticks"]["capture"] = live
+
+    summary = interleaved_summary(results, max_ratio=max_ratio)
+    findings = verify_receipt(megu_receipt, vanilla_receipt, max_ratio=max_ratio,
+                              max_p99_tick_ms=max_p99_tick_ms,
+                              max_overrun_rate=max_overrun_rate)
+    findings.extend(summary["findings"])
+    verdict = "PASS" if not findings else "FAIL"
+    megu_receipt["findings"] = findings
+    megu_receipt["verdict"] = verdict
+    megu_receipt["comparison"] = comparison_summary(megu_receipt, vanilla_receipt, max_ratio)
+    baseline_findings = vanilla_receipt_findings(vanilla_receipt)
+    vanilla_receipt["findings"] = baseline_findings
+    vanilla_receipt["verdict"] = "PASS" if not baseline_findings else "FAIL"
+    summary["verdict"] = verdict
+    summary["findings"] = findings
+    return megu_receipt, vanilla_receipt, summary
 
 
 # ------------------------------------------------------------------------- tick gate
@@ -634,11 +1754,15 @@ def tick_metrics(lines):
 
 
 def build_receipt(binary, *, seeds=SEEDS, window=CHUNK_WINDOW, tick_log=None,
-                  binary_env=None, timeout_s=900, workdir_parent=None):
+                  binary_env=None, timeout_s=900, workdir_parent=None, dimensions=None):
     binary = Path(binary).resolve()
     if not binary.is_file():
         raise PerfError(f"--binary {binary} does not exist; there is nothing to measure")
     binary_env = dict(binary_env or {})
+    selected = [(dimension, preset) for dimension, preset in PRESETS
+                if dimensions is None or dimension in dimensions]
+    if not selected:
+        raise PerfError("no dimension selected; there is nothing to measure")
     receipt = {
         "schema": SCHEMA,
         "engine": "megu",
@@ -651,8 +1775,9 @@ def build_receipt(binary, *, seeds=SEEDS, window=CHUNK_WINDOW, tick_log=None,
             "seeds": sorted(seeds),
             "chunk_window": {"origin": [int(window["origin"][0]), int(window["origin"][1])],
                              "n": int(window["n"])},
-            "presets": [preset for _dimension, preset in PRESETS],
+            "presets": [preset for _dimension, preset in selected],
             "tick_budget_ms": TICK_BUDGET_MS,
+            "air_definition": AIR_DEFINITION,
             "cache_contract": ("cold = empty MEGU_DATAPACK_CACHE_DIR per process; warm = the "
                               "directory the cold pass populated"),
         },
@@ -662,7 +1787,7 @@ def build_receipt(binary, *, seeds=SEEDS, window=CHUNK_WINDOW, tick_log=None,
     total_non_air = Counter()
     total_chunks = Counter()
     with tempfile.TemporaryDirectory(prefix="megu-m3-", dir=workdir_parent) as workroot:
-        for dimension_id, preset in PRESETS:
+        for dimension_id, preset in selected:
             cold_arms = []
             warm_arms = []
             per_seed = {}
@@ -692,7 +1817,8 @@ def build_receipt(binary, *, seeds=SEEDS, window=CHUNK_WINDOW, tick_log=None,
             receipt["dimensions"][dimension_id] = {
                 "preset": preset,
                 "seeds": sorted(seeds),
-                "work": work_identity(dimension_id, seeds, window, chunks, non_air),
+                "work": work_identity(dimension_id, seeds, window, chunks, non_air,
+                                      window_pair(cold_arms[0].get("y_window"))),
                 "cold": cold,
                 "warm": warm,
                 "per_seed": per_seed,
@@ -922,12 +2048,116 @@ def comparison_summary(receipt, vanilla, max_ratio):
 # ------------------------------------------------------------------------------ main
 
 
+def parse_seeds(text):
+    """`--seeds 0,4242,-1`: signed 64-bit seeds, or exit 2."""
+    if not text:
+        return SEEDS
+    seeds = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError as error:
+            raise PerfError(f"--seeds {text!r}: {part!r} is not an integer") from error
+        if not -(1 << 63) <= value < (1 << 63):
+            raise PerfError(f"--seeds {text!r}: {value} is not a signed 64-bit seed")
+        if value not in seeds:
+            seeds.append(value)
+    if not seeds:
+        raise PerfError(f"--seeds {text!r} names no seed")
+    return tuple(seeds)
+
+
+def parse_dimensions(text):
+    """`--dimensions overworld,the_nether`: dimension ids the preset contract knows."""
+    known = [dimension for dimension, _preset in PRESETS]
+    if not text:
+        return tuple(known)
+    selected = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        key = part if ":" in part else "minecraft:" + part
+        if key not in known:
+            raise PerfError(f"--dimensions {text!r}: {part!r} is not one of {known}")
+        if key not in selected:
+            selected.append(key)
+    if not selected:
+        raise PerfError(f"--dimensions {text!r} names no dimension")
+    return tuple(selected)
+
+
+def parse_window(origin_text=None, n_text=None):
+    """`--window-origin x,z --window-n N`: the rectangle both engines must generate."""
+    window = {"origin": [int(CHUNK_WINDOW["origin"][0]), int(CHUNK_WINDOW["origin"][1])],
+              "n": int(CHUNK_WINDOW["n"])}
+    if origin_text:
+        parts = [part.strip() for part in str(origin_text).split(",")]
+        if len(parts) != 2:
+            raise PerfError(f"--window-origin {origin_text!r} is not `x,z`")
+        try:
+            window["origin"] = [int(parts[0]), int(parts[1])]
+        except ValueError as error:
+            raise PerfError(f"--window-origin {origin_text!r} is not `x,z`") from error
+    if n_text is not None:
+        try:
+            n = int(n_text)
+        except ValueError as error:
+            raise PerfError(f"--window-n {n_text!r} is not an integer") from error
+        if n < 1:
+            raise PerfError(f"--window-n {n} must be at least 1 chunk")
+        window["n"] = n
+    return window
+
+
+def split_args(text):
+    """`--java-args "-Xmx2G -Xms512M"`: JVM arguments, or the default when unset."""
+    if not text:
+        return None
+    return [part for part in str(text).split() if part]
+
+
+def _print_progress(message):
+    """Long measurements say which arm they are on; stdout stays the receipt summary."""
+    print(f"  ... {message}", file=sys.stderr, flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run", action="store_true",
                         help="measure the built binary (never builds it)")
+    parser.add_argument("--run-vanilla", action="store_true",
+                        help="measure the pinned vanilla 1.21.1 baseline (--jar --out); the "
+                             "window must not cover chunk 0,0 (see --window-origin)")
+    parser.add_argument("--interleaved", action="store_true",
+                        help="alternating A/B pairs of both engines into --out-dir")
     parser.add_argument("--binary", metavar="PATH", help="built megu binary to drive")
-    parser.add_argument("--out", metavar="PATH", help="receipt path for --run")
+    parser.add_argument("--jar", metavar="PATH", help="pinned 1.21.1 server.jar (the baseline)")
+    parser.add_argument("--java", metavar="PATH",
+                        help="java runtime for the baseline (default: pinned JDK 21, else PATH)")
+    parser.add_argument("--fixture-base", metavar="PATH",
+                        help="directory holding server.jar, libraries/ and versions/")
+    parser.add_argument("--java-args", metavar="ARGS", help="JVM arguments for the baseline")
+    parser.add_argument("--out", metavar="PATH", help="receipt path for --run / --run-vanilla")
+    parser.add_argument("--out-dir", metavar="PATH",
+                        help="directory for --interleaved's three receipts")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS,
+                        help=f"interleaved A/B rounds, even (default {DEFAULT_ROUNDS})")
+    parser.add_argument("--live-tick-seconds", type=float, default=None,
+                        help="launch the built binary this long to capture its own [tick] log "
+                             f"(>= {MIN_LIVE_TICK_SECONDS:g}s for {LIVE_TICK_MIN_WINDOWS} windows, "
+                             "interleaved only)")
+    parser.add_argument("--seeds", metavar="LIST",
+                        help="comma separated signed seeds (default: 0,4242,-1)")
+    parser.add_argument("--dimensions", metavar="LIST",
+                        help="comma separated dimensions (default: all three)")
+    parser.add_argument("--window-origin", metavar="X,Z",
+                        help="window origin in chunks (default 0,0)")
+    parser.add_argument("--window-n", type=int, default=None,
+                        help=f"window side in chunks (default {CHUNK_WINDOW['n']})")
     parser.add_argument("--tick-log", metavar="PATH",
                         help="live streaming server log with [tick] telemetry")
     parser.add_argument("--verify-receipt", metavar="PATH", help="megu receipt to verify")
@@ -951,12 +2181,85 @@ def main(argv=None):
         if args.print_vanilla_runner:
             print(json.dumps(VANILLA_RUNNER_RECIPE, indent=2, sort_keys=True))
             return 0
+        if args.run_vanilla:
+            if not args.jar:
+                raise PerfError("--run-vanilla needs --jar <pinned 1.21.1 server.jar>")
+            if not args.out:
+                raise PerfError("--run-vanilla needs --out <vanilla-receipt.json>")
+            receipt = build_vanilla_receipt(
+                args.jar, java=args.java, fixture_base=args.fixture_base,
+                seeds=parse_seeds(args.seeds),
+                window=parse_window(args.window_origin, args.window_n),
+                dimensions=parse_dimensions(args.dimensions),
+                workdir_parent=args.workdir, timeout_s=args.timeout,
+                java_args=split_args(args.java_args),
+                progress=_print_progress)
+            findings = vanilla_receipt_findings(receipt)
+            receipt["findings"] = findings
+            receipt["verdict"] = "PASS" if not findings else "FAIL"
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            print(f"m3 vanilla: {receipt['verdict']} — "
+                  f"{receipt['totals']['chunks']} chunk(s), "
+                  f"{receipt['totals']['non_air_blocks']} non-air block(s) -> {out}")
+            for finding in findings:
+                print(f"  FAIL {finding}")
+            return 0 if receipt["verdict"] == "PASS" else 1
+        if args.interleaved:
+            if not args.binary:
+                raise PerfError("--interleaved needs --binary <path> (the built binary)")
+            if not args.jar:
+                raise PerfError("--interleaved needs --jar <pinned 1.21.1 server.jar>")
+            if not args.out_dir:
+                raise PerfError("--interleaved needs --out-dir <dir>")
+            out_dir = Path(args.out_dir)
+            if out_dir.exists() and not out_dir.is_dir():
+                raise PerfError(f"--out-dir {out_dir} is not a directory")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            live_log = out_dir / "live-streaming-server.log"
+            tick_log = args.tick_log
+            if args.live_tick_seconds is not None and tick_log is None:
+                tick_log = str(live_log)
+            megu_receipt, vanilla_receipt, summary = build_interleaved(
+                args.binary, args.jar, dimensions=parse_dimensions(args.dimensions),
+                seeds=parse_seeds(args.seeds),
+                window=parse_window(args.window_origin, args.window_n),
+                rounds=args.rounds, workdir_parent=args.workdir, timeout_s=args.timeout,
+                java=args.java, fixture_base=args.fixture_base,
+                java_args=split_args(args.java_args),
+                live_tick_seconds=args.live_tick_seconds,
+                live_tick_log=str(live_log) if args.live_tick_seconds is not None else None,
+                tick_log=tick_log, max_ratio=args.max_ratio,
+                max_p99_tick_ms=args.max_p99_tick_ms,
+                max_overrun_rate=args.max_overrun_rate, progress=_print_progress)
+            paths = {
+                "megu": out_dir / "megu-receipt.json",
+                "vanilla": out_dir / "vanilla-receipt.json",
+                "interleaved": out_dir / "interleaved-summary.json",
+            }
+            for key, document in (("megu", megu_receipt), ("vanilla", vanilla_receipt),
+                                  ("interleaved", summary)):
+                paths[key].write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+            overall = summary["overall"]
+            ratio_text = ("n/a" if overall["median"] is None
+                          else f"{overall['median']:.3f}")
+            print(f"m3 interleaved: {summary['verdict']} — {len(summary['pairs'])} pair(s), "
+                  f"median ratio {ratio_text} ({summary['overall']['classifications']})")
+            for path in paths.values():
+                print(f"  wrote {path}")
+            for finding in summary["findings"]:
+                print(f"  FAIL {finding}")
+            return 0 if summary["verdict"] == "PASS" else 1
         if args.run:
             if not args.binary:
                 raise PerfError("--run needs --binary <path> (the built binary to measure)")
             if not args.out:
                 raise PerfError("--run needs --out <receipt.json>")
-            receipt = build_receipt(args.binary, tick_log=args.tick_log,
+            receipt = build_receipt(args.binary, seeds=parse_seeds(args.seeds),
+                                    window=parse_window(args.window_origin, args.window_n),
+                                    dimensions=parse_dimensions(args.dimensions),
+                                    tick_log=args.tick_log,
                                     timeout_s=args.timeout, workdir_parent=args.workdir)
             vanilla = None
             if args.vanilla:
@@ -1004,6 +2307,10 @@ def main(argv=None):
         parser.error("give --run --binary ... , --verify-receipt RECEIPT, or "
                      "--print-vanilla-runner")
     except PerfError as error:
+        print(f"m3 proof: ERROR: {error}", file=sys.stderr)
+        return 2
+    except OSError as error:
+        # An unwritable receipt path is invalid input, not a failed gate (exit 2, not 1).
         print(f"m3 proof: ERROR: {error}", file=sys.stderr)
         return 2
     return 0

@@ -351,6 +351,18 @@ impl PoiRecord {
     fn persisted_free_tickets(&self) -> i32 {
         (self.free_tickets - self.claimants.len() as i32).max(0)
     }
+
+    /// `PoiRecord.isOccupied()` (`cet.e()`): the record's free tickets differ
+    /// from its type's `maxTickets`, so at least one ticket is taken. The
+    /// `PoiManager` village distance tracker (`ces.g(J)`) selects records with
+    /// `Occupancy.IS_OCCUPIED`, so an unclaimed bed is not yet a village — and a
+    /// type this build cannot size is no village source at all.
+    fn occupied(&self) -> bool {
+        POI_TYPES
+            .iter()
+            .find(|facts| facts.id == self.poi_type.as_ref())
+            .is_some_and(|facts| self.persisted_free_tickets() != facts.max_tickets)
+    }
 }
 
 /// One record on its way to or from `poi/r.<rx>.<rz>.mca`: vanilla's
@@ -473,6 +485,30 @@ impl PoiRegistry {
             let in_range = x.div_euclid(16).abs_diff(origin.0.div_euclid(16)) <= 3
                 && z.div_euclid(16).abs_diff(origin.2.div_euclid(16)) <= 3;
             (in_range && !poi.claimants.is_empty()).then_some(((x, y, z), poi.kind.clone()))
+        })
+    }
+
+    /// `ServerLevel.isVillage(pos)` (`aqu.c(jd)`), which 1.21.1 reduces to
+    /// `isCloseToVillage(pos, 1)` (`aqu.a(Ljd;I)Z`):
+    /// `sectionsToVillage(SectionPos.of(pos)) <= 1`. The distance comes from
+    /// `PoiManager`'s `DistanceTracker` (`ces$a`), whose source test (`ces.g(J)`)
+    /// is a section holding a `minecraft:home` record that is *occupied*
+    /// (`PoiTypes.HOME`, `PoiManager$Occupancy.IS_OCCUPIED`), and whose
+    /// propagation (`aqq.a(JJI)`) walks the 3x3x3 section neighbourhood. A
+    /// section is therefore a village when a claimed bed sits in it, and
+    /// `pos` is in a village when its own or an adjacent section does.
+    fn is_village(&self, pos: BlockPos) -> bool {
+        let (sx, sy, sz) = (
+            pos.0.div_euclid(16),
+            pos.1.div_euclid(16),
+            pos.2.div_euclid(16),
+        );
+        self.records.iter().any(|(&(x, y, z), poi)| {
+            poi.kind == PoiKind::Bed
+                && poi.occupied()
+                && x.div_euclid(16).abs_diff(sx) <= 1
+                && y.div_euclid(16).abs_diff(sy) <= 1
+                && z.div_euclid(16).abs_diff(sz) <= 1
         })
     }
 }
@@ -7166,6 +7202,409 @@ fn eval_insomnia_spawn(time_since_rest: u64, night: bool, above_surface: bool, s
     time_since_rest >= 72_000 && night && above_surface && sky_visible
 }
 
+/// `VillageSiege.State` (`ceq$a`). The third member, `SIEGE_CAN_ACTIVATE`
+/// (`ceq$a.a`), is never assigned by 1.21.1: `<init>` writes `SIEGE_DONE` and
+/// `tick` writes only `SIEGE_TONIGHT` (`ceq$a.b`) or `SIEGE_DONE` (`ceq$a.c`),
+/// so only the two reachable states are modelled here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SiegeState {
+    /// `SIEGE_TONIGHT`: the midnight roll passed; this night arms a siege.
+    Tonight,
+    /// `SIEGE_DONE`: no siege tonight, and the constructor's opening state
+    /// (`ceq.<init>` 0-11 reads `putfield c = ceq$a.c`).
+    #[default]
+    Done,
+}
+
+/// `net.minecraft.world.entity.ai.village.VillageSiege` (obf `ceq`): the
+/// midnight zombie siege, a `CustomSpawner` (`dcj`) ticked from
+/// `ServerLevel.tickCustomSpawners` (`aqu.a(ZZ)V`), itself called by
+/// `ServerChunkCache.tickChunks` (`aqs.t()`) only inside the
+/// `doMobSpawning` gate (`dcs.e` -> `GameRules.getBoolean`), with
+/// `spawnHostiles = MinecraftServer.isSpawningMonsters()` (`MinecraftServer.V()`,
+/// `difficulty != PEACEFUL`).
+///
+/// VANILLA OWNER: `VillageSiege`, the `PoiManager` village distance, the
+/// `WORLD_SURFACE` heightmap and `Monster.checkMonsterSpawnRules`. MEGU OWNER:
+/// this state machine plus the siege arm of [`live_special_spawn_tick`]; every
+/// world read it makes is the [`SiegeWorld`] seam, answered live by
+/// [`LiveSiegeWorld`].
+///
+/// Citations are `javap -p -c ceq.class` offsets from the pinned server jar
+/// (sha1 59353fb40c36d304f2035d51e7d6e6baa98dc05c); the quoted offsets are per
+/// step inside the two methods below.
+#[derive(Clone, Copy, Debug, Default)]
+struct VillageSiege {
+    /// `hasSetupSiege` (`ceq.b`): the siege centre has been chosen.
+    has_setup_siege: bool,
+    /// `siegeState` (`ceq.c`).
+    siege_state: SiegeState,
+    /// `zombiesToSpawn` (`ceq.d`): the 20-zombie budget, set only by a
+    /// successful `tryToSetupSiege`.
+    zombies_to_spawn: i32,
+    /// `nextSpawnTime` (`ceq.e`): the two-tick cadence between spawns.
+    next_spawn_time: i32,
+    /// `spawnX` (`ceq.f`), `spawnY` (`ceq.g`), `spawnZ` (`ceq.h`): the siege
+    /// centre `tryToSetupSiege` picked 32 blocks out from a player.
+    spawn_x: i32,
+    spawn_y: i32,
+    spawn_z: i32,
+}
+
+/// The `RandomSource` draws `VillageSiege` takes from `level.getRandom()`
+/// (`aqu.z`). Draw order is part of the contract: vanilla reads these in the
+/// order the bytecode below issues them, and every later roll in the world's
+/// stream depends on how many were taken here.
+trait SiegeRandom {
+    /// `RandomSource.nextInt(int)` (`ayw.a(I)`).
+    fn next_int(&mut self, bound: i32) -> i32;
+    /// `RandomSource.nextFloat()` (`ayw.i()`).
+    fn next_float(&mut self) -> f32;
+}
+
+/// The live `level.getRandom()`: the world's saved random stream.
+struct WorldSiegeRandom;
+
+impl SiegeRandom for WorldSiegeRandom {
+    fn next_int(&mut self, bound: i32) -> i32 {
+        // A non-positive bound has no value to return; `next_below` answers
+        // zero without consuming a draw, which vanilla cannot reach because
+        // every bound here is a literal 10 or 16.
+        world_rng::next_below(bound.max(0) as u32) as i32
+    }
+
+    fn next_float(&mut self) -> f32 {
+        // RandomSource.nextFloat: 24 bits over 2^24, the same draw the natural
+        // spawner's yaw roll uses.
+        nightly_spawn_float()
+    }
+}
+
+/// The `ServerLevel` reads `VillageSiege` makes, narrowed to what the bytecode
+/// actually touches. [`LiveSiegeWorld`] answers from the running world; the
+/// tests answer from a table.
+trait SiegeWorld {
+    /// `Level.isDay()` (`dcw.R()`): `!hasFixedTime && skyDarken < 4`.
+    fn is_day(&self) -> bool;
+
+    /// `LevelTimeAccess.getTimeOfDay(0.0F)` (`ddd.f(F)`) for an Overworld
+    /// dimension type: `DimensionType.timeOfDay(dayTime)`.
+    fn time_of_day(&self) -> f32;
+
+    /// `ServerLevel.players()` (`aqu.x()`) with spectators removed, as block
+    /// positions.
+    fn village_players(&self) -> &[BlockPos];
+
+    /// `ServerLevel.isVillage(pos)` (`aqu.c(jd)`).
+    fn is_village(&self, pos: BlockPos) -> bool;
+
+    /// `Level.getBiome(pos).is(BiomeTags.WITHOUT_ZOMBIE_SIEGES)` (`aqu.t(jd)`,
+    /// `awd.af`).
+    fn without_zombie_sieges(&self, pos: BlockPos) -> bool;
+
+    /// `Level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z)`
+    /// (`aqu.a(dyy$a.b, II)`).
+    fn world_surface_y(&self, x: i32, z: i32) -> i32;
+
+    /// `Monster.checkMonsterSpawnRules(EntityType.ZOMBIE, level,
+    /// MobSpawnType.EVENT, pos, random)` (`ckd.b`).
+    ///
+    /// `MobSpawnType.EVENT` does *not* ignore light:
+    /// `MobSpawnType.ignoresLightRequirements` (`btr.b`) compares against
+    /// `TRIAL_SPAWNER` only, so vanilla's darkness test applies to siege
+    /// zombies exactly as it does to natural ones.
+    fn check_monster_spawn_rules(&mut self, pos: BlockPos, rng: &mut dyn SiegeRandom) -> bool;
+
+    /// `ServerLevel.addFreshEntity` for the zombie `trySpawn` built
+    /// (`aqu.a_(bsr)`).
+    fn spawn_siege_zombie(&mut self, pos: BlockPos, yaw: f32);
+}
+
+impl VillageSiege {
+    /// `VillageSiege.tick(ServerLevel, spawnHostiles, spawnFriendlies)`
+    /// (`ceq.a(Laqu;ZZ)I`). Returns vanilla's counter: 1 on the tick that ran
+    /// the spawn branch, 0 otherwise.
+    fn tick(
+        &mut self,
+        world: &mut impl SiegeWorld,
+        rng: &mut dyn SiegeRandom,
+        spawn_hostiles: bool,
+    ) -> i32 {
+        // 0-24: daytime (`level.isDay()`) or a Peaceful difficulty
+        // (`!spawnHostiles`) disarms the siege before any draw is taken.
+        if world.is_day() || !spawn_hostiles {
+            self.siege_state = SiegeState::Done;
+            self.has_setup_siege = false;
+            return 0;
+        }
+        // 25-39: `(double) level.getTimeOfDay(0.0F) == 0.5d`. This is the
+        // `dcmpl`/`ifne` equality test, not a window: only the tick whose
+        // celestial angle is exactly 0.5 (day time 18000 of a 24000-tick day)
+        // rolls, and the roll repeats on every tick the clock sits there.
+        if f64::from(world.time_of_day()) == 0.5 {
+            // 42-66: `level.random.nextInt(10) == 0 ? SIEGE_TONIGHT : SIEGE_DONE`.
+            // Nothing else is reset here — the bytecode writes `c` alone, so
+            // `zombiesToSpawn` and `nextSpawnTime` keep last night's values
+            // until `tryToSetupSiege` overwrites them.
+            let roll = rng.next_int(10);
+            self.siege_state = if roll == 0 {
+                SiegeState::Tonight
+            } else {
+                SiegeState::Done
+            };
+        }
+        // 69-80: a done siege stops here.
+        if self.siege_state == SiegeState::Done {
+            return 0;
+        }
+        // 81-105: the first armed tick picks the siege centre.
+        if !self.has_setup_siege {
+            if self.try_to_setup_siege(world, rng) {
+                self.has_setup_siege = true;
+            } else {
+                return 0;
+            }
+        }
+        // 106-124: `nextSpawnTime` counts down; the spawn branch runs only on
+        // the tick it reaches zero.
+        if self.next_spawn_time > 0 {
+            self.next_spawn_time -= 1;
+            return 0;
+        }
+        self.next_spawn_time = 2;
+        // 130-163: one zombie per cadence tick, or close the siege once the
+        // budget is spent. Vanilla returns 1 on both branches.
+        if self.zombies_to_spawn > 0 {
+            self.try_spawn(world, rng);
+            self.zombies_to_spawn -= 1;
+        } else {
+            self.siege_state = SiegeState::Done;
+        }
+        1
+    }
+
+    /// `VillageSiege.tryToSetupSiege` (`ceq.a(Laqu;)Z`).
+    fn try_to_setup_siege(
+        &mut self,
+        world: &mut impl SiegeWorld,
+        rng: &mut dyn SiegeRandom,
+    ) -> bool {
+        // 0-33: skip spectators (`cmx.R_`). 36-48: the player must stand in a
+        // village (`aqu.c(jd)`). 51-68: a `#minecraft:without_zombie_sieges`
+        // biome refuses the siege even inside a village (`aqu.t(jd)`,
+        // `awd.af`).
+        let players = world.village_players().to_vec();
+        for pos in players {
+            if !world.is_village(pos) || world.without_zombie_sieges(pos) {
+                continue;
+            }
+            // 71-190: ten tries on a 32-block ring at a random angle.
+            for _ in 0..10 {
+                // 81-93: `level.random.nextFloat() * 6.2831855F`.
+                let angle = rng.next_float() * std::f32::consts::TAU;
+                // 95-112: `blockPos.getX() + Mth.floor(Mth.cos(f) * 32.0F)`.
+                self.spawn_x = pos.0 + (angle.cos() * 32.0).floor() as i32;
+                // 116-122: the player's own Y — no heightmap query here.
+                self.spawn_y = pos.1;
+                // 125-143: `blockPos.getZ() + Mth.floor(Mth.sin(f) * 32.0F)`.
+                self.spawn_z = pos.2 + (angle.sin() * 32.0).floor() as i32;
+                if siege_find_random_spawn_pos(
+                    world,
+                    rng,
+                    (self.spawn_x, self.spawn_y, self.spawn_z),
+                )
+                .is_some()
+                {
+                    // 173-184: a usable position arms the 20-zombie budget.
+                    self.next_spawn_time = 0;
+                    self.zombies_to_spawn = 20;
+                    break;
+                }
+            }
+            // 193-194: `iconst_1`. Vanilla returns true after the ten tries
+            // whether or not one of them found a position, and it returns from
+            // inside the player loop — the first eligible player ends the
+            // search. A failed setup therefore still arms `hasSetupSiege` with
+            // a zero budget, and the next cadence tick closes the siege.
+            return true;
+        }
+        // 198-199: no eligible player.
+        false
+    }
+
+    /// `VillageSiege.trySpawn` (`ceq.b(Laqu;)V`).
+    fn try_spawn(&mut self, world: &mut impl SiegeWorld, rng: &mut dyn SiegeRandom) {
+        // 0-29: a 16x16 box around the centre, heightmapped per candidate.
+        let centre = (self.spawn_x, self.spawn_y, self.spawn_z);
+        let Some(pos) = siege_find_random_spawn_pos(world, rng, centre) else {
+            return;
+        };
+        // 76-104: `moveTo(vec3.x, vec3.y, vec3.z, level.random.nextFloat() *
+        // 360.0F, 0.0F)`. DEBT: `Mob.finalizeSpawn`'s own rolls (baby/equipment)
+        // are not modelled, the same limitation every special-spawner arm in
+        // this file carries; the position and yaw draws are exact.
+        let yaw = rng.next_float() * 360.0;
+        world.spawn_siege_zombie(pos, yaw);
+    }
+}
+
+/// `VillageSiege.findRandomSpawnPos(ServerLevel, BlockPos)`
+/// (`ceq.a(Laqu;Ljd;)Lexc;`).
+///
+/// Ten tries of `origin.x + nextInt(16) - 8`, the `WORLD_SURFACE` height at
+/// that column, `origin.z + nextInt(16) - 8`. A candidate is accepted when it
+/// is *still* inside a village (`aqu.c`, offset 78) and
+/// `Monster.checkMonsterSpawnRules` accepts it (`ckd.b`, offset 106); the
+/// returned `Vec3` is `Vec3.atBottomCenterOf(pos)` (`exc.c`).
+fn siege_find_random_spawn_pos(
+    world: &mut impl SiegeWorld,
+    rng: &mut dyn SiegeRandom,
+    origin: BlockPos,
+) -> Option<BlockPos> {
+    for _ in 0..10 {
+        // 8-27 / 29-48: the draws are x then z, in that order.
+        let x = origin.0 + rng.next_int(16) - 8;
+        let z = origin.2 + rng.next_int(16) - 8;
+        // 50-61: `level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z)`.
+        let pos = (x, world.world_surface_y(x, z), z);
+        if world.is_village(pos) && world.check_monster_spawn_rules(pos, rng) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// `OverworldSpawnDraws` over a [`SiegeRandom`], so the siege's spawn predicate
+/// runs through the one port of `Monster.checkMonsterSpawnRules` this build
+/// owns instead of a second transcription.
+struct SiegeRulesDraws<'a>(&'a mut dyn SiegeRandom);
+
+impl OverworldSpawnDraws for SiegeRulesDraws<'_> {
+    fn next_int(&mut self, bound: i32) -> i32 {
+        self.0.next_int(bound)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        self.0.next_float()
+    }
+
+    fn next_bool(&mut self) -> bool {
+        self.0.next_int(2) != 0
+    }
+}
+
+/// The light sections of the chunk a siege spawn attempt last read.
+type SiegeLight = ((i32, i32), GenSources);
+
+/// The live `ServerLevel` of one siege tick.
+struct LiveSiegeWorld<'a> {
+    clients: &'a [Arc<Client>],
+    /// The block registry, absent only before the pinned data loads. Without it
+    /// no candidate can be shown to satisfy `BlockState.isValidSpawn`, so the
+    /// spawn predicate answers no and the siege state still advances.
+    reg: Option<&'a crate::block_registry::BReg>,
+    players: &'a [BlockPos],
+    /// The light sections of the last chunk the spawn predicate asked about.
+    /// Ten tries around one centre share a handful of chunk columns, so the
+    /// per-chunk section copy is made once per column instead of once per try.
+    light: Option<SiegeLight>,
+}
+
+impl SiegeWorld for LiveSiegeWorld<'_> {
+    fn is_day(&self) -> bool {
+        // `Level.isDay()` (`dcw.R()`): `!dimensionType().hasFixedTime() &&
+        // skyDarken < 4`. The Overworld's `dimension_type` declares no
+        // `fixed_time`, so the sky-darken test is the whole predicate in the
+        // only dimension a siege runs in. DEBT: `worldgen::dimension_facts`
+        // does not carry `fixed_time` yet; when it does, the gate belongs here.
+        current_sky_darken() < 4
+    }
+
+    fn time_of_day(&self) -> f32 {
+        megu_core::world_cycle::VanillaSleepState::dimension_time_of_day(
+            WORLD_TIME.load(Ordering::Relaxed) as i64,
+        )
+    }
+
+    fn village_players(&self) -> &[BlockPos] {
+        self.players
+    }
+
+    fn is_village(&self, pos: BlockPos) -> bool {
+        with_village_pois(DimId::Overworld, |pois| pois.is_village(pos))
+    }
+
+    fn without_zombie_sieges(&self, pos: BlockPos) -> bool {
+        // `Holder<Biome>.is(BiomeTags.WITHOUT_ZOMBIE_SIEGES)` reads the tag
+        // registry the running packs loaded (a pack that retags a biome wins),
+        // falling back to the pinned `tags/worldgen/biome` file — never a
+        // transcribed biome membership list.
+        let query = |g: &mut worldgen::Gen| g.biome_name_at(pos.0, pos.1, pos.2);
+        let biome = if worldgen::on_tick_thread() {
+            worldgen::try_with_gen_dim(DimId::Overworld, query).flatten()
+        } else {
+            worldgen::with_gen_dim(DimId::Overworld, query).flatten()
+        };
+        biome.is_some_and(|biome| biome_tag_contains("without_zombie_sieges", &biome))
+    }
+
+    fn world_surface_y(&self, x: i32, z: i32) -> i32 {
+        // `world_surface_dim` answers the counted block's y; `getHeight` answers
+        // the first available y above it, which is one more.
+        world_surface_dim(DimId::Overworld, x, z) + 1
+    }
+
+    fn check_monster_spawn_rules(
+        &mut self,
+        pos: BlockPos,
+        rng: &mut dyn SiegeRandom,
+    ) -> bool {
+        let Some(reg) = self.reg else {
+            return false;
+        };
+        let chunk = (pos.0 >> 4, pos.2 >> 4);
+        if self.light.as_ref().map(|(key, _)| *key) != Some(chunk) {
+            let sources =
+                natural_spawn_light_sources(self.clients, DimId::Overworld, chunk.0, chunk.1);
+            self.light = Some((chunk, sources));
+        }
+        let Some((_, sources)) = self.light.as_ref() else {
+            return false;
+        };
+        let queries = LiveNaturalSpawnQueries {
+            dim: DimId::Overworld,
+            reg,
+            sources,
+        };
+        static RULES: OnceLock<OverworldSpawnRules> = OnceLock::new();
+        let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
+        rules.allows(
+            OverworldSpawnMob::Zombie,
+            NaturalSpawnPos {
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+            },
+            &queries,
+            &mut SiegeRulesDraws(rng),
+        )
+    }
+
+    fn spawn_siege_zombie(&mut self, pos: BlockPos, yaw: f32) {
+        live_spawn_named(
+            DimId::Overworld,
+            "zombie",
+            (
+                f64::from(pos.0) + 0.5,
+                f64::from(pos.1),
+                f64::from(pos.2) + 0.5,
+                yaw,
+                0.0,
+            ),
+        );
+    }
+}
+
 struct SpecialSpawnState {
     /// Next game tick a patrol attempt is due (`PatrolSpawner.nextTick`).
     patrol_next: u64,
@@ -7187,6 +7626,10 @@ struct SpecialSpawnState {
     warden_warning_last: HashMap<VillageUuid, u64>,
     /// Active 200-tick cooldown per shrieker block.
     shrieker_cooldowns: HashMap<BlockPos, u64>,
+    /// `VillageSiege`: the midnight zombie siege's own state. It opens in
+    /// `SIEGE_DONE`, so a world that never reaches midnight draws nothing and
+    /// spawns nothing from this arm.
+    siege: VillageSiege,
 }
 
 impl Default for SpecialSpawnState {
@@ -7207,6 +7650,8 @@ impl Default for SpecialSpawnState {
             warden_warning_cooldowns: HashMap::new(),
             warden_warning_last: HashMap::new(),
             shrieker_cooldowns: HashMap::new(),
+            // `VillageSiege.<init>` opens in `SIEGE_DONE`; see [`VillageSiege`].
+            siege: VillageSiege::default(),
         }
     }
 }
@@ -7585,6 +8030,34 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
                 }
             }
         }
+    }
+
+    // `VillageSiege`: the midnight roll and the 20-zombie siege. This is the
+    // last custom spawner arm, matching `ServerLevel.customSpawners` order after
+    // the trader, patrol and phantom spawners. `ServerChunkCache.tickChunks`
+    // only reaches `tickCustomSpawners` inside the `doMobSpawning` gate, and
+    // `spawnHostiles` is `MinecraftServer.isSpawningMonsters()` — difficulty
+    // outside Peaceful — so a Peaceful world still runs `tick` and disarms.
+    if gamerule_live_value("doMobSpawning") != 0 {
+        let spawn_hostiles = DIFFICULTY.load(Ordering::Relaxed) != 0;
+        let players: Vec<BlockPos> = overworld_players
+            .iter()
+            .map(|(_, (x, y, z), _)| {
+                (
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    z.floor() as i32,
+                )
+            })
+            .collect();
+        let mut world = LiveSiegeWorld {
+            clients,
+            reg: breg(),
+            players: &players,
+            light: None,
+        };
+        let mut rng = WorldSiegeRandom;
+        state.siege.tick(&mut world, &mut rng, spawn_hostiles);
     }
 
     // `WardenSpawnTracker` passive work is limited to ten-minute warning decay
@@ -10540,6 +11013,59 @@ mod poi_store_tests {
         assert_eq!(pois.records[&(5, 64, 0)].persisted_free_tickets(), 0);
     }
 
+    /// `ServerLevel.isVillage` is the `PoiManager` distance tracker, not a
+    /// radius around any bed: the section must hold an *occupied* `home`
+    /// record, and a position counts when its own or an adjacent 3D section is
+    /// such a village section (`sectionsToVillage(SectionPos.of(pos)) <= 1`).
+    #[test]
+    fn poi_village_sections_need_a_claimed_home_and_one_section_reach() {
+        let _fixture = PoiRegistryFixture::new();
+        {
+            let mut registries = village_lock(live_pois());
+            registries
+                .entry(DimId::Overworld)
+                .or_default()
+                .register_typed((0, 64, 0), PoiKind::Bed, "minecraft:home", 1);
+            // An unclaimed bed is not yet a village: `Occupancy.IS_OCCUPIED`
+            // selects records whose free tickets fell below `maxTickets`.
+            assert!(
+                !registries[&DimId::Overworld].is_village((0, 64, 0)),
+                "an unclaimed bed is not a village"
+            );
+            assert!(registries
+                .get_mut(&DimId::Overworld)
+                .unwrap()
+                .claim((0, 64, 0), VILLAGER));
+            let pois = &registries[&DimId::Overworld];
+            assert!(pois.is_village((0, 64, 0)), "the bed's own section");
+            assert!(pois.is_village((15, 79, 15)), "same section, other corner");
+            assert!(
+                pois.is_village((16, 64, 0)),
+                "one section east is still a village (distance 1)"
+            );
+            assert!(
+                pois.is_village((0, 80, 0)),
+                "one section up is still a village: the tracker walks 3D"
+            );
+            assert!(
+                !pois.is_village((32, 64, 0)),
+                "two sections east is distance 2, past `isCloseToVillage(pos, 1)`"
+            );
+            assert!(
+                !pois.is_village((0, 96, 0)),
+                "two sections up is out of reach as well"
+            );
+        }
+        // A released ticket turns the village back off, as the tracker's source
+        // test reads the record's tickets rather than remembering sections.
+        {
+            let mut registries = village_lock(live_pois());
+            let pois = registries.get_mut(&DimId::Overworld).unwrap();
+            pois.release((0, 64, 0), VILLAGER);
+            assert!(!pois.is_village((0, 64, 0)));
+        }
+    }
+
     /// A restart: the file's `free_tickets` says the bed is taken, the villager's
     /// own record names who took it. Adoption re-attaches that claim without
     /// drawing a second ticket, which is what vanilla's split (count in the POI
@@ -10961,6 +11487,413 @@ mod p2_parity_village_tests {
             let state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(state.trader_spawn_chance, 25, "a blocked attempt must not advance the chance");
         }
+        gamerule_atomic_store("doMobSpawning", 1);
+    }
+
+    /// A scripted `SiegeWorld`: the reads `VillageSiege.tick` makes, answered
+    /// from a table, plus the spawn log and light-check counter the assertions
+    /// read.
+    struct SiegeProbe {
+        day: bool,
+        clock: f32,
+        players: Vec<BlockPos>,
+        village: bool,
+        no_siege_biome: bool,
+        surface: i32,
+        spawn_rules: bool,
+        spawned: Vec<(BlockPos, f32)>,
+        rule_checks: usize,
+    }
+
+    impl SiegeProbe {
+        /// A night whose celestial angle is `clock`, one player at (0, 70, 0)
+        /// standing in a village, and a `WORLD_SURFACE` of 64.
+        fn night(clock: f32) -> Self {
+            Self {
+                day: false,
+                clock,
+                players: vec![(0, 70, 0)],
+                village: true,
+                no_siege_biome: false,
+                surface: 64,
+                spawn_rules: true,
+                spawned: Vec::new(),
+                rule_checks: 0,
+            }
+        }
+    }
+
+    impl SiegeWorld for SiegeProbe {
+        fn is_day(&self) -> bool {
+            self.day
+        }
+
+        fn time_of_day(&self) -> f32 {
+            self.clock
+        }
+
+        fn village_players(&self) -> &[BlockPos] {
+            &self.players
+        }
+
+        fn is_village(&self, _pos: BlockPos) -> bool {
+            self.village
+        }
+
+        fn without_zombie_sieges(&self, _pos: BlockPos) -> bool {
+            self.no_siege_biome
+        }
+
+        fn world_surface_y(&self, _x: i32, _z: i32) -> i32 {
+            self.surface
+        }
+
+        fn check_monster_spawn_rules(
+            &mut self,
+            _pos: BlockPos,
+            _rng: &mut dyn SiegeRandom,
+        ) -> bool {
+            self.rule_checks += 1;
+            self.spawn_rules
+        }
+
+        fn spawn_siege_zombie(&mut self, pos: BlockPos, yaw: f32) {
+            self.spawned.push((pos, yaw));
+        }
+    }
+
+    /// A scripted `RandomSource` that records every draw, so a test can assert
+    /// both the value handed back and *how many* draws the caller took — the
+    /// saved world payload depends on the count. An exhausted script answers
+    /// zero, which is the midnight roll's arming value.
+    #[derive(Default)]
+    struct SiegeRng {
+        ints: std::collections::VecDeque<i32>,
+        floats: std::collections::VecDeque<f32>,
+        draws: usize,
+    }
+
+    impl SiegeRng {
+        fn with_int(value: i32) -> Self {
+            Self {
+                ints: std::iter::once(value).collect(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl SiegeRandom for SiegeRng {
+        fn next_int(&mut self, _bound: i32) -> i32 {
+            self.draws += 1;
+            self.ints.pop_front().unwrap_or(0)
+        }
+
+        fn next_float(&mut self) -> f32 {
+            self.draws += 1;
+            self.floats.pop_front().unwrap_or(0.0)
+        }
+    }
+
+    /// `VillageSiege.tick` step 25-66: the roll happens only when
+    /// `(double) level.getTimeOfDay(0.0F) == 0.5`, and it takes exactly one
+    /// draw. `nextInt(10) == 0` arms `SIEGE_TONIGHT`, anything else is
+    /// `SIEGE_DONE`.
+    #[test]
+    fn village_siege_midnight_roll_is_one_in_ten_and_takes_one_draw() {
+        // No player: the roll is the only work the tick can do, so the draw
+        // count isolates it.
+        let mut world = SiegeProbe::night(0.5);
+        world.players.clear();
+
+        let mut siege = VillageSiege::default();
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0, "no player, no siege");
+        assert_eq!(rng.draws, 1, "midnight takes exactly one roll and nothing else");
+        assert_eq!(siege.siege_state, SiegeState::Tonight);
+        assert!(!siege.has_setup_siege, "the failed setup does not arm the centre");
+
+        let mut siege = VillageSiege::default();
+        let mut rng = SiegeRng::with_int(7);
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 1);
+        assert_eq!(siege.siege_state, SiegeState::Done, "a non-zero roll leaves the night done");
+
+        // Any other clock is not the boundary: no roll at all, and a done siege
+        // returns before the setup branch.
+        let mut world = SiegeProbe::night(18_001.0 / 24_000.0);
+        let mut siege = VillageSiege::default();
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 0, "only an exact 0.5 rolls");
+        assert_eq!(siege.siege_state, SiegeState::Done);
+    }
+
+    /// `VillageSiege.tick` step 0-24: `level.isDay() || !spawnHostiles` disarms
+    /// the siege before the clock read, so daytime and Peaceful both take zero
+    /// draws and spawn nothing.
+    #[test]
+    fn village_siege_daytime_and_peaceful_disarm_without_a_draw() {
+        let armed = || VillageSiege {
+            has_setup_siege: true,
+            siege_state: SiegeState::Tonight,
+            zombies_to_spawn: 20,
+            next_spawn_time: 1,
+            ..VillageSiege::default()
+        };
+
+        let mut world = SiegeProbe::night(0.5);
+        world.day = true;
+        let mut siege = armed();
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 0, "daytime takes no draw");
+        assert_eq!(siege.siege_state, SiegeState::Done);
+        assert!(!siege.has_setup_siege);
+        assert!(world.spawned.is_empty(), "daytime spawns nothing");
+
+        // Peaceful is `spawnHostiles == false`, the difficulty
+        // `MinecraftServer.isSpawningMonsters()` reports.
+        let mut world = SiegeProbe::night(0.5);
+        let mut siege = armed();
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, false), 0);
+        assert_eq!(rng.draws, 0, "Peaceful takes no draw");
+        assert_eq!(siege.siege_state, SiegeState::Done);
+        assert!(!siege.has_setup_siege);
+        assert!(world.spawned.is_empty(), "Peaceful spawns nothing");
+    }
+
+    /// `VillageSiege.tryToSetupSiege` step 51-68: a player whose biome carries
+    /// `#minecraft:without_zombie_sieges` refuses the siege even inside a
+    /// village. The tag itself is read from the pinned tag data, never from a
+    /// transcribed member list.
+    #[test]
+    fn village_siege_refuses_a_without_zombie_sieges_biome() {
+        crate::test_support::require_vanilla_data();
+        assert!(
+            biome_tag_contains("without_zombie_sieges", "minecraft:mushroom_fields"),
+            "1.21.1 tags mushroom_fields without zombie sieges"
+        );
+        assert!(
+            !biome_tag_contains("without_zombie_sieges", "minecraft:plains"),
+            "a village in plains still spawns sieges"
+        );
+
+        let mut siege = VillageSiege {
+            siege_state: SiegeState::Tonight,
+            ..VillageSiege::default()
+        };
+        let mut world = SiegeProbe::night(0.2);
+        world.no_siege_biome = true;
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 0, "the biome guard runs before the 10 ring tries");
+        assert!(!siege.has_setup_siege);
+        assert_eq!(
+            siege.siege_state,
+            SiegeState::Tonight,
+            "a blocked village leaves the night armed"
+        );
+        assert!(world.spawned.is_empty());
+    }
+
+    /// `VillageSiege.tryToSetupSiege` + `trySpawn`: a village player arms the
+    /// 20-zombie budget, and `nextSpawnTime = 2` is a three-tick cycle, so the
+    /// siege empties in 58 ticks and then closes.
+    #[test]
+    fn village_siege_spawns_twenty_zombies_on_the_three_tick_cadence() {
+        let mut siege = VillageSiege::default();
+        // The clock lands on exactly 0.5 for the first tick only: the roll arms
+        // the night, then the state machine runs on its own.
+        let mut world = SiegeProbe::night(0.5);
+        let mut rng = SiegeRng::default();
+
+        // Tick 1: the roll arms, the setup picks the centre, and the same tick's
+        // cadence branch spawns the first zombie.
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 1);
+        assert!(siege.has_setup_siege);
+        assert_eq!(siege.zombies_to_spawn, 19);
+        // Angle 0 puts the centre at (32, 70, 0); the tile is `centre + 0 - 8`
+        // on both axes, at the probe's `WORLD_SURFACE` height, and
+        // `Vec3.atBottomCenterOf` adds the half-block offsets at spawn time.
+        assert_eq!(world.spawned.len(), 1);
+        assert_eq!(world.spawned[0].0, (24, 64, -8));
+        assert_eq!(world.spawned[0].1, 0.0);
+
+        world.clock = 0.4;
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(siege.next_spawn_time, 1, "the spawn tick opened a 2-tick countdown");
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(siege.next_spawn_time, 0);
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 1, "the fourth tick spawns");
+        assert_eq!(world.spawned.len(), 2);
+
+        let mut ticks = 4;
+        while siege.siege_state != SiegeState::Done && ticks < 200 {
+            siege.tick(&mut world, &mut rng, true);
+            ticks += 1;
+        }
+        assert_eq!(ticks, 61, "twenty zombies on a three-tick cycle, then the close");
+        assert_eq!(world.spawned.len(), 20, "vanilla's budget is exactly twenty");
+        assert_eq!(siege.zombies_to_spawn, 0);
+        assert_eq!(siege.siege_state, SiegeState::Done);
+        // Every accepted position went through `Monster.checkMonsterSpawnRules`:
+        // `MobSpawnType.EVENT` does not ignore light, so the predicate is live.
+        assert_eq!(world.rule_checks, 21, "one accepted setup try and one per zombie");
+    }
+
+    /// `VillageSiege`: a bright candidate never becomes a siege zombie, and a
+    /// player who is not in a village never arms the ring at all.
+    #[test]
+    fn village_siege_checks_light_and_needs_a_village_player() {
+        // A village whose candidates all fail the spawn rules: ten tries are
+        // drawn, vanilla still returns true (`iconst_1`), the budget stays zero
+        // and the same tick closes the siege.
+        let mut siege = VillageSiege {
+            siege_state: SiegeState::Tonight,
+            ..VillageSiege::default()
+        };
+        let mut world = SiegeProbe::night(0.2);
+        world.spawn_rules = false;
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 1, "the bytecode returns 1 here");
+        assert!(siege.has_setup_siege, "vanilla returns true after the ten tries");
+        assert_eq!(siege.zombies_to_spawn, 0, "no position, no budget");
+        assert_eq!(
+            world.rule_checks, 100,
+            "ten ring angles times ten tile tries each"
+        );
+        assert_eq!(
+            rng.draws, 210,
+            "ten ring angles (1 draw each) times ten tile tries (2 draws each)"
+        );
+        assert!(world.spawned.is_empty(), "a lit candidate is never a siege zombie");
+        assert_eq!(siege.siege_state, SiegeState::Done);
+
+        // A player outside a village: `isVillage` fails first, so no ring try
+        // and no draw at all.
+        let mut siege = VillageSiege {
+            siege_state: SiegeState::Tonight,
+            ..VillageSiege::default()
+        };
+        let mut world = SiegeProbe::night(0.2);
+        world.village = false;
+        let mut rng = SiegeRng::default();
+        assert_eq!(siege.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 0);
+        assert!(!siege.has_setup_siege);
+        assert_eq!(siege.siege_state, SiegeState::Tonight);
+        assert!(world.spawned.is_empty());
+    }
+
+    /// The live wiring: `ServerChunkCache.tickChunks` only reaches
+    /// `tickCustomSpawners` behind `doMobSpawning`, so the rule off means the
+    /// siege is not ticked at all and the world's random stream stays
+    /// byte-identical. With the rule on and a frozen midnight clock the arm
+    /// takes exactly the one 10-sided roll.
+    #[test]
+    fn village_siege_live_arm_respects_do_mob_spawning_and_the_midnight_clock() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(zombie) = name_to_etype("zombie") else {
+            return;
+        };
+        let _mob_rule = Rules::take(&["doMobSpawning"]);
+        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_time = WORLD_TIME.swap(18_000, Ordering::Relaxed);
+        let old_difficulty = DIFFICULTY.swap(2, Ordering::Relaxed);
+        let old_rng = world_rng::saved_state();
+        let old_spawn = {
+            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *state)
+        };
+        struct Restore(Vec<Arc<Client>>, Vec<Arc<Mob>>, u64, u8, u64, SpecialSpawnState);
+        impl std::ops::Drop for Restore {
+            fn drop(&mut self) {
+                *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.1);
+                WORLD_TIME.store(self.2, Ordering::Relaxed);
+                DIFFICULTY.store(self.3, Ordering::Relaxed);
+                world_rng::restore(self.4);
+                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                    std::mem::take(&mut self.5);
+            }
+        }
+        let _restore = Restore(
+            old_clients,
+            old_mobs,
+            old_time,
+            old_difficulty,
+            old_rng,
+            old_spawn,
+        );
+
+        // An empty POI registry: `isVillage` must answer no, whatever a
+        // neighbouring test left behind.
+        struct NoPois(HashMap<DimId, PoiRegistry>);
+        impl std::ops::Drop for NoPois {
+            fn drop(&mut self) {
+                *village_lock(live_pois()) = std::mem::take(&mut self.0);
+            }
+        }
+        let _no_pois = NoPois(std::mem::take(&mut *village_lock(live_pois())));
+
+        let (client, _receiver) = effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        let client = Arc::new(client);
+        let roster = [Arc::clone(&client)];
+
+        // Park every other custom-spawner arm so the siege owns the only draw.
+        let park = || {
+            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.patrol_next = u64::MAX;
+            state.insomnia_next = u64::MAX;
+            state.trader_tick_delay = u32::MAX;
+        };
+
+        // `doMobSpawning=false`: the whole spawn block is skipped, so the stream
+        // is untouched and no zombie appears.
+        park();
+        gamerule_atomic_store("doMobSpawning", 0);
+        world_rng::restore(42);
+        live_special_spawn_tick(&roster);
+        assert_eq!(
+            world_rng::saved_state(),
+            42,
+            "doMobSpawning=false must not advance the random stream"
+        );
+        assert!(
+            mobs().lock().unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|mob| mob.etype != zombie),
+            "doMobSpawning=false must not spawn a siege zombie"
+        );
+
+        // `doMobSpawning=true` on the midnight tick: the roll is the one draw.
+        park();
+        gamerule_atomic_store("doMobSpawning", 1);
+        world_rng::restore(42);
+        // The reference stream: exactly one 10-sided draw from the same seed.
+        let expected = {
+            let _ = world_rng::next_below(10);
+            world_rng::saved_state()
+        };
+        world_rng::restore(42);
+        live_special_spawn_tick(&roster);
+        assert_eq!(
+            world_rng::saved_state(),
+            expected,
+            "the midnight tick takes exactly the one 10-sided roll"
+        );
+        // No village POIs in this fixture, so `isVillage` refuses and nothing
+        // spawns even with the roll armed.
+        assert!(
+            mobs().lock().unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|mob| mob.etype != zombie),
+            "a player outside a village never arms a siege centre"
+        );
         gamerule_atomic_store("doMobSpawning", 1);
     }
 }

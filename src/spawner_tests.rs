@@ -218,6 +218,10 @@ impl NativeScene {
 }
 
 impl World for NativeScene {
+    fn resolve(&mut self, _: &str) -> Option<EntityRef> {
+        Some(EntityRef::new(0))
+    }
+
     fn active(&mut self, origin: Pos, range: i32) -> bool {
         let dx = self.player_pos[0] - (origin.0 as f64 + 0.5);
         let dy = self.player_pos[1] - (origin.1 as f64 + 0.5);
@@ -226,7 +230,7 @@ impl World for NativeScene {
         dx * dx + dy * dy + dz * dz <= r * r
     }
 
-    fn no_collision(&mut self, pos: [f64; 3]) -> bool {
+    fn no_collision(&mut self, _: EntityRef, pos: [f64; 3]) -> bool {
         let (min, max) = Self::aabb(pos);
         // Stone floor covers y=200 ([200, 201)); optional blocked stone at (27, 201, 0)
         if min[1] < 201.0 && max[1] > 200.0 {
@@ -241,7 +245,7 @@ impl World for NativeScene {
         true
     }
 
-    fn rules(&mut self, _pos: [f64; 3], custom: Option<LightRules>, _random: &mut Lcg) -> bool {
+    fn rules(&mut self, _: EntityRef, _pos: [f64; 3], custom: Option<LightRules>, _random: &mut Lcg) -> bool {
         // Scene block light = 0, sky light = 15
         match custom {
             Some(c) => (c.block[0]..=c.block[1]).contains(&0) && (c.sky[0]..=c.sky[1]).contains(&15),
@@ -249,7 +253,7 @@ impl World for NativeScene {
         }
     }
 
-    fn nearby(&mut self, origin: Pos, range: i32) -> usize {
+    fn nearby(&mut self, _: EntityRef, origin: Pos, range: i32) -> usize {
         let box_min = [
             (origin.0 - range) as f64,
             (origin.1 - range) as f64,
@@ -266,7 +270,7 @@ impl World for NativeScene {
             .count()
     }
 
-    fn unobstructed(&mut self, pos: [f64; 3]) -> bool {
+    fn unobstructed(&mut self, _: EntityRef, pos: [f64; 3]) -> bool {
         let bb = Self::aabb(pos);
         let player_bb = (
             [
@@ -286,7 +290,7 @@ impl World for NativeScene {
         !self.spiders.iter().any(|&s| Self::overlaps(bb, Self::aabb(s)))
     }
 
-    fn insert(&mut self, pos: [f64; 3], _yaw: f32) -> bool {
+    fn insert(&mut self, _: EntityRef, pos: [f64; 3], _yaw: f32) -> bool {
         self.spiders.push(pos);
         self.added.push(pos);
         true
@@ -385,22 +389,25 @@ fn spawner_fails_closed_on_unsupported_edited_nbt() {
     let _guard = crate::world_guard();
     struct DummyWorld;
     impl World for DummyWorld {
+        fn resolve(&mut self, _: &str) -> Option<EntityRef> {
+            Some(EntityRef::new(0))
+        }
         fn active(&mut self, _: Pos, _: i32) -> bool {
             true
         }
-        fn no_collision(&mut self, _: [f64; 3]) -> bool {
+        fn no_collision(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn rules(&mut self, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
+        fn rules(&mut self, _: EntityRef, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
             true
         }
-        fn nearby(&mut self, _: Pos, _: i32) -> usize {
+        fn nearby(&mut self, _: EntityRef, _: Pos, _: i32) -> usize {
             0
         }
-        fn unobstructed(&mut self, _: [f64; 3]) -> bool {
+        fn unobstructed(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn insert(&mut self, _: [f64; 3], _: f32) -> bool {
+        fn insert(&mut self, _: EntityRef, _: [f64; 3], _: f32) -> bool {
             true
         }
         fn effects(&mut self, _: Pos, _: [f64; 3]) {}
@@ -502,22 +509,25 @@ fn spawner_validates_general_1211_mobs_and_weighted_potentials() {
     let _guard = crate::world_guard();
     struct DummyWorld;
     impl World for DummyWorld {
+        fn resolve(&mut self, _: &str) -> Option<EntityRef> {
+            Some(EntityRef::new(0))
+        }
         fn active(&mut self, _: Pos, _: i32) -> bool {
             true
         }
-        fn no_collision(&mut self, _: [f64; 3]) -> bool {
+        fn no_collision(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn rules(&mut self, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
+        fn rules(&mut self, _: EntityRef, _: [f64; 3], _: Option<LightRules>, _: &mut Lcg) -> bool {
             true
         }
-        fn nearby(&mut self, _: Pos, _: i32) -> usize {
+        fn nearby(&mut self, _: EntityRef, _: Pos, _: i32) -> usize {
             0
         }
-        fn unobstructed(&mut self, _: [f64; 3]) -> bool {
+        fn unobstructed(&mut self, _: EntityRef, _: [f64; 3]) -> bool {
             true
         }
-        fn insert(&mut self, _: [f64; 3], _: f32) -> bool {
+        fn insert(&mut self, _: EntityRef, _: [f64; 3], _: f32) -> bool {
             true
         }
         fn effects(&mut self, _: Pos, _: [f64; 3]) {}

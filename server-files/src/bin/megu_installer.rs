@@ -13,6 +13,9 @@
 
 #![deny(unsafe_code)]
 
+use megu_core::self_updater::{
+    ReleaseArch, ReleaseLane, ReleaseOs, TargetPlatform, UpdateComponent,
+};
 use megu_core::version::TargetVersion;
 use megu_server_files::installer::{
     self, ClientInstallOptions, InstallReport, ReportEntry, ServerInstallOptions,
@@ -451,31 +454,76 @@ fn auto_discover_sibling(explicit: &Option<PathBuf>, stem: &str) -> Option<PathB
 const DEFAULT_RELEASE_TAG: &str = "v0.1.0-alpha.5";
 const DEFAULT_GITHUB_REPO: &str = "nekomario28/megu-mc";
 
-/// Maps the host to its published release bundle: `(bundle label, archive
-/// extension)`. The four universal bundles are `windows-x64` (.zip),
-/// `macos-universal`, `linux-x64` and `linux-arm64` (.tar.gz); the musl,
-/// FreeBSD, RISC-V and Windows-ARM64 names only exist on opt-in
-/// `include_extra_targets` dispatches but stay fetchable for completeness.
-fn host_release_target_for(
-    os: &str,
-    arch: &str,
-    env: &str,
-) -> Option<(&'static str, &'static str)> {
-    match (os, arch, env) {
-        ("windows", "x86_64", _) => Some(("windows-x64", ".zip")),
-        ("windows", "aarch64", _) => Some(("windows-arm64", ".tar.gz")),
-        ("linux", "x86_64", "musl") => Some(("linux-x86_64-musl", ".tar.gz")),
-        ("linux", "aarch64", "musl") => Some(("linux-arm64-musl", ".tar.gz")),
-        ("linux", "x86_64", _) => Some(("linux-x64", ".tar.gz")),
-        ("linux", "aarch64", _) => Some(("linux-arm64", ".tar.gz")),
-        ("linux", "riscv64", "gnu") => Some(("linux-riscv64", ".tar.gz")),
-        ("macos", _, _) => Some(("macos-universal", ".tar.gz")),
-        ("freebsd", "x86_64", _) => Some(("freebsd-x86_64", ".tar.gz")),
-        _ => None,
+/// The release lane this host auto-fetches, plus whether its archive also
+/// carries the GPU client.
+///
+/// Both facts come from `megu_core::self_updater`'s published matrix, never
+/// from a second copy of the asset names here: the four universal bundles are
+/// published unversioned (`megu-linux-x64.tar.gz`) and the opt-in lanes keep
+/// the versioned `megu-<tag>-<target>.tar.gz` name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReleaseBundle {
+    /// Published lane for this host.
+    lane: ReleaseLane,
+    /// Whether the lane's archive also ships `megu-client-gpu`. The universal
+    /// bundles do; the opt-in server lanes do not.
+    ships_client: bool,
+}
+
+impl ReleaseBundle {
+    /// The lane's build-matrix label (`linux-x64`, `freebsd-x86_64`, …) — both
+    /// the archive's internal directory prefix and the
+    /// `megu-installer-<target>` token, in every lane.
+    fn target(self) -> &'static str {
+        self.lane.target
+    }
+
+    /// Published archive asset name for the release tagged `tag`.
+    fn archive_name(self, tag: &str) -> String {
+        self.lane.asset_name(tag)
     }
 }
 
-fn host_release_target() -> Option<(&'static str, &'static str)> {
+/// Maps a host triple onto the release-matrix platform. `env` is `target_env`:
+/// `"musl"` only for `*-linux-musl` builds, which take the static lanes.
+fn host_platform_for(os: &str, arch: &str, env: &str) -> Option<TargetPlatform> {
+    let os = match os {
+        "linux" => ReleaseOs::Linux,
+        "macos" => ReleaseOs::Macos,
+        "windows" => ReleaseOs::Windows,
+        "freebsd" => ReleaseOs::FreeBsd,
+        _ => return None,
+    };
+    let arch = match arch {
+        "x86_64" => ReleaseArch::X86_64,
+        "aarch64" => ReleaseArch::Arm64,
+        "riscv64" => ReleaseArch::Riscv64,
+        _ => return None,
+    };
+    Some(TargetPlatform {
+        os,
+        arch,
+        prefer_musl: env == "musl",
+    })
+}
+
+/// The bundle this host auto-fetches, or `None` when the release matrix ships
+/// nothing here — an unknown host must never be handed a foreign binary.
+///
+/// The installer stages `megu` plus `megu-bootstrapper.jar`, so it follows the
+/// **server** lane. `ships_client` is exact rather than a target-name list: the
+/// archive carries `megu-client-gpu` iff the client lane resolves to the same
+/// target (`-musl-client` is a different target, FreeBSD/RISC-V have none).
+fn release_bundle_for(os: &str, arch: &str, env: &str) -> Option<ReleaseBundle> {
+    let platform = host_platform_for(os, arch, env)?;
+    let lane = platform.release_lane(UpdateComponent::Server)?;
+    let ships_client = platform
+        .release_lane(UpdateComponent::Client)
+        .is_some_and(|client| client.target == lane.target);
+    Some(ReleaseBundle { lane, ships_client })
+}
+
+fn host_release_bundle() -> Option<ReleaseBundle> {
     // `target_env` is "musl" only for `*-linux-musl` builds; every other
     // target reports a non-musl value ("" or "gnu") and takes the glibc lane.
     let env = if cfg!(target_env = "musl") {
@@ -483,7 +531,7 @@ fn host_release_target() -> Option<(&'static str, &'static str)> {
     } else {
         ""
     };
-    host_release_target_for(std::env::consts::OS, std::env::consts::ARCH, env)
+    release_bundle_for(std::env::consts::OS, std::env::consts::ARCH, env)
 }
 
 fn parse_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
@@ -579,7 +627,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("MEGU_NO_AUTO_FETCH").is_some() {
         return None;
     }
-    let Some((target, ext)) = host_release_target() else {
+    let Some(bundle) = host_release_bundle() else {
         eprintln!(
             "[megu-installer] Auto-download skipped: no GitHub Release bundle for {}/{}",
             std::env::consts::OS,
@@ -587,21 +635,21 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
         );
         return None;
     };
+    let target = bundle.target();
     let tag = std::env::var("MEGU_RELEASE_TAG").unwrap_or_else(|_| DEFAULT_RELEASE_TAG.to_owned());
     let repo = std::env::var("MEGU_GITHUB_REPO").unwrap_or_else(|_| DEFAULT_GITHUB_REPO.to_owned());
     let runtime_dir = base_dir.join("megu-runtime");
+    // The internal directory prefix stays `megu-<tag>-<target>/` in every lane,
+    // including the unversioned universal bundles.
     let bundle_dir = runtime_dir.join(format!("megu-{tag}-{target}"));
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
     let client_name = format!("megu-client-gpu{exe_suffix}");
     let jar_path = bundle_dir.join("megu-bootstrapper.jar");
-    // Server-only bundles (static musl, FreeBSD, RISC-V) ship no
-    // megu-client-gpu, so a complete fetch is recognised by the jar alone.
-    let server_only = target.ends_with("-musl")
-        || target == "freebsd-x86_64"
-        || target == "linux-riscv64";
+    // A lane without a client binary (static musl, FreeBSD, RISC-V) is
+    // recognised by the jar alone.
     let bundle_complete = bundle_dir.is_dir()
         && jar_path.is_file()
-        && (server_only || bundle_dir.join(&client_name).is_file());
+        && (!bundle.ships_client || bundle_dir.join(&client_name).is_file());
     if bundle_complete {
         return Some(bundle_dir);
     }
@@ -613,7 +661,7 @@ fn auto_fetch_release_bundle(base_dir: &std::path::Path) -> Option<PathBuf> {
         return None;
     }
     let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
-    let archive_name = format!("megu-{tag}-{target}{ext}");
+    let archive_name = bundle.archive_name(&tag);
     // New releases publish SHA256SUMS.txt; SHA256SUMS-all.txt remains as the
     // alias older tags used.
     let sums_path = runtime_dir.join("SHA256SUMS.txt");
@@ -3448,49 +3496,145 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// `release.yml` publishes exactly four unversioned universal bundles and
+    /// keeps the versioned `megu-<tag>-<target>.tar.gz` name for the opt-in
+    /// lanes; the installer has to ask for the name that actually exists.
     #[test]
-    fn host_release_target_maps_supported_platforms() {
+    fn release_bundle_names_match_the_published_matrix() {
+        // (os, arch, target_env, lane label, published archive, ships client)
+        let cases = [
+            (
+                "linux",
+                "x86_64",
+                "gnu",
+                "linux-x64",
+                "megu-linux-x64.tar.gz",
+                true,
+            ),
+            (
+                "linux",
+                "aarch64",
+                "gnu",
+                "linux-arm64",
+                "megu-linux-arm64.tar.gz",
+                true,
+            ),
+            (
+                "windows",
+                "x86_64",
+                "",
+                "windows-x64",
+                "megu-windows-x64.zip",
+                true,
+            ),
+            (
+                "macos",
+                "aarch64",
+                "",
+                "macos-universal",
+                "megu-macos-universal.tar.gz",
+                true,
+            ),
+            (
+                "macos",
+                "x86_64",
+                "",
+                "macos-universal",
+                "megu-macos-universal.tar.gz",
+                true,
+            ),
+            // Opt-in lanes keep the versioned per-target name.
+            (
+                "linux",
+                "x86_64",
+                "musl",
+                "linux-x86_64-musl",
+                "megu-v0.1.0-beta.3-linux-x86_64-musl.tar.gz",
+                false,
+            ),
+            (
+                "linux",
+                "aarch64",
+                "musl",
+                "linux-arm64-musl",
+                "megu-v0.1.0-beta.3-linux-arm64-musl.tar.gz",
+                false,
+            ),
+            (
+                "freebsd",
+                "x86_64",
+                "",
+                "freebsd-x86_64",
+                "megu-v0.1.0-beta.3-freebsd-x86_64.tar.gz",
+                false,
+            ),
+            (
+                "linux",
+                "riscv64",
+                "gnu",
+                "linux-riscv64",
+                "megu-v0.1.0-beta.3-linux-riscv64.tar.gz",
+                false,
+            ),
+            // Windows ARM64 is a desktop lane: its archive carries the client.
+            (
+                "windows",
+                "aarch64",
+                "",
+                "windows-arm64",
+                "megu-v0.1.0-beta.3-windows-arm64.tar.gz",
+                true,
+            ),
+        ];
+        for (os, arch, env, target, archive, ships_client) in cases {
+            let bundle = release_bundle_for(os, arch, env)
+                .unwrap_or_else(|| panic!("{os}/{arch}/{env} must resolve a bundle"));
+            assert_eq!(bundle.target(), target, "{os}/{arch}/{env}");
+            assert_eq!(
+                bundle.archive_name("v0.1.0-beta.3"),
+                archive,
+                "{os}/{arch}/{env}"
+            );
+            assert_eq!(bundle.ships_client, ships_client, "{os}/{arch}/{env}");
+        }
+        // No published artifact: never hand the host a foreign binary.
+        assert_eq!(release_bundle_for("linux", "riscv64", "musl"), None);
+        assert_eq!(release_bundle_for("solaris", "x86_64", ""), None);
+        assert_eq!(release_bundle_for("linux", "mips64", "gnu"), None);
+    }
+
+    /// The auto-fetch regression: the universal lanes used to ask for
+    /// `megu-<tag>-<target>.tar.gz`, which no tag ever publishes, silently
+    /// breaking auto-download on every primary platform.
+    #[test]
+    fn universal_bundles_never_carry_the_version_in_the_asset_name() {
+        let tag = "v0.1.0-beta.3";
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86_64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+        ] {
+            let bundle = release_bundle_for(os, arch, "").expect("universal lane");
+            let name = bundle.archive_name(tag);
+            assert!(
+                !name.contains(tag),
+                "{os}/{arch} must fetch the unversioned bundle, got {name}"
+            );
+            assert!(name.starts_with("megu-"), "{name}");
+            assert_eq!(
+                name,
+                release_bundle_for(os, arch, "").unwrap().archive_name(tag),
+                "the asset name must not depend on the process environment"
+            );
+        }
+        // The opt-in lanes are the only versioned names.
+        let extra = release_bundle_for("freebsd", "x86_64", "").expect("freebsd lane");
         assert_eq!(
-            host_release_target_for("windows", "x86_64", ""),
-            Some(("windows-x64", ".zip"))
+            extra.archive_name(tag),
+            "megu-v0.1.0-beta.3-freebsd-x86_64.tar.gz"
         );
-        assert_eq!(
-            host_release_target_for("linux", "x86_64", "gnu"),
-            Some(("linux-x64", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("linux", "x86_64", "musl"),
-            Some(("linux-x86_64-musl", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("linux", "aarch64", "gnu"),
-            Some(("linux-arm64", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("linux", "aarch64", "musl"),
-            Some(("linux-arm64-musl", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("macos", "aarch64", ""),
-            Some(("macos-universal", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("macos", "x86_64", ""),
-            Some(("macos-universal", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("windows", "aarch64", ""),
-            Some(("windows-arm64", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("linux", "riscv64", "gnu"),
-            Some(("linux-riscv64", ".tar.gz"))
-        );
-        assert_eq!(
-            host_release_target_for("freebsd", "x86_64", ""),
-            Some(("freebsd-x86_64", ".tar.gz"))
-        );
-        assert_eq!(host_release_target_for("linux", "riscv64", "musl"), None);
     }
 
     #[test]

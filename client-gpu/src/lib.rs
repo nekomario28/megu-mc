@@ -575,10 +575,10 @@ pub struct Camera {
     pub roll_rad: f32,
     /// Near clip plane — [`VANILLA_NEAR_PLANE`] unless a caller widens it.
     pub near: f32,
-    /// Far clip plane. Vanilla derives it as `renderDistance * 16 * 4`
-    /// ([`vanilla_far_plane`]); the live window instead pushes its render
-    /// distance in blocks here and [`Camera::with_vanilla_clip_planes`] does
-    /// the `×4` depth scale.
+    /// Render distance in blocks supplied by the window/caller (default:
+    /// 12 chunks = `192.0` blocks via [`vanilla_render_distance_blocks`]), or
+    /// the widened depth clip plane (`renderDistance * 16 * 4`, via
+    /// [`vanilla_far_plane`]) after [`Camera::with_vanilla_clip_planes`].
     pub far: f32,
 }
 
@@ -591,7 +591,7 @@ impl Default for Camera {
             fov_deg: 70.0,
             roll_rad: 0.0,
             near: VANILLA_NEAR_PLANE,
-            far: vanilla_far_plane(12),
+            far: vanilla_render_distance_blocks(12),
         }
     }
 }

@@ -752,6 +752,11 @@ pub struct SubWorldRenderEntry {
     /// at bit 8. `0` keeps the legacy env-only shading — `(0, 0)` is a
     /// valid pitch-black sample, never a disable.
     pub world_light: u32,
+    /// Portal half-space clip for this body's draws
+    /// ([`crate::renderer::portal_half_space_clip_plane`]), mirrored into
+    /// [`CompositeDrawUniforms::clip_keep`]. [`PORTAL_CLIP_DISABLED`] means
+    /// the body is not straddling a gate, which is the vanilla default.
+    pub clip_keep: [f32; 4],
     /// Set when `vertices`/`indices` changed since the last GPU sync.
     pub dirty: bool,
 }
@@ -794,6 +799,7 @@ impl SubWorldRenderEntry {
             indices,
             alpha: 1.0,
             world_light: 0,
+            clip_keep: PORTAL_CLIP_DISABLED,
             dirty: true,
         }
     }
@@ -1082,6 +1088,10 @@ pub struct InstancedPartBatch {
     /// Batch-level model transform (usually identity or the owning
     /// airship's sub-world matrix).
     pub transform: SubWorldTransform,
+    /// Portal half-space clip shared by every instance of this batch — a
+    /// batch has one `transform`, so it can only be clipped as a unit.
+    /// [`PORTAL_CLIP_DISABLED`] keeps the vanilla draw.
+    pub clip_keep: [f32; 4],
     /// Template geometry changed since last GPU sync.
     pub geometry_dirty: bool,
     /// Instance list changed since last GPU sync.
@@ -1101,6 +1111,7 @@ impl InstancedPartBatch {
             template_indices,
             instances: Vec::new(),
             transform: SubWorldTransform::IDENTITY,
+            clip_keep: PORTAL_CLIP_DISABLED,
             geometry_dirty: true,
             instances_dirty: true,
         }
@@ -1730,6 +1741,8 @@ pub struct GpuSubWorldEntry {
     pub alpha: f32,
     /// Packed world-light word mirrored from the bank (`0` = disabled).
     pub world_light: u32,
+    /// Portal half-space clip mirrored from the bank.
+    pub clip_keep: [f32; 4],
     /// Conservative culling expansion mirrored from the bank.
     pub protrusion_margin: f32,
     /// Index count in `indices`.
@@ -1746,6 +1759,8 @@ pub struct GpuInstancedBatch {
     pub mesh_kind: u32,
     /// Batch model transform.
     pub transform: SubWorldTransform,
+    /// Portal half-space clip mirrored from the bank batch.
+    pub clip_keep: [f32; 4],
     /// Template index count.
     pub index_count: u32,
     /// Live instance count in `instances`.
@@ -1972,6 +1987,7 @@ impl SubWorldGpuCache {
                         transform: entry.transform,
                         alpha: entry.alpha,
                         world_light: entry.world_light,
+                        clip_keep: entry.clip_keep,
                         protrusion_margin: entry.effective_protrusion_margin(),
                         index_count: entry.indices.len() as u32,
                         vertices,
@@ -1985,6 +2001,7 @@ impl SubWorldGpuCache {
             gpu.transform = entry.transform;
             gpu.alpha = entry.alpha;
             gpu.world_light = entry.world_light;
+            gpu.clip_keep = entry.clip_keep;
             gpu.protrusion_margin = entry.effective_protrusion_margin();
             gpu.index_count = entry.indices.len() as u32;
             entry.dirty = false;
@@ -2052,6 +2069,7 @@ impl SubWorldGpuCache {
                     GpuInstancedBatch {
                         mesh_kind: batch.mesh_kind,
                         transform: batch.transform,
+                        clip_keep: batch.clip_keep,
                         index_count: batch.template_indices.len() as u32,
                         instance_count: batch.instances.len() as u32,
                         template_vertices,
@@ -2065,6 +2083,7 @@ impl SubWorldGpuCache {
             };
             let mut gpu = gpu;
             gpu.transform = batch.transform;
+            gpu.clip_keep = batch.clip_keep;
             gpu.index_count = batch.template_indices.len() as u32;
             gpu.instance_count = batch.instances.len() as u32;
             batch.geometry_dirty = false;
@@ -2099,9 +2118,23 @@ pub struct CompositeDrawUniforms {
     /// check-all); `z` = bitcast packed sub-world world-light word
     /// ([`pack_subworld_light`], `0` = disabled); `w` reserved.
     pub params2: [f32; 4],
-    /// Stride padding: 160 bytes of data + 96 bytes pad = 256.
-    pub _stride_pad: [f32; 24],
+    /// Two-side portal half-space clip, reclaimed from the stride padding
+    /// so the record keeps its [`DRAW_UNIFORM_STRIDE`] size: `xyz` is the
+    /// unit keep normal and `w` is `-dot(xyz, plane_point)`, both built by
+    /// [`crate::renderer::portal_half_space_clip_plane`].
+    /// [`PORTAL_CLIP_DISABLED`] (the [`Default`]) leaves the vanilla draw
+    /// path byte-identical; otherwise `lit_fs` discards every fragment with
+    /// `dot(world, xyz) + w < 0.0` — the side a straddling Create
+    /// contraption / Aeronautics airship must not rasterize into.
+    pub clip_keep: [f32; 4],
+    /// Stride padding: 176 bytes of data + 80 bytes pad = 256.
+    pub _stride_pad: [f32; 20],
 }
+
+/// A draw with no half-space clip: the vanilla default, and the
+/// fail-closed value [`crate::renderer::portal_half_space_clip_plane`]
+/// returns for a degenerate plane.
+pub const PORTAL_CLIP_DISABLED: [f32; 4] = [0.0; 4];
 
 /// Byte stride the dynamic-offset draw uniform pool steps by (the wgpu
 /// minimum uniform offset alignment on all primary backends).
@@ -3302,6 +3335,11 @@ struct DrawUniforms {
     model: mat4x4<f32>,
     params: vec4<f32>,
     params2: vec4<f32>,
+    // Two-side portal half-space clip, filling the stride padding the
+    // record already reserved: `xyz` is the unit keep normal, `w` is
+    // `-dot(xyz, point)`. `(0, 0, 0, 0)` disables the clip, which is what
+    // every non-straddling draw keeps.
+    clip_keep: vec4<f32>,
 };
 
 struct EnvUniforms {
@@ -3833,6 +3871,17 @@ fn hemisphere_sky_bounce(normal: vec3<f32>, sky_light: f32, sun_elevation: f32) 
 
 @fragment
 fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
+    // Two-side portal half-space clip. A sub-world straddling a seamless
+    // gate is drawn once per dimension, and each half carries the half-space
+    // the other pass must not paint, so both halves rasterize up to exactly
+    // the portal plane and no fragment bleeds across the seam. The plane
+    // arrives as `xyz = n`, `w = -dot(n, p)`; `(0, 0, 0, 0)` is the vanilla
+    // no-clip draw, so a frame with no armed gate clips nothing.
+    if (dot(draw.clip_keep.xyz, draw.clip_keep.xyz) > 0.0) {
+        if (dot(in.world, draw.clip_keep.xyz) + draw.clip_keep.w < 0.0) {
+            discard;
+        }
+    }
     let n = normalize(in.normal);
     var texel = vec4<f32>(atlas_sample(in.atlas_index, in.uv), 1.0);
     if translucent_ber_mode() {

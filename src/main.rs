@@ -2933,7 +2933,24 @@ fn live_category_count(dim: DimId, category: MobCategory) -> usize {
 /// `Mob.checkDespawn`, so a passive spawn registers with a despawn pass too —
 /// [`register_live_mob_for_despawn`] sends each type to the one its policy
 /// names.
+///
+/// This is the single-member entry point: `pack_index` is `0`, so an
+/// `AgeableMob` group answers "no baby" exactly as vanilla's first pack member
+/// does.
 fn live_natural_spawn(kind: &str, dim: DimId, pos: (f64, f64, f64, f32, f32)) -> bool {
+    live_natural_spawn_in_pack(kind, dim, pos, 0)
+}
+
+/// [`live_natural_spawn`] for a spawner-table pack member. `pack_index` is the
+/// vanilla `AgeableMobGroupData.getGroupSize()` — how many members of this pack
+/// already ran `finalizeSpawn` — which is what decides whether
+/// `AgeableMob.finalizeSpawn` may make this newborn a baby.
+fn live_natural_spawn_in_pack(
+    kind: &str,
+    dim: DimId,
+    pos: (f64, f64, f64, f32, f32),
+    pack_index: usize,
+) -> bool {
     if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 {
         return false;
     }
@@ -2946,9 +2963,107 @@ fn live_natural_spawn(kind: &str, dim: DimId, pos: (f64, f64, f64, f32, f32)) ->
             return false;
         }
         let mob = new_live_mob(spec.id, dim, pos, spec.max_health, None);
+        // `AgeableMob.finalizeSpawn` runs before the mob is registered, so the
+        // newborn's first `set_entity_data` already carries `DATA_BABY_ID`.
+        finalize_natural_spawn_baby(&mob, pack_index);
         register_live_mob_for_despawn(&mut current, mob);
         true
     })
+}
+
+/// The short name a mob breeds and finalizes as, `None` for an unregistered
+/// type.
+fn mob_breed_kind(etype: i64) -> Option<&'static str> {
+    entity_spec_by_id(etype).map(|spec| spec.name.strip_prefix("minecraft:").unwrap_or(spec.name))
+}
+
+/// `AgeableMob.AgeableMobGroupData`'s baby chance for a natural spawn, read off
+/// the constructor each class (or its group-data subclass) actually calls.
+/// `0.0` is `super(false)` — the pack never spawns a baby through
+/// `AgeableMob.finalizeSpawn` (`Wolf.WolfPackData`, `Parrot`, `TraderLlama`,
+/// `AbstractVillager`). `pack_index` is the vanilla `getGroupSize()`, which the
+/// first member of every pack answers `0` for, so even a 100% class never
+/// spawns its first member young; the non-`AgeableMob` overrides below roll at
+/// any index.
+///
+/// The constructor arguments, jar-exact from the pinned 1.21.1 bytecode:
+/// `AgeableMobGroupData(boolean)` defaults to `0.05F`, `AbstractHorse` passes
+/// `0.2F`, `RabbitGroupData`/`Ocelot`/`PolarBear` pass `1.0F`, and `Strider`
+/// builds `0.5F` when it takes neither its 1/30 jockey nor its 1/10
+/// companion-baby branch.
+///
+/// Structural debt: these chances belong in a `finalize_spawn.mobs` section of
+/// `assets/vanilla_world_facts_1211.json`, which `tools/vanilla_world_facts.py`
+/// does not emit yet (see section 6 of `audit/finalize-spawn-*.md`). Until that
+/// extractor exists this table is hand-maintained, and it is the only
+/// hand-written per-entity content in the spawn path.
+fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
+    if pack_index == 0 {
+        return natural_baby_override_odds(short_name);
+    }
+    match short_name {
+        // `AgeableMobGroupData(true)` — the 5% default a plain `AgeableMob`
+        // gets, and what `Horse$HorseGroupData`/`Llama`'s group data pass as
+        // `super(true)`.
+        "sheep" | "cow" | "pig" | "chicken" | "mooshroom" | "horse" | "llama" | "goat"
+        | "turtle" | "camel" | "armadillo" | "sniffer" | "bee" | "cat" | "panda" => 0.05,
+        // `AbstractHorse.finalizeSpawn`: `new AgeableMobGroupData(0.2F)`.
+        "donkey" | "mule" => 0.20,
+        // `Rabbit$RabbitGroupData`, `Ocelot` and `PolarBear` pass `1.0F`.
+        "rabbit" | "ocelot" | "polar_bear" => 1.0,
+        // `Fox$FoxGroupData` passes `super(false)` and then makes its own third
+        // member onwards a baby: `if (groupData.getGroupSize() >= 2)`.
+        "fox" => {
+            if pack_index >= 2 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        // `Wolf$WolfPackData`, `Parrot`, `TraderLlama`, `AbstractVillager` all
+        // pass `super(false)`.
+        "wolf" | "parrot" | "trader_llama" | "villager" => 0.0,
+        // `Strider.finalizeSpawn`'s else branch.
+        "strider" => 0.5,
+        other => natural_baby_override_odds(other),
+    }
+}
+
+/// The classes that are not `AgeableMob` and roll their own baby at any pack
+/// index: `Zombie.getSpawnAsBabyOdds` (`nextFloat() < 0.05F`, inherited by
+/// husk, drowned, zombie villager and zombified piglin), `Piglin`
+/// (`nextFloat() < 0.2F`, away from structure spawns), `Hoglin` (`< 0.2F`).
+/// `ZombieVillager` rolls through the same inherited call.
+///
+/// `Strider`'s 1/10 branch spawns a *companion* baby rather than ageing this
+/// one, and `Piglin`'s `STRUCTURE` exclusion needs a `MobSpawnType` this engine
+/// has no dimension for; both are carried as the plain chance above.
+fn natural_baby_override_odds(short_name: &str) -> f32 {
+    match short_name {
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => 0.05,
+        "piglin" | "hoglin" => 0.20,
+        _ => 0.0,
+    }
+}
+
+/// `AgeableMob.finalizeSpawn` (`bsl.a`) plus the non-`AgeableMob` overrides:
+/// `nextFloat() <= chance` puts the newborn at `-24000`, the age
+/// [`MOB_BABY_START_AGE`] already models, and `groupSize` grows by one for the
+/// next pack member. A class whose chance is `0.0` draws nothing at all, which
+/// is why the first member of every pack (and every unlisted type) leaves the
+/// world stream untouched.
+fn finalize_natural_spawn_baby(mob: &Mob, pack_index: usize) {
+    let Some(kind) = mob_breed_kind(mob.etype) else {
+        return;
+    };
+    let odds = natural_baby_odds(kind, pack_index);
+    if odds <= 0.0 || world_rng::next_f64() as f32 > odds {
+        return;
+    }
+    live_mob_ages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(mob.eid, MOB_BABY_START_AGE);
 }
 
 /// The two-block clearance `SpawnPlacements.checkSpawnRules` requires for a
@@ -3144,8 +3259,25 @@ fn live_spawn_position_ok(
 }
 
 /// One animal attempt: `Animal.checkAnimalSpawnRules` plus the brightness
-/// gate (`isBrightEnoughToSpawn`, light above 8) under the creature cap.
+/// gate (`isBrightEnoughToSpawn`, light above 8) under the creature cap. This is
+/// the first member of a herd, whose `AgeableMobGroupData` group size is 0 and
+/// which `AgeableMob.finalizeSpawn` therefore never makes a baby.
 fn live_passive_spawn_attempt(x: i32, y: i32, z: i32, light: i32, cap: usize, kind: &str) -> bool {
+    live_passive_spawn_attempt_in_pack(x, y, z, light, cap, kind, 0)
+}
+
+/// [`live_passive_spawn_attempt`] for a herd member: `pack_index` is the count
+/// of members of this pack that already spawned, the vanilla
+/// `AgeableMobGroupData.getGroupSize()`.
+fn live_passive_spawn_attempt_in_pack(
+    x: i32,
+    y: i32,
+    z: i32,
+    light: i32,
+    cap: usize,
+    kind: &str,
+    pack_index: usize,
+) -> bool {
     if live_category_count(DimId::Overworld, MobCategory::Creature) >= cap {
         return false;
     }
@@ -3158,7 +3290,7 @@ fn live_passive_spawn_attempt(x: i32, y: i32, z: i32, light: i32, cap: usize, ki
     {
         return false;
     }
-    live_natural_spawn(
+    live_natural_spawn_in_pack(
         kind,
         DimId::Overworld,
         (
@@ -3168,6 +3300,7 @@ fn live_passive_spawn_attempt(x: i32, y: i32, z: i32, light: i32, cap: usize, ki
             0.0,
             0.0,
         ),
+        pack_index,
     )
 }
 
@@ -3288,6 +3421,10 @@ fn spawn_passive_natural(tick: u64) {
         let count = entry.min_count + rng.next_bound(span);
         let kind = entry.kind.strip_prefix("minecraft:").unwrap_or(&entry.kind);
         let mut spawned = false;
+        // `AgeableMobGroupData.increaseGroupSizeByOne`: only the members that
+        // actually finalized grow the pack, and the first one never spawns a
+        // baby.
+        let mut pack_index = 0usize;
         for _ in 0..count {
             let x = bx + rng.next_bound(5) - 2;
             let z = bz + rng.next_bound(5) - 2;
@@ -3300,7 +3437,17 @@ fn spawn_passive_natural(tick: u64) {
                 continue;
             }
             let light = live_light_at(&clients, DimId::Overworld, x, y, z);
-            spawned |= live_passive_spawn_attempt(x, y, z, light, cap, kind);
+            // The herd's first member is the one `AgeableMobGroupData` threads
+            // group size 0 for, so it takes the pack-free entry point.
+            let accepted = if pack_index == 0 {
+                live_passive_spawn_attempt(x, y, z, light, cap, kind)
+            } else {
+                live_passive_spawn_attempt_in_pack(x, y, z, light, cap, kind, pack_index)
+            };
+            if accepted {
+                spawned = true;
+                pack_index += 1;
+            }
         }
         if spawned {
             return;
@@ -3520,6 +3667,10 @@ fn spawned_creature_chunks() -> &'static Mutex<HashSet<DimChunkKey>> {
 struct LiveChunkGenWorld {
     dim: DimId,
     added: usize,
+    /// The species of the herd `add_creature` is in the middle of, and how many
+    /// of its members have already spawned — the `AgeableMobGroupData` a
+    /// chunk-generation herd threads.
+    herd: Option<(String, usize)>,
 }
 
 impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
@@ -3607,7 +3758,19 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
     }
 
     fn add_creature(&mut self, kind: &str, pos: (i32, i32, i32)) {
-        if live_natural_spawn(
+        // `spawn_mobs_for_chunk_generation` walks one herd per `while`
+        // iteration and calls this once per accepted member, so the members of
+        // a herd arrive as one consecutive run of the same species. That run is
+        // the `AgeableMobGroupData` vanilla threads through the herd; the first
+        // member of a run answers group size 0 and so never spawns a baby.
+        let pack_index = match &mut self.herd {
+            Some((current, size)) if current.as_str() == kind => *size,
+            slot => {
+                *slot = Some((kind.to_string(), 0));
+                0
+            }
+        };
+        if live_natural_spawn_in_pack(
             kind.strip_prefix("minecraft:").unwrap_or(kind),
             self.dim,
             (
@@ -3617,8 +3780,12 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
                 0.0,
                 0.0,
             ),
+            pack_index,
         ) {
             self.added += 1;
+            if let Some((_, size)) = &mut self.herd {
+                *size += 1;
+            }
         }
     }
 }
@@ -3655,7 +3822,11 @@ fn live_chunkgen_run(dim: DimId, cx: i32, cz: i32, probability: Option<f32>) -> 
         worldgen::try_with_gen_dim(dim, |g| g.biome_name_at(anchor_x, biome_y, anchor_z))
             .flatten()
             .unwrap_or_else(|| "minecraft:plains".to_string());
-    let mut world = LiveChunkGenWorld { dim, added: 0 };
+    let mut world = LiveChunkGenWorld {
+        dim,
+        added: 0,
+        herd: None,
+    };
     // Vanilla's spawnOriginalMobs uses the chunk's setDecorationSeed result.
     let mut rng = generation_math::Lcg::new(chunk_decoration_seed(
         WORLD_SEED.load(Ordering::Relaxed),
@@ -8523,17 +8694,32 @@ fn commit_live_mob_dimension(
                     live_mob_metadata(eid, MOB_BABY_META_INDEX, MOB_BABY_META_KIND, 0),
                 )
             });
+            // `Turtle.ageBoundaryReached` (`cgf.k()`): `super` first, then
+            // `if (!isBaby() && doMobLoot) spawnAtLocation(TURTLE_SCUTE, 1)`.
+            // The age only reaches 0 through this pass, so the turtle is an
+            // adult by construction here.
+            if let Some(scute) = age_boundary_drop(
+                mob_breed_kind(m.etype),
+                (pos[0], pos[1], pos[2]),
+                GR_MOB_LOOT.load(Ordering::Relaxed) != 0,
+            ) {
+                spawn_drop_in_dim(scute, dim);
+            }
         }
         let in_love = {
             let mut love = m.love.lock().unwrap_or_else(|e| e.into_inner());
             *love = (*love - 1).max(0);
             *love > 0
         };
+        let my_kind = mob_breed_kind(m.etype);
         let mate = if in_love {
             grid.query_radius_xz_into(pos[0], pos[2], 8.0, m.eid, &mut breed_scratch, breed_cands);
             breed_cands.iter().find_map(|&slot| {
                 let entity = &grid.entities[slot as usize];
-                if !entity.is_mob || entity.etype != m.etype || dead_by_cramming[entity.idx] {
+                if !entity.is_mob
+                    || !mobs_can_breed(my_kind, mob_breed_kind(entity.etype))
+                    || dead_by_cramming[entity.idx]
+                {
                     return None;
                 }
                 let mate = &mobs_snap[entity.idx];
@@ -8683,6 +8869,544 @@ fn commit_live_mob_dimension(
     }
 }
 
+/// `Horse.getBreedOffspring`/`Donkey.getBreedOffspring`: a horse and a donkey
+/// answer a mule, and every other legal pair answers the mother's own type the
+/// way `Animal.getBreedOffspring` does. `None` when the pair cannot breed at
+/// all. Both arguments and the answer are registry names, so the caller
+/// resolves the newborn's id through `entity_spec_by_name` rather than carrying
+/// an entity-type number.
+fn breed_offspring_kind(mother: &'static str, mate: &'static str) -> Option<&'static str> {
+    let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
+    if !mobs_can_breed(Some(short(mother)), Some(short(mate))) {
+        return None;
+    }
+    Some(
+        if matches!(
+            (short(mother), short(mate)),
+            ("horse", "donkey") | ("donkey", "horse")
+        ) {
+            "minecraft:mule"
+        } else {
+            mother
+        },
+    )
+}
+
+/// `Animal.canMateWith` for every pair this engine breeds: `Horse.canMateWith`
+/// and `Donkey.canMateWith` accept a horse *or* a donkey as well as their own
+/// class, while `Mule` inherits `AbstractHorse.canMateWith`, which answers
+/// `false` — a mule is sterile. Every other pair keeps `Animal.canMateWith`'s
+/// same-class test.
+fn mobs_can_breed(a: Option<&str>, b: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    if a == "mule" || b == "mule" {
+        return false;
+    }
+    if matches!(a, "horse" | "donkey") && matches!(b, "horse" | "donkey") {
+        return true;
+    }
+    a == b
+}
+
+/// `Horse.getBreedOffspring`'s coat/markings picks as pure rules over the four
+/// draws. The coat `nextInt(9)` keeps the mother's coat below 4, the mate's
+/// below 8, and otherwise takes `Util.getRandom(Variant.values())` — uniform
+/// over the seven coats. The markings use an independent `nextInt(5)` with the
+/// same 4-4-1 shape over the five `Markings` (below 2 hers, below 4 his, else
+/// uniform). The wire packs `coat | markings << 8`.
+fn horse_offspring_variant(
+    self_variant: i32,
+    mate_variant: i32,
+    coat_pick: u32,
+    coat_random: u32,
+    markings_pick: u32,
+    markings_random: u32,
+) -> i32 {
+    let coat = if coat_pick < 4 {
+        self_variant & 0xFF
+    } else if coat_pick < 8 {
+        mate_variant & 0xFF
+    } else {
+        (coat_random % 7) as i32
+    };
+    let markings = if markings_pick < 2 {
+        (self_variant >> 8) & 0xFF
+    } else if markings_pick < 4 {
+        (mate_variant >> 8) & 0xFF
+    } else {
+        (markings_random % 5) as i32
+    };
+    coat | (markings << 8)
+}
+
+/// One `Horse.getBreedOffspring` roll, drawn in the jar's order: the coat
+/// `nextInt(9)`, its `nextInt(7)` only on the 1/9 tail, then the markings
+/// `nextInt(5)` and its `nextInt(5)` only on the 1/5 tail.
+fn roll_horse_offspring(self_variant: i32, mate_variant: i32) -> i32 {
+    let coat_pick = world_rng::next_below(9);
+    let coat_random = if coat_pick < 8 {
+        0
+    } else {
+        world_rng::next_below(7)
+    };
+    let markings_pick = world_rng::next_below(5);
+    let markings_random = if markings_pick < 4 {
+        0
+    } else {
+        world_rng::next_below(5)
+    };
+    horse_offspring_variant(
+        self_variant,
+        mate_variant,
+        coat_pick,
+        coat_random,
+        markings_pick,
+        markings_random,
+    )
+}
+
+/// `Llama.getBreedOffspring`'s strength: `1 + nextInt(max(a, b))`, one more on
+/// `nextFloat() < 0.03F`, clamped the way `setStrength` clamps into `1..=5`.
+fn llama_offspring_strength(strength_a: i32, strength_b: i32, pick: u32, bonus: bool) -> i32 {
+    let bound = strength_a.max(strength_b).max(1) as u32;
+    let base = 1 + (pick % bound) as i32;
+    (if bonus { base + 1 } else { base }).min(LLAMA_MAX_STRENGTH)
+}
+
+/// One `Llama.getBreedOffspring` roll: the strength `nextInt`, the 3%
+/// `nextFloat()` bonus, then the `nextBoolean()` parent pick for the variant.
+fn roll_llama_offspring(strength_a: i32, strength_b: i32) -> (i32, bool) {
+    let bound = strength_a.max(strength_b).max(1) as u32;
+    let pick = world_rng::next_below(bound);
+    let bonus = world_rng::next_f64() < 0.03;
+    let take_self = world_rng::next_below(2) == 0;
+    (
+        llama_offspring_strength(strength_a, strength_b, pick, bonus),
+        take_self,
+    )
+}
+
+/// `Turtle.ageBoundaryReached` (`cgf.k()`): a turtle that reaches age 0 drops
+/// exactly one `turtle_scute` at its own feet — `Entity.spawnAtLocation(
+/// Items.TURTLE_SCUTE, 1)`, which offsets nothing — and only while `doMobLoot`
+/// is on. `None` is the no-drop answer for every other kind and every gamerule
+/// state.
+fn age_boundary_drop(kind: Option<&str>, pos: (f64, f64, f64), mob_loot: bool) -> Option<Drop> {
+    if kind != Some("turtle") || !mob_loot {
+        return None;
+    }
+    Some(Drop {
+        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+        x: pos.0,
+        y: pos.1,
+        z: pos.2,
+        item: name_to_item("minecraft:turtle_scute")?,
+        cnt: 1,
+        comps: Vec::new(),
+        age: 0,
+        target: None,
+        thrower: None,
+    })
+}
+
+#[cfg(test)]
+mod finalize_spawn_and_breeding_tests {
+    use super::*;
+
+    fn spawn_mob(kind: &str) -> Arc<Mob> {
+        let spec = entity_spec_by_name(kind).unwrap_or_else(|| panic!("{kind} registered"));
+        new_live_mob(
+            spec.id,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            spec.max_health,
+            None,
+        )
+    }
+
+    fn drop_mob(mob: &Mob) {
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mob.eid);
+        live_mob_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mob.eid);
+    }
+
+    /// `AgeableMob.AgeableMobGroupData.getGroupSize()` is 0 for the first member
+    /// of every pack, so `AgeableMob.finalizeSpawn`'s chance cannot fire there —
+    /// whatever the class. Only the non-`AgeableMob` overrides roll on member 1.
+    #[test]
+    fn the_first_pack_member_never_spawns_a_baby() {
+        for kind in [
+            "sheep",
+            "cow",
+            "pig",
+            "chicken",
+            "mooshroom",
+            "horse",
+            "llama",
+            "goat",
+            "turtle",
+            "camel",
+            "armadillo",
+            "sniffer",
+            "bee",
+            "cat",
+            "panda",
+            "donkey",
+            "mule",
+            "rabbit",
+            "ocelot",
+            "polar_bear",
+            "fox",
+            "wolf",
+            "parrot",
+            "trader_llama",
+            "villager",
+            "strider",
+        ] {
+            assert_eq!(natural_baby_odds(kind, 0), 0.0, "{kind} member 1");
+        }
+    }
+
+    /// The `AgeableMobGroupData` constructor arguments: `0.05F` default,
+    /// `AbstractHorse`'s `0.2F`, the `1.0F` classes and the `super(false)` ones.
+    #[test]
+    fn ageable_group_data_chances_are_the_constructor_arguments() {
+        for kind in [
+            "sheep", "cow", "pig", "chicken", "mooshroom", "horse", "llama", "goat", "turtle",
+            "camel", "armadillo", "sniffer", "bee", "cat", "panda",
+        ] {
+            assert_eq!(
+                natural_baby_odds(kind, 1),
+                0.05,
+                "{kind}: AgeableMobGroupData(true) defaults to 0.05F"
+            );
+        }
+        for kind in ["donkey", "mule"] {
+            assert_eq!(
+                natural_baby_odds(kind, 1),
+                0.20,
+                "{kind}: AbstractHorse passes 0.2F"
+            );
+        }
+        for kind in ["rabbit", "ocelot", "polar_bear"] {
+            assert_eq!(natural_baby_odds(kind, 1), 1.0, "{kind}: group data 1.0F");
+        }
+        for kind in ["wolf", "parrot", "trader_llama", "villager"] {
+            assert_eq!(
+                natural_baby_odds(kind, 1),
+                0.0,
+                "{kind}: super(false) never spawns a pack baby"
+            );
+        }
+        // `Strider.finalizeSpawn`'s else branch threads `0.5F`.
+        assert_eq!(natural_baby_odds("strider", 1), 0.5);
+    }
+
+    /// `Fox$FoxGroupData` passes `super(false)` and then makes its own third
+    /// member onwards a guaranteed baby: `getGroupSize() >= 2`.
+    #[test]
+    fn fox_pack_babies_start_at_the_third_member() {
+        assert_eq!(natural_baby_odds("fox", 0), 0.0);
+        assert_eq!(natural_baby_odds("fox", 1), 0.0);
+        assert_eq!(natural_baby_odds("fox", 2), 1.0);
+        assert_eq!(natural_baby_odds("fox", 5), 1.0);
+    }
+
+    /// `Zombie.getSpawnAsBabyOdds` and the piglin/hoglin `0.2F` rolls are not
+    /// `AgeableMob`, so they fire at every pack index, including the first.
+    #[test]
+    fn standalone_baby_overrides_roll_at_every_pack_index() {
+        for kind in ["zombie", "husk", "drowned", "zombie_villager", "zombified_piglin"] {
+            for index in [0usize, 1, 4] {
+                assert_eq!(natural_baby_odds(kind, index), 0.05, "{kind} at {index}");
+            }
+        }
+        for kind in ["piglin", "hoglin"] {
+            for index in [0usize, 3] {
+                assert_eq!(natural_baby_odds(kind, index), 0.20, "{kind} at {index}");
+            }
+        }
+        // An unlisted mob never spawns young through this seam.
+        assert_eq!(natural_baby_odds("enderman", 1), 0.0);
+    }
+
+    /// The headline number: a natural pink *baby* sheep is
+    /// `0.05 baby x 0.82 white tail x 1/500 pink = 8.2e-5`. There is no
+    /// pink-specific rule — it is the product of two ordinary rolls.
+    #[test]
+    fn a_natural_pink_baby_sheep_is_the_product_of_two_rolls() {
+        let baby = f64::from(natural_baby_odds("sheep", 1));
+        let white_tail = 1.0 - 18.0 / 100.0;
+        let pink = 1.0 / 500.0;
+        let odds = baby * white_tail * pink;
+        assert!((odds - 8.2e-5).abs() < 1e-9, "pink baby odds {odds}");
+        // The colour half really is 82 draws of `nextInt(100)` splitting on
+        // 1/500, so exactly 82 of the 41 000 tail outcomes are pink.
+        let (mut pinks, mut whites) = (0, 0);
+        for pick in 18..100u32 {
+            for roll in 0..500u32 {
+                if random_sheep_color(pick, Some(roll)) == DyeColor::Pink.id() {
+                    pinks += 1;
+                } else {
+                    whites += 1;
+                }
+            }
+        }
+        assert_eq!(pinks, 82);
+        assert_eq!(whites, 82 * 499);
+    }
+
+    /// The seam itself: a seeded sheep pack at index 1 puts ~5% of its newborns
+    /// in the baby age, a wolf pack at any index puts none there, and a class
+    /// that cannot spawn young consumes no draw at all.
+    #[test]
+    fn only_classes_with_a_chance_put_a_newborn_in_the_baby_age() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_BA8E);
+        const N: usize = 4_000;
+        let mut babies = 0usize;
+        for _ in 0..N {
+            let mob = spawn_mob("minecraft:sheep");
+            finalize_natural_spawn_baby(&mob, 1);
+            if is_baby(mob.eid) {
+                babies += 1;
+            }
+            drop_mob(&mob);
+        }
+        // About 200 of 4000. A seam that never fired would give 0, and one that
+        // ignored the group size would give the same 5% on member 1.
+        assert!(
+            (120..300).contains(&babies),
+            "{babies} of {N} sheep babies, want about 200"
+        );
+        let wolf = spawn_mob("minecraft:wolf");
+        let before = world_rng::saved_state();
+        for index in [0usize, 1, 3] {
+            finalize_natural_spawn_baby(&wolf, index);
+        }
+        assert!(!is_baby(wolf.eid), "a wolf pack never spawns a baby");
+        assert_eq!(
+            before,
+            world_rng::saved_state(),
+            "a zero-chance class must not draw from the world stream"
+        );
+        drop_mob(&wolf);
+        world_rng::restore(saved);
+    }
+
+    /// `Horse.canMateWith`/`Donkey.canMateWith` accept the other class, `Mule`
+    /// inherits `AbstractHorse.canMateWith` = `false` (sterile), and every other
+    /// pair keeps `Animal.canMateWith`'s same-class test.
+    #[test]
+    fn only_horses_and_donkeys_cross_and_mules_never_breed() {
+        assert!(mobs_can_breed(Some("horse"), Some("horse")));
+        assert!(mobs_can_breed(Some("donkey"), Some("donkey")));
+        assert!(mobs_can_breed(Some("horse"), Some("donkey")));
+        assert!(mobs_can_breed(Some("donkey"), Some("horse")));
+        assert!(!mobs_can_breed(Some("mule"), Some("donkey")));
+        assert!(!mobs_can_breed(Some("horse"), Some("mule")));
+        assert!(!mobs_can_breed(Some("mule"), Some("mule")));
+        assert!(mobs_can_breed(Some("sheep"), Some("sheep")));
+        assert!(!mobs_can_breed(Some("sheep"), Some("cow")));
+        assert!(!mobs_can_breed(None, Some("cow")));
+    }
+
+    /// `Horse.getBreedOffspring` and `Donkey.getBreedOffspring`: a horse and a
+    /// donkey answer a mule through the registry name, never a magic id.
+    #[test]
+    fn horse_cross_donkey_answers_a_mule() {
+        assert_eq!(
+            breed_offspring_kind("minecraft:horse", "minecraft:donkey"),
+            Some("minecraft:mule")
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:donkey", "minecraft:horse"),
+            Some("minecraft:mule")
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:horse", "minecraft:horse"),
+            Some("minecraft:horse")
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:donkey", "minecraft:donkey"),
+            Some("minecraft:donkey")
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:sheep", "minecraft:sheep"),
+            Some("minecraft:sheep")
+        );
+        assert_eq!(breed_offspring_kind("minecraft:mule", "minecraft:horse"), None);
+        assert_eq!(breed_offspring_kind("minecraft:mule", "minecraft:mule"), None);
+        assert_eq!(
+            breed_offspring_kind("minecraft:sheep", "minecraft:wolf"),
+            None
+        );
+        // ...and the name the helper answers really is a registered type.
+        assert!(entity_spec_by_name("minecraft:mule").is_some());
+    }
+
+    /// `Horse.getBreedOffspring`: the coat `nextInt(9)` is 4/9 the mother's,
+    /// 4/9 the mate's, 1/9 `Util.getRandom(Variant.values())`; the markings use
+    /// an independent `nextInt(5)` with a 2/5, 2/5, 1/5 split — the markings are
+    /// *not* a second `nextInt(9)`.
+    #[test]
+    fn horse_coat_and_markings_inherit_four_nine_four_nine_one_nine() {
+        let mother = 2 | (1 << 8);
+        let mate = 6 | (4 << 8);
+        let mut coats = [0usize; 7];
+        for pick in 0..9u32 {
+            coats[(horse_offspring_variant(mother, mate, pick, 3, 0, 0) & 0xFF) as usize] += 1;
+        }
+        assert_eq!(coats[2], 4, "4/9 the mother's coat");
+        assert_eq!(coats[6], 4, "4/9 the mate's coat");
+        assert_eq!(
+            horse_offspring_variant(mother, mate, 8, 3, 0, 0) & 0xFF,
+            3,
+            "the 1/9 tail takes the uniform variant roll"
+        );
+        let mut markings = [0usize; 5];
+        for pick in 0..5u32 {
+            markings[((horse_offspring_variant(mother, mate, 0, 0, pick, 3) >> 8) & 0xFF) as usize] +=
+                1;
+        }
+        assert_eq!(markings[1], 2, "2/5 the mother's markings");
+        assert_eq!(markings[4], 2, "2/5 the mate's markings");
+        assert_eq!(
+            (horse_offspring_variant(mother, mate, 0, 0, 4, 3) >> 8) & 0xFF,
+            3,
+            "the 1/5 tail takes the uniform markings roll"
+        );
+        // The uniform rolls stay inside the enum ranges.
+        assert!((horse_offspring_variant(mother, mate, 8, 6, 0, 0) & 0xFF) < 7);
+        assert!(((horse_offspring_variant(mother, mate, 0, 0, 4, 9) >> 8) & 0xFF) < 5);
+    }
+
+    /// The heredity spread the roll produces end to end: half of the newborns
+    /// inherit each parent's coat and about a ninth are uniform.
+    #[test]
+    fn horse_offspring_roll_spreads_coats_over_the_jar_rules() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_405E);
+        const N: usize = 9_000;
+        let mother = 2;
+        let mate = 6 | (4 << 8);
+        let mut coats = [0usize; 7];
+        for _ in 0..N {
+            coats[(roll_horse_offspring(mother, mate) & 0xFF) as usize] += 1;
+        }
+        world_rng::restore(saved);
+        // 4/9 (4000) each, and the remaining 1/9 (1000) spread over the 7 coats
+        // by the uniform roll, which can repeat either parent's.
+        assert!(
+            (3_500..4_500).contains(&coats[2]),
+            "mother's coat: {} of {N}",
+            coats[2]
+        );
+        assert!(
+            (3_500..4_500).contains(&coats[6]),
+            "mate's coat: {} of {N}",
+            coats[6]
+        );
+        let uniform: usize = (0..7).filter(|&c| c != 2 && c != 6).map(|c| coats[c]).sum();
+        // The 1/9 tail is uniform over all seven coats, so 5/7 of its 1000
+        // picks (about 714) land on a coat neither parent carries; the rest
+        // repeat a parent's and are counted above.
+        assert!(
+            (600..900).contains(&uniform),
+            "uniform tail: {uniform} of {N}, want about 714"
+        );
+    }
+
+    /// `Llama.getBreedOffspring`: `1 + nextInt(max(a, b))`, one more on
+    /// `nextFloat() < 0.03F`, clamped by `setStrength` into `1..=5`.
+    #[test]
+    fn llama_offspring_strength_follows_the_stronger_parent() {
+        for pick in 0..5u32 {
+            assert_eq!(
+                llama_offspring_strength(1, 5, pick, false),
+                1 + pick as i32,
+                "the bound is max(1, 5)"
+            );
+        }
+        for pick in 0..3u32 {
+            assert_eq!(llama_offspring_strength(3, 2, pick, false), 1 + pick as i32);
+        }
+        assert_eq!(llama_offspring_strength(1, 1, 7, false), 1, "bound 1");
+        assert_eq!(
+            llama_offspring_strength(1, 1, 0, true),
+            2,
+            "the 3% bonus still raises a weak pair"
+        );
+        assert_eq!(
+            llama_offspring_strength(5, 5, 4, true),
+            LLAMA_MAX_STRENGTH,
+            "setStrength clamps the bonus at MAX_STRENGTH"
+        );
+    }
+
+    /// The roll's three draws in order — strength `nextInt`, the 3% bonus
+    /// `nextFloat`, then the `nextBoolean` parent pick.
+    #[test]
+    fn llama_offspring_roll_bonuses_about_three_percent_and_picks_a_parent() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x5EED_11A4);
+        const N: usize = 20_000;
+        let mut self_picks = 0usize;
+        let mut at_cap = 0usize;
+        for _ in 0..N {
+            let (strength, take_self) = roll_llama_offspring(5, 5);
+            assert!(
+                (1..=LLAMA_MAX_STRENGTH).contains(&strength),
+                "strength {strength}"
+            );
+            if take_self {
+                self_picks += 1;
+            }
+            if strength == LLAMA_MAX_STRENGTH {
+                at_cap += 1;
+            }
+        }
+        world_rng::restore(saved);
+        assert!(
+            (9_200..10_800).contains(&self_picks),
+            "{self_picks} of {N} took the mother's variant, want about half"
+        );
+        // P(5) = P(pick 4) + P(bonus and pick 3) = 0.2 + 0.03 * 0.2 = 0.206.
+        assert!(
+            (3_500..4_700).contains(&at_cap),
+            "{at_cap} of {N} reached 5, want about 4120"
+        );
+    }
+
+    /// `Turtle.ageBoundaryReached`: one `turtle_scute` at the turtle's own feet,
+    /// only while `doMobLoot` is on, and nothing for any other mob.
+    #[test]
+    fn a_turtle_that_grows_up_drops_one_scute() {
+        let pos = (12.5, 64.0, -3.5);
+        let scute = age_boundary_drop(Some("turtle"), pos, true).expect("doMobLoot on drops a scute");
+        assert_eq!(scute.item, name_to_item("minecraft:turtle_scute").unwrap());
+        assert_eq!(scute.cnt, 1);
+        assert_eq!((scute.x, scute.y, scute.z), pos, "spawnAtLocation offsets nothing");
+        assert!(
+            !scute.pickup_delay_elapsed(),
+            "a fresh scute carries the default pickup delay"
+        );
+        assert!(age_boundary_drop(Some("turtle"), pos, false).is_none());
+        assert!(age_boundary_drop(Some("axolotl"), pos, true).is_none());
+        assert!(age_boundary_drop(None, pos, true).is_none());
+    }
+}
+
 fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64, f64, f64)) {
     let (x, z) = ((a.0 + b.0) / 2.0, (a.2 + b.2) / 2.0);
     let y = if dim == DimId::Overworld {
@@ -8693,14 +9417,27 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
     let Some(spec) = entity_spec_by_id(mob.etype) else {
         return;
     };
-    let hp = default_mob_hp(spec.name);
+    let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
+    let Some(mate_spec) = entity_spec_by_id(mate.etype) else {
+        return;
+    };
+    let mate_kind = mate_spec.name.strip_prefix("minecraft:").unwrap_or(mate_spec.name);
+    // A mule never reaches this point: `Mule` inherits `AbstractHorse
+    // .canMateWith`, which answers `false`, so the mate search never pairs one.
+    let Some(offspring_kind) = breed_offspring_kind(spec.name, mate_spec.name) else {
+        return;
+    };
+    let Some(offspring) = entity_spec_by_name(offspring_kind) else {
+        return;
+    };
+    let hp = default_mob_hp(offspring.name);
     // `Animal.spawnChildFromBreeding` (`cfe.a(aqu,cfe,cfe)`): the offspring is
     // `setBaby(true)` — `AgeableMob.setAge(-24000)` with `DATA_BABY_ID` on —
     // both parents take the 6000-tick `setAge` cooldown (the
     // `live_animal_breed_cooldown_tick` pass applies it off the love->0 edge
     // plus the newborn it sees land beside them), entity event 18 (hearts)
     // fires on both parents, and `doMobLoot` gates `1 + nextInt(7)` xp.
-    let Some(baby) = insert_live_mob_entity(mob.etype, dim, (x, y, z, 0.0, 0.0), hp, None)
+    let Some(baby) = insert_live_mob_entity(offspring.id, dim, (x, y, z, 0.0, 0.0), hp, None)
     else {
         return;
     };
@@ -8708,25 +9445,62 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(baby.eid, MOB_BABY_START_AGE);
-    // `MushroomCow.getBreedOffspring`: same-variant parents flip to the
-    // opposite variant on a 1/1024 roll, otherwise the baby takes a random
-    // parent's `DATA_TYPE`.
-    if mob.etype == 70 {
-        let brown_a = is_mooshroom_brown(mob.eid);
-        let brown_b = is_mooshroom_brown(mate.eid);
-        let baby_brown = if brown_a == brown_b && world_rng::next_below(1024) == 0 {
-            !brown_a
-        } else if world_rng::next_below(2) == 0 {
-            brown_a
-        } else {
-            brown_b
-        };
+    // Every variant seam below writes the newborn's record *before* the tracker
+    // materializes its spawn packets — `insert_live_mob_entity` only appends to
+    // the mob list, and `SpawnDescriptor::packets` builds the `0x58` body from
+    // `mob_spawn_meta_packet` at track time — so the newborn's first
+    // `set_entity_data` already carries the bred colour/variant and no second
+    // broadcast is needed.
+    // `Sheep.getBreedOffspring` (`cga.b(aqu,bsl)`): `setColor(getOffspringColor(
+    // this, mate))` — the datapack dye mix, else one parent's colour.
+    if short == "sheep" {
+        let color =
+            sheep_breed_offspring_color(sheep_wool_color(mob.eid), sheep_wool_color(mate.eid));
+        w1_wool_colors()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(baby.eid, color);
+    }
+    // `MushroomCow.getBreedOffspring` (`cfr.c(aqu,bsl)`): `setVariant(
+    // getOffspringType(mate))` — same-variant parents flip on a 1/1024 roll,
+    // otherwise the baby takes one parent's `DATA_TYPE`.
+    if short == "mooshroom" {
+        let baby_brown = roll_mooshroom_offspring_brown(
+            is_mooshroom_brown(mob.eid),
+            is_mooshroom_brown(mate.eid),
+        );
         if baby_brown {
             mooshroom_brown()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(baby.eid);
         }
+    }
+    // `Horse.getBreedOffspring` (`chk.a(aqu,bsl)`): `nextInt(9)` picks the coat
+    // (below 4 the mother's, below 8 the mate's, else `Util.getRandom(
+    // Variant.values())`), then an independent `nextInt(5)` picks the markings
+    // (below 2 hers, below 4 his, else `Util.getRandom(Markings.values())`).
+    if short == "horse" && mate_kind == "horse" {
+        set_horse_variant(
+            baby.eid,
+            roll_horse_offspring(horse_variant_for(mob), horse_variant_for(mate)),
+        );
+    }
+    // `Llama.getBreedOffspring` (`chl.b(aqu,bsl)`): `setOffspringAttributes`,
+    // then `setStrength(1 + nextInt(max(strength_a, strength_b)))` with one
+    // more on `nextFloat() < 0.03F`, then `setVariant(first nextBoolean()
+    // parent)`.
+    if short == "llama" && mate_kind == "llama" {
+        let (strength, take_self) = roll_llama_offspring(
+            llama_strength_for(mob),
+            llama_strength_for(mate),
+        );
+        let variant = if take_self {
+            llama_variant_for(mob)
+        } else {
+            llama_variant_for(mate)
+        };
+        set_llama_genetics(baby.eid, strength, variant);
     }
     *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
@@ -10423,23 +11197,381 @@ fn nibble_at_dim(sections: &[[u8; 2048]], dim: DimId, x: i32, y: i32, z: i32) ->
 
 type SkyBlockPlanes = (Vec<[u8; 2048]>, Vec<[u8; 2048]>);
 
+/// `EntityType.getSpawnAABB(x, y, z)`: the box `BaseSpawner.serverTick` asks
+/// `ServerLevel.noCollision` about, built from the type's own width and height.
+/// `EntityType.spawnDimensionsScale` (`bsx.bS`) multiplies both; the pinned
+/// 1.21.1 jar registers no type that sets it — `EntityType.<clinit>` makes no
+/// `EntityType$Builder.spawnDimensionsScale` call — so the factor is 1.
+fn spawn_aabb(spec: &EntitySpec, pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let half = f64::from(spec.width) / 2.0;
+    (
+        [pos[0] - half, pos[1], pos[2] - half],
+        [pos[0] + half, pos[1] + f64::from(spec.height), pos[2] + half],
+    )
+}
+
+/// The collision box of one live mob, from its own registry row: the spawner
+/// counts and obstructs against the entity's real box, not a shared guess.
+/// A type id with no row cannot be in `mobs()` — both insert paths resolve the
+/// spec first — so the degenerate box is unreachable; it overlaps nothing.
+fn mob_bounds(mob: &Arc<Mob>) -> ([f64; 3], [f64; 3]) {
+    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (half, height) = match entity_spec_by_id(mob.etype) {
+        Some(spec) => (f64::from(spec.width) / 2.0, f64::from(spec.height)),
+        None => (0.0, 0.0),
+    };
+    ([mx - half, my, mz - half], [mx + half, my + height, mz + half])
+}
+
+/// `ServerLevel.noCollision(AABB)` on the spawner's own dimension. The
+/// dimension-aware collector answers only the boxes that overlap, so a non-empty
+/// answer is the collision.
+fn aabb_collides_blocks_dim(dim: DimId, min: [f64; 3], max: [f64; 3]) -> bool {
+    let mut boxes = Vec::new();
+    collect_block_collision_boxes_into_dim(dim, min, max, &mut boxes);
+    !boxes.is_empty()
+}
+
+/// `DimensionType.monsterSpawnLightTest()`'s `IntProvider`.
+#[derive(Clone, Copy, Debug)]
+enum SpawnLightTest {
+    Constant(i32),
+    Uniform { min: i32, max: i32 },
+}
+
+/// The two `dimension_type` facts `Monster.isDarkEnoughToSpawn` (`ckd.a`) reads
+/// from the level's own dimension type: the block-light limit and the light-level
+/// provider, taken from the pinned `dimension_type` document the dimension's
+/// generator is built from.
+#[derive(Clone, Copy, Debug)]
+struct MonsterLightRules {
+    block_limit: i32,
+    test: SpawnLightTest,
+}
+
+impl MonsterLightRules {
+    fn from_dimension_type(bytes: &[u8]) -> Option<Self> {
+        let dimension = jparse(bytes)?;
+        let level = |value: &J| match value {
+            J::Num(n) if (0.0..=15.0).contains(n) && n.fract() == 0.0 => Some(*n as i32),
+            _ => None,
+        };
+        let block_limit = level(dimension.get("monster_spawn_block_light_limit")?)?;
+        let provider = dimension.get("monster_spawn_light_level")?;
+        // `IntProvider.CODEC`'s two spellings: a bare constant, or a
+        // `minecraft:uniform` row with inclusive bounds.
+        let test = match provider.get("type") {
+            None => SpawnLightTest::Constant(level(provider)?),
+            Some(kind) if kind.str() == "minecraft:uniform" => SpawnLightTest::Uniform {
+                min: level(provider.get("min_inclusive")?)?,
+                max: level(provider.get("max_inclusive")?)?,
+            },
+            Some(_) => return None,
+        };
+        Some(Self { block_limit, test })
+    }
+
+    /// `IntProvider.sample` for the two providers vanilla's dimension types use:
+    /// `ConstantInt` consumes no randomness, `UniformInt` one inclusive bound.
+    fn sample(&self, random: &mut crate::generation_math::Lcg) -> i32 {
+        match self.test {
+            SpawnLightTest::Constant(level) => level,
+            SpawnLightTest::Uniform { min, max } if max <= min => min,
+            SpawnLightTest::Uniform { min, max } => min + random.next_bound(max - min + 1),
+        }
+    }
+}
+
+/// `dim`'s monster spawn-light rules, resolved once per dimension. The vanilla
+/// dimensions read their pinned `dimension_type` document; a datapack dimension
+/// reads `worldgen`'s registered row for it.
+///
+/// Structural debt: `crate::worldgen::DimensionSpec` stores
+/// `monster_spawn_light_level` as one flattened `i32`, so a datapack dimension
+/// declaring a `minecraft:uniform` provider loses its bounds here. The fix
+/// belongs in the spec (keep the provider) and is reported instead of being
+/// narrowed silently.
+const MAX_MONSTER_LIGHT_RULE_CACHE: usize = 64;
+
+fn monster_light_rules(dim: DimId) -> Option<MonsterLightRules> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, Option<MonsterLightRules>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = {
+        let table = cache.lock().unwrap_or_else(|e| e.into_inner());
+        table.get(&dim.raw()).copied()
+    };
+    if let Some(rules) = cached {
+        return rules;
+    }
+    let resolved = match dim.dimension_file() {
+        Some(file) => crate::structure_transform::pinned_data_bytes(&format!(
+            "datapacks/vanilla/data/minecraft/dimension_type/{file}.json"
+        ))
+        .and_then(|bytes| MonsterLightRules::from_dimension_type(&bytes)),
+        None => {
+            let spec = crate::worldgen::dimension_spec(dim);
+            if spec.is_some() {
+                eprintln!(
+                    "megu-server: spawner in datapack dimension {}: its dimension type's \
+                     monster_spawn_light_level is narrowed to a constant by the dimension \
+                     registry; a uniform provider's bounds are not carried",
+                    dim.dimension_id()
+                );
+            }
+            spec.map(|spec| MonsterLightRules {
+                block_limit: spec.monster_spawn_block_light_limit,
+                test: SpawnLightTest::Constant(spec.monster_spawn_light_level),
+            })
+        }
+    };
+    if resolved.is_none() {
+        eprintln!(
+            "megu-server: spawner in {}: no usable dimension type monster spawn-light rules, \
+             so Monster.isDarkEnoughToSpawn answers false there",
+            dim.dimension_id()
+        );
+    }
+    let mut table = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if table.len() < MAX_MONSTER_LIGHT_RULE_CACHE {
+        table.insert(dim.raw(), resolved);
+    }
+    resolved
+}
+
+/// The pinned world-facts document, parsed once so every row hands out a
+/// `&'static` answer. Absent in a stripped checkout: reported once, and the
+/// spawner then falls back to the type's category gate rather than pretending
+/// vanilla registers no placement.
+fn spawner_world_facts() -> Option<&'static J> {
+    static FACTS: OnceLock<Option<J>> = OnceLock::new();
+    FACTS
+        .get_or_init(|| {
+            let parsed = crate::structure_transform::pinned_data_bytes(
+                "assets/vanilla_world_facts_1211.json",
+            )
+            .and_then(|bytes| jparse(&bytes));
+            if parsed.is_none() {
+                eprintln!(
+                    "[spawner] assets/vanilla_world_facts_1211.json is absent; SpawnPlacements \
+                     spawn rules are unavailable and every spawner applies its type's category \
+                     gate. Regenerate with `python3 tools/vanilla_world_facts.py --write`."
+                );
+            }
+            parsed
+        })
+        .as_ref()
+}
+
+/// One `spawn_placements` row: the `SpawnPlacements.register` call the pinned
+/// jar makes for `entity`, with its `invokedynamic` bootstrap handle resolved to
+/// the predicate method (`tools/vanilla_world_facts.py`). `None` is exactly
+/// `SpawnPlacements.DATA_BY_TYPE.get(type) == null`, which is what makes
+/// `SpawnPlacements.checkSpawnRules` answer `true` for the type.
+const MAX_SPAWN_PLACEMENT_ROWS: usize = 512;
+
+fn spawn_placement_row(entity: &str) -> Option<&'static J> {
+    static INDEX: OnceLock<Option<HashMap<&'static str, &'static J>>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let rows = spawner_world_facts()?
+            .get("spawn_placements")?
+            .get("rows")?
+            .as_arr()?;
+        let mut index = HashMap::with_capacity(rows.len().min(MAX_SPAWN_PLACEMENT_ROWS));
+        for row in rows.iter().take(MAX_SPAWN_PLACEMENT_ROWS) {
+            // A row missing either half of the predicate would answer for a
+            // family it does not name, so the whole table fails closed.
+            row.get("predicate_owner")?;
+            row.get("predicate_method")?;
+            index.insert(row.get("entity").map(J::str)?, row);
+        }
+        Some(index)
+    });
+    index.as_ref()?.get(entity).copied()
+}
+
+/// The `MobSpawnType.SPAWNER` family a spawner's entity type is registered
+/// under. `spawner::tick` asks this once per candidate position; which family a
+/// type uses is data (`spawn_placement_row`), and the family's own algorithm is
+/// the bytecode port below.
+#[derive(Clone, Copy, Debug)]
+enum SpawnPlacementRule {
+    /// `Monster.checkMonsterSpawnRules` (`ckd.b`).
+    MonsterLight,
+    /// `Monster.checkAnyLightMonsterSpawnRules` (`ckd.c`) and
+    /// `MagmaCube.checkMagmaCubeSpawnRules` (`ckc.b`): the difficulty alone.
+    AnyLightMonster,
+    /// `Silverfish.checkSilverfishSpawnRules` (`ckk.b`).
+    Silverfish,
+    /// `Animal.checkAnimalSpawnRules` (`cfe.b`).
+    Animal,
+    /// No `SpawnPlacements.register` call for the type.
+    Unregistered,
+    /// A family this port has not ported yet: the registered `owner.method`.
+    Unported(&'static str, &'static str),
+}
+
+fn spawn_placement_rule(entity: &str) -> SpawnPlacementRule {
+    let Some(row) = spawn_placement_row(entity) else {
+        return SpawnPlacementRule::Unregistered;
+    };
+    let owner = row.get("predicate_owner").map_or("", J::str);
+    let method = row.get("predicate_method").map_or("", J::str);
+    match (owner, method) {
+        ("net.minecraft.world.entity.monster.Monster", "checkMonsterSpawnRules") => {
+            SpawnPlacementRule::MonsterLight
+        }
+        ("net.minecraft.world.entity.monster.Monster", "checkAnyLightMonsterSpawnRules") => {
+            SpawnPlacementRule::AnyLightMonster
+        }
+        ("net.minecraft.world.entity.monster.MagmaCube", "checkMagmaCubeSpawnRules") => {
+            SpawnPlacementRule::AnyLightMonster
+        }
+        ("net.minecraft.world.entity.monster.Silverfish", "checkSilverfishSpawnRules") => {
+            SpawnPlacementRule::Silverfish
+        }
+        ("net.minecraft.world.entity.animal.Animal", "checkAnimalSpawnRules") => {
+            SpawnPlacementRule::Animal
+        }
+        _ => SpawnPlacementRule::Unported(owner, method),
+    }
+}
+
+/// A `SpawnPlacements` family this port has not ported: named once, so the
+/// approximation is visible in the log instead of being folded silently into a
+/// neighbour that happens to answer the same way for most types.
+const MAX_SPAWNER_RULE_WARNINGS: usize = 256;
+
+fn warn_unported_spawn_rule(owner: &str, method: &str) {
+    static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    let fresh = {
+        let mut warned = WARNED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        warned.len() < MAX_SPAWNER_RULE_WARNINGS
+            && warned.insert((owner.to_owned(), method.to_owned()))
+    };
+    if fresh {
+        eprintln!(
+            "megu-server: spawner spawn rule {owner}.{method} is not ported; the spawner applies \
+             the type's category gate (and the darkness rule for a hostile type) until it lands"
+        );
+    }
+}
+
+/// One non-spectator player in the spawner's dimension. `BaseSpawner.isNearPlayer`
+/// ignores spectators, and `Silverfish.checkSilverfishSpawnRules`'s
+/// `getNearestPlayer(..., NO_CREATIVE_OR_SPECTATOR)` also ignores creative.
+#[derive(Clone, Copy)]
+struct SpawnerPlayer {
+    pos: [f64; 3],
+    creative: bool,
+}
+
+/// `BaseSpawner.serverTick`'s world half for one dimension: the spawner's own
+/// level's players, its own light, its own block collisions and its own mobs.
 struct SpawnerRuntimeWorld<'a> {
     clients_snap: &'a [Arc<Client>],
-    players: Vec<[f64; 3]>,
+    dim: DimId,
+    players: &'a [SpawnerPlayer],
     gen_sources: Option<GenSources>,
     light_cache: HashMap<(i32, i32), SkyBlockPlanes>,
+    light_rules: Option<MonsterLightRules>,
     sky_darken: i32,
     effect_origins: Vec<BlockPos>,
 }
 impl SpawnerRuntimeWorld<'_> {
-    fn spider_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-        (
-            [pos[0] - 0.35, pos[1], pos[2] - 0.35],
-            [pos[0] + 0.35, pos[1] + 0.5, pos[2] + 0.35],
-        )
+    /// `ServerLevel.getBrightness(LightLayer.BLOCK/SKY, pos)` in this dimension.
+    /// A dimension without skylight has no sky layer at all (`the_nether.json`
+    /// and `the_end.json` declare `"has_skylight": false`), so the sky half is 0
+    /// there and only the block half can reach a light comparison.
+    fn light_at(&mut self, x: i32, y: i32, z: i32) -> (i32, i32) {
+        let dim = self.dim;
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let gen = self.gen_sources.get_or_insert_with(|| {
+            let mut merged: GenSources = HashMap::new();
+            for c in self.clients_snap {
+                if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                    continue;
+                }
+                let g = c.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+                for (&k, v) in g.iter() {
+                    merged.entry(k).or_insert_with(|| v.clone());
+                }
+            }
+            merged
+        });
+        let (bl_secs, sl_secs) = self.light_cache.entry((cx, cz)).or_insert_with(|| {
+            (
+                block_light_sections_dim(dim, cx, cz, gen),
+                sky_light_sections_dim(dim, cx, cz),
+            )
+        });
+        let block = nibble_at_dim(bl_secs, dim, x, y, z);
+        let sky = if dim.has_skylight() {
+            nibble_at_dim(sl_secs, dim, x, y, z)
+        } else {
+            0
+        };
+        (block, sky)
+    }
+
+    /// `Monster.isDarkEnoughToSpawn` (`ckd.a`): the skylight roll, then the
+    /// dimension's block-light limit when that limit is not 15, then
+    /// `getMaxLocalRawBrightness` against the dimension's light-level sample.
+    fn dark_enough_to_spawn(
+        &mut self,
+        block: i32,
+        sky: i32,
+        random: &mut crate::generation_math::Lcg,
+    ) -> bool {
+        let Some(rules) = self.light_rules else {
+            return false;
+        };
+        if sky > random.next_bound(32) {
+            return false;
+        }
+        if rules.block_limit < 15 && block > rules.block_limit {
+            return false;
+        }
+        // `ServerLevel.isThundering()` replaces the ramped sky darkening with 10.
+        let darken = if THUNDERING.load(Ordering::Relaxed) > 0 {
+            10
+        } else {
+            self.sky_darken
+        };
+        block.max(sky - darken) <= rules.sample(random)
+    }
+
+    /// `BlockState.is(TagKey)` for one position of this dimension.
+    fn block_in_tag(&self, x: i32, y: i32, z: i32, tag: &str) -> bool {
+        let Some(reg) = breg() else {
+            return false;
+        };
+        reg.in_tag(block_at_cached_dim(self.dim, x, y, z), tag)
+    }
+
+    /// `EntityGetter.getNearestPlayer(x, y, z, distance, NO_CREATIVE_OR_SPECTATOR)`:
+    /// one such player strictly inside `distance` of the block centre.
+    fn player_within(&self, bx: i32, by: i32, bz: i32, distance: f64) -> bool {
+        let centre = [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5];
+        let limit = distance * distance;
+        self.players.iter().any(|p| {
+            !p.creative
+                && (p.pos[0] - centre[0]).powi(2)
+                    + (p.pos[1] - centre[1]).powi(2)
+                    + (p.pos[2] - centre[2]).powi(2)
+                    < limit
+        })
     }
 }
 impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
+    fn resolve(&mut self, entity_id: &str) -> Option<crate::spawner::EntityRef> {
+        // `EntityType.by(SpawnData.entity)` reads the registry's `id` field, so a
+        // well-formed id nothing registered resolves to no type and the spawner
+        // stays inert with its delay re-armed.
+        entity_spec_by_name(entity_id).map(|spec| crate::spawner::EntityRef::new(spec.id))
+    }
     fn active(&mut self, origin: BlockPos, range: i32) -> bool {
         if range < 0 {
             return false;
@@ -10450,67 +11582,92 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
         let oy = origin.1 as f64 + 0.5;
         let oz = origin.2 as f64 + 0.5;
         self.players.iter().any(|p| {
-            let (dx, dy, dz) = (p[0] - ox, p[1] - oy, p[2] - oz);
+            let (dx, dy, dz) = (p.pos[0] - ox, p.pos[1] - oy, p.pos[2] - oz);
             dx * dx + dy * dy + dz * dz <= r2
         })
     }
-    fn no_collision(&mut self, pos: [f64; 3]) -> bool {
-        let (min, max) = Self::spider_aabb(pos);
-        !aabb_collides_blocks(min, max)
+    fn no_collision(&mut self, entity: crate::spawner::EntityRef, pos: [f64; 3]) -> bool {
+        // `resolve` answered this type, so the row exists; a miss would otherwise
+        // be a spawn box of no known size, which is reported as a collision.
+        let Some(spec) = entity_spec_by_id(entity.id()) else {
+            return false;
+        };
+        let (min, max) = spawn_aabb(spec, pos);
+        !aabb_collides_blocks_dim(self.dim, min, max)
     }
     fn rules(
         &mut self,
+        entity: crate::spawner::EntityRef,
         pos: [f64; 3],
         custom: Option<crate::spawner::LightRules>,
         random: &mut crate::generation_math::Lcg,
     ) -> bool {
-        if custom.is_none() && DIFFICULTY.load(Ordering::Relaxed) == 0 {
+        let Some(spec) = entity_spec_by_id(entity.id()) else {
             return false;
-        }
-        let bx = pos[0].floor() as i32;
-        let by = pos[1].floor() as i32;
-        let bz = pos[2].floor() as i32;
-        let cx = bx.div_euclid(16);
-        let cz = bz.div_euclid(16);
-        let gen = self.gen_sources.get_or_insert_with(|| {
-            let mut merged: GenSources = HashMap::new();
-            for c in self.clients_snap {
-                let g = c.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
-                if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != DimId::Overworld {
-                    continue;
-                }
-                for (&k, v) in g.iter() {
-                    merged.entry(k).or_insert_with(|| v.clone());
-                }
-            }
-            merged
-        });
-        let (bl_secs, sl_secs) = self.light_cache.entry((cx, cz)).or_insert_with(|| {
-            (
-                block_light_sections(cx, cz, gen),
-                sky_light_sections_world(cx, cz),
-            )
-        });
-        let bl = nibble_at(bl_secs, bx, by, bz);
-        let sl = nibble_at(sl_secs, bx, by, bz);
-        if let Some(c) = custom {
-            return (c.block[0]..=c.block[1]).contains(&bl) && (c.sky[0]..=c.sky[1]).contains(&sl);
-        }
-        if sl > random.next_bound(32) {
-            return false;
-        }
-        if bl > 0 {
-            return false;
-        }
-        let darken = if THUNDERING.load(Ordering::Relaxed) > 0 {
-            10
-        } else {
-            self.sky_darken
         };
-        bl.max(sl - darken) <= random.next_bound(8)
+        let (block, sky) = self.light_at(
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        );
+        let peaceful = DIFFICULTY.load(Ordering::Relaxed) == 0;
+        // `MobCategory.isFriendly` (`btq.d`) is false for the monster category only.
+        let hostile = entity_category_1211(spec.id) == EntityMobCategory::Monster;
+        if let Some(c) = custom {
+            // `serverTick` skips a hostile type on Peaceful before running
+            // `SpawnData$CustomSpawnRules.isValidPosition`, which is the block and
+            // sky light interval test alone.
+            if hostile && peaceful {
+                return false;
+            }
+            return (c.block[0]..=c.block[1]).contains(&block)
+                && (c.sky[0]..=c.sky[1]).contains(&sky);
+        }
+        match spawn_placement_rule(spec.name) {
+            // `Monster.checkMonsterSpawnRules` needs `MobSpawnType.SPAWNER` to be
+            // light-sensitive (`MobSpawnType.ignoresLightRequirements` names only
+            // TRIAL_SPAWNER), and `Mob.checkMobSpawnRules` answers true for SPAWNER
+            // without reading the block below.
+            SpawnPlacementRule::MonsterLight => {
+                !peaceful && self.dark_enough_to_spawn(block, sky, random)
+            }
+            SpawnPlacementRule::AnyLightMonster => !peaceful,
+            SpawnPlacementRule::Silverfish => {
+                !peaceful && !self.player_within(
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                    5.0,
+                )
+            }
+            // `Animal.isBrightEnoughToSpawn` is `getRawBrightness(pos, 0) > 8`, and
+            // the block below must be in `#minecraft:animals_spawnable_on`.
+            SpawnPlacementRule::Animal => {
+                let (bx, by, bz) = (
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                );
+                block.max(sky) > 8
+                    && self.block_in_tag(bx, by - 1, bz, "minecraft:animals_spawnable_on")
+            }
+            SpawnPlacementRule::Unregistered => true,
+            SpawnPlacementRule::Unported(owner, method) => {
+                warn_unported_spawn_rule(owner, method);
+                !hostile || (!peaceful && self.dark_enough_to_spawn(block, sky, random))
+            }
+        }
     }
-    fn nearby(&mut self, origin: BlockPos, range: i32) -> usize {
-        let cave_spider = name_to_etype("cave_spider").expect("entity registry has cave_spider");
+    fn nearby(
+        &mut self,
+        entity: crate::spawner::EntityRef,
+        origin: BlockPos,
+        range: i32,
+    ) -> usize {
+        // `EntityTypeTest.forExactClass` over `getEntities(...)`: the same type, in
+        // this dimension, with its own box, under `EntitySelector.NO_SPECTATORS`.
+        let dim = self.dim;
+        let etype = entity.id();
         let box_min = [
             (origin.0 - range) as f64,
             (origin.1 - range) as f64,
@@ -10526,25 +11683,25 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|m| {
-                m.dim == DimId::Overworld
-                    && m.etype == cave_spider
+                m.dim == dim
+                    && m.etype == etype
                     && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             })
-            .filter(|m| {
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                aabb_overlaps(Self::spider_aabb([mx, my, mz]), (box_min, box_max))
-            })
+            .filter(|m| aabb_overlaps(mob_bounds(m), (box_min, box_max)))
             .count()
     }
-    fn unobstructed(&mut self, pos: [f64; 3]) -> bool {
-        let bb = Self::spider_aabb(pos);
-        let cave_spider = name_to_etype("cave_spider").expect("entity registry has cave_spider");
+    fn unobstructed(&mut self, entity: crate::spawner::EntityRef, pos: [f64; 3]) -> bool {
+        let Some(spec) = entity_spec_by_id(entity.id()) else {
+            return false;
+        };
+        let bb = spawn_aabb(spec, pos);
+        let dim = self.dim;
         if self.players.iter().any(|p| {
             aabb_overlaps(
                 bb,
                 (
-                    [p[0] - 0.3, p[1], p[2] - 0.3],
-                    [p[0] + 0.3, p[1] + 1.8, p[2] + 0.3],
+                    [p.pos[0] - 0.3, p.pos[1], p.pos[2] - 0.3],
+                    [p.pos[0] + 0.3, p.pos[1] + 1.8, p.pos[2] + 0.3],
                 ),
             )
         }) {
@@ -10555,17 +11712,9 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|m| {
-                m.dim == DimId::Overworld && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                m.dim == dim && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             })
-            .any(|m| {
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let mb = if m.etype == cave_spider {
-                    Self::spider_aabb([mx, my, mz])
-                } else {
-                    ([mx - 0.45, my, mz - 0.45], [mx + 0.45, my + 1.8, mz + 0.45])
-                };
-                aabb_overlaps(bb, mb)
-            })
+            .any(|m| aabb_overlaps(bb, mob_bounds(m)))
         {
             return false;
         }
@@ -10574,6 +11723,7 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .iter()
+            .filter(|c| c.dim() == dim)
             .filter_map(|c| c.pos().ok())
             .any(|cp| {
                 aabb_overlaps(
@@ -10585,23 +11735,34 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
                 )
             })
     }
-    fn insert(&mut self, pos: [f64; 3], yaw: f32) -> bool {
+    fn insert(
+        &mut self,
+        entity: crate::spawner::EntityRef,
+        pos: [f64; 3],
+        yaw: f32,
+    ) -> bool {
+        let Some(spec) = entity_spec_by_id(entity.id()) else {
+            return false;
+        };
         let mut uuid = [0; 16];
         assert!(os_fill_random(&mut uuid), "entity UUID entropy");
         uuid[6] = (uuid[6] & 15) | 64;
         uuid[8] = (uuid[8] & 63) | 128;
-        let cave_spider = name_to_etype("cave_spider").expect("entity registry has cave_spider");
         let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
         if ms.len() >= MOB_CAP {
             return false;
         }
         ms.push(Arc::new(Mob {
-            dim: DimId::Overworld,
+            dim: self.dim,
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             uuid,
-            etype: cave_spider,
+            etype: entity.id(),
             pos: Mutex::new((pos[0], pos[1], pos[2], yaw, 0.0)),
-            hp: Mutex::new(12.0),
+            // `serverTick` runs `Mob.finalizeSpawn(..., MobSpawnType.SPAWNER, null)`
+            // for a `SpawnData.entity` carrying only its `id`; the mob's hit points
+            // come from the type's registered attributes, and the `finalizeSpawn`
+            // variant rolls (`roll_mob_meta`) re-derive on its next synched-data read.
+            hp: Mutex::new(spec.max_health),
             last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
@@ -10619,18 +11780,19 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
 }
 fn spawner_tick() {
     let clients_snap = client_snapshot();
-    let players: Vec<[f64; 3]> = clients_snap
-        .iter()
-        .filter(|c| {
-            !c.is_spectator()
-                && *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld
-        })
-        .map(|c| {
-            let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            [p.0, p.1, p.2]
-        })
-        .collect();
-    let mut spawners_snap: Vec<(BlockPos, crate::nbt::Tag)> = {
+    // `BaseSpawner.isNearPlayer` counts the spawner's own level's players, so the
+    // guard is per dimension: an Overworld player never activates a Nether spawner.
+    let mut players_by_dim: HashMap<DimId, Vec<SpawnerPlayer>> = HashMap::new();
+    for c in clients_snap.iter().filter(|c| !c.is_spectator()) {
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        players_by_dim.entry(dim).or_default().push(SpawnerPlayer {
+            pos: [p.0, p.1, p.2],
+            creative: gm == 1,
+        });
+    }
+    let mut spawners_snap: Vec<(DimId, BlockPos, crate::nbt::Tag)> = {
         let region = region_guard();
         let gen = generated_content()
             .lock()
@@ -10638,9 +11800,10 @@ fn spawner_tick() {
         gen.spawners
             .iter()
             .filter(|((spawner_dim, pos), tag)| {
-                if *spawner_dim != DimId::Overworld {
+                // A dimension with no player has no spawner that can be active.
+                let Some(players) = players_by_dim.get(spawner_dim) else {
                     return false;
-                }
+                };
                 if !region.is_hot(pos.0, pos.2) {
                     return false;
                 }
@@ -10659,41 +11822,60 @@ fn spawner_tick() {
                 };
                 let range_sq = f64::from(range.max(0)).powi(2);
                 players.iter().any(|p| {
-                    (p[0] - (pos.0 as f64 + 0.5)).powi(2)
-                        + (p[1] - (pos.1 as f64 + 0.5)).powi(2)
-                        + (p[2] - (pos.2 as f64 + 0.5)).powi(2)
+                    (p.pos[0] - (pos.0 as f64 + 0.5)).powi(2)
+                        + (p.pos[1] - (pos.1 as f64 + 0.5)).powi(2)
+                        + (p.pos[2] - (pos.2 as f64 + 0.5)).powi(2)
                         <= range_sq
                 })
             })
-            .map(|((_, pos), tag)| (*pos, tag.clone()))
+            .map(|((dim, pos), tag)| (*dim, *pos, tag.clone()))
             .collect()
     };
     if spawners_snap.is_empty() {
         return;
     }
-    let mut world_view = SpawnerRuntimeWorld {
-        clients_snap: &clients_snap,
-        players,
-        gen_sources: None,
-        light_cache: HashMap::new(),
-        sky_darken: current_sky_darken(),
-        effect_origins: Vec::new(),
-    };
     let mut rng = crate::generation_math::Lcg::new(crate::world_rng::next_u64());
-    for (origin, tag) in &mut spawners_snap {
-        let _ = crate::spawner::tick(tag, *origin, &mut world_view, &mut rng);
+    let sky_darken = current_sky_darken();
+    let mut effect_origins: Vec<(DimId, BlockPos)> = Vec::new();
+    {
+        let mut dims: Vec<DimId> = DimId::ALL
+            .into_iter()
+            .chain(players_by_dim.keys().copied())
+            .filter(|dim| spawners_snap.iter().any(|(d, ..)| *d == *dim))
+            .collect();
+        dims.sort_by_key(|d| d.raw());
+        dims.dedup();
+        for dim in dims {
+            let mut world_view = SpawnerRuntimeWorld {
+                clients_snap: &clients_snap,
+                dim,
+                players: players_by_dim.get(&dim).map_or(&[][..], |p| p.as_slice()),
+                gen_sources: None,
+                light_cache: HashMap::new(),
+                light_rules: monster_light_rules(dim),
+                sky_darken,
+                effect_origins: Vec::new(),
+            };
+            for (spawner_dim, origin, tag) in spawners_snap.iter_mut() {
+                if *spawner_dim != dim {
+                    continue;
+                }
+                let _ = crate::spawner::tick(tag, *origin, &mut world_view, &mut rng);
+            }
+            effect_origins.extend(world_view.effect_origins.drain(..).map(|o| (dim, o)));
+        }
     }
     with_save_guard(|| {
         let mut gen = generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (origin, tag) in spawners_snap {
-            if let Some(slot) = gen.spawners.get_mut(&(DimId::Overworld, origin)) {
+        for (dim, origin, tag) in spawners_snap {
+            if let Some(slot) = gen.spawners.get_mut(&(dim, origin)) {
                 *slot = tag;
             }
         }
     });
-    for origin in world_view.effect_origins {
+    for (dim, origin) in effect_origins {
         let mut p = Vec::new();
         p.extend_from_slice(&2004i32.to_be_bytes());
         write_pos(&mut p, origin.0, origin.1, origin.2);
@@ -10703,7 +11885,7 @@ fn spawner_tick() {
         let oy = origin.1 as f64 + 0.5;
         let oz = origin.2 as f64 + 0.5;
         for c in &clients_snap {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != DimId::Overworld {
+            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
                 continue;
             }
             let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -32542,31 +33724,36 @@ mod mineshaft_runtime_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::new(client));
 
-        // Direct spawner::tick accepts the general 1.21.1 monster mobs and
-        // still refuses an entity id outside them without panicking.
+        // Direct spawner::tick accepts the general 1.21.1 monster mobs (the
+        // `SpawnData.entity.id` resolves, so the cycle reaches the insert stage)
+        // and still refuses a malformed id without panicking.
         struct DummySpawnerWorld;
         impl spawner::World for DummySpawnerWorld {
+            fn resolve(&mut self, _: &str) -> Option<spawner::EntityRef> {
+                Some(spawner::EntityRef::new(0))
+            }
             fn active(&mut self, _: BlockPos, _: i32) -> bool {
                 true
             }
-            fn no_collision(&mut self, _: [f64; 3]) -> bool {
+            fn no_collision(&mut self, _: spawner::EntityRef, _: [f64; 3]) -> bool {
                 true
             }
             fn rules(
                 &mut self,
+                _: spawner::EntityRef,
                 _: [f64; 3],
                 _: Option<spawner::LightRules>,
                 _: &mut generation_math::Lcg,
             ) -> bool {
                 true
             }
-            fn nearby(&mut self, _: BlockPos, _: i32) -> usize {
+            fn nearby(&mut self, _: spawner::EntityRef, _: BlockPos, _: i32) -> usize {
                 0
             }
-            fn unobstructed(&mut self, _: [f64; 3]) -> bool {
+            fn unobstructed(&mut self, _: spawner::EntityRef, _: [f64; 3]) -> bool {
                 true
             }
-            fn insert(&mut self, _: [f64; 3], _: f32) -> bool {
+            fn insert(&mut self, _: spawner::EntityRef, _: [f64; 3], _: f32) -> bool {
                 true
             }
             fn effects(&mut self, _: BlockPos, _: [f64; 3]) {}
@@ -32671,7 +33858,15 @@ mod mineshaft_runtime_tests {
                 }
             }
         }
+        // The two materialized Overworld spawners name a blaze and a silverfish.
+        // Both are hostile, so a Peaceful level skips them before any light or mob
+        // count: the spawners stay inert here and the count below is the structure
+        // entities alone. The positive spawn path is pinned by
+        // `spawner_spawns_the_type_its_spawn_data_names` and its siblings.
+        let difficulty = DIFFICULTY.load(Ordering::Relaxed);
+        DIFFICULTY.store(0, Ordering::Relaxed);
         spawner_tick();
+        DIFFICULTY.store(difficulty, Ordering::Relaxed);
 
         // Verify all 15 living structure entities materialized with expected etype, pos, and HP.
         let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
@@ -32725,6 +33920,312 @@ mod mineshaft_runtime_tests {
         assert_eq!(
             mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
             MOB_CAP
+        );
+    }
+
+    /// A spawner in the shape worldgen writes, with `Delay` armed for one tick and,
+    /// optionally, the fixed `SpawnData.entity.Pos` an edited spawner carries.
+    fn armed_spawner(entity_id: &str, fixed: Option<[f64; 3]>) -> crate::nbt::Tag {
+        let mut tag = generated_content::spawner_nbt_for((0, 0, 0), entity_id);
+        if let crate::nbt::Tag::Compound(fields) = &mut tag {
+            fields.insert(
+                crate::nbt::NbtString::text("Delay"),
+                crate::nbt::Tag::Short(0),
+            );
+            if let Some(pos) = fixed {
+                if let Some(crate::nbt::Tag::Compound(data)) =
+                    fields.get_mut(&crate::nbt::NbtString::text("SpawnData"))
+                {
+                    if let Some(crate::nbt::Tag::Compound(entity)) =
+                        data.get_mut(&crate::nbt::NbtString::text("entity"))
+                    {
+                        entity.insert(
+                            crate::nbt::NbtString::text("Pos"),
+                            crate::nbt::Tag::List(
+                                6,
+                                pos.map(|v| crate::nbt::Tag::Double(v.to_bits())).to_vec(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        tag
+    }
+
+    /// A sealed 3x3x2 chamber whose cells are `x, z in 1..=3` and `y in 40..=41`.
+    /// The dungeon, mineshaft and stronghold spawners all rely on the darkness
+    /// check, and in a world whose columns are otherwise open to the sky a spawner
+    /// is only dark inside a closed room: walls, floor and ceiling, so no skylight
+    /// can spill in sideways either. The interior is 3 wide and 3 deep because a
+    /// spider is 1.4 by 1.4.
+    fn seal_chamber(stone: u32) {
+        for x in 0..=4 {
+            for z in 0..=4 {
+                set_block(x, 39, z, stone);
+                set_block(x, 42, z, stone);
+            }
+        }
+        for y in 40..=41 {
+            for k in 0..=4 {
+                set_block(0, y, k, stone);
+                set_block(4, y, k, stone);
+                set_block(k, y, 0, stone);
+                set_block(k, y, 4, stone);
+            }
+        }
+    }
+
+    /// The chamber's middle cell: a fixed spawn position inside the sealed room.
+    const SPAWNER_CELL: (i32, i32, i32) = (0, 40, 0);
+    const CHAMBER_SPAWN: [f64; 3] = [2.5, 40.0, 2.5];
+
+    /// Six neighbours inside the spawner's `SpawnRange`, all outside the chamber so
+    /// no candidate position shares their boxes.
+    const NEIGHBOUR_CELLS: [[f64; 3]; 6] = [
+        [-3.5, 40.0, -3.5],
+        [-1.5, 40.0, -3.5],
+        [-3.5, 40.0, 3.5],
+        [-1.5, 40.0, 3.5],
+        [-3.5, 40.0, 0.5],
+        [-1.5, 40.0, 0.5],
+    ];
+
+    /// Replace the live spawner set with one armed spawner and tick the real
+    /// runtime (`spawner_tick`, not `spawner::tick` against a stub world).
+    fn tick_one_spawner(dim: DimId, origin: (i32, i32, i32), tag: crate::nbt::Tag) {
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut gen = generated_content()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            gen.spawners.clear();
+            gen.spawners.insert((dim, origin), tag);
+        }
+        spawner_tick();
+    }
+
+    /// The type `SpawnData.entity.id` names is the type that spawns, carrying its
+    /// own hit points, and `nearby` counts that same type.
+    ///
+    /// Worldgen writes the exact vanilla id per structure — `skeleton`/`zombie`/
+    /// `spider` for a dungeon, `cave_spider` for a mineshaft, `silverfish` for a
+    /// stronghold portal room, `blaze` for a fortress, `magma_cube` for a bastion.
+    /// A runtime that hardcoded one of them (`cave_spider`, hp 12) answered every
+    /// dungeon and stronghold spawner with the wrong entity, which is the defect
+    /// this test pins.
+    #[test]
+    fn spawner_spawns_the_type_its_spawn_data_names() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        let _snap = RuntimeSnapshot::take();
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        WORLD_TIME.store(6000, Ordering::Relaxed);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((0, 0));
+        refresh_hot();
+
+        let spawner_state = name_to_state("spawner").unwrap();
+        seal_chamber(name_to_state("stone").unwrap());
+        // The spawner block itself sits outside the chamber: it is a full block and
+        // would collide with the fixed spawn position inside it.
+        set_block(-1, 40, 3, spawner_state);
+        let (client, _receiver) = effect_tests::client_pair();
+        // Eight blocks from the fixed position: `Silverfish.checkSilverfishSpawnRules`
+        // needs no player within five, and every rule needs one within
+        // `RequiredPlayerRange`.
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 40.0, 2.5, 0.0, 0.0, true);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(client));
+
+        // Dungeon (25% skeleton, 50% zombie, 25% spider) and stronghold (silverfish)
+        // inner spawners, one at a time so each answer is unambiguous. The hit points
+        // are the types' registered maxima from `EntityType`/`DefaultAttributes`.
+        for (id, hp) in [
+            ("minecraft:zombie", 20.0f32),
+            ("minecraft:skeleton", 20.0),
+            ("minecraft:spider", 16.0),
+            ("minecraft:silverfish", 8.0),
+        ] {
+            tick_one_spawner(
+                DimId::Overworld,
+                SPAWNER_CELL,
+                armed_spawner(id, Some(CHAMBER_SPAWN)),
+            );
+            let etype = name_to_etype(id).unwrap();
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(ms.len(), 1, "{id}: one fixed position, one spawn");
+            assert_eq!(ms[0].etype, etype, "{id} spawns the type its NBT names");
+            assert_eq!(ms[0].dim, DimId::Overworld, "{id} stays in its dimension");
+            assert_eq!(
+                *ms[0].hp.lock().unwrap_or_else(|e| e.into_inner()),
+                hp,
+                "{id} takes its own registered hit points"
+            );
+        }
+
+        // `nearby` uses `EntityTypeTest.forExactClass` for the spawner's own type:
+        // six zombies cap a zombie spawner, six cave spiders do not.
+        let cave_spider = name_to_etype("cave_spider").unwrap();
+        let zombie = name_to_etype("zombie").unwrap();
+        for (other, capped) in [(zombie, true), (cave_spider, false)] {
+            {
+                let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                ms.clear();
+                for at in NEIGHBOUR_CELLS {
+                    ms.push(new_live_mob(
+                        other,
+                        DimId::Overworld,
+                        (at[0], at[1], at[2], 0.0, 0.0),
+                        20.0,
+                        None,
+                    ));
+                }
+            }
+            {
+                let mut gen = generated_content()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gen.spawners.clear();
+                gen.spawners.insert(
+                    (DimId::Overworld, SPAWNER_CELL),
+                    armed_spawner("minecraft:zombie", Some(CHAMBER_SPAWN)),
+                );
+            }
+            spawner_tick();
+            let zombies = mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|m| m.etype == zombie)
+                .count();
+            let expected_zombies = if capped { NEIGHBOUR_CELLS.len() } else { 1 };
+            assert_eq!(
+                zombies,
+                expected_zombies,
+                "six nearby {} {} a zombie spawner",
+                if capped { "zombies" } else { "cave spiders" },
+                if capped { "cap" } else { "do not cap" }
+            );
+        }
+    }
+
+    /// A Nether Fortress blaze spawner and a Bastion magma cube spawner are Nether
+    /// spawners: the runtime skipped every non-Overworld spawner outright, so no
+    /// fortress or bastion spawner ever ticked.
+    ///
+    /// The Nether's `dimension_type` carries `monster_spawn_block_light_limit: 15`
+    /// and a constant `monster_spawn_light_level: 7` and has no skylight, so
+    /// `Monster.isDarkEnoughToSpawn` reduces to `blockLight <= 7` there — and
+    /// neither type even reads it: `Monster.checkAnyLightMonsterSpawnRules` and
+    /// `MagmaCube.checkMagmaCubeSpawnRules` answer the difficulty alone.
+    #[test]
+    fn nether_spawners_tick_and_spawn_in_the_nether() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        let _snap = RuntimeSnapshot::take();
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        WORLD_TIME.store(6000, Ordering::Relaxed);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((0, 0));
+        refresh_hot();
+
+        let (client, _receiver) = effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(client));
+        set_block_dim(DimId::Nether, 0, 40, 0, name_to_state("spawner").unwrap());
+
+        // Nether Fortress (`minecraft:blaze`) then Bastion Remnant
+        // (`minecraft:magma_cube`), both at a fixed position in the same level.
+        for (id, hp) in [
+            ("minecraft:blaze", Some(20.0f32)),
+            ("minecraft:magma_cube", None),
+        ] {
+            tick_one_spawner(
+                DimId::Nether,
+                SPAWNER_CELL,
+                armed_spawner(id, Some([2.5, 40.0, 0.5])),
+            );
+            let etype = name_to_etype(id).unwrap();
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(ms.len(), 1, "{id}: a Nether player activates the spawner");
+            assert_eq!(ms[0].etype, etype, "{id} spawns its own type");
+            assert_eq!(ms[0].dim, DimId::Nether, "{id} spawns in the Nether");
+            let alive = *ms[0].hp.lock().unwrap_or_else(|e| e.into_inner());
+            match hp {
+                Some(hp) => assert_eq!(alive, hp, "{id} takes its registered hit points"),
+                // A magma cube's hit points follow its `finalizeSpawn` size roll,
+                // which this path does not roll yet; what must hold is that the cube
+                // arrives alive with its own type's maxima rather than a neighbour's.
+                None => assert!(alive > 0.0, "{id} spawns alive"),
+            }
+        }
+    }
+
+    /// An id no registry holds keeps the spawner inert: `EntityType.by` answers
+    /// empty, so `serverTick` re-arms the delay and returns before drawing a
+    /// position. A modded spawner must round-trip without panicking and without
+    /// inserting anything.
+    #[test]
+    fn unregistered_spawner_entity_stays_inert() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        let _snap = RuntimeSnapshot::take();
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((0, 0));
+        refresh_hot();
+
+        let (client, _receiver) = effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(client));
+
+        tick_one_spawner(
+            DimId::Overworld,
+            SPAWNER_CELL,
+            armed_spawner("mymod:shadow_knight", None),
+        );
+        assert!(
+            mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "an unregistered entity id inserts nothing"
+        );
+        let delay = generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spawners[&(DimId::Overworld, SPAWNER_CELL)]
+            .get("Delay")
+            .and_then(|t| match t {
+                crate::nbt::Tag::Short(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            (200..=800).contains(&delay),
+            "the spawner re-arms instead of spinning: Delay={delay}"
         );
     }
 

@@ -34,7 +34,7 @@ MUTATIONS = {
     "pre-login frame cap before allocation": [
         # Widen the pre-play caller's ceiling: the bound is still applied, but
         # to a value that is not vanilla's 64 KiB.
-        (PLAY, "read_login_frame_cap(s, deadline, compression, 64 * 1024)",
+        (PLAY, "read_login_frame_cap(s, deadline, compression, connection_limits::MAX_PRELOGIN_FRAME_BYTES)",
                "read_login_frame_cap(s, deadline, compression, 64 * 1024 * 1024)"),
         # Drop the bound itself and keep the allocation: the shape the rule
         # exists for. `d03d69a2d` moved the ceiling to a parameter, so the

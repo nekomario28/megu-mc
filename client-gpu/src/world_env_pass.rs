@@ -632,7 +632,7 @@ pub struct CelestialWeatherFrame {
 impl Default for CelestialWeatherFrame {
     fn default() -> Self {
         Self {
-            camera: Camera::default(),
+            camera: Camera::default().with_vanilla_clip_planes(),
             aspect: 16.0 / 9.0,
             world_time_ticks: 6_000,
             moon_phase: 0,
@@ -1121,6 +1121,20 @@ fn celestial_quad_corners(
     ]
 }
 
+/// Radius of the plane [`write_celestial_billboards`] places the sun and moon
+/// on.
+///
+/// `camera_far` is the *clip* far plane the renderer stages on
+/// `CelestialWeatherFrame::camera` (`Camera::with_vanilla_clip_planes`, i.e.
+/// `renderDistance * 16 * 4` — 768 blocks at vanilla RD 12) and never the fog
+/// render distance from `Camera::live_render_distance_blocks` (192 blocks at
+/// RD 12), which belongs to the sky/fog resolver alone. Only the plane's
+/// distance changes with the radius: the half extents are scaled with it, so
+/// the sun keeps vanilla's `2·atan(30/100) = 33.4°` span at any radius. The
+/// `min(384)` ceiling keeps the plane inside the smallest clip range, and the
+/// plane is never moved closer than that: this pass depth-tests after terrain,
+/// where a nearer plane would let hills occlude the sun (vanilla's sky phase
+/// draws with depth writes off).
 fn sky_distance(camera_far: f32) -> f32 {
     if camera_far.is_finite() && camera_far > 1.0 {
         (camera_far * 0.60).min(384.0)

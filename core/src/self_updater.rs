@@ -10,9 +10,13 @@
 //!   prereleases opt-in; [`parse_release_list`] reads the GitHub Releases
 //!   API response with [`crate::json`]; [`select_update`] maps a
 //!   [`TargetPlatform`] + [`UpdateComponent`] onto the exact artifact names
-//!   `tools/release_bundle.py` and `.github/workflows/release.yml` publish
-//!   (`megu-<tag>-<target>.tar.gz`, `megu-installer-<target>[.exe]`,
-//!   `SHA256SUMS-all.txt`); [`is_trusted_download_url`] fail-closes every
+//!   `tools/release_bundle.py` and `.github/workflows/release.yml` publish:
+//!   the four unversioned universal bundles (`megu-linux-x64.tar.gz`,
+//!   `megu-linux-arm64.tar.gz`, `megu-windows-x64.zip`,
+//!   `megu-macos-universal.tar.gz`), the versioned
+//!   `megu-<tag>-<target>.tar.gz` archives the opt-in extra lanes keep,
+//!   `megu-installer-<target>[.exe]` and `SHA256SUMS-all.txt`;
+//!   [`is_trusted_download_url`] fail-closes every
 //!   URL outside the pinned `nekomario28/megu-mc` HTTPS prefixes; and
 //!   [`parse_sha256sums`] / [`verify_bytes_sha256`] /
 //!   [`verify_file_sha256`] pin each download to its expected SHA-256 via
@@ -30,11 +34,12 @@
 //!   client binary; and [`mc_version_compatible`] blocks silent in-place
 //!   upgrades across a Minecraft version boundary.
 //!
-//! [`extract_tar_gz_member`] completes the end-to-end flow in pure `std`:
+//! [`extract_bundle_member`] completes the end-to-end flow in pure `std`:
 //! gzip header parse → [`crate::zip_archive::inflate_raw_rfc1951_with_consumed`]
-//! → CRC32/ISIZE trailer check → USTAR member scan, so a verified archive
-//!   yields its `megu-<tag>-<target>/<binary>` payload with zero external
-//!   dependencies.
+//! → CRC32/ISIZE trailer check → USTAR member scan for a `.tar.gz` bundle, and
+//! the Central Directory / [`crate::zip_archive::ZipSliceIndex`] path for the
+//! `.zip` bundle the Windows lane publishes, so a verified archive yields its
+//! `megu-<tag>-<target>/<binary>` payload with zero external dependencies.
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
@@ -460,8 +465,67 @@ impl UpdateComponent {
     }
 }
 
+/// Container of a published release archive. `release.yml` repacks the
+/// verified Windows tarball into a real `.zip` (users expect Explorer to
+/// expand it); every other lane publishes a deterministic `.tar.gz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    /// USTAR tarball inside a single gzip member.
+    TarGz,
+    /// Deflate `.zip` repacked member-for-member from the verified tarball.
+    Zip,
+}
+
+/// How one release lane publishes its archive.
+///
+/// `.github/workflows/release.yml` publishes exactly four unversioned
+/// universal bundles for every tag (`megu-linux-x64.tar.gz`,
+/// `megu-linux-arm64.tar.gz`, `megu-windows-x64.zip`,
+/// `megu-macos-universal.tar.gz`) and keeps the versioned
+/// `megu-<tag>-<target>.tar.gz` name only for the opt-in
+/// `include_extra_targets` lanes (static/dynamic musl, FreeBSD, RISC-V,
+/// Windows ARM64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseLane {
+    /// Build-matrix `<target>` label (`linux-x64`, `windows-x64`,
+    /// `macos-universal`, `freebsd-x86_64`, …). It is both the archive's
+    /// internal directory prefix (`megu-<tag>-<target>/`) and the
+    /// `megu-installer-<target>` token, in every lane.
+    pub target: &'static str,
+    /// Public archive name of an always-published universal bundle, which
+    /// carries no version; `None` for an opt-in lane, whose archive keeps the
+    /// versioned per-target name.
+    pub bundle: Option<&'static str>,
+}
+
+impl ReleaseLane {
+    /// Container this lane's archive uses — decided by the published name, so
+    /// the `.zip`/`.tar.gz` split can never drift from the workflow.
+    pub fn archive_kind(self) -> ArchiveKind {
+        match self.bundle {
+            Some(name) if name.ends_with(".zip") => ArchiveKind::Zip,
+            _ => ArchiveKind::TarGz,
+        }
+    }
+
+    /// Published archive asset name for the release tagged `tag`.
+    pub fn asset_name(self, tag: &str) -> String {
+        match self.bundle {
+            Some(name) => name.to_owned(),
+            None => format!("megu-{tag}-{}.tar.gz", self.target),
+        }
+    }
+
+    /// Standalone installer asset name (`megu-installer-linux-x64`,
+    /// `megu-installer-windows-x64.exe`); the workflow attaches one raw
+    /// installer per published lane.
+    pub fn installer_asset_name(self, exe_suffix: &str) -> String {
+        format!("megu-installer-{}{exe_suffix}", self.target)
+    }
+}
+
 /// The `(os, arch, musl)` triple a host maps onto release artifact names —
-/// mirroring `host_release_target_for` in `megu_installer.rs` and the
+/// mirroring the host mapping in `megu_installer.rs` and the
 /// `release.yml` build matrix exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetPlatform {
@@ -499,35 +563,53 @@ impl TargetPlatform {
         })
     }
 
-    /// The release `<target>` slug (`linux-x86_64-musl`, `macos-arm64`, …)
-    /// for `component`, or `None` when the release matrix does not ship one.
-    /// The slim release matrix splits Linux musl into server-only
-    /// `*-musl` archives and dynamically linked GPU-client-only
-    /// `*-musl-client` archives; FreeBSD and RISC-V ship server/installer
-    /// artifacts only. Unsupported combinations fail closed rather than
-    /// silently installing a foreign binary.
-    pub fn release_target(self, component: UpdateComponent) -> Option<&'static str> {
+    /// The [`ReleaseLane`] `component` is published under, or `None` when the
+    /// release matrix ships nothing for this host/component pair.
+    ///
+    /// The four always-published lanes are `linux-x64`, `linux-arm64`,
+    /// `windows-x64` and `macos-universal` (one bundle serves both macOS
+    /// arches). The opt-in matrix additionally splits Linux musl into
+    /// server-only `*-musl` archives and dynamically linked GPU-client-only
+    /// `*-musl-client` archives, and ships FreeBSD / RISC-V / Windows-ARM64
+    /// server artifacts only. Unsupported combinations fail closed rather
+    /// than silently installing a foreign binary.
+    pub fn release_lane(self, component: UpdateComponent) -> Option<ReleaseLane> {
         let musl = self.prefer_musl;
+        let lane = |target: &'static str| ReleaseLane {
+            target,
+            bundle: None,
+        };
+        let universal = |target: &'static str, bundle: &'static str| ReleaseLane {
+            target,
+            bundle: Some(bundle),
+        };
         match (self.os, self.arch, component) {
             (ReleaseOs::Linux, ReleaseArch::X86_64, UpdateComponent::Client) if musl => {
-                Some("linux-x86_64-musl-client")
+                Some(lane("linux-x86_64-musl-client"))
             }
             (ReleaseOs::Linux, ReleaseArch::Arm64, UpdateComponent::Client) if musl => {
-                Some("linux-arm64-musl-client")
+                Some(lane("linux-arm64-musl-client"))
             }
-            (ReleaseOs::Linux, ReleaseArch::X86_64, _) if musl => Some("linux-x86_64-musl"),
-            (ReleaseOs::Linux, ReleaseArch::Arm64, _) if musl => Some("linux-arm64-musl"),
-            (ReleaseOs::Linux, ReleaseArch::X86_64, _) => Some("linux-x86_64"),
-            (ReleaseOs::Linux, ReleaseArch::Arm64, _) => Some("linux-arm64"),
+            (ReleaseOs::Linux, ReleaseArch::X86_64, _) if musl => Some(lane("linux-x86_64-musl")),
+            (ReleaseOs::Linux, ReleaseArch::Arm64, _) if musl => Some(lane("linux-arm64-musl")),
+            (ReleaseOs::Linux, ReleaseArch::X86_64, _) => {
+                Some(universal("linux-x64", "megu-linux-x64.tar.gz"))
+            }
+            (ReleaseOs::Linux, ReleaseArch::Arm64, _) => {
+                Some(universal("linux-arm64", "megu-linux-arm64.tar.gz"))
+            }
             (ReleaseOs::Linux, ReleaseArch::Riscv64, _) if musl => None,
             (ReleaseOs::Linux, ReleaseArch::Riscv64, UpdateComponent::Client) => None,
-            (ReleaseOs::Linux, ReleaseArch::Riscv64, _) => Some("linux-riscv64"),
+            (ReleaseOs::Linux, ReleaseArch::Riscv64, _) => Some(lane("linux-riscv64")),
             (ReleaseOs::FreeBsd, ReleaseArch::X86_64, UpdateComponent::Client) => None,
-            (ReleaseOs::FreeBsd, ReleaseArch::X86_64, _) => Some("freebsd-x86_64"),
-            (ReleaseOs::Macos, ReleaseArch::X86_64, _) => Some("macos-x86_64"),
-            (ReleaseOs::Macos, ReleaseArch::Arm64, _) => Some("macos-arm64"),
-            (ReleaseOs::Windows, ReleaseArch::X86_64, _) => Some("windows-x86_64"),
-            (ReleaseOs::Windows, ReleaseArch::Arm64, _) => Some("windows-arm64"),
+            (ReleaseOs::FreeBsd, ReleaseArch::X86_64, _) => Some(lane("freebsd-x86_64")),
+            (ReleaseOs::Macos, ReleaseArch::X86_64 | ReleaseArch::Arm64, _) => {
+                Some(universal("macos-universal", "megu-macos-universal.tar.gz"))
+            }
+            (ReleaseOs::Windows, ReleaseArch::X86_64, _) => {
+                Some(universal("windows-x64", "megu-windows-x64.zip"))
+            }
+            (ReleaseOs::Windows, ReleaseArch::Arm64, _) => Some(lane("windows-arm64")),
             _ => None,
         }
     }
@@ -540,18 +622,26 @@ impl TargetPlatform {
         }
     }
 
-    /// Published asset filename for `component` at `tag`
-    /// (`megu-v0.1.0-alpha.4-linux-x86_64.tar.gz`,
-    /// `megu-installer-windows-x86_64.exe`). `None` when the matrix ships no
-    /// such asset.
+    /// Published asset filename for `component` at `tag` — a universal bundle
+    /// name (`megu-linux-x64.tar.gz`, `megu-windows-x64.zip`), a versioned
+    /// opt-in archive (`megu-v0.1.0-alpha.4-freebsd-x86_64.tar.gz`) or the
+    /// standalone installer (`megu-installer-windows-x64.exe`). `None` when
+    /// the matrix ships no such asset.
     pub fn asset_name(self, component: UpdateComponent, tag: &str) -> Option<String> {
-        let target = self.release_target(component)?;
+        let lane = self.release_lane(component)?;
         Some(match component {
-            UpdateComponent::Installer => {
-                format!("megu-installer-{target}{}", self.exe_suffix())
-            }
-            _ => format!("megu-{tag}-{target}.tar.gz"),
+            UpdateComponent::Installer => lane.installer_asset_name(self.exe_suffix()),
+            _ => lane.asset_name(tag),
         })
+    }
+
+    /// Container of `component`'s archive; `None` for the standalone
+    /// installer, which is a raw download rather than an archive.
+    pub fn archive_kind(self, component: UpdateComponent) -> Option<ArchiveKind> {
+        if component == UpdateComponent::Installer {
+            return None;
+        }
+        Some(self.release_lane(component)?.archive_kind())
     }
 
     /// The binary's basename inside the archive / on disk.
@@ -559,24 +649,28 @@ impl TargetPlatform {
         format!("{}{}", component.binary_stem(), self.exe_suffix())
     }
 
-    /// Tar member path of `component`'s binary inside its archive:
-    /// `megu-<tag>-<target>/<binary>`. `None` for the standalone installer
-    /// download, which is not an archive.
+    /// Archive member path of `component`'s binary inside its bundle:
+    /// `megu-<tag>-<target>/<binary>`. Both the universal bundles and the
+    /// versioned opt-in archives keep that directory prefix (the workflow
+    /// repacks the Windows tarball into its `.zip` member-for-member, and
+    /// builds the lipo'd macOS bundle with `--target macos-universal`).
+    /// `None` for the standalone installer download, which is not an archive.
     pub fn archive_member(self, component: UpdateComponent, tag: &str) -> Option<String> {
         if component == UpdateComponent::Installer {
             return None;
         }
-        let target = self.release_target(component)?;
+        let lane = self.release_lane(component)?;
         Some(format!(
-            "megu-{tag}-{target}/{}",
-            self.binary_name(component)
+            "megu-{tag}-{}/{binary}",
+            lane.target,
+            binary = self.binary_name(component)
         ))
     }
 
     /// Name of the aggregated release-manifest asset
     /// (`megu-<tag>-release-manifest.json`) when this component has a target.
     pub fn manifest_name(self, component: UpdateComponent, tag: &str) -> Option<String> {
-        self.release_target(component)?;
+        self.release_lane(component)?;
         Some(format!("megu-{tag}-release-manifest.json"))
     }
 }
@@ -586,7 +680,8 @@ impl TargetPlatform {
 /// One downloadable asset of a GitHub release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAsset {
-    /// Asset basename (`megu-v0.1.0-alpha.4-linux-x86_64.tar.gz`).
+    /// Asset basename (`megu-linux-x64.tar.gz`,
+    /// `megu-v0.1.0-alpha.4-freebsd-x86_64.tar.gz`).
     pub name: String,
     /// `browser_download_url`; must satisfy [`is_trusted_download_url`].
     pub download_url: String,
@@ -693,12 +788,17 @@ pub struct UpdatePlan {
     pub channel: UpdateChannel,
     /// Component being updated.
     pub component: UpdateComponent,
-    /// Release `<target>` slug used for the asset.
+    /// Release `<target>` slug used for the asset (`linux-x64`,
+    /// `macos-universal`, `freebsd-x86_64`, …).
     pub release_target: String,
-    /// Artifact to download (archive or standalone installer name).
+    /// Artifact to download (universal bundle, versioned opt-in archive, or
+    /// standalone installer name).
     pub asset_name: String,
     /// Trusted `browser_download_url` for [`UpdatePlan::asset_name`].
     pub asset_url: String,
+    /// Container of [`UpdatePlan::asset_name`] — `None` for the standalone
+    /// installer, which is not an archive.
+    pub archive_kind: Option<ArchiveKind>,
     /// Checksums asset (`SHA256SUMS-all.txt`).
     pub checksums_name: String,
     /// Trusted `browser_download_url` for the checksums asset.
@@ -711,7 +811,7 @@ pub struct UpdatePlan {
     pub manifest_url: Option<String>,
     /// Binary basename inside the archive (or the installer file itself).
     pub binary_name: String,
-    /// Tar member path for archive components; empty for the standalone
+    /// Archive member path for archive components; empty for the standalone
     /// installer download.
     pub archive_member: String,
     /// Minecraft version the new release targets, when already known —
@@ -751,7 +851,7 @@ pub fn select_update(
     platform: TargetPlatform,
     component: UpdateComponent,
 ) -> UpdateResult<Option<UpdatePlan>> {
-    let Some(target) = platform.release_target(component) else {
+    let Some(lane) = platform.release_lane(component) else {
         return Ok(None);
     };
     let mut best: Option<&ReleaseDescriptor> = None;
@@ -810,9 +910,10 @@ pub fn select_update(
         tag: release.tag.clone(),
         channel,
         component,
-        release_target: target.to_owned(),
+        release_target: lane.target.to_owned(),
         asset_name,
         asset_url: asset.download_url.clone(),
+        archive_kind: platform.archive_kind(component),
         checksums_name: checksums.0.to_owned(),
         checksums_url: checksums.1.download_url.clone(),
         manifest_name: manifest.as_ref().map(|(n, _)| n.clone()),
@@ -930,10 +1031,68 @@ pub fn verify_file_sha256(path: &Path, sums_text: &str, name: &str) -> UpdateRes
     }
 }
 
-// ============================ tar.gz extraction =============================
+// =========================== bundle extraction ==============================
 
-/// Extract `member_path` (e.g. `megu-v0.1.0-alpha.4-linux-x86_64/megu`)
-/// from a verified `.tar.gz` — gzip header parse, pure-std inflate via
+/// Extract `member_path` from a verified release bundle, dispatching on the
+/// container the lane publishes ([`ArchiveKind`]).
+///
+/// This is the one entry point a caller needs once [`UpdatePlan::asset_url`]
+/// and [`UpdatePlan::archive_member`] resolve: the `.zip` Windows lane and the
+/// `.tar.gz` lanes hand back identical bytes for the same member path, because
+/// the workflow repacks the verified Windows tarball member-for-member under
+/// the unchanged `megu-<tag>-<target>/` prefix. `max_tar_bytes` only bounds the
+/// gzip path (the whole tarball is inflated before the member scan); the zip
+/// path streams one entry and is bounded by `max_member_bytes` alone.
+pub fn extract_bundle_member(
+    archive: &[u8],
+    kind: ArchiveKind,
+    member_path: &str,
+    max_member_bytes: usize,
+    max_tar_bytes: usize,
+) -> UpdateResult<Vec<u8>> {
+    match kind {
+        ArchiveKind::TarGz => {
+            extract_tar_gz_member(archive, member_path, max_member_bytes, max_tar_bytes)
+        }
+        ArchiveKind::Zip => extract_zip_member(archive, member_path, max_member_bytes),
+    }
+}
+
+/// Extract `member_path` (e.g. `megu-v0.1.0-alpha.4-linux-x64/megu`) from the
+/// `.zip` bundle `release.yml` repacks for Windows: pure-std Central Directory
+/// indexing via [`crate::zip_archive::ZipSliceIndex`], an exact member-name
+/// match, a strict output cap, and a CRC-32 check against the entry's recorded
+/// digest — the `.zip` analogue of the gzip trailer check. The archive bytes
+/// must already have passed [`verify_bytes_sha256`].
+pub fn extract_zip_member(
+    archive: &[u8],
+    member_path: &str,
+    max_member_bytes: usize,
+) -> UpdateResult<Vec<u8>> {
+    let bad = |d: String| UpdateError::Archive(format!("zip: {d}"));
+    let index = zip_archive::ZipSliceIndex::open_filtered(archive, |name| name == member_path)
+        .map_err(|e| bad(e.to_string()))?;
+    let bytes = index
+        .read_entry(member_path, max_member_bytes)
+        .map_err(|e| bad(e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(UpdateError::EmptyPayload(member_path.to_owned()));
+    }
+    // Top-level members only: a nested Jar-in-Jar payload never shares the
+    // bundle prefix, and the CRC below must belong to the byte range we read.
+    let entry = index
+        .entries()
+        .iter()
+        .find(|entry| entry.archive_id == 0 && entry.name == member_path)
+        .ok_or_else(|| bad(format!("member {member_path:?} not in archive")))?;
+    if crc32_ieee(&bytes) != entry.crc32 {
+        return Err(bad(format!("CRC32 mismatch for {member_path:?}")));
+    }
+    Ok(bytes)
+}
+
+/// Extract `member_path` (e.g. `megu-v0.1.0-alpha.4-linux-x64/megu`) from a
+/// verified `.tar.gz` — gzip header parse, pure-std inflate via
 /// [`crate::zip_archive`], CRC32 + ISIZE trailer check, then a strict USTAR
 /// scan. The archive bytes must already have passed
 /// [`verify_bytes_sha256`]; this layer still bounds output and validates
