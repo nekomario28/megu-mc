@@ -994,6 +994,7 @@ def server_properties(seed, *, level_name="world"):
         "view-distance=2",
         "simulation-distance=2",
         "sync-chunk-writes=true",
+        "max-tick-time=-1",
     ))
 
 
@@ -1095,6 +1096,8 @@ def prune_world_chunks(dimension_world, wanted):
         rx, rz = int(match.group(1)), int(match.group(2))
         with mca.open("r+b") as handle:
             header = bytearray(handle.read(4096))
+            if not header:
+                continue
             if len(header) < 4096:
                 raise ProofError(f"{mca}: region header is truncated ({len(header)} bytes)")
             dropped = 0
@@ -1311,27 +1314,40 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
     try:
         session.wait(lambda lines: any(SERVER_READY in line for line in lines),
                      startup_timeout, "server startup (Done)")
+        session.send("tick freeze")
         answers = run_locate_rounds(session, targets, timeout=locate_timeout)
         results = located_results(targets, answers)
         windows = windows_for_results(results, seed)
         if windows and native_root is not None:
-            for window in windows:
-                session.send(forceload_command(window))
-            probes = readiness_probes(windows)
             deadline = time.monotonic() + float(capture_timeout)
-            while True:
-                for probe in probes:
-                    session.send(probe)
-                if session.poll(lambda lines: len(ready_tokens(lines)) >= len(probes), 2.0):
-                    break
-                if time.monotonic() >= deadline:
-                    raise ProofError(
-                        f"{len(probes) - len(ready_tokens(session.lines))} force-loaded "
-                        f"chunk(s) never reported loaded within {capture_timeout:g}s; last "
-                        f"lines: {session.tail()}")
-            session.send("save-all flush")
-            session.wait(lambda lines: any("Saved the game" in line for line in lines),
-                         capture_timeout, "save-all flush")
+            batch_size = 4
+            for batch_start in range(0, len(windows), batch_size):
+                batch = windows[batch_start:batch_start + batch_size]
+                since = session.mark()
+                for window in batch:
+                    session.send(forceload_command(window))
+                probes = readiness_probes(batch)
+                while True:
+                    for probe in probes:
+                        session.send(probe)
+                    if session.poll(
+                        lambda lines, n=len(probes): len(ready_tokens(lines)) >= n,
+                        2.0,
+                        since=since,
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ProofError(
+                            f"{len(probes) - len(ready_tokens(session.lines[since:]))} force-loaded "
+                            f"chunk(s) in batch {batch_start} never reported loaded within "
+                            f"{capture_timeout:g}s; last lines: {session.tail()}")
+                save_mark = session.mark()
+                session.send("save-all flush")
+                session.wait(lambda lines: any("Saved the game" in line for line in lines),
+                             max(30.0, deadline - time.monotonic()),
+                             "save-all flush", since=save_mark)
+                for dim in sorted({window["dimension"] for window in batch}):
+                    session.send(f"execute in {dim} run forceload remove all")
     finally:
         session.close()
 
@@ -1385,6 +1401,8 @@ def list_region_chunks(region_dir):
         rx, rz = int(match.group(1)), int(match.group(2))
         with mca.open("rb") as handle:
             header = handle.read(4096)
+        if not header:
+            continue
         if len(header) < 4096:
             raise ProofError(f"{mca}: region header is truncated ({len(header)} bytes)")
         for index in range(1024):
