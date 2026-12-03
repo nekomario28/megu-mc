@@ -19078,6 +19078,7 @@ mod tests {
     /// classifies as a climb surface (with its own physics class), no
     /// non-member does, and modded analogues resolve by the same rule.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn climbable_surfaces_match_the_vanilla_tag_artifact() {
         use megu_core::json::JsonValue;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21895,6 +21896,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn held_map_snapshot_resolves_inventory_component_and_live_patches() {
         let (mut live, _tx) = session();
         let patch = |map_id, color| {
@@ -25010,6 +25012,7 @@ mod tests {
     /// one top-face quad per accepted scan cell, gated to the staged set and
     /// the 16-block distance fade — the Vanilla preset's stock shadow.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_shadow_quads_walk_the_vanilla_block_scan() {
         let (mut live, _tx) = session();
         let state_count = live.world.state_count;

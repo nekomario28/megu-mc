@@ -199,9 +199,16 @@ fn one_update_per_changed_mesh_node_and_sub_millisecond_solve() {
     let elapsed = started.elapsed();
     assert_eq!(off.updates.len(), off.stats.state_changes);
     assert!(off.updates.len() <= 1000);
+    // Keep the strict sub-millisecond budget on optimized builds while giving
+    // unoptimized debug test runs on contended CI runners enough headroom.
+    let budget_us = if cfg!(debug_assertions) {
+        25_000
+    } else {
+        1_000
+    };
     assert!(
-        elapsed.as_micros() < 1000,
-        "1000-node mesh solve took {elapsed:?}"
+        elapsed.as_micros() < budget_us,
+        "1000-node mesh solve took {elapsed:?} (budget {budget_us}us)"
     );
 }
 

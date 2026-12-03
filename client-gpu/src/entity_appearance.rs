@@ -2252,6 +2252,7 @@ mod tests {
     /// base sheet, the body-dye model tint and the slot's pattern overlay
     /// tinted by the pattern dye.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn tropical_fish_resolve_entity_selects_variant_sheet_tint_and_pattern() {
         let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
         let atlas = RuntimeEntityAppearanceAtlas::new(&base, &VanillaOfficialExtras::default());

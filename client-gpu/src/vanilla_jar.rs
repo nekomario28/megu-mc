@@ -3595,6 +3595,7 @@ mod tests {
     /// `entity/<name>/<name>.png` (`armor_stand`, `giant`, `shulker_bullet`,
     /// the minecart family, ...).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_texture_facts_beat_the_directory_convention() {
         let facts = world_facts::active()
             .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
@@ -3649,6 +3650,7 @@ mod tests {
     /// is not its entity name, and the allay constant. Each answer comes from
     /// `entity_default_textures`, not from a scan.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fact_covered_sheets_are_the_pinned_vanilla_members() {
         for (name, expected) in [
             (
@@ -3691,6 +3693,7 @@ mod tests {
     /// default, and the rabbit row (a fixed sheet contradicted by
     /// `mob_variants.rabbit`) is never taken as the killer-bunny sheet.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn state_driven_entities_do_not_guess_among_candidates() {
         let facts = world_facts::active()
             .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");
@@ -3739,6 +3742,7 @@ mod tests {
     /// Entities whose sheet vanilla resolves from state (see
     /// [`state_gap_sheet_member`]); the artifact marks each row `state`, so the
     /// oracle row test is the only reader.
+    #[cfg(megu_vanilla_data)]
     const STATE_GAP_ENTITIES: &[&str] = &[
         "eye_of_ender",
         "fireball",
@@ -3755,6 +3759,7 @@ mod tests {
     /// state-driven. A row the artifact starts covering must be deleted from
     /// the table, so the two can never disagree about vanilla.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_texture_tables_only_cover_state_rows() {
         let facts = world_facts::active()
             .expect("assets/vanilla_world_facts_1211.json must be generated for the wave build");

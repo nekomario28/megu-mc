@@ -22512,6 +22512,7 @@ mod tests {
     /// The generated world-facts artifact the wave pipeline drops into
     /// `<repo>/assets/`; resolved relative to this crate so the wave build's
     /// generated output is what the assertions read.
+    #[cfg(megu_vanilla_data)]
     fn world_facts_test() -> &'static world_facts::WorldFacts {
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         world_facts::install_from_assets_dir(&assets)
@@ -22524,6 +22525,7 @@ mod tests {
     /// swapping textures. Out-of-range ids must resolve to `None` so the
     /// entity keeps its default sheet.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn mob_variant_names_follow_the_pinned_jar_orders() {
         let facts = world_facts_test();
         assert_eq!(facts.mob_variant_name("wolf", 0), Some("pale"));
@@ -22579,6 +22581,7 @@ mod tests {
     /// `mob_variants` contradicts, and carry the constructor-chain shadow
     /// radius (`giant` = `0.5F * 6.0F`).
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn entity_texture_and_shadow_facts_come_from_the_artifact() {
         use crate::world_facts::EntityDefaultTexture;
         let facts = world_facts_test();
@@ -22627,6 +22630,7 @@ mod tests {
     /// renderer falls back to, and the palette id lookup must land on the
     /// artifact's own `0xRRGGBB` values.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn biome_atmosphere_colors_come_from_world_facts() {
         let facts = world_facts_test();
         // Palette ids are the alphabetical registry order: plains = 39,
@@ -26377,6 +26381,7 @@ mod tests {
     /// on — the exact inverse ownership of the Megu contact shadows — and
     /// stays empty for culled entities and under `MeguNatural`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn vanilla_entity_shadows_stage_in_the_vanilla_preset() {
         let mut live = LiveSession::offline_with_null_audio();
         super::tests::window_test_seed_floor_column(&mut live);
