@@ -1155,12 +1155,16 @@ fn put_leaf(ctx: &mut FC, out: &mut Vec<P3>, rng: &mut Xor, fsp: &Bsp, p: P3) {
         out.push(p);
     }
 }
-fn is_leaf_set(ctx: &mut FC, p: P3) -> bool {
-    if let Some(reg) = breg() {
-        tree_tables(reg).is_leaves(reg, ctx.get(p.0, p.1, p.2))
-    } else {
-        false
-    }
+/// `FoliagePlacer.FoliageSetter.has` (`efu$b.a(jd)`), which `TreeFeature` answers with
+/// `edq$1.a(jd)` = `this.foliage.contains(pos)`.
+///
+/// The hanging row below a canopy hangs under a leaf **this tree placed**, not under
+/// any `minecraft:leaves` block: a neighbour tree's canopy above the same cell is a
+/// different set member and does not open the row. Reading the block state instead
+/// (the previous model) both draws and writes where vanilla skips, and - because the
+/// gate sits in front of two `nextFloat` draws - moves every later draw of the placer.
+fn foliage_has(out: &[P3], p: P3) -> bool {
+    out.contains(&p)
 }
 #[expect(clippy::too_many_arguments)]
 fn hanging_square(
@@ -1201,7 +1205,7 @@ fn hanging_square(
         );
         for _ in -radius..(radius + i) {
             let above = (p.0, p.1 + 1, p.2);
-            if is_leaf_set(ctx, above) {
+            if foliage_has(out, above) {
                 let dist =
                     (p.0 - log_pos.0).abs() + (p.1 - log_pos.1).abs() + (p.2 - log_pos.2).abs();
                 if dist < 7 && rng.next_f32() <= hang && leaf_write(ctx, rng, fsp, p) {
@@ -4178,6 +4182,60 @@ mod tests {
         assert_eq!(
             reg.get_prop(ctx.get(cell.0, cell.1, cell.2), "waterlogged").as_deref(),
             Some("false")
+        );
+    }
+
+    /// The hanging row opens only under a leaf **this tree placed**.
+    ///
+    /// `FoliagePlacer`'s hanging generator (`efu.a(ddc,efu$b,ayw,efe,jd,int,int,boolean,
+    /// float,float)`) asks `efu$b.a(jd)` - `FoliageSetter.has` - which `TreeFeature`
+    /// answers with `edq$1.a(jd)` = `this.foliage.contains(pos)`. A neighbouring tree's
+    /// leaf above the same cell is a `minecraft:leaves` *block* but not a member of this
+    /// tree's set, so vanilla leaves the row shut; the port used to read the block state
+    /// here, draw the row open, and consume two extra `nextFloat` draws the rest of the
+    /// placer no longer sees.
+    #[test]
+    fn the_hanging_row_needs_this_trees_own_canopy_above() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let leaves = reg.state_of("minecraft:oak_leaves", None);
+        let fsp = Bsp::Simple(leaves);
+        // `FP::Blob` cuts the r=1 corners at y=0, so `(7,70,9)` is never part of the
+        // tree's own square above the hanging row - only a foreign leaf can sit there.
+        let fp = FP::Blob { height: 1 };
+        let center = (8, 70, 8);
+        let above = (7, 70, 9);
+        let hang_cell = (7, 69, 9);
+
+        // A neighbouring tree's leaf above the row: not in this tree's foliage set.
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        ctx.set(above.0, above.1, above.2, leaves);
+        let mut out = Vec::new();
+        let mut rng = Xor::seed(0);
+        hanging_square(
+            &fp, &mut out, &mut ctx, &mut rng, center, 1, 0, false, &fsp, 1.0, 0.0,
+        );
+        assert!(
+            !out.contains(&hang_cell),
+            "a foreign leaf above must not open the hanging row"
+        );
+
+        // The same leaf, written by this tree (so it is in the foliage set): the row opens.
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        ctx.set(above.0, above.1, above.2, leaves);
+        let mut out = vec![above];
+        let mut rng = Xor::seed(0);
+        hanging_square(
+            &fp, &mut out, &mut ctx, &mut rng, center, 1, 0, false, &fsp, 1.0, 0.0,
+        );
+        assert!(
+            out.contains(&hang_cell),
+            "the tree's own leaf above must open the hanging row"
         );
     }
 
