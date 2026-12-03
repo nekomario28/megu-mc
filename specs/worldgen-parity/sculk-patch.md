@@ -162,10 +162,19 @@ vanilla の逆コンパイル結果は repo 外の cache に保持する。
 | `sculk_patch_ancient_city` | 10 | 32 | 64 | **0** | 1 | 0.5 | 0 |
 
 **重要**: 両方とも `growth_rounds = 0` なので、pack の config では
-`SculkBlock` の **growth 分岐（`spread_only == false`）は一度も実行されない**
-（rounds = `spread_rounds + growth_rounds` = 1、`spread_only = i < spread_rounds` = true）。
-growth 分岐まで検証するには、cases 用に `growth_rounds = 1` の config を用意する
-（config はデータなので可能）。
+rounds = `spread_rounds + growth_rounds` = 1、`spread_only = i < spread_rounds` = true
+となり、`SculkBlock` の growth 分岐は **`spread_only == false` を必要としない**。
+
+**訂正（2026-12）**: 以前ここには「growth 分岐は一度も実行されない」と書いていたが、
+`SculkBlock.attemptUseCharge` (`dmq.a(dmu$a,dcx,jd,ayw,dmu,Z)`) は引数 6
+(`spreadOnly`) を **一度も読まない**（bytecode 全体で `iload 6` が現れない）。growth 分岐の
+条件は `!cursor.pos.closerThan(origin, noGrowthRadius)` と `canPlaceGrowth(level, pos)`
+だけで、spread round でも成立する。したがって deep dark の spread round でも
+`sculk_sensor` / `sculk_shrieker` は vanilla が実際に置きうる（`extra_rare_growths = 0`
+は `place()` 側の shrieker ループだけを止める）。port が native より余分な sensor を持つ
+ことは growth gate の誤りではなく、cursor 軌道の分岐の結果として読むこと。
+growth 分岐を単独で検証したい場合に `growth_rounds = 1` の config を用意する方針は
+そのまま有効（config はデータなので可能）。
 
 ## feature 本体（`edi.a(ecg)`）
 
