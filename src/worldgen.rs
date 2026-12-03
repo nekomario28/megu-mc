@@ -10519,14 +10519,23 @@ impl Gen {
         leaf
     }
 
-    /// [`Gen::leaf_at`] without the per-cell memo: the biome leaf the quart at
-    /// `(x, y, z)` resolves to. `SurfaceSystem.buildSurface` asks `BiomeManager` once
-    /// per column at `(x, surfaceHeight, z)` for the two per-biome extensions, and that
-    /// position is not the cell the rule conditions ask about.
-    fn leaf_at_pos(&mut self, x: i32, y: i32, z: i32) -> u16 {
-        // SurfaceRules.Context uses BiomeManager to select a quart from the
-        // already filled biome palettes, including those in adjacent chunks.
-        let (qx, qy, qz) = self.fiddled_biome_quart(x, y, z);
+    /// `LevelReader.getNoiseBiome(qx, qy, qz)` (`dcz.getNoiseBiome`) ->
+    /// `ChunkAccess.getNoiseBiome` (`duy.getNoiseBiome`): returns the biome leaf
+    /// stored in the 4x4x4 chunk section container filled by
+    /// `LevelChunkSection.fillBiomesFromNoise` (`dvj.a`, X outer -> Y -> Z inner,
+    /// retaining `Climate.RTree.lastResult` across the section).
+    ///
+    /// `Climate.RTree.search` breaks exact squared-distance ties in favour of the
+    /// incumbent `lastResult`, so an unseeded `biome_quart(..., None)` disagrees
+    /// with the stored chunk container on climate-boundary ties (for example Nether
+    /// seed `-4291758` chunk `(0,0)` quart `(1, *, 3)` where `temperature == 2000`
+    /// ties `nether_wastes` and `crimson_forest`). Both `SurfaceRules` (`leaf_at_pos`)
+    /// and `BiomeFilter` (`biome_blended`) read through `BiomeManager.getBiome` ->
+    /// `LevelReader.getNoiseBiome`, so both share this section-filled container.
+    fn section_biome_leaf(&mut self, qx: i32, qy: i32, qz: i32) -> u16 {
+        if let Some(leaf) = self.fixed_biome_leaf {
+            return leaf;
+        }
         let qy = qy.clamp(
             self.world_min_y >> 2,
             (self.world_min_y + self.world_height - 1) >> 2,
@@ -10549,7 +10558,7 @@ impl Gen {
                 for qz in qz0..qz0 + 4 {
                     let pos = (qx, qy, qz);
                     let leaf = if self.preset == NoisePreset::End {
-                        self.biome_quart(qx, qy, qz, None).map(|(_, leaf)| leaf)
+                        self.biome_quart_vanilla(qx, qy, qz, None).map(|(_, leaf)| leaf)
                     } else if let Some(target) = {
                         let (cx4, cz4) = ((qx - qx0) as usize, (qz - qz0) as usize);
                         let col = match col4[cx4][cz4] {
@@ -10584,6 +10593,22 @@ impl Gen {
             }
         }
         self.bioq[&key]
+    }
+
+    /// [`Gen::leaf_at`] without the per-cell memo: the biome leaf the quart at
+    /// `(x, y, z)` resolves to. `SurfaceSystem.buildSurface` asks `BiomeManager` once
+    /// per column at `(x, surfaceHeight, z)` for the two per-biome extensions, and that
+    /// position is not the cell the rule conditions ask about.
+    fn leaf_at_pos(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        // SurfaceRules.Context uses BiomeManager to select a quart from the
+        // already filled biome palettes, including those in adjacent chunks.
+        let (qx, qy, qz) = self.fiddled_biome_quart(x, y, z);
+        let leaf = self.section_biome_leaf(qx, qy, qz);
+        if leaf == u16::MAX || self.biome_regions.is_empty() {
+            return leaf;
+        }
+        let id = self.biome_ids.get(leaf as usize).copied().unwrap_or(0);
+        self.overlay_biome_quart(qx, qz, id, leaf).1
     }
 
     // find_top_surface of the preliminary_surface_level DF, cached per quart column
@@ -18394,12 +18419,29 @@ impl Gen {
 
     /// `BiomeManager.getBiome(BlockPos)` — the *blended* biome vanilla's
     /// `LevelReader.getBiome` returns, which is what `BiomeFilter` (and anything
-    /// else reading the level at a position) sees. It is not the chunk's biome
-    /// container: the eight neighbouring noise samples are ranked by
-    /// `getFiddledDistance`, so at a biome boundary the two disagree.
+    /// else reading the level at a position) sees. It picks one of the eight
+    /// neighbouring quart corners by `getFiddledDistance`, then reads that quart
+    /// from the section's `fillBiomesFromNoise` container (`LevelReader.getNoiseBiome`
+    /// -> `ChunkAccess.getNoiseBiome`) rather than an unseeded R-tree query.
     pub(crate) fn biome_blended(&mut self, x: i32, y: i32, z: i32) -> Option<(i64, u16)> {
         let (qx, qy, qz) = self.fiddled_biome_quart(x, y, z);
-        self.biome_quart(qx, qy, qz, None)
+        self.biome_container_quart(qx, qy, qz)
+    }
+
+    /// One quart from the section's `fillBiomesFromNoise` container, with the
+    /// datapack region overlay applied. Matches `LevelReader.getNoiseBiome`.
+    pub(crate) fn biome_container_quart(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        qz: i32,
+    ) -> Option<(i64, u16)> {
+        let leaf = self.section_biome_leaf(qx, qy, qz);
+        if leaf == u16::MAX {
+            return None;
+        }
+        let id = *self.biome_ids.get(leaf as usize)?;
+        Some(self.overlay_biome_quart(qx, qz, id, leaf))
     }
 
     fn fiddled_biome_quart(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
@@ -18584,10 +18626,9 @@ pub fn biome_at_dump(spec: &str) {
         let blended = g
             .biome_blended(x, y, z)
             .and_then(|(_, l)| g.biome_name_of_leaf(l));
-        let container = match g.biome_quart(x >> 2, y >> 2, z >> 2, None) {
-            Some((_, l)) => g.biome_name_of_leaf(l),
-            None => None,
-        };
+        let container = g
+            .biome_container_quart(x >> 2, y >> 2, z >> 2)
+            .and_then(|(_, l)| g.biome_name_of_leaf(l));
         eprintln!(
             "BIOMEAT {x} {y} {z} blended={} container={}",
             blended.unwrap_or_else(|| "?".into()),
@@ -18651,13 +18692,11 @@ pub fn biome_section_dim(dimension: DimId, cx: i32, sy: i32, cz: i32) -> Option<
     let g = gg.as_mut()?;
     let mut out = Box::new([39i64; 64]); // plains
     let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
-    let mut last: Option<u16> = None;
-    for ly in 0..4 {
-        for lz in 0..4 {
-            for lx in 0..4 {
-                if let Some((b, lid)) = g.biome_quart(qx0 + lx, qy0 + ly, qz0 + lz, last) {
+    for lx in 0..4 {
+        for ly in 0..4 {
+            for lz in 0..4 {
+                if let Some((b, _)) = g.biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz) {
                     out[((ly << 4) | (lz << 2) | lx) as usize] = b;
-                    last = Some(lid);
                 }
             }
         }
@@ -21084,6 +21123,38 @@ mod wg_tests {
         for (qx, qy, qz) in [(0, 16, 0), (832, 16, -448), (-256, 16, 128)] {
             let (_, leaf) = g.biome_quart(qx, qy, qz, None).expect("biome query");
             assert!(!g.biome_names[leaf as usize].is_empty());
+        }
+    }
+
+    #[test]
+    fn biome_blended_reads_section_container_on_nether_climate_tie() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        // Pinned vanilla 1.21.1 Nether seed -4291758 chunk (0,0) quart (1, *, 3):
+        // temperature quantizes to 2000, an exact squared-distance tie between
+        // nether_wastes (0) and crimson_forest (4000). `LevelChunkSection.fillBiomesFromNoise`
+        // (`dvj.a`, X->Y->Z) carries `Climate.RTree.lastResult = crimson_forest` from quart
+        // (1, *, 2) into (1, *, 3), so the chunk container stores crimson_forest.
+        // `BiomeFilter` (`eii.a`) reads through `BiomeManager.getBiome` ->
+        // `LevelReader.getNoiseBiome` (`dcz.getNoiseBiome`) -> `ChunkAccess.getNoiseBiome`,
+        // which must therefore return crimson_forest at the three crimson_fungi candidates
+        // whose fiddled quart lands on (1, *, 3), not nether_wastes from an unseeded search.
+        let mut g = Gen::load_preset((-4291758i64) as u64, crate::name_to_state, NoisePreset::Nether)
+            .expect("pinned nether pack must load");
+        for (x, y, z, expected) in [
+            (7, 56, 12, "minecraft:crimson_forest"),
+            (7, 102, 15, "minecraft:crimson_forest"),
+            (4, 56, 15, "minecraft:crimson_forest"),
+            (9, 56, 12, "minecraft:crimson_forest"),
+            (15, 55, 9, "minecraft:nether_wastes"),
+        ] {
+            let (_, leaf) = g
+                .biome_blended(x, y, z)
+                .expect("blended nether biome must resolve");
+            assert_eq!(
+                g.biome_names[leaf as usize], expected,
+                "blended biome mismatch at ({x}, {y}, {z})"
+            );
         }
     }
 
