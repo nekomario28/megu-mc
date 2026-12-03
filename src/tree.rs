@@ -4519,6 +4519,14 @@ mod tests {
         let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
+        // Solid ground two blocks under the origin so descending roots anchor within `max_l`
+        // (through infinite air `can_grow` aborts once `len == max_l`).
+        let stone = reg.state_of("minecraft:stone", None);
+        for x in -16..=16 {
+            for z in -16..=16 {
+                ctx.set(x, 58, z, stone);
+            }
+        }
         let mut rng = Xor::seed_worldgen(0);
         let origin = (0, 60, 0);
         let trunk = (0, 62, 0); // trunk_offset_y = 2

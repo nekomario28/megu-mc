@@ -1003,7 +1003,14 @@ fn validate_compound_keys(tag: &Tag, allowed: impl Fn(&str) -> bool, err: &'stat
 fn container_meta_key(key: &str) -> bool {
     matches!(
         key,
-        "id" | "CustomName" | "Lock" | "BurnTime" | "CookTime" | "CookTimeTotal" | "RecipesUsed"
+        "id" | "CustomName"
+            | "Lock"
+            | "BurnTime"
+            | "CookTime"
+            | "CookTimeTotal"
+            | "RecipesUsed"
+            | "sherds"
+            | "item"
     )
 }
 

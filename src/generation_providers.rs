@@ -227,7 +227,11 @@ pub(crate) fn p_ip(j: &J) -> Option<IP> {
     // as `Const(0)` it also skipped both draws, which moved the branch count and
     // every later draw of the feature.
     let Some(ty) = jstr(j, "type") else {
-        if jnum(j, "min_inclusive").is_some() || jnum(j, "max_inclusive").is_some() {
+        if jnum(j, "min_inclusive").is_some()
+            || jnum(j, "max_inclusive").is_some()
+            || jnum(j, "min").is_some()
+            || jnum(j, "max").is_some()
+        {
             return Some(IP::Uniform(
                 jint(j, "min_inclusive", jint(j, "min", 0)),
                 jint(j, "max_inclusive", jint(j, "max", 0)),
