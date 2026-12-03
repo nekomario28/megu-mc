@@ -1591,9 +1591,14 @@ fn gen_iceberg(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), state: u32)
 
 /// `IcebergFeature.heightDependentRadiusEllipse`: one `nextFloat`, plus a
 /// `nextInt(5)`/`nextInt(6)` pair only on the tall branch.
+///
+/// The radius expression is single precision in the reference - `fconst_1`, `i2f`,
+/// `fmul`, `fdiv`, `fsub`, `fmul` all operate on floats - so it is evaluated as
+/// `f32` here. Widening to `f64` and rounding once at the end moves the result by a
+/// whole block for inputs such as `(y=2, maxHeight=5, scale=10)`.
 fn iceberg_radius_ellipse(rng: &mut Xor, y: i32, max_height: i32, scale: i32) -> i32 {
-    let f = 3.5 - rng.next_f32();
-    let mut f1 = (1.0 - (y as f64).powi(2) / (max_height as f64 * f as f64)) as f32 * scale as f32;
+    let f = 3.5f32 - rng.next_f32();
+    let mut f1 = (1.0f32 - (y as f64).powi(2) as f32 / (max_height as f32 * f)) * scale as f32;
     if max_height > 15 + rng.next_bound(5) {
         let v = if y < 3 + rng.next_bound(6) { y / 2 } else { y };
         f1 = (1.0 - v as f32 / (max_height as f32 * f * 0.4)) * scale as f32;
@@ -1601,9 +1606,10 @@ fn iceberg_radius_ellipse(rng: &mut Xor, y: i32, max_height: i32, scale: i32) ->
     (f1 / 2.0).floor() as i32
 }
 
-/// `heightDependentRadiusRound`: no draws.
+/// `heightDependentRadiusRound`: no draws. Same single-precision chain as the
+/// ellipse helper: `(1.0f - (float)pow(y, 2) / (float)maxHeight) * (float)scale`.
 fn iceberg_radius_round(y: i32, max_height: i32, scale: i32) -> i32 {
-    let f1 = (1.0 - (y as f64).powi(2) / max_height as f64) as f32 * scale as f32;
+    let f1 = (1.0f32 - (y as f64).powi(2) as f32 / max_height as f32) * scale as f32;
     (f1 / 2.0).floor() as i32
 }
 
@@ -1639,9 +1645,14 @@ fn iceberg_ellipse_dist(
 }
 
 /// `signedDistanceCircle`: one `nextFloat` per call.
+///
+/// `f` is built in single precision (`ldc 10.0f`, `fmul`, `i2f`, `fdiv`) and only
+/// then widened to `double` for the sum, so the clamp, the multiply and the divide
+/// all stay `f32`.
 fn iceberg_circle_dist(dx: i32, dz: i32, offset: (i32, i32, i32), r: i32, rng: &mut Xor) -> f64 {
-    let f = 10.0 * rng.next_f32().clamp(0.2, 0.8) as f64 / r as f64;
-    f + (dx - offset.0).pow(2) as f64 + (dz - offset.2).pow(2) as f64 - (r as f64).powi(2)
+    let f = 10.0f32 * rng.next_f32().clamp(0.2, 0.8) / r as f32;
+    f as f64 + ((dx - offset.0) as f64).powi(2) + ((dz - offset.2) as f64).powi(2)
+        - (r as f64).powi(2)
 }
 
 /// `heightDependentRadiusOffset`: no draws.
@@ -1708,17 +1719,24 @@ fn iceberg_block(
     fire: bool,
     state: u32,
 ) {
+    // Both tests are asked about `BlockPos.ZERO`, not the origin: the bytecode pushes
+    // `getstatic #211 // Field jd.c:Ljd;` (`BlockPos.ZERO -> c` in the mappings) as the
+    // offset for each call, so `dx`/`dz` are already the coordinates the ellipse is
+    // centred on. Passing the sea-level origin here subtracts the whole column position
+    // from a local offset and drives `d0` positive for every cell, which is what made
+    // the feature place nothing at all.
+    const ORIGIN: (i32, i32, i32) = (0, 0, 0);
     let d0 = if tall {
         iceberg_ellipse_dist(
             dx,
             dz,
-            pos,
+            ORIGIN,
             radius_scale,
             iceberg_offset(y, max_height, j),
             angle,
         )
     } else {
-        iceberg_circle_dist(dx, dz, pos, r, rng)
+        iceberg_circle_dist(dx, dz, ORIGIN, r, rng)
     };
     if d0 >= 0.0 {
         return;
@@ -1843,7 +1861,6 @@ fn iceberg_top_ring(
     let r2 = (radius - 3).min(3) + j / 2 - 1;
     let air = reg.state_of("minecraft:air", None);
     let water = reg.state_of("minecraft:water", None);
-    let snow = reg.state_of("minecraft:snow", None);
     for dx in -r1..r1 {
         for dz in -r1..r1 {
             let d = iceberg_ellipse_dist(dx, dz, offset, r1, r2, angle);
@@ -1859,11 +1876,192 @@ fn iceberg_top_ring(
                 ctx.set(p.0, p.1, p.2, water);
             } else {
                 ctx.set(p.0, p.1, p.2, air);
-                if ctx.get(p.0, p.1 - 1, p.2) == snow {
+                // `IcebergFeature.a(dcx, jd)`: `getBlockState(p.below()).is(dga.dN)`
+                // (`Blocks.SNOW -> dN`). `state.is(Block)` ignores properties, so this
+                // matches every `snow[layers=1..8]`, not only the default lid.
+                if reg.name_of(ctx.get(p.0, p.1 - 1, p.2)) == "minecraft:snow" {
                     ctx.set(p.0, p.1 - 1, p.2, air);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod iceberg_parity_tests {
+    use super::iceberg_radius_round;
+    #[cfg(megu_vanilla_data)]
+    use super::{gen_iceberg, iceberg_top_ring, Cf};
+    #[cfg(megu_vanilla_data)]
+    use crate::block_registry::breg;
+    #[cfg(megu_vanilla_data)]
+    use crate::generation_context::FC;
+    #[cfg(megu_vanilla_data)]
+    use crate::generation_math::Xor;
+    #[cfg(megu_vanilla_data)]
+    use crate::worldgen::Gen;
+
+    /// `IcebergFeature.generateIcebergBlock` asks `signedDistanceEllipse` /
+    /// `signedDistanceCircle` about `BlockPos.ZERO` - both call sites push
+    /// `getstatic #211 // Field jd.c:Ljd;`, and the mappings resolve `BlockPos ZERO -> c`.
+    /// The carved shape is therefore a function of the per-cell offset only, never of
+    /// where the column sits in the world.
+    ///
+    /// Runs the production `gen_iceberg` over identical origin-local terrain at two
+    /// distant origins and compares the writes as offsets. Handing the sea-level origin
+    /// to the distance helpers instead subtracts the column's world position (about
+    /// -2848 for the M2 `snowy_beach` window) from a local offset, which drives `d0`
+    /// positive for every cell: the far run then writes nothing while the origin run
+    /// still writes, and the equality fails.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_shape_is_translation_invariant_because_its_distance_is_local() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let reg = breg().expect("block registry");
+        let packed = reg.state_of("minecraft:packed_ice", None);
+        let snow_block = reg.state_of("minecraft:snow_block", None);
+        let water = reg.state_of("minecraft:water", None);
+
+        // Offsets the feature can reach: the body loops run to `k1 <= 11`, `smooth` to
+        // `i <= 11` and the cap ring to `radius + 1 + i / 3`, so 16 covers every write.
+        const REACH: i32 = 16;
+        const BELOW: i32 = 20;
+        const ABOVE: i32 = 48;
+
+        let shape = |ox: i32, oz: i32, seed: u64| -> Vec<(i32, i32, i32)> {
+            let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+            let mut ctx = FC::new(&mut g);
+            ctx.test_default_air = true;
+            let sea = ctx.g.sea;
+            // Translation-invariant terrain: water up to sea level, air above it. Both
+            // are states `placeIcebergBlock` accepts, so the shape is the only variable.
+            for dx in -REACH..=REACH {
+                for dz in -REACH..=REACH {
+                    for dy in 1..=BELOW {
+                        ctx.set(ox + dx, sea - dy, oz + dz, water);
+                    }
+                }
+            }
+            let mut rng = Xor::seed_worldgen(seed);
+            gen_iceberg(&mut ctx, &mut rng, (ox, sea, oz), packed);
+            let mut out = Vec::new();
+            for dx in -REACH..=REACH {
+                for dz in -REACH..=REACH {
+                    for dy in -BELOW..=ABOVE {
+                        let st = ctx.get(ox + dx, sea + dy, oz + dz);
+                        if st == packed || st == snow_block {
+                            out.push((dx, dy, dz));
+                        }
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
+        };
+
+        let mut total = 0usize;
+        for seed in [77u64, 1234, 9001] {
+            let near = shape(0, 0, seed);
+            let far = shape(-2848, 2804, seed);
+            assert_eq!(
+                near,
+                far,
+                "seed {seed}: the iceberg shape must not depend on the column's world \
+                 position ({} cells near, {} far)",
+                near.len(),
+                far.len()
+            );
+            total += near.len();
+        }
+        assert!(
+            total > 0,
+            "no seed placed an iceberg: the distance test rejects every cell"
+        );
+    }
+
+    /// The cap ring clears the block *under* an erased ice cell when it is snow, and the
+    /// reference asks about the block, not a state: `IcebergFeature.a(dcx, jd)` is
+    /// `getBlockState(p.below()).is(dga.dN)` with `Blocks.SNOW -> dN`. `minecraft:snow`
+    /// carries a `layers` property, so a lid of `snow[layers=3]` must be cleared exactly
+    /// like `snow[layers=1]`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_cap_clears_any_snow_layer_under_an_erased_ice_cell() {
+        // Touches process-global server state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        let reg = breg().expect("block registry");
+        let packed = reg.state_of("minecraft:packed_ice", None);
+        let snow_base = reg.state_of("minecraft:snow", None);
+        let air = reg.state_of("minecraft:air", None);
+        let snow3 = reg.with_prop(snow_base, "layers", "3");
+
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        // `radius = 12, i = 0, j = 4` gives the ring `r1 = 13`, `r2 = 4`; with `angle = 0`
+        // and a zero offset the centre cell is at `(0/13)^2 + (0/4)^2 - 1 = -1 < 0`, so it
+        // is inside the ellipse and gets erased.
+        ctx.set(0, 60, 0, packed);
+        ctx.set(0, 59, 0, snow3);
+
+        iceberg_top_ring(&mut ctx, 12, 0, (0, 60, 0), false, 0.0, (0, 0, 0), 0, 4);
+
+        assert_eq!(
+            ctx.get(0, 60, 0),
+            air,
+            "the ring must erase the ice cell above snow[layers=3]"
+        );
+        assert_eq!(
+            ctx.get(0, 59, 0),
+            air,
+            "snow[layers=3] under an erased ice cell must be cleared: the reference \
+             tests `is(Blocks.SNOW)`, not `snow[layers=1]`"
+        );
+    }
+
+    /// `heightDependentRadiusRound` is a single-precision chain in the reference:
+    /// `fconst_1`, `i2d` + `Math.pow`, `d2f`, `i2f`, `fdiv`, `fsub`, `fmul`, then
+    /// `fconst_2` + `fdiv` + `Mth.floor`. Widening the division to `f64` and rounding
+    /// once at the end lands on the other side of an integer for the cases below, which
+    /// is a whole block of radius.
+    #[test]
+    fn iceberg_height_dependent_radius_round_stays_single_precision() {
+        // `(y, maxHeight, scale) -> radius`, computed from the float chain above.
+        // The first four differ from an `f64` division rounded once at the end.
+        for (y, max_height, scale, want) in [
+            (1, 3, 6, 1),
+            (2, 5, 10, 0),
+            (2, 6, 12, 1),
+            (4, 6, 18, -16),
+            (0, 12, 11, 5),
+            (6, 12, 11, -11),
+            (11, 11, 11, -55),
+        ] {
+            assert_eq!(
+                iceberg_radius_round(y, max_height, scale),
+                want,
+                "heightDependentRadiusRound(y={y}, maxHeight={max_height}, scale={scale})"
+            );
+        }
+    }
+
+    /// The dispatch the parity fix rides on: `minecraft:iceberg` must reach `gen_iceberg`
+    /// with the configured state, so the tests above exercise the production path.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_config_parses_to_the_gen_iceberg_arm() {
+        let json = crate::json::jparse(
+            br#"{"type":"minecraft:iceberg","config":{"state":{"Name":"minecraft:packed_ice"}}}"#,
+        )
+        .expect("parse iceberg config");
+        assert!(
+            matches!(super::p_cf(&json), Some(Cf::Iceberg { .. })),
+            "minecraft:iceberg must still parse to Cf::Iceberg"
+        );
     }
 }
 

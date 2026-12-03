@@ -2910,10 +2910,12 @@ impl ExtColumn for WindowColumn<'_> {
 /// method takes *ahead of* its placement loop. The loop's `nextFloat` draws continue
 /// the same source, so `rand` has to travel with the column.
 struct Iceberg {
-    /// `(int)top` and `(int)bottom`: the loop compares `y` against the *truncated*
-    /// doubles, so a fractional roof does not move the first ice cell by one.
-    top: i32,
-    bottom: i32,
+    /// `top` (`d22`/`d20`) and `bottom` (`d12`) stay `double`, as the reference keeps
+    /// them: the loop compares `y` against their *truncation* for position, and tests
+    /// `d12 != 0.0` on the double itself. Once `bottom` is truncated a roof of
+    /// `-0.5` would look like `0` and wrongly suppress the whole water arm.
+    top: f64,
+    bottom: f64,
     snow_budget: i32,
     snow_above: i32,
     rand: Xor,
@@ -10448,12 +10450,9 @@ impl Gen {
             d -= 2.0;
         }
         let (top, bottom) = if d > 2.0 {
-            (
-                (self.sea as f64 + d) as i32,
-                (self.sea as f64 - d - 7.0) as i32,
-            )
+            (self.sea as f64 + d, self.sea as f64 - d - 7.0)
         } else {
-            (0, 0)
+            (0.0, 0.0)
         };
         // `noiseRandom.at(x, 0, z)`: one source for the two draws below and every draw
         // the placement loop makes, in that order.
@@ -10466,7 +10465,7 @@ impl Gen {
             snow_budget,
             snow_above,
             rand,
-            start: surface_height.max(top + 1),
+            start: surface_height.max(top as i32 + 1),
             packed_ice,
             snow_block,
         })
@@ -10481,6 +10480,10 @@ impl Gen {
     /// roof or water between the floor and sea level. Both arms draw from `ic.rand`
     /// only after their own guards pass, which is why the guards are `&&`-chained in
     /// this order.
+    ///
+    /// The water arm's last guard is the reference's `d12 != 0.0`
+    /// (`dload 12`, `dconst_0`, `dcmpl`, `ifeq`), i.e. on the *untruncated* roof, while
+    /// the two position tests before it use `(int)d12`/`(int)d22`.
     fn frozen_ocean_extension(&self, ic: &mut Iceberg, col: &mut impl ExtColumn, floor: i32) {
         let sea = self.sea;
         let mut snow = 0;
@@ -10488,9 +10491,9 @@ impl Gen {
         while y >= floor {
             let st = col.get(y);
             let place = if ext_is_air(st) {
-                y < ic.top && ic.rand.next_f64() > 0.01
+                y < ic.top as i32 && ic.rand.next_f64() > 0.01
             } else if ext_is_water(st) {
-                y > ic.bottom && y < sea && ic.bottom != 0 && ic.rand.next_f64() > 0.15
+                y > ic.bottom as i32 && y < sea && ic.bottom != 0.0 && ic.rand.next_f64() > 0.15
             } else {
                 false
             };
@@ -20676,6 +20679,57 @@ mod wg_tests {
             seen += 1;
         }
         assert_eq!(seen, 768, "buildSurface synthetic coverage changed");
+    }
+
+    /// The water arm of `frozenOceanExtension` ends with `d12 != 0.0` on the *untruncated*
+    /// bottom (`dload 12`, `dconst_0`, `dcmpl`, `ifeq 408`), while the two position tests
+    /// before it use `(int)d12`. A bottom of `(63 - 56.5 - 7) = -0.5` therefore still
+    /// places: `y > (int)-0.5 = 0` and `d12 != 0.0`. Truncating the bottom to `i32` first
+    /// makes it `0`, which reads as "no iceberg" and suppresses the whole arm.
+    #[test]
+    fn frozen_ocean_extension_tests_the_untruncated_bottom_against_zero() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let g = Gen::load(0, crate::name_to_state).expect("datapack");
+        let water = crate::name_to_state("minecraft:water").expect("water");
+        let packed_ice = g.ext.packed_ice.expect("packed_ice state");
+
+        // A water column from just under sea level down to `floor`; `snow_above` is above
+        // every visited cell, so the cap arm never applies and `packed_ice` is the signal.
+        let run = |bottom: f64| -> Vec<(i32, u32)> {
+            let start = g.sea - 1;
+            let floor = g.sea - 11;
+            let (lo, hi) = (floor, start);
+            let mut col = OracleColumn {
+                min_y: lo,
+                cells: (lo..=hi).map(|_| water).collect(),
+                writes: Vec::new(),
+            };
+            let mut ic = Iceberg {
+                top: g.sea as f64 + 20.0,
+                bottom,
+                snow_budget: 0,
+                snow_above: g.sea + 1000,
+                rand: Xor::seed_worldgen(7),
+                start,
+                packed_ice,
+                snow_block: g.ext.snow_block.expect("snow_block state"),
+            };
+            g.frozen_ocean_extension(&mut ic, &mut col, floor);
+            col.writes
+        };
+
+        let placed = run(-0.5);
+        assert!(
+            !placed.is_empty() && placed.iter().all(|&(_, st)| st == packed_ice),
+            "bottom -0.5 truncates to 0 but is not 0.0, so the arm still places: {placed:?}"
+        );
+        // The guard itself must survive: a real zero bottom means no iceberg was derived,
+        // and the reference returns before drawing.
+        assert!(
+            run(0.0).is_empty(),
+            "bottom 0.0 must suppress the water arm entirely"
+        );
     }
 
     /// One synthetic `BlockColumn` (`duv`) as the two extensions see it: stone up to
