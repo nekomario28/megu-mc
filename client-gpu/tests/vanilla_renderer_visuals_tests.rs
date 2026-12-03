@@ -13,6 +13,7 @@ use megu_client_gpu::renderer::{
     OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::subworld_render::SubWorldRenderBank;
+#[cfg(megu_vanilla_data)]
 use megu_client_gpu::vanilla_assets_bridge::VanillaRuntimeAssets;
 use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
 use megu_client_gpu::Camera;
@@ -60,6 +61,7 @@ fn png_helper_encodes_rgba_and_rejects_wrong_buffer_size() {
     assert!(write_rgba_png(std::path::Path::new("unused.png"), 2, 1, &[0; 4]).is_err());
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn missing_local_assets_build_a_diagnostic_fallback_bundle() {
     let bundle = VanillaRuntimeAssets::load_runtime_assets(None, None, None, &[], "ja_jp");

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 use megu_client::protocol::{DecodedChunk, DecodedLightData, DecodedSection, DimensionMeta};
-use megu_client::world::{
-    BiomeClimateEntry, BiomeTintKind, BiomeTintResolver, BlockTable, WorldState,
-};
+use megu_client::world::{BlockTable, WorldState};
+#[cfg(megu_vanilla_data)]
+use megu_client::world::{BiomeClimateEntry, BiomeTintKind, BiomeTintResolver};
 use megu_client_gpu::renderer::{select_composed_depth_store_op, stage_compact_verts};
 use megu_client_gpu::subworld_render::{SubWorldRenderBank, SubworldOwner};
 use megu_client_gpu::vanilla_assets_bridge::{
@@ -116,6 +116,7 @@ fn dynamic_mod_ids_survive_chunk_and_single_block_paths_with_light_facts() {
     assert_eq!(mesh.get(1, 0, 1).block.flags & OPAQUE, OPAQUE);
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn canonical_biome_climates_are_distinct_and_registry_updates_invalidate_sections() {
     let resolver = BiomeTintResolver::default();

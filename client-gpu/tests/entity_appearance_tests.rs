@@ -4,8 +4,10 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use megu_client_gpu::entity_appearance::{
-    EntityAppearanceQuery, EntityOverlayKind, EquipmentItem, RuntimeEntityAppearanceAtlas,
+    EntityAppearanceQuery, EntityOverlayKind, RuntimeEntityAppearanceAtlas,
 };
+#[cfg(megu_vanilla_data)]
+use megu_client_gpu::entity_appearance::EquipmentItem;
 use megu_client_gpu::player_skins::{ResolvedPlayerSkin, SkinSource};
 use megu_client_gpu::vanilla_jar::load_vanilla_entity_atlas_from_jar_bytes;
 use megu_client_gpu::vanilla_official_extras::{default_skin_for_uuid, VanillaOfficialExtras};
@@ -294,6 +296,7 @@ fn runtime_with_extras(uuid: [u8; 16]) -> RuntimeEntityAppearanceAtlas {
     RuntimeEntityAppearanceAtlas::new(&base, &player_test_extras(uuid))
 }
 
+#[cfg(megu_vanilla_data)]
 fn kinds(
     layers: &megu_client_gpu::entity_appearance::EntityVisualLayers,
 ) -> Vec<EntityOverlayKind> {
@@ -395,6 +398,7 @@ fn representative_base_entity_and_ber_pixels_are_retained() {
     assert_eq!(atlas_pixel(runtime.atlas(), chest), chest_pixel);
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn mob_variants_state_overlays_villager_layers_armor_and_ber_lookup() {
     let uuid = [0x24; 16];

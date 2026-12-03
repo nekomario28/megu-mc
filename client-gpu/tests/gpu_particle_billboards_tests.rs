@@ -334,6 +334,7 @@ fn gpu_instanced_billboards_match_cpu_path() {
     renderer.set_particle_billboards(&[]);
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn gpu_particle_world_samples_the_animation_subrect_and_age_tint_on_both_paths() {
     use megu_client_gpu::vanilla_jar::load_vanilla_particle_atlas_from_jar_bytes;

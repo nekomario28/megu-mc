@@ -12,6 +12,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// `assets/vanilla_graphics_facts_1211.json` resolves `paintings`. The sixteen
 /// names from `backyard` on are the paintings 1.21 added; the hand-written
 /// 35-id catalogue this loader used to carry was missing all of them.
+#[cfg(megu_vanilla_data)]
 const PAINTINGS_1211: [&str; 51] = [
     "alban",
     "aztec",
@@ -70,6 +71,7 @@ const PAINTINGS_1211: [&str; 51] = [
 /// The artifacts are generated (gitignored), so a clean checkout has to run
 /// `tools/vanilla_graphics_facts.py --write` before this binary means anything
 /// — the same contract `item_use_facts_tests` and `entity_flame_tests` state.
+#[cfg(megu_vanilla_data)]
 fn atlas_members(atlas: &str) -> Vec<String> {
     let facts = megu_client::visual_facts::active().unwrap_or_else(|| {
         panic!(
@@ -187,6 +189,7 @@ fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
     std::fs::write(path, zip(entries)).expect("write fixture zip");
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn procedural_fallbacks_cover_all_extended_categories() {
     let a = VanillaAtlasExtras::load(None, &[]);
@@ -261,6 +264,7 @@ fn procedural_fallbacks_cover_all_extended_categories() {
 /// placeholder. A hand-maintained catalogue fails here as soon as the jar gains
 /// a sprite, and the 1.21 paintings are exactly that case — the stale 35-id
 /// table this replaced had none of the sixteen below.
+#[cfg(megu_vanilla_data)]
 #[test]
 fn every_artifact_atlas_member_gets_a_placeholder() {
     let a = VanillaAtlasExtras::fallback();
@@ -475,6 +479,7 @@ fn later_resource_pack_overrides_jar_and_directory_pack_is_supported() {
     assert_eq!(a.from_jar_count(), 1);
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn corrupt_oversized_and_traversal_entries_fail_closed() {
     let dir = Temp::new();

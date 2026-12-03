@@ -6,10 +6,12 @@ use megu_client::protocol::{
 };
 use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::live_session::LiveSession;
+#[cfg(megu_vanilla_data)]
 use megu_client_gpu::renderer::{
     gpu_device_for_test, GpuRenderer, OFFSCREEN_FORMAT,
 };
 use megu_client_gpu::GpuCliConfig;
+#[cfg(megu_vanilla_data)]
 use megu_client_mesh::RenderBackendPreference;
 use megu_ui::container_screen::{menu_schema, ContainerScreenState};
 use megu_ui::draw::{
@@ -87,6 +89,7 @@ fn requested_vanilla_menus_emit_the_atlas_uv_quad_and_empty_atlas_falls_back() {
         UiCommand::ItemIcon { item_id, .. } if item_id.starts_with("@gui_uv:"))));
 }
 
+#[cfg(megu_vanilla_data)]
 fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     let mut rgba = vec![0; width as usize * height as usize * 4];
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -95,6 +98,7 @@ fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     megu_ui::draw::encode_png_rgba(width, height, &rgba)
 }
 
+#[cfg(megu_vanilla_data)]
 fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -139,12 +143,14 @@ fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+#[cfg(megu_vanilla_data)]
 fn temp_game_dir() -> std::path::PathBuf {
     static NEXT_TEMP_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = NEXT_TEMP_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!("megu-stage-b2-{}-{nonce}", std::process::id()))
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn app_loads_real_runtime_bundle_translates_menu_title_and_uploads_it_headlessly() {
     let game_dir = temp_game_dir();

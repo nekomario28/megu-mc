@@ -4,9 +4,11 @@
 //! and component-preserving live HUD metadata.
 
 use megu_client::protocol::{
-    write_varint, ClientPlayEvent, DecodedChunk, DecodedLightData, DecodedSection, DimensionMeta,
-    ItemComponentPatch, ItemStackComponents, PlayEvent,
+    ClientPlayEvent, DecodedChunk, DecodedLightData, DecodedSection, DimensionMeta,
+    ItemStackComponents, PlayEvent,
 };
+#[cfg(megu_vanilla_data)]
+use megu_client::protocol::{write_varint, ItemComponentPatch};
 use megu_client::world::{BlockTable, WorldState};
 use megu_client_gpu::live_session::{
     LiveSession, PlayerPose, SessionStatus, SurvivalMovementInput,
@@ -293,6 +295,7 @@ fn end_credits_completion_is_alive_safe_and_win_game_routes_values() {
     assert!(!live.pending_end_credits);
 }
 
+#[cfg(megu_vanilla_data)]
 fn text_nbt(text: &str) -> Vec<u8> {
     let mut out = vec![10u8, 8u8];
     out.extend_from_slice(&4u16.to_be_bytes());
@@ -303,12 +306,14 @@ fn text_nbt(text: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(megu_vanilla_data)]
 fn varint_bytes(value: i32) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, value);
     out
 }
 
+#[cfg(megu_vanilla_data)]
 #[test]
 fn hud_snapshot_preserves_stack_boss_status_and_container_metadata() {
     let mut live = LiveSession::offline_with_null_audio();
