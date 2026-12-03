@@ -609,7 +609,7 @@ class ServerScannerTests(unittest.TestCase):
         self.assertEqual(missing["Login/Clientbound"], ["cookie_request"])
         self.assertEqual(missing["Configuration/Serverbound"], ["custom_payload"])
         self.assertEqual(missing["Configuration/Clientbound"], ["transfer"])
-        self.assertEqual(missing["Play/Clientbound"], ["player_look_at"])
+        self.assertEqual(missing["Play/Clientbound"], [])
         # No vanilla 1.21.1 block, entity or megu path opens these four: they are
         # the mod/datapack container sizes of the `generic_9xN` family.
         self.assertEqual(missing["minecraft:menu"], [

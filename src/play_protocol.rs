@@ -947,6 +947,14 @@ pub fn send_play_titles_animation(
 /// uses to aim the target client's view: `source_anchor` is 0 = feet /
 /// 1 = eyes, `target` the world point, and `target_entity` an optional entity
 /// whose anchor point replaces the fixed position.
+///
+/// `ServerPlayer.lookAt(Anchor, Entity, Anchor)` aims the server-side rotation
+/// and then sends `ClientboundPlayerLookAtPacket(fromAnchor, target, toAnchor)`;
+/// `ClientboundPlayerLookAtPacket(Anchor, double, double, double)` sends the
+/// same packet with the point instead of the entity (`atEntity` cleared). The
+/// source anchor is the command source's own anchor — `facing entity` keeps it
+/// in the body, `LookAtEntity.perform` reads it from
+/// `CommandSourceStack.getAnchor()`.
 pub fn send_play_player_look_at(
     s: &mut TcpStream,
     source_anchor: u8,

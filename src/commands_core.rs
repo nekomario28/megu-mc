@@ -8345,8 +8345,28 @@ impl TpAngle {
 enum TpRot {
     Keep,
     Set(TpAngle, TpAngle),
-    /// Aim the subject's feet-anchor at this world point.
+    /// `facing <x> <y> <z>` — vanilla `TeleportCommand.LookAtPosition`: aim at
+    /// a fixed world point.
     Facing([f64; 3]),
+    /// `facing entity <target> [feet|eyes]` — vanilla `LookAtEntity`: aim at a
+    /// live entity's anchor. The point is resolved when the look-at runs, and
+    /// the packet names the entity so the client can re-resolve it itself.
+    FacingEntity(ExecuteEntity, u8),
+}
+
+/// `EntityAnchorArgument.Anchor` wire ordinals — the enum's declaration order
+/// `FEET`, `EYES` (`ff$a` constants `a`, `b`).
+const TP_ANCHOR_FEET: u8 = 0;
+const TP_ANCHOR_EYES: u8 = 1;
+
+/// `EntityAnchorArgument.Anchor.apply(Entity)`: the feet anchor is the entity
+/// position, the eyes anchor adds `Entity.getEyeHeight()` to y.
+fn tp_anchor_point(entity: &ExecuteEntity, anchor: u8) -> [f64; 3] {
+    let (mut point, _) = entity.location();
+    if anchor == TP_ANCHOR_EYES {
+        point[1] += entity.eye_height();
+    }
+    point
 }
 
 /// Vanilla `Entity.lookAt` math (`btm`): `yaw = atan2(-dx, dz)`,
@@ -8494,19 +8514,16 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
                     let Some(&sel) = dest.get(5) else {
                         return USAGE.into();
                     };
-                    let anchor = dest.get(6).copied().unwrap_or("feet");
-                    if !matches!(anchor, "feet" | "eyes") {
-                        return USAGE.into();
-                    }
+                    let anchor = match dest.get(6).copied().unwrap_or("feet") {
+                        "feet" => TP_ANCHOR_FEET,
+                        "eyes" => TP_ANCHOR_EYES,
+                        _ => return USAGE.into(),
+                    };
                     let entity = match tp_single_entity(ctx, sel) {
                         Ok(entity) => entity,
                         Err(e) => return e,
                     };
-                    let (mut face, _) = entity.location();
-                    if anchor == "eyes" {
-                        face[1] += entity.eye_height();
-                    }
-                    TpRot::Facing(face)
+                    TpRot::FacingEntity(entity, anchor)
                 }
                 _ => {
                     if dest.len() != 7 {
@@ -8545,17 +8562,45 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
     for mover in &movers {
         let (_, _, _, cur_yaw, cur_pitch) = mover.position();
         let [x, y, z] = dest_pos;
-        let (yaw, pitch) = match &rot {
-            TpRot::Keep => (cur_yaw, cur_pitch),
-            TpRot::Set(y, p) => (
+        // `LookAtEntity.perform` reads the target's anchor point when it runs,
+        // so a target that is itself an earlier subject of this command has
+        // already moved by the time it is applied.
+        let aim = match &rot {
+            TpRot::Facing(point) => Some(*point),
+            TpRot::FacingEntity(target, anchor) => Some(tp_anchor_point(target, *anchor)),
+            TpRot::Keep | TpRot::Set(..) => None,
+        };
+        let (yaw, pitch) = match (&rot, aim) {
+            (TpRot::Set(y, p), _) => (
                 tp_wrap_degrees(y.resolve(cur_yaw)),
                 tp_wrap_degrees(p.resolve(cur_pitch)),
             ),
             // Vanilla aims from the subject's feet-anchor at the destination.
-            TpRot::Facing(face) => tp_look_angles([x, y, z], *face),
+            (_, Some(point)) => tp_look_angles([x, y, z], point),
+            _ => (cur_yaw, cur_pitch),
         };
         if mover.teleport(dest_dim, x, y, z, yaw, pitch) {
             n += 1;
+            // `TeleportCommand.performTeleport` runs the look-at after
+            // `teleportTo`, and `ServerPlayer.lookAt` is the only sender of
+            // `player_look_at` (0x3f): the subject's own client, aimed from its
+            // feet anchor. `CommandSourceStack.getAnchor()` is FEET for every
+            // source this dispatch can build — `/execute anchored eyes` sets it
+            // on `ExecuteSource`, which never reaches `CmdCtx` (TODO(A9)) — so
+            // an EYES source anchor is a known gap, not a silent approximation
+            // of a reachable value.
+            if let (Some(point), TpMover::Player(client)) = (aim, mover) {
+                let target_entity = match &rot {
+                    TpRot::FacingEntity(target, anchor) => Some((target.id(), *anchor)),
+                    _ => None,
+                };
+                let _ = send_play_player_look_at(
+                    &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    TP_ANCHOR_FEET,
+                    (point[0], point[1], point[2]),
+                    target_entity,
+                );
+            }
         }
     }
     // `/tp` reports the number of entities it moved.
@@ -12352,6 +12397,7 @@ mod p5f_parity_tests {
     // Lane P5f — issues #96, #97, #98, #165, #167, #173, #175, #176, plus the
     // /forceload query result fix for `execute store result`.
     use super::*;
+    use std::io::Read;
     use std::net::TcpStream;
 
     fn p5f_ctx(me: Option<Arc<Client>>) -> CmdCtx {
@@ -12797,6 +12843,120 @@ mod p5f_parity_tests {
         assert!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing 0 0").starts_with("usage:"));
 
         mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != zeid && m.eid != zeid2);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != a.eid && c.eid != b.eid);
+    }
+
+    /// Every frame the server wrote to this socket, as `(packet id, payload)`.
+    /// A 50 ms quiet window collects a command's whole burst — `/tp` writes the
+    /// position packet first and the look-at after it.
+    fn p5f_frames(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        rx.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(read) = rx.read(&mut buf) {
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buf[..read]);
+        }
+        let mut frames = Vec::new();
+        let mut rest = pending.as_slice();
+        while let Some(len) = read_varint(&mut rest) {
+            let Ok(len) = usize::try_from(len) else { break };
+            if rest.len() < len {
+                break;
+            }
+            let mut body = &rest[..len];
+            rest = &rest[len..];
+            if let Some(id) = read_varint(&mut body) {
+                frames.push((id, body.to_vec()));
+            }
+        }
+        frames
+    }
+
+    /// The `player_look_at` (0x3f) body this socket received, if any.
+    fn p5f_look_at(rx: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut looks: Vec<Vec<u8>> = p5f_frames(rx)
+            .into_iter()
+            .filter(|(id, _)| *id == 0x3f)
+            .map(|(_, body)| body)
+            .collect();
+        assert!(looks.len() <= 1, "one look-at per teleported player");
+        looks.pop()
+    }
+
+    // #175 — `facing` is also the vanilla `ServerPlayer.lookAt` producer: the
+    // teleported player's own client gets `player_look_at` (0x3f) after the
+    // position packet. `ClientboundPlayerLookAtPacket.write` orders the body
+    // fromAnchor, x/y/z, atEntity, then the entity id + toAnchor when it is set.
+    #[test]
+    fn p5f_parity_tp_facing_emits_player_look_at() {
+        let _world = world_guard();
+        let (a, mut ra) = p5f_client(9201, "p5f-face-a", 0.5, 16.0, 0.5);
+        let (b, _rb) = p5f_client(9202, "p5f-face-b", 100.5, 70.0, -50.5);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([a.clone(), b.clone()]);
+        let ctx = p5f_ctx(None);
+        let point = |values: [f64; 3]| -> Vec<u8> {
+            values.into_iter().flat_map(|v| v.to_be_bytes()).collect()
+        };
+
+        // `facing <x> <y> <z>` — `TeleportCommand.LookAtPosition`: the packet
+        // carries the point and clears atEntity. The aim point centres integer
+        // X/Z tokens like every other `/tp` coordinate.
+        assert_eq!(
+            p5f_run(&ctx, "/tp p5f-face-a 8 64 8 facing 8 64 16"),
+            "Teleported 1 target(s)"
+        );
+        let look = p5f_look_at(&mut ra).expect("/tp facing emits 0x3f");
+        let mut want = vec![TP_ANCHOR_FEET];
+        want.extend_from_slice(&point([8.5, 64.0, 16.5]));
+        want.push(0);
+        assert_eq!(look, want);
+
+        // `facing entity <target> feet` — `LookAtEntity`: atEntity stays set,
+        // the body names the target id and the target's own anchor, and the
+        // position is the anchor point baked from that entity.
+        assert_eq!(
+            p5f_run(&ctx, "/tp p5f-face-a 8 64 8 facing entity p5f-face-b feet"),
+            "Teleported 1 target(s)"
+        );
+        let look = p5f_look_at(&mut ra).expect("/tp facing entity emits 0x3f");
+        let mut want = vec![TP_ANCHOR_FEET];
+        want.extend_from_slice(&point([100.5, 70.0, -50.5]));
+        want.push(1);
+        want.extend_from_slice(&[0xf2, 0x47]); // varint 9202 = p5f-face-b
+        want.push(TP_ANCHOR_FEET);
+        assert_eq!(look, want);
+
+        // The `eyes` anchor moves the aim point to the target's eye height. The
+        // pose table carries `1.62` as f32, so the widened f64 is what the
+        // anchor adds — a `1.62` f64 literal would not be byte-identical.
+        assert_eq!(
+            p5f_run(&ctx, "/tp p5f-face-a 8 64 8 facing entity p5f-face-b eyes"),
+            "Teleported 1 target(s)"
+        );
+        let look = p5f_look_at(&mut ra).expect("/tp facing entity eyes emits 0x3f");
+        let mut want = vec![TP_ANCHOR_FEET];
+        want.extend_from_slice(&point([100.5, 70.0 + f64::from(1.62f32), -50.5]));
+        want.push(1);
+        want.extend_from_slice(&[0xf2, 0x47]);
+        want.push(TP_ANCHOR_EYES);
+        assert_eq!(look, want);
+
+        // A teleport with no `facing` clause rotates nobody: no look-at.
+        assert_eq!(
+            p5f_run(&ctx, "/tp p5f-face-a 1 65 1"),
+            "Teleported 1 target(s)"
+        );
+        assert_eq!(p5f_look_at(&mut ra), None);
+
         clients()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

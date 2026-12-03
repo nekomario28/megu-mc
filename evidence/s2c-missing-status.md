@@ -6,7 +6,7 @@ Date: 2026-11-23. Scope: `src/play_protocol.rs` only. No commits/pushes.
 
 | Phase/Direction | Before | After | Remaining |
 |---|---|---|---|
-| Play/Clientbound | 119/124 | **123/124** | `0x3f player_look_at` |
+| Play/Clientbound | 119/124 | **124/124 (100%)** | — |
 | Configuration/Clientbound | 5/17 | **16/17** | `0x0b transfer` |
 | Login/Clientbound | 5/6 | 5/6 | `0x05 cookie_request` |
 
@@ -126,11 +126,32 @@ post-join burst)
   (`w1_live_wire_signed_chat_relays_0x39_and_session_fallback`,
   `w1_slash_chat_message_is_relayed_as_chat`) now assert `0x1e`.
 
+### `player_look_at` (`0x3f`) — the `/tp ... facing` producer
+
+- `ServerPlayer.lookAt(Anchor from, Entity target, Anchor to)` (obf `aqv.a(ff$a,bsr,ff$a)`)
+  aims the server-side rotation from `from.apply(this)` and then sends
+  `new ClientboundPlayerLookAtPacket(from, target, to)`; the point overload
+  (`aqv.a(ff$a,exc)`) sends the same packet with the resolved position and
+  `atEntity` cleared. `ClientboundPlayerLookAtPacket.write` (obf `aeb.a(vw)`)
+  orders the body `fromAnchor` (VarInt), `x`/`y`/`z` (3 x f64 BE), `atEntity`
+  (bool), then `entityId` (VarInt) + `toAnchor` (VarInt) while `atEntity` is set.
+- `TeleportCommand.performTeleport` (obf `aou.a`) wraps yaw/pitch, calls
+  `teleportTo`, and runs the `LookAt` *after* it. `LookAtPosition` (`aou$c`)
+  keeps the point; `LookAtEntity` (`aou$b`) resolves `anchor.apply(entity)` when
+  it runs and keeps the entity so the client can re-resolve it.
+- Wiring: `/tp ... facing <x> <y> <z>` sets `TpRot::Facing`, `/tp ... facing
+  entity <target> [feet|eyes]` sets `TpRot::FacingEntity`. After each successful
+  subject teleport, a player subject's own socket receives `0x3f` via
+  `send_play_player_look_at` with the source anchor `CommandSourceStack.getAnchor()`
+  defaults to (`FEET`). Non-player subjects only rotate server-side, matching
+  vanilla's `Entity.lookAt` branch.
+- Live wire pinned by `p5f_parity_tp_facing_emits_player_look_at` (position form,
+  `feet` and `eyes` entity forms, and the no-`facing` negative case).
+
 ## Intentionally not implemented — no genuine trigger
 
 | Packet | Reason |
 |---|---|
-| Play `0x3f player_look_at` | Encoder + `send_play_player_look_at` exist. The only real trigger is `/tp ... facing`, whose anchor/target data lives in `commands_core.rs` (`TpRot::Facing` → `tp_look_angles`) and is reduced to yaw/pitch before entering any `play_protocol.rs` call — outside the mandated file scope. Emitting with fabricated anchors would be fake emission. |
 | Config `0x0b transfer` | No host+port transfer feature exists anywhere in the server (no `ServerConfigurationPacketListenerImpl.transfer` equivalent); emitting it would be fake. |
 | Login `0x05 cookie_request` | Login-phase cookies exist solely for proxy login forwarding (Velocity-style); this server initiates no login-phase proxy handshake. Config `0x00` and play `0x16` cookie requests are implemented where the feature applies. |
 
@@ -161,6 +182,19 @@ post-join burst)
     to `HEAD`, so the pin predates this change.
 - `tools/v767_total_parity_audit.py` re-run after the change: Play 123/124,
   Configuration 16/17, Login 5/6.
+
+### `player_look_at` follow-up lane (static checks only — no builds in a lane)
+
+- `python3 tools/v767_total_parity_audit.py --verify-registry-integrity`:
+  Play/Clientbound **124/124 (100.00%)**, Configuration 16/17, Login 5/6,
+  exit 0.
+- `python3 tests/v767_total_parity_audit_test.py`: 30 tests OK, with the
+  `Play/Clientbound` gap pin now `[]`.
+- `python3 tools/cfg_fork_audit.py`: PASS (0 findings).
+- Central must run the build and `p5f_parity` unit tests: this lane does not
+  invoke cargo (host rule), so the live
+  `p5f_parity_tp_facing_emits_player_look_at` socket assertion is written but
+  unexecuted here.
 
 ## Known limitations
 
