@@ -1327,11 +1327,12 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
                 for window in batch:
                     session.send(forceload_command(window))
                 probes = readiness_probes(batch)
+                expected = len(probes)
                 while True:
                     for probe in probes:
                         session.send(probe)
                     if session.poll(
-                        lambda lines, n=len(probes): len(ready_tokens(lines)) >= n,
+                        lambda lines, n=expected: len(ready_tokens(lines)) >= n,
                         2.0,
                         since=since,
                     ):
