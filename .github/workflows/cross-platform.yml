@@ -62,7 +62,7 @@ jobs:
           restore-keys: cargo-sources-${{ runner.os }}-
       # setup-java v4 is deprecated upstream (it still runs on the retired Node 20
       # runtime); v5 is the documented migration target and runs on Node 24.
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
