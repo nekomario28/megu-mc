@@ -3041,9 +3041,6 @@ fn place_single_or_legacy<D: JigsawData>(
     let apply_waterlogging = effective_ls == LiquidSettings::ApplyWaterlogging;
     let mut fluid_sources: HashSet<Pos> = HashSet::new();
     let mut to_waterlog: Vec<Pos> = Vec::new();
-    // `StructureTemplate.placeInWorld` runs its two shape passes over the cells it
-    // actually wrote, so the jigsaw path has to collect them the same way.
-    let mut written: Vec<Pos> = Vec::new();
 
     for info in processed {
         let p = info.pos;
@@ -3075,7 +3072,6 @@ fn place_single_or_legacy<D: JigsawData>(
         if reg.needs_postprocess_shape(placed) {
             target.mark_shape(p);
         }
-        written.push(p);
 
         if let Some(nbt) = info.nbt.as_ref() {
             let bname = reg.name_of(placed);
@@ -3213,23 +3209,21 @@ fn place_single_or_legacy<D: JigsawData>(
     }
 
     if let Some(ctx) = target.live_ctx() {
-        // `StructureTemplate.placeInWorld`'s shape passes, which the jigsaw path
-        // used to skip (measured: they are what lets a fence/panes/wall written by
-        // an earlier piece pick up a connection to a block a later piece writes).
-        // Applied to the live target only: the `Scene` target exists to pin the
-        // *write sequence* against the recorded native oracle, and it carries no
-        // `TemplateWorld`, so running a pass there would need a second world adapter
-        // and would move every golden that has an outside neighbour.
-        let changed = crate::structure_template::apply_shape_passes(&written, ctx, reg);
-        // A shape write is a `setBlock`, so a cell that drops to a state with no
-        // block entity loses the one it had. Nothing a shape pass writes owns a
-        // block entity, so only the removal direction is reachable here.
-        for (p, state) in changed {
-            if crate::structure_template::block_entity_id(reg.name_of(state)).is_none() {
-                ctx.payloads.retain(|(q, _)| *q != p);
-            }
-        }
-
+        // No shape pass here, and none over the `Scene` target either: a jigsaw pool
+        // element places with `StructurePlaceSettings.setKnownShape(true)`
+        // (`SinglePoolElement.getSettings`, `eky.a(dmm,ejj,end,Z)`: `iconst_1` then
+        // `enp.b:(Z)Lenp`, the setter of field `j` that `enp.h` reads back), and
+        // `StructureTemplate.placeInWorld` gates BOTH passes on `!getKnownShape()`
+        // (`ent.a`: `enp.h()` then `ifne` past the exposed-face loop at
+        // `updateShapeAtEdge`, and again past the per-cell
+        // `Block.updateFromNeighbourShapes` call). Villages are the visible case: a
+        // farm template writes `wheat`/`carrots`/`potatoes` on `farmland`, and
+        // `CropBlock.canSurvive` (`dht.a(dtc,dcz,jd)`: `getRawBrightness(pos,0) >= 8`
+        // then `BushBlock.canSurvive`) answers false in a FEATURES-stage chunk, whose
+        // light engine has not run, so running the pass deleted all 53 crops the
+        // pinned server keeps. Cross-piece connections (fences, panes, walls, stairs)
+        // belong to `LevelChunk.postProcessGeneration`'s `SHAPE_CHECK_BLOCKS` pass,
+        // which the writes below still file through `mark_shape`.
         let placement = crate::structure_template::Placement {
             origin: piece_pos,
             pivot: (0, 0, 0),

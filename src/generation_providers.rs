@@ -558,9 +558,17 @@ impl Bsp {
 /// (`noise` for a `NoiseProvider`, `slow_noise` for the second one a
 /// `DualNoiseProvider` carries); both noises of a dual provider are built from the *same*
 /// `seed` (`egl.<init>` passes it to `egm.<init>` and to `eoh.b(dzx(new dyz(seed)), ...)`).
+///
+/// `NoiseParameters`' codec field is spelled `firstOctave` in the pinned 1.21.1 data
+/// (`data/minecraft/worldgen/configured_feature/flower_meadow.json`) and `first_octave`
+/// only from the 1.21.2 re-encoding. Reading the later spelling alone silently took the
+/// `-4` fallback for both noises of the one shipped `dual_noise_provider`, which moved
+/// every meadow flower to a neighbouring entry of the eight-state palette.
 fn noise_j_key(j: &J, key: &str) -> Option<Normal> {
     let noise = js(j, key)?;
-    let fo = jint(noise, "first_octave", -4);
+    let fo = js(noise, "firstOctave")
+        .or_else(|| js(noise, "first_octave"))
+        .map(|v| v.num() as i32)?;
     let mut amps = vec![];
     for v in jarr(noise, "amplitudes")? {
         amps.push(v.num());
@@ -2161,5 +2169,52 @@ mod tests {
             .is_none(),
             "slow_noise is a required member"
         );
+    }
+
+    /// `NoiseParameters` carries `firstOctave` in 1.21.1 (`flower_meadow.json`), not
+    /// `first_octave`. Reading only the 1.21.2 spelling left both noises of the one
+    /// shipped `dual_noise_provider` at the `-4` fallback, so every meadow flower moved
+    /// to a neighbouring entry of the eight-state palette: the pinned server answered
+    /// `dandelion` at `(-523,108,-261)` and `azure_bluet` at `(-516,104,-257)`, and the
+    /// provider answered `poppy` for both.
+    ///
+    /// The expected states below are what the pinned 1.21.1 provider answers at those
+    /// world positions (`DualNoiseProvider.getState`, `egl.a(ayw,jd)`, resolved through
+    /// `egn.a(List,double)`'s `clamp((1+v)/2, 0, 0.9999) * size` slot); the positions are
+    /// cells the M2 meadow capture shows the two sides disagreeing on.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn dual_noise_provider_reads_the_1211_first_octave_spelling() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        // `data/minecraft/worldgen/configured_feature/flower_meadow.json`'s own
+        // `to_place`: eight states, variety [1,3], seed 2345, fast octave -3, slow -10.
+        let to_place = r#"{"type":"minecraft:dual_noise_provider",
+            "noise":{"amplitudes":[1.0],"firstOctave":-3},"scale":1.0,"seed":2345,
+            "slow_noise":{"amplitudes":[1.0],"firstOctave":-10},"slow_scale":1.0,
+            "states":[
+                {"Name":"minecraft:tall_grass","Properties":{"half":"lower"}},
+                {"Name":"minecraft:allium"},{"Name":"minecraft:poppy"},
+                {"Name":"minecraft:azure_bluet"},{"Name":"minecraft:dandelion"},
+                {"Name":"minecraft:cornflower"},{"Name":"minecraft:oxeye_daisy"},
+                {"Name":"minecraft:short_grass"}],
+            "variety":[1,3]}"#;
+        let p = p_bsp(&j(to_place)).expect("the shipped flower_meadow provider must parse");
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        for (pos, want) in [
+            ((-523, 108, -261), "minecraft:dandelion"),
+            ((-526, 104, -239), "minecraft:dandelion"),
+            ((-516, 104, -257), "minecraft:azure_bluet"),
+            ((-515, 104, -272), "minecraft:dandelion"),
+            ((-499, 106, -232), "minecraft:cornflower"),
+        ] {
+            assert_eq!(
+                p.get(&mut ctx, &mut Xor::seed(0), pos.0, pos.1, pos.2),
+                reg.state_of(want, None),
+                "{pos:?} must answer the state the pinned provider answers"
+            );
+        }
     }
 }

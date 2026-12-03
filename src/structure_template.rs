@@ -1095,6 +1095,206 @@ fn outside_clip(p: Pos, clip: [i32; 6]) -> bool {
     p.0 < clip[0] || p.1 < clip[1] || p.2 < clip[2] || p.0 > clip[3] || p.1 > clip[4] || p.2 > clip[5]
 }
 
+// ---------- trial spawner / vault block-entity codec canon ----------
+
+fn empty_compound() -> Tag {
+    Tag::Compound(BTreeMap::new())
+}
+
+fn float_tag(value: f32) -> Tag {
+    Tag::Float(value.to_bits())
+}
+
+/// An NBT numeric tag as the codecs see it: `Codec.INT`/`Codec.FLOAT` accept an int or
+/// a float element, so a template may spell `total_mobs` as `6` and get `6.0f`.
+fn numeric_value(tag: &Tag) -> Option<f64> {
+    match tag {
+        Tag::Byte(v) => Some(f64::from(*v)),
+        Tag::Short(v) => Some(f64::from(*v)),
+        Tag::Int(v) => Some(f64::from(*v)),
+        Tag::Long(v) => Some(*v as f64),
+        Tag::Float(bits) => Some(f64::from(f32::from_bits(*bits))),
+        Tag::Double(bits) => Some(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+fn is_empty_list(tag: &Tag) -> bool {
+    matches!(tag, Tag::List(_, entries) if entries.is_empty())
+}
+
+/// `CompoundTag.merge(CompoundTag)`: the receiver's keys, then every `other` key wins,
+/// and an `other` value that is the `TAG_END` sentinel REMOVES the key (`merge`'s
+/// documented way to delete an inherited field).
+fn merge_compounds(base: &Tag, over: &Tag) -> Tag {
+    let mut out = match base {
+        Tag::Compound(fields) => fields.clone(),
+        _ => BTreeMap::new(),
+    };
+    if let Tag::Compound(fields) = over {
+        for (key, value) in fields {
+            if matches!(value, Tag::End) {
+                out.remove(key);
+            } else {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Tag::Compound(out)
+}
+
+/// `TrialSpawnerConfig` (`dsg`) after a `TrialSpawnerConfig.CODEC` decode.
+///
+/// The codec builds every field with `lenientOptionalFieldOf(name, DEFAULT.field)`
+/// (`dsg.a(RecordCodecBuilder$Instance)`), where `DEFAULT` is `dsg.a` =
+/// `new TrialSpawnerConfig(4, 6.0f, 2.0f, 2.0f, 1.0f, 40, empty,
+/// [key@3, consumables@7], items_to_drop_when_ominous)`. Encoding therefore omits a
+/// scalar that equals its default, and omits a list/key field only when the parsed value
+/// *is* the default instance — which is the case exactly when the input compound did not
+/// carry the key (an empty `spawn_potentials` decodes to the shared empty list, so it is
+/// omitted too, while an empty `loot_tables_to_eject` is a fresh list and is written).
+#[derive(PartialEq)]
+struct TrialSpawnerConfig {
+    ints: [i32; 2],
+    floats: [f32; 4],
+    spawn_potentials: Option<Tag>,
+    loot_tables_to_eject: Option<Tag>,
+    items_to_drop_when_ominous: Option<Tag>,
+}
+
+impl TrialSpawnerConfig {
+    const INT_FIELDS: [(&'static str, i32); 2] = [("spawn_range", 4), ("ticks_between_spawn", 40)];
+    const FLOAT_FIELDS: [(&'static str, f32); 4] = [
+        ("total_mobs", 6.0),
+        ("simultaneous_mobs", 2.0),
+        ("total_mobs_added_per_player", 2.0),
+        ("simultaneous_mobs_added_per_player", 1.0),
+    ];
+
+    fn decode(input: &Tag) -> Self {
+        let mut config = Self {
+            ints: Self::INT_FIELDS.map(|(_, default)| default),
+            floats: Self::FLOAT_FIELDS.map(|(_, default)| default),
+            spawn_potentials: None,
+            loot_tables_to_eject: None,
+            items_to_drop_when_ominous: None,
+        };
+        for (slot, (name, _)) in Self::INT_FIELDS.iter().enumerate() {
+            if let Some(value) = input.get(name).and_then(numeric_value) {
+                config.ints[slot] = value as i32;
+            }
+        }
+        for (slot, (name, _)) in Self::FLOAT_FIELDS.iter().enumerate() {
+            if let Some(value) = input.get(name).and_then(numeric_value) {
+                config.floats[slot] = value as f32;
+            }
+        }
+        config.spawn_potentials = input.get("spawn_potentials").cloned();
+        config.loot_tables_to_eject = input.get("loot_tables_to_eject").cloned();
+        config.items_to_drop_when_ominous = input.get("items_to_drop_when_ominous").cloned();
+        config
+    }
+
+    fn encode(&self) -> Tag {
+        let mut fields = BTreeMap::new();
+        for (slot, (name, default)) in Self::INT_FIELDS.iter().enumerate() {
+            if self.ints[slot] != *default {
+                fields.insert(NbtString::text(name), Tag::Int(self.ints[slot]));
+            }
+        }
+        for (slot, (name, default)) in Self::FLOAT_FIELDS.iter().enumerate() {
+            if self.floats[slot] != *default {
+                fields.insert(NbtString::text(name), float_tag(self.floats[slot]));
+            }
+        }
+        let potentials = self
+            .spawn_potentials
+            .as_ref()
+            .filter(|list| !is_empty_list(list));
+        if let Some(list) = potentials {
+            fields.insert(NbtString::text("spawn_potentials"), list.clone());
+        }
+        for (name, value) in [
+            ("loot_tables_to_eject", &self.loot_tables_to_eject),
+            (
+                "items_to_drop_when_ominous",
+                &self.items_to_drop_when_ominous,
+            ),
+        ] {
+            if let Some(value) = value {
+                fields.insert(NbtString::text(name), value.clone());
+            }
+        }
+        Tag::Compound(fields)
+    }
+}
+
+/// `TrialSpawnerBlockEntity` (`dsc`)'s load+save round trip.
+///
+/// `dsc.a(ub,jo$a)` (loadAdditional) rewrites the tag before decoding:
+/// `tag.put("ominous_config", tag.getCompound("normal_config").copy()
+/// .merge(tag.getCompound("ominous_config")))` whenever `normal_config` is present, so the
+/// normal config is the ominous one's *base*. A trial-chamber spawner ships only
+/// `{loot_tables_to_eject, simultaneous_mobs: 2.0, total_mobs: 4.0}` as its ominous
+/// override and inherits the normal config's `spawn_potentials`, `ticks_between_spawn` and
+/// per-player additions. `dsc.b(ub,jo$a)` (saveAdditional) then writes the canonical
+/// `normal_config` and `TrialSpawner.getOminousConfigForSerialization()` (`dsf.n`), which
+/// answers `TrialSpawnerConfig.DEFAULT` — an empty compound — when the ominous config
+/// equals the normal one. Fields outside the two configs (`spawn_data` and the encounter
+/// counters) are carried through: no shipped template sets them, and `TrialSpawnerData`'s
+/// codec is not re-derived here.
+fn trial_spawner_block_entity(tag: &Tag) -> Tag {
+    let normal_input = tag
+        .get("normal_config")
+        .cloned()
+        .unwrap_or_else(empty_compound);
+    let ominous_input = tag
+        .get("ominous_config")
+        .cloned()
+        .unwrap_or_else(empty_compound);
+    let normal = TrialSpawnerConfig::decode(&normal_input);
+    let ominous = if tag.get("normal_config").is_some() {
+        TrialSpawnerConfig::decode(&merge_compounds(&normal_input, &ominous_input))
+    } else {
+        TrialSpawnerConfig::decode(&ominous_input)
+    };
+    let mut fields = match tag {
+        Tag::Compound(fields) => fields.clone(),
+        _ => BTreeMap::new(),
+    };
+    fields.remove(&NbtString::text("ominous_config"));
+    fields.insert(NbtString::text("normal_config"), normal.encode());
+    fields.insert(
+        NbtString::text("ominous_config"),
+        if ominous == normal {
+            empty_compound()
+        } else {
+            ominous.encode()
+        },
+    );
+    Tag::Compound(fields)
+}
+
+/// `VaultBlockEntity` (`dsk`)'s load+save round trip: `dsk.b(ub,jo$a)` writes `config`
+/// (`dsm.c`), `shared_data` (`dso.b`) and `server_data` (`dsn.b`), and both data codecs
+/// default every field (empty `connected_players`/`rewarded_players`/`items_to_eject`,
+/// `state_updating_resumes_at` 0, `total_ejections_needed` 0,
+/// `connected_particles_range` 4.0, empty `display_item`), so a template that ships
+/// neither stages two empty compounds. A template-supplied compound is carried through
+/// unchanged: re-deriving its own default-valued-key omission needs those two field
+/// tables, and no shipped template carries one — debt, kept visible in the test below.
+fn vault_block_entity(tag: &Tag) -> Tag {
+    let mut fields = match tag {
+        Tag::Compound(fields) => fields.clone(),
+        _ => BTreeMap::new(),
+    };
+    for key in ["shared_data", "server_data"] {
+        let value = tag.get(key).cloned().unwrap_or_else(empty_compound);
+        fields.insert(NbtString::text(key), value);
+    }
+    Tag::Compound(fields)
+}
+
 fn write_template_block(
     ctx: &mut crate::generation_context::FC, reg: &BReg, placement: Placement,
     block: &BlockInfo, clip: [i32; 6], written: &mut Vec<Pos>,
@@ -1584,7 +1784,7 @@ impl Template {
             return Self::spawner_payload(tag);
         }
         if matches!(name, "minecraft:trial_spawner" | "minecraft:vault") {
-            return Self::verbatim_block_entity_payload(tag);
+            return Self::block_entity_payload(tag, name);
         }
         if matches!(name, "minecraft:suspicious_sand" | "minecraft:suspicious_gravel")
             && tag.get("LootTable").is_some()
@@ -1657,19 +1857,29 @@ impl Template {
         Ok(crate::generation_payload::GenerationPayload::SpawnerEntity(id))
     }
 
-    /// A trial spawner's or vault's block-entity NBT, carried verbatim. These
-    /// block entities are configured by open-ended, data-driven compounds —
-    /// the trial spawner's `normal_config`/`ominous_config`/`spawn_potentials`
-    /// (which name the breeze/zombie/bogged a trial chamber spawns) and the
-    /// vault's `config`/`shared_data` — so flattening them into payload fields
-    /// would drop exactly the content the template ships. The tag is validated
-    /// as a string-keyed compound and serialized once; the runtime handoff
-    /// re-parses the bytes into the live block-entity store.
-    fn verbatim_block_entity_payload(
+    /// A trial spawner's or vault's block-entity NBT. These block entities are
+    /// configured by open-ended, data-driven compounds — the trial spawner's
+    /// `normal_config`/`ominous_config`/`spawn_potentials` (which name the
+    /// breeze/zombie/bogged a trial chamber spawns) and the vault's
+    /// `config`/`shared_data`/`server_data` — so flattening them into payload fields
+    /// would drop exactly the content the template ships. The template tag is the
+    /// *input* to both block entities' `loadAdditional`, not their saved form, so the
+    /// payload is the codec canonical form (see [`trial_spawner_block_entity`] and
+    /// [`vault_block_entity`]) rather than the template's bytes: the pinned server
+    /// saves a trial spawner's ominous config merged with its normal config and a
+    /// vault's two default-empty data compounds, and carrying the template through
+    /// verbatim lost both.
+    fn block_entity_payload(
         tag: &Tag,
+        name: &str,
     ) -> Result<crate::generation_payload::GenerationPayload, &'static str> {
         validate_compound_key_encoding(tag)?;
-        let bytes = crate::nbt::write_named(&NbtString::text(""), tag)
+        let canonical = match name {
+            "minecraft:trial_spawner" => trial_spawner_block_entity(tag),
+            "minecraft:vault" => vault_block_entity(tag),
+            _ => tag.clone(),
+        };
+        let bytes = crate::nbt::write_named(&NbtString::text(""), &canonical)
             .map_err(|_| "template block entity NBT must encode")?;
         Ok(crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes))
     }
@@ -4336,13 +4546,26 @@ mod tests {
         }
     }
 
-    /// A trial spawner's `normal_config`/`ominous_config`/`spawn_potentials` and
-    /// a vault's `config`/`shared_data` are data-driven configuration the payload
-    /// seam must carry verbatim: dropping them is what made generated trial
-    /// chambers inert. Neither block may pass through, and the staged payload
-    /// round-trips every byte of the template NBT.
+    /// A trial spawner's and a vault's block-entity NBT is the *input* to the two
+    /// block entities' `loadAdditional`, not their saved form, so the payload is the
+    /// codec canonical form. Dropping the configs is what made generated trial chambers
+    /// inert; carrying the template's bytes through instead loses the rest of what the
+    /// pinned server saves, which is what this pins:
+    ///
+    /// * a trial spawner's `ominous_config` is decoded over a base of its own
+    ///   `normal_config` (`TrialSpawnerBlockEntity.loadAdditional`, `dsc.a`, merges the
+    ///   normal compound into the ominous one), so a trial-chamber spawner that ships only
+    ///   `{loot_tables_to_eject, simultaneous_mobs, total_mobs}` as its ominous override
+    ///   inherits the normal config's `spawn_potentials`, `ticks_between_spawn` and
+    ///   per-player additions, exactly as the pinned 1.21.1 server saved it;
+    /// * every `TrialSpawnerConfig` field is `lenientOptionalFieldOf(name, DEFAULT.field)`
+    ///   (`dsg.a`, `dsg.a` is `(4, 6.0f, 2.0f, 2.0f, 1.0f, 40, empty, ...)`), and the encode
+    ///   omits a scalar equal to its default — the merged `simultaneous_mobs: 2.0` is gone;
+    /// * a vault writes `shared_data` and `server_data` even when nothing set them
+    ///   (`VaultBlockEntity.saveAdditional`, `dsk.b`, `dso.b`/`dsn.b` encode the defaults to
+    ///   two empty compounds).
     #[test]
-    fn trial_spawner_and_vault_nbt_stage_verbatim() {
+    fn trial_spawner_and_vault_nbt_stage_the_codec_canonical_form() {
         use crate::generation_payload::GenerationPayload;
         let reg = crate::block_registry::breg().unwrap();
         let tag = |entries: Vec<(&str, Tag)>| {
@@ -4353,85 +4576,145 @@ mod tests {
                     .collect(),
             )
         };
+        let spawn_potential = |id: &str| {
+            Tag::List(
+                10,
+                vec![tag(vec![
+                    ("weight", Tag::Int(1)),
+                    (
+                        "data",
+                        tag(vec![(
+                            "entity",
+                            tag(vec![("id", Tag::String(NbtString::text(id)))]),
+                        )]),
+                    ),
+                ])],
+            )
+        };
+        let ejectables = || {
+            Tag::List(
+                10,
+                vec![
+                    tag(vec![
+                        (
+                            "data",
+                            Tag::String(NbtString::text(
+                                "minecraft:spawners/ominous/trial_chamber/key",
+                            )),
+                        ),
+                        ("weight", Tag::Int(3)),
+                    ]),
+                    tag(vec![
+                        (
+                            "data",
+                            Tag::String(NbtString::text(
+                                "minecraft:spawners/ominous/trial_chamber/consumables",
+                            )),
+                        ),
+                        ("weight", Tag::Int(7)),
+                    ]),
+                ],
+            )
+        };
+        // `data/minecraft/structure/trial_chambers/spawner/breeze/breeze.nbt`'s own two
+        // configs: the normal one full, the ominous one a three-field override.
+        let normal_in = tag(vec![
+            ("simultaneous_mobs", float_tag(1.0)),
+            ("simultaneous_mobs_added_per_player", float_tag(0.5)),
+            ("spawn_potentials", spawn_potential("minecraft:breeze")),
+            ("ticks_between_spawn", Tag::Int(20)),
+            ("total_mobs", float_tag(2.0)),
+            ("total_mobs_added_per_player", float_tag(1.0)),
+        ]);
+        let ominous_in = tag(vec![
+            ("loot_tables_to_eject", ejectables()),
+            ("simultaneous_mobs", float_tag(2.0)),
+            ("total_mobs", float_tag(4.0)),
+        ]);
         let trial = reg.state_of("minecraft:trial_spawner", None);
         let trial_tag = tag(vec![
-            ("id", Tag::String(NbtString::text("minecraft:trial_spawner"))),
-            ("normal_config", tag(vec![
-                ("spawn_range", Tag::Int(4)),
-                ("total_mobs", Tag::Int(6)),
-                ("simultaneous_mobs", Tag::Int(2)),
-                ("spawn_potentials", Tag::List(10, vec![tag(vec![
-                    ("weight", Tag::Int(1)),
-                    ("data", tag(vec![(
-                        "entity",
-                        tag(vec![("id", Tag::String(NbtString::text("minecraft:breeze")))]),
-                    )])),
-                ])])),
-            ])),
-            ("ominous_config", tag(vec![
-                ("total_mobs", Tag::Int(8)),
-                ("spawn_potentials", Tag::List(10, vec![tag(vec![
-                    ("weight", Tag::Int(1)),
-                    ("data", tag(vec![(
-                        "entity",
-                        tag(vec![("id", Tag::String(NbtString::text("minecraft:bogged")))]),
-                    )])),
-                ])])),
-            ])),
-            ("spawn_potentials", Tag::List(10, vec![tag(vec![
-                ("weight", Tag::Int(1)),
-                ("data", tag(vec![(
-                    "entity",
-                    tag(vec![("id", Tag::String(NbtString::text("minecraft:zombie")))]),
-                )])),
-            ])])),
+            ("normal_config", normal_in.clone()),
+            ("ominous_config", ominous_in.clone()),
         ]);
         assert!(
             !Template::is_passthrough_block_entity(trial, &trial_tag, reg),
             "a configured trial spawner must not pass through"
         );
         let vault = reg.state_of("minecraft:vault", None);
-        let vault_tag = tag(vec![
-            ("id", Tag::String(NbtString::text("minecraft:vault"))),
-            ("config", tag(vec![
-                ("loot_table", Tag::String(NbtString::text(
-                    "minecraft:chests/trial_chambers/reward",
-                ))),
-                ("activation_range", Tag::Int(4)),
-            ])),
-            ("shared_data", tag(vec![
-                ("connected_players", Tag::List(11, vec![])),
-                ("honor_roll", Tag::List(11, vec![])),
-            ])),
+        let vault_config = tag(vec![
+            (
+                "loot_table",
+                Tag::String(NbtString::text(
+                    "minecraft:chests/trial_chambers/reward_ominous",
+                )),
+            ),
+            (
+                "key_item",
+                tag(vec![
+                    ("id", Tag::String(NbtString::text("minecraft:ominous_trial_key"))),
+                    ("count", Tag::Int(1)),
+                ]),
+            ),
         ]);
+        let vault_tag = tag(vec![("config", vault_config.clone())]);
         assert!(
             !Template::is_passthrough_block_entity(vault, &vault_tag, reg),
             "a configured vault must not pass through"
         );
-        for (state, block_tag, needle) in [
-            (trial, &trial_tag, "minecraft:breeze"),
-            (vault, &vault_tag, "minecraft:chests/trial_chambers/reward"),
-        ] {
+
+        let staged = |block_tag: &Tag, state: u32| {
             let payload = Template::staged_payload(block_tag, state, reg)
                 .expect("trial spawner/vault NBT stages");
             let GenerationPayload::BlockEntityNbt(bytes) = payload else {
-                panic!("trial spawner/vault stage a verbatim NBT payload");
+                panic!("trial spawner/vault stage an NBT payload");
             };
-            let (name, restored) =
-                crate::nbt::read_named(&bytes).expect("staged NBT parses back");
+            let (name, restored) = crate::nbt::read_named(&bytes).expect("staged NBT parses back");
             assert!(name.0.is_empty());
-            // The codec is canonical: an empty list's declared element type
-            // normalizes away, so byte-verbatim means "everything the canonical
-            // codec preserves" — the round-trip of the fixture itself.
-            let encoded = crate::nbt::write_named(&NbtString::text(""), block_tag).unwrap();
-            let (_, canonical) = crate::nbt::read_named(&encoded).unwrap();
-            assert_eq!(
-                &restored, &canonical,
-                "the payload carries everything the canonical codec preserves"
-            );
-            let haystack = String::from_utf8_lossy(&encoded);
-            assert!(haystack.contains(needle), "the configured content survives");
-        }
+            restored
+        };
+
+        // The merged ominous config: the normal config's fields, then the override.
+        let want_ominous = tag(vec![
+            ("loot_tables_to_eject", ejectables()),
+            ("simultaneous_mobs_added_per_player", float_tag(0.5)),
+            ("spawn_potentials", spawn_potential("minecraft:breeze")),
+            ("ticks_between_spawn", Tag::Int(20)),
+            ("total_mobs", float_tag(4.0)),
+            ("total_mobs_added_per_player", float_tag(1.0)),
+        ]);
+        assert_eq!(
+            staged(&trial_tag, trial),
+            tag(vec![
+                ("normal_config", normal_in),
+                ("ominous_config", want_ominous),
+            ]),
+            "the normal config is the ominous config's base, and no default-valued field survives"
+        );
+        assert_eq!(
+            staged(&vault_tag, vault),
+            tag(vec![
+                ("config", vault_config),
+                ("shared_data", empty_compound()),
+                ("server_data", empty_compound()),
+            ]),
+            "a vault always saves both data compounds, empty when nothing set them"
+        );
+        // `TrialSpawner.getOminousConfigForSerialization` (`dsf.n`) answers
+        // `TrialSpawnerConfig.DEFAULT` when the ominous config equals the normal one.
+        let equal_tag = tag(vec![
+            ("normal_config", normal_in.clone()),
+            ("ominous_config", normal_in.clone()),
+        ]);
+        let restored = staged(&equal_tag, trial);
+        assert_eq!(
+            restored.get("ominous_config"),
+            Some(&empty_compound()),
+            "an ominous config equal to the normal one serializes as the default record"
+        );
+        // A template that ships neither config still stages both, as the default record.
+        let bare = staged(&tag(vec![]), trial);
+        assert_eq!(bare.get("normal_config"), Some(&empty_compound()));
+        assert_eq!(bare.get("ominous_config"), Some(&empty_compound()));
     }
 
     /// `SpawnData.entity.id` is the one spawner field the runtime model keeps;
