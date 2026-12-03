@@ -4685,7 +4685,7 @@ mod tests {
         assert_eq!(
             staged(&trial_tag, trial),
             tag(vec![
-                ("normal_config", normal_in),
+                ("normal_config", normal_in.clone()),
                 ("ominous_config", want_ominous),
             ]),
             "the normal config is the ominous config's base, and no default-valued field survives"
