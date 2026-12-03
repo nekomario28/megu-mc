@@ -309,8 +309,16 @@ pub(crate) struct BlockEntityRecord {
     /// The container `Items` list as `BlockEntity.saveWithoutMetadata` writes it
     /// (for example the igloo basement brewing stand's splash potion).
     pub(crate) items: Option<Tag>,
-    /// Entity id inside `SpawnData.entity.id` for `minecraft:mob_spawner`.
-    pub(crate) spawner_entity: Option<String>,
+    /// The generation payload this record stages, decided where the template's tag and
+    /// the placed state are both in hand (`Template::staged_payload`).
+    ///
+    /// It is the whole of what the record carries to the runtime: a sign's four lines, a
+    /// brewing stand's pots, a chest's table. Without it the template structures staged
+    /// only a loot table, so the igloo's `<----`/`---->` wall sign saved with four empty
+    /// lines and its splash-of-weakness brewing stand with no items. `None` means the
+    /// write created a block entity the template ships nothing for (a marker, a bed, a
+    /// skull), which saves as its own default.
+    pub(crate) payload: Option<crate::generation_payload::GenerationPayload>,
 }
 
 /// `blockEntities` is a map keyed by position; a write that creates no block
@@ -374,7 +382,9 @@ pub(crate) struct PlacementOut {
 
 /// Route a placement's entity spawns and block-entity events to the generation payload store.
 ///
-/// `SPIPE_PAYLOAD` names every dropped shape so a missing payload is observable
+/// A `Set` event carries the payload its tag staged (`BlockEntityRecord::payload`), so this
+/// is a transfer, not a second interpretation of the record. `SPIPE_PAYLOAD` names every
+/// block entity a write created with nothing to stage, so a missing payload is observable
 /// rather than assumed.
 pub(crate) fn stage_payloads(
     ctx: &mut crate::generation_context::FC<'_>,
@@ -404,40 +414,14 @@ pub(crate) fn stage_payloads(
             // itself already replaced the state.
             continue;
         };
-        if record.id == "minecraft:mob_spawner" {
-            if let Some(entity_id) = record.spawner_entity {
-                ctx.push_spawner(record.pos, &entity_id);
-                continue;
-            }
-        }
-        let Some(table) = record.loot_table else {
-            if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
-                eprintln!(
-                    "SPIPE_PAYLOAD unrouted {} at {:?} (items={})",
-                    record.id,
-                    record.pos,
-                    record.items.is_some()
-                );
-            }
-            continue;
-        };
-        let kind = match crate::generation_payload::ContainerKind::for_block(record.id) {
-            Some(kind) => kind,
+        match record.payload {
+            Some(payload) => ctx.payloads.push((record.pos, payload)),
             None => {
                 if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
-                    eprintln!("SPIPE_PAYLOAD no store for {} at {:?}", record.id, record.pos);
+                    eprintln!("SPIPE_PAYLOAD unrouted {} at {:?}", record.id, record.pos);
                 }
-                continue;
             }
-        };
-        ctx.payloads.push((
-            record.pos,
-            crate::generation_payload::GenerationPayload::LootContainer {
-                kind,
-                loot_table: table,
-                loot_seed: record.loot_seed,
-            },
-        ));
+        }
     }
 }
 
@@ -914,7 +898,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 }
             }
             out.be_events
-                .push(BeEvent::Set(block_entity_record(block.pos, &state_name, tag)));
+                .push(BeEvent::Set(block_entity_record(block.pos, state, reg, tag)));
         } else if let Some(id) = block_entity_id(&state_name) {
             out.be_events.push(BeEvent::Set(BlockEntityRecord {
                 pos: block.pos,
@@ -922,7 +906,7 @@ pub(crate) fn place_in_world<W: TemplateWorld>(
                 loot_table: None,
                 loot_seed: None,
                 items: None,
-                spawner_entity: None,
+                payload: None,
             }));
         } else {
             // A successful write whose state creates no block entity removes the
@@ -1059,7 +1043,7 @@ fn record_shape_write(out: &mut PlacementOut, reg: &BReg, pos: Pos, state: u32) 
             loot_table: None,
             loot_seed: None,
             items: None,
-            spawner_entity: None,
+            payload: None,
         })),
         None => out.be_events.push(BeEvent::Clear(pos)),
     }
@@ -1087,8 +1071,15 @@ fn waterlog<W: TemplateWorld>(world: &mut W, pos: Pos, state: u32) -> u32 {
 }
 
 /// The saved-tag view of one block entity: loot table + seed, or the container
-/// `Items` list re-encoded the way `ItemStack.save` writes it.
-fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityRecord {
+/// `Items` list re-encoded the way `ItemStack.save` writes it — plus the payload its tag
+/// stages.
+///
+/// The payload is decided here because this is the one point where the placed state and
+/// the template's tag meet: `Template::staged_payload` is the owner of "which payload does
+/// this block entity become", and the jigsaw pipeline asks the same function, so the two
+/// placement paths cannot disagree about a sign's text or a brewing stand's pots.
+fn block_entity_record(pos: Pos, state: u32, reg: &BReg, tag: &Tag) -> BlockEntityRecord {
+    let state_name = reg.name_of(state);
     let id = block_entity_id(state_name).unwrap_or("minecraft:chest");
     let loot_table = nbt_str(tag, "LootTable");
     let loot_seed = nbt_long(tag, "LootTableSeed");
@@ -1097,12 +1088,20 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
     } else {
         saved_items(tag)
     };
-    let spawner_entity = if id == "minecraft:mob_spawner" {
-        tag.get("SpawnData")
-            .and_then(|d| d.get("entity"))
-            .and_then(|e| nbt_str(e, "id"))
-    } else {
+    let payload = if crate::structure_template::Template::is_passthrough_block_entity(
+        state, tag, reg,
+    ) {
         None
+    } else {
+        match crate::structure_template::Template::staged_payload(tag, state, reg) {
+            Ok(payload) => Some(payload),
+            Err(reason) => {
+                if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+                    eprintln!("SPIPE_PAYLOAD {id} at {pos:?} refused: {reason}");
+                }
+                None
+            }
+        }
     };
     BlockEntityRecord {
         pos,
@@ -1110,7 +1109,7 @@ fn block_entity_record(pos: Pos, state_name: &str, tag: &Tag) -> BlockEntityReco
         loot_table,
         loot_seed,
         items,
-        spawner_entity,
+        payload,
     }
 }
 
@@ -4321,7 +4320,7 @@ impl Piece {
                     loot_table: None,
                     loot_seed: None,
                     items: None,
-                    spawner_entity: None,
+                    payload: None,
                 })),
                 None => out.be_events.push(BeEvent::Clear(info.pos)),
             }
@@ -4386,7 +4385,7 @@ impl Piece {
                         loot_table: Some(table.to_string()),
                         loot_seed: Some(seed),
                         items: None,
-                        spawner_entity: None,
+                        payload: Some(piece_loot_container_payload(table, seed)),
                     }));
                 } else if metadata == "drowned" {
                     out.entities.push(EntitySpawn {
@@ -4629,9 +4628,27 @@ fn set_block_entity_loot(out: &mut PlacementOut, pos: Pos, table: &str, seed: i6
             if record.pos == pos && record.id == "minecraft:chest" {
                 record.loot_table = Some(table.to_string());
                 record.loot_seed = Some(seed);
+                // The payload was settled when the record was made, before this table
+                // existed; restate it, or the export writes the empty container the
+                // chest started as instead of the table native saves.
+                record.payload = Some(piece_loot_container_payload(table, seed));
                 return;
             }
         }
+    }
+}
+
+/// The payload a chest a piece seeds by hand stages: its table, its draw, and no
+/// template record to carry.
+fn piece_loot_container_payload(
+    table: &str,
+    seed: i64,
+) -> crate::generation_payload::GenerationPayload {
+    crate::generation_payload::GenerationPayload::LootContainer {
+        kind: crate::generation_payload::ContainerKind::Chest,
+        loot_table: table.to_string(),
+        loot_seed: Some(seed),
+        record: None,
     }
 }
 
@@ -6680,7 +6697,7 @@ pub(crate) mod generic_structures {
                             loot_table: None,
                             loot_seed: None,
                             items: None,
-                            spawner_entity: None,
+                            payload: None,
                         })),
                         None => out.be_events.push(BeEvent::Clear(info.pos)),
                     }
@@ -10241,5 +10258,116 @@ mod support_shape_matrix_tests {
             assert_eq!(set.structures.len(), 1);
             let _ = root;
         }
+    }
+
+    /// One owner for "which payload does this template block entity become".
+    ///
+    /// The twelve template structures used to stage only a loot table, so the igloo
+    /// basement's wall sign saved with four empty lines and its brewing stand with no
+    /// items: the template's tag reached `block_entity_record` and stopped there. The
+    /// record now carries the payload `Template::staged_payload` decides, the same owner
+    /// the jigsaw pipeline asks, and these are the two cells pinned from
+    /// `igloo/bottom.nbt` — a `oak_wall_sign` whose front text is
+    /// `["", "<----", "---->", ""]` and a brewing stand holding a splash potion of
+    /// weakness in slot 1.
+    #[test]
+    fn a_template_sign_and_brewing_stand_carry_their_payloads() {
+        let reg = breg().expect("vanilla block data");
+        fn tag_of(entries: Vec<(&str, Tag)>) -> Tag {
+            Tag::Compound(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (NbtString::text(key), value))
+                    .collect(),
+            )
+        }
+        fn text(value: &str) -> Tag {
+            Tag::String(NbtString::text(value))
+        }
+        /// `SignText`'s stored message form: a JSON component per line.
+        fn messages(lines: [&str; 4]) -> Tag {
+            Tag::List(
+                8,
+                lines
+                    .into_iter()
+                    .map(|line| text(&format!("{{\"text\":\"{line}\"}}")))
+                    .collect(),
+            )
+        }
+
+        let sign = tag_of(vec![
+            ("id", text("minecraft:sign")),
+            (
+                "front_text",
+                tag_of(vec![
+                    ("color", text("black")),
+                    ("has_glowing_text", Tag::Byte(0)),
+                    ("messages", messages(["", "<----", "---->", ""])),
+                ]),
+            ),
+        ]);
+        let sign_state = reg.state_of("minecraft:oak_wall_sign", None);
+        let record = block_entity_record((3, 2, 3), sign_state, reg, &sign);
+        assert_eq!(record.id, "minecraft:sign");
+        assert_eq!(
+            record.payload,
+            Some(crate::generation_payload::GenerationPayload::Sign([
+                String::new(),
+                "<----".to_string(),
+                "---->".to_string(),
+                String::new(),
+            ])),
+            "the igloo's arrow sign keeps its front lines"
+        );
+
+        let potion = tag_of(vec![
+            ("Slot", Tag::Byte(1)),
+            ("id", text("minecraft:splash_potion")),
+            ("count", Tag::Int(1)),
+            (
+                "components",
+                tag_of(vec![(
+                    "minecraft:potion_contents",
+                    tag_of(vec![("potion", text("minecraft:weakness"))]),
+                )]),
+            ),
+        ]);
+        let brewing = tag_of(vec![
+            ("id", text("minecraft:brewing_stand")),
+            ("BrewTime", Tag::Short(0)),
+            ("Fuel", Tag::Byte(0)),
+            ("Items", Tag::List(10, vec![potion])),
+        ]);
+        let brewing_state = reg.state_of("minecraft:brewing_stand", None);
+        let record = block_entity_record((5, 2, 6), brewing_state, reg, &brewing);
+        assert_eq!(record.id, "minecraft:brewing_stand");
+        match record.payload.as_ref() {
+            Some(crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes)) => {
+                assert_eq!(
+                    crate::nbt::read_named(bytes).expect("the staged record decodes").1,
+                    brewing,
+                    "the brewing stand's record is its template compound"
+                );
+            }
+            other => panic!("the igloo's brewing stand stages its own record, got {other:?}"),
+        }
+
+        // A chest still stages the payload its own fields describe, so the store keeps
+        // reading `Items` and the shape this harness asserts on is unchanged.
+        let chest_tag = tag_of(vec![
+            ("id", text("minecraft:chest")),
+            ("Items", Tag::List(0, Vec::new())),
+        ]);
+        let chest_state = reg.state_of("minecraft:chest", None);
+        let record = block_entity_record((1, 1, 6), chest_state, reg, &chest_tag);
+        assert_eq!(
+            record.payload,
+            Some(crate::generation_payload::GenerationPayload::Container {
+                kind: crate::generation_payload::ContainerKind::Chest,
+                slots: Vec::new(),
+                record: None,
+            }),
+            "an empty chest stages an empty container payload"
+        );
     }
 }

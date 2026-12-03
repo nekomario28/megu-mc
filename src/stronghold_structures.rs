@@ -1267,6 +1267,7 @@ impl StrongholdWriter<'_, '_> {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: table.to_string(),
                 loot_seed: Some(seed),
+                record: None,
             },
         ));
     }

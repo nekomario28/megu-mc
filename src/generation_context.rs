@@ -704,12 +704,16 @@ impl<'a> FC<'a> {
         self.g.cols(cx, cz)
     }
 
+    /// A container filled from a loot table. `record` is the template record's keys the
+    /// payload has no field for (see `Template::record_residual`), which the anvil
+    /// export writes alongside the table.
     pub(crate) fn push_loot_container(
         &mut self,
         pos: (i32, i32, i32),
         kind: crate::generation_payload::ContainerKind,
         loot_table: String,
         loot_seed: Option<i64>,
+        record: Option<Vec<u8>>,
     ) {
         self.payloads.push((
             pos,
@@ -717,6 +721,7 @@ impl<'a> FC<'a> {
                 kind,
                 loot_table,
                 loot_seed,
+                record,
             },
         ));
     }

@@ -6513,6 +6513,7 @@ fn bonus_chest_places_chest_loot_seed_and_supported_torches() {
             kind,
             loot_table,
             loot_seed: seeded,
+            ..
         } => {
             assert_eq!(*kind, crate::generation_payload::ContainerKind::Chest);
             assert_eq!(loot_table, "minecraft:chests/spawn_bonus_chest");

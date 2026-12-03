@@ -445,6 +445,7 @@ impl<'a, 'g> PieceWriter<'a, 'g> {
                 kind: ContainerKind::Chest,
                 loot_table: table.to_string(),
                 loot_seed: Some(seed),
+                record: None,
             },
         ));
         self.loots.insert(
@@ -503,6 +504,7 @@ impl<'a, 'g> PieceWriter<'a, 'g> {
                 kind: ContainerKind::BlockContainer(9),
                 loot_table: table.to_string(),
                 loot_seed: Some(seed),
+                record: None,
             },
         ));
         self.loots.insert(

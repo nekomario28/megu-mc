@@ -4966,6 +4966,7 @@ mod pipeline_tests {
                 kind,
                 loot_table,
                 loot_seed,
+                ..
             } => {
                 assert_eq!(*kind, ContainerKind::Chest);
                 assert_eq!(loot_table, "minecraft:chests/buried_treasure");

@@ -3117,6 +3117,22 @@ fn place_single_or_legacy<D: JigsawData>(
                             }
                         }
                     }
+                } else if Template::saved_record_is_template(bname) {
+                    // A banner, a brewing stand or a comparator saves exactly the
+                    // compound its template stores (`patterns`/`components`,
+                    // `BrewTime`/`Fuel`/`Items`, `OutputSignal`), so the record IS the
+                    // payload. Without this arm a pillager outpost's ominous banners and
+                    // a village/igloo brewing stand saved as bare defaults.
+                    match Template::staged_payload(nbt, placed, reg) {
+                        Ok(payload) => {
+                            ctx.payloads.push((p, payload));
+                        }
+                        Err(reason) => {
+                            if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
+                                eprintln!("SPIPE_PAYLOAD jigsaw {bname} @ {p:?} refused: {reason}");
+                            }
+                        }
+                    }
                 } else if let Some(table) = loot_table {
                     let table = ns_name(&table);
                     // The store is decided BEFORE anything can refuse the state: a
@@ -3125,7 +3141,11 @@ fn place_single_or_legacy<D: JigsawData>(
                     match kind {
                         Some(kind) => {
                             let seed = loot_seed.or_else(|| nbt_long(nbt, "LootTableSeed"));
-                            ctx.push_loot_container(p, kind, table, seed);
+                            // A decorated pot's `sherds` ride along with its table: the
+                            // store keeps the one slot, the saved record keeps the pattern
+                            // list (`dqx.b` writes `sherds`, then the table, then `item`).
+                            let record = Template::record_residual(nbt);
+                            ctx.push_loot_container(p, kind, table, seed, record);
                         }
                         None => {
                             if crate::trace_env::env_flag!("SPIPE_PAYLOAD") {
@@ -3958,6 +3978,7 @@ pub(crate) mod jigsaw_structures {
                         kind: expected,
                         loot_table: "minecraft:chests/simple_dungeon".to_owned(),
                         loot_seed: expected_seed,
+                        record: None,
                     }
                 )],
                 "{name} must stage its loot table into the store that reads it"
@@ -4090,6 +4111,7 @@ pub(crate) mod jigsaw_structures {
                 GenerationPayload::Container {
                     kind: ContainerKind::Furnace,
                     slots: vec![(0, iron, 3)],
+                    record: None,
                 }
             )],
             "a blast furnace's Items belong in the furnace store"

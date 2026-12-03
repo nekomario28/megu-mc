@@ -4989,6 +4989,7 @@ fn gen_bonus_chest(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
                 crate::generation_context::ContainerKind::Chest,
                 "minecraft:chests/spawn_bonus_chest".to_owned(),
                 Some(loot_seed),
+                None,
             );
             for (dx, dz) in SIDES {
                 let below = ctx.get(x + dx, y - 1, z + dz);
@@ -9855,6 +9856,7 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
                                 crate::generation_payload::ContainerKind::Chest,
                                 "minecraft:chests/simple_dungeon".to_owned(),
                                 Some(loot_seed),
+                                None,
                             );
                         }
                         break;

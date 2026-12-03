@@ -6050,6 +6050,39 @@ fn anvil_exported_block_entity_id(
     block_entity_type_of(breg()?.name_of(state))
 }
 
+/// `RandomizableContainer.saveLootTable` (`bqz.c_`) and the copy a brushable carries for
+/// itself (`dql.d(ub)`): `LootTableSeed` is written only for a non-zero draw, because a
+/// zero seed is vanilla's "roll on first open" and the absent key is the same statement.
+fn anvil_put_loot_seed(
+    fields: &mut std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>,
+    loot_seed: Option<i64>,
+) {
+    if let Some(seed) = loot_seed.filter(|seed| *seed != 0) {
+        anvil_put(fields, "LootTableSeed", AnvilNbt::Long(seed));
+    }
+}
+
+/// Merge the template record a payload carries into the record being authored.
+///
+/// The payload's `record` holds exactly the keys its own fields do not model — a
+/// furnace's `BurnTime`/`CookTime`/`CookTimeTotal`/`RecipesUsed`, a decorated pot's
+/// `sherds` — so the merge is the insert of what the export would otherwise drop, in the
+/// tag types the template stored (a furnace's clock is a `short`, not an `int`).
+fn anvil_merge_saved_record(
+    fields: &mut std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>,
+    record: Option<&Vec<u8>>,
+) {
+    let Some(bytes) = record else {
+        return;
+    };
+    let Ok((_, AnvilNbt::Compound(saved))) = crate::nbt::read_named(bytes) else {
+        return;
+    };
+    for (key, value) in saved {
+        fields.insert(key, value);
+    }
+}
+
 /// The record one staged generation payload authors at `pos`, or `None` when the
 /// payload is not block-entity state.
 ///
@@ -6069,26 +6102,42 @@ fn anvil_authored_block_entity(
         GenerationPayload::LootContainer {
             loot_table,
             loot_seed,
+            record,
             ..
         } => {
             let id = anvil_authored_container_id(sections, min_y, pos)?;
             let mut fields = anvil_block_entity_record(&id, pos);
+            anvil_merge_saved_record(&mut fields, record.as_ref());
             anvil_put(&mut fields, "LootTable", anvil_s(loot_table));
-            if let Some(seed) = loot_seed {
-                anvil_put(&mut fields, "LootTableSeed", AnvilNbt::Long(*seed));
-            }
+            anvil_put_loot_seed(&mut fields, *loot_seed);
             Some(AnvilNbt::Compound(fields))
         }
         // The template's authored contents: `Items` in slot order, through the same
-        // encoder every live container save uses.
-        GenerationPayload::Container { slots, .. } => {
+        // encoder every live container save uses, plus the record's own non-item keys
+        // (a furnace's clock and `RecipesUsed`).
+        GenerationPayload::Container { slots, record, .. } => {
             let id = anvil_authored_container_id(sections, min_y, pos)?;
             let mut fields = anvil_block_entity_record(&id, pos);
+            anvil_merge_saved_record(&mut fields, record.as_ref());
             let stacks: HashMap<i16, Stack> = slots
                 .iter()
                 .map(|&(slot, item, count)| (slot, (item, count, Vec::new())))
                 .collect();
             anvil_put(&mut fields, "Items", stacks_to_items_nbt(&stacks));
+            Some(AnvilNbt::Compound(fields))
+        }
+        // `BrushableBlockEntity.saveAdditional` (`dql.b`) writes the table it holds and,
+        // only when it holds none, the buried `item`; a suspicious sand/gravel the ocean
+        // ruins and trail ruins bury is exactly the table case.
+        GenerationPayload::Brushable {
+            loot_table,
+            loot_seed,
+        } => {
+            let state = anvil_exported_state(sections, min_y, pos)?;
+            let id = block_entity_type_of(breg()?.name_of(state))?;
+            let mut fields = anvil_block_entity_record(id, pos);
+            anvil_put(&mut fields, "LootTable", anvil_s(loot_table));
+            anvil_put_loot_seed(&mut fields, *loot_seed);
             Some(AnvilNbt::Compound(fields))
         }
         // A configured spawner is the record the live store already saves.
@@ -6142,13 +6191,11 @@ fn anvil_authored_block_entity(
             anvil_put(&mut fields, "z", AnvilNbt::Int(z));
             Some(AnvilNbt::Compound(fields))
         }
-        // Not block-entity state: a living entity, a hanging frame, a chest minecart
-        // and brushable loot all describe something other than this chunk's
-        // `block_entities` list.
+        // Not block-entity state: a living entity, a hanging frame and a chest minecart
+        // describe something other than this chunk's `block_entities` list.
         GenerationPayload::Entity { .. }
         | GenerationPayload::ItemFrame { .. }
-        | GenerationPayload::ChestMinecart { .. }
-        | GenerationPayload::Brushable { .. } => None,
+        | GenerationPayload::ChestMinecart { .. } => None,
     }
 }
 
@@ -6164,8 +6211,9 @@ struct AnvilWindowDrain {
 /// Drain the ticks and payloads worldgen staged while this window's chunks were
 /// generated.
 ///
-/// Authored generation payloads (loot containers, spawners, trial spawners, vaults)
-/// are always landed into the exported `block_entities`. Scheduled leaf distance
+/// Authored generation payloads (loot containers, spawners, trial spawners, vaults,
+/// brushables, and the template records banners/brewing stands/comparators carry) are
+/// always landed into the exported `block_entities`. Scheduled leaf distance
 /// ticks are always drained from the queue so nothing leaks into a later export,
 /// but are only executed into `section.blocks` when `MEGU_EXPORT_DRAIN_LEAF_TICKS`
 /// is set: native 1.21.1 saves freshly generated `InhabitedTime: 0` chunks with
@@ -14535,6 +14583,7 @@ mod anvil_window_drain_tests {
             kind: crate::generation_payload::ContainerKind::Chest,
             loot_table: "minecraft:chests/simple_dungeon".to_string(),
             loot_seed: Some(0x51ED),
+            record: None,
         };
         let record = anvil_authored_block_entity(&sections, dim.min_y(), pos, &payload)
             .expect("a chest payload authors a record");
@@ -14642,5 +14691,181 @@ mod anvil_window_drain_tests {
             Some("minecraft:chests/trial_chambers/reward"),
             "the configuration is carried verbatim"
         );
+    }
+
+    /// A suspicious sand the ocean ruins bury: `BrushableBlockEntity.saveAdditional`
+    /// (`dql.b`) writes the table it holds (`dql.d(ub)`) and only writes the buried
+    /// `item` when it holds none. The payload described that record and the export threw
+    /// it away, which is the 162-block `minecraft:brushable_block` half of the pinned
+    /// 646-chunk M2 comparison — every one of them saved as `{id, x, y, z}`.
+    #[test]
+    fn a_staged_brushable_saves_the_table_it_holds() {
+        let reg = breg().expect("vanilla block data");
+        let sand = reg.state_of("minecraft:suspicious_sand", None);
+        let dim = DimId::Overworld;
+        let (cx, cz) = (-39, -37);
+        let pos = (cx * 16 + 2, 32, cz * 16 + 7);
+        let sections = sections_with(dim, &[(pos, sand)]);
+        let payload = crate::generation_payload::GenerationPayload::Brushable {
+            loot_table: "minecraft:archaeology/ocean_ruin_cold".to_string(),
+            loot_seed: Some(7_979_362_503_606_234_769),
+        };
+        let record = anvil_authored_block_entity(&sections, dim.min_y(), pos, &payload)
+            .expect("a brushable payload authors a record");
+        assert_eq!(
+            anvil_str(&record, "id").as_deref(),
+            Some("minecraft:brushable_block"),
+            "the record names the block entity type, not the block"
+        );
+        assert_eq!(
+            anvil_str(&record, "LootTable").as_deref(),
+            Some("minecraft:archaeology/ocean_ruin_cold")
+        );
+        assert_eq!(
+            anvil_i64(&record, "LootTableSeed"),
+            Some(7_979_362_503_606_234_769)
+        );
+        assert!(
+            record.get("item").is_none(),
+            "a brushable holding a table writes no item"
+        );
+        assert_eq!(anvil_block_entity_pos(&record), Some(pos));
+
+        // The absent key is vanilla's "roll on first open": `dql.d(ub)` writes
+        // `LootTableSeed` only for a non-zero draw.
+        let no_seed = anvil_authored_block_entity(
+            &sections,
+            dim.min_y(),
+            pos,
+            &crate::generation_payload::GenerationPayload::Brushable {
+                loot_table: "minecraft:archaeology/ocean_ruin_cold".to_string(),
+                loot_seed: Some(0),
+            },
+        )
+        .expect("a brushable payload authors a record");
+        assert_eq!(anvil_i64(&no_seed, "LootTableSeed"), None);
+    }
+
+    /// A village/tavern furnace's saved record carries its cook clock and its recipe
+    /// tally next to `Items` (`dpv.b`): `BurnTime`/`CookTime`/`CookTimeTotal` are
+    /// `short`s and `RecipesUsed` maps a recipe id to an `int`. The payload's `slots`
+    /// feed the furnace store, and the record supplies the keys no slot can express.
+    #[test]
+    fn a_furnace_payload_keeps_its_cook_clock_and_items() {
+        let reg = breg().expect("vanilla block data");
+        let furnace = reg.state_of("minecraft:furnace", None);
+        let dim = DimId::Overworld;
+        let (cx, cz) = (49, 78);
+        let pos = (cx * 16 + 12, -49, cz * 16 + 10);
+        let sections = sections_with(dim, &[(pos, furnace)]);
+        let residual = anvil_obj(&[
+            ("BurnTime", AnvilNbt::Short(0)),
+            ("CookTime", AnvilNbt::Short(0)),
+            ("CookTimeTotal", AnvilNbt::Short(200)),
+            (
+                "RecipesUsed",
+                anvil_obj(&[("minecraft:deepslate", AnvilNbt::Int(24))]),
+            ),
+        ]);
+        let record_bytes =
+            crate::nbt::write_named(&crate::nbt::NbtString::text(""), &residual)
+                .expect("serialize the residual");
+        let payload = crate::generation_payload::GenerationPayload::Container {
+            kind: crate::generation_payload::ContainerKind::Furnace,
+            slots: vec![
+                (1, crate::name_to_item("minecraft:wooden_shovel").unwrap(), 1),
+                (2, crate::name_to_item("minecraft:deepslate").unwrap(), 24),
+            ],
+            record: Some(record_bytes),
+        };
+        let record = anvil_authored_block_entity(&sections, dim.min_y(), pos, &payload)
+            .expect("a furnace payload authors a record");
+        assert_eq!(anvil_str(&record, "id").as_deref(), Some("minecraft:furnace"));
+        assert_eq!(record.get("BurnTime"), Some(&AnvilNbt::Short(0)));
+        assert_eq!(record.get("CookTime"), Some(&AnvilNbt::Short(0)));
+        assert_eq!(
+            record.get("CookTimeTotal"),
+            Some(&AnvilNbt::Short(200)),
+            "the clock is a short, as `ub.a(String, short)` writes it"
+        );
+        let recipes = record.get("RecipesUsed").expect("RecipesUsed");
+        assert_eq!(
+            recipes.get("minecraft:deepslate"),
+            Some(&AnvilNbt::Int(24)),
+            "the recipe tally survives"
+        );
+        let items = record
+            .get("Items")
+            .and_then(AnvilNbt::list)
+            .expect("the container Items list");
+        assert_eq!(items.len(), 2, "both authored stacks save");
+        assert_eq!(items[0].get("Slot"), Some(&AnvilNbt::Byte(1)));
+        assert_eq!(
+            items[0].get("id").and_then(anvil_str_of).as_deref(),
+            Some("minecraft:wooden_shovel")
+        );
+        assert_eq!(items[1].get("count"), Some(&AnvilNbt::Int(24)));
+        assert_eq!(anvil_block_entity_pos(&record), Some(pos));
+    }
+
+    /// A pillager outpost's ominous banner keeps its `patterns` and its `components`
+    /// through the export: the payload is the template's own compound, so the record
+    /// only takes this chunk's position and the block's own type id.
+    #[test]
+    fn a_staged_banner_keeps_its_patterns_through_the_export() {
+        let reg = breg().expect("vanilla block data");
+        let banner = reg.state_of("minecraft:black_wall_banner", None);
+        let dim = DimId::Overworld;
+        let (cx, cz) = (35, 103);
+        let pos = (cx * 16 + 2, 83, cz * 16 + 4);
+        let sections = sections_with(dim, &[(pos, banner)]);
+        let authored = anvil_obj(&[
+            ("id", anvil_s("minecraft:banner")),
+            (
+                "components",
+                anvil_obj(&[
+                    ("minecraft:hide_additional_tooltip", anvil_obj(&[])),
+                    (
+                        "minecraft:item_name",
+                        anvil_s(
+                            "{\"color\":\"gold\",\"translate\":\"block.minecraft.ominous_banner\"}",
+                        ),
+                    ),
+                ]),
+            ),
+            (
+                "patterns",
+                AnvilNbt::List(
+                    10,
+                    vec![anvil_obj(&[
+                        ("pattern", anvil_s("minecraft:rhombus")),
+                        ("color", anvil_s("cyan")),
+                    ])],
+                ),
+            ),
+        ]);
+        let bytes =
+            crate::nbt::write_named(&crate::nbt::NbtString::text(""), &authored)
+                .expect("serialize the payload");
+        let record = anvil_authored_block_entity(
+            &sections,
+            dim.min_y(),
+            pos,
+            &crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes),
+        )
+        .expect("a banner payload authors a record");
+        assert_eq!(anvil_str(&record, "id").as_deref(), Some("minecraft:banner"));
+        assert_eq!(
+            record.get("patterns").and_then(AnvilNbt::list).map(<[AnvilNbt]>::len),
+            Some(1),
+            "the banner keeps its pattern list"
+        );
+        let components = record.get("components").expect("the banner's components");
+        assert_eq!(
+            components.get("minecraft:hide_additional_tooltip"),
+            Some(&anvil_obj(&[])),
+            "the tooltip component survives with its empty payload"
+        );
+        assert_eq!(anvil_block_entity_pos(&record), Some(pos));
     }
 }

@@ -69,12 +69,20 @@ pub(crate) enum GenerationPayload {
     Container {
         kind: ContainerKind,
         slots: Vec<Slot>,
+        /// The template record's keys this payload does not model, as the
+        /// serialized nameless compound `Template::record_residual` builds.
+        record: Option<Vec<u8>>,
     },
     /// Container populated from a loot table (`LootTable` + optional `LootTableSeed`).
     LootContainer {
         kind: ContainerKind,
         loot_table: String,
         loot_seed: Option<i64>,
+        /// The template record's keys this payload does not model, as the
+        /// serialized nameless compound `Template::record_residual` builds. A decorated
+        /// pot's `sherds` arrive here: the pot is a one-slot `Container` for the store,
+        /// but its saved record carries the sherd pattern list, which is not a slot.
+        record: Option<Vec<u8>>,
     },
     /// A sign side: the four lines of its front text.
     Sign([String; 4]),

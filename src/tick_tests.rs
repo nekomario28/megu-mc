@@ -9309,6 +9309,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: "minecraft:chests/abandoned_mineshaft".to_owned(),
                 loot_seed: Some(424242),
+                record: None,
             },
         ),
         (
@@ -9317,6 +9318,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
                 kind: crate::generation_payload::ContainerKind::BlockContainer(27),
                 loot_table: "minecraft:chests/abandoned_mineshaft".to_owned(),
                 loot_seed: Some(13579),
+                record: None,
             },
         ),
         (
@@ -9325,6 +9327,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: "minecraft:chests/abandoned_mineshaft".to_owned(),
                 loot_seed: Some(24680),
+                record: None,
             },
         ),
     ];
@@ -9440,6 +9443,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: custom_table.to_owned(),
                 loot_seed: Some(987654321),
+                record: None,
             },
         ),
         (
@@ -9448,6 +9452,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: custom_table.to_owned(),
                 loot_seed: Some(987654321),
+                record: None,
             },
         ),
     ]);

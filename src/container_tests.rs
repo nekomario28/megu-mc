@@ -499,6 +499,7 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
                 kind,
                 loot_table: table.to_owned(),
                 loot_seed: Some(1234),
+                record: None,
             },
         )]);
         assert!(
@@ -534,6 +535,7 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
             kind: ContainerKind::Furnace,
             loot_table: table.to_owned(),
             loot_seed: Some(1234),
+            record: None,
         },
     )]);
     assert!(

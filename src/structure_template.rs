@@ -1035,7 +1035,12 @@ fn loot_container_payload(tag: &Tag, kind: crate::generation_payload::ContainerK
         "unsupported template block NBT: unexpected loot container field",
     )?;
     let (loot_table, loot_seed) = loot_table_and_seed(tag)?;
-    Ok(crate::generation_payload::GenerationPayload::LootContainer { kind, loot_table, loot_seed })
+    Ok(crate::generation_payload::GenerationPayload::LootContainer {
+        kind,
+        loot_table,
+        loot_seed,
+        record: Template::record_residual(tag),
+    })
 }
 
 fn template_container_entry(entry: &Tag) -> Result<(i16, i64, u8), &'static str> {
@@ -1088,7 +1093,11 @@ fn container_items_payload(tag: &Tag, kind: crate::generation_payload::Container
     } else {
         Template::container_items(tag)?
     };
-    Ok(crate::generation_payload::GenerationPayload::Container { kind, slots })
+    Ok(crate::generation_payload::GenerationPayload::Container {
+        kind,
+        slots,
+        record: Template::record_residual(tag),
+    })
 }
 
 fn outside_clip(p: Pos, clip: [i32; 6]) -> bool {
@@ -1275,14 +1284,32 @@ fn trial_spawner_block_entity(tag: &Tag) -> Tag {
     Tag::Compound(fields)
 }
 
+/// `VaultConfig`'s codec defaults, from `dsm.<init>()` (`VaultConfig.DEFAULT`):
+/// `BuiltInLootTables.TRIAL_CHAMBERS_REWARD` (`ern.S`) for the table and the two ranges
+/// the vault opens and closes at.
+const VAULT_DEFAULT_LOOT_TABLE: &str = "minecraft:chests/trial_chambers/reward";
+const VAULT_DEFAULT_ACTIVATION_RANGE: f64 = 4.0;
+const VAULT_DEFAULT_DEACTIVATION_RANGE: f64 = 4.5;
+
 /// `VaultBlockEntity` (`dsk`)'s load+save round trip: `dsk.b(ub,jo$a)` writes `config`
 /// (`dsm.c`), `shared_data` (`dso.b`) and `server_data` (`dsn.b`), and both data codecs
 /// default every field (empty `connected_players`/`rewarded_players`/`items_to_eject`,
 /// `state_updating_resumes_at` 0, `total_ejections_needed` 0,
 /// `connected_particles_range` 4.0, empty `display_item`), so a template that ships
-/// neither stages two empty compounds. A template-supplied compound is carried through
-/// unchanged: re-deriving its own default-valued-key omission needs those two field
-/// tables, and no shipped template carries one — debt, kept visible in the test below.
+/// neither stages two empty compounds.
+///
+/// `config` is a record codec over `loot_table`, `activation_range`,
+/// `deactivation_range`, `key_item` and `override_loot_table_to_display`
+/// (`dsm.a(RecordCodecBuilder$Instance)`). The first two ranges and the table are
+/// `lenientOptionalFieldOf(name, DEFAULT.field)`, and DFU's `Codec.optionalFieldOf`
+/// maps a value equal to that default through `lambda$optionalFieldOf$12`
+/// (`Objects.equals` → `Optional.empty()`), which the record builder absorbs: the key
+/// is *omitted*, not written. `key_item` is a plain `fieldOf(ItemStack.OPTIONAL_CODEC)`
+/// and is always written; `override_loot_table_to_display` is the `Optional` overload,
+/// absent until a template sets it. That is exactly what a trial chamber saves — a
+/// `trial_key` vault carries `config: {key_item}` only, an `ominous_vault` carries its
+/// `reward_ominous` table — and what the pinned comparison caught this port writing as
+/// the default `loot_table` on every vault.
 fn vault_block_entity(tag: &Tag) -> Tag {
     let mut fields = match tag {
         Tag::Compound(fields) => fields.clone(),
@@ -1291,6 +1318,28 @@ fn vault_block_entity(tag: &Tag) -> Tag {
     for key in ["shared_data", "server_data"] {
         let value = tag.get(key).cloned().unwrap_or_else(empty_compound);
         fields.insert(NbtString::text(key), value);
+    }
+    if let Some(Tag::Compound(config)) = fields.get_mut(&NbtString::text("config")) {
+        let table_is_default = config
+            .get(&NbtString::text("loot_table"))
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+            .is_some_and(|table| table == VAULT_DEFAULT_LOOT_TABLE);
+        if table_is_default {
+            config.remove(&NbtString::text("loot_table"));
+        }
+        for (key, default) in [
+            ("activation_range", VAULT_DEFAULT_ACTIVATION_RANGE),
+            ("deactivation_range", VAULT_DEFAULT_DEACTIVATION_RANGE),
+        ] {
+            let at_default = config
+                .get(&NbtString::text(key))
+                .and_then(numeric_value)
+                .is_some_and(|value| value == default);
+            if at_default {
+                config.remove(&NbtString::text(key));
+            }
+        }
     }
     Tag::Compound(fields)
 }
@@ -1629,6 +1678,55 @@ impl Template {
         container_entries(tag.get("Items"))
     }
 
+    /// The block-entity families whose saved chunk record *is* the template's own
+    /// compound: `saveAdditional` writes back exactly the keys `loadAdditional` read,
+    /// so a verbatim carry is the whole round trip and no payload field can misfile it.
+    ///
+    /// Pinned 1.21.1 bytecode, one family each:
+    ///
+    /// * `BannerBlockEntity.saveAdditional` (`dpw.b`) writes `patterns`
+    ///   (`BannerPatternLayers.CODEC`, omitted while empty) and `CustomName`; the
+    ///   `components` half is `BlockEntity`'s own component codec (`dqh.d`). A pillager
+    ///   outpost's ominous banner ships `patterns` + `components` and native saves both.
+    /// * `BrewingStandBlockEntity.saveAdditional` (`dqk.b`) writes `BrewTime` (`short`),
+    ///   `Items` and `Fuel` (`byte`).
+    /// * `ComparatorBlockEntity.saveAdditional` (`dqs.b`) writes `OutputSignal` (`int`).
+    ///
+    /// A sign is *not* here even though its record is just as self-describing: the
+    /// `Sign` payload also fills the live `signs()` store, so it keeps its own route.
+    pub(crate) fn saved_record_is_template(name: &str) -> bool {
+        matches!(name, "minecraft:brewing_stand" | "minecraft:comparator")
+            || name.ends_with("_banner")
+            || name.ends_with("_wall_banner")
+    }
+
+    /// The part of a template block entity's tag the generation payload has no field
+    /// for, as the serialized nameless compound [`crate::nbt::write_named`] produces.
+    ///
+    /// A template's block-entity tag is already the shape vanilla's `saveAdditional`
+    /// writes — a furnace ships `BurnTime`/`CookTime`/`CookTimeTotal`/`RecipesUsed` next
+    /// to its `Items`, a decorated pot its `sherds` — so a payload's decoded view
+    /// (`slots`, `loot_table`/`loot_seed`) is a *projection* of it, never a replacement.
+    /// What the projection cannot carry travels here, and the anvil export writes it
+    /// out; dropping it is what left those records at their bare default. `id` and the
+    /// coordinates are excluded because the export owns those.
+    ///
+    /// `Items` is excluded because `Container`/`LootContainer` already carry the slots
+    /// the store and the export both read; what is left is what no payload field names.
+    pub(crate) fn record_residual(tag: &Tag) -> Option<Vec<u8>> {
+        let Tag::Compound(values) = tag else {
+            return None;
+        };
+        let mut fields = values.clone();
+        for key in ["id", "x", "y", "z", "Items", "LootTable", "LootTableSeed"] {
+            fields.remove(&NbtString::text(key));
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        crate::nbt::write_named(&NbtString::text(""), &Tag::Compound(fields)).ok()
+    }
+
     /// A sign side's four lines, decoded from the game's own message form.
     ///
     /// Native stores each message as a JSON string component (`'"Hi"'`); older or edited
@@ -1682,32 +1780,28 @@ impl Template {
     /// Structural or decorative block entities that carry no active store in this port
     /// and should pass through template placement without failing closed. Anything a
     /// store or the payload seam owns — containers, signs, a spawner's `SpawnData`,
-    /// a decorated pot's `LootTable`/`Items` — routes through `staged_payload`
+    /// a decorated pot's `sherds`/`item`/`LootTable`, a banner's `patterns`, a brewing
+    /// stand's `Items`, a comparator's `OutputSignal` — routes through `staged_payload`
     /// instead, which stages the supported fields and refuses the rest. Content keys
     /// a live store reads but the seam cannot carry yet (`Book`, a bookshelf's
     /// `Items`) fail closed the same way.
-    fn is_passthrough_block_entity(state: u32, tag: &Tag, reg: &BReg) -> bool {
+    pub(crate) fn is_passthrough_block_entity(state: u32, tag: &Tag, reg: &BReg) -> bool {
         let Tag::Compound(values) = tag else {
             return false;
         };
         let name = reg.name_of(state);
         let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        match bare {
-            // A marker with no config stays structural; `SpawnData` (and the
-            // config around it) routes through `staged_payload`.
-            "spawner" => {
-                return values
-                    .keys()
-                    .all(|k| k.to_utf8().map(|k| k == "id").unwrap_or(false));
-            }
-            // A decorated pot's `sherds`/`item` have no payload seam yet; its
-            // `LootTable`/`Items` do.
-            "decorated_pot" => {
-                return tag.get("sherds").is_some() || tag.get("item").is_some();
-            }
-            _ => {}
+        // A marker with no config stays structural; `SpawnData` (and the config
+        // around it) routes through `staged_payload`.
+        if bare == "spawner"
+            && values
+                .keys()
+                .all(|k| k.to_utf8().map(|k| k == "id").unwrap_or(false))
+        {
+            return true;
         }
         if crate::generation_payload::ContainerKind::for_block(name).is_some()
+            || Self::saved_record_is_template(name)
             || tag.get("front_text").is_some()
             || name.ends_with("_sign")
             || name.ends_with("_hanging_sign")
@@ -1718,10 +1812,12 @@ impl Template {
         // the tag carries the content that store would read.
         if (bare == "lectern" && tag.get("Book").is_some())
             || (bare == "chiseled_bookshelf" && tag.get("Items").is_some())
+            // A suspicious block's archaeology table is the one field the payload seam
+            // stages (`brushable_payload`); the buried `item` a hand-buried block keeps
+            // with no table is not modelled, so that tag stays verbatim rather than
+            // losing the item on the way to the export.
             || (matches!(bare, "suspicious_sand" | "suspicious_gravel")
-                && (tag.get("item").is_some()
-                    || tag.get("LootTable").is_some()
-                    || tag.get("LootTableSeed").is_some()))
+                && tag.get("LootTable").is_some())
         {
             return false;
         }
@@ -1731,12 +1827,10 @@ impl Template {
                 | "minecraft:structure_block"
                 | "minecraft:suspicious_sand"
                 | "minecraft:suspicious_gravel"
-                | "minecraft:brewing_stand"
                 | "minecraft:campfire"
                 | "minecraft:soul_campfire"
                 | "minecraft:lectern"
                 | "minecraft:bell"
-                | "minecraft:comparator"
                 | "minecraft:ender_chest"
                 | "minecraft:sculk_sensor"
                 | "minecraft:calibrated_sculk_sensor"
@@ -1758,8 +1852,6 @@ impl Template {
                 | "minecraft:beehive"
                 | "minecraft:bee_nest"
         ) || name.ends_with("_bed")
-            || name.ends_with("_banner")
-            || name.ends_with("_wall_banner")
             || name.ends_with("_skull")
             || name.ends_with("_wall_skull")
             || name.ends_with("_head")
@@ -1768,8 +1860,8 @@ impl Template {
 
     /// Which of the supported block-entity payloads a tag carries: a sign's
     /// `front_text` (with `back_text` validated), a spawner's `SpawnData.entity`,
-    /// a container's `LootTable` (+ optional `LootTableSeed`), or a container's
-    /// `Items`.
+    /// a container's `LootTable` (+ optional `LootTableSeed`), a container's `Items`,
+    /// or — for a family whose record no payload models — the compound itself.
     pub(crate) fn staged_payload(
         tag: &Tag,
         state: u32,
@@ -1791,10 +1883,20 @@ impl Template {
         {
             return brushable_payload(tag);
         }
+        if Self::saved_record_is_template(name) {
+            return Self::block_entity_payload(tag, name);
+        }
         let kind = ContainerKind::for_block(name)
             .ok_or("template container NBT on a block with no supported store")?;
         if tag.get("LootTable").is_some() {
             return loot_container_payload(tag, kind);
+        }
+        if tag.get("Items").is_none() {
+            // A container whose saved content key is not `Items`: a decorated pot keeps
+            // its single `item` under that key (`dqx.b` writes `item`, never `Items`),
+            // beside the `sherds` pattern list, and no container store holds either. The
+            // template's own compound is the record, so carry it whole.
+            return Self::block_entity_payload(tag, name);
         }
         container_items_payload(tag, kind)
     }
@@ -2756,6 +2858,7 @@ mod tests {
                         (0, crate::name_to_item("minecraft:iron_ore").unwrap(), 2),
                         (1, crate::name_to_item("minecraft:coal").unwrap(), 5),
                     ],
+                    record: None,
                 }),
                 "a furnace is staged with the furnace kind"
             );
@@ -2836,6 +2939,7 @@ mod tests {
                 Ok(GenerationPayload::Container {
                     kind: expected,
                     slots: vec![(0, arrow, 1)],
+                    record: None,
                 }),
                 "{name} carries contents this port has a store for"
             );
@@ -4092,7 +4196,7 @@ mod tests {
                     [0, 0, 0, 31, 255, 31],
                 )
                 .is_ok());
-            assert_eq!(ctx.payloads.len(), 3, "chest loot + furnace + pot loot stage payloads; structural BEs pass through");
+            assert_eq!(ctx.payloads.len(), 3, "chest loot + furnace + pot loot stage payloads; the jigsaw marker and the bare spawner stage none");
             assert_eq!(
                 ctx.payloads[0],
                 (
@@ -4101,13 +4205,17 @@ mod tests {
                         kind: ContainerKind::Chest,
                         loot_table: "minecraft:chests/abandoned_mineshaft".to_owned(),
                         loot_seed: Some(424242),
+                        record: None,
                     }
                 )
             );
             assert!(matches!(
                 &ctx.payloads[1],
-                ((5, 70, 4), GenerationPayload::Container { kind: ContainerKind::Furnace, slots })
-                if slots.len() == 1
+                ((5, 70, 4), GenerationPayload::Container {
+                    kind: ContainerKind::Furnace,
+                    slots,
+                    ..
+                }) if slots.len() == 1
             ));
             assert_eq!(
                 ctx.payloads[2],
@@ -4117,9 +4225,10 @@ mod tests {
                         kind: ContainerKind::BlockContainer(1),
                         loot_table: "minecraft:pots/trial_chambers/corridor".to_owned(),
                         loot_seed: None,
+                        record: None,
                     }
                 ),
-                "a decorated pot's LootTable now stages; only sherds/item stay passthrough"
+                "a decorated pot's LootTable stages as a loot container"
             );
             let _ = air;
             let mut staged = std::mem::take(&mut ctx.payloads);
@@ -4417,6 +4526,7 @@ mod tests {
                 Ok(GenerationPayload::Container {
                     kind,
                     slots: vec![(0, crate::name_to_item("minecraft:iron_ore").unwrap(), 3)],
+                    record: None,
                 }),
                 "{block} Items stage into the owning store"
             );
@@ -4434,6 +4544,7 @@ mod tests {
                 kind: ContainerKind::BlockContainer(9),
                 loot_table: "minecraft:chests/simple_dungeon".to_owned(),
                 loot_seed: Some(7),
+                record: None,
             }),
             "a dispenser LootTable now stages instead of being dropped"
         );
@@ -4472,20 +4583,31 @@ mod tests {
             reg
         ));
 
-        // Brewing stands and campfires carry `Items` in the corpus but have no
-        // payload route; pinning that bound so a later seam must move them.
+        // A brewing stand now has a payload route: `dqk.b` writes `BrewTime`, `Items`
+        // and `Fuel`, so its record is carried whole instead of passing through. A
+        // campfire still has none — its `CookingTimes`/`CookingTotalTimes` write is not
+        // modelled — so it stays passthrough and saves as its own default.
         let brewing = reg.state_of("minecraft:brewing_stand", None);
-        assert!(Template::is_passthrough_block_entity(
+        assert!(!Template::is_passthrough_block_entity(
             brewing,
             &tag(vec![id("minecraft:brewing_stand"), items(0, "minecraft:iron_ore", 1)]),
             reg
         ));
+        let campfire = reg.state_of("minecraft:campfire", None);
+        assert!(Template::is_passthrough_block_entity(
+            campfire,
+            &tag(vec![id("minecraft:campfire"), items(0, "minecraft:iron_ore", 1)]),
+            reg
+        ));
     }
 
-    /// A decorated pot's `sherds`/`item` stay passthrough (no payload seam), but
-    /// its `LootTable`/`Items` stage like every other randomizable container.
+    /// A decorated pot stages on both shapes: its `LootTable` as the container's table
+    /// with the sherd list riding in the payload's residual record, and its `sherds`/
+    /// `item` alone as the pot's own compound. It used to be classed as passthrough, so
+    /// the sherd pattern list never left the template and every trial-chamber pot saved
+    /// with bare `{id, x, y, z}` (or a table and no sherds).
     #[test]
-    fn decorated_pot_sherds_pass_through_but_loot_stages() {
+    fn decorated_pot_sherds_ride_with_its_loot_record() {
         use crate::generation_payload::{ContainerKind, GenerationPayload};
         let reg = crate::block_registry::breg().unwrap();
         let pot = reg.state_of("minecraft:decorated_pot", None);
@@ -4503,8 +4625,24 @@ mod tests {
             ("sherds", Tag::List(8, vec![])),
         ]);
         assert!(
-            Template::is_passthrough_block_entity(pot, &sherd_pot, reg),
-            "a pot carrying sherds stays passthrough (no seam for them)"
+            !Template::is_passthrough_block_entity(pot, &sherd_pot, reg),
+            "a pot carrying sherds stages its record, sherds included"
+        );
+        assert_eq!(
+            Template::staged_payload(&sherd_pot, pot, reg),
+            Ok(GenerationPayload::LootContainer {
+                kind: ContainerKind::BlockContainer(1),
+                loot_table: "minecraft:pots/trial_chambers/corridor".to_owned(),
+                loot_seed: None,
+                record: Some(
+                    crate::nbt::write_named(
+                        &NbtString::text(""),
+                        &tag(vec![("sherds", Tag::List(8, vec![]))])
+                    )
+                    .expect("the residual encodes")
+                ),
+            }),
+            "the table stages with the pot's sherds in the residual"
         );
         let loot_pot = tag(vec![
             ("id", Tag::String(NbtString::text("minecraft:decorated_pot"))),
@@ -4517,6 +4655,7 @@ mod tests {
                 kind: ContainerKind::BlockContainer(1),
                 loot_table: "minecraft:pots/trial_chambers/corridor".to_owned(),
                 loot_seed: None,
+                record: None,
             })
         );
     }
@@ -4544,6 +4683,28 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// A suspicious block with no `LootTable` keeps its buried `item`, which no payload
+    /// field models, so its whole compound stays template-record passthrough
+    /// (`BrushableBlockEntity.saveAdditional` writes `item` exactly on the blocks that
+    /// carry no table). Staging it as a brushable would write the block-entity type and
+    /// its position and drop the item.
+    #[test]
+    fn a_buried_item_without_a_table_stays_a_template_record() {
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:suspicious_sand", None);
+        let tag = Tag::Compound(BTreeMap::from([
+            (NbtString::text("id"), Tag::String(NbtString::text("minecraft:brushable_block"))),
+            (
+                NbtString::text("item"),
+                Tag::Compound(BTreeMap::from([
+                    (NbtString::text("id"), Tag::String(NbtString::text("minecraft:emerald"))),
+                    (NbtString::text("count"), Tag::Int(2)),
+                ])),
+            ),
+        ]));
+        assert!(Template::is_passthrough_block_entity(state, &tag, reg));
     }
 
     /// A trial spawner's and a vault's block-entity NBT is the *input* to the two
@@ -5491,6 +5652,7 @@ mod tests {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: "minecraft:chests/simple_dungeon".to_owned(),
                 loot_seed: Some(99),
+                record: None,
             },
             "LootTable + LootTableSeed survive the transform"
         );
@@ -5585,6 +5747,350 @@ mod tests {
             "an outside flowing-water neighbour reserves nothing"
         );
     }
+
+    // ---------- the template block entities whose record no payload field models ----------
+
+    fn tag_of(entries: Vec<(&str, Tag)>) -> Tag {
+        Tag::Compound(
+            entries
+                .into_iter()
+                .map(|(key, value)| (NbtString::text(key), value))
+                .collect(),
+        )
+    }
+
+    fn text_tag(value: &str) -> Tag {
+        Tag::String(NbtString::text(value))
+    }
+
+    fn decode(bytes: &[u8]) -> Tag {
+        crate::nbt::read_named(bytes)
+            .expect("the staged record is a nameless compound")
+            .1
+    }
+
+    /// A pillager outpost's ominous banner saves `patterns` and `components` — the exact
+    /// two keys its template stores (`pillager_outpost/watchtower.nbt`), because
+    /// `BannerBlockEntity.saveAdditional` (`dpw.b`) writes `patterns` back and the
+    /// `components` half round-trips through `BlockEntity`'s own component codec
+    /// (`dqh.d`). The pinnned 646-chunk M2 comparison had all 8 outpost banners save as
+    /// bare `{id, x, y, z}` because the family was classed as passthrough, so its tag
+    /// never left the template.
+    #[test]
+    fn an_outpost_banner_stages_its_patterns_and_components() {
+        use crate::generation_payload::GenerationPayload;
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:black_wall_banner", None);
+        let tag = tag_of(vec![
+            ("id", text_tag("minecraft:banner")),
+            (
+                "patterns",
+                Tag::List(
+                    10,
+                    vec![
+                        tag_of(vec![
+                            ("pattern", text_tag("minecraft:rhombus")),
+                            ("color", text_tag("cyan")),
+                        ]),
+                        tag_of(vec![
+                            ("pattern", text_tag("minecraft:border")),
+                            ("color", text_tag("black")),
+                        ]),
+                    ],
+                ),
+            ),
+            (
+                "components",
+                tag_of(vec![
+                    ("minecraft:hide_additional_tooltip", tag_of(Vec::new())),
+                    (
+                        "minecraft:item_name",
+                        text_tag("{\"color\":\"gold\",\"translate\":\"block.minecraft.ominous_banner\"}"),
+                    ),
+                ]),
+            ),
+        ]);
+        assert!(
+            !Template::is_passthrough_block_entity(state, &tag, reg),
+            "a banner's patterns have a payload route, so placement must stage them"
+        );
+        assert_eq!(
+            Template::staged_payload(&tag, state, reg),
+            Ok(GenerationPayload::BlockEntityNbt(
+                crate::nbt::write_named(&NbtString::text(""), &tag).unwrap()
+            )),
+            "the banner record is the template's compound, verbatim"
+        );
+    }
+
+    /// `BrewingStandBlockEntity.saveAdditional` (`dqk.b`) writes `BrewTime` (`short`),
+    /// `Items` and `Fuel` (`byte`), which is exactly the igloo basement's
+    /// `{BrewTime: 0, Fuel: 0, Items: [splash_potion of weakness]}`. The potion's
+    /// `components` survive because the record is carried whole, and the M2 comparison
+    /// had this brewing stand save with an empty `Items` list.
+    #[test]
+    fn a_brewing_stand_stages_its_whole_record() {
+        use crate::generation_payload::GenerationPayload;
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:brewing_stand", None);
+        let potion = tag_of(vec![
+            ("Slot", Tag::Byte(1)),
+            ("id", text_tag("minecraft:splash_potion")),
+            ("count", Tag::Int(1)),
+            (
+                "components",
+                tag_of(vec![(
+                    "minecraft:potion_contents",
+                    tag_of(vec![("potion", text_tag("minecraft:weakness"))]),
+                )]),
+            ),
+        ]);
+        let tag = tag_of(vec![
+            ("id", text_tag("minecraft:brewing_stand")),
+            ("BrewTime", Tag::Short(0)),
+            ("Fuel", Tag::Byte(0)),
+            ("Items", Tag::List(10, vec![potion.clone()])),
+        ]);
+        assert!(!Template::is_passthrough_block_entity(state, &tag, reg));
+        let payload = Template::staged_payload(&tag, state, reg).expect("a brewing stand stages");
+        let GenerationPayload::BlockEntityNbt(bytes) = payload else {
+            panic!("a brewing stand's record is its own compound");
+        };
+        let decoded = decode(&bytes);
+        assert_eq!(
+            decoded.get("Items").and_then(Tag::list),
+            Some([potion].as_slice()),
+            "the splash potion survives with its potion_contents component"
+        );
+        assert_eq!(decoded.get("BrewTime"), Some(&Tag::Short(0)));
+        assert_eq!(decoded.get("Fuel"), Some(&Tag::Byte(0)));
+    }
+
+    /// `ComparatorBlockEntity.saveAdditional` (`dqs.b`) writes `OutputSignal`; the ancient
+    /// city's `city_center_2` ships it as `7` and the M2 comparison had it save as `0`.
+    #[test]
+    fn a_comparator_stages_its_output_signal() {
+        use crate::generation_payload::GenerationPayload;
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:comparator", None);
+        let tag = tag_of(vec![
+            ("id", text_tag("minecraft:comparator")),
+            ("OutputSignal", Tag::Int(7)),
+        ]);
+        assert!(!Template::is_passthrough_block_entity(state, &tag, reg));
+        let payload = Template::staged_payload(&tag, state, reg).expect("a comparator stages");
+        let GenerationPayload::BlockEntityNbt(bytes) = payload else {
+            panic!("a comparator's record is its own compound");
+        };
+        assert_eq!(decode(&bytes).get("OutputSignal"), Some(&Tag::Int(7)));
+    }
+
+    /// `AbstractFurnaceBlockEntity.saveAdditional` (`dpv.b`) writes `BurnTime`,
+    /// `CookTime` and `CookTimeTotal` as `short`s before `Items` and `RecipesUsed`, so a
+    /// template furnace's clock is part of its saved record even though the payload only
+    /// decodes slots for the furnace store. The ancient city's `city_center_2` furnace
+    /// saves `CookTimeTotal: 200` and `RecipesUsed: {minecraft:deepslate: 24}`.
+    #[test]
+    fn a_furnace_payload_carries_its_cook_clock() {
+        use crate::generation_payload::{ContainerKind, GenerationPayload};
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:furnace", None);
+        let tag = tag_of(vec![
+            ("id", text_tag("minecraft:furnace")),
+            ("BurnTime", Tag::Short(0)),
+            ("CookTime", Tag::Short(0)),
+            ("CookTimeTotal", Tag::Short(200)),
+            (
+                "RecipesUsed",
+                tag_of(vec![("minecraft:deepslate", Tag::Int(24))]),
+            ),
+            (
+                "Items",
+                Tag::List(
+                    10,
+                    vec![container_entry(2, "minecraft:deepslate", 24)],
+                ),
+            ),
+        ]);
+        let payload = Template::staged_payload(&tag, state, reg).expect("a furnace stages");
+        let GenerationPayload::Container { kind, slots, record } = payload else {
+            panic!("a furnace is a container payload");
+        };
+        assert_eq!(kind, ContainerKind::Furnace);
+        assert_eq!(
+            slots,
+            vec![(2, crate::name_to_item("minecraft:deepslate").unwrap(), 24)],
+            "the furnace store still reads its slots"
+        );
+        let residual = decode(&record.expect("the furnace's clock is the residual"));
+        assert_eq!(
+            residual,
+            tag_of(vec![
+                ("BurnTime", Tag::Short(0)),
+                ("CookTime", Tag::Short(0)),
+                ("CookTimeTotal", Tag::Short(200)),
+                (
+                    "RecipesUsed",
+                    tag_of(vec![("minecraft:deepslate", Tag::Int(24))]),
+                ),
+            ]),
+            "the saved record's non-item keys, in the tag types vanilla writes"
+        );
+    }
+
+    /// A decorated pot's `sherds` are not a container slot: `dqx.b` writes
+    /// `Sherds.save` (`drm.a`) and then the loot table, and only writes `item` when it
+    /// holds no table. The trial chamber pots that carry a table (2 in the comparison)
+    /// lost their sherd list to the container payload; the one that carries `item` plus
+    /// sherds and no table lost both.
+    #[test]
+    fn a_decorated_pot_keeps_its_sherds_and_its_item() {
+        use crate::generation_payload::{ContainerKind, GenerationPayload};
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:decorated_pot", None);
+        let sherds = Tag::List(
+            8,
+            ["minecraft:brick", "minecraft:brick", "minecraft:brick", "minecraft:flow_pottery_sherd"]
+                .into_iter()
+                .map(|sherd| text_tag(sherd))
+                .collect(),
+        );
+        let table_pot = tag_of(vec![
+            ("id", text_tag("minecraft:decorated_pot")),
+            (
+                "LootTable",
+                text_tag("minecraft:pots/trial_chambers/corridor"),
+            ),
+            ("sherds", sherds.clone()),
+        ]);
+        let GenerationPayload::LootContainer {
+            kind,
+            loot_table,
+            loot_seed,
+            record,
+        } = Template::staged_payload(&table_pot, state, reg).expect("a pot stages")
+        else {
+            panic!("a loot pot is a loot container");
+        };
+        assert_eq!(kind, ContainerKind::BlockContainer(1));
+        assert_eq!(loot_table, "minecraft:pots/trial_chambers/corridor");
+        assert_eq!(loot_seed, None, "the template ships no seed; the piece draws one");
+        assert_eq!(
+            decode(&record.expect("the pot's sherds are the residual")),
+            tag_of(vec![("sherds", sherds.clone())]),
+            "the sherd pattern list rides with the table"
+        );
+
+        // No table: the pot's single `item` and its sherds are the whole record, and the
+        // `Items`-shaped container payload has no field for either.
+        let item_pot = tag_of(vec![
+            ("id", text_tag("minecraft:decorated_pot")),
+            ("sherds", sherds),
+            (
+                "item",
+                tag_of(vec![
+                    ("id", text_tag("minecraft:string")),
+                    ("count", Tag::Int(3)),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            Template::staged_payload(&item_pot, state, reg),
+            Ok(GenerationPayload::BlockEntityNbt(
+                crate::nbt::write_named(&NbtString::text(""), &item_pot).unwrap()
+            )),
+            "a pot with no table saves its own compound"
+        );
+    }
+
+    /// `VaultConfig.CODEC` (`dsm.a`) encodes `loot_table`, `activation_range` and
+    /// `deactivation_range` with `lenientOptionalFieldOf(name, DEFAULT.field)`, and DFU's
+    /// `Codec.optionalFieldOf` maps a value equal to that default through
+    /// `lambda$optionalFieldOf$12` to `Optional.empty()`, which the record builder
+    /// absorbs: the key is omitted. `key_item` is a plain `fieldOf` and is always
+    /// written. The comparison caught this port writing the default
+    /// `minecraft:chests/trial_chambers/reward` table on a shipwreck vault that native
+    /// saves as `config: {key_item: …}` only.
+    #[test]
+    fn a_vault_config_omits_the_codec_default_fields() {
+        use crate::generation_payload::GenerationPayload;
+        /// `VaultConfig.DEFAULT`'s key stack: `ItemStack.OPTIONAL_CODEC` writes
+        /// `count` and `id`, and `fieldOf` always writes it.
+        fn key_item(key: &str) -> Tag {
+            tag_of(vec![("count", Tag::Int(1)), ("id", text_tag(key))])
+        }
+        fn config_of(key: &str, table: Option<&str>, range: Option<f64>) -> Tag {
+            let mut entries = vec![("key_item", key_item(key))];
+            if let Some(table) = table {
+                entries.push(("loot_table", text_tag(table)));
+            }
+            if let Some(range) = range {
+                entries.push(("activation_range", Tag::Double(range.to_bits())));
+            }
+            tag_of(entries)
+        }
+        fn authored(config: Tag) -> Tag {
+            tag_of(vec![
+                ("id", text_tag("minecraft:vault")),
+                ("config", config),
+            ])
+        }
+        let reg = crate::block_registry::breg().unwrap();
+        let state = reg.state_of("minecraft:vault", None);
+        let stored_config = |tag: &Tag| {
+            let payload = Template::staged_payload(tag, state, reg).expect("a vault stages");
+            let GenerationPayload::BlockEntityNbt(bytes) = payload else {
+                panic!("a vault's record is its own compound");
+            };
+            let decoded = decode(&bytes);
+            assert!(
+                decoded.get("shared_data").is_some(),
+                "shared_data is always written"
+            );
+            assert!(
+                decoded.get("server_data").is_some(),
+                "server_data is always written"
+            );
+            decoded.get("config").cloned().expect("config is always written")
+        };
+
+        let default = stored_config(&authored(config_of(
+            "minecraft:trial_key",
+            Some("minecraft:chests/trial_chambers/reward"),
+            Some(4.0),
+        )));
+        assert_eq!(
+            default.get("loot_table"),
+            None,
+            "the default table is omitted, so a trial_key vault saves as the pinned server does"
+        );
+        assert_eq!(
+            default.get("activation_range"),
+            None,
+            "the default activation range is omitted"
+        );
+        assert!(
+            default.get("key_item").is_some(),
+            "key_item is a plain field and is always written"
+        );
+
+        let ominous = stored_config(&authored(config_of(
+            "minecraft:ominous_trial_key",
+            Some("minecraft:chests/trial_chambers/reward_ominous"),
+            Some(5.5),
+        )));
+        assert_eq!(
+            ominous.get("loot_table"),
+            Some(&text_tag("minecraft:chests/trial_chambers/reward_ominous")),
+            "a non-default table is written"
+        );
+        assert_eq!(
+            ominous.get("activation_range"),
+            Some(&Tag::Double(5.5f64.to_bits())),
+            "a non-default range is written"
+        );
+    }
+
 }
 
 include!("template_structures.rs");

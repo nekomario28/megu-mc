@@ -9684,6 +9684,7 @@ fn materialize_generation_payloads_for_dim(
                 kind,
                 loot_table,
                 loot_seed,
+                ..
             } if !matches!(kind, crate::generation_payload::ContainerKind::Furnace) => {
                 // `RandomizableContainerBlockEntity` preserves `LootTable`/`LootTableSeed`
                 // on placed chests/barrels/pots/dispensers/hoppers until first non-spectator
@@ -9704,7 +9705,9 @@ fn materialize_generation_payloads_for_dim(
             | crate::generation_payload::GenerationPayload::LootContainer { .. } => {
                 use crate::generation_payload::ContainerKind;
                 let (kind, container_slots): (ContainerKind, Vec<(i16, Stack)>) = match payload {
-                    crate::generation_payload::GenerationPayload::Container { kind, slots } => (
+                    crate::generation_payload::GenerationPayload::Container {
+                        kind, slots, ..
+                    } => (
                         kind,
                         slots
                             .into_iter()
@@ -9715,6 +9718,7 @@ fn materialize_generation_payloads_for_dim(
                         kind,
                         loot_table,
                         loot_seed,
+                        ..
                     } => {
                         let rolled_slots = roll_loot_container_slots(kind, &loot_table, loot_seed);
                         (kind, rolled_slots.into_iter().collect())
@@ -31304,6 +31308,7 @@ mod mineshaft_runtime_tests {
                     kind: crate::generation_payload::ContainerKind::Chest,
                     loot_table: "minecraft:chests/abandoned_mineshaft".to_owned(),
                     loot_seed: Some(77777),
+                    record: None,
                 },
             ),
             (
@@ -32372,6 +32377,7 @@ mod mineshaft_runtime_tests {
             kind: crate::generation_payload::ContainerKind::Chest,
             loot_table: "minecraft:chests/nether_bridge".to_owned(),
             loot_seed: Some(31),
+            record: None,
         };
         let blaze = crate::generation_payload::GenerationPayload::SpawnerEntity(
             "minecraft:blaze".to_owned(),
@@ -32396,6 +32402,7 @@ mod mineshaft_runtime_tests {
                     kind: crate::generation_payload::ContainerKind::Chest,
                     loot_table: "minecraft:chests/end_city_treasure".to_owned(),
                     loot_seed: Some(32),
+                    record: None,
                 },
             ),
             (

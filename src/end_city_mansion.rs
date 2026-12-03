@@ -1901,6 +1901,16 @@ fn end_city_chest_loot(out: &mut PlacementOut, pos: Pos, rng: &mut Xor) {
             if entry.pos == pos && entry.id == "minecraft:chest" {
                 entry.loot_table = Some(END_CITY_TREASURE.to_string());
                 entry.loot_seed = Some(seed);
+                // The payload was settled when the record was made, before this table
+                // existed; restate it so the export writes the table native saves.
+                entry.payload = Some(
+                    crate::generation_payload::GenerationPayload::LootContainer {
+                        kind: crate::generation_payload::ContainerKind::Chest,
+                        loot_table: END_CITY_TREASURE.to_string(),
+                        loot_seed: Some(seed),
+                        record: None,
+                    },
+                );
                 return;
             }
         }
@@ -1951,6 +1961,12 @@ fn mansion_create_chest<W: TemplateWorld>(
         loot_seed: Some(seed),
         items: None,
         spawner_entity: None,
+        payload: Some(crate::generation_payload::GenerationPayload::LootContainer {
+            kind: crate::generation_payload::ContainerKind::Chest,
+            loot_table: WOODLAND_MANSION_LOOT.to_string(),
+            loot_seed: Some(seed),
+            record: None,
+        }),
     }));
 }
 
@@ -3053,6 +3069,7 @@ mod end_city_mansion_tests {
             loot_seed: None,
             items: None,
             spawner_entity: None,
+            payload: None,
         });
         let mut out = PlacementOut {
             be_events: vec![chest],
@@ -3558,6 +3575,7 @@ mod end_city_mansion_signature_tests {
                 loot_seed: None,
                 items: None,
                 spawner_entity: None,
+                payload: None,
             })],
             ..PlacementOut::default()
         };

@@ -386,6 +386,7 @@ impl<'a, 'g> PieceWorld<'a, 'g> {
                 kind: crate::generation_payload::ContainerKind::Chest,
                 loot_table: table.to_string(),
                 loot_seed: Some(seed),
+                record: None,
             },
         ));
         self.loots.insert(
