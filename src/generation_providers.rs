@@ -218,7 +218,23 @@ pub(crate) fn p_ip(j: &J) -> Option<IP> {
     if let J::Num(n) = j {
         return Some(IP::Const(*n as i32));
     }
-    let ty = jstr(j, "type")?;
+    // A field declared as `IntProvider.codec(min, max, defaultCodec)` takes the
+    // *static* provider codec when the object has no `type` discriminator, so
+    // `{"min_inclusive": -4, "max_inclusive": -3}` is a `UniformInt`, not a
+    // constant. `CherryTrunkPlacer` declares `branch_start_offset_from_top`
+    // with `IntProvider.codec(-16, 0, UniformInt.CODEC)` (`ehf.<init>` stores
+    // `bpw.a(-16, 0, bqc.a)`), and the pinned `cherry.json` omits the type. Read
+    // as `Const(0)` it also skipped both draws, which moved the branch count and
+    // every later draw of the feature.
+    let Some(ty) = jstr(j, "type") else {
+        if jnum(j, "min_inclusive").is_some() || jnum(j, "max_inclusive").is_some() {
+            return Some(IP::Uniform(
+                jint(j, "min_inclusive", jint(j, "min", 0)),
+                jint(j, "max_inclusive", jint(j, "max", 0)),
+            ));
+        }
+        return None;
+    };
     let ty = ty.strip_prefix("minecraft:").unwrap_or(&ty);
     Some(match ty {
         "constant" | "literal" => IP::Const(jint(j, "value", jint(j, "constant", 0))),
@@ -1303,6 +1319,55 @@ mod tests {
         assert_eq!(r.state128(), before, "constant provider draws nothing");
         assert_eq!(ip.min_inclusive(), -42);
         assert_eq!(ip.max_inclusive(), -42);
+    }
+
+    /// Fields declared as `IntProvider.codec(min, max, <static codec>)` decode an
+    /// object without a `type` key with that static codec, so the pinned
+    /// `cherry.json`'s
+    /// `"branch_start_offset_from_top": {"min_inclusive": -4, "max_inclusive": -3}`
+    /// is a `UniformInt(-4, -3)`. `CherryTrunkPlacer.place` samples it for
+    /// `first_off`, derives `k = UniformInt.of(min, max - 1)` for `second_off`
+    /// (`ehf.<init>` stores `bpw.a(-16, 0, bqc.a)`), and only then draws
+    /// `branch_count`; decoding this as `Const(0)` skipped two draws, picked
+    /// branch count 3 out of position, and made the trunk `height` blocks tall
+    /// instead of `first_off + 1`.
+    #[test]
+    fn a_typeless_int_provider_object_is_a_uniform() {
+        let ip = p_ip(&j(r#"{"min_inclusive": -4, "max_inclusive": -3}"#)).expect("decodes");
+        match &ip {
+            IP::Uniform(-4, -3) => {}
+            other => panic!("a typeless provider object decoded as {other:?}"),
+        }
+        let mut r = rng(11);
+        let before = r.state128();
+        let v = ip.get(&mut r);
+        assert!((-4..=-3).contains(&v), "sample {v} out of bounds");
+        assert_ne!(r.state128(), before, "a uniform draws one bound");
+        // A one-value range still draws (`nextInt(1)`): `second_off` is exactly that
+        // case whenever `branch_start_offset_from_top` has min == max - 1.
+        let one = p_ip(&j(r#"{"min_inclusive": -4, "max_inclusive": -4}"#)).expect("decodes");
+        let mut r2 = rng(12);
+        let b2 = r2.state128();
+        assert_eq!(one.get(&mut r2), -4);
+        assert_ne!(
+            r2.state128(),
+            b2,
+            "UniformInt(-4,-4) still draws nextInt(1)"
+        );
+        // The spelled-out and dispatched forms stay equivalent.
+        assert!(matches!(
+            p_ip(&j(r#"{"min": 1, "max": 3}"#)),
+            Some(IP::Uniform(1, 3))
+        ));
+        assert!(matches!(
+            p_ip(&j(
+                r#"{"type": "minecraft:uniform", "min_inclusive": 1, "max_inclusive": 3}"#
+            )),
+            Some(IP::Uniform(1, 3))
+        ));
+        // An object that is neither shaped like a uniform nor typed is still refused,
+        // so the fallback cannot swallow arbitrary config.
+        assert!(p_ip(&j(r#"{"mean": 5.0, "deviation": 1.0}"#)).is_none());
     }
 
     #[test]

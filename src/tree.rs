@@ -252,6 +252,24 @@ fn is_air_or_leaves(ctx: &mut FC, p: P3) -> bool {
         None => false,
     }
 }
+
+/// A `HolderSet<Block>`-valued config entry (`can_grow_through`, `muddy_roots_in`).
+/// The pinned data spells members either as a block id or as a `#namespace:tag`
+/// reference (`mangrove.json`'s
+/// `"can_grow_through": "#minecraft:mangrove_logs_can_grow_through"`), so a
+/// reference has to be resolved against the registry's tag graph instead of
+/// being compared to a block name as a literal string.
+///
+/// A `#` member that the registry does not know is *not* a match: vanilla fails
+/// the whole load rather than silently dropping the member, and the pinned data
+/// only references tags that exist.
+fn in_block_set(reg: &BReg, cur: u32, members: &[String]) -> bool {
+    members.iter().any(|m| match m.strip_prefix('#') {
+        Some(tag) => reg.in_tag(cur, tag),
+        None => *m == reg.name_of(cur),
+    })
+}
+
 pub(crate) fn set_dirt(
     ctx: &mut FC,
     rng: &mut Xor,
@@ -456,7 +474,14 @@ impl TrunkPl {
                             jv = (1.5f32 + f.cos() * l as f32) as i32;
                             kv = (1.5f32 + f.sin() * l as f32) as i32;
                             let p = (start.0 + jv, start.1 + i - 3 + l / 2, start.2 + kv);
-                            if set_if_can_replace_or_log(ctx, p, trunk_st) {
+                            // The spiral uses `TrunkPlacer.placeLog` (`ehm.b`, gate
+                            // `TreeFeature.isFree`), not the `MutableBlockPos` overload
+                            // (`ehm.a(ddc,setter,aw, jd$a, ...)`, gate `isFree ||
+                            // state.is(LOGS)`) the 2x2 trunk above uses: bytecode offset
+                            // 133 of `MegaJungleTrunkPlacer.place` is `b:` and offset 22
+                            // of the 2x2 loop is `a:`. Reading a trunk log as replaceable
+                            // here let the spiral claim cells vanilla leaves to the trunk.
+                            if set_if_can_replace(ctx, p, trunk_st) {
                                 logs.push(p);
                             }
                         }
@@ -724,19 +749,25 @@ impl TrunkPl {
                 extra_len,
                 grow_through,
             } => {
+                // `UpwardsBranchingTrunkPlacer` overrides the trunk's place test
+                // (`eho.a(ddc,jd)`) with `TreeFeature.isFree(level, pos) ||
+                // state.is(can_grow_through)`. The pinned `mangrove` config spells
+                // that set as `"#minecraft:mangrove_logs_can_grow_through"`
+                // (mud, muddy_mangrove_roots, mangrove_roots, mangrove_leaves,
+                // mangrove_log, mangrove_propagule, moss_carpet, vine), so
+                // comparing the string against a block name never matched and the
+                // trunk silently skipped every log that crossed a root or the
+                // moss carpet above one.
+                let gate = |ctx: &mut FC, p: P3| {
+                    let Some(reg) = breg() else { return false };
+                    let cur = ctx.get(p.0, p.1, p.2);
+                    reg.is_air(cur)
+                        || reg.in_tag(cur, "minecraft:replaceable_by_trees")
+                        || in_block_set(reg, cur, grow_through)
+                };
                 for hp in 0..height {
                     let cp = (start.0, start.1 + hp, start.2);
-                    let place_ok = {
-                        let reg = breg();
-                        let cur = ctx.get(cp.0, cp.1, cp.2);
-                        reg.map(|r| {
-                            r.is_air(cur)
-                                || r.in_tag(cur, "minecraft:replaceable_by_trees")
-                                || grow_through.iter().any(|g| *g == r.name_of(cur))
-                        })
-                        .unwrap_or(false)
-                    };
-                    if place_ok {
+                    if gate(ctx, cp) {
                         ctx.set(cp.0, cp.1, cp.2, trunk_st);
                         logs.push(cp);
                         if hp < height - 1 && rng.next_f32() < *branch_prob {
@@ -754,17 +785,7 @@ impl TrunkPl {
                                     lz += oz;
                                     height_along = ph;
                                     let p = (lx, ph, lz);
-                                    let ok2 = {
-                                        let reg = breg();
-                                        let cur = ctx.get(p.0, p.1, p.2);
-                                        reg.map(|r| {
-                                            r.is_air(cur)
-                                                || r.in_tag(cur, "minecraft:replaceable_by_trees")
-                                                || grow_through.iter().any(|g| *g == r.name_of(cur))
-                                        })
-                                        .unwrap_or(false)
-                                    };
-                                    if ok2 {
+                                    if gate(ctx, p) {
                                         ctx.set(p.0, p.1, p.2, trunk_st);
                                         logs.push(p);
                                         height_along = ph + 1;
@@ -1833,31 +1854,20 @@ impl Deco {
                 }
             }
             Deco::AlterGround(bsp) => {
+                // `AlterGroundDecorator.place` (`egv.a(Leha$a)`) walks the
+                // `minimum_y` slice of the roots-or-logs list and lays one
+                // `placeCircle` per position. The class also carries a private
+                // `egv.c` that draws four corner circles and five
+                // `random.nextInt(64)` positions; `place` never calls it (no
+                // `Method c:` reference exists in the class), so running that
+                // body here both wrote extra circles and consumed five draws
+                // per decorated tree, which shifted every later feature in the
+                // chunk.
                 let list = litter_positions(roots, logs);
                 let Some(first) = list.first() else { return };
                 let min_y = list.iter().map(|p| p.1).min().unwrap_or(first.1);
                 for pos in list.iter().filter(|p| p.1 == min_y) {
-                    for c in [
-                        (pos.0 - 1, pos.2 - 1),
-                        (pos.0 + 2, pos.2 - 1),
-                        (pos.0 - 1, pos.2 + 2),
-                        (pos.0 + 2, pos.2 + 2),
-                    ] {
-                        self_circle(ctx, rng, bsp, (c.0, pos.1, c.1), &mut set);
-                    }
-                    for _ in 0..5 {
-                        let pl = rng.next_bound(64);
-                        let (xx, zz) = (pl % 8, pl / 8);
-                        if xx == 0 || xx == 7 || zz == 0 || zz == 7 {
-                            self_circle(
-                                ctx,
-                                rng,
-                                bsp,
-                                (pos.0 - 3 + xx, pos.1, pos.2 - 3 + zz),
-                                &mut set,
-                            );
-                        }
-                    }
+                    self_circle(ctx, rng, bsp, (pos.0, pos.1, pos.2), &mut set);
                 }
             }
             Deco::PlaceOnGround {
@@ -2086,6 +2096,26 @@ fn self_circle(
         }
     }
 }
+/// `AlterGroundDecorator.placeBlockAtColumn` (`egv.b(Leha$a;Ljd;)`):
+///
+/// ```text
+///   0: bipush 2 ; istore_3                       // dy = 2
+///   2: iload_3 ; bipush -3 ; if_icmplt 70        // while (dy >= -3)
+///   8: pos.above(dy) ; ece.a(level, p)           // Feature.isDirt(level, p) = p.is(BlockTags.DIRT)
+///  24: ifeq 48                                   // not a dirt member -> the air test below
+///  27..42: setter(p, provider.getState(random, pos))   // the *column* pos, not `p`
+///  45: goto 70                                   // break
+///  48: ctx.isAir(p) ; ifne 64                    // air -> keep walking down
+///  57: dy ; ifge 64                              // still at or above the trunk base -> keep walking
+///  61: goto 70                                   // solid non-dirt below the base -> break
+/// ```
+///
+/// Two things are load-bearing and both were wrong here: the cell that gets
+/// written is the **topmost `minecraft:dirt` member** found scanning down from
+/// `pos.above(2)`, so the podzol *replaces* the surface block; and the provider
+/// is sampled at the column position, so `simple_state_provider` reproduces but
+/// a position-dependent provider does not shift. Finding the topmost *air* cell
+/// instead is what put `podzol` in the open air above old-growth taiga floors.
 fn place_block_at(
     ctx: &mut FC,
     rng: &mut Xor,
@@ -2093,18 +2123,17 @@ fn place_block_at(
     p: P3,
     set: &mut impl FnMut(&mut FC, P3, u32),
 ) {
+    let Some(reg) = breg() else { return };
     for dy in (-3..=2).rev() {
         let c = (p.0, p.1 + dy, p.2);
         let cur = ctx.get(c.0, c.1, c.2);
-        if let Some(reg) = breg() {
-            if reg.is_air(cur) || reg.in_tag(cur, "minecraft:replaceable_by_trees") {
-                let st = bsp.get(ctx, rng, c.0, c.1, c.2);
-                set(ctx, c, st);
-                break;
-            }
-            if !reg.is_air(cur) && dy < 0 {
-                break;
-            }
+        if reg.in_tag(cur, "minecraft:dirt") {
+            let st = bsp.get(ctx, rng, p.0, p.1, p.2);
+            set(ctx, c, st);
+            break;
+        }
+        if !reg.is_air(cur) && dy < 0 {
+            break;
         }
     }
 }
@@ -2127,15 +2156,12 @@ impl RootP {
     fn can_through(&self, ctx: &mut FC, p: P3) -> bool {
         let Some(reg) = breg() else { return false };
         let cur = ctx.get(p.0, p.1, p.2);
+        // `MangroveRootPlacer.canGrow` (`egf.a(ddc,jd)`) is the inherited
+        // `RootPlacer.canPlaceRoot` (`egg.a` = `TreeFeature.isFree`) extended with
+        // `state.is(can_grow_through)`.
         reg.is_air(cur)
             || reg.in_tag(cur, "minecraft:replaceable_by_trees")
-            || self.grow_through.iter().any(|g| {
-                if let Some(t) = g.strip_prefix('#') {
-                    reg.in_tag(cur, t)
-                } else {
-                    *g == reg.name_of(cur)
-                }
-            })
+            || in_block_set(reg, cur, &self.grow_through)
     }
     #[expect(clippy::too_many_arguments)]
     fn can_grow(
@@ -2187,7 +2213,7 @@ impl RootP {
         let Some(reg) = breg() else { return false };
         let cur = ctx.get(p.0, p.1, p.2);
         let waterlogged = is_water_st(reg, cur);
-        if self.muddy_in.iter().any(|m| *m == reg.name_of(cur)) {
+        if in_block_set(reg, cur, &self.muddy_in) {
             let mut st = self.muddy_bsp.get(ctx, rng, p.0, p.1, p.2);
             if waterlogged {
                 st = reg.with_prop(st, "waterlogged", "true");
@@ -2222,14 +2248,28 @@ impl RootP {
             w.1 += 1;
         }
         roots.push((trunk_pos.0, trunk_pos.1 - 1, trunk_pos.2));
-        // `for (Direction direction : Direction.Plane.HORIZONTAL)`: NORTH, EAST, SOUTH,
-        // WEST (`ji$c.c` = [ji.c, ji.f, ji.d, ji.e]). `canGrow` draws, so this order is the
-        // draw binding for the root branches.
+        // `MangroveRootPlacer.generate` (`egf.a(ddc,BiConsumer,ayw,jd,jd,efe)`) takes
+        // both the feature origin and the trunk position, and uses **the origin** for
+        // every horizontal probe:
+        //
+        //    5: pos.mutable() ; 12..46: while (cursor.getY() < trunkPos.getY()) cursor.move(UP)
+        //   49: roots.add(trunkPos.below())
+        //   62: for (Direction dir : Direction.Plane.HORIZONTAL)
+        //   92:   BlockPos side = origin.relative(dir)          // origin, not trunkPos
+        //  106:   tryPlaceRoots(level, random, side, dir, origin, roots, 0)
+        //  136:   roots.add(origin.relative(dir))
+        //
+        // `tryPlaceRoots` measures each recursive step with `side.distManhattan(origin)`
+        // and `getPotentialRoots` branches on that distance (`len > maxRootLength - 3`,
+        // `len > maxRootLength`), which decides both the root shape *and* how many
+        // `random.nextFloat()` draws the step consumes. Probing from the trunk position
+        // adds `trunk_offset_y` (1..3 for the pinned `mangrove` config) to every distance,
+        // so the root tree and the draw count diverged from the first side.
         for d in plane_horizontal() {
             let (ox, oz) = hoff(d);
-            let start = (trunk_pos.0 + ox, trunk_pos.1, trunk_pos.2 + oz);
+            let start = (pos.0 + ox, pos.1, pos.2 + oz);
             let mut off = vec![];
-            if !self.can_grow(ctx, rng, start, d, trunk_pos, &mut off, 0) {
+            if !self.can_grow(ctx, rng, start, d, pos, &mut off, 0) {
                 return None;
             }
             roots.extend(off);
@@ -4336,6 +4376,166 @@ mod tests {
             leaned > 0,
             "the seed sweep must exercise at least one leaning trunk"
         );
+    }
+
+    /// `AlterGroundDecorator.placeBlockAtColumn` (`egv.b(Leha$a;Ljd;)`) scans down
+    /// from `pos.above(2)` and writes the provider state **at the topmost
+    /// `minecraft:dirt` member** it finds (`ece.a(level, p)` = `p.is(BlockTags.DIRT)`),
+    /// breaking there; a solid non-dirt block below the trunk base ends the scan and
+    /// air only means "keep looking down". Writing the topmost *air* cell instead -
+    /// which is what this did - is why old-growth taiga floors grew podzol columns
+    /// in the open air above the surface.
+    #[test]
+    fn altered_ground_replaces_the_topmost_dirt_member_not_the_first_air() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let podzol = reg.state_of("minecraft:podzol", Some(&mkprops(&[("snowy", "false")])));
+        let stone = reg.state_of("minecraft:stone", None);
+        let dirt = reg.state_of("minecraft:dirt", None);
+
+        /// Run one `placeBlockAtColumn` and report the cells it wrote.
+        fn place_column(ctx: &mut FC, rng: &mut Xor, bsp: &Bsp, column: P3) -> Vec<P3> {
+            let mut wrote: Vec<P3> = Vec::new();
+            let mut set = |ctx: &mut FC, p: P3, st: u32| {
+                wrote.push(p);
+                ctx.set(p.0, p.1, p.2, st);
+            };
+            place_block_at(ctx, rng, bsp, column, &mut set);
+            wrote
+        }
+
+        let bsp = Bsp::Simple(podzol);
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        g.feat_write(0, 60, 0, stone);
+        g.feat_write(0, 61, 0, dirt);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        // Trunk base at 63: the scan runs 65..60, so the surface at 61 is reachable
+        // while 62..65 are the open air the old test was writing into.
+        let wrote = place_column(&mut ctx, &mut rng, &bsp, (0, 63, 0));
+        assert_eq!(
+            wrote,
+            vec![(0, 61, 0)],
+            "the dirt at 61 is the write target"
+        );
+        assert_eq!(ctx.get(0, 61, 0), podzol);
+        for y in 62..=65 {
+            assert!(
+                reg.is_air(ctx.get(0, y, 0)),
+                "y={y} must stay air: vanilla never writes above the surface"
+            );
+        }
+
+        // A column with no dirt member in reach writes nothing at all.
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        g.feat_write(0, 60, 0, stone);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let wrote = place_column(&mut ctx, &mut rng, &bsp, (0, 63, 0));
+        assert!(wrote.is_empty(), "stone is not a dirt member: {wrote:?}");
+    }
+
+    /// `AlterGroundDecorator.place` (`egv.a(Leha$a)`) runs exactly one
+    /// `placeCircle` per minimum-y log/root and draws nothing from the feature
+    /// random: the class's private `egv.c` (four corner circles plus five
+    /// `nextInt(64)` probes) has no caller in the 1.21.1 bytecode. Running that
+    /// body put a second ring around every decorated mega pine and consumed five
+    /// draws per tree, which moved every later feature in the chunk.
+    #[test]
+    fn altered_ground_is_one_circle_and_consumes_no_randomness() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let podzol = reg.state_of("minecraft:podzol", Some(&mkprops(&[("snowy", "false")])));
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        for x in -8..=8 {
+            for z in -8..=8 {
+                g.feat_write(x, 60, z, dirt);
+            }
+        }
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let before = rng.state128();
+        let mut out: Vec<P3> = Vec::new();
+        let logs = [(0, 62, 0)];
+        Deco::AlterGround(Bsp::Simple(podzol)).run(&mut ctx, &mut rng, &[], &logs, &[], &mut out);
+        assert_eq!(
+            rng.state128(),
+            before,
+            "alter_ground must not draw from the feature random"
+        );
+        // `placeCircle` is the 5x5 ring without its four corners: 21 cells, each one
+        // on the dirt row (the provider replaced the surface, it does not stack).
+        assert_eq!(out.len(), 21, "one 5x5 ring minus corners: {out:?}");
+        let mut cells: Vec<(i32, i32)> = out.iter().map(|p| (p.0, p.2)).collect();
+        cells.sort_unstable();
+        for corner in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+            assert!(!cells.contains(&corner), "corner {corner:?} is skipped");
+        }
+        for p in &out {
+            assert_eq!(p.1, 60, "the write lands on the surface row");
+            assert_eq!(ctx.get(p.0, p.1, p.2), podzol);
+        }
+    }
+
+    /// `MangroveRootPlacer.generate` (`egf.a`) probes the four horizontal sides from
+    /// the **feature origin**, not from the trunk position: `origin.relative(dir)`,
+    /// and `tryPlaceRoots` measures every recursive step with
+    /// `side.distManhattan(origin)`. The distance feeds `len > maxRootLength - 3` /
+    /// `len > maxRootLength` in `getPotentialRoots`, which picks both the root shape
+    /// and how many `nextFloat()`/`nextBoolean()` draws the step takes, so probing
+    /// from `pos + trunk_offset_y` (1..3) desynced the root tree and the stream.
+    #[test]
+    fn mangrove_roots_probe_the_origin_ring_not_the_trunk_ring() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let rp = RootP {
+            trunk_off_y: IP::Uniform(1, 3),
+            root_bsp: Bsp::Simple(reg.state_of(
+                "minecraft:mangrove_roots",
+                Some(&mkprops(&[("waterlogged", "false")])),
+            )),
+            above_chance: Some(0.5),
+            above_bsp: Some(Bsp::Simple(reg.state_of("minecraft:moss_carpet", None))),
+            grow_through: vec!["#minecraft:mangrove_roots_can_grow_through".to_string()],
+            muddy_in: vec![
+                "minecraft:mud".to_string(),
+                "minecraft:muddy_mangrove_roots".to_string(),
+            ],
+            muddy_bsp: Bsp::Simple(reg.state_of(
+                "minecraft:muddy_mangrove_roots",
+                Some(&mkprops(&[("axis", "y")])),
+            )),
+            max_w: 8,
+            max_l: 15,
+            skew: 0.2,
+        };
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let origin = (0, 60, 0);
+        let trunk = (0, 62, 0); // trunk_offset_y = 2
+        let roots = rp
+            .generate(&mut ctx, &mut rng, origin, trunk)
+            .expect("air everywhere: the roots grow");
+        // `roots.add(trunkPos.below())` is the only root above the origin.
+        assert!(
+            roots.iter().all(|p| p.1 < trunk.1),
+            "no root may sit at the trunk level: {roots:?}"
+        );
+        for (ox, oz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            assert!(
+                roots.contains(&(origin.0 + ox, origin.1, origin.2 + oz)),
+                "origin.relative({ox},{oz}) must be a root position: {roots:?}"
+            );
+        }
     }
 
     /// `TrunkPlacer.setDirtAt` (`ehm.a` + `ehm.c`) writes the dirt provider

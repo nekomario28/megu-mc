@@ -9611,11 +9611,14 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
                         let xd = xx - pos.0;
                         let zd = zz - pos.2;
                         if xd * xd + zd * zd <= r * r {
+                            // `level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1`, then
+                            // `if (Feature.isDirt(state))` (`ece.b(dtc)` = `state.is(BlockTags.DIRT)`)
+                            // -> `setBlock(cursor, Blocks.PODZOL.defaultBlockState(), 2)`.
+                            // `bamboo_plantable_on` (sand, gravel, ...) is the *survival* tag, not
+                            // this test; reading it here put podzol on sand vanilla leaves bare.
                             let py = ctx.hm_ws(xx, zz) - 1;
                             let cur = ctx.get(xx, py, zz);
-                            if reg.in_tag(cur, "minecraft:bamboo_plantable_on")
-                                || is_dirtish(reg, cur)
-                            {
+                            if reg.in_tag(cur, "minecraft:dirt") {
                                 ctx.set(xx, py, zz, podzol);
                             }
                         }
@@ -9643,9 +9646,20 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
                 }
             }
             if by - pos.1 >= 3 {
-                ctx.set(pos.0, by - 1, pos.2, mk("large", "1"));
-                ctx.set(pos.0, by - 2, pos.2, mk("large", "0"));
-                ctx.set(pos.0, by - 3, pos.2, mk("small", "0"));
+                // `BambooFeature.place` (`ebh.a(ecg)`) places the three tip states at the
+                // cursor itself, then one and two cells below it:
+                //
+                //   327: setBlock(cursor, b, 2)                       // leaves=large, stage=1
+                //   341: setBlock(cursor.move(DOWN, 1), c, 2)         // leaves=large, stage=0
+                //   362: setBlock(cursor.move(DOWN, 1), d, 2)         // leaves=small, stage=0
+                //
+                // `cursor` is the first cell the stalk loop did not fill (the loop leaves it
+                // at `pos + height` or on the blocking block), i.e. `by` here. Offsetting
+                // these three writes to `by - 1 .. by - 3` sank the canopy into the stalk and
+                // left the top cell air.
+                ctx.set(pos.0, by, pos.2, mk("large", "1"));
+                ctx.set(pos.0, by - 1, pos.2, mk("large", "0"));
+                ctx.set(pos.0, by - 2, pos.2, mk("small", "0"));
             }
         }
         Cf::Vines => {
