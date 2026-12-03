@@ -8887,10 +8887,13 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
                     let mut add_point = true;
                     for i in 0..dep {
                         let cur = ctx.get(bp.0, bp.1, bp.2);
-                        let mut st = ground.get(ctx, rng, bp.0, bp.1, bp.2);
-                        if *waterlog && is_water_st(reg, cur) {
-                            st = reg.with_prop(st, "waterlogged", "true");
-                        }
+                        // The provider state is written verbatim. `WaterloggedVegetationPatchFeature`
+                        // (`edw`) overrides only `placeGroundPatch` (enclosure filter + pool fill)
+                        // and `placeVegetation` (place at `pos.below()`, then `waterlogged=true` at
+                        // the *surface* point); it does not override `placeGround`, so there is no
+                        // path in the pinned bytecode that rewrites the ground state because the
+                        // cell happened to hold water.
+                        let st = ground.get(ctx, rng, bp.0, bp.1, bp.2);
                         if reg.name_of(st) == reg.name_of(cur) {
                             continue;
                         }
@@ -9334,45 +9337,70 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
             }
         }
         Cf::BlockBlob { state } => {
-            // vanilla BlockBlobFeature: descend to first solid ground, place blob
+            // `BlockBlobFeature.place` (`ebk.a(ecg)`), from the pinned 1.21.1 bytecode:
+            //
+            //   for (; pos.getY() > minY + 3; pos = pos.below())
+            //      if (!level.isEmptyBlock(pos.below())) {
+            //         BlockState below = level.getBlockState(pos.below());
+            //         if (Feature.isDirt(below) || Feature.isStone(below)) break;   // ece.b / ece.a
+            //      }
+            //   if (pos.getY() <= minY + 3) return false;
+            //   for (int i = 0; i < 3; i++) {
+            //      int dx = nextInt(2), dy = nextInt(2), dz = nextInt(2);
+            //      float r = (dx + dy + dz) * 0.333F + 0.5F;
+            //      for (BlockPos q : betweenClosed(pos.offset(-dx,-dy,-dz), pos.offset(dx,dy,dz)))
+            //         if (q.distSqr(pos) <= (double)(r * r)) level.setBlock(q, state, 3);
+            //      pos = pos.offset(-1 + nextInt(2), -nextInt(2), -1 + nextInt(2));
+            //   }
+            //
+            // The `isDirt`/`isStone` pair are the DIRT and BASE_STONE_OVERWORLD tags (mapping
+            // `awe.ag` / `awe.bf`), so a boulder stops on soil and on any overworld base stone,
+            // and the descent only ever moves DOWN: the previous port walked back UP when the
+            // cell was solid and capped the walk at 64 steps. The blob is three balls of radius
+            // `(dx+dy+dz)*0.333F+0.5F` (0.5 / 0.833 / 1.166 / 1.499, `r*r` in FLOAT before the
+            // double compare) written unconditionally - no air/replaceable gate, the vanilla
+            // loop overwrites whatever is there - and each ball is followed by a shift of
+            // `-1 + nextInt(2)` in x/z and `-nextInt(2)` in y, so the stack can only drift
+            // west/north/down. The fixed radius-2 base with radius-1 caps is what put
+            // `air -> mossy_cobblestone` boulders one block too wide and two too high on the
+            // old_growth_spruce_taiga floors.
             let Some(reg) = breg() else { return };
-            let mut p = pos;
-            for _ in 0..64 {
-                if ctx.is_air(p.0, p.1, p.2) {
-                    let below = ctx.get(p.0, p.1 - 1, p.2);
-                    if reg.in_tag(below, "minecraft:dirt")
-                        || reg.in_tag(below, "minecraft:base_stone_overworld")
-                        || reg.is_solid(below)
-                    {
-                        break;
-                    }
-                    p.1 -= 1;
-                } else {
-                    p.1 += 1;
+            let min_y = ctx.g.min_y;
+            let (mut x, mut y, z) = pos;
+            while y > min_y + 3 {
+                let below = ctx.get(x, y - 1, z);
+                if !reg.is_air(below)
+                    && (reg.in_tag(below, "minecraft:dirt")
+                        || reg.in_tag(below, "minecraft:base_stone_overworld"))
+                {
+                    break;
                 }
-                if p.1 < ctx.g.world_min_y + 3 || p.1 > ctx.g.world_min_y + ctx.g.world_height - 4 {
-                    return;
-                }
+                y -= 1;
             }
-            // three-block blob: base + two above, radius falloff by chance
-            for dy in 0..3i32 {
-                let r = if dy == 0 { 2 } else { 1 };
-                for dx in -r..=r {
-                    for dz in -r..=r {
-                        let bp = (p.0 + dx, p.1 + dy, p.2 + dz);
-                        if dx * dx + dz * dz > r * r + 1 {
-                            continue;
-                        }
-                        let cur = ctx.get(bp.0, bp.1, bp.2);
-                        if reg.is_air(cur)
-                            || reg.is_replaceable(cur)
-                            || reg.name_of(cur).contains("grass")
-                            || reg.name_of(cur).contains("snow")
-                        {
-                            ctx.set(bp.0, bp.1, bp.2, *state);
+            if y <= min_y + 3 {
+                return;
+            }
+            for _ in 0..3 {
+                let dx = rng.next_bound(2);
+                let dy = rng.next_bound(2);
+                let dz = rng.next_bound(2);
+                // `(dx + dy + dz) * 0.333F + 0.5F`, and the radius is squared in f32 before
+                // the double compare: `distSqr` is a double but `r * r` is not.
+                let r = (dx + dy + dz) as f32 * 0.333f32 + 0.5f32;
+                let r2 = (r * r) as f64;
+                for qy in (y - dy)..=(y + dy) {
+                    for qz in (z - dz)..=(z + dz) {
+                        for qx in (x - dx)..=(x + dx) {
+                            let d = (qx - x) * (qx - x) + (qy - y) * (qy - y) + (qz - z) * (qz - z);
+                            if f64::from(d) <= r2 {
+                                ctx.set(qx, qy, qz, *state);
+                            }
                         }
                     }
                 }
+                x += -1 + rng.next_bound(2);
+                y -= rng.next_bound(2);
+                z += -1 + rng.next_bound(2);
             }
         }
         Cf::UnderMagma {

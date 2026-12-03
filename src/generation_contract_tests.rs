@@ -8081,3 +8081,126 @@ fn the_promotion_boundary_files_no_mark_and_consumes_its_marks_once() {
     };
     assert_eq!(written, after, "a second pass must not touch the chunk again");
 }
+
+/// `BlockBlobFeature` (`ebk`), the `forest_rock` boulder, is three stacked balls, not a
+/// fixed radius-2 base with radius-1 caps. The shapes below are the bytecode's own
+/// bounds, not a recorded digest:
+///
+///  * the ball radius is `(dx + dy + dz) * 0.333F + 0.5F` with `nextInt(2)` operands, so
+///    it tops out at `1.499` and `distSqr <= 2.25` - a cell two blocks away in a single
+///    axis is never reachable (`distSqr = 4`);
+///  * each ball is followed by `pos.offset(-1 + nextInt(2), -nextInt(2),
+///    -1 + nextInt(2))`, so the stack drifts WEST/NORTH/DOWN only and the eastern and
+///    southern offsets never exceed the first ball's `+1`;
+///  * every ball writes unconditionally, and the pass draws exactly six `nextInt(2)`
+///    per ball.
+///
+/// The previous port drew nothing at all, wrote a radius-2 base plus two radius-1 caps
+/// stacked *upward* from the descent point (y + 2) and spilled two blocks east and
+/// south, which is where the `air -> mossy_cobblestone` boulders on the
+/// old_growth_spruce_taiga floors came from.
+#[test]
+fn forest_rock_boulder_is_the_vanilla_three_ball_stack() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mossy = reg.state_of("minecraft:mossy_cobblestone", None);
+    let stone = reg.state_of("minecraft:stone", None);
+    let oy = 64i32;
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    // A stone floor at oy-4 and open air above it: the descent from (0, oy, 0) walks
+    // down to (0, oy-3, 0), because the cell below that is base stone.
+    for x in -8i32..=8 {
+        for z in -8i32..=8 {
+            g.feat_write(x, oy - 4, z, stone);
+            for y in (oy - 3)..=(oy + 8) {
+                g.feat_write(x, y, z, 0);
+            }
+        }
+    }
+    let seed = 7i64;
+    let mut ctx = context(&mut g);
+    let mut rng = Xor::seed_worldgen(seed);
+    gen_cf(
+        &Cf::BlockBlob { state: mossy },
+        freg(),
+        &mut ctx,
+        &mut rng,
+        (0, oy, 0),
+    );
+    assert!(
+        !ctx.wr.is_empty(),
+        "a boulder over a stone floor must place: the descent reaches {}",
+        oy - 3
+    );
+    let (ox, oz, descent) = (0, 0, oy - 3);
+    for (&(x, y, z), &state) in &ctx.wr {
+        assert_eq!(reg.name_of(state), "minecraft:mossy_cobblestone");
+        // Three balls of radius <= 1.499 plus at most two `-1` shifts: the lowest cell is
+        // `descent - 1 - 2`, the highest is `descent + 1`.
+        assert!(
+            (descent - 3..=descent + 1).contains(&y),
+            "boulder cell ({x},{y},{z}) leaves the vanilla y span {}..={}",
+            descent - 3,
+            descent + 1
+        );
+        assert!(
+            x <= ox + 1 && z <= oz + 1,
+            "boulder cell ({x},{y},{z}) spills east/south past x<={} / z<={}: the vanilla \
+             shifts are `-1 + nextInt(2)`, never positive",
+            ox + 1,
+            oz + 1
+        );
+    }
+    // Six `nextInt(2)` draws per ball, three balls, nothing else.
+    let mut probe = Xor::seed_worldgen(seed);
+    for _ in 0..18 {
+        let _ = probe.next_bound(2);
+    }
+    assert_eq!(
+        rng.next_i64(),
+        probe.next_i64(),
+        "the blob must consume exactly the 18 `nextInt(2)` draws of three vanilla balls"
+    );
+}
+
+/// The descent stops on `#minecraft:dirt` as well as `#minecraft:base_stone_overworld`
+/// (`ece.b` / `ece.a`, i.e. `awe.ag` / `awe.bf`), and it only ever moves down. A floor
+/// of dirt four blocks under the origin must leave the boulder in the same y span as a
+/// stone floor: if the tag test were missing, the walk would run to `minY + 3` and the
+/// blob would land ~120 blocks lower.
+#[test]
+fn forest_rock_boulder_descent_stops_on_the_dirt_tag() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mossy = reg.state_of("minecraft:mossy_cobblestone", None);
+    let dirt = reg.state_of("minecraft:dirt", None);
+    let oy = 64i32;
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    for x in -8i32..=8 {
+        for z in -8i32..=8 {
+            g.feat_write(x, oy - 4, z, dirt);
+            for y in (oy - 3)..=(oy + 8) {
+                g.feat_write(x, y, z, 0);
+            }
+        }
+    }
+    let mut ctx = context(&mut g);
+    let mut rng = Xor::seed_worldgen(11);
+    gen_cf(
+        &Cf::BlockBlob { state: mossy },
+        freg(),
+        &mut ctx,
+        &mut rng,
+        (0, oy, 0),
+    );
+    assert!(!ctx.wr.is_empty(), "a boulder over a dirt floor must place");
+    for (&(x, y, z), _) in &ctx.wr {
+        assert!(
+            (oy - 6..=oy - 2).contains(&y),
+            "boulder cell ({x},{y},{z}) is outside the span a dirt floor at {} allows",
+            oy - 4
+        );
+    }
+}
