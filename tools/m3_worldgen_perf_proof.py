@@ -1261,8 +1261,9 @@ def capture_live_ticks(argv, seconds, log_path, *, env=None, cwd=None, listen_de
 
     process = None
     pump_thread = None
+    run_cwd = str(Path(cwd).resolve()) if cwd is not None else str(ROOT)
     try:
-        process = subprocess.Popen(argv, cwd=str(workdir), env=child_env,
+        process = subprocess.Popen(argv, cwd=run_cwd, env=child_env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.PIPE, text=True, errors="replace",
                                    bufsize=1)
@@ -1676,7 +1677,13 @@ def build_interleaved(binary, jar, *, dimensions=None, seeds=SEEDS, window=CHUNK
     if live_tick_seconds is not None:
         if not live_tick_log:
             raise PerfError("--live-tick-seconds needs a log path to write")
-        live = capture_live_ticks([str(binary)], float(live_tick_seconds), live_tick_log)
+        live = capture_live_ticks(
+            [str(binary)],
+            float(live_tick_seconds),
+            live_tick_log,
+            env={"MEGU_VANILLA_JAR": str(jar)},
+            cwd=ROOT,
+        )
         tick_source = live["log"]
     if tick_log is not None:
         tick_source = str(tick_log)
@@ -2218,9 +2225,6 @@ def main(argv=None):
                 raise PerfError(f"--out-dir {out_dir} is not a directory")
             out_dir.mkdir(parents=True, exist_ok=True)
             live_log = out_dir / "live-streaming-server.log"
-            tick_log = args.tick_log
-            if args.live_tick_seconds is not None and tick_log is None:
-                tick_log = str(live_log)
             megu_receipt, vanilla_receipt, summary = build_interleaved(
                 args.binary, args.jar, dimensions=parse_dimensions(args.dimensions),
                 seeds=parse_seeds(args.seeds),
@@ -2230,7 +2234,7 @@ def main(argv=None):
                 java_args=split_args(args.java_args),
                 live_tick_seconds=args.live_tick_seconds,
                 live_tick_log=str(live_log) if args.live_tick_seconds is not None else None,
-                tick_log=tick_log, max_ratio=args.max_ratio,
+                tick_log=args.tick_log, max_ratio=args.max_ratio,
                 max_p99_tick_ms=args.max_p99_tick_ms,
                 max_overrun_rate=args.max_overrun_rate, progress=_print_progress)
             paths = {

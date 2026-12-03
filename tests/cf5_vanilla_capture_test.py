@@ -326,7 +326,7 @@ class ManifestRulesTest(unittest.TestCase):
 
 class OptionsTest(unittest.TestCase):
     REQUIRED_KEYS = (
-        "overrideWidth:", "overrideHeight:", "guiScale:", "fov:70.0",
+        "overrideWidth:", "overrideHeight:", "guiScale:", "fov:70",
         "fovEffectScale:0.0", "gamma:", "renderDistance:", "graphicsMode:1",
         "ao:true", 'clouds:"true"', "bobView:false", "autoJump:false",
         "entityShadows:false", "panoramaScrollSpeed:0.0",
@@ -376,7 +376,7 @@ class OptionsTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = vc.main(["--print-options"])
         self.assertEqual(code, 0)
-        self.assertIn("fov:70.0", out.getvalue())
+        self.assertIn("fov:70", out.getvalue())
 
 
 def build_xwd(width, height, rgba_pixels, endian="<", byte_order=0, bpp=32):

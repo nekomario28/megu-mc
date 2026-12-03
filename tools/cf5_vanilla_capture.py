@@ -707,10 +707,11 @@ def generate_options_text(width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
     preset models none of those camera/world couplings.
     """
     lines = [
+        "version:3955",
         f"overrideWidth:{int(width)}",
         f"overrideHeight:{int(height)}",
         f"guiScale:{int(gui_scale)}",
-        f"fov:{float(fov)}",
+        f"fov:{int(round(fov))}",
         f"fovEffectScale:{float(fov_effect_scale)}",
         f"gamma:{float(gamma)}",
         f"renderDistance:{int(render_distance)}",
@@ -1470,7 +1471,7 @@ def boot_server(java, server_jar, server_dir, log_path, memory="1G",
     with open(log_path, "wb") as log_handle:
         proc = subprocess.Popen(
             argv, cwd=str(server_dir), stdout=log_handle,
-            stderr=subprocess.STDOUT, check=False,
+            stderr=subprocess.STDOUT,
         )
     try:
         wait_for_log_markers(log_path, (SERVER_DONE_RE,), timeout=timeout,
@@ -1766,10 +1767,37 @@ _GL_PATTERNS = (
     # crash-report style: "GL info: <vendor>, <renderer>, <version>"
     re.compile(r"GL info:\s*(?P<vendor>[^,]+),\s*(?P<renderer>[^,]+),\s*(?P<version>.+?)\s*$",
                re.M),
-    re.compile(r"(?:OpenGL|GL)\s+renderer:?\s*(?P<renderer>.+?)\s*$", re.M | re.I),
+    re.compile(r"(?:OpenGL|GL)\s+renderer(?:\s+string)?:?\s*(?P<renderer>.+?)\s*$", re.M | re.I),
     re.compile(r"OpenGL:\s*(?P<renderer>.+?)\s*$", re.M),
 )
-_GL_VENDOR_RE = re.compile(r"(?:OpenGL|GL)\s+vendor:?\s*(?P<vendor>.+?)\s*$", re.M | re.I)
+_GL_VENDOR_RE = re.compile(r"(?:OpenGL|GL)\s+vendor(?:\s+string)?:?\s*(?P<vendor>.+?)\s*$", re.M | re.I)
+_GL_VERSION_RE = re.compile(r"(?:OpenGL|GL)\s+version(?:\s+string)?:?\s*(?P<version>.+?)\s*$", re.M | re.I)
+
+
+def probe_display_gl_info(env):
+    """Query the active Xvfb display's OpenGL renderer via `glxinfo -B`.
+
+    Vanilla 1.21.1's `latest.log` only prints `Backend library: LWJGL ...` on a
+    clean startup (GL strings appear in crash reports only), so querying the
+    same `DISPLAY` + Mesa env that the client runs under names the real adapter.
+    """
+    glxinfo = shutil.which("glxinfo")
+    if not glxinfo:
+        return None
+    try:
+        completed = subprocess.run(
+            [glxinfo, "-B"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_gl_info(completed.stdout)
 
 
 def parse_gl_info(log_text):
@@ -2131,7 +2159,7 @@ def start_xvfb(display, width, height):
         "-nolisten", "tcp",
     ]
     proc = subprocess.Popen(
-        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     socket_path = _x11_socket_path(display)
     deadline = time.monotonic() + 15.0
@@ -2200,7 +2228,9 @@ def capture_frame_png(game_dir, display, width, height, xdotool,
                 fresh = [p for p in screenshots.glob("*.png") if p not in before]
                 if fresh:
                     newest = max(fresh, key=lambda p: p.stat().st_mtime)
-                    return newest.read_bytes()
+                    data = newest.read_bytes()
+                    if data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB`\x82"):
+                        return data
             time.sleep(0.25)
         raise CaptureError(
             f"F2 produced no new screenshot in {screenshots} within {timeout:.0f}s"
@@ -2286,8 +2316,7 @@ def run_capture(mode, out_dir, *, scene, width, height, java=None,
         client_log = out_dir / "client-console.log"
         with open(client_log, "wb") as log_handle:
             client = subprocess.Popen(argv, cwd=str(game_dir), env=env,
-                                      stdout=log_handle, stderr=subprocess.STDOUT,
-                                      check=False)
+                                      stdout=log_handle, stderr=subprocess.STDOUT)
         log_path = game_dir / "logs" / "latest.log"
         markers = WORLD_READY_MARKERS if mode == "world" else TITLE_READY_MARKERS
         wait_for_log_markers(log_path, markers, timeout=ready_timeout)
@@ -2298,7 +2327,7 @@ def run_capture(mode, out_dir, *, scene, width, height, java=None,
                 f"see {client_log} and {log_path}"
             )
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        gl_info = parse_gl_info(log_text)
+        gl_info = parse_gl_info(log_text) or probe_display_gl_info(env)
         if gl_info is None:
             raise CaptureError(
                 f"{log_path}: no OpenGL renderer line; the capture cannot name "
@@ -2419,7 +2448,12 @@ def verify_scene_readback(scene, readback, position_tolerance=0.05,
         (pose["yaw_deg"], pose["pitch_deg"]),
         readback["rotation"],
     ):
-        if abs(want - got) > rotation_tolerance:
+        delta = (
+            abs(((got - want + 180.0) % 360.0) - 180.0)
+            if axis == "yaw"
+            else abs(want - got)
+        )
+        if delta > rotation_tolerance:
             mismatches.append(f"rotation.{axis} {got!r} != {want!r}")
     if readback["daytime"] % 24000 != int(scene.world_time_ticks) % 24000:
         mismatches.append(
@@ -2748,7 +2782,7 @@ def run_extent_group(group, context, ready_timeout=READY_TIMEOUT_SECONDS):
         with open(client_log, "wb") as log_handle:
             client = subprocess.Popen(
                 argv, cwd=str(game_dir), env=env, stdout=log_handle,
-                stderr=subprocess.STDOUT, check=False,
+                stderr=subprocess.STDOUT,
             )
         client_latest = game_dir / "logs" / "latest.log"
         wait_for_log_markers(client_latest, TITLE_READY_MARKERS,
@@ -2759,7 +2793,7 @@ def run_extent_group(group, context, ready_timeout=READY_TIMEOUT_SECONDS):
         )
         gl_info = parse_gl_info(
             client_latest.read_text(encoding="utf-8", errors="replace")
-        )
+        ) or probe_display_gl_info(env)
         if gl_info is None:
             raise CaptureError(
                 f"{client_latest}: no OpenGL renderer line; the capture cannot "
