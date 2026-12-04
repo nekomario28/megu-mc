@@ -690,6 +690,14 @@ def complete_runtime_pack(jar_path, out_dir):
     members = provenance.get("members_sha256")
     if not isinstance(members, dict) or not members:
         fail("canonical datapack provenance has no member hashes")
+    if any(
+        not isinstance(path, str)
+        or not isinstance(digest, str)
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+        for path, digest in members.items()
+    ):
+        fail("canonical datapack provenance carries a malformed member hash")
     return dict(sorted(members.items()))
 
 
@@ -823,6 +831,76 @@ def fake_datagen_runner(command, cwd, capture_output, text, timeout):
     return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
 
+def self_test_full_runtime_membership(root):
+    full_jar = make_test_jar(root / "full-runtime.jar", {
+        "data/minecraft/worldgen/biome/selftest.json": b'{"count":1}\n',
+        "data/minecraft/tags/block/selftest.json": b'{"values":[]}\n',
+        "data/minecraft/advancement/added.json": b'{"added":true}\n',
+    })
+    full_out = root / "full-runtime-out"
+    real_run_datagen = run_datagen
+    real_generate_physical = generate_physical_block_states
+    real_run_checked = run_checked
+
+    def datagen_stub(jar_path, work_dir):
+        return real_run_datagen(jar_path, work_dir, runner=fake_datagen_runner)
+
+    def physical_stub(jar_path, work_dir, reports_dir, out_dir, mappings_dir, fetch_mappings):
+        asset = {
+            "blocks": [["minecraft:selftest_block", 0, 1]],
+            "flags": [8],
+            "luminance": [0],
+            "light_block": [15],
+            "full_sides": [63],
+            "shapes": [{"min": [0, 0, 0], "max": [1, 1, 1]}],
+            "collision_shapes": [[0]],
+        }
+        asset_path = Path(out_dir) / ASSET_REL
+        write_json_atomic(asset_path, asset)
+        return {"action": "written-full", "sha256": sha256_file(asset_path)}
+
+    def checked_stub(command, cwd=None, timeout=240, label="command"):
+        if label == "vanilla structure asset extraction":
+            pack = Path(command[command.index("--output") + 1])
+            added = pack / "data/minecraft/advancement/added.json"
+            added.parent.mkdir(parents=True, exist_ok=True)
+            added.write_bytes(b'{"added":true}\n')
+            members = {}
+            data_root = pack / "data/minecraft"
+            for path in sorted(p for p in data_root.rglob("*") if p.is_file()):
+                members[path.relative_to(pack).as_posix()] = sha256_file(path)
+            write_json_atomic(pack / "structure-provenance.json", {"members_sha256": members})
+        elif label == "vanilla biome-tree extraction":
+            output = Path(command[command.index("--output") + 1])
+            write_json_atomic(output, {"overworld": {"_type": "leaf"}})
+        elif label != "canonical vanilla datapack verification":
+            fail(f"self-test: unexpected full-runtime helper call {label}")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    globals()["run_datagen"] = datagen_stub
+    globals()["generate_physical_block_states"] = physical_stub
+    globals()["run_checked"] = checked_stub
+    try:
+        result = generate(
+            full_jar,
+            full_out,
+            full_runtime=True,
+            mappings_dir=root / "mappings",
+            fetch_mappings=False,
+        )
+    finally:
+        globals()["run_datagen"] = real_run_datagen
+        globals()["generate_physical_block_states"] = real_generate_physical
+        globals()["run_checked"] = real_run_checked
+
+    member = "data/minecraft/advancement/added.json"
+    if member not in result["manifest"]["datapack_members"]:
+        fail("self-test: full-runtime manifest omitted a completed datapack member")
+    if result["summary"]["members"] != 3:
+        fail("self-test: full-runtime verification counted the wrong member inventory")
+    verify_output(full_out, jar_path=full_jar, require_physical=True)
+
+
 def self_test():
     with tempfile.TemporaryDirectory(prefix="gen-vanilla-data-selftest-") as tmp:
         root = Path(tmp)
@@ -905,7 +983,8 @@ def self_test():
         tiny = extract_tiny_mapping(mapping_jar, root / "tiny-out" / "mapping.tiny")
         if "intermediary" not in tiny.read_text():
             fail("self-test: mapping tiny extraction lost its payload")
-    print("self-test: PASS (traversal rejection, bundled/direct extraction, reports, state index, schema/mapping gates, verify)")
+        self_test_full_runtime_membership(root)
+    print("self-test: PASS (traversal rejection, bundled/direct extraction, reports, state index, schema/mapping gates, full-runtime membership, verify)")
     return 0
 
 
