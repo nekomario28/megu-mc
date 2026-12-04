@@ -41,8 +41,8 @@ use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue, Subtitl
 use megu_client::visual_facts;
 use megu_client::world::{
     block_state_base_name, is_cutout_mipped_block, pack_vertices, protocol_767_entity_name,
-    sort_translucent, BlockAtlasSpriteLookup, BlockTable, WorldState, RESPAWN_KEEP_ALL,
-    RESPAWN_KEEP_ATTRIBUTES, RESPAWN_KEEP_TRACKED_DATA,
+    quantize_pos_4096, sort_translucent, BlockAtlasSpriteLookup, BlockTable, TrackedEntity,
+    WorldState, RESPAWN_KEEP_ALL, RESPAWN_KEEP_ATTRIBUTES, RESPAWN_KEEP_TRACKED_DATA,
 };
 use megu_client_mesh::asset_pipeline::{CompiledAssetBundle, ResourcePackLayer};
 use megu_client_mesh::atlas::{AtlasMip, PackedAtlas, SpriteAnimation, SpritePlacement};
@@ -55,7 +55,9 @@ use megu_client_mesh::dynamic_light_resolver::{
     evaluate_modulated_intensity, resolve_block_light_emitter, resolve_entity_light_emitter,
     resolve_item_light_emitter, BlockLightInput, LightModulation, ResolvedLightEmitter,
 };
-use megu_client_mesh::entity_rig::{classify_entity_rig, EntityRigArchetype, EntityRigSpec};
+use megu_client_mesh::entity_rig::{
+    classify_entity_rig, EntityRigArchetype, EntityRigSpec, PLAYER_ENTITY_TYPE_ID,
+};
 use megu_client_mesh::media_canvas_cache::CanvasQuadInput;
 use megu_client_mesh::firework_particles::{
     FireworkCue, FireworkExplosion, FireworkRng, FAR_BLAST_DISTANCE_SQUARED,
@@ -121,6 +123,7 @@ use megu_core::dye_and_items::{parse_dye_family_item, DyeFamily};
 use megu_core::math_opt_engine::{
     DiscountedUcbAutotuner, P2QuantileEstimator, PidBudgetController,
 };
+use megu_core::pose_ray::PlayerPoseKind;
 
 use crate::atmosphere::{
     voxel_clouds_to_geometry_flagged, AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker,
@@ -3600,6 +3603,24 @@ pub struct LiveSession {
     /// set; `complete_suggestions` feeds chat autocomplete while typing.
     pub commands: CommandDispatcher,
     player_entity_id: Option<i32>,
+    /// The account uuid this session joined with — `LocalPlayer`'s
+    /// skin/slim parity key. `connect_with_paths_and_auth` seeds it from
+    /// the login uuid; [`Self::set_local_player_uuid`] covers sessions the
+    /// window assembles itself (offline fixtures, attached hosts). `None`
+    /// resolves the all-zero uuid downstream, which still yields a valid
+    /// default skin — never a missing player.
+    local_player_uuid: Option<[u8; 16]>,
+    /// Wire-shaped render mirror of the local player. Vanilla constructs
+    /// `LocalPlayer` client-side at login (`ClientPacketListener.handleLogin`)
+    /// — no `add_entity` ever arrives for it — so the spawn facts the
+    /// entity render chain consumes are synthesized here from the pose and
+    /// physics this session already simulates. Refreshed by
+    /// [`Self::sync_local_player_render`].
+    local_player_tracked: Option<TrackedEntity>,
+    /// `yBodyRot` for [`Self::local_player_tracked`]: vanilla turns the
+    /// body toward the movement heading while the player moves and holds
+    /// it while idle. `None` until the first sync seeds it from look yaw.
+    local_body_yaw_deg: Option<f32>,
     /// Permission level reported by the server for the local player.
     pub permission_level: u8,
     /// Death & respawn loop state — `player_combat_kill` /
@@ -4745,6 +4766,9 @@ impl LiveSession {
         });
         let mut session =
             Self::with_channels_and_sink(incoming, outgoing, AudioSinkKind::Auto, paths);
+        // `LocalPlayer`'s skin/slim parity key — the same uuid the worker
+        // put on the wire at login.
+        session.local_player_uuid = Some(login_uuid);
         session.client_view_distance = view_distance;
         // The configuration-phase packet already announced these exact
         // values (vanilla's login-finished `client_information`), so the
@@ -4970,6 +4994,9 @@ impl LiveSession {
             asset_discovery: AssetDiscovery::default(),
             commands: seeded_command_dispatcher(),
             player_entity_id: None,
+            local_player_uuid: None,
+            local_player_tracked: None,
+            local_body_yaw_deg: None,
             permission_level: 0,
             death: DeathLoopState::default(),
             game_mode: 0,
@@ -6427,7 +6454,9 @@ impl LiveSession {
     /// (`flags 0x10` or pose 3) at vanilla's `0.2`-per-tick lerp.
     fn tick_entity_motion_facts(&mut self, ticks: u32) {
         let mut motion = std::mem::take(&mut self.entity_motion);
-        motion.retain(|eid, _| self.entity_metadata.contains_key(eid));
+        motion.retain(|eid, _| {
+            self.entity_metadata.contains_key(eid) || Some(*eid) == self.player_entity_id
+        });
         for (eid, meta) in &self.entity_metadata {
             let fall_flying =
                 meta.pose == Some(1) || meta.flags.is_some_and(|flags| flags & 0x80 != 0);
@@ -6454,6 +6483,28 @@ impl LiveSession {
             if attack_target != 0 {
                 facts.guardian_attack_clock = (facts.guardian_attack_clock + ticks as i32)
                     .min(megu_client_mesh::entity_aux_visuals::GUARDIAN_BEAM_DURATION as i32);
+            }
+        }
+        // `LocalPlayer`'s motion facts are client-ticked from the predicted
+        // physics pose — vanilla derives `fallFlyTicks`/`swimAmount` locally
+        // for the same reason. Skipped when the server does mirror self
+        // metadata: the loop above already owns that eid.
+        if let Some(player) = self.player_entity_id {
+            if !self.entity_metadata.contains_key(&player) {
+                let fall_flying = self.physics_state.elytra_flying
+                    || self.physics_state.pose == PlayerPoseKind::FallFlying;
+                let swimming = self.physics_state.swimming
+                    || self.physics_state.pose == PlayerPoseKind::Swimming;
+                let facts = motion.entry(player).or_default();
+                facts.fall_fly_ticks = if fall_flying {
+                    (facts.fall_fly_ticks + ticks as f32).min(10_000.0)
+                } else {
+                    0.0
+                };
+                let target = if swimming { 1.0 } else { 0.0 };
+                for _ in 0..ticks {
+                    facts.swim_amount += (target - facts.swim_amount) * 0.2;
+                }
             }
         }
         self.entity_motion = motion;
@@ -8941,6 +8992,7 @@ impl LiveSession {
 
     pub fn is_sleeping(&self) -> bool {
         self.sleeping
+            || self.physics_state.pose == PlayerPoseKind::Sleeping
             || self
                 .player_entity_id
                 .and_then(|id| self.entity_metadata.get(&id))
@@ -10124,6 +10176,15 @@ impl LiveSession {
     /// tracker's own accumulated `pos`. `tracked` is `None` only for a
     /// rigged entity the tracker has not mirrored yet (or already
     /// dropped); callers render it with the default pose.
+    ///
+    /// The local player joins the chain through
+    /// [`Self::local_player_render_entry`]: vanilla's `LocalPlayer` is
+    /// constructed client-side at login and sits in
+    /// `entitiesForRendering` from the first frame, but no `add_entity`
+    /// ever names it, so `entity_rigs`/`world.entities` alone would skip
+    /// it forever. Its position is the mirror's own `pose.feet` — the
+    /// freshest source, ahead of the pose-write cadence
+    /// `entity_positions` keeps.
     pub fn entity_render_entries(
         &self,
     ) -> impl Iterator<
@@ -10134,14 +10195,170 @@ impl LiveSession {
             Option<&megu_client::world::TrackedEntity>,
         ),
     > + '_ {
-        self.entity_rigs.iter().filter_map(|(eid, spec)| {
-            let pos = self
-                .entity_positions
-                .get(eid)
-                .copied()
-                .or_else(|| self.world.entities.get(eid).map(|tracked| tracked.pos))?;
-            Some((*eid, *spec, pos, self.world.entities.get(eid)))
-        })
+        self.entity_rigs
+            .iter()
+            .filter_map(|(eid, spec)| {
+                let pos = self
+                    .entity_positions
+                    .get(eid)
+                    .copied()
+                    .or_else(|| self.world.entities.get(eid).map(|tracked| tracked.pos))?;
+                Some((*eid, *spec, pos, self.world.entities.get(eid)))
+            })
+            .chain(self.local_player_render_entry())
+    }
+
+    /// The entity id [`Self::entity_render_entries`] yields for the local
+    /// player, or `None` while the session has no player id, no pose yet,
+    /// or a wire `add_entity` already claimed the id (never on a vanilla
+    /// server — defensive against modded ones that spawn a second entity
+    /// under the player's id, which would otherwise draw twice). Render
+    /// caches key per-entity state by this id, so they consult it to keep
+    /// the local player's rows alive across refreshes.
+    pub fn local_player_render_eid(&self) -> Option<i32> {
+        let eid = self.player_entity_id?;
+        if self.entity_rigs.contains_key(&eid) || self.world.entities.contains_key(&eid) {
+            return None;
+        }
+        self.local_player_tracked.as_ref().map(|_| eid)
+    }
+
+    /// The local player's render entry — see [`Self::local_player_render_eid`]
+    /// for when it exists.
+    fn local_player_render_entry(
+        &self,
+    ) -> Option<(
+        i32,
+        EntityRigSpec,
+        [f64; 3],
+        Option<&megu_client::world::TrackedEntity>,
+    )> {
+        let eid = self.local_player_render_eid()?;
+        let tracked = self.local_player_tracked.as_ref()?;
+        let spec = classify_entity_rig(PLAYER_ENTITY_TYPE_ID)?;
+        // `tracked.pos` is `pose.feet` from this frame's mirror sync — the
+        // freshest source; `entity_positions` only refreshes on pose
+        // writes and can also be repurposed by entity-bound sound packets.
+        Some((eid, spec, tracked.pos, Some(tracked)))
+    }
+
+    /// Rebuild the local player's render mirror — the client-side half of
+    /// vanilla's `LocalPlayer` spawn (`ClientPacketListener.handleLogin`
+    /// constructs it locally; the server never sends `add_entity` for it).
+    /// The row carries the same fields a remote player's `add_entity` +
+    /// move packets would: uuid for skin/slim parity, pose-derived
+    /// position/yaw/pitch, physics velocity for limb swing, and the
+    /// held-item stacks mirrored out of `player_inventory` so the
+    /// equipment queries the rig already runs for remotes see the local
+    /// player's hands too.
+    ///
+    /// Called wherever the pose is written (movement, teleports, respawn
+    /// resets) and once per frame so the hurt/swing decay the packet path
+    /// never sees stays live.
+    fn sync_local_player_render(&mut self) {
+        let (Some(eid), Some(pose)) = (self.player_entity_id, self.pose) else {
+            self.local_player_tracked = None;
+            return;
+        };
+        let vel = self.physics_state.vel;
+        // `yBodyRot` chases the movement heading and holds while idle —
+        // the same rule `Entity.aiStep` applies; the render-side
+        // interpolation owns the turn smoothing from there.
+        if vel[0].hypot(vel[2]) > 0.001 {
+            self.local_body_yaw_deg = Some(((-vel[0]).atan2(vel[2])).to_degrees() as f32);
+        }
+        let body_yaw = self.local_body_yaw_deg.unwrap_or(pose.yaw);
+        let held_stack = |slot: i32| {
+            self.player_inventory
+                .get(&slot)
+                .filter(|stack| stack.item_id > 0 && stack.count > 0)
+                .cloned()
+        };
+        let hotbar_slot = 36 + self.hud.selected_slot.min(8) as i32;
+        // `set_equipment` equivalent for the local player: the held stacks
+        // and worn armor ride `player_inventory`, so mirror them into the
+        // equipment map the appearance/held-item queries already read for
+        // remotes. Window-0 container slots: hotbar `36 + selected` main
+        // hand, `45` offhand, `5..=8` armor head/chest/legs/feet — the wire
+        // equipment ids run main 0, off 1, feet 2, legs 3, chest 4, head 5.
+        let equipment_sources = [(hotbar_slot, 0u8), (45, 1), (5, 5), (6, 4), (7, 3), (8, 2)];
+        let mut equipment_mask = 0u8;
+        for (container_slot, wire_slot) in equipment_sources {
+            match held_stack(container_slot) {
+                Some(stack) => {
+                    equipment_mask |= 1u8 << wire_slot;
+                    self.entity_equipment.insert((eid, wire_slot), stack);
+                }
+                None => {
+                    self.entity_equipment.remove(&(eid, wire_slot));
+                }
+            }
+        }
+        self.local_player_tracked = Some(TrackedEntity {
+            eid,
+            uuid: self.local_player_uuid.unwrap_or([0; 16]),
+            entity_type: i32::from(PLAYER_ENTITY_TYPE_ID),
+            pos_q: pose.feet.map(quantize_pos_4096),
+            pos: pose.feet,
+            vel,
+            yaw_deg: body_yaw,
+            pitch_deg: pose.pitch,
+            head_yaw_deg: pose.yaw,
+            on_ground: self.physics_state.on_ground,
+            // `hurtTime` counts 10 -> 0 across the 0.5 s hurt animation;
+            // `LocalHurtAnimation::progress` is its 1 -> 0 complement.
+            hurt_ticks: self
+                .local_hurt
+                .as_ref()
+                .map_or(0, |hurt| (hurt.progress() * 10.0).round() as u8),
+            last_animation: None,
+            equipment_slots: equipment_mask,
+            spawn_data: 0,
+        });
+    }
+
+    /// `set_local_player_uuid` — inject the account uuid for sessions not
+    /// built by [`Self::connect_with_paths_and_auth`] (offline fixtures,
+    /// window-attached hosts) so the local player's skin/slim parity
+    /// resolves against the same identity the server saw at login.
+    pub fn set_local_player_uuid(&mut self, uuid: [u8; 16]) {
+        self.local_player_uuid = Some(uuid);
+    }
+
+    /// `Entity.isCrouching()`/`isShiftKeyDown` for the local player — the
+    /// held sneak input OR the `Pose.CROUCHING` the physics step settled
+    /// on (sneak-edge protection holds the pose without the key).
+    pub fn is_sneaking(&self) -> bool {
+        self.sneaking || self.physics_state.pose == PlayerPoseKind::Crouching
+    }
+
+    /// `Entity.isVisuallySwimming()` for the local player — the predicted
+    /// physics pose owns it; `set_entity_data` does not reliably reach the
+    /// player's own entity id.
+    pub fn is_visually_swimming(&self) -> bool {
+        self.physics_state.pose == PlayerPoseKind::Swimming || self.physics_state.swimming
+    }
+
+    /// `LivingEntity.isFallFlying()` for the local player.
+    pub fn is_fall_flying(&self) -> bool {
+        self.physics_state.pose == PlayerPoseKind::FallFlying || self.physics_state.elytra_flying
+    }
+
+    /// `LivingEntity.isUsingItem()` for the local player — the predicted
+    /// item-use state, since `animate` packets describe remote swings.
+    pub fn is_using_item(&self) -> bool {
+        self.item_use.active
+    }
+
+    /// The viewmodel swing clock as `LivingEntity.getAttackAnim(partial)` —
+    /// `0` at rest, ramping to `1` across the swing and back to `0` once it
+    /// completes (the field idles at `1.0` after the first swing).
+    pub fn local_swing_progress(&self) -> f32 {
+        if self.swing_progress < 1.0 {
+            self.swing_progress
+        } else {
+            0.0
+        }
     }
 
     /// Vanilla `Entity.noPhysics` for the local player.
@@ -10721,6 +10938,7 @@ impl LiveSession {
     }
 
     fn update_audio_listener(&mut self) {
+        self.sync_local_player_render();
         if let Some(pose) = self.pose {
             // Dedicated mix thread: stream the pose over the lock-free
             // ring instead of touching the caller-side mixer. The
@@ -14915,6 +15133,9 @@ impl LiveSession {
         }
         let dt = dt_secs.min(0.25);
         self.swing_progress = (self.swing_progress + dt / 0.3).min(1.0);
+        // The local player's render mirror decays hurt/swing state the
+        // packet path never delivers — refresh it on the frame clock.
+        self.sync_local_player_render();
         self.attack_cooldown = (self.attack_cooldown + dt * self.attack_speed / 0.9).min(1.0);
         self.hud.attack_cooldown = self.attack_cooldown;
         self.hurt_flash_alpha = (self.hurt_flash_alpha - dt * 1.8).max(0.0);
@@ -15520,6 +15741,11 @@ impl LiveSession {
         // reset already clears.
         self.entity_rigs.clear();
         self.entity_equipment.clear();
+        // The local player's render mirror is dimension-scoped like the
+        // rig table — the account uuid survives, the pose mirror rebuilds
+        // on the next pose write.
+        self.local_player_tracked = None;
+        self.local_body_yaw_deg = None;
         self.bind_ride(None);
         self.item_cooldowns.clear();
         self.sync_hud_item_cooldowns();
@@ -23560,6 +23786,96 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(live.status, SessionStatus::Disconnected(_)));
+    }
+
+    /// Vanilla `ClientPacketListener.handleLogin` constructs `LocalPlayer`
+    /// client-side — no `add_entity` ever names it — so the session mirrors
+    /// the spawn facts the entity draw chain consumes into
+    /// [`Self::local_player_tracked`]. This pins the spawn -> tracked row ->
+    /// render-entry leg of the player model chain: without it
+    /// `entity_render_entries` skips the local player forever and the model
+    /// never reaches the draw set (the beta.3 invisible-player defect).
+    #[test]
+    fn local_player_joins_render_entries_without_add_entity() {
+        let (mut live, _tx) = session();
+        live.player_entity_id = Some(7);
+        // No pose yet: nothing mirrored, nothing to draw.
+        assert_eq!(live.local_player_render_eid(), None);
+        live.pose = Some(PlayerPose {
+            feet: [1.5, 64.0, -2.5],
+            yaw: 90.0,
+            pitch: 10.0,
+        });
+        live.tick_gameplay_frame(0.05);
+
+        assert_eq!(live.local_player_render_eid(), Some(7));
+        let entries: Vec<_> = live.entity_render_entries().collect();
+        let (_, spec, pos, tracked) = entries
+            .iter()
+            .find(|(eid, ..)| *eid == 7)
+            .expect("the local player must join the render entries");
+        assert!(spec.is_player);
+        assert_eq!(*pos, [1.5, 64.0, -2.5]);
+        let tracked = tracked.expect("the mirror carries a tracked row");
+        assert_eq!(tracked.pos, [1.5, 64.0, -2.5]);
+        assert_eq!(tracked.head_yaw_deg, 90.0);
+        assert_eq!(tracked.pitch_deg, 10.0);
+
+        // Held and worn stacks mirror into the equipment map the appearance
+        // pass reads: hotbar slot 36 main hand, container slot 6 chest
+        // armor -> wire equipment slot 4.
+        let torch = megu_proto::item_id_by_name("minecraft:torch").expect("torch id") as i32;
+        let chest = megu_proto::item_id_by_name("minecraft:diamond_chestplate")
+            .expect("chestplate id") as i32;
+        for (slot, id) in [(36, torch), (6, chest)] {
+            live.player_inventory.insert(
+                slot,
+                ItemStackComponents {
+                    count: 1,
+                    item_id: id,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+            );
+        }
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(
+            live.entity_equipment_stack(7, 0).map(|stack| stack.item_id),
+            Some(torch)
+        );
+        assert_eq!(
+            live.entity_equipment_stack(7, 4).map(|stack| stack.item_id),
+            Some(chest)
+        );
+        let tracked = live.local_player_tracked.as_ref().expect("mirror row");
+        assert_eq!(tracked.equipment_slots & 0b100001, 0b100001);
+
+        // A wire `add_entity` under the player's own id must not
+        // double-draw: the mirror yields to the server-spawned row.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::AddEntity {
+            eid: 7,
+            uuid: [9; 16],
+            entity_type: i32::from(megu_client_mesh::entity_rig::PLAYER_ENTITY_TYPE_ID),
+            x: 1.5,
+            y: 64.0,
+            z: -2.5,
+            pitch: 0.0,
+            yaw: 0.0,
+            head_yaw: 0.0,
+            data: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(live.local_player_render_eid(), None);
+        assert_eq!(
+            live.entity_render_entries()
+                .filter(|(eid, ..)| *eid == 7)
+                .count(),
+            1,
+            "the server-spawned row is the only draw for the shared id"
+        );
     }
 
     #[test]

@@ -2646,7 +2646,7 @@ fn clean_weather_level(v: f32) -> f32 {
 /// (`floor(s) + (frac >= 0.5)`), so `pos_q` mirrors the wire quantization.
 /// Wire move deltas arrive as `raw / 4096.0`, so `quantize_pos_4096(delta)`
 /// recovers the exact i16; absolute sets quantize the coordinate itself.
-fn quantize_pos_4096(v: f64) -> i64 {
+pub fn quantize_pos_4096(v: f64) -> i64 {
     let scaled = v * POS_Q_PER_BLOCK;
     if !scaled.is_finite() {
         return 0;

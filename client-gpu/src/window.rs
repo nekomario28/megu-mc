@@ -5567,8 +5567,12 @@ impl GpuApp {
     /// Inject a session without a real socket — tests use the
     /// `offline_with_*` fixtures to drive the same window-0/advancements
     /// mirrors the network path fills.
-    pub fn attach_live(&mut self, live: LiveSession) {
+    pub fn attach_live(&mut self, mut live: LiveSession) {
         self.credits_ack_pending = false;
+        // `LocalPlayer`'s skin/slim parity key — sessions that never ran
+        // the connect path (offline fixtures, attached hosts) still join
+        // under the launcher's account identity.
+        live.set_local_player_uuid(self.local_player_uuid());
         self.live = Some(live);
         self.on_live_attached();
     }
@@ -5861,17 +5865,21 @@ impl GpuApp {
         eye: [f64; 3],
         planes: &[[f32; 4]],
         camera_basis: [[f32; 3]; 2],
+        camera_detached: bool,
         dt: f32,
     ) {
+        let local_render_eid = live.local_player_render_eid();
         cache.entity_meshes.retain(|eid, _| {
-            live.entity_rig(*eid).is_some() || live.world.entities.contains_key(eid)
+            live.entity_rig(*eid).is_some()
+                || live.world.entities.contains_key(eid)
+                || Some(*eid) == local_render_eid
         });
-        cache
-            .entity_visuals
-            .retain(|eid, _| live.world.entities.contains_key(eid));
-        cache
-            .entity_interpolation
-            .retain(|eid, _| live.world.entities.contains_key(eid));
+        cache.entity_visuals.retain(|eid, _| {
+            live.world.entities.contains_key(eid) || Some(*eid) == local_render_eid
+        });
+        cache.entity_interpolation.retain(|eid, _| {
+            live.world.entities.contains_key(eid) || Some(*eid) == local_render_eid
+        });
         cache
             .dynamic_ber_meshes
             .retain(|pos, _| live.world.block_entities.contains_key(pos));
@@ -5886,6 +5894,9 @@ impl GpuApp {
         // its box misses the frustum (`hasIndirectPassenger`).
         let ridden = live.riding_vehicle_id();
         for (eid, spec, pos, tracked) in live.entity_render_entries() {
+            if !entity_passes_camera_gate(live, eid, camera_detached) {
+                continue;
+            }
             if Some(eid) != ridden
                 && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
             {
@@ -5911,6 +5922,9 @@ impl GpuApp {
         // and `entity_render_entries` skipped it above — resolve a
         // visible `GenericProxy` rig instead of dropping the entity.
         for (eid, spec, pos, tracked) in unrigged_entity_fallbacks(live) {
+            if !entity_passes_camera_gate(live, eid, camera_detached) {
+                continue;
+            }
             if Some(eid) != ridden
                 && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
             {
@@ -5929,10 +5943,6 @@ impl GpuApp {
                 camera_basis,
                 dt,
             );
-        }
-        // Do not render the model around its own first-person camera.
-        if let Some(camera_id) = live.world.camera_entity_id {
-            entity_refs.retain(|(eid, ..)| *eid != camera_id);
         }
         // Grounded contact shadows ride the same lit entity/BER list — each
         // quad samples world light at its centroid through the same
@@ -13864,6 +13874,10 @@ impl GpuApp {
                 // `EntityRenderDispatcher.cameraOrientation()`: the basis every
                 // camera-facing billboard (the XP orb quad) is oriented in.
                 [camera.right_vector(), camera.up_vector()],
+                // `Camera.isDetached()` = `!cameraType.isFirstPerson()` —
+                // the `gex.a` camera-entity/`LocalPlayer` render rules key
+                // off it.
+                self.camera_controller.mode() != CameraMode::FirstPerson,
                 dt,
             );
         }
@@ -13929,6 +13943,7 @@ impl GpuApp {
                 camera,
                 camera.position.map(f64::from),
                 &planes,
+                self.camera_controller.mode() != CameraMode::FirstPerson,
             );
         }
         // `LightningBoltRenderer`'s seeded sheets, `EndCrystalRenderer`'s
@@ -13953,6 +13968,7 @@ impl GpuApp {
                 &mut self.entity_render_cache.entity_fx_quads,
                 &mut self.entity_fx_lit_scratch,
                 self.entity_appearance.as_ref(),
+                self.camera_controller.mode() != CameraMode::FirstPerson,
             );
             stage_cached_translucent_shells(
                 &self.entity_render_cache,
@@ -18218,6 +18234,17 @@ fn live_entity_pose(
         pose.sneaking = meta.pose == Some(5) || meta.flags.is_some_and(|f| f & 0x02 != 0);
         pose.elytra_flying = meta.pose == Some(1) || meta.flags.is_some_and(|f| f & 0x80 != 0);
     }
+    if Some(entity_id) == live.world.local_player_entity_id {
+        // `LocalPlayer` pose facts the server never networks for its own
+        // entity: sneak is the held shift, swim/glide the predicted pose,
+        // the mount seat the session's ride binding, and item use the
+        // predicted use state — none of it arrives through
+        // `set_entity_data`/`set_passengers` for the player's own id.
+        pose.sneaking |= live.is_sneaking();
+        pose.swimming |= live.is_visually_swimming();
+        pose.elytra_flying |= live.is_fall_flying();
+        pose.riding |= live.riding_vehicle_id().is_some();
+    }
     pose
 }
 
@@ -18307,6 +18334,36 @@ const ELDER_GUARDIAN_ENTITY_TYPE_ID: u16 = 29;
 fn dropped_item_bob_off(eid: i32) -> f32 {
     let phase = (f64::from(eid as u32) * 0.618_033_988_749_895).fract() as f32;
     phase * std::f32::consts::TAU
+}
+
+/// Vanilla `LevelRenderer.renderLevel` entity-loop camera rules (`gex.a`):
+/// the entity the camera is attached to is skipped while the camera is not
+/// detached (first person), except a sleeping `LivingEntity`; and the
+/// `LocalPlayer` draws only while the camera stays attached to it — never
+/// while spectating another entity. `camera_entity` resolves like vanilla's
+/// `Camera.getEntity`: the spectated entity when one is set, else the local
+/// player.
+fn entity_passes_camera_gate(live: &LiveSession, eid: i32, detached: bool) -> bool {
+    let camera_entity = live
+        .world
+        .camera_entity_id
+        .or(live.world.local_player_entity_id);
+    if Some(eid) == camera_entity && !detached {
+        // `cameraEntity instanceof LivingEntity && isSleeping` — the only
+        // attached entity first person still draws. Pose id 2 is the wire
+        // `EntityPose.SLEEPING`; non-living camera entities never carry it.
+        let sleeping_living = if Some(eid) == live.world.local_player_entity_id {
+            live.is_sleeping()
+        } else {
+            live.world
+                .entity_visual_state(eid)
+                .is_some_and(|visual| visual.pose == Some(2))
+        };
+        if !sleeping_living {
+            return false;
+        }
+    }
+    Some(eid) != live.world.local_player_entity_id || camera_entity == Some(eid)
 }
 
 /// Vanilla shared-flags bit 0 (`Entity.isOnFire`) from the latest
@@ -18448,6 +18505,9 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     pose.base.fall_fly_ticks = live.entity_fall_fly_ticks(eid);
     pose.base.swim_amount = live.entity_swim_amount(eid);
     let Some(visual) = live.world.entity_visual_state(eid) else {
+        if Some(eid) == live.world.local_player_entity_id {
+            local_player_rig_pose_tail(live, tracked, &mut pose);
+        }
         return pose;
     };
     pose.base.baby = visual.is_baby;
@@ -18470,6 +18530,25 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
     pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
     pose.using_item = tracked.is_some_and(|entity| entity.last_animation == Some(0));
     pose
+}
+
+/// [`entity_rig_pose`] tail for an entity `WorldState` does not track —
+/// today only the local player, whose `LocalPlayer` exists client-side
+/// without an `add_entity` row. Its sleep/swing/use facts are client-owned
+/// (the bed flag, the viewmodel swing clock, the predicted item-use
+/// state), so they resolve from the session instead of `set_entity_data`;
+/// the hand-held bits read the render mirror's equipment mask, the same
+/// source the visual path's `tracked` row gives remotes.
+fn local_player_rig_pose_tail(
+    live: &LiveSession,
+    tracked: Option<&TrackedEntity>,
+    pose: &mut EntityRigPose,
+) {
+    pose.sleeping = live.is_sleeping();
+    pose.base.swing_progress = live.local_swing_progress();
+    pose.using_item = live.is_using_item();
+    pose.main_hand_item = tracked.is_some_and(|entity| entity.equipment_slots & 1 != 0);
+    pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
 }
 
 /// Biome palette id at a world position, read straight from the resident
@@ -19848,6 +19927,7 @@ fn stage_live_entity_flames(
     camera: &Camera,
     eye: [f64; 3],
     planes: &[[f32; 4]],
+    detached: bool,
 ) {
     use megu_client_mesh::entity_aux_visuals::FlameBillboard;
     let billboard = FlameBillboard {
@@ -19856,7 +19936,7 @@ fn stage_live_entity_flames(
         forward: camera.forward_vector(),
     };
     cache.flame_meshes.clear();
-    let burning = live_has_burning_entities(live, eye, planes);
+    let burning = live_has_burning_entities(live, eye, planes, detached);
     if !burning {
         renderer.set_entity_flame_quads(&[]);
         return;
@@ -19875,16 +19955,29 @@ fn stage_live_entity_flames(
             return;
         }
     };
-    live_entity_flame_meshes(live, cells, billboard, eye, planes, &mut cache.flame_meshes);
+    live_entity_flame_meshes(
+        live,
+        cells,
+        billboard,
+        eye,
+        planes,
+        detached,
+        &mut cache.flame_meshes,
+    );
     let meshes: Vec<&ExtrudedMesh> = cache.flame_meshes.iter().collect();
     renderer.set_entity_flame_quads(&meshes);
 }
 
 /// `true` while any staged entity carries vanilla's on-fire flag, i.e. while the
 /// flame pass has anything to draw at all.
-fn live_has_burning_entities(live: &LiveSession, eye: [f64; 3], planes: &[[f32; 4]]) -> bool {
+fn live_has_burning_entities(
+    live: &LiveSession,
+    eye: [f64; 3],
+    planes: &[[f32; 4]],
+    detached: bool,
+) -> bool {
     live.entity_render_entries()
-        .filter(|(eid, _, _, _)| Some(*eid) != live.world.camera_entity_id)
+        .filter(|(eid, _, _, _)| entity_passes_camera_gate(live, *eid, detached))
         .filter(|(eid, _, _, _)| live_entity_on_fire(live, *eid))
         .any(|(_, spec, pos, _)| {
             entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
@@ -19900,11 +19993,12 @@ fn live_entity_flame_meshes(
     billboard: megu_client_mesh::entity_aux_visuals::FlameBillboard,
     eye: [f64; 3],
     planes: &[[f32; 4]],
+    detached: bool,
     out: &mut Vec<ExtrudedMesh>,
 ) {
     out.clear();
     for (eid, spec, pos, _) in live.entity_render_entries() {
-        if Some(eid) == live.world.camera_entity_id || !live_entity_on_fire(live, eid) {
+        if !entity_passes_camera_gate(live, eid, detached) || !live_entity_on_fire(live, eid) {
             continue;
         }
         if !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes) {
@@ -20086,12 +20180,13 @@ fn stage_live_entity_aux_quads(
     fx_out: &mut Vec<EntityAuxQuad>,
     lit_out: &mut EntityFxLitGeometry,
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
+    detached: bool,
 ) {
     out.clear();
     fx_out.clear();
     lit_out.clear();
     for (eid, spec, pos, _) in live.entity_render_entries() {
-        if Some(eid) == live.world.camera_entity_id
+        if !entity_passes_camera_gate(live, eid, detached)
             || !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
         {
             continue;
@@ -26141,6 +26236,7 @@ mod tests {
             &mut lightning,
             &mut lit,
             Some(&atlas),
+            false,
         );
 
         let (cutout, translucent) = lit.quad_counts();
@@ -26834,6 +26930,56 @@ mod tests {
                 pose.head_yaw_deg
             );
         }
+    }
+
+    /// Vanilla `LevelRenderer.renderLevel`'s entity loop (`gex.a`) plus the
+    /// `LocalPlayer` visibility rule (`ffy.g`/`ffy.i`): the camera-attached
+    /// entity is skipped while the camera is not detached — a sleeping
+    /// `LivingEntity` excepted — and the local player draws only while the
+    /// camera stays attached to it: third person yes, first person no,
+    /// spectate never.
+    #[test]
+    fn local_player_camera_gate_follows_vanilla_detach_rules() {
+        use megu_client::protocol::{ClientPlayEvent, DimensionMeta, PlayEvent};
+        let mut live = LiveSession::offline_with_null_audio();
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::JoinGame {
+            entity_id: 7,
+            dimension: DimensionMeta::default(),
+            hardcore: false,
+        }))
+        .unwrap();
+        live.pose = Some(PlayerPose {
+            feet: [0.5, 64.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+        live.tick_gameplay_frame(0.05);
+        assert!(
+            live.entity_render_entries().any(|(eid, ..)| eid == 7),
+            "the local player must reach the render entries"
+        );
+
+        // First person: the camera sits inside the local player — `gex.a`
+        // skips the attached entity, so no self model.
+        assert!(!entity_passes_camera_gate(&live, 7, false));
+        // Third person (`Camera.isDetached`): the model draws.
+        assert!(entity_passes_camera_gate(&live, 7, true));
+
+        // Spectating another entity: `Camera.getEntity` names it, so the
+        // local player stays hidden even detached, and the spectated entity
+        // itself hides in first person unless it sleeps.
+        live.world.camera_entity_id = Some(9);
+        assert!(!entity_passes_camera_gate(&live, 7, true));
+        assert!(!entity_passes_camera_gate(&live, 7, false));
+        assert!(!entity_passes_camera_gate(&live, 9, false));
+        assert!(entity_passes_camera_gate(&live, 9, true));
+        live.world.camera_entity_id = None;
+
+        // Sleeping is the one attached-entity exception `gex.a` keeps.
+        live.set_sleeping(true);
+        assert!(entity_passes_camera_gate(&live, 7, false));
+        live.set_sleeping(false);
+        assert!(!entity_passes_camera_gate(&live, 7, false));
     }
 
     /// The glint is **not** an albedo rewrite.
@@ -28519,9 +28665,9 @@ mod entity_flame_staging_tests {
         let spec = *live.entity_rig(71).expect("zombie rig");
         let eye = [pos[0], pos[1] + 1.62, pos[2]];
         let mut meshes = Vec::new();
-        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], false, &mut meshes);
         assert_eq!(meshes.len(), 1, "one burning entity, one flame stack");
-        assert!(live_has_burning_entities(&live, eye, &[]));
+        assert!(live_has_burning_entities(&live, eye, &[], false));
         let expected = entity_flame_quads(
             spec.width,
             spec.height,
@@ -28537,11 +28683,11 @@ mod entity_flame_staging_tests {
         );
 
         let (clean, _) = burning_session(71, Some(0x00));
-        live_entity_flame_meshes(&clean, cells(), billboard(), eye, &[], &mut meshes);
+        live_entity_flame_meshes(&clean, cells(), billboard(), eye, &[], false, &mut meshes);
         assert!(meshes.is_empty(), "a mob that is not on fire has no flames");
 
         let (unseen, _) = burning_session(71, None);
-        live_entity_flame_meshes(&unseen, cells(), billboard(), eye, &[], &mut meshes);
+        live_entity_flame_meshes(&unseen, cells(), billboard(), eye, &[], false, &mut meshes);
         assert!(meshes.is_empty(), "no flags byte means no on-fire bit");
     }
 
@@ -28553,9 +28699,9 @@ mod entity_flame_staging_tests {
         let eye = [pos[0], pos[1] + 1.62, pos[2]];
         live.world.camera_entity_id = Some(72);
         let mut meshes = Vec::new();
-        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], false, &mut meshes);
         assert!(meshes.is_empty());
-        assert!(!live_has_burning_entities(&live, eye, &[]));
+        assert!(!live_has_burning_entities(&live, eye, &[], false));
     }
 
     /// The sheets face the camera, so the staged geometry tracks the frame's
@@ -28565,7 +28711,7 @@ mod entity_flame_staging_tests {
         let (live, pos) = burning_session(73, Some(0x01));
         let eye = [pos[0], pos[1] + 1.62, pos[2]];
         let mut meshes = Vec::new();
-        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], &mut meshes);
+        live_entity_flame_meshes(&live, cells(), billboard(), eye, &[], false, &mut meshes);
         let facing_z = meshes[0].quads[0].positions;
         // Yaw 90 degrees: `Camera` puts right on +Z and forward on -X.
         let turned = FlameBillboard {
@@ -28573,7 +28719,7 @@ mod entity_flame_staging_tests {
             up: [0.0, 1.0, 0.0],
             forward: [-1.0, 0.0, 0.0],
         };
-        live_entity_flame_meshes(&live, cells(), turned, eye, &[], &mut meshes);
+        live_entity_flame_meshes(&live, cells(), turned, eye, &[], false, &mut meshes);
         let facing_x = meshes[0].quads[0].positions;
         assert_ne!(facing_z, facing_x, "the sheet must re-bake with the camera");
         let span = |p: [[f32; 3]; 4], axis: usize| (p[1][axis] - p[0][axis]).abs();

@@ -826,7 +826,7 @@ pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
         width,
         height,
         proportions: archetype.proportions(),
-        is_player: entity_type_id == 128,
+        is_player: entity_type_id == PLAYER_ENTITY_TYPE_ID,
         // `minecraft:slime` (93): `SlimeRenderer` (`gmm`) adds
         // `SlimeOuterLayer` (`gpa`) — the `entity_translucent` shell.
         // `minecraft:magma_cube` (67, `gln`) shares the `SlimeCube`
@@ -837,6 +837,11 @@ pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
         translucent_shell: entity_type_id == 93,
     })
 }
+
+/// Protocol-767 entity-type id of `minecraft:player` — the `LocalPlayer`
+/// the client constructs itself at login and every remote player the
+/// server spawns through `add_entity`.
+pub const PLAYER_ENTITY_TYPE_ID: u16 = 128;
 
 /// Synthetic entity-type id assigned to every rig spec resolved from a modded
 /// registry name. Outside the protocol-767 `0..=129` range so the canonical
