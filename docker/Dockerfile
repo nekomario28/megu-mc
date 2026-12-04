@@ -39,6 +39,32 @@ COPY mod-offload/src mod-offload/src
 COPY create-adapter/Cargo.toml create-adapter/Cargo.lock create-adapter/
 COPY create-adapter/src create-adapter/src
 
+# Compile-time oracle/shim inputs embedded by include_str! in the crates
+# above. These are source facts, not Mojang runtime data; copy exactly the
+# files the compile embeds so the builder cannot silently depend on the
+# rest of the repository checkout.
+COPY compat/neoforge-events/shim-surface.json compat/neoforge-events/
+COPY compat/fabric-probe/shim-surface.json compat/fabric-probe/
+COPY tools/vanilla_data/gen_vanilla_data.py tools/vanilla_data/version_pack.py \
+    tools/vanilla_data/capture_config_packets.py tools/vanilla_data/build_vanilla_data.py \
+    tools/vanilla_data/verify_pack.py tools/vanilla_data/Extract.java \
+    tools/vanilla_data/export_block_registry_assets.py tools/vanilla_data/
+COPY tools/vanilla_java.py tools/vanilla_structure_assets.py \
+    tools/biome_tree_from_jar.py tools/block_predicate_oracle.py \
+    tools/block_state_facts_from_jar.py tools/block_behaviour_facts.py \
+    tools/block_entity_facts_from_jar.py tools/villager_type_facts.py \
+    tools/structure_transform_oracle.py tools/
+COPY tools/biome-tree/ExportBiomeTree.java tools/biome-tree/
+COPY tools/block-predicate-oracle/BlockPredicateOracle.java tools/block-predicate-oracle/
+COPY tools/block-state-facts-oracle/BlockStateFactsOracle.java tools/block-state-facts-oracle/
+COPY tools/block-behaviour-facts-oracle/BlockBehaviourFactsOracle.java tools/block-behaviour-facts-oracle/
+COPY tools/block-entity-facts-oracle/BlockEntityFactsOracle.java tools/block-entity-facts-oracle/
+COPY tools/villager-type-facts-oracle/VillagerTypeFactsOracle.java tools/villager-type-facts-oracle/
+COPY tools/structure-oracle/MineshaftSupportOracle.java tools/structure-oracle/NativeHarness.java \
+    tools/structure-oracle/StructureTemplateOracle.java \
+    tools/structure-oracle/StructureTransformOracle.java tools/structure-oracle/FeatureOrderOracle.java \
+    tools/structure-oracle/
+
 RUN if [ -n "$CARGO_FEATURES" ]; then \
       cargo build --release --locked --features "$CARGO_FEATURES"; \
     else \

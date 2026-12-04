@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 CLIENT_GPU_MANIFEST = ROOT / "client-gpu/Cargo.toml"
 ALPINE_DOCKERFILE = ROOT / "packaging/docker/Dockerfile.alpine-client"
+SERVER_DOCKERFILE = ROOT / "docker/Dockerfile"
 PACKAGING_FILES = ()
 NEW_DOCS = ROOT / "docs/PLATFORMS.md"
 
@@ -171,6 +172,61 @@ class AlpineClientImageTest(unittest.TestCase):
         ):
             with self.subTest(crate=crate):
                 self.assertIn(f"COPY {crate}/src {crate}/src", self.dockerfile)
+
+
+class ServerDockerImageTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dockerfile = SERVER_DOCKERFILE.read_text(encoding="utf-8")
+
+    @staticmethod
+    def copied_sources():
+        sources = set()
+        continuation = ""
+        for raw in SERVER_DOCKERFILE.read_text(encoding="utf-8").splitlines():
+            line = continuation + raw.strip()
+            if line.endswith("\\"):
+                continuation = line[:-1] + " "
+                continue
+            continuation = ""
+            if not line.startswith("COPY ") or line.startswith("COPY --from="):
+                continue
+            parts = line.split()
+            for source in parts[1:-1]:
+                if source.startswith("$"):
+                    continue
+                sources.add(source.rstrip("/"))
+        return sources
+
+    def test_compile_time_include_inputs_are_copied(self):
+        """Every production include_str outside a copied crate must be explicit."""
+        copied = self.copied_sources()
+        roots = (
+            ROOT / "mod-adapter-core/src/bytecode_subset_vm.rs",
+            ROOT / "server-files/src/bin/megu_installer.rs",
+        )
+        missing = []
+        for source_file in roots:
+            text = source_file.read_text(encoding="utf-8")
+            for match in re.finditer(r'include_(?:str|bytes)!\(\s*"([^"]+)"', text):
+                resolved = (source_file.parent / match.group(1)).resolve()
+                rel = resolved.relative_to(ROOT).as_posix()
+                covered = any(
+                    rel == copied_path or rel.startswith(copied_path + "/")
+                    for copied_path in copied
+                )
+                if not covered:
+                    missing.append(rel)
+        self.assertEqual([], missing)
+
+    def test_copy_inputs_stay_source_only(self):
+        # The image build may embed source oracle programs and shim facts, but
+        # not generated caches, classpaths, jars, or Python bytecode.
+        for source in sorted(self.copied_sources()):
+            with self.subTest(source=source):
+                self.assertNotIn("__pycache__", source)
+                self.assertNotIn("/target/", source)
+                self.assertFalse(source.endswith((".jar", ".class", ".pyc")))
 
 
 class PackagingRecipesTest(unittest.TestCase):
