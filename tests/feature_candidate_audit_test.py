@@ -44,6 +44,9 @@ TREES_JUNGLE_PLACEMENT = {
 
 # Byte-exact vanilla candidate stream for seed 0, chunk (-28,45), step 9,
 # index 7. First candidate matches the port; divergence begins at index 1.
+# NOTE: this table is NOT vanilla's candidate stream. It is what the unsound
+# back-to-back replay produces; positions after index 0 never matched the
+# native capture. Kept only as documentation of the corrected mistake.
 EXPECTED_TREES_JUNGLE = [
     (-437, 726), (-433, 734), (-436, 721), (-445, 731), (-436, 721),
     (-439, 730), (-447, 732), (-443, 720), (-447, 733), (-434, 720),
@@ -127,15 +130,36 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(cands, [])
         self.assertIn("no-in_square", status)
 
-    def test_trees_jungle_candidate_stream_is_byte_exact(self):
-        # The core oracle: population seed -> feature seed -> weighted_list
-        # count -> in_square must reproduce vanilla's exact 50 candidates.
+    def test_trees_jungle_first_candidate_is_byte_exact(self):
+        # The sound part of the replay: candidate 0 is drawn before any
+        # configured feature executes, so its position is pure stream replay.
+        # (-437, 726) is verified twice independently: the vanilla carved
+        # capture (SPWINDOW serial 4089 in the native sculk trace, chunk pass
+        # (-28,45)) draws in_square offsets 11,6 there, and the port emits the
+        # same origin — and both sides then continue with a value-for-value
+        # identical 3,050-draw typed stream for the whole placed feature.
         cands, status = fca.replay_candidates(
             0, -28, 45, 9, 7, -28 * 16, 45 * 16, TREES_JUNGLE_PLACEMENT)
-        self.assertEqual(status, "ok")
-        self.assertEqual([list(c) for c in cands],
-                         [list(p) for p in EXPECTED_TREES_JUNGLE])
         self.assertEqual(len(cands), 50)
+        self.assertEqual(cands[0], (-437, 726))
+
+    def test_positions_after_candidate_zero_are_not_replayable(self):
+        # The corrected contract (see the audit module docstring): vanilla
+        # draws each candidate's in_square offsets only after the previous
+        # candidate's configured feature finished consuming the shared
+        # stream, so a back-to-back replay cannot predict candidate 1+.
+        # Concrete proof from the native capture: candidate 1 in the real
+        # stream is (-447, 730) — offsets 1,10 drawn after the first tree's
+        # 287 typed draws — while the back-to-back model predicts (-433, 734).
+        # The replay must say so instead of emitting a wrong oracle.
+        cands, status = fca.replay_candidates(
+            0, -28, 45, 9, 7, -28 * 16, 45 * 16, TREES_JUNGLE_PLACEMENT)
+        self.assertTrue(status.startswith("unsound"), status)
+        self.assertNotEqual(cands[1], (-447, 730),
+                            "the back-to-back model must NOT reproduce the "
+                            "native candidate-1 position; if it does, the "
+                            "interleaving has been modelled and this test "
+                            "should be updated to expect full correctness")
 
     def test_adjacent_chunk_gets_different_stream(self):
         # Guard against a seed that ignores chunk coords: (-28,46) must not

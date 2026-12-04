@@ -2,6 +2,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Deterministic audit for the "feature draw-stream desync" worldgen defect class.
 
+CORRECTED 2026-12-04 — the candidate replay below is UNSOUND for any placed
+feature whose configured feature consumes RNG (nearly all of them), and its
+``desync``/``count`` verdicts must not be trusted. Measured counter-evidence,
+chunk (-28,45) ``trees_jungle`` seed 0: the vanilla carved capture's typed
+draw stream for the whole placed feature (window serial 4089, 3,050 typed
+draws across all 50 candidates) is *value-for-value identical* to the port's
+``FEATURE_DRAW_LIMIT=5000`` trace — including every interleaved candidate
+offset — while this replay predicts a different second candidate. The replay
+loop draws all ``count`` in_square offsets back-to-back, but vanilla draws
+each candidate's offsets only after the previous candidate's configured
+feature has finished consuming the shared stream (lazy ``flatMap`` pull
+exactly as documented below). Replaying positions therefore requires
+simulating each configured feature's draw consumption, which is the thing
+being audited — circular. The sound audit is the direct typed draw-stream
+comparison (native ``SDRAW`` lines inside the feature's ``SPWINDOW`` vs the
+port's ``DRAW`` lines), which is what produced the verdict above: the
+``trees_jungle`` RNG stream in this chunk is byte-exact, so the M2 block
+mismatches are not a tree-feature draw desync; the remaining suspect is
+cross-chunk feature write ordering at the decoration borders (vanilla itself
+is nondeterministic there — MC-239247 — even pinned to one CPU). The
+xoroshiro128++ core, population/feature seed layout and int-provider tests
+in ``tests/feature_candidate_audit_test.py`` remain valid; the candidate
+oracle test pins the unsound back-to-back model and is documentation of the
+mistake, not of vanilla.
+
 Vanilla's ``PlacedFeature.placeWithBiomeCheck`` evaluates the placement
 modifiers lazily, interleaved with the configured feature's own RNG draws:
 
@@ -256,6 +281,12 @@ def replay_candidates(seed, cx, cz, step, index, bx, bz, placements):
         dx = rng.next_int(16)
         dz = rng.next_int(16)
         candidates.append((bx + dx, bz + dz))
+    # UNSOUND for count > 1 when the configured feature consumes RNG: vanilla
+    # interleaves each candidate's in_square draws with the previous
+    # candidate's feature execution (see the module docstring correction).
+    # The positions below are only vanilla-correct for the first candidate.
+    if len(candidates) > 1:
+        return candidates, "unsound:positions-after-candidate-0-not-replayable"
     return candidates, "ok"
 
 
