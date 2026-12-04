@@ -2867,11 +2867,19 @@ trait ExtColumn {
 
 /// The scanned column `frozenOceanExtension` reads and writes: the rule's own answer
 /// inside the window it scanned, and the cell classification where the rule wrote
-/// nothing. `vals` and `cells` are both indexed by `y - lo`, and `vals` covers every
-/// `y` the placement loop visits — `scan_top` was raised to the iceberg's first `y`
-/// before either was built.
+/// nothing. `vals` covers every `y` the placement loop visits — `scan_top` was raised to
+/// the iceberg's first `y` before either buffer was built.
+///
+/// The two buffers do not share a basis: `cells` starts at `lo = est_min.max(min_y)` (the
+/// window the scan classified) while `vals` is the `SurfMat` window, which starts at
+/// `est_min` because that is what `mat_in` reads it back with. A column whose preliminary
+/// estimate falls below `min_y` therefore has two bases, and a write has to land on the
+/// material window's one: the fill reads the iceberg's ice back through `mat_in`.
 struct WindowColumn<'a> {
+    /// The cell buffer's basis.
     lo: i32,
+    /// The material window's basis (`SurfMat::lo`).
+    vals_lo: i32,
     cells: &'a [SurfaceCell],
     vals: &'a mut [u16],
     def_st: u32,
@@ -2880,14 +2888,14 @@ struct WindowColumn<'a> {
 
 impl ExtColumn for WindowColumn<'_> {
     fn get(&self, y: i32) -> u32 {
-        let i = y - self.lo;
+        let i = y - self.vals_lo;
         if i >= 0 && (i as usize) < self.vals.len() {
             let v = self.vals[i as usize];
             if v != u16::MAX {
                 return u32::from(v);
             }
         }
-        match self.cells.get(i as usize) {
+        match self.cells.get((y - self.lo) as usize) {
             Some(SurfaceCell::Fluid) => self.def_fl,
             Some(SurfaceCell::Solid) => self.def_st,
             Some(SurfaceCell::Air) | None => 0,
@@ -2897,7 +2905,7 @@ impl ExtColumn for WindowColumn<'_> {
     fn set(&mut self, y: i32, st: u32) {
         // A chunk-backed column ignores a write outside the level; the only cells this
         // column does not hold are outside the window it was built for.
-        let i = y - self.lo;
+        let i = y - self.vals_lo;
         if i >= 0 && (i as usize) < self.vals.len() {
             self.vals[i as usize] = st.min(u32::from(u16::MAX) - 1) as u16;
         }
@@ -2923,6 +2931,20 @@ struct Iceberg {
     start: i32,
     packed_ice: u32,
     snow_block: u32,
+}
+
+/// One column's two extension decisions, as `SurfaceSystem.buildSurface` takes them before
+/// the surface scan: the roof `erodedBadlandsExtension` may raise the pillar to, and the
+/// iceberg `frozenOceanExtension` will paint through the column, plus the scan top after the
+/// roof/`start` raise. The scan and the section gate share it (`Gen::column_ext`), so the
+/// reach the gate uses and the window the scan builds cannot drift apart.
+struct ColExt {
+    /// `max(surf, sea)` raised by the roof and the iceberg's `start`, clamped to the level.
+    scan_top: i32,
+    /// `erodedBadlandsExtension`'s `(int)(64 + min(e^2 * 2.5, ceil(h * 50) + 24))` where the
+    /// `surfaceHeight <= roof` guard holds.
+    roof: Option<i32>,
+    ice: Option<Iceberg>,
 }
 
 /// The cells `erodedBadlandsExtension` turns into `defaultBlock`, as the inclusive
@@ -10425,6 +10447,17 @@ impl Gen {
     /// `None` where `e <= 1.8` (vanilla returns before drawing anything). The biome
     /// gate belongs to `buildSurface`; the extension itself only reads the biome's
     /// temperature through `shouldMeltFrozenOceanIcebergSlightly`.
+    ///
+    /// `noiseRandom` is `RandomState.random` itself, not a named sub-factory:
+    /// `RandomState.<init>` passes field `a` straight into `SurfaceSystem.<init>`
+    /// (`aload_0; getfield a; invokespecial dzq.<init>`, offsets 94–115), and `a` is
+    /// `WorldgenRandom.Algorithm.newInstance(seed).forkPositional()`. That is the same
+    /// `Split` this port keeps in `Gen::factory`, so `factory.pos(x, 0, z)` is
+    /// `PositionalRandomFactory.at` (`dzz$a.a(III)`: `Mth.getSeed(x,y,z) ^ seedLo,
+    /// seedHi`), `next_bound` is `XoroshiroRandomSource.nextInt(int)` (Lemire with the
+    /// unsigned `-bound` remainder) and `next_f64` is `nextBits(53) * 2^-53`. Native seed
+    /// 0 chunk (-178,175) puts every ice cell outside `IcebergFeature`'s reach
+    /// (`sea ± 18`) at parity, which is what pins this stream rather than the interior.
     fn iceberg(&self, x: i32, z: i32, surface_height: i32, leaf: u16) -> Option<Iceberg> {
         let e = self.ext;
         let (surface, pillar, roof) = (
@@ -10520,6 +10553,136 @@ impl Gen {
             }
             y -= 1;
         }
+    }
+
+    /// One column's two extension decisions, as `SurfaceSystem.buildSurface` makes them
+    /// before the surface scan runs: which roof `erodedBadlandsExtension` may raise the
+    /// pillar to, and the iceberg `frozenOceanExtension` will paint.
+    ///
+    /// Both are noise plus one biome lookup at `(x, WORLD_SURFACE_WG + 1, z)`, and
+    /// `buildSurface` takes them before the scan adds anything to the column, so the answer
+    /// is a pure column fact. That is what lets the empty-section gate ask for the reach
+    /// without the scan: `build_surface_mats` and `surface_ext_reach` both come through
+    /// here, so there is one owner for "does this column get an extension, and how high".
+    ///
+    /// `est_min` is the column's `getMinSurfaceLevel`; the material scan already holds it
+    /// from its own lane bookkeeping, the reach pass derives it from the same corner heights
+    /// and `run_depth` ([`Gen::est_min`]).
+    fn column_ext(
+        &mut self,
+        cc: &ChunkCols,
+        x: i32,
+        z: i32,
+        lz: usize,
+        lx: usize,
+        est_min: i32,
+    ) -> ColExt {
+        let e = self.ext;
+        let world_top = self.min_y + self.height - 1;
+        let mut scan_top = (cc.surf[lz * 16 + lx] as i32).max(self.sea);
+        let mut roof = None;
+        let mut ice = None;
+        // Vanilla only runs both extensions for a column whose scan window exists at all.
+        if scan_top >= est_min
+            && (e.eroded_badlands.is_some()
+                || e.frozen_ocean.is_some()
+                || e.deep_frozen_ocean.is_some())
+        {
+            // Vanilla looks the column's biome up once, at
+            // `(x, getHeight(WORLD_SURFACE_WG) + 1, z)`, and gates both extensions on
+            // that one holder. The rule conditions keep their own per-cell lookup.
+            let surface_height = cc.wtop[lz * 16 + lx] as i32 + 1;
+            let leaf = self.leaf_at_pos(x, surface_height, z);
+            if Some(leaf) == e.eroded_badlands {
+                if let Some(m) = self.badlands_pillar_top(x, z) {
+                    // `if (surfaceHeight > roof) return;`
+                    if surface_height <= m {
+                        roof = Some(m);
+                        scan_top = scan_top.max(m);
+                    }
+                }
+            }
+            ice = if Some(leaf) == e.frozen_ocean || Some(leaf) == e.deep_frozen_ocean {
+                self.iceberg(x, z, surface_height, leaf)
+            } else {
+                None
+            };
+            if let Some(ic) = ice.as_mut() {
+                // `NoiseSettings` height is the column's top cell: a loop that would
+                // start above it has nothing to place.
+                ic.start = ic.start.min(world_top);
+                scan_top = scan_top.max(ic.start);
+            }
+        }
+        ColExt {
+            scan_top: scan_top.min(world_top),
+            roof,
+            ice,
+        }
+    }
+
+    /// The highest `y` either column extension can write in this chunk, `i16::MIN` when
+    /// neither can.
+    ///
+    /// Only the reach is derived here, from the same per-column decision the material scan
+    /// makes (`column_ext`), so the gate is exact for both writers: the badlands roof is the
+    /// top of the range `badlands_prefill` fills, and the iceberg's is its `start`. The scan
+    /// itself is not run — `SurfaceMats` is the fill's first material read, and a per-section
+    /// gate may not move it ahead of the fill.
+    fn surface_ext_reach(&mut self, cx: i32, cz: i32, cc: &ChunkCols) -> i16 {
+        let e = self.ext;
+        if self.surface_rule.is_none()
+            || (e.eroded_badlands.is_none()
+                && e.frozen_ocean.is_none()
+                && e.deep_frozen_ocean.is_none())
+        {
+            return i16::MIN;
+        }
+        let mut reach = i32::MIN;
+        let is_nether = self.preset == NoisePreset::Nether;
+        let h = self.prelim_corners(cx, cz, is_nether);
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                // The same two inputs `build_surface_mats` feeds the scan, so the guard
+                // inside `column_ext` decides the same columns.
+                let run_depth = self.run_depth(x, z);
+                let est_min = self.est_min(lx, lz, h, run_depth, is_nether);
+                let ce = self.column_ext(cc, x, z, lz, lx, est_min);
+                if let Some(hi) = ce.roof.max(ce.ice.map(|ic| ic.start)) {
+                    reach = reach.max(hi);
+                }
+            }
+        }
+        // The sentinel has to survive the `i16` narrowing: `i32::MIN as i16` is `0`, which
+        // would read as a reach at the bottom of the level instead of "no extension".
+        reach.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+    }
+
+    /// `SurfaceRules.Context.getMinSurfaceLevel`'s four corner heights
+    /// (`NoiseChunk.preliminarySurfaceLevel` at the chunk's corners); the nether's
+    /// `preliminarySurfaceLevel` is not interpolated.
+    fn prelim_corners(&mut self, cx: i32, cz: i32, is_nether: bool) -> [f64; 4] {
+        if is_nether {
+            return [0.0; 4];
+        }
+        [
+            self.prelim_est(cx * 16, cz * 16) as f64,
+            self.prelim_est(cx * 16 + 16, cz * 16) as f64,
+            self.prelim_est(cx * 16, cz * 16 + 16) as f64,
+            self.prelim_est(cx * 16 + 16, cz * 16 + 16) as f64,
+        ]
+    }
+
+    /// `SurfaceRules.Context.getMinSurfaceLevel` (`dzp$g.b`, offsets 200–219):
+    /// `Mth.floor(Mth.lerp2(fx, fz, h00, h10, h01, h11)) + surfaceDepth - 8`, with the
+    /// nether answering its `min_y` instead.
+    fn est_min(&self, lx: usize, lz: usize, h: [f64; 4], run_depth: i32, is_nether: bool) -> i32 {
+        if is_nether {
+            return self.min_y;
+        }
+        let est = lerp2(lx as f64 / 16.0, lz as f64 / 16.0, h[0], h[1], h[2], h[3]).floor() as i32;
+        est.wrapping_add(run_depth).wrapping_sub(8)
     }
 
     fn leaf_at(&mut self, c: &mut SC) -> u16 {
@@ -10736,20 +10899,9 @@ impl Gen {
     /// `above_preliminary_surface` is `y >= this`.
     pub(crate) fn prelim_min(&mut self, x: i32, z: i32) -> i32 {
         let (cx, cz) = (x >> 4, z >> 4);
-        let h00 = self.prelim_est(cx * 16, cz * 16);
-        let h10 = self.prelim_est(cx * 16 + 16, cz * 16);
-        let h01 = self.prelim_est(cx * 16, cz * 16 + 16);
-        let h11 = self.prelim_est(cx * 16 + 16, cz * 16 + 16);
-        let est = lerp2(
-            (x & 15) as f64 / 16.0,
-            (z & 15) as f64 / 16.0,
-            h00 as f64,
-            h10 as f64,
-            h01 as f64,
-            h11 as f64,
-        )
-        .floor() as i32;
-        est.wrapping_add(self.run_depth(x, z)).wrapping_sub(8)
+        let h = self.prelim_corners(cx, cz, false);
+        let run_depth = self.run_depth(x, z);
+        self.est_min((x & 15) as usize, (z & 15) as usize, h, run_depth, false)
     }
 
     fn test_cond(&mut self, cid: usize, c: &mut SC, heightmap: &[i16; 256]) -> bool {
@@ -10984,6 +11136,11 @@ pub(crate) struct SurfaceMats {
 /// materials exactly once across threads.
 struct SurfMatsCell {
     cell: std::sync::OnceLock<SurfaceMats>,
+    /// The extension reach of the same columns, `i16::MIN` for "neither extension can
+    /// write here". A second lazy cell rather than a field of [`SurfaceMats`]: the
+    /// empty-section shortcut needs the reach alone, and the reach is a pure column
+    /// answer (noise, one biome lookup, `WORLD_SURFACE_WG`) while the scan is not.
+    reach: std::sync::OnceLock<i16>,
     base_surf: [std::sync::atomic::AtomicI16; 256],
     base_wtop: [std::sync::atomic::AtomicI16; 256],
     cx: i32,
@@ -10994,6 +11151,7 @@ impl SurfMatsCell {
     fn new(cx: i32, cz: i32) -> Self {
         Self {
             cell: std::sync::OnceLock::new(),
+            reach: std::sync::OnceLock::new(),
             base_surf: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
             base_wtop: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
             cx,
@@ -11008,6 +11166,17 @@ impl SurfMatsCell {
     fn get_or_compute(&self, g: &mut Gen, cc: &ChunkCols) -> &SurfaceMats {
         self.cell
             .get_or_init(|| g.build_surface_mats(self.cx, self.cz, cc))
+    }
+
+    /// The extension reach, computed on first ask with the reading generator for the same
+    /// reason as `get_or_compute`: the preliminary-surface memo it warms is the one the
+    /// scan reuses when the first material read finally happens.
+    fn ext_reach(&self, g: &mut Gen, cc: &ChunkCols) -> i32 {
+        i32::from(
+            *self
+                .reach
+                .get_or_init(|| g.surface_ext_reach(self.cx, self.cz, cc)),
+        )
     }
 }
 
@@ -12775,27 +12944,24 @@ impl Gen {
         common.is_some()
     }
 
-    /// The highest `y` either column extension wrote in this chunk, or `i32::MIN` when this
-    /// preset carries neither.
+    /// The highest `y` either column extension can write in this chunk, or `i32::MIN` when
+    /// this preset carries neither.
     ///
     /// `frozenOceanExtension` and `erodedBadlandsExtension` are the only writers that put a
     /// block *above* the column's density top: the iceberg's `start` (up to `sea + e^2 * 1.2`)
-    /// and the badlands roof pillar. `ChunkCols`' `ext_range` carries that reach per column,
-    /// so a section can ask whether an extension can put anything in it at all.
+    /// and the badlands roof pillar. [`Gen::surface_ext_reach`] answers that reach from the
+    /// same per-column decisions `build_surface_mats` makes, without running its scan: this
+    /// is asked from the per-section gate, and the scan is the fill's *first material read*
+    /// (`ChunkCols::surface_mats`), not a column fact a gate may build.
     fn max_extension_top(&mut self, cc: &ChunkCols) -> i32 {
         let e = self.ext;
         if e.eroded_badlands.is_none() && e.frozen_ocean.is_none() && e.deep_frozen_ocean.is_none()
         {
-            // No gate can fire, so `ext_range` stays at its `(i16::MAX, i16::MIN)` sentinel
-            // and the surface scan does not have to be built to answer.
+            // No gate can fire, so the reach cell stays at its `i16::MIN` sentinel and no
+            // extension noise has to be sampled to answer.
             return i32::MIN;
         }
-        cc.surface_mats(self)
-            .ext_range
-            .iter()
-            .map(|&(_, high)| i32::from(high))
-            .max()
-            .unwrap_or(i32::MIN)
+        cc.ext_reach(self)
     }
 
     /// Base (feature-free) rows for one section: the terrain half of `block_state_at`,
@@ -12830,7 +12996,10 @@ impl Gen {
             // wholly above `max_surf` can still hold the extensions' ice or roof pillar.
             // Native seed 0 chunk (-178,175) is exactly that shape -- solid top 50, iceberg
             // `packed_ice` to y 98 -- so the reach of the two extensions has to be part of
-            // the gate.
+            // the gate. The reach is asked *without* the material scan: building the scan
+            // here would evaluate it at `sy = min_y`, before any section of the chunk has
+            // been filled, and the scan is documented (`ChunkCols::surface_mats`) as the
+            // fill's first material read.
             if sy > max_surf
                 && sy > self.max_extension_top(cc)
                 && self.aq_section_all_air(cx, sy, cz)
@@ -14065,16 +14234,7 @@ impl Gen {
             let mut c = SC::new();
             c.nt.resize(g.conds.len(), 0);
             let is_nether = g.preset == NoisePreset::Nether;
-            let (h00, h10, h01, h11) = if is_nether {
-                (0.0, 0.0, 0.0, 0.0)
-            } else {
-                (
-                    g.prelim_est(cx * 16, cz * 16) as f64,
-                    g.prelim_est(cx * 16 + 16, cz * 16) as f64,
-                    g.prelim_est(cx * 16, cz * 16 + 16) as f64,
-                    g.prelim_est(cx * 16 + 16, cz * 16 + 16) as f64,
-                )
-            };
+            let h = g.prelim_corners(cx, cz, is_nether);
             // Batch the densities in row order; the columns are still walked one
             // at a time, in the order they were walked before, so the aquifer, the surface
             // predicates and the per-column caches see exactly the sequence they saw.
@@ -14092,13 +14252,8 @@ impl Gen {
             // stand over the water the scan stops at).
             let mut roofs = [None::<i32>; DF8];
             let mut icebergs: [Option<Iceberg>; DF8] = std::array::from_fn(|_| None);
-            let want_ext = g.ext.eroded_badlands.is_some()
-                || g.ext.frozen_ocean.is_some()
-                || g.ext.deep_frozen_ocean.is_some();
-            let world_top = g.min_y + g.height - 1;
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
-                let fz = lz as f64 / 16.0;
                 let mut xb = 0usize;
                 while xb < 16 {
                     let mut min_lo = i32::MAX;
@@ -14109,48 +14264,15 @@ impl Gen {
                         let rdv = g.run_depth(x, z);
                         rds[k] = rdv;
                         rd[lz * 16 + lx] = rdv as i16;
-                        let mut scan_top = (cc.surf[lz * 16 + lx] as i32).max(g.sea);
-                        let est_min = if is_nether {
-                            g.min_y
-                        } else {
-                            let est =
-                                lerp2(lx as f64 / 16.0, fz, h00, h10, h01, h11).floor() as i32;
-                            est.wrapping_add(rdv).wrapping_sub(8)
-                        };
+                        let est_min = g.est_min(lx, lz, h, rdv, is_nether);
                         est_mins[k] = est_min;
-                        roofs[k] = None;
-                        icebergs[k] = None;
-                        if scan_top >= est_min && want_ext {
-                            // Vanilla looks the column's biome up once, at
-                            // `(x, getHeight(WORLD_SURFACE_WG) + 1, z)`, and gates both
-                            // extensions on that one holder. The rule conditions keep
-                            // their own per-cell lookup.
-                            let surface_height = cc.wtop[lz * 16 + lx] as i32 + 1;
-                            let leaf = g.leaf_at_pos(x, surface_height, z);
-                            if Some(leaf) == g.ext.eroded_badlands {
-                                if let Some(m) = g.badlands_pillar_top(x, z) {
-                                    // `if (surfaceHeight > roof) return;`
-                                    if surface_height <= m {
-                                        roofs[k] = Some(m);
-                                        scan_top = scan_top.max(m);
-                                    }
-                                }
-                            }
-                            icebergs[k] = if Some(leaf) == g.ext.frozen_ocean
-                                || Some(leaf) == g.ext.deep_frozen_ocean
-                            {
-                                g.iceberg(x, z, surface_height, leaf)
-                            } else {
-                                None
-                            };
-                            if let Some(ic) = icebergs[k].as_mut() {
-                                // `NoiseSettings` height is the column's top cell: a loop
-                                // that would start above it has nothing to place.
-                                ic.start = ic.start.min(world_top);
-                                scan_top = scan_top.max(ic.start);
-                            }
-                        }
-                        let scan_top = scan_top.min(world_top);
+                        // The two extensions are decided exactly as `buildSurface` decides
+                        // them, by the function the section gate also asks, so the reach and
+                        // the window cannot drift apart.
+                        let ext = g.column_ext(cc, x, z, lz, lx, est_min);
+                        roofs[k] = ext.roof;
+                        icebergs[k] = ext.ice;
+                        let scan_top = ext.scan_top;
                         scan_tops[k] = scan_top;
                         if scan_top >= est_min {
                             let lo = est_min.max(g.min_y);
@@ -14209,6 +14331,7 @@ impl Gen {
                         if let (Some(ic), Some(m)) = (icebergs[k].as_mut(), column.as_mut()) {
                             let mut col = WindowColumn {
                                 lo,
+                                vals_lo: est_min,
                                 cells: &cells,
                                 vals: &mut m.vals,
                                 def_st: g.def_st,
@@ -16002,6 +16125,15 @@ impl ChunkCols {
     /// chunks that are only height sources stay material-free (Layer A2-b).
     pub(crate) fn surface_mats(&self, g: &mut Gen) -> &SurfaceMats {
         self.mats.get_or_compute(g, self)
+    }
+
+    /// The highest `y` either column extension can write in this chunk, `i32::MIN` when
+    /// neither can. Built on first ask and without the material scan: the empty-section
+    /// shortcut asks it for every section below the level top, and `SurfaceMats` is not a
+    /// pure column function (its scan reads `surf`/`wtop` and visits the aquifer), so
+    /// building it from the gate would move it ahead of the fill that consumes it.
+    pub(crate) fn ext_reach(&self, g: &mut Gen) -> i32 {
+        self.mats.ext_reach(g, self)
     }
 
     /// material-rule result inside the surface window.
@@ -20841,6 +20973,186 @@ mod wg_tests {
         );
     }
 
+    /// The highest `y` a chunk's extensions can write, taken for the whole chunk by
+    /// [`Gen::max_extension_top`] without the material scan, and the same bound taken from
+    /// the scan's own `ext_range`. `ChunkCols::surface_mats` is the fill's *first material
+    /// read*: asking it from the per-section gate evaluates the whole chunk's surface rules
+    /// at `sy = min_y`, before any section has been filled, which is the regression
+    /// `835b581ad` introduced (native seed 0 chunks `(39,46)` and `(38,44)`).
+    ///
+    /// Returns `(reach, scan high, max_surf, columns whose extension writes above their own
+    /// density top)`.
+    fn ext_reach_and_scan_range(g: &mut Gen, cx: i32, cz: i32) -> (i32, i32, i32, usize) {
+        let cc = g.cols(cx, cz).expect("columns");
+        let max_surf = cc.surf.iter().copied().map(i32::from).max().unwrap();
+        assert!(
+            !cc.surface_mats_computed(),
+            "building the columns must not compute the material scan"
+        );
+        let reach = g.max_extension_top(&cc);
+        assert!(
+            !cc.surface_mats_computed(),
+            "the empty-section gate built the surface scan for chunk ({cx},{cz}): that is the \
+             first-material-read cell, and building it here evaluates it before the fill"
+        );
+        let again = g.max_extension_top(&cc);
+        assert!(
+            !cc.surface_mats_computed(),
+            "the gate rebuilt the surface scan on a second ask"
+        );
+        assert_eq!(reach, again, "the gate's reach is not stable across asks");
+        let scan = cc.surface_mats(g);
+        // Every material window the scan produced is `est_min`-based, which is what
+        // `WindowColumn` writes with and what `mat_in` reads back.
+        let mut windows = 0usize;
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                if let Some(m) = scan.mats[lz * 16 + lx].as_ref() {
+                    let est_min = g.prelim_min(cx * 16 + lx as i32, cz * 16 + lz as i32);
+                    assert_eq!(
+                        i32::from(m.lo),
+                        est_min,
+                        "column ({lx},{lz}) of chunk ({cx},{cz}): the material window must \
+                         start at the column's getMinSurfaceLevel"
+                    );
+                    windows += 1;
+                }
+            }
+        }
+        assert!(windows > 0, "chunk ({cx},{cz}) produced no material window");
+        let scan_high = scan
+            .ext_range
+            .iter()
+            .map(|&(_, high)| i32::from(high))
+            .max()
+            .unwrap();
+        // Per column, an extension that writes above that column's own density top is a cell
+        // the empty-section shortcut used to answer air for.
+        let raised = (0..256usize)
+            .filter(|&i| i32::from(scan.ext_range[i].1) > i32::from(cc.surf[i]))
+            .count();
+        (reach, scan_high, max_surf, raised)
+    }
+
+    /// `frozenOceanExtension` and `erodedBadlandsExtension` both write *above* the column's
+    /// density top, which is why the empty-section shortcut cannot be gated on the density
+    /// top alone.
+    #[test]
+    fn extension_reach_extends_above_the_density_top_without_the_material_scan() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let _guard = lock_gen();
+        // An uncached generator: a cached one shares `GenData` and can serve columns whose
+        // material cell a populate on another thread already published.
+        let mut g = Gen::load_preset_uncached(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("datapack");
+
+        // Frozen ocean: native seed 0 chunk (-178,175) is `frozen_ocean` over a density top
+        // near y 50, and its iceberg carries native `packed_ice` up to y 103 -- above the
+        // `sea + 18` ceiling of every feature-owned writer, so the extension is what reaches
+        // there. The reach must stand above the chunk's `max_surf` with no density support.
+        let (reach, scan_high, max_surf, raised) = ext_reach_and_scan_range(&mut g, -178, 175);
+        assert!(
+            reach > max_surf,
+            "chunk (-178,175) seed 0 carries an iceberg: reach {reach} vs density top {max_surf}"
+        );
+        assert!(raised > 0, "the iceberg's window is not above its own top");
+        assert_eq!(
+            reach, scan_high,
+            "the iceberg's reach {reach} and the scan's own ext_range high {scan_high} disagree: \
+             the gate and the scan no longer share one owner for the extension decisions"
+        );
+
+        // Eroded badlands: `erodedBadlandsExtension` fills up to a roof the column's own
+        // surface is below by construction -- `buildSurface` only calls it where
+        // `surfaceHeight = wtop + 1 <= roof` -- so any column that yields a roof is a column
+        // whose extension writes above its density top, at `y` the density says is air.
+        // The chunks are `eroded_badlands` at seed 0 (targeted-plan census).
+        let mut pillars = 0usize;
+        for (cx, cz) in [(0, -218), (-1, -219), (1, -219), (0, -217)] {
+            let cc = g.cols(cx, cz).expect("columns");
+            let reach = g.max_extension_top(&cc);
+            assert!(
+                !cc.surface_mats_computed(),
+                "chunk ({cx},{cz}): the gate built the surface scan on a badlands chunk"
+            );
+            let mut highest = i32::MIN;
+            let corners = g.prelim_corners(cx, cz, false);
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                    let run_depth = g.run_depth(x, z);
+                    let est_min = g.est_min(lx, lz, corners, run_depth, false);
+                    let ext = g.column_ext(&cc, x, z, lz, lx, est_min);
+                    let Some(roof) = ext.roof else { continue };
+                    let surf = i32::from(cc.surf[lz * 16 + lx]);
+                    assert!(
+                        roof > surf,
+                        "chunk ({cx},{cz}) column ({lx},{lz}): a badlands roof {roof} must stand \
+                         above the column's own density top {surf}"
+                    );
+                    highest = highest.max(roof);
+                }
+            }
+            assert!(
+                reach >= highest,
+                "chunk ({cx},{cz}): the gate's reach {reach} does not cover the highest roof \
+                 {highest}, so the shortcut would answer air for a section the pillar fills"
+            );
+            pillars += usize::from(highest > i32::MIN);
+        }
+        assert!(
+            pillars > 0,
+            "none of the eroded-badlands fixtures raised a pillar: the badlands half of the \
+             reach is not exercised"
+        );
+    }
+
+    /// The material window and the scan's cell buffer do not share a basis: `SurfMat` is
+    /// indexed from `est_min` (`mat_in` reads it back that way) while the cell buffer starts
+    /// at `lo = est_min.max(min_y)`. A column whose preliminary estimate falls below `min_y`
+    /// has both bases at once, and `frozenOceanExtension`'s writes have to land on the
+    /// window's: the fill reads the iceberg's ice back through `mat_in`.
+    #[test]
+    fn window_column_writes_on_the_material_window_basis() {
+        // A preliminary estimate below the level bottom is the only case where the two
+        // bases differ: `lo` clamps to `min_y`, `est_min` does not.
+        let (est_min, min_y, scan_top) = (-70, -64, 60);
+        let lo = est_min.max(min_y);
+        assert_ne!(lo, est_min, "the fixture must put the two bases apart");
+        let mut vals = vec![u16::MAX; (scan_top - est_min + 1) as usize];
+        let cells: Vec<SurfaceCell> = (lo..=scan_top).map(|_| SurfaceCell::Air).collect();
+        let mut col = WindowColumn {
+            lo,
+            vals_lo: est_min,
+            cells: &cells,
+            vals: &mut vals,
+            def_st: 1,
+            def_fl: 2,
+        };
+        col.set(40, 7);
+        assert_eq!(
+            col.vals[(40 - est_min) as usize],
+            7,
+            "a write at y=40 must land on the est_min-based material window `mat_in` reads"
+        );
+        assert_eq!(
+            col.vals[(40 - lo) as usize],
+            u16::MAX,
+            "the write must not use the cell buffer's `lo` basis"
+        );
+        assert_eq!(
+            col.get(40),
+            7,
+            "the placement loop must read its own write back"
+        );
+        assert_eq!(
+            col.get(30),
+            0,
+            "a cell the rule painted nothing in reads as air"
+        );
+    }
+
     /// One synthetic `BlockColumn` (`duv`) as the two extensions see it: stone up to
     /// `stone_top`, water up to `water_top`, air above, and every write recorded in
     /// ascending `y`. A write outside the level is dropped, as a chunk-backed column
@@ -24007,7 +24319,7 @@ mod wg_tests {
             }
         }
         eprintln!("PERF overrides/chunk-9x9: {}", n);
-        crate::feature::feat_prof_dump();
+        crate::feature::feature_test_support::feat_prof_dump();
     }
 
     /// The default dispatch is a *named member* of vanilla's order family, not a capture: the

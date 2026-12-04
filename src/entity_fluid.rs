@@ -239,10 +239,6 @@ fn aabb_in_water_with(
     .in_fluid
 }
 
-fn aabb_in_water(aabb: EntityAabb) -> bool {
-    aabb_in_water_dim(DimId::Overworld, aabb)
-}
-
 fn aabb_in_water_dim(dim: DimId, aabb: EntityAabb) -> bool {
     aabb_in_water_with(aabb, &|bx, by, bz| {
         block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
@@ -447,13 +443,6 @@ fn mob_eye_height(etype: i64) -> f32 {
 /// 1.21.1 `EntityType$Builder.fireImmune()` (`bsx$a.c`).
 fn mob_fire_immune(etype: i64) -> bool {
     entity_spec_by_id(etype).is_some_and(|spec| spec.fire_immune)
-}
-
-/// Overworld compatibility wrapper for callers that predate dimension threading.
-/// A coordinate-and-type probe cannot infer a dimension; callers with an entity
-/// must use `mob_drowning_submerged_dim` with that entity's `dim`.
-fn mob_drowning_submerged(etype: i64, x: f64, y: f64, z: f64) -> bool {
-    mob_drowning_submerged_dim(DimId::Overworld, etype, x, y, z)
 }
 
 /// `mob_drowning_submerged` on the dimension's own block view.
@@ -1727,11 +1716,11 @@ mod entity_fluid_tests {
 
         // Cart in waterlogged rail and flowing water.
         set_block(0, 60, 0, wl_rail);
-        assert!(cart_in_water([0.5, 60.0625, 0.5]));
+        assert!(cart_in_water_dim(DimId::Overworld, [0.5, 60.0625, 0.5]));
         set_block(2, 60, 0, 81); // flowing water level 1 (height 7/9 = 0.7778)
-        assert!(cart_in_water([2.5, 60.0, 0.5]));
+        assert!(cart_in_water_dim(DimId::Overworld, [2.5, 60.0, 0.5]));
         // Cart perched above flowing water height (0.7778 < 0.78 + 0.001) is dry.
-        assert!(!cart_in_water([2.5, 60.78, 0.5]));
+        assert!(!cart_in_water_dim(DimId::Overworld, [2.5, 60.78, 0.5]));
 
         // Client pose drowning & bubble column & flowing lava.
         set_block(4, 61, 0, 83); // level 3 water -> surf 61.5556

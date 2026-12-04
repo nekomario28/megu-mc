@@ -6,27 +6,21 @@
       "src/commands_core.rs": 1,
       "src/landing.rs": 1,
       "src/live_mod_bridge.rs": 1,
-      "src/main.rs": 31,
-      "src/menus_and_items.rs": 1,
       "src/mob_ai.rs": 1,
       "src/play_protocol.rs": 7,
-      "src/play_protocol_combat.rs": 1,
-      "src/tick_workers.rs": 1
+      "src/play_protocol_combat.rs": 1
     },
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs": 1,
-      "src/main.rs": 14,
-      "src/menus_and_items.rs": 6,
+      "src/main.rs": 6,
       "src/play_protocol.rs": 1,
       "src/wasm_host_bridge.rs": 1
     },
     "overworld_helper_in_dim_fn": {
       "src/combat_and_health.rs": 1,
-      "src/main.rs": 18,
-      "src/menus_and_items.rs": 1,
+      "src/main.rs": 2,
       "src/natural_spawner.rs": 1,
-      "src/save_v2.rs": 1,
-      "src/tick_workers.rs": 5
+      "src/save_v2.rs": 1
     }
   },
   "findings": {
@@ -37,18 +31,6 @@
       "src/commands_core.rs::set_difficulty": 1,
       "src/landing.rs::cow_land": 1,
       "src/live_mod_bridge.rs::live_colossal_attack_scale": 1,
-      "src/main.rs::apply_live_mob_effects": 2,
-      "src/main.rs::commit_live_mob_dimension": 14,
-      "src/main.rs::end_crystal_near": 1,
-      "src/main.rs::end_dragon_fight_events": 1,
-      "src/main.rs::end_dragon_fight_mirror_save": 2,
-      "src/main.rs::end_dragon_fight_tick": 3,
-      "src/main.rs::live_mob_interact": 2,
-      "src/main.rs::live_mob_move": 1,
-      "src/main.rs::natural_lightning_strike": 2,
-      "src/main.rs::remove_live_mob": 2,
-      "src/main.rs::w1_hostile_mob_tick": 1,
-      "src/menus_and_items.rs::is_cat_sitting_on_chest": 1,
       "src/mob_ai.rs::stride": 1,
       "src/play_protocol.rs::apply_end_dragon_fight_events": 1,
       "src/play_protocol.rs::live_end_dragon_fight_tick": 1,
@@ -56,43 +38,23 @@
       "src/play_protocol.rs::pet_collar_or_parrot_interact": 2,
       "src/play_protocol.rs::play_c2s_world_interaction": 1,
       "src/play_protocol.rs::spawn_end_crystal_entity": 1,
-      "src/play_protocol_combat.rs::creeper_flint_ignite_interact": 1,
-      "src/tick_workers.rs::probe_mob": 1
+      "src/play_protocol_combat.rs::creeper_flint_ignite_interact": 1
     },
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs::live_mod_tick": 1,
       "src/main.rs::actor_tick": 2,
       "src/main.rs::auto_unload_tick": 1,
-      "src/main.rs::cart_tick": 1,
       "src/main.rs::dim_fluid_hopper_tick": 1,
       "src/main.rs::falling_tick": 1,
-      "src/main.rs::hopper_minecart_suck": 1,
-      "src/main.rs::mob_fire_and_persistence_tick": 1,
-      "src/main.rs::mob_snap_y": 1,
       "src/main.rs::plugin_tick": 1,
-      "src/main.rs::tether_move": 1,
-      "src/main.rs::tether_set_pos": 1,
-      "src/main.rs::world_block_entity_tick": 2,
-      "src/menus_and_items.rs::drop_tick": 1,
-      "src/menus_and_items.rs::hopper_tick": 5,
       "src/play_protocol.rs::interest_tick": 1,
       "src/wasm_host_bridge.rs::tick": 1
     },
     "overworld_helper_in_dim_fn": {
       "src/combat_and_health.rs::live_sky_height": 1,
-      "src/main.rs::commit_live_mob_dimension": 8,
-      "src/main.rs::filler_height": 1,
-      "src/main.rs::live_mob_move": 1,
       "src/main.rs::main": 2,
-      "src/main.rs::mob_fire_and_persistence_tick": 1,
-      "src/main.rs::pre_edit_light_chunk": 1,
-      "src/main.rs::tether_move": 1,
-      "src/main.rs::tether_set_pos": 1,
-      "src/main.rs::w1_vehicle_tick": 2,
-      "src/menus_and_items.rs::drop_tick": 1,
       "src/natural_spawner.rs::try_nightly_monster_at": 1,
-      "src/save_v2.rs::decode_world_payload_into": 1,
-      "src/tick_workers.rs::env_probe": 5
+      "src/save_v2.rs::decode_world_payload_into": 1
     }
   }
 }

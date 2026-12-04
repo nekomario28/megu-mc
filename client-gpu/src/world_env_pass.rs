@@ -47,6 +47,15 @@ const TEXTURE_VOID_PLANE: f32 = 8.0;
 
 const END_FACE_COUNT: usize = 6;
 const CLOUD_QUAD_COUNT: usize = 1;
+/// World altitude of the Overworld cloud deck's bottom face.
+///
+/// Vanilla owner: `DimensionSpecialEffects$OverworldEffects.getCloudHeight()`
+/// (`192.0F`) plus `renderClouds`'s `0.33F` render offset, i.e. the slab
+/// `192.33 .. 196.33`. It is a *dimension* fact, never a camera fact: vanilla
+/// translates the deck by `getCloudHeight() - camY` inside a camera-relative
+/// pose, which is this same absolute world altitude in Megu's world-space pass.
+/// Megu owner: [`vanilla_cloud_deck_plane`], the one place the deck's altitude
+/// is decided.
 pub(crate) const VANILLA_CLOUD_HEIGHT: f32 = 192.33;
 const CLOUD_EXTENT: f32 = 512.0;
 /// Vanilla `LevelRenderer.renderSnowAndRain` half-window in chunks when
@@ -1473,30 +1482,56 @@ fn write_void_plane(
     write_void_plane_slice(vertices.as_mut_slice(), quad_cursor, camera_position)
 }
 
+/// World-space corners of Vanilla's cloud deck plane, centred on the camera's
+/// own column, or `None` when the dimension has no cloud height.
+///
+/// Vanilla owner: `LevelRenderer.renderClouds` translates the cloud mesh by
+/// `getCloudHeight() - camY` inside a camera-relative pose and wraps the whole
+/// pass in `if (!Float.isNaN(getCloudHeight()))`. Both halves are altitude
+/// facts here: the deck sits on the dimension's `getCloudHeight()` — Megu
+/// carries it as `VANILLA_CLOUD_HEIGHT` for the Overworld — so an eye above it
+/// sees the slab's top face (or, above `getCloudHeight() + 4`, nothing at all)
+/// and never an upward-facing bottom plane; and a dimension without a cloud
+/// height draws no deck instead of borrowing the Overworld's. Megu owner: this
+/// function, so the deck's altitude cannot drift back into a camera-relative
+/// placement.
+///
+/// The corners are the slab's bottom face `CLOUD_EXTENT` either side of the
+/// camera column, in Vanilla's own winding order (`-x-z, +x-z, +x+z, -x+z`).
+pub fn vanilla_cloud_deck_plane(
+    camera_position: [f32; 3],
+    cloud_height: f32,
+) -> Option<[[f32; 3]; 4]> {
+    if !cloud_height.is_finite() {
+        return None;
+    }
+    let center_x = finite_or_zero(camera_position[0]);
+    let center_z = finite_or_zero(camera_position[2]);
+    let (x0, x1) = (center_x - CLOUD_EXTENT, center_x + CLOUD_EXTENT);
+    let (z0, z1) = (center_z - CLOUD_EXTENT, center_z + CLOUD_EXTENT);
+    Some([
+        [x0, cloud_height, z0],
+        [x1, cloud_height, z0],
+        [x1, cloud_height, z1],
+        [x0, cloud_height, z1],
+    ])
+}
+
 fn write_cloud_deck(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
-) {    let alpha = clean_alpha(frame.cloud_alpha);
+) {
+    let alpha = clean_alpha(frame.cloud_alpha);
     if alpha <= 0.0
         || frame.dimension_kind == DIMENSION_KIND_END
         || frame.dimension_kind == DIMENSION_KIND_NETHER
     {
         return;
     }
-    let camera = frame.camera.position;
-    let center_x = finite_or_zero(camera[0]);
-    let center_z = finite_or_zero(camera[2]);
-    let height = if frame.cloud_height.is_finite() {
-        frame.cloud_height
-    } else {
-        VANILLA_CLOUD_HEIGHT
+    let Some(corners) = vanilla_cloud_deck_plane(frame.camera.position, frame.cloud_height) else {
+        return;
     };
-    let extent = CLOUD_EXTENT;
-    let x0 = center_x - extent;
-    let x1 = center_x + extent;
-    let z0 = center_z - extent;
-    let z1 = center_z + extent;
     // Each of the 256 source texels covers a 12-block Vanilla cloud cell.
     let uv_scale = 1.0 / 3072.0;
     let drift = finite_or_zero(frame.time_secs) * (0.6 / 3072.0);
@@ -1513,21 +1548,12 @@ fn write_cloud_deck(
         ),
         VANILLA_CLOUD_SHADE_BOTTOM,
     );
+    let uvs = corners.map(|corner| [corner[0] * uv_scale + drift, corner[2] * uv_scale]);
     write_quad_tinted(
         vertices,
         quad_cursor,
-        [
-            [x0, height, z0],
-            [x1, height, z0],
-            [x1, height, z1],
-            [x0, height, z1],
-        ],
-        [
-            [x0 * uv_scale + drift, z0 * uv_scale],
-            [x1 * uv_scale + drift, z0 * uv_scale],
-            [x1 * uv_scale + drift, z1 * uv_scale],
-            [x0 * uv_scale + drift, z1 * uv_scale],
-        ],
+        corners,
+        uvs,
         TEXTURE_CLOUDS,
         alpha * CLOUD_RENDER_ALPHA,
         tint,
@@ -3672,6 +3698,29 @@ mod tests {
         quads = 0;
         write_cloud_deck(&mut vertices, &mut quads, &frame);
         assert!(((vertices[0].data[0] - original_u) * 3072.0 - 12.0).abs() < 0.001);
+    }
+
+    /// Vanilla `renderClouds` is wrapped in `if (!Float.isNaN(getCloudHeight()))`
+    /// (`DimensionSpecialEffects` subclasses that have no cloud layer return
+    /// `NaN`), so a dimension with no cloud height draws no deck. Substituting
+    /// the Overworld altitude there would paint a cloud plane in a sky that
+    /// vanilla leaves empty.
+    #[test]
+    fn cloud_deck_needs_a_finite_dimension_height() {
+        let mut frame = CelestialWeatherFrame {
+            cloud_height: f32::NAN,
+            ..CelestialWeatherFrame::default()
+        };
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        let mut quads = 0;
+        write_cloud_deck(&mut vertices, &mut quads, &frame);
+        assert_eq!(quads, 0, "NaN cloud height must emit no deck");
+        assert!(vanilla_cloud_deck_plane(frame.camera.position, frame.cloud_height).is_none());
+
+        frame.cloud_height = f32::INFINITY;
+        quads = 0;
+        write_cloud_deck(&mut vertices, &mut quads, &frame);
+        assert_eq!(quads, 0, "infinite cloud height must emit no deck");
     }
 
     /// Vanilla `renderSnowAndRain` walks one `(2 * l + 1)²` window of integer

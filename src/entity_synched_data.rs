@@ -93,6 +93,62 @@ fn painting_variant_rolls() -> &'static Mutex<HashMap<i32, u32>> {
     ROLLS.get_or_init(Mutex::default)
 }
 
+/// Per-eid `Mob.canPickUpLoot`. Vanilla stores a boolean on the mob itself:
+/// the zombie and skeleton `finalizeSpawn` chains roll it once, constructors of
+/// the always-on types set it, and later pickup/conversion paths can mutate it.
+/// It is deliberately separate from [`MobMetaRolls`], whose entries are variant
+/// rolls rather than mutable living-entity state.
+fn mob_can_pick_up_loot_rolls() -> &'static Mutex<HashMap<i32, bool>> {
+    static ROLLS: OnceLock<Mutex<HashMap<i32, bool>>> = OnceLock::new();
+    ROLLS.get_or_init(Mutex::default)
+}
+
+/// Whether the pickup boolean has already been written, either by the
+/// finalizeSpawn roll or by a later `setCanPickUpLoot` mutation. The write
+/// order matters because the spawn roll is evaluated lazily with metadata in
+/// Megu: a later explicit mutation must not be overwritten when it runs.
+fn mob_can_pick_up_loot_was_assigned(eid: i32) -> bool {
+    mob_can_pick_up_loot_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&eid)
+}
+
+/// `Mob.setCanPickUpLoot`: overwrite this mob's own pickup boolean.
+pub(crate) fn set_mob_can_pick_up_loot(eid: i32, can_pick_up: bool) {
+    mob_can_pick_up_loot_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid, can_pick_up);
+}
+
+/// `Mob.canPickUpLoot` for a live mob. The field defaults to false in vanilla;
+/// an absent row therefore means false, not a missing fact.
+pub(crate) fn mob_spawn_pick_up_loot(eid: i32) -> bool {
+    mob_can_pick_up_loot_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Drop the per-eid `canPickUpLoot` row when its entity leaves the world.
+pub(crate) fn clear_mob_can_pick_up_loot(eid: i32) {
+    mob_can_pick_up_loot_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+}
+
+/// The jar-extracted `can_pick_up_loot_site` policy for one entity type. This
+/// is the data distinction the pickup pass needs: `always` is a type-level true,
+/// `spawn_roll` is a per-mob finalizeSpawn boolean, and `never`/`self_copy` do
+/// not enter the `Mob` dropped-item path.
+pub(crate) fn entity_can_pick_up_loot_site(name: &str) -> Option<&'static str> {
+    Some(entity_type_fact_row(name)?.get("can_pick_up_loot_site")?.str())
+}
+
 /// Record the painting-variant registry id for a freshly placed painting.
 /// Called from `place_painting` right after the mob exists.
 fn note_painting_variant(eid: i32, registry_id: u32) {
@@ -105,6 +161,7 @@ fn note_painting_variant(eid: i32, registry_id: u32) {
 /// Drop every per-eid spawn-roll memo when the mob leaves the world — the
 /// same lifecycle `live_mob_ages`/`sheared` follow in `remove_live_mob`.
 fn forget_mob_meta(eid: i32) {
+    clear_mob_can_pick_up_loot(eid);
     mob_meta_rolls()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -118,6 +175,17 @@ fn forget_mob_meta(eid: i32) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     mooshroom_last_bolt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    bogged_sheared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    // `DATA_PUMPKIN_ID` is backed by the live utility-state row while a snow
+    // golem exists. Entity ids are not reused, so the row must leave with the
+    // entity rather than leaking its shear/bit state into the id space.
+    live_native_utility_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
@@ -154,6 +222,12 @@ fn evict_excess_synched_entity_rows() {
         evict_excess_entity_map(&mut rolls, MAX_SPAWN_ROLL_ROWS);
     }
     {
+        let mut pickup = mob_can_pick_up_loot_rolls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut pickup, MAX_SPAWN_ROLL_ROWS);
+    }
+    {
         let mut rolls = painting_variant_rolls()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -168,6 +242,10 @@ fn evict_excess_synched_entity_rows() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         evict_excess_entity_map(&mut last, MAX_MOOSHROOM_STATE_ROWS);
+    }
+    {
+        let mut sheared = bogged_sheared().lock().unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut sheared, MAX_BOGGED_SHEARED_ROWS);
     }
     {
         let mut ignited = creeper_ignited().lock().unwrap_or_else(|e| e.into_inner());
@@ -256,6 +334,75 @@ fn is_mooshroom_brown(eid: i32) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
+}
+
+/// Ceiling on the bogged shear-state set. An evicted eid reverts to the
+/// define-time unsheared default on its next metadata read; the normal removal
+/// path drops the row through [`forget_mob_meta`].
+const MAX_BOGGED_SHEARED_ROWS: usize = 65_536;
+
+/// `Bogged.DATA_SHEARED` (index 16, boolean): the bogged is the first
+/// synched-data owner below `Mob` on the `AbstractSkeleton` chain, and the
+/// pinned jar defines the accessor with `EntityDataSerializers.BOOLEAN`.
+const META_INDEX_BOGGED_SHEARED: u8 = 16;
+
+fn bogged_sheared() -> &'static Mutex<HashSet<i32>> {
+    static SHEARED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    SHEARED.get_or_init(Mutex::default)
+}
+
+/// `Bogged.isSheared` — true only after the one-way shear mutation.
+pub(crate) fn is_bogged_sheared(eid: i32) -> bool {
+    bogged_sheared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+/// `Bogged.setSheared`: write the boolean accessor and broadcast the dirty
+/// entry when it changes. Vanilla's shear path only ever writes true, while
+/// the boolean mutator is kept whole because it is the synched-data owner.
+pub(crate) fn set_bogged_sheared(eid: i32, sheared: bool) {
+    let changed = {
+        let mut rows = bogged_sheared().lock().unwrap_or_else(|e| e.into_inner());
+        if sheared {
+            rows.insert(eid)
+        } else {
+            rows.remove(&eid)
+        }
+    };
+    if changed {
+        broadcast_mob_meta(eid, META_INDEX_BOGGED_SHEARED, MetaValue::Boolean(sheared));
+    }
+}
+
+/// `SnowGolem`'s pumpkin bit inside `DATA_PUMPKIN_ID` — bytecode `bipush 16`
+/// on both the set and test sides.
+const SNOW_GOLEM_PUMPKIN_BIT: u8 = 0x10;
+
+fn snow_golem_state_sheared(eid: i32) -> bool {
+    live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|state| matches!(state, NativeUtilityState::Snow(snow) if snow.sheared))
+}
+
+/// `SnowGolem.hasPumpkin`: `(DATA_PUMPKIN_ID & 0x10) != 0`. A golem with no
+/// state row still has the define-time byte `0x10`, hence still has its pumpkin.
+pub(crate) fn snow_golem_has_pumpkin(eid: i32) -> bool {
+    !snow_golem_state_sheared(eid)
+}
+
+/// The full `DATA_PUMPKIN_ID` byte. No other bit is assigned in vanilla
+/// 1.21.1, so the unsheared define-time value is exactly `0x10` and the
+/// sheared value is zero.
+pub(crate) fn snow_golem_pumpkin_byte(eid: i32) -> u8 {
+    if snow_golem_has_pumpkin(eid) {
+        SNOW_GOLEM_PUMPKIN_BIT
+    } else {
+        0
+    }
 }
 
 /// Ceiling on the ignition set below: an evicted eid loses its ignition flag,
@@ -1066,6 +1213,69 @@ fn roll_llama_spawn() -> (i32, i32) {
     (strength, variant)
 }
 
+/// `DifficultyInstance.calculateDifficulty`: effective difficulty from the
+/// base difficulty id, total day time, chunk inhabited time and moon brightness.
+/// Keeping this as a pure function lets the spawn roll pin the bytecode formula;
+/// the live caller below supplies the inputs this server can prove.
+fn difficulty_instance_effective(
+    difficulty: u8,
+    day_time: i64,
+    inhabited_time: i64,
+    moon_brightness: f32,
+) -> f32 {
+    if difficulty == 0 {
+        return 0.0;
+    }
+    let hard = difficulty == 3;
+    let mut effective = 0.75_f32;
+    let day_bonus = (((day_time as f32) - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
+    effective += day_bonus;
+    let mut chunk_bonus = ((inhabited_time as f32) / 3_600_000.0).clamp(0.0, 1.0)
+        * if hard { 1.0 } else { 0.75 };
+    chunk_bonus += (moon_brightness * 0.25).clamp(0.0, day_bonus);
+    if difficulty == 1 {
+        chunk_bonus *= 0.5;
+    }
+    effective += chunk_bonus;
+    f32::from(difficulty) * effective
+}
+
+/// `DifficultyInstance.getSpecialMultiplier`: zero below 2, one above 4 and
+/// linearly interpolated between them.
+fn difficulty_instance_special_multiplier(effective: f32) -> f32 {
+    if effective < 2.0 {
+        0.0
+    } else if effective > 4.0 {
+        1.0
+    } else {
+        (effective - 2.0) / 2.0
+    }
+}
+
+/// The special multiplier a newly finalizing mob sees. `WORLD_TIME` is the
+/// total day-time counter (the modulo is applied only when encoding the time
+/// packet), and the moon phase is the same eight-phase dimension clock.
+///
+/// DEBT (AGENTS.md exception): the per-chunk `inhabitedTime` input is zero
+/// because Megu has no chunk inhabited-time store or extractor/owner yet. The
+/// omission is reported once rather than silently presenting the result as a
+/// complete `DifficultyInstance`; world-day and moon inputs remain exact.
+fn mob_spawn_special_multiplier() -> f32 {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        eprintln!(concat!(
+            "megu-server: mob spawn pickup: chunk inhabitedTime is not tracked; ",
+            "DifficultyInstance uses inhabitedTime=0 for canPickUpLoot rolls"
+        ));
+    }
+    let difficulty = DIFFICULTY.load(Ordering::Relaxed).min(3);
+    let day_time = WORLD_TIME.load(Ordering::Relaxed).min(i64::MAX as u64) as i64;
+    let moon = MOON_BRIGHTNESS_PER_PHASE[((day_time / 24_000).rem_euclid(8)) as usize];
+    difficulty_instance_special_multiplier(difficulty_instance_effective(
+        difficulty, day_time, 0, moon,
+    ))
+}
+
 /// `roll_mob_meta` answers the `finalizeSpawn` rolls for one mob. `wool_record`
 /// is the sheep's explicit colour, already read before the memo lock — a sheep
 /// that carries one (bred, dyed, or wololo'd) answered `getColor` without a roll.
@@ -1075,6 +1285,16 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         .map(|spec| spec.name)
         .unwrap_or("");
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    // `Zombie.finalizeSpawn` and `AbstractSkeleton.finalizeSpawn` both write
+    // `setCanPickUpLoot(nextFloat() < 0.55F * specialMultiplier)`. The jar
+    // facts classify every inheriting type as `spawn_roll`; the result is a
+    // per-eid boolean, never a type-level always-on answer.
+    if entity_can_pick_up_loot_site(name) == Some("spawn_roll")
+        && !mob_can_pick_up_loot_was_assigned(mob.eid)
+    {
+        let threshold = 0.55_f32 * mob_spawn_special_multiplier();
+        set_mob_can_pick_up_loot(mob.eid, world_rng::next_f64() < f64::from(threshold));
+    }
     // The biome lookup touches the world generator; only the variant arms
     // that read it pay for it.
     let biome = |mob: &Mob| mob_biome_name(mob);
@@ -1402,6 +1622,24 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             if is_mooshroom_brown(mob.eid) {
                 push_nondefault(&mut out, 17, MetaValue::String("brown".into()), false);
             }
+        }
+        "bogged" => {
+            // `Bogged.DATA_SHEARED` (16, boolean), false at define time.
+            if is_bogged_sheared(mob.eid) {
+                push_nondefault(&mut out, META_INDEX_BOGGED_SHEARED, MetaValue::Boolean(true), false);
+            }
+        }
+        "snow_golem" => {
+            // `SnowGolem.DATA_PUMPKIN_ID` (16, byte) defaults to `0x10`; after
+            // shearing the byte itself is zero, which is non-default and must
+            // still be emitted to a tracker that first watches the bare golem.
+            let pumpkin = snow_golem_pumpkin_byte(mob.eid);
+            push_nondefault(
+                &mut out,
+                META_INDEX_SNOW_GOLEM_PUMPKIN,
+                MetaValue::Byte(pumpkin),
+                pumpkin == SNOW_GOLEM_PUMPKIN_BIT,
+            );
         }
         "llama" => {
             // AbstractHorse flags (17) / chested (18) stay default; strength
@@ -2330,5 +2568,152 @@ mod tests {
             "the rare arm draws three ints, not four"
         );
         world_rng::restore(saved);
+    }
+
+    /// `DifficultyInstance.calculateDifficulty`/`getSpecialMultiplier`: the
+    /// two bytecode branches are linear interpolation, not the difficulty id
+    /// or a constant multiplier.
+    #[test]
+    fn can_pick_up_loot_special_multiplier_matches_difficulty_instance() {
+        assert_eq!(difficulty_instance_effective(0, 1_440_000, 3_600_000, 1.0), 0.0);
+        // At hard difficulty, 1 440 000 day ticks saturate the day-term to
+        // 0.25; with moon and inhabited time zeroed the effective difficulty
+        // is exactly 3.0, hence special multiplier 0.5.
+        assert_eq!(difficulty_instance_effective(3, 1_440_000, 0, 0.0), 3.0);
+        assert_eq!(difficulty_instance_special_multiplier(1.999), 0.0);
+        assert_eq!(difficulty_instance_special_multiplier(2.0), 0.0);
+        assert_eq!(difficulty_instance_special_multiplier(3.0), 0.5);
+        assert_eq!(difficulty_instance_special_multiplier(4.0), 1.0);
+        assert_eq!(difficulty_instance_special_multiplier(4.5), 1.0);
+        // Easy difficulty halves the chunk contribution. One saturated
+        // inhabited-time hour contributes 0.375, not 0.75, before moonlight.
+        let easy = difficulty_instance_effective(1, 72_000, 3_600_000, 0.0);
+        assert!((easy - 1.125).abs() < 0.0001, "easy effective difficulty {easy}");
+    }
+
+    /// W5 regression: a zombie-line `spawn_roll` is written per eid by the
+    /// spawn metadata roll and consumes exactly the `nextFloat` draw the
+    /// `0.55F * specialMultiplier` comparison needs. It is not the registry
+    /// row's static boolean.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn zombie_spawn_roll_writes_per_eid_can_pick_up_loot() {
+        let _guard = world_guard();
+        let etype = name_to_etype("zombie").expect("zombie is a registered type");
+        let mob = new_live_mob(
+            etype,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            20.0,
+            None,
+        );
+        let old_difficulty = DIFFICULTY.swap(3, Ordering::Relaxed);
+        let old_time = WORLD_TIME.swap(1_440_000, Ordering::Relaxed);
+        let old_rng = world_rng::saved_state();
+        world_rng::seed(0x05EE_D005);
+        let multiplier = mob_spawn_special_multiplier();
+        assert!(
+            multiplier > 0.0,
+            "hard difficulty after three vanilla days must allow pickup rolls"
+        );
+        let draw = world_rng::next_f64();
+        let expected = draw < f64::from(0.55_f32 * multiplier);
+        world_rng::seed(0x05EE_D005);
+        let _ = roll_mob_meta(&mob, None);
+        assert_eq!(mob_spawn_pick_up_loot(mob.eid), expected);
+        assert_eq!(
+            world_rng::saved_state(),
+            {
+                world_rng::seed(0x05EE_D005);
+                let _ = world_rng::next_f64();
+                world_rng::saved_state()
+            },
+            "a zombie with no variant roll consumes only the pickup float"
+        );
+        set_mob_can_pick_up_loot(mob.eid, !expected);
+        assert_eq!(mob_spawn_pick_up_loot(mob.eid), !expected);
+        forget_mob_meta(mob.eid);
+        assert!(!mob_spawn_pick_up_loot(mob.eid));
+        // An explicit `setCanPickUpLoot` is entity state, not a variant-roll
+        // input: the lazy finalize memo must not overwrite it later.
+        set_mob_can_pick_up_loot(mob.eid, true);
+        let before = world_rng::saved_state();
+        let _ = roll_mob_meta(&mob, None);
+        assert!(mob_spawn_pick_up_loot(mob.eid));
+        assert_eq!(world_rng::saved_state(), before, "no second spawn roll is drawn");
+        forget_mob_meta(mob.eid);
+        DIFFICULTY.store(old_difficulty, Ordering::Relaxed);
+        WORLD_TIME.store(old_time, Ordering::Relaxed);
+        world_rng::restore(old_rng);
+    }
+
+    /// `Bogged.DATA_SHEARED` and `SnowGolem.DATA_PUMPKIN_ID` ride the spawn
+    /// metadata in their vanilla shapes: boolean index 16 only when non-default,
+    /// and byte index 16 changing from `0x10` to zero after shearing.
+    #[test]
+    fn bogged_and_snow_golem_shear_state_encode_spawn_metadata() {
+        let _guard = world_guard();
+        let bogged_type = name_to_etype("bogged").expect("bogged is a registered type");
+        let bogged = new_live_mob(
+            bogged_type,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            16.0,
+            None,
+        );
+        assert_eq!(
+            mob_spawn_meta_packet(&bogged),
+            encode_set_entity_data_checked(bogged.eid, &[])
+        );
+        set_bogged_sheared(bogged.eid, true);
+        assert!(is_bogged_sheared(bogged.eid));
+        assert_eq!(
+            mob_spawn_meta_packet(&bogged),
+            encode_set_entity_data_checked(
+                bogged.eid,
+                &[MetaEntry::new(16, MetaValue::Boolean(true))]
+            )
+        );
+        forget_mob_meta(bogged.eid);
+        assert!(!is_bogged_sheared(bogged.eid));
+
+        let snow_type = name_to_etype("snow_golem").expect("snow golem is a registered type");
+        let snow = new_live_mob(
+            snow_type,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            4.0,
+            None,
+        );
+        assert!(snow_golem_has_pumpkin(snow.eid));
+        assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0x10);
+        assert_eq!(
+            mob_spawn_meta_packet(&snow),
+            encode_set_entity_data_checked(snow.eid, &[]),
+            "the define-time 0x10 byte is not emitted as a non-default value"
+        );
+        {
+            let mut states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states
+                .entry(snow.eid)
+                .or_insert(NativeUtilityState::Snow(SnowGolemState::default()));
+            let NativeUtilityState::Snow(golem) = state else {
+                panic!("snow golem state variant");
+            };
+            assert!(golem.shear());
+        }
+        assert!(!snow_golem_has_pumpkin(snow.eid));
+        assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0);
+        assert_eq!(
+            mob_spawn_meta_packet(&snow),
+            encode_set_entity_data_checked(snow.eid, &[MetaEntry::new(16, MetaValue::Byte(0))])
+        );
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&snow.eid);
+        forget_mob_meta(snow.eid);
     }
 }

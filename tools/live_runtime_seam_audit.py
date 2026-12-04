@@ -571,7 +571,7 @@ def rust_sources(root):
         loaded[rel.as_posix()] = (text, mask_source(text), hg.lex(text)[0])
     declared_production = set()
     declared_anywhere = set()
-    for text, (_, syntax, _), commented in loaded.values():
+    for _text, (_, syntax, _), commented in loaded.values():
         declared_production.update(MOD_DECLARATION.findall(syntax))
         declared_anywhere.update(MOD_DECLARATION.findall(commented))
         for value in PATH_ATTRIBUTE.findall(syntax):
@@ -878,7 +878,7 @@ def compare(report, baseline, bootstrap=False):
                 continue
             stale.append(dict(rule=rule, key=file, current=current,
                               baseline=allowed, kind='ceiling'))
-    for path, symbol, pattern, reason in ALLOW_OVERWORLD:
+    for path, symbol, _pattern, reason in ALLOW_OVERWORLD:
         if (path, symbol) not in report['allow_hits']:
             stale.append(dict(rule=RULE_TICK, key=f'{path}::{symbol}',
                               current=0, baseline=1, kind='allow-list',

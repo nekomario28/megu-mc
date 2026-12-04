@@ -21,11 +21,12 @@
 
 use megu_client_gpu::atmosphere::{AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker};
 use megu_client_gpu::live_session::LiveSession;
+use megu_client_gpu::mat4_mul_vec4;
 use megu_client_gpu::renderer::{gpu_device_for_test, ComposedFrame, GpuRenderer, OFFSCREEN_FORMAT};
 use megu_client_gpu::world_env_pass::{
     evaluate_stellar_sky, star_blackbody_rgb, stellar_exposure_gain,
-    stellar_sky_gpu_uniform, StellarDimensionKind, StellarSkyFrame, StellarSkyGpuUniform,
-    StellarSkyProfile, STELLAR_SKY_WGSL,
+    stellar_sky_gpu_uniform, vanilla_cloud_deck_plane, StellarDimensionKind, StellarSkyFrame,
+    StellarSkyGpuUniform, StellarSkyProfile, STELLAR_SKY_WGSL,
 };
 use megu_client_gpu::Camera;
 use megu_client_mesh::vanilla_plus_nature::{
@@ -552,4 +553,134 @@ fn stellar_night_sky_adds_light_and_respects_exposure() {
         "bright exposure must reach the uniform: {:?}",
         bright.exposure
     );
+}
+
+// ---------------------------------------------------------------------------
+// Overworld cloud deck altitude (CF-5 `05_vanilla_jar_sun`)
+// ---------------------------------------------------------------------------
+
+/// `05_vanilla_jar_sun.png`'s pose: an eye above the deck, looking up at the
+/// noon sun.
+const ABOVE_DECK_EYE: [f32; 3] = [8.0, 200.0, 26.0];
+/// The same column below the deck: the sheet is a cloud floor over the sky.
+const BELOW_DECK_EYE: [f32; 3] = [8.0, 64.0, 26.0];
+/// Vanilla `DimensionSpecialEffects$OverworldEffects.getCloudHeight()`: the
+/// deck slab is `192.0 .. 196.0`.
+const OVERWORLD_CLOUD_HEIGHT: f32 = 192.0;
+/// The gallery frames' aspect (`160 x 90`).
+const GALLERY_ASPECT: f32 = 160.0 / 90.0;
+
+/// `point` in the same clip space the environment pass writes through
+/// `Camera::view_projection`, so the check below is the rasterizer's own test.
+fn clip_space(camera: &Camera, point: [f32; 3]) -> [f32; 4] {
+    mat4_mul_vec4(
+        &camera.view_projection(GALLERY_ASPECT),
+        [point[0], point[1], point[2], 1.0],
+    )
+}
+
+fn inside_clip_volume(clip: [f32; 4]) -> bool {
+    // A non-finite `w` is never a rasterized vertex, so it is outside.
+    if !clip[3].is_finite() || clip[3] <= 0.0 {
+        return false;
+    }
+    let ndc = [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]];
+    ndc[0].abs() <= 1.0 && ndc[1].abs() <= 1.0 && (0.0..=1.0).contains(&ndc[2])
+}
+
+/// Vanilla `LevelRenderer.renderClouds` translates the cloud mesh by
+/// `getCloudHeight() - camY`, so the deck sits on the *dimension's* altitude
+/// whatever the camera does. `05_vanilla_jar_sun.png`'s eye (`y = 200`) is
+/// therefore above the `192..196` slab and an upward ray can never meet it:
+/// the frame is pure sky plus the sun billboard.
+///
+/// Megu owner: `world_env_pass::vanilla_cloud_deck_plane`. A deck placed
+/// camera-relative (`camY + something`) passes every "clouds are visible from
+/// the ground" check and still paints cloud texels in front of the noon sun —
+/// the CF-5 defect this pins.
+#[test]
+fn cloud_deck_altitude_is_the_dimension_height_not_the_camera() {
+    let above = vanilla_cloud_deck_plane(ABOVE_DECK_EYE, OVERWORLD_CLOUD_HEIGHT)
+        .expect("the Overworld has a cloud height");
+    let below = vanilla_cloud_deck_plane(BELOW_DECK_EYE, OVERWORLD_CLOUD_HEIGHT)
+        .expect("the Overworld has a cloud height");
+
+    // The altitude is the dimension fact for both eyes, and it is the only
+    // Y the quad carries: nothing here tracks `camY`.
+    for (high, low) in above.iter().zip(below.iter()) {
+        assert_eq!(
+            high[1], OVERWORLD_CLOUD_HEIGHT,
+            "the deck's bottom face is `getCloudHeight()`, not a camera offset"
+        );
+        assert_eq!(
+            low[1], high[1],
+            "the deck altitude must not move with the camera"
+        );
+        assert!(
+            high[1] < ABOVE_DECK_EYE[1],
+            "an eye above the deck cannot sit under its bottom face"
+        );
+    }
+    // Only the column follows the camera: vanilla's `±512` block window.
+    assert_eq!(above[0][0], ABOVE_DECK_EYE[0] - 512.0);
+    assert_eq!(above[1][0], ABOVE_DECK_EYE[0] + 512.0);
+    assert_eq!(above[0][2], ABOVE_DECK_EYE[2] - 512.0);
+    assert_eq!(above[3][2], ABOVE_DECK_EYE[2] + 512.0);
+    let shifted = vanilla_cloud_deck_plane([-40.0, BELOW_DECK_EYE[1], 71.0], OVERWORLD_CLOUD_HEIGHT)
+        .expect("the Overworld has a cloud height");
+    assert_eq!(shifted[0][0], -40.0 - 512.0);
+    assert_eq!(shifted[0][2], 71.0 - 512.0);
+    assert_eq!(
+        shifted[0][1], OVERWORLD_CLOUD_HEIGHT,
+        "the deck window slides with the camera column without changing altitude"
+    );
+
+    // Looking up from above the deck. The deck's own column is behind the
+    // camera, and every corner of the sheet is either behind it or entirely
+    // below the bottom clip edge — the sheet is convex, so no point of it can
+    // reach the upward frustum.
+    let above_camera = Camera {
+        position: ABOVE_DECK_EYE,
+        pitch_deg: 75.0,
+        ..Camera::default()
+    };
+    let zenith_column = [ABOVE_DECK_EYE[0], OVERWORLD_CLOUD_HEIGHT, ABOVE_DECK_EYE[2]];
+    let column_clip = clip_space(&above_camera, zenith_column);
+    assert!(
+        column_clip[3] <= 0.0,
+        "the deck column must be behind an upward eye above it: clip={column_clip:?}"
+    );
+    for corner in above {
+        let clip = clip_space(&above_camera, corner);
+        assert!(
+            clip[3] <= 0.0 || clip[1] / clip[3] < -1.0,
+            "cloud corner {corner:?} is inside the upward view: clip={clip:?}"
+        );
+    }
+
+    // The same upward gaze from below the deck still sees it: the zenith
+    // column is inside the clip volume, so a ground-level eye keeps its clouds.
+    let below_camera = Camera {
+        position: BELOW_DECK_EYE,
+        pitch_deg: 75.0,
+        ..Camera::default()
+    };
+    assert!(
+        inside_clip_volume(clip_space(&below_camera, zenith_column)),
+        "an eye below the deck must still see the cloud sheet overhead"
+    );
+    assert!(
+        !inside_clip_volume(clip_space(&above_camera, zenith_column)),
+        "an eye above the deck must not see the sheet overhead"
+    );
+}
+
+/// Vanilla `renderClouds` is gated by `if (!Float.isNaN(getCloudHeight()))`:
+/// a dimension without a cloud height draws no deck. The seam must not answer
+/// with the Overworld's altitude for a sky vanilla leaves empty.
+#[test]
+fn cloud_deck_plane_refuses_a_dimension_without_a_height() {
+    assert!(vanilla_cloud_deck_plane(BELOW_DECK_EYE, f32::NAN).is_none());
+    assert!(vanilla_cloud_deck_plane(BELOW_DECK_EYE, f32::INFINITY).is_none());
+    assert!(vanilla_cloud_deck_plane(BELOW_DECK_EYE, OVERWORLD_CLOUD_HEIGHT).is_some());
 }

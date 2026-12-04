@@ -410,7 +410,7 @@ class Mappings:
         try:
             lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as exc:
-            raise InputError(f"mappings: cannot read {path}: {exc.strerror}")
+            raise InputError(f"mappings: cannot read {path}: {exc.strerror}") from exc
         for line in lines:
             if not line or line.startswith(("#", "    ")) or " -> " not in line:
                 continue
@@ -485,9 +485,9 @@ class VanillaJar:
         try:
             self.archive = zipfile.ZipFile(self.path)
         except OSError as exc:
-            raise InputError(f"jar: cannot open {jar_path}: {exc.strerror}")
+            raise InputError(f"jar: cannot open {jar_path}: {exc.strerror}") from exc
         except zipfile.BadZipFile:
-            raise InputError(f"jar: {jar_path} is not a zip archive")
+            raise InputError(f"jar: {jar_path} is not a zip archive") from None
         self.mappings = Mappings(Path(mappings_path))
         self._classes = {}
 
@@ -510,7 +510,7 @@ class VanillaJar:
         try:
             data = self.archive.read(internal + ".class")
         except KeyError:
-            raise InputError(f"jar: {internal}.class is missing")
+            raise InputError(f"jar: {internal}.class is missing") from None
         parsed = ClassFile(data)
         if bodies:
             parsed.read_from(data)
@@ -928,11 +928,11 @@ def load_manifest(path):
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
-        raise InputError(f"manifest: cannot read {path}: {exc.strerror}")
+        raise InputError(f"manifest: cannot read {path}: {exc.strerror}") from exc
     try:
         manifest = json.loads(raw)
     except ValueError as exc:
-        raise InputError(f"manifest: {path} is not valid JSON: {exc}")
+        raise InputError(f"manifest: {path} is not valid JSON: {exc}") from exc
     if not isinstance(manifest, dict):
         raise InputError(f"manifest: {path} is not a JSON object")
     return manifest

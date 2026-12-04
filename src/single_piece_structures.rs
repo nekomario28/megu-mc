@@ -2447,6 +2447,81 @@ mod single_piece_tests {
         }
     }
 
+    /// `DesertPyramidStructure.afterPlace` on the seed-0 world, cell for cell.
+    ///
+    /// Vanilla's own `structures.starts` tag in chunk (0,-188) stores this pyramid as
+    /// `BB 0,69,-3008,20,83,-2988` with `HPos 71`, so `afterPlace` builds
+    /// `RandomSource.create(level.getSeed())` (seed 0) `.forkPositional().at(center)`
+    /// with `center = BoundingBox.getCenter() = (10,76,-2998)`, `Util.shuffle`s the 83
+    /// `placeSand` positions the cellar records (the 5x3x5 `placeSandBox` plus the eight
+    /// single `placeSand` calls) and keeps `Math.min(83, nextInt(5,8))` = 7 of them.
+    /// `randomCollapsedRoofPos` for that same position fork is (18,69,-2999).
+    ///
+    /// The eight positions below were read back from the pinned jar's world
+    /// (`/data/m2` native capture, chunk (0,-188)/(1,-188) block entities) and reproduced
+    /// by `Mth.getSeed` + `LegacyRandomSource` alone. They pin the whole derivation: the
+    /// fork seed, the `(y,z,x)` `SortedArraySet` order, the shuffle and the count bound.
+    #[test]
+    fn desert_pyramid_after_place_matches_the_live_seed0_world() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry initialized");
+        let sand = reg.state_of("minecraft:sand", None);
+
+        let mut gen = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut gen);
+        ctx.test_no_terrain = true;
+        ctx.test_default_air = true;
+
+        let mut p = DesertPyramidPiece::with_orientation(0, -3008, Facing::North);
+        // The saved piece state: the ground-height scan is already resolved, so the
+        // post-process keeps the stored box instead of re-deriving it.
+        p.bounds = [0, 69, -3008, 20, 83, -2988];
+        p.height_state.h_pos = 71;
+
+        let clip = [0, -64, -3008, 31, 319, -2988];
+        let mut post_rng = Xor::seed_worldgen(0x5EED);
+        let mut level_rng = Lcg::new(0x5EED);
+        let mut res = p.post_process(&mut ctx, &mut post_rng, &mut level_rng, 0, clip);
+        DesertPyramidStructure::after_place(std::slice::from_ref(&p), &mut ctx, 0, clip, &mut res);
+
+        assert_eq!(
+            p.potential_suspicious_sand_positions.len(),
+            83,
+            "the cellar records the 5x3x5 placeSandBox plus the eight single placeSand cells"
+        );
+
+        let mut brushable: Vec<SinglePiecePos> = res
+            .loots
+            .iter()
+            .filter(|l| l.kind == LootKind::Brushable)
+            .map(|l| l.pos)
+            .collect();
+        brushable.sort();
+        assert_eq!(
+            brushable,
+            vec![
+                (15, 66, -3002),
+                (15, 68, -3003),
+                (16, 66, -3002),
+                (17, 66, -3001),
+                (17, 68, -3002),
+                (17, 68, -2999),
+                (18, 68, -3001),
+                (18, 69, -2999),
+            ],
+            "seven shuffled picks plus the collapsed-roof cell"
+        );
+        assert!(res
+            .loots
+            .iter()
+            .filter(|l| l.kind == LootKind::Brushable)
+            .all(|l| l.table == "minecraft:archaeology/desert_pyramid"));
+
+        // A recorded cell the shuffle did not pick is back-filled with plain sand.
+        assert_eq!(ctx.get(16, 67, -3003), sand);
+    }
+
     #[test]
     fn swamp_hut_pushes_witch_and_cat_payloads_once() {
         // Touches process-global generator/registry state; serialized on the world guard.

@@ -518,18 +518,6 @@ fn entity_collide(
     )
 }
 
-/// `entity_collide_world_dim` for callers that predate dimensions: the
-/// Overworld arm, kept under the old name.
-fn entity_collide_world(
-    aabb: EntityAabb,
-    delta: [f64; 3],
-    on_ground: bool,
-    max_up_step: f32,
-    extra_boxes: &[([f64; 3], [f64; 3])],
-) -> CollideResult {
-    entity_collide_world_dim(DimId::Overworld, aabb, delta, on_ground, max_up_step, extra_boxes)
-}
-
 /// Registry bounds for the mob types with explicit collision support.
 fn mob_dimensions(etype: i64) -> (f32, f32) {
     match etype {
@@ -538,12 +526,6 @@ fn mob_dimensions(etype: i64) -> (f32, f32) {
         }
         _ => (0.6, 1.8),
     }
-}
-
-/// Overworld compatibility wrapper for callers that predate dimension threading;
-/// entity-aware paths use `mob_has_support_dim` with the entity's own `dim`.
-fn mob_has_support(etype: i64, x: f64, y: f64, z: f64) -> bool {
-    mob_has_support_dim(DimId::Overworld, etype, x, y, z)
 }
 
 fn mob_collide_move(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32), dx: f64, dz: f64) {

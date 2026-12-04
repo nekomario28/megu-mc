@@ -10353,7 +10353,7 @@ fn travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage() {
     }
     let (bx, by, bz, _, _) = *blaze.pos.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
-        !mob_has_support(blaze.etype, bx, by, bz),
+        !mob_has_support_dim(DimId::Overworld, blaze.etype, bx, by, bz),
         "the lava pocket must have no floor, or the support arm hides the lava arm"
     );
     let mut lava_snap = *blaze.pos.lock().unwrap_or_else(|e| e.into_inner());

@@ -604,46 +604,6 @@
       "reason": "Wire-facing raw-dim schematic placement wrapper staged for the structure-block/command lane; the DimId variant serves commands_core under create-offload.",
       "lane": "MOD-SUITE-WIRE",
       "date": "2026-11-28"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "aeronautics_bridge_upsert_portal_gate",
-      "file": "src/aeronautics_and_dim_bridge.rs",
-      "reason": "Cross-portal Aeronautics gate registration seam staged for the next mod_offload_bridge/play_protocol portal-glue wave.",
-      "lane": "PORTAL-COUPLING-GLUE",
-      "date": "2026-12-03"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "aeronautics_bridge_remove_portal_gate",
-      "file": "src/aeronautics_and_dim_bridge.rs",
-      "reason": "Cross-portal Aeronautics gate removal seam staged for the next mod_offload_bridge/play_protocol portal-glue wave.",
-      "lane": "PORTAL-COUPLING-GLUE",
-      "date": "2026-12-03"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "aeronautics_bridge_portal_links_encoded",
-      "file": "src/aeronautics_and_dim_bridge.rs",
-      "reason": "Cross-portal PLK1 snapshot seam staged for client-gpu live_session portal sync.",
-      "lane": "PORTAL-COUPLING-GLUE",
-      "date": "2026-12-03"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "aeronautics_bridge_portal_straddle",
-      "file": "src/aeronautics_and_dim_bridge.rs",
-      "reason": "Cross-portal dual-clip straddle query staged for client-gpu live_session subworld rendering.",
-      "lane": "PORTAL-COUPLING-GLUE",
-      "date": "2026-12-03"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "aeronautics_bridge_drain_portal_transfers",
-      "file": "src/aeronautics_and_dim_bridge.rs",
-      "reason": "Mount-preserving passenger portal transfer drain staged for play_protocol MSP1 CommitTransfer wiring.",
-      "lane": "PORTAL-COUPLING-GLUE",
-      "date": "2026-12-03"
     }
   ]
 }

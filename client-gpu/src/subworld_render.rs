@@ -26,8 +26,7 @@ use megu_client_mesh::builtin_shadow_wgsl::VfxLightUniforms;
 use megu_client_mesh::dir_basis::DIR_BASIS;
 use megu_client_mesh::{BerInstanceData, Direction};
 use megu_proto::subworld_wire::{
-    pivot_adjusted_position, SubworldFrameMode, SubworldPoseRecord,
-    SubworldSyncFrame as WireSubworldSyncFrame,
+    pivot_adjusted_position, SubworldFrameMode, SubworldSyncFrame as WireSubworldSyncFrame,
 };
 
 use crate::subworld_sync::{SubWorldPose, SubWorldPoseInterpolator, SubWorldSyncFrame};
@@ -1143,32 +1142,6 @@ impl SubWorldRenderBank {
         Self::default()
     }
 
-    /// Ingest one complete compatibility SW6D snapshot. Rows have no
-    /// dimension metadata in this legacy shape, so they reconcile network
-    /// dimension zero only; local-owned entries are always preserved.
-    pub fn apply_sync_frame(&mut self, frame: &SubWorldSyncFrame) {
-        let records = frame
-            .poses
-            .iter()
-            .map(|pose| SubworldPoseRecord {
-                subworld_id: pose.subworld_id,
-                dimension_id: 0,
-                revision: 0,
-                pos: pose.pos,
-                quat: pose.quat,
-                vel: pose.vel,
-                ang_vel: pose.ang_vel,
-                pivot: [0.0; 3],
-                flags: pose.flags,
-                voxels: Vec::new(),
-            })
-            .collect();
-        self.apply_sync_frame_detailed(&WireSubworldSyncFrame {
-            mode: SubworldFrameMode::Baseline,
-            records,
-        });
-    }
-
     /// Ingest the canonical SW6D v2 contract, preserving ownership,
     /// dimension scope, monotonic hull revisions, pivot-adjusted asymmetric
     /// voxel geometry and pose-only deltas. Baseline reconciliation removes
@@ -1568,6 +1541,32 @@ impl SubWorldRenderBank {
 mod subworld_sync_tests {
     use super::*;
     use crate::subworld_sync::{SubWorldPose, SubWorldSyncFrame};
+    use megu_proto::subworld_wire::SubworldPoseRecord;
+
+    impl SubWorldRenderBank {
+        fn apply_sync_frame(&mut self, frame: &SubWorldSyncFrame) {
+            let records = frame
+                .poses
+                .iter()
+                .map(|pose| SubworldPoseRecord {
+                    subworld_id: pose.subworld_id,
+                    dimension_id: 0,
+                    revision: 0,
+                    pos: pose.pos,
+                    quat: pose.quat,
+                    vel: pose.vel,
+                    ang_vel: pose.ang_vel,
+                    pivot: [0.0; 3],
+                    flags: pose.flags,
+                    voxels: Vec::new(),
+                })
+                .collect();
+            self.apply_sync_frame_detailed(&WireSubworldSyncFrame {
+                mode: SubworldFrameMode::Baseline,
+                records,
+            });
+        }
+    }
 
     fn pose(id: u64, x: f64, quat: [f32; 4]) -> SubWorldPose {
         SubWorldPose {

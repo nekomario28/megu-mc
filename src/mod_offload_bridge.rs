@@ -53,6 +53,8 @@ use mod_offload::kernel_router::{
     CapabilityFeature, GraphCapability, ModKernelRouter, RoutedBinding, RoutingBudget,
     UnroutedFeature,
 };
+#[cfg(feature = "mod-suite")]
+use mod_offload::portal_link::PortalGateLink as ModOffloadPortalGateLink;
 
 /// Protocol 767 Configuration clientbound Custom Payload packet id.
 #[cfg(test)]
@@ -379,6 +381,12 @@ struct ModOffloadBridge {
     /// Kernel routes for the classified domains (feature `mod-suite`).
     #[cfg(feature = "mod-suite")]
     routing: MobKernelRouting,
+    /// Portal gates this seam registered, keyed by gate id (feature
+    /// `mod-suite`). The bridge's own record: a factory (re)built by
+    /// `enable_create` or a save restore re-learns every live aperture from
+    /// it instead of silently starting with an empty gate table.
+    #[cfg(feature = "mod-suite")]
+    portal_gates: BTreeMap<u64, ModOffloadPortalGateLink>,
     /// Cached `state_count` of the Create registry so `universal` state IDs can
     /// reserve space deterministically even before `create` exists.
     create_state_count: Option<u32>,
@@ -502,6 +510,8 @@ impl ModOffloadBridge {
             glue_blocks: BTreeSet::new(),
             #[cfg(feature = "mod-suite")]
             routing: MobKernelRouting::default(),
+            #[cfg(feature = "mod-suite")]
+            portal_gates: BTreeMap::new(),
             create_state_count: None,
             placed_create: BTreeMap::new(),
             assembly_stress: BTreeMap::new(),
@@ -570,6 +580,7 @@ impl ModOffloadBridge {
             // The shell still carries the registry the contraption codecs and the
             // block classification read, so classify against it.
             self.classify_loaded_blocks();
+            self.replay_portal_gates();
             return;
         }
         let parked: Vec<LiveContraption> = self
@@ -596,6 +607,9 @@ impl ModOffloadBridge {
         // Freshly armed mod block space may already match the anti-xray
         // tag/name rules declared so far — fold it in immediately.
         self.sync_antixray_tags();
+        // A gate registered before this factory existed joins its kinetic
+        // coupling now, not on the next gate event.
+        self.replay_portal_gates();
     }
 
     /// Run `f` on the live assembly `id`, preserving its stress budget across
@@ -805,6 +819,28 @@ impl ModOffloadBridge {
     /// domain map above is still the classification of record.
     #[cfg(not(feature = "mod-suite"))]
     fn route_block_domains(&mut self) {}
+
+    /// Hand every gate this seam registered to the factory that was just
+    /// (re)built — `enable_create` arming or a save restore swapping it. The
+    /// links were validated at upsert and a fresh table has room for all of
+    /// them, so a refusal cannot happen; the returned diffs need no handling
+    /// because `place_block` already coalesced them into the factory's update
+    /// batch for the next tick to drain. Gate-id order keeps the replay
+    /// deterministic.
+    #[cfg(feature = "mod-suite")]
+    fn replay_portal_gates(&mut self) {
+        let gates: Vec<ModOffloadPortalGateLink> = self.portal_gates.values().copied().collect();
+        if let Some(factory) = self.offload.factory_mut() {
+            for link in gates {
+                let _ = factory.upsert_portal_gate(link);
+            }
+        }
+    }
+
+    /// Without `mod-offload` there is no portal-link table to replay; gates
+    /// only exist under `mod-suite`.
+    #[cfg(not(feature = "mod-suite"))]
+    fn replay_portal_gates(&mut self) {}
 
     /// Anything worth ticking or syncing. The empty bridge is a zero-cost no-op.
     fn has_work(&self) -> bool {
@@ -1539,6 +1575,11 @@ impl ModOffloadBridge {
             self.offload.replace_factory(candidate_factory);
             self.placed_create = pending;
         }
+        // The replacement factory starts with an empty gate table; re-learn
+        // every gate the seam registered this session. `upsert_portal_gate`
+        // re-solves the cells each aperture touches, so cross-gate kinetic
+        // edges the restore could not see are repaired here.
+        self.replay_portal_gates();
         self.assembly_stress.clear();
         self.next_contraption_id = self.next_contraption_id.max(next_contraption_id);
         self.offload.replace_rail_network(rail_network);
@@ -2074,6 +2115,101 @@ fn mod_offload_load_bytes(bytes: &[u8]) -> bool {
         .lock()
         .map(|mut b| b.load_bytes(bytes).is_ok())
         .unwrap_or(false)
+}
+
+// ---------- portal gate forwarding (feature `mod-suite`) ----------
+
+/// Put the Aeronautics gate table back to `prior` after a factory-side
+/// refusal: re-upsert the displaced gate, or drop the one this call added.
+#[cfg(feature = "mod-suite")]
+fn mod_offload_rollback_portal_gate(gate_id: u64, prior: Option<ModOffloadPortalGateLink>) {
+    match prior {
+        Some(link) => {
+            let _ = aeronautics_bridge_upsert_portal_gate(link);
+        }
+        None => {
+            let _ = aeronautics_bridge_remove_portal_gate(gate_id);
+        }
+    }
+}
+
+/// Register (or replace) one portal gate on every live consumer: the
+/// Aeronautics fleet's crossing table and the offload `CreateFactory`'s
+/// kinetic coupling.
+///
+/// The link is validated before either table is touched; the Aeronautics
+/// upsert is atomic (its `PortalLinkTable` validates and capacity-checks
+/// before inserting); the factory runs last because a gate change re-solves
+/// whole kinetic components. A factory refusal — or a poisoned bridge lock —
+/// rolls the Aeronautics side back to exactly what it held before (including
+/// "nothing"), so a rejected link never leaves the two tables disagreeing.
+/// The gate is also recorded on the bridge itself: a factory (re)built later
+/// by `enable_create` or a save restore re-learns every live aperture from
+/// that record instead of silently starting with an empty table.
+#[cfg(feature = "mod-suite")]
+pub fn mod_offload_upsert_portal_gate(
+    link: ModOffloadPortalGateLink,
+) -> Result<Vec<KineticUpdateTag>, String> {
+    link.validate()
+        .map_err(|error| format!("portal gate {} rejected: {error}", link.gate_id))?;
+    // Snapshot what Aeronautics holds for this id before the upsert, so a
+    // factory refusal restores it verbatim — re-upserting a displaced gate
+    // must not delete the gate it replaced.
+    let aero_prior = aeronautics_bridge_raw()
+        .lock()
+        .ok()
+        .and_then(|bridge| bridge.portal_links().gate(link.gate_id).copied());
+    aeronautics_bridge_upsert_portal_gate(link)?;
+    let mut bridge = match mod_offload_bridge_raw().lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            mod_offload_rollback_portal_gate(link.gate_id, aero_prior);
+            return Err("mod-offload bridge lock poisoned".to_string());
+        }
+    };
+    let factory_result = match bridge.offload.factory_mut() {
+        Some(factory) => factory.upsert_portal_gate(link).map_err(|error| {
+            format!(
+                "create factory refused portal gate {}: {error}",
+                link.gate_id
+            )
+        }),
+        // No live factory means no kinetic coupling to update; the gate stays
+        // recorded on the bridge for the factory `enable_create` builds later.
+        None => Ok(Vec::new()),
+    };
+    match factory_result {
+        Ok(tags) => {
+            bridge.portal_gates.insert(link.gate_id, link);
+            Ok(tags)
+        }
+        Err(error) => {
+            drop(bridge);
+            mod_offload_rollback_portal_gate(link.gate_id, aero_prior);
+            Err(error)
+        }
+    }
+}
+
+/// Drop one portal gate from every live consumer: the Aeronautics crossing
+/// table, the offload factory's kinetic coupling, and the bridge's own record
+/// (so a later factory rebuild cannot resurrect it).
+///
+/// Returns `(live, diffs)`: `live` reports the gate was registered on at
+/// least one consumer, and `diffs` is the factory's `KineticUpdateTag` delta —
+/// also queued in its update batch, so the next tick re-emits it on the wire.
+#[cfg(feature = "mod-suite")]
+pub fn mod_offload_remove_portal_gate(gate_id: u64) -> (bool, Vec<KineticUpdateTag>) {
+    let aero_removed = aeronautics_bridge_remove_portal_gate(gate_id);
+    let mut live = aero_removed;
+    let mut diffs = Vec::new();
+    if let Ok(mut bridge) = mod_offload_bridge_raw().lock() {
+        live |= bridge.portal_gates.remove(&gate_id).is_some();
+        if let Some(factory) = bridge.offload.factory_mut() {
+            diffs = factory.remove_portal_gate(gate_id);
+        }
+    }
+    (live, diffs)
 }
 
 #[cfg(all(test, feature = "create-offload"))]
@@ -3193,5 +3329,99 @@ mod mod_offload_bridge_tests {
             .block_domains
             .keys()
             .any(|id| id.starts_with("create:")));
+    }
+
+    /// A 2x3 vertical aperture pair between the Overworld and the Nether —
+    /// the same shape the Aeronautics portal tests register.
+    #[cfg(feature = "mod-suite")]
+    fn portal_gate_link(gate_id: u64) -> ModOffloadPortalGateLink {
+        use mod_offload::portal_link::PortalPlaneFrame;
+
+        let source = PortalPlaneFrame::new(
+            [100.0, 70.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            1.5,
+        )
+        .expect("a 2x3 vertical aperture is a valid frame");
+        let target = PortalPlaneFrame::new(
+            [500.0, 70.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            1.5,
+        )
+        .expect("the mirrored aperture is a valid frame");
+        ModOffloadPortalGateLink::new(
+            gate_id,
+            DimId::Overworld.raw() as i32,
+            DimId::Nether.raw() as i32,
+            source,
+            target,
+        )
+        .expect("a 2x3 aperture pair is a valid link")
+    }
+
+    /// One gate upsert lands in BOTH the Aeronautics crossing table and the
+    /// offload factory's gate table; removing it clears both plus the bridge's
+    /// own record.
+    #[cfg(feature = "mod-suite")]
+    #[test]
+    fn mod_offload_portal_gate_upsert_and_remove_link_both_consumers() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+        // The bridge's own factory is the consumer under test.
+        let _create_owner = MobCreateCellsOwnedByBridge::pinned();
+
+        fresh_bridge();
+        {
+            let mut bridge = mod_offload_bridge()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            bridge.enable_create();
+        }
+        *aeronautics_bridge_raw()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = AeronauticsRuntimeBridge::new();
+
+        let link = portal_gate_link(7);
+        let tags = mod_offload_upsert_portal_gate(link).expect("gate accepted");
+        assert!(tags.is_empty(), "no placed cells means no kinetic diffs");
+
+        {
+            let aero = aeronautics_bridge_raw()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(aero.portal_links().gate(7), Some(&link));
+        }
+        {
+            let bridge = mod_offload_bridge_raw()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bridge.portal_gates.get(&7), Some(&link));
+            let factory = bridge.offload.factory().expect("create factory armed");
+            assert_eq!(factory.portal_links().gate(7), Some(&link));
+        }
+
+        let (live, diffs) = mod_offload_remove_portal_gate(7);
+        assert!(live, "the gate was registered on both consumers");
+        assert!(diffs.is_empty());
+
+        {
+            let aero = aeronautics_bridge_raw()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(aero.portal_links().gate(7).is_none());
+        }
+        {
+            let bridge = mod_offload_bridge_raw()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!bridge.portal_gates.contains_key(&7));
+            let factory = bridge.offload.factory().expect("create factory armed");
+            assert!(factory.portal_links().gate(7).is_none());
+        }
     }
 }

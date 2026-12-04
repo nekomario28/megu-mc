@@ -43,6 +43,7 @@ megu_ui = { package = "megu-client-ui", path = "../client-ui" }
 # crate is `megu-core` + `mod-offload` only (the wasm runtime is a
 # dev-dependency), so this adds no engine and no cycle.
 mod_adapter_core = { package = "mod-adapter-core", path = "../mod-adapter-core" }
+mod-offload = { path = "../mod-offload" }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
 # Vanilla client-JAR bootstrap: Mojang manifest fetch + SHA-1-verified

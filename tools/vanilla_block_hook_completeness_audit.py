@@ -267,7 +267,7 @@ class Mappings:
         try:
             lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as exc:
-            raise InputError(f"mappings: cannot read {path}: {exc.strerror}")
+            raise InputError(f"mappings: cannot read {path}: {exc.strerror}") from exc
         for line in lines:
             if not line or line.startswith("#") or line.startswith("    ") \
                     or " -> " not in line:
@@ -340,9 +340,9 @@ class VanillaJar:
         try:
             self.archive = zipfile.ZipFile(self.path)
         except OSError as exc:
-            raise InputError(f"jar: cannot open {jar_path}: {exc.strerror}")
+            raise InputError(f"jar: cannot open {jar_path}: {exc.strerror}") from exc
         except zipfile.BadZipFile:
-            raise InputError(f"jar: {jar_path} is not a zip archive")
+            raise InputError(f"jar: {jar_path} is not a zip archive") from None
         self.mappings = Mappings(Path(mappings_path))
         self._index = None
 
@@ -557,11 +557,11 @@ def load_manifest(path):
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
-        raise InputError(f"manifest: cannot read {path}: {exc.strerror}")
+        raise InputError(f"manifest: cannot read {path}: {exc.strerror}") from exc
     try:
         manifest = json.loads(raw)
     except ValueError as exc:
-        raise InputError(f"manifest: {path} is not valid JSON: {exc}")
+        raise InputError(f"manifest: {path} is not valid JSON: {exc}") from exc
     if not isinstance(manifest, dict):
         raise InputError(f"manifest: {path} is not a JSON object")
     return manifest

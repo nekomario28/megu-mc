@@ -98,7 +98,8 @@ UNSAFE_BASELINE_COUNTS = {'client-app/src/audio_out.rs': 25,
  'src/main.rs': 1,
  'src/natural_spawner.rs': 1,
  'src/operator_ux.rs': 2,
- 'src/worldgen.rs': 23}
+ 'src/worldgen.rs': 23,
+ 'src/block_registry.rs': 2}
 UNSAFE_UNDOCUMENTED_BASELINE_COUNTS = {
     'client-app/src/audio_out.rs': 2,
     'client-app/src/hardware_profile.rs': 2,

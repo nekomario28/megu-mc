@@ -97,18 +97,25 @@ pub(crate) fn mark_mob_picked_up_item(eid: i32, item_id: u32) {
     update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
 }
 
-/// Whether the type's constructor or spawn finaliser arms
-/// `Mob.setCanPickUpLoot` — the pinned jar's `can_pick_up_loot` fact. The
-/// `always` sites (`dolphin`, `fox`, `panda`, `pillager`, `piglin_brute`,
-/// `villager`, the piglin line) and the `spawn_roll` sites (zombies, skeletons,
-/// drowned, husks, zombified piglins) answer true; `never` and the no-op
-/// `self_copy` (`allay`, whose item handling is its own goal) answer false.
-/// A mob that cannot pick items up drops nothing into `mob_picked_up_items`
-/// and keeps the normal despawn schedule.
-pub(crate) fn mob_can_pick_up_dropped_item(etype: i64) -> bool {
+/// Whether this mob may enter `Mob`'s dropped-item pickup path. The jar
+/// facts distinguish constructor/finalizer sites: `always` rows answer their
+/// deterministic type boolean, while `spawn_roll` rows (the `Zombie` and
+/// `AbstractSkeleton` lines) answer the per-eid boolean that `finalizeSpawn`
+/// rolled into `Mob.canPickUpLoot`. The type row only names the roll site; it
+/// is not the per-mob result of `0.55F * getSpecialMultiplier()`.
+fn mob_type_uses_spawn_pickup_roll(etype: i64) -> bool {
+    entity_spec_by_id(etype)
+        .and_then(|spec| entity_can_pick_up_loot_site(spec.name))
+        == Some("spawn_roll")
+}
+
+pub(crate) fn mob_can_pick_up_dropped_item(eid: i32, etype: i64) -> bool {
     let Some(spec) = entity_spec_by_id(etype) else {
         return false;
     };
+    if mob_type_uses_spawn_pickup_roll(etype) {
+        return mob_spawn_pick_up_loot(eid);
+    }
     entity_can_pick_up_loot(spec.name).unwrap_or(false)
 }
 
@@ -116,7 +123,13 @@ pub(crate) fn mob_can_pick_up_dropped_item(etype: i64) -> bool {
 /// not already carrying a found one. The pickup marks the mob persistent, so
 /// a zombie/husk/drowned/skeleton/piglin holding an item never despawns.
 pub(crate) fn try_mob_pickup_item(mob: &Mob, item_id: u32) -> bool {
-    if !mob_can_pick_up_dropped_item(mob.etype)
+    // Pickup is entity behavior, not client metadata, so force the lazy
+    // finalizeSpawn memo before reading `canPickUpLoot`; otherwise a spawn-roll
+    // mob could lose merely because no watcher had requested its metadata yet.
+    if mob_type_uses_spawn_pickup_roll(mob.etype) {
+        let _ = mob_meta_rolls_for(mob);
+    }
+    if !mob_can_pick_up_dropped_item(mob.eid, mob.etype)
         || mob_picked_up_items()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -236,7 +249,10 @@ pub(crate) fn evaluate_mob_item_pickups(
     let reach_sq = pickup_radius * pickup_radius;
     let mut claimed = std::collections::HashSet::new();
     for mob in mobs.iter_mut() {
-        if !mob_can_pick_up_dropped_item(mob.etype)
+        if mob_type_uses_spawn_pickup_roll(mob.etype) {
+            let _ = mob_meta_rolls_for(mob);
+        }
+        if !mob_can_pick_up_dropped_item(mob.eid, mob.etype)
             || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
             || mob_picked_up_items()
                 .lock()
@@ -1129,6 +1145,7 @@ mod mob_despawn_tests {
 
         // A zombie holding a found item never despawns.
         let holder = zombie(77_002, (0.0, 70.0, 0.0));
+        set_mob_can_pick_up_loot(holder.eid, true);
         assert!(try_mob_pickup_item(&holder, 42));
         assert!(!try_mob_pickup_item(&holder, 43), "one held item per mob");
         assert!(live_despawn_exempt(&holder));
@@ -1179,6 +1196,7 @@ mod mob_despawn_tests {
             .remove(&77_003);
         clear_mob_persistence_state(77_001);
         clear_mob_persistence_state(77_002);
+        clear_mob_can_pick_up_loot(77_002);
     }
 
     #[test]
@@ -1188,7 +1206,20 @@ mod mob_despawn_tests {
 
         let _guard = crate::world_guard();
 
-        // `always` sites plus the `spawn_roll` zombie/skeleton lines.
+        // The constructor/finalizer `always` sites stay deterministic.
+        for name in [
+            "piglin",
+            "fox",
+            "dolphin",
+            "panda",
+            "pillager",
+            "piglin_brute",
+            "villager",
+        ] {
+            assert!(mob_can_pick_up_dropped_item(77_100, name_to_etype(name).unwrap()), "{name}");
+        }
+        // The zombie and skeleton lines are per-mob spawn rolls: an absent or
+        // false row refuses pickup, and only that mob's own true row admits it.
         for name in [
             "zombie",
             "zombie_villager",
@@ -1198,23 +1229,28 @@ mod mob_despawn_tests {
             "stray",
             "bogged",
             "wither_skeleton",
-            "piglin",
             "zombified_piglin",
-            "fox",
-            "dolphin",
-            "panda",
-            "pillager",
-            "piglin_brute",
-            "villager",
         ] {
-            assert!(mob_can_pick_up_dropped_item(name_to_etype(name).unwrap()), "{name}");
+            let etype = name_to_etype(name).unwrap();
+            assert!(
+                !mob_can_pick_up_dropped_item(77_100, etype),
+                "{name} without a successful roll"
+            );
+            set_mob_can_pick_up_loot(77_100, true);
+            assert!(mob_can_pick_up_dropped_item(77_100, etype), "{name} with its own roll");
+            set_mob_can_pick_up_loot(77_100, false);
+            assert!(
+                !mob_can_pick_up_dropped_item(77_100, etype),
+                "{name} after a failed roll"
+            );
         }
+        clear_mob_can_pick_up_loot(77_100);
         // `allay` only ever calls `setCanPickUpLoot(canPickUpLoot())`, so its
         // own item handling is a goal, not the `Mob` pickup path.
         for name in ["cow", "creeper", "allay", "sheep", "iron_golem", "item"] {
-            assert!(!mob_can_pick_up_dropped_item(name_to_etype(name).unwrap()), "{name}");
+            assert!(!mob_can_pick_up_dropped_item(77_100, name_to_etype(name).unwrap()), "{name}");
         }
-        assert!(!mob_can_pick_up_dropped_item(i64::MAX));
+        assert!(!mob_can_pick_up_dropped_item(77_100, i64::MAX));
 
         // A mob whose type never picks up items cannot take one.
         let cow = mob_named(77_005, (0.0, 70.0, 0.0), DimId::Overworld, "cow");
@@ -1330,6 +1366,8 @@ mod mob_despawn_tests {
             mob_at(78_003, (0.0, 70.0, 0.0), DimId::Overworld, "creeper"),
             mob_at(78_004, (0.0, 70.0, 0.0), DimId::Overworld, "cow"),
         ];
+        set_mob_can_pick_up_loot(78_001, true);
+        set_mob_can_pick_up_loot(78_002, true);
         let sword = DroppedItemCandidate {
             item_eid: 78_101,
             item_id: 276,
@@ -1366,12 +1404,15 @@ mod mob_despawn_tests {
         assert!(!hostile.check_despawn(&holder, false, Some(200.0_f64.powi(2)), &HashSet::new()));
 
         clear_mob_persistence_state(78_001);
+        clear_mob_can_pick_up_loot(78_001);
+        clear_mob_can_pick_up_loot(78_002);
     }
 
     #[test]
     #[cfg(megu_vanilla_data)]
     fn tick_item_pickup_rejects_bad_reach_non_finite_items_and_full_hands() {
         let mut mobs = vec![mob_at(78_010, (0.0, 70.0, 0.0), DimId::Overworld, "zombie")];
+        set_mob_can_pick_up_loot(78_010, true);
         let item = DroppedItemCandidate {
             item_eid: 78_110,
             item_id: 276,
@@ -1411,6 +1452,7 @@ mod mob_despawn_tests {
         };
         assert!(evaluate_mob_item_pickups(&mut mobs, &[second], 1.45).is_empty());
         clear_mob_persistence_state(78_010);
+        clear_mob_can_pick_up_loot(78_010);
     }
 
     #[test]
@@ -1512,6 +1554,7 @@ mod mob_despawn_tests {
             mob_at(78_041, (0.0, 70.0, 0.0), DimId::Overworld, "zombie"),
             mob_at(78_042, (3.0, 70.0, 0.0), DimId::Overworld, "sheep"),
         ];
+        set_mob_can_pick_up_loot(78_041, true);
         let items = [DroppedItemCandidate {
             item_eid: 78_140,
             item_id: 276,
@@ -1544,6 +1587,7 @@ mod mob_despawn_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&78_040);
         clear_mob_persistence_state(78_041);
+        clear_mob_can_pick_up_loot(78_041);
     }
 
     #[test]
@@ -1555,6 +1599,8 @@ mod mob_despawn_tests {
             mob_at(78_050, (0.0, 70.0, 0.0), DimId::Overworld, "zombie"),
             mob_at(78_051, (0.0, 70.0, 0.0), DimId::Nether, "zombie"),
         ];
+        set_mob_can_pick_up_loot(78_050, true);
+        set_mob_can_pick_up_loot(78_051, true);
         let nether_drop = DroppedItemCandidate {
             item_eid: 78_150,
             item_id: 276,
@@ -1574,6 +1620,8 @@ mod mob_despawn_tests {
             "only the same-dimension zombie may claim the drop"
         );
         clear_mob_persistence_state(78_051);
+        clear_mob_can_pick_up_loot(78_050);
+        clear_mob_can_pick_up_loot(78_051);
 
         // A Johnny vindicator's sweep is dimension-scoped too: sharing
         // coordinates across a portal is not proximity.
@@ -1610,6 +1658,7 @@ mod mob_despawn_tests {
             mob_at(78_061, (0.0, 70.0, 0.0), DimId::Nether, "blaze"),
             mob_at(78_062, (0.0, 70.0, 0.0), DimId::Overworld, "vindicator"),
         ];
+        set_mob_can_pick_up_loot(78_060, true);
         ignite_mob(78_060, server_ticks(80) as u32);
         ignite_mob(78_061, server_ticks(80) as u32);
         ignite_mob(78_062, server_ticks(80) as u32);
@@ -1671,6 +1720,7 @@ mod mob_despawn_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&78_062);
         clear_mob_persistence_state(78_060);
+        clear_mob_can_pick_up_loot(78_060);
         extinguish_mob_fire(78_060);
         extinguish_mob_fire(78_061);
         extinguish_mob_fire(78_062);

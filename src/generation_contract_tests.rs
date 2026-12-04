@@ -3121,6 +3121,422 @@ fn bush_block_family_support_is_the_dirt_tag_or_farmland() {
     ));
 }
 
+/// `DeadBushBlock.mayPlaceOn` (`dhx.b(dtc,dcc,jd)` @0-7): one tag test,
+/// `BlockTags.DEAD_BUSH_MAY_PLACE_ON`, and no `BushBlock` super call. The pinned
+/// `tags/block/dead_bush_may_place_on.json` expands to `#minecraft:sand` + `#minecraft:terracotta`
+/// + `#minecraft:dirt`, so the badlands/desert surface (`sand`, `red_sand`, terracotta) supports a
+///   dead bush while `farmland`, `dirt_path`, clay and stone do not.
+///
+/// This is `SimpleBlockFeature.place` (`edl` @29-42: `provider.getState(random, pos)` then
+/// `state.canSurvive(level, pos)` before `setBlock`) reached through `patch_dead_bush`'s
+/// `random_patch` of four tries. Before the arm existed the family default asked for
+/// `#minecraft:dirt`/farmland below, which no badlands or desert surface cell satisfies: the
+/// reference placed 387 dead bushes in 268 chunks (badlands 181, eroded_badlands 87, desert 61)
+/// and the port placed 0, with 0 extra anywhere - the write was refused, the draws were not.
+#[test]
+fn dead_bush_support_is_the_dead_bush_may_place_on_tag() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    let mut ctx = context(&mut g);
+    let air = reg.state_of("minecraft:air", None);
+    ctx.set(0, 200, 0, air);
+    for (support, expected) in [
+        ("sand", true),
+        ("red_sand", true),
+        ("terracotta", true),
+        ("red_terracotta", true),
+        ("orange_terracotta", true),
+        ("dirt", true),
+        ("grass_block", true),
+        ("coarse_dirt", true),
+        ("rooted_dirt", true),
+        ("moss_block", true),
+        // `#minecraft:dead_bush_may_place_on` carries `#dirt`, not farmland or the path.
+        ("farmland", false),
+        ("dirt_path", false),
+        // Neither `#sand`, `#terracotta` nor `#dirt` reaches these.
+        ("stone", false),
+        ("gravel", false),
+        ("clay", false),
+        ("cobblestone", false),
+    ] {
+        ctx.set(0, 199, 0, reg.state_of(&format!("minecraft:{support}"), None));
+        assert_eq!(
+            super::can_place(reg, &mut ctx, "minecraft:dead_bush", 0, 200, 0),
+            expected,
+            "dead_bush on {support}"
+        );
+    }
+    // The same rule through the predicate `patch_dead_bush`'s `simple_block` reaches, and
+    // through the one a `would_survive` filter on the configured state reaches.
+    ctx.set(0, 199, 0, reg.state_of("minecraft:red_sand", None));
+    assert!(test_pred(
+        &Pr::WouldSurvive("minecraft:dead_bush".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+    ctx.set(0, 199, 0, reg.state_of("minecraft:dirt_path", None));
+    assert!(!test_pred(
+        &Pr::WouldSurvive("minecraft:dead_bush".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+}
+
+/// `AzaleaBlock.mayPlaceOn` (`dfa.b` @1-25) is `state.is(Blocks.CLAY) ||
+/// super.mayPlaceOn(state, ...)`, and the super is `BushBlock.mayPlaceOn` (`#minecraft:dirt` |
+/// `farmland`).
+///
+/// The azaleas had no arm of their own, so they inherited the `BushBlock` family rule below and
+/// lost the `clay` half of their own test: an azalea on the clay floor of a lush cave was
+/// refused while the reference accepted it.
+#[test]
+fn azalea_support_is_clay_or_the_bush_block_rule() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    let mut ctx = context(&mut g);
+    ctx.set(0, 200, 0, reg.state_of("minecraft:air", None));
+    for plant in ["minecraft:azalea", "minecraft:flowering_azalea"] {
+        for (support, expected) in [
+            // `Blocks.CLAY`: the clause the family default does not carry.
+            ("clay", true),
+            ("dirt", true),
+            ("grass_block", true),
+            ("moss_block", true),
+            ("farmland", true),
+            // Neither `Blocks.CLAY` nor `#dirt`/farmland.
+            ("dirt_path", false),
+            ("sand", false),
+            ("stone", false),
+        ] {
+            ctx.set(
+                0,
+                199,
+                0,
+                reg.state_of(&format!("minecraft:{support}"), None),
+            );
+            assert_eq!(
+                super::can_place(reg, &mut ctx, plant, 0, 200, 0),
+                expected,
+                "{plant} on {support}"
+            );
+        }
+    }
+    // Through the `would_survive` predicate a `vegetation_patch` reaches.
+    ctx.set(0, 199, 0, reg.state_of("minecraft:clay", None));
+    assert!(test_pred(
+        &Pr::WouldSurvive("minecraft:azalea".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+    ctx.set(0, 199, 0, reg.state_of("minecraft:stone", None));
+    assert!(!test_pred(
+        &Pr::WouldSurvive("minecraft:azalea".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+}
+
+/// `BigDripleafBlock.canSurvive` (`dfv.a` @16-52): `below.is(this) || below.is(BIG_DRIPLEAF_STEM)
+/// || below.is(BlockTags.BIG_DRIPLEAF_PLACEABLE)`, the tag being
+/// `tags/block/big_dripleaf_placeable.json` = `#small_dripleaf_placeable` (clay, moss_block) +
+/// `#minecraft:dirt` + `farmland`.
+///
+/// The arm spelled out `clay | moss_block` and `is_dirtish` (which adds the non-vanilla
+/// `dirt_path`) instead of the tag, and never tested `big_dripleaf` below, so a dripleaf stacked
+/// on a dripleaf was refused.
+#[test]
+fn big_dripleaf_support_is_the_placeable_tag_or_a_dripleaf_below() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    let mut ctx = context(&mut g);
+    ctx.set(0, 200, 0, reg.state_of("minecraft:air", None));
+    for (support, expected) in [
+        // `below.is(this)` / `below.is(BIG_DRIPLEAF_STEM)`: the block tests the arm never ran.
+        ("big_dripleaf", true),
+        ("big_dripleaf_stem", true),
+        // `#minecraft:big_dripleaf_placeable`.
+        ("clay", true),
+        ("moss_block", true),
+        ("dirt", true),
+        ("grass_block", true),
+        ("farmland", true),
+        // In neither `#minecraft:dirt` nor the placeable tag.
+        ("dirt_path", false),
+        ("sand", false),
+        ("stone", false),
+    ] {
+        ctx.set(
+            0,
+            199,
+            0,
+            reg.state_of(&format!("minecraft:{support}"), None),
+        );
+        assert_eq!(
+            super::can_place(reg, &mut ctx, "minecraft:big_dripleaf", 0, 200, 0),
+            expected,
+            "big_dripleaf on {support}"
+        );
+    }
+    // The stem arm is shared with the head, so only the rows `BigDripleafStemBlock.canSurvive`
+    // (`dfw.a` @16-73) agrees with are pinned: it is this support test *plus*
+    // `above.is(BIG_DRIPLEAF_STEM) || above.is(BIG_DRIPLEAF)` and does not accept a
+    // `BIG_DRIPLEAF` support, which the shared arm still does. The vanilla placer of a stem is
+    // `block_column` (`dripleaf.json`), which never asks `canSurvive`, so that difference is
+    // reachable only through a `would_survive` predicate and is left for its own lane.
+    for (support, expected) in [
+        ("big_dripleaf_stem", true),
+        ("clay", true),
+        ("moss_block", true),
+        ("dirt", true),
+        ("farmland", true),
+        ("dirt_path", false),
+        ("sand", false),
+    ] {
+        ctx.set(
+            0,
+            199,
+            0,
+            reg.state_of(&format!("minecraft:{support}"), None),
+        );
+        assert_eq!(
+            super::can_place(reg, &mut ctx, "minecraft:big_dripleaf_stem", 0, 200, 0),
+            expected,
+            "big_dripleaf_stem on {support}"
+        );
+    }
+    ctx.set(0, 199, 0, reg.state_of("minecraft:big_dripleaf", None));
+    assert!(test_pred(
+        &Pr::WouldSurvive("minecraft:big_dripleaf".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+}
+
+/// `CactusBlock.canSurvive` (`dgj.a` @0-133): every horizontal neighbour must be non-solid and
+/// hold no lava fluid, the support must be `cactus` or `#minecraft:sand`, and the cell above must
+/// not be `liquid()`.
+///
+/// The port tested only the neighbour ring and the support; the `liquid()` clause on the cell
+/// above was missing, so a cactus under water or lava survived.
+#[test]
+fn cactus_refuses_a_liquid_cell_above() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    let mut ctx = context(&mut g);
+    let air = reg.state_of("minecraft:air", None);
+    let sand = reg.state_of("minecraft:sand", None);
+    for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+        ctx.set(dx, 200, dz, air);
+    }
+    ctx.set(0, 199, 0, sand);
+    ctx.set(0, 200, 0, air);
+    ctx.set(0, 201, 0, air);
+    assert!(super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    // `!level.getBlockState(pos.above()).liquid()` (`dgj.a` @112-125): the missing clause.
+    ctx.set(0, 201, 0, reg.state_of("minecraft:water", None));
+    assert!(!super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    ctx.set(0, 201, 0, reg.state_of("minecraft:lava", None));
+    assert!(!super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    // `liquid()` is the pinned `BlockStateBase.liquid` fact, not "holds a fluid state": a
+    // waterlogged slab above a cactus is not a liquid and does not refuse the cell.
+    let slab = reg.state_of(
+        "minecraft:oak_slab",
+        Some(&jparse(br#"{"waterlogged":"true"}"#).expect("props")),
+    );
+    ctx.set(0, 201, 0, slab);
+    assert!(super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    ctx.set(0, 201, 0, air);
+    // Support: `below.is(Blocks.CACTUS) || below.is(BlockTags.SAND)` and nothing else.
+    for (support, expected) in [
+        ("sand", true),
+        ("red_sand", true),
+        ("suspicious_sand", true),
+        ("cactus", true),
+        ("dirt", false),
+        ("gravel", false),
+    ] {
+        ctx.set(
+            0,
+            199,
+            0,
+            reg.state_of(&format!("minecraft:{support}"), None),
+        );
+        assert_eq!(
+            super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0),
+            expected,
+            "cactus on {support}"
+        );
+    }
+    ctx.set(0, 199, 0, sand);
+    // Neighbour ring: a solid side or a lava fluid refuses.
+    ctx.set(1, 200, 0, reg.state_of("minecraft:stone", None));
+    assert!(!super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    ctx.set(1, 200, 0, reg.state_of("minecraft:lava", None));
+    assert!(!super::can_place(reg, &mut ctx, "minecraft:cactus", 0, 200, 0));
+    ctx.set(1, 200, 0, air);
+    assert!(test_pred(
+        &Pr::WouldSurvive("minecraft:cactus".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+}
+
+/// `SugarCaneBlock.canSurvive` (`dnz.a` @12-139): a cane on cane always survives, otherwise the
+/// support must be `#minecraft:dirt` or `#minecraft:sand` and one horizontal neighbour *of the
+/// support* must hold a water fluid or be `frosted_ice`.
+///
+/// The arm was broadened twice: `is_dirtish` (farmland, `dirt_path`) and
+/// `#minecraft:moss_replaceable` (`#base_stone_overworld` + `#cave_vines` + `#dirt`) accepted
+/// supports the reference refuses, and the wet-side test read a `waterlogged` property in the
+/// cane's own y layer instead of the support layer's fluid state.
+#[test]
+fn sugar_cane_support_is_the_dirt_or_sand_tag_beside_a_water_fluid() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().unwrap();
+    let mut g = Gen::load(0, crate::name_to_state).unwrap();
+    let mut ctx = context(&mut g);
+    let air = reg.state_of("minecraft:air", None);
+    let water = reg.state_of("minecraft:water", None);
+    for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+        ctx.set(dx, 199, dz, air);
+        ctx.set(dx, 200, dz, air);
+    }
+    ctx.set(0, 200, 0, air);
+    // Water beside the support cell, not beside the cane.
+    ctx.set(1, 199, 0, water);
+    for (support, expected) in [
+        ("dirt", true),
+        ("sand", true),
+        ("red_sand", true),
+        ("moss_block", true),
+        // `is_dirtish` accepted these two; `#minecraft:dirt` does not hold them.
+        ("farmland", false),
+        ("dirt_path", false),
+        // `#minecraft:moss_replaceable` held every base stone.
+        ("stone", false),
+        ("deepslate", false),
+    ] {
+        ctx.set(
+            0,
+            199,
+            0,
+            reg.state_of(&format!("minecraft:{support}"), None),
+        );
+        assert_eq!(
+            super::can_place(reg, &mut ctx, "minecraft:sugar_cane", 0, 200, 0),
+            expected,
+            "sugar_cane on {support} beside water"
+        );
+    }
+    ctx.set(0, 199, 0, reg.state_of("minecraft:dirt", None));
+    // `below.is(this)` short-circuits the support and wet-side tests.
+    ctx.set(1, 199, 0, air);
+    ctx.set(0, 199, 0, reg.state_of("minecraft:sugar_cane", None));
+    assert!(super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    // Dry all round: refused.
+    ctx.set(0, 199, 0, reg.state_of("minecraft:dirt", None));
+    assert!(!super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    // `FluidState.is(FluidTags.WATER)` also accepts flowing water and a waterlogged support.
+    ctx.set(
+        1,
+        199,
+        0,
+        reg.with_prop(water, "level", "4"),
+    );
+    assert!(super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    let slab = reg.state_of(
+        "minecraft:oak_slab",
+        Some(&jparse(br#"{"waterlogged":"true"}"#).expect("props")),
+    );
+    ctx.set(1, 199, 0, slab);
+    assert!(super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    ctx.set(1, 199, 0, reg.state_of("minecraft:frosted_ice", None));
+    assert!(super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    // A `waterlogged` neighbour at the cane's own y layer is not the support layer's fluid.
+    ctx.set(1, 199, 0, air);
+    ctx.set(1, 200, 0, slab);
+    assert!(!super::can_place(
+        reg,
+        &mut ctx,
+        "minecraft:sugar_cane",
+        0,
+        200,
+        0
+    ));
+    ctx.set(1, 199, 0, water);
+    assert!(test_pred(
+        &Pr::WouldSurvive("minecraft:sugar_cane".into()),
+        reg,
+        &mut ctx,
+        0,
+        200,
+        0
+    ));
+}
+
 /// `SporeBlossomBlock.canSurvive` (`dnp.a(dtc,dcz,jd)`): `Block.canSupportCenter(level,
 /// pos.above(), DOWN) && !level.isWaterAt(pos)`.
 ///
@@ -6819,9 +7235,12 @@ fn count_on_every_layer_walks_motion_blocking_layers() {
             let mut expected: Vec<(i32, i32, i32)> = Vec::new();
             let mut layer = 0usize;
             loop {
-                let n = probe.next_bound(5);
+                // `eim` evaluates `count.sample(random)` in the `while` condition, so a
+                // ranged provider is drawn again before every candidate - not once per layer.
+                let mut candidate = 0;
                 let mut any = false;
-                for _ in 0..n {
+                while candidate < probe.next_bound(5) {
+                    candidate += 1;
                     let x = probe.next_bound(16);
                     let z = probe.next_bound(16);
                     if let Some(&y) = boundaries.get(layer) {

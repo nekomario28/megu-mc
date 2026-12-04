@@ -1,6 +1,26 @@
 //! Position sets for TreeFeature's seven buckets. Java HashSet iteration is
 //! observable here: a fresh iterator removes the first table/chain entry.
 //! Tree bins preserve their linked iteration chain separately from the RB tree.
+//!
+//! What the model is verified against, so the next reader does not have to take it on
+//! trust or "repair" it: `TreeFeature.updateLeaves` (`edq.a(dcx,ejj,Set,Set,Set)`) takes
+//! `list.get(i).iterator()`, calls `next()` once and `remove()`s it, so a pop is the first
+//! table/chain entry of the lowest non-empty bucket. `remove()` is
+//! `HashMap.removeNode(hash, key, null, false, false)`, i.e. `movable = false`, which is
+//! why `pop` must not move the new tree root to the front of the iteration chain and must
+//! not untreeify a small live tree (`HashMap.removeTreeNode`). A line-by-line port of this
+//! module was driven head-to-head against the pinned 1.21.1 `java.util.HashSet<BlockPos>`:
+//! 360 randomized add/iterator-remove sequences (1412 treeifies, 534 tree-bin splits across
+//! a resize, 35k tree inserts, 42k tree pops, 1.6k resizes) and 1205 pops of real
+//! `updateLeaves` walks taken from the M2 reference worlds, with zero order differences.
+//!
+//! Consequence for the M2 `*_leaves[distance=...]` deltas: they are **not** owned by this
+//! file. The walk reproduces the real method cell for cell (34/34 on a self-contained
+//! reference spruce), and the reference world's field differs from it only where
+//! `StructureTemplate.updateShapeAtEdge`'s `LeavesBlock.updateShape` branch scheduled
+//! `minecraft:*_leaves` ticks (`LeavesBlock.tick` -> `updateDistance`) and the chunk had
+//! already drained some of them before it was saved. Do not re-order, sort, or FIFO these
+//! buckets to chase that difference: the pinned order below is what native does.
 
 type Pos = (i32, i32, i32);
 type Link = Option<usize>;
@@ -634,5 +654,94 @@ mod tests {
             tree_steps > 0 && tree_splits > 0,
             "native tree-bin and resize stimuli must execute"
         );
+    }
+}
+
+/// Order facts that `update_leaves` (and any future "repair" of the M2 leaf-distance
+/// delta) rests on, pinned against native sequences instead of a re-derivation.
+///
+/// `tests/data/leaf_queue_1211.tsv` above pins the seven-bucket stimuli the M2 walk
+/// actually produces. These two cover what that file cannot express: the exact order of a
+/// bin that is *treeified and then split by a resize*, and the invariant that draining a
+/// bucket equals iterating it — which is what makes `TreeFeature.updateLeaves`'s
+/// `list.get(0).addAll(logs)` seed equal this crate's `while let Some(p) = trunks.pop()`.
+#[cfg(test)]
+mod native_order_tests {
+    use super::*;
+
+    /// `java.util.HashSet<BlockPos>` order for positions `(64 * i, 0, 0)`, recorded as
+    /// `i`, i.e. `x / 64`. `Vec3i.hashCode` for those is exactly `64 * i`, so all 49 land
+    /// in bin 0 of a 16-table, 26 of them exceed `TREEIFY_THRESHOLD` once the table has
+    /// grown to 64 (`MIN_TREEIFY_CAPACITY`), and the 49th entry crosses the 0.75 load
+    /// factor: `HashMap.resize` splits the tree bin into evens (bin 0) and odds (bin 64),
+    /// each side keeping more than `UNTREEIFY_THRESHOLD` entries, so both stay trees and
+    /// `TreeNode.split` re-treeifies them. The first entry is 14 because `treeify` leaves
+    /// the red-black root in the chain head (`moveRootToFront`).
+    ///
+    /// Produced by driving the pinned 1.21.1 `jd` class through a real `HashSet`
+    /// `iterator().next()/remove()` loop; it is not a coordinate sort.
+    const SPLIT_BIN_ORDER: [i32; 49] = [
+        14, 0, 2, 4, 6, 8, 10, 12, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46,
+        48, 19, 15, 7, 3, 1, 5, 9, 11, 13, 17, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45,
+        47,
+    ];
+
+    fn order(q: &LeafQueue) -> Vec<Pos> {
+        let mut out = Vec::new();
+        for bin in &q.bins {
+            let mut n = bin.head;
+            while let Some(i) = n {
+                out.push(q.nodes[i].pos);
+                n = q.nodes[i].next;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_treeified_bin_split_by_a_resize_pops_in_native_hashset_order() {
+        let mut q = LeafQueue::new();
+        for i in 0..49 {
+            q.insert((64 * i, 0, 0));
+        }
+        assert_eq!(q.bins.len(), 128, "the 49th add crosses the 0.75 load factor");
+        assert!(
+            q.bins[0].tree && q.bins[64].tree,
+            "both halves of the split must stay tree bins"
+        );
+        let mut got = Vec::new();
+        while let Some(p) = q.pop() {
+            got.push(p.0 / 64);
+        }
+        assert_eq!(got, SPLIT_BIN_ORDER.to_vec());
+        assert_eq!(q.len, 0);
+    }
+
+    #[test]
+    fn draining_a_bucket_yields_its_iteration_order_for_tall_tree_bins() {
+        // `Set.addAll` iterates; `iterator().remove()` pops. They coincide only while
+        // removing the first chain entry leaves the survivors in place, including when that
+        // entry is not the red-black root (`movable = false`).
+        for origin in [(0, 0, 0), (-1024, 70, 512), (60007, 16, -60007)] {
+            let mut q = LeafQueue::new();
+            let mut saw_tree = false;
+            // `Vec3i.hashCode` is `(y + z * 31) * 31 + x`, so `(64 * i, k, 0)` hashes to
+            // `64 * i + 31 * k`: distinct for every `(i, k)` here (`31` is invertible mod
+            // 64) and 64 apart, which stacks one tall chain per `k`.
+            for i in 0..20 {
+                for k in 0..4 {
+                    q.insert((origin.0 + 64 * i, origin.1 + k, origin.2));
+                    saw_tree |= q.bins.iter().any(|b| b.tree);
+                }
+            }
+            assert!(saw_tree, "stimulus must reach TREEIFY_THRESHOLD");
+            let expected = order(&q);
+            let mut got = Vec::new();
+            while let Some(p) = q.pop() {
+                got.push(p);
+            }
+            assert_eq!(got, expected, "pop must not reorder the survivors");
+            assert_eq!(q.len, 0);
+        }
     }
 }

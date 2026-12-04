@@ -3620,6 +3620,188 @@ pub(crate) mod jigsaw_structures {
         }
     }
 
+    /// A parsed `feature_pool_element`, the element type the ancient city's
+    /// `minecraft:ancient_city/sculk` pool uses for `minecraft:sculk_patch_ancient_city`.
+    fn feature_element(feature: &str, reg: &BReg) -> PoolElement {
+        let json = format!(
+            r#"{{"element_type":"minecraft:feature_pool_element","feature":"{feature}","projection":"rigid"}}"#
+        );
+        PoolElement::parse(&jparse(json.as_bytes()).expect("element json"), reg)
+            .expect("feature_pool_element parses")
+    }
+
+    /// `FeaturePoolElement.getShuffledJigsawBlocks` (`ekt.a(enu,jd,dmm,ayw)`) answers
+    /// **one** connector: `Blocks.JIGSAW.defaultBlockState()` with
+    /// `ORIENTATION = FrontAndTop.fromFrontAndTop(DOWN, SOUTH)` at the element's own
+    /// position, carrying `fillDefaultJigsawNBT()` (`name=minecraft:bottom`,
+    /// `final_state=minecraft:air`, `pool=minecraft:empty`, `target=minecraft:empty`,
+    /// `joint=rollable`).
+    ///
+    /// This is the only thing that attaches the ancient city's sculk patch: the
+    /// `minecraft:ancient_city/sculk` pool is a `feature_pool_element` (vanilla
+    /// `data/minecraft/worldgen/template_pool/ancient_city/sculk.json`, weight 6 against
+    /// one `empty_pool_element`), so a connector that goes missing or is renamed moves
+    /// the patch origin — and with it every `sculk_sensor`, `sculk_shrieker` and
+    /// `sculk_catalyst` the patch grows.
+    #[test]
+    fn feature_pool_element_connector_is_the_default_bottom_jigsaw() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let mut repo = empty_repo();
+        let el = feature_element("minecraft:sculk_patch_ancient_city", reg);
+        let pos = (16, -51, 1744);
+        let mut rng = Lcg::new(0);
+        let list = element_shuffled_jigsaws(&mut repo, &el, pos, Rotation::None, &mut rng, reg)
+            .expect("connectors");
+        assert_eq!(
+            list.len(),
+            1,
+            "a feature pool element contributes exactly one connector"
+        );
+        let entry = &list[0];
+        assert_eq!(
+            entry.pos, pos,
+            "the connector sits at the element position, not at an offset"
+        );
+        assert_eq!(reg.name_of(entry.state), "minecraft:jigsaw");
+        assert_eq!(
+            reg.canonical_state(entry.state),
+            "minecraft:jigsaw[orientation=down_south]",
+            "FrontAndTop.fromFrontAndTop(DOWN, SOUTH)"
+        );
+        let tag = entry
+            .nbt
+            .as_ref()
+            .expect("the default connector carries its NBT");
+        for (key, want) in [
+            ("name", "minecraft:bottom"),
+            ("final_state", "minecraft:air"),
+            ("pool", "minecraft:empty"),
+            ("target", "minecraft:empty"),
+            ("joint", "rollable"),
+        ] {
+            match tag.get(key) {
+                Some(Tag::String(value)) => assert_eq!(
+                    value.to_utf8().expect("utf8"),
+                    want,
+                    "fillDefaultJigsawNBT {key}"
+                ),
+                other => panic!("fillDefaultJigsawNBT {key} missing: {other:?}"),
+            }
+        }
+    }
+
+    /// `FeaturePoolElement.getSize` (`ekt.a(enu,dmm)`) returns `Vec3i.ZERO`, so
+    /// `getBoundingBox` is `BoundingBox(pos.x, pos.y, pos.z, pos.x, pos.y, pos.z)` — the
+    /// origin cell alone — and the element reports the default `groundLevelDelta` of 1
+    /// while `EmptyPoolElement` reports 0.
+    ///
+    /// The box decides which chunk places the element: a feature element widened to a
+    /// template-sized box would run its patch in neighbouring chunks as well, and each
+    /// extra run draws from the start's shared `RandomSource`, so every later patch in
+    /// the city would land somewhere else.
+    #[test]
+    fn feature_pool_element_box_is_the_origin_cell_and_ground_delta_one() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let mut repo = empty_repo();
+        let el = feature_element("minecraft:sculk_patch_ancient_city", reg);
+        let pos = (16, -51, 1744);
+        assert_eq!(
+            element_bounding_box(&mut repo, &el, pos, Rotation::None, reg).expect("box"),
+            [pos.0, pos.1, pos.2, pos.0, pos.1, pos.2],
+            "getSize is Vec3i.ZERO, so the box is the origin cell"
+        );
+        assert_eq!(el.ground_level_delta(), 1, "StructurePoolElement default");
+        assert_eq!(
+            PoolElement::Empty.ground_level_delta(),
+            0,
+            "EmptyPoolElement overrides it"
+        );
+        assert!(
+            element_bounding_box(&mut repo, &PoolElement::Empty, pos, Rotation::None, reg).is_err(),
+            "vanilla throws for an empty element's box instead of answering one"
+        );
+    }
+
+    /// `ListPoolElement.getShuffledJigsawBlocks` (`eku.a`) delegates to its **first**
+    /// element and answers empty for an empty list, so a list whose first element is a
+    /// feature pool element contributes that element's single connector and nothing from
+    /// the rest.
+    #[test]
+    fn list_pool_element_delegates_connectors_to_its_first_element() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let mut repo = empty_repo();
+        let leading_empty = PoolElement::parse(
+            &jparse(
+                br#"{"element_type":"minecraft:list_pool_element","projection":"rigid","elements":[{"element_type":"minecraft:empty_pool_element"},{"element_type":"minecraft:feature_pool_element","feature":"minecraft:sculk_patch_ancient_city","projection":"rigid"}]}"#,
+            )
+            .expect("list json"),
+            reg,
+        )
+        .expect("list_pool_element parses");
+        let pos = (16, -51, 1744);
+        let mut rng = Lcg::new(0);
+        assert!(
+            element_shuffled_jigsaws(
+                &mut repo,
+                &leading_empty,
+                pos,
+                Rotation::None,
+                &mut rng,
+                reg
+            )
+            .expect("connectors")
+            .is_empty(),
+            "an empty first element contributes no connector"
+        );
+
+        let leading_feature = PoolElement::parse(
+            &jparse(
+                br#"{"element_type":"minecraft:list_pool_element","projection":"rigid","elements":[{"element_type":"minecraft:feature_pool_element","feature":"minecraft:sculk_patch_ancient_city","projection":"rigid"},{"element_type":"minecraft:empty_pool_element"}]}"#,
+            )
+            .expect("list json"),
+            reg,
+        )
+        .expect("list_pool_element parses");
+        let delegated = element_shuffled_jigsaws(
+            &mut repo,
+            &leading_feature,
+            pos,
+            Rotation::None,
+            &mut rng,
+            reg,
+        )
+        .expect("connectors");
+        assert_eq!(
+            delegated.len(),
+            1,
+            "the first element's connector is the list's only connector"
+        );
+        assert_eq!(delegated[0].pos, pos);
+        assert_eq!(
+            reg.canonical_state(delegated[0].state),
+            "minecraft:jigsaw[orientation=down_south]"
+        );
+
+        let empty_only = PoolElement::parse(
+            &jparse(br#"{"element_type":"minecraft:list_pool_element","projection":"rigid","elements":[]}"#)
+                .expect("list json"),
+            reg,
+        )
+        .expect("list_pool_element parses");
+        assert!(
+            element_shuffled_jigsaws(&mut repo, &empty_only, pos, Rotation::None, &mut rng, reg)
+                .expect("connectors")
+                .is_empty(),
+            "an empty element list contributes no connector"
+        );
+    }
+
     #[test]
     fn jigsaw_append_loot_suspicious_gravel_stages_brushable_payload() {
         // Touches process-global generator/registry state; serialized on the world guard.

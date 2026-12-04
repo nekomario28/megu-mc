@@ -1054,8 +1054,9 @@ fn drops() -> &'static Mutex<Vec<Drop>> {
 /// Item entities are dimensionless in storage — `Drop` predates dimensions
 /// and every literal construction in `main.rs`/`play_protocol.rs` shares that
 /// shape — so the dimension an entity was spawned in rides in this side index
-/// keyed by eid. Unregistered eids answer `DimId::Overworld`, matching the
-/// world every pre-dim spawn meant. `drop_tick` prunes ids as they despawn.
+/// keyed by eid. Unregistered eids answer `DimId::Overworld` through
+/// `drop_dim_in`, matching the world every pre-dim spawn meant. `drop_tick`
+/// prunes ids as they despawn.
 static DROP_DIMS: OnceLock<Mutex<HashMap<i32, DimId>>> = OnceLock::new();
 fn drop_dims() -> &'static Mutex<HashMap<i32, DimId>> {
     DROP_DIMS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1070,17 +1071,20 @@ fn note_drop_dim(eid: i32, dim: DimId) {
             .insert(eid, dim);
     }
 }
-/// The dimension an eid's item entity lives in, `DimId::Overworld` when no
-/// non-Overworld spawn ever registered it. Readers that scan a whole pool
-/// hoist the `drop_dims()` lock instead; single-lookup callers use this.
+/// The dimension an eid's item entity lives in, read out of a caller-hoisted
+/// index snapshot. `note_drop_dim` files only the non-Overworld spawns, so an
+/// absent row is an Overworld drop — the same convention `entity_dim_of` keeps
+/// for every other entity kind. The convention lives in this one named reader
+/// so a caller that scans a pool never restates it as a literal, and so a
+/// change to it is a change in one place.
+fn drop_dim_in(index: &HashMap<i32, DimId>, eid: i32) -> DimId {
+    index.get(&eid).copied().unwrap_or(DimId::Overworld)
+}
+/// `drop_dim_in` for a single eid, under the index lock.
 #[cfg(test)]
 fn drop_dim_of(eid: i32) -> DimId {
-    drop_dims()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&eid)
-        .copied()
-        .unwrap_or(DimId::Overworld)
+    let index = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+    drop_dim_in(&index, eid)
 }
 
 // blockstate -> dropped item id (vanilla: stone->cobblestone, grass->dirt)
@@ -1164,7 +1168,10 @@ fn merge_drops(dp: &mut [Drop]) -> Vec<i32> {
     merged
 }
 
-type DropPickupSnapshot = (i32, f64, f64, Option<[u8; 16]>, EntityAabb);
+/// One drop as the pickup scan sees it: identity, the dimension it rests in
+/// (read from the side index under the same lock as the pool), the cell it
+/// occupies and its touch box.
+type DropPickupSnapshot = (i32, DimId, f64, f64, Option<[u8; 16]>, EntityAabb);
 
 // ---------- fresh-drop merge on spawn/tick (MEGA-SCALE §3.2) ----------
 // Mirrors the `xp_pending`/`xp_merge_pending` design: drops spawned through
@@ -1848,8 +1855,8 @@ fn ender_container_key(uuid: &[u8; 16]) -> ContainerKey {
 
 // ---------- idle-hopper sleep probe ----------
 //
-// `hopper_tick` runs `hopper_push | hopper_pull | hopper_suck` for every due
-// hopper on every visit. For a settled array — hoppers whose pull source,
+// `hopper_tick_dim` runs `hopper_push | hopper_pull | hopper_suck_in_dim` for
+// every due hopper on every visit. For a settled array — hoppers whose pull source,
 // push target, own slots and suction cell have all come back empty-handed —
 // that work is provably wasted: the scan can only ever report "nothing".
 //
@@ -1885,7 +1892,7 @@ struct DropCellSnap {
     comps_hash: u64,
 }
 /// Drops bucketed by unit cell, rebuilt only when `drops()` membership may
-/// have moved. `hopper_suck` and the sleep probe turn the vanilla O(N) entity
+/// have moved. `hopper_suck_in_dim` and the sleep probe turn the vanilla O(N) entity
 /// scan into a lookup over the cells the suction window can touch.
 struct DropCells {
     /// Membership version, all O(1) reads taken under the `drops()` lock:
@@ -1959,7 +1966,7 @@ fn ensure_drop_cells() {
     for d in dl.iter() {
         let snap = DropCellSnap {
             eid: d.eid,
-            dim: dims.get(&d.eid).copied().unwrap_or(DimId::Overworld),
+            dim: drop_dim_in(&dims, d.eid),
             x: d.x,
             y: d.y,
             z: d.z,
@@ -1978,7 +1985,7 @@ fn ensure_drop_cells() {
     dc.built_tick = tick;
     dc.map = map;
 }
-/// The exact `hopper_suck` window: vanilla `HopperBlockEntity` collects
+/// The exact `hopper_suck_in_dim` window: vanilla `HopperBlockEntity` collects
 /// `ItemEntity`s whose bounding box intersects the hopper's own block cell —
 /// `drh.b(dcw,drg)` builds `[hx,hy,hz]..[hx+1,hy+1,hz+1]` around the block
 /// position and `Level.getEntitiesOfClass` keeps intersecting boxes. A
@@ -2012,7 +2019,7 @@ fn each_suction_cell(hx: i32, hy: i32, hz: i32, mut f: impl FnMut(i32, i32, i32)
     false
 }
 /// Whether any snap sits in the suction cell — the O(1) idle exit for
-/// `hopper_suck`. A `false` here is only reached after `ensure_drop_cells`
+/// `hopper_suck_in_dim`. A `false` here is only reached after `ensure_drop_cells`
 /// proved the index matches `drops()` membership.
 fn suction_nonempty_in(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     ensure_drop_cells();
@@ -2025,7 +2032,7 @@ fn suction_nonempty_in(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     })
 }
 /// Drops resting in `pos`'s suction cell as spawn-time snapshots, sorted by
-/// eid — the same order `hopper_suck` scans them in. The caller owns `out`
+/// eid — the same order `hopper_suck_in_dim` scans them in. The caller owns `out`
 /// (a reusable scratch buffer in the probe) so an idle visit allocates
 /// nothing.
 fn suction_snaps_into_in(dim: DimId, hx: i32, hy: i32, hz: i32, out: &mut Vec<DropCellSnap>) {
@@ -2095,19 +2102,15 @@ fn probe_partner_dim(dim: DimId, st: u32, pos: (i32, i32, i32)) -> Option<(i32, 
         }
     })
 }
-/// The watched-state fingerprint for one hopper visit: everything
-/// `hopper_transfer_dim` and `hopper_suck` can observe, and nothing
+/// The watched-state fingerprint for one hopper visit in `dim`: everything
+/// `hopper_transfer_dim` and `hopper_suck_in_dim` can observe, and nothing
 /// else. Block states cover container-ness and double-chest pairing; the
 /// resolved partner positions stand in for the neighbour reads `chest_pair`
 /// makes; container maps cover slot contents; pending-loot flags cover the
 /// `unpack_block_loot_if_needed` materialization; the suction snaps cover the
-/// drop window. `content_revision` rides along so a datapack reload can never
-/// hide behind an unchanged world image.
-fn hopper_probe_epoch(hx: i32, hy: i32, hz: i32, dst: (i32, i32, i32)) -> u128 {
-    hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst)
-}
-/// `hopper_probe_epoch` in `dim`: identical fingerprint, read against
-/// `dim`'s blocks, dim-keyed containers and drops spawned in `dim`.
+/// drop window. Every read is `dim`'s — `dim`'s blocks, dim-keyed containers,
+/// drops spawned in `dim` — and `content_revision` rides along so a datapack
+/// reload can never hide behind an unchanged world image.
 fn hopper_probe_epoch_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: (i32, i32, i32)) -> u128 {
     let own = (hx, hy, hz);
     let above = (hx, hy + 1, hz);
@@ -2179,7 +2182,11 @@ struct HopperSleep {
     epoch: u128,
     idle: bool,
 }
-type HopperSleepMap = HashMap<(i32, i32, i32), HopperSleep>;
+/// Per-hopper idle state, keyed by the hopper's dimension and position: a
+/// hopper in the Nether and a hopper at the same coordinates in the End are
+/// different machines with different watched state, so one key cannot serve
+/// both.
+type HopperSleepMap = HashMap<DimBlockPos, HopperSleep>;
 static HOPPER_SLEEP: OnceLock<Mutex<HopperSleepMap>> = OnceLock::new();
 fn hopper_sleep() -> &'static Mutex<HopperSleepMap> {
     HOPPER_SLEEP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -2254,10 +2261,10 @@ thread_local! {
     /// const, so this one slot skips the const-init form.
     static BREWING_UPDATES_SCRATCH: std::cell::RefCell<BrewingUpdateBatch> =
         std::cell::RefCell::new(HashMap::new());
-    /// `hopper_probe_epoch`'s suction-window snapshot list.
+    /// `hopper_probe_epoch_in_dim`'s suction-window snapshot list.
     static SUCTION_SNAP_SCRATCH: std::cell::RefCell<Vec<DropCellSnap>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// `hopper_suck`'s filtered cell candidates.
+    /// `hopper_suck_in_dim`'s filtered cell candidates.
     static HOPPER_CELL_SCRATCH: std::cell::RefCell<Vec<(i32, i64, u8, Comps)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// `chest_viewer_tick_on`'s per-viewer slot-diff batch.
@@ -2399,40 +2406,113 @@ fn brewing_epoch(entry: &LiveBrewingStand, rev: u64) -> u128 {
     )
 }
 
-fn hopper_tick() {
+// ---------- per-dimension hopper stores ----------
+//
+// A hopper registration belongs to the dimension whose block it is. `main.rs`
+// splits the registries with the block writes: `register_overworld_scheduled`
+// fills the position-keyed Overworld section (`hoppers()`, `hopper_queue()`),
+// and `register_dim_scheduled` fills the `DimBlockPos` section (`dim_hoppers()`,
+// `dim_hopper_queues()`) for every other dimension, custom dimensions included.
+// These accessors are the only place that split is read, so the tick below
+// never has to name a dimension to reach one. A queue may only be drained once
+// per tick — `TickQueue::due` advances its cursor — which is why the
+// dimension-complete owner takes the dimension as an argument instead of
+// sweeping the registry itself.
+
+/// The hoppers due for a visit in `dim`, taken from that dimension's queue.
+fn hopper_due_in_dim(dim: DimId) -> Vec<BlockPos> {
+    if dim == DimId::Overworld {
+        hopper_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .due()
+    } else {
+        dim_queue_due(dim_hopper_queues(), dim)
+    }
+}
+
+/// Re-queue a visited hopper for its next activation in `dim`. The delay comes
+/// from the shared backoff map, so the ladder is the same in every dimension.
+fn hopper_requeue_in_dim(dim: DimId, pos: BlockPos) {
+    if dim == DimId::Overworld {
+        requeue_hopper(pos.0, pos.1, pos.2);
+    } else {
+        requeue_fluid_dim(dim_hopper_queues(), dim, pos, 1);
+    }
+}
+
+/// Drop `pos` from `dim`'s hopper registry — the one exit that does not
+/// re-queue, because the block at that position is no longer a hopper.
+fn hopper_unregister_in_dim(dim: DimId, pos: BlockPos) {
+    if dim == DimId::Overworld {
+        hoppers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pos);
+    } else {
+        dim_hoppers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(dim, pos.0, pos.1, pos.2));
+    }
+}
+
+/// Whether `dim`'s registry still holds `pos`, read while sweeping the sleep
+/// cache: a hopper removed outside the tick path leaves its entry behind.
+fn hopper_registered_in_dim(dim: DimId, pos: BlockPos) -> bool {
+    if dim == DimId::Overworld {
+        hoppers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pos)
+    } else {
+        dim_hoppers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(dim, pos.0, pos.1, pos.2))
+    }
+}
+
+/// `HopperBlockEntity.tick` for every hopper due in `dim`: facing and powered
+/// state read from `dim`'s blocks, push/pull through `dim`'s containers and
+/// furnaces, suction from the item entities spawned in `dim`. The Overworld is
+/// one caller of this, not its definition — a Nether or End hopper runs the
+/// same body against its own world.
+fn hopper_tick_dim(dim: DimId) {
     // Only the hoppers that come due are visited, so a tick costs the hoppers
     // that need work rather than every hopper that exists. Every exit re-queues
     // except removal from the registry.
-    let due = {
-        let mut q = hopper_queue().lock().unwrap_or_else(|e| e.into_inner());
-        q.due()
-    };
+    let due = hopper_due_in_dim(dim);
     if due.is_empty() {
         return;
     }
     let region = region_guard();
     for (hx, hy, hz) in due {
-        if !region.is_warm(hx, hz) || !sched_ready(hx, hy, hz) {
-            requeue_hopper(hx, hy, hz);
+        let pos = (hx, hy, hz);
+        if !region.is_warm(hx, hz) || !sched_ready_dim(dim, hx, hy, hz) {
+            hopper_requeue_in_dim(dim, pos);
             continue;
         }
-        let st = block_at(hx, hy, hz);
+        let st = block_at_dim(dim, hx, hy, hz);
         let Some((facing, enabled)) = hopper_state_facing(st) else {
-            hoppers().lock().unwrap_or_else(|e| e.into_inner()).remove(&(hx, hy, hz));
-            hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()).remove(&(hx, hy, hz));
+            hopper_unregister_in_dim(dim, pos);
+            hopper_sleep()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(dim, hx, hy, hz));
             continue;
         };
-        hopper_note_visit(DimId::Overworld, (hx, hy, hz));
+        hopper_note_visit(dim, pos);
         if !enabled {
-            sched_result(hx, hy, hz, false);
-            requeue_hopper(hx, hy, hz);
+            sched_result_dim(dim, hx, hy, hz, false);
+            hopper_requeue_in_dim(dim, pos);
             continue;
         } // powered(disabled) hopper holds items
-        if hopper_on_cooldown(DimId::Overworld, (hx, hy, hz)) {
+        if hopper_on_cooldown(dim, pos) {
             // `drh.u()` gates `tryMoveItems` entirely; the visit above still
             // refreshed `tickedGameTime`, and no backoff entry grows because
             // vanilla pays no transfer work on a cooldown tick either.
-            requeue_hopper(hx, hy, hz);
+            hopper_requeue_in_dim(dim, pos);
             continue;
         }
         let (dx, dy, dz) = facing.offset();
@@ -2443,41 +2523,34 @@ fn hopper_tick() {
         // nothing extra.
         let idle_epoch = {
             let sl = hopper_sleep().lock().unwrap_or_else(|e| e.into_inner());
-            sl.get(&(hx, hy, hz))
+            sl.get(&(dim, hx, hy, hz))
                 .and_then(|s| s.idle.then_some(s.epoch))
         };
-        let epoch = idle_epoch.map(|_| hopper_probe_epoch(hx, hy, hz, dst));
+        let epoch = idle_epoch.map(|_| hopper_probe_epoch_in_dim(dim, hx, hy, hz, dst));
         if epoch.is_some() && epoch == idle_epoch {
             HOPPER_SCAN_SKIPS.fetch_add(1, Ordering::Relaxed);
-            sched_result(hx, hy, hz, false);
-            requeue_hopper(hx, hy, hz);
+            sched_result_dim(dim, hx, hy, hz, false);
+            hopper_requeue_in_dim(dim, pos);
             continue;
         }
         HOPPER_SCAN_RUNS.fetch_add(1, Ordering::Relaxed);
-        unpack_block_loot_if_needed(ow_block((hx, hy, hz)));
+        unpack_block_loot_if_needed((dim, hx, hy, hz));
         // Vanilla 1.21.1 `HopperBlockEntity.tryMoveItems` is
         // `flag = ejectItems(...) | suckInItems(...)` — an *eager* bitwise OR, so
         // the pull runs even when the push already moved an item and even when
         // no container sits in front at all. `SleepingHopperEngine`'s
         // `attempt_transfers` encodes the same shape: push first, then the
-        // container half of `suckInItems`, then the item-entity half.
-        let (_, mut did) = hopper_transfer_dim(DimId::Overworld, (hx, hy, hz), st)
-            .unwrap_or((dst, false));
-        let sucked = hopper_suck(hx, hy, hz);
-        // The suction half changed the hopper's own contents; wake it unless
-        // the transfer half already emitted this activation's wakeup for it.
-        if sucked && !did {
-            wake_comparator_output_signal(DimId::Overworld, (hx, hy, hz));
-        }
-        did |= sucked;
+        // container half of `suckInItems`, then the item-entity half. All three
+        // live in `hopper_transfer_dim`, so every dimension takes the same
+        // order and the returned `did` already covers the suction.
+        let (_, did) = hopper_transfer_dim(dim, pos, st).unwrap_or((dst, false));
         {
             let mut sl = hopper_sleep().lock().unwrap_or_else(|e| e.into_inner());
             if sl.len() > HOPPER_SLEEP_MAX {
-                let reg = hoppers().lock().unwrap_or_else(|e| e.into_inner());
-                sl.retain(|k, _| reg.contains(k));
+                sl.retain(|k, _| hopper_registered_in_dim(k.0, (k.1, k.2, k.3)));
             }
             sl.insert(
-                (hx, hy, hz),
+                (dim, hx, hy, hz),
                 HopperSleep {
                     // An idle hopper stores the fingerprint it just proved
                     // empty-handed against; an active one stores none, so a
@@ -2485,15 +2558,22 @@ fn hopper_tick() {
                     epoch: if did {
                         0
                     } else {
-                        epoch.unwrap_or_else(|| hopper_probe_epoch(hx, hy, hz, dst))
+                        epoch.unwrap_or_else(|| hopper_probe_epoch_in_dim(dim, hx, hy, hz, dst))
                     },
                     idle: !did,
                 },
             );
         }
-        hopper_sched_result(DimId::Overworld, (hx, hy, hz), did);
-        requeue_hopper(hx, hy, hz);
+        hopper_sched_result(dim, pos, did);
+        hopper_requeue_in_dim(dim, pos);
     }
+}
+
+/// The Overworld entry of the hopper stage: `hopper_tick_dim` for the dimension
+/// the Overworld-keyed stage registries belong to. Every other dimension is
+/// driven through the same owner with its own `DimId`.
+fn hopper_tick() {
+    hopper_tick_dim(DimId::Overworld);
 }
 /// The container slot count a hopper transfer may see at `pos`: vanilla reads
 /// any `Container` — chests, barrels and shulker boxes are 27 wide, a hopper is
@@ -2644,17 +2724,13 @@ fn hopper_transfer_dim(dim: DimId, pos: BlockPos, state: u32) -> Option<(BlockPo
             changed.push(src);
         }
     }
-    // The Overworld `hopper_tick` runs the item-entity half of
-    // `suckInItems` itself after this returns (its sleep probe fingerprints
-    // that state), so `hopper_suck` stays a second call there.
-    // `dim_hopper_tick` has no second call site — non-Overworld hoppers
-    // take the same push-pull-suck order here instead.
-    if dim != DimId::Overworld {
-        let sucked = hopper_suck_in_dim(dim, pos.0, pos.1, pos.2);
-        did |= sucked;
-        if sucked {
-            changed.push(pos);
-        }
+    // `suckInItems`' entity half runs here for every dimension: the tick owns
+    // the cadence and the cooldown gate, this owns the push-pull-suck order, so
+    // no caller has to know whether it still owes the suction half.
+    let sucked = hopper_suck_in_dim(dim, pos.0, pos.1, pos.2);
+    did |= sucked;
+    if sucked {
+        changed.push(pos);
     }
     wake_comparator_output_signals(dim, &changed);
     Some((dst, did))
@@ -3517,14 +3593,6 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     }
 }
 
-/// Vanilla `suckInItems`' entity half: the first dropped item entity resting in
-/// the cell above the hopper loses as much of its stack as the hopper's own
-/// five slots can hold (`Hopper.addItem` semantics — a partial take leaves the
-/// remainder on the entity). One entity per activation, like the engine's
-/// `attempt_suck`.
-fn hopper_suck(hx: i32, hy: i32, hz: i32) -> bool {
-    hopper_suck_in_dim(DimId::Overworld, hx, hy, hz)
-}
 /// Whether vanilla `HopperBlockEntity.getContainerAt` would resolve a
 /// container in the cell above the hopper — the same set `hopper_pull_dim`
 /// can draw from: furnace/crafter/brewing live entities, registered
@@ -3559,9 +3627,13 @@ fn hopper_above_blocks_suction(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     reg.is_collision_shape_full_block(block_at_dim(dim, hx, hy + 1, hz))
 }
 
-/// `hopper_suck` in `dim`: only drops spawned in `dim` are candidates — a
-/// Nether drop resting at the same coordinates as the Overworld suction cell
-/// is a different entity entirely.
+/// Vanilla `suckInItems`' entity half in `dim`: the first dropped item entity
+/// resting in the cell above the hopper loses as much of its stack as the
+/// hopper's own five slots can hold (`Hopper.addItem` semantics — a partial
+/// take leaves the remainder on the entity). One entity per activation, like
+/// the engine's `attempt_suck`. Only drops spawned in `dim` are candidates — a
+/// Nether drop resting at the same coordinates as the Overworld suction cell is
+/// a different entity entirely.
 fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     // O(1) idle exit: the spatial index proves no drop rests in the suction
     // cell, so the vanilla scan below — a full `drops()` walk — cannot find a
@@ -3581,7 +3653,7 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         cell.extend(
             dl.iter()
                 .filter(|d| {
-                    dims.get(&d.eid).copied().unwrap_or(DimId::Overworld) == dim
+                    drop_dim_in(&dims, d.eid) == dim
                         && in_suction_cell(d.x, d.y, d.z, hx, hy, hz)
                 })
                 .map(|d| (d.eid, d.item, d.cnt, d.comps.clone())),
@@ -4538,16 +4610,25 @@ fn drop_tick() {
     // 1.21.1 Player.aiStep() touch box + !isSpectator() + ItemEntity.target match
     let mut taken: Vec<(i32, Arc<Client>)> = vec![];
     {
-        let ds: Vec<DropPickupSnapshot> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|d| (d.eid, d.x, d.z, d.target, d.bounding_box()))
-            .collect();
-        let d_dims: HashMap<i32, DimId> = drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // The dimension rides in the snapshot: the pickup scan needs one dim
+        // per drop, and reading it here keeps the index lock paired with the
+        // pool lock instead of cloning the whole map every tick.
+        let ds: Vec<DropPickupSnapshot> = {
+            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            dl.iter()
+                .map(|d| {
+                    (
+                        d.eid,
+                        drop_dim_in(&dims, d.eid),
+                        d.x,
+                        d.z,
+                        d.target,
+                        d.bounding_box(),
+                    )
+                })
+                .collect()
+        };
         let cls: Vec<Arc<Client>> = client_snapshot();
         let touches: Vec<(bool, bool, DimId, EntityAabb)> = cls
             .iter()
@@ -4557,13 +4638,12 @@ fn drop_tick() {
                 (c.is_spectator(), alive, pdim, c.touch_aabb())
             })
             .collect();
-        for (d_eid, dx, dz, d_target, d_aabb) in ds.iter() {
+        for (d_eid, drop_dim, dx, dz, d_target, d_aabb) in ds.iter() {
             if !region.is_hot(*dx as i32, *dz as i32) {
                 continue;
             }
-            let drop_dim = d_dims.get(d_eid).copied().unwrap_or(DimId::Overworld);
             for (c, &(spectator, alive, player_dim, player_aabb)) in cls.iter().zip(touches.iter()) {
-                if drop_dim == player_dim
+                if *drop_dim == player_dim
                     && Drop::can_be_picked_up_by_parts(
                         *d_target,
                         *d_aabb,
@@ -4761,23 +4841,32 @@ fn drop_tick() {
         DROP_DESPAWN_SCRATCH.with(|s| scratch_return(s, exp));
         // vanilla `ItemEntity.tick`: drops inside fire, soul fire or lava burn
         // away unless the stack is `fire_resistant` (netherite carries it).
+        // The block a drop stands in is the block at its own position in its
+        // own dimension: a Nether lava cell burns a Nether drop even when the
+        // same coordinates are Overworld stone.
         {
             let mut burned = DROP_DESPAWN_SCRATCH.with(scratch_take);
-            burned.extend(
-                dp.iter()
-                    .filter(|d| {
-                        !drop_fireproof(d.item, &d.comps)
-                            && region.is_hot(d.x as i32, d.z as i32)
-                            && breg().is_some_and(|reg| {
-                                drop_burns_at(reg.name_of(block_at(
-                                    d.x.floor() as i32,
-                                    d.y.floor() as i32,
-                                    d.z.floor() as i32,
-                                )))
-                            })
-                    })
-                    .map(|d| d.eid),
-            );
+            {
+                // Scoped so the side-index lock is released before any of the
+                // despawn notifications below reach the network.
+                let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+                burned.extend(
+                    dp.iter()
+                        .filter(|d| {
+                            !drop_fireproof(d.item, &d.comps)
+                                && region.is_hot(d.x as i32, d.z as i32)
+                                && breg().is_some_and(|reg| {
+                                    drop_burns_at(reg.name_of(block_at_dim(
+                                        drop_dim_in(&dims, d.eid),
+                                        d.x.floor() as i32,
+                                        d.y.floor() as i32,
+                                        d.z.floor() as i32,
+                                    )))
+                                })
+                        })
+                        .map(|d| d.eid),
+                );
+            }
             {
                 let gone: HashSet<i32> = burned.iter().copied().collect();
                 dp.retain(|d| !gone.contains(&d.eid));
@@ -8910,13 +8999,22 @@ fn is_blocked_chest_by_block(pos: BlockPos) -> bool {
     let above = block_at(pos.0, pos.1 + 1, pos.2);
     breg().is_some_and(|reg| reg.is_redstone_conductor(above))
 }
+/// Vanilla `Cat`'s entity id, read from the entity registry under the name the
+/// `Cat` class registers. `ChestBlock.isCatSittingOnChest` keys on this entity,
+/// so an unloaded registry (no id to compare) means no mob can be proven a cat.
+fn cat_etype() -> Option<i64> {
+    name_to_etype("cat")
+}
 /// `ChestBlock.isCatSittingOnChest` (`dhb.b(Ldcx;Ljd;)Z`): true when a sitting `Cat`
-/// (`etype == 15`, dimensions `0.6 x 0.7`) intersects `AABB(x, y+1, z, x+1, y+2, z+1)`.
+/// (`? extends Cat`, dimensions `0.6 x 0.7`) intersects `AABB(x, y+1, z, x+1, y+2, z+1)`.
 fn is_cat_sitting_on_chest(pos: BlockPos) -> bool {
     let sitting = sitting_cats().lock().unwrap_or_else(|e| e.into_inner());
     if sitting.is_empty() {
         return false;
     }
+    let Some(cat) = cat_etype() else {
+        return false;
+    };
     let min = [f64::from(pos.0), f64::from(pos.1 + 1), f64::from(pos.2)];
     let max = [
         f64::from(pos.0 + 1),
@@ -8925,7 +9023,7 @@ fn is_cat_sitting_on_chest(pos: BlockPos) -> bool {
     ];
     let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
     ms.iter().any(|m| {
-        if m.etype != 15 || !sitting.contains(&m.eid) || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        if m.etype != cat || !sitting.contains(&m.eid) || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             return false;
         }
         let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -21631,7 +21729,7 @@ mod p6c_hopper_parity_tests {
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
         marks: HashMap<(DimId, BlockPos), HopperMark>,
-        sleep: HashMap<(i32, i32, i32), HopperSleep>,
+        sleep: HopperSleepMap,
         tick: u64,
         index: u64,
         hot: HashSet<(i32, i32)>,
@@ -22963,7 +23061,7 @@ mod bot_hopper_tests {
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
         marks: HashMap<(DimId, BlockPos), HopperMark>,
-        sleep: HashMap<(i32, i32, i32), HopperSleep>,
+        sleep: HopperSleepMap,
         cells: DropCells,
         tick: u64,
         index: u64,
@@ -23380,7 +23478,7 @@ mod f2_hopper_furnace_tests {
         hopper_queue: tick_queue::TickQueue,
         dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
-        hopper_sleep: HashMap<BlockPos, HopperSleep>,
+        hopper_sleep: HopperSleepMap,
     }
 
     impl SavedWorld {
@@ -34420,5 +34518,454 @@ mod component_wire_oracle_vector_tests {
         // with no `networkSynchronized` codec, so the derived stream codec
         // writes `Unit.CODEC`'s empty compound: `0a 00`, never zero bytes.
         assert_eq!(vector.value, vec![0x0a, 0x00]);
+    }
+}
+
+// ---------- hopper dimension invariance ----------
+//
+// `hopper_tick_dim` is the one owner of `HopperBlockEntity.tick`: the stage
+// above it only decides which dimension comes due. These tests drive that owner
+// in the Overworld, the Nether and the End and assert the same three transfers
+// land in each — an item entity sucked out of the hopper's own cell, an item
+// pushed into the container it faces, and an item pulled out of the container
+// above it. The old shape (an Overworld-named tick reading `block_at`, the
+// position-keyed queue and the Overworld container store) cannot pass the
+// Nether or the End arm of any of them.
+//
+// The fixture names its blocks and items through the registry (hopper, barrel,
+// chest and furnace states, the stacks that move), so it needs the vanilla data
+// the way the other registry-driven hopper fixtures do.
+#[cfg(all(test, megu_vanilla_data))]
+mod hopper_dimension_invariance_tests {
+    use super::*;
+
+    const PY: i32 = 210;
+
+    /// The three vanilla dimensions, spelled out rather than derived: the point
+    /// is that a behaviour is dimension-complete, so every vanilla dimension is
+    /// an explicit row.
+    const DIMS: [DimId; 3] = [DimId::Overworld, DimId::Nether, DimId::End];
+
+    /// Places cells through the production write path — which is what registers
+    /// the hopper in its dimension — and takes them back out of the edit overlay
+    /// directly on drop, so a restore never re-runs the schedulers.
+    struct Cells(Vec<(DimId, i32, i32, i32, Option<u32>)>);
+    impl Cells {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn set(&mut self, dim: DimId, x: i32, y: i32, z: i32, st: u32) {
+            let key = (dim, x >> 4, z >> 4);
+            let cell = local_idx(x, y, z);
+            let prev = {
+                let w = world().read(&key);
+                w.get(&key).and_then(|chunk| chunk.get(&cell).copied())
+            };
+            // The production write: identity bookkeeping, light, chest
+            // pairing and this dimension's scheduler registration.
+            set_block_dim(dim, x, y, z, st);
+            self.0.push((dim, x, y, z, prev));
+        }
+    }
+    impl std::ops::Drop for Cells {
+        fn drop(&mut self) {
+            let mut w = world().write_all();
+            for (dim, x, y, z, prev) in self.0.drain(..).rev() {
+                if let Some(chunk) = w.get_mut(&(dim, x >> 4, z >> 4)) {
+                    match prev {
+                        Some(st) => {
+                            chunk.insert(local_idx(x, y, z), st);
+                        }
+                        None => {
+                            chunk.remove(&local_idx(x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every shared store `hopper_tick_dim` reads or writes.
+    struct Saved {
+        hoppers: HashSet<(i32, i32, i32)>,
+        hopper_queue: tick_queue::TickQueue,
+        dim_hoppers: HashSet<DimBlockPos>,
+        dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
+        sleep: HopperSleepMap,
+        marks: HashMap<(DimId, BlockPos), HopperMark>,
+        backoff: HashMap<DimBlockPos, (u64, u32)>,
+        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
+        furnaces: HashMap<DimBlockPos, Furnace>,
+        furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
+        drops: Vec<Drop>,
+        drop_dims: HashMap<i32, DimId>,
+        drop_pending: HashSet<i32>,
+        cells: DropCells,
+        region: TestChunkRegion,
+        tick_idx: u64,
+        runs: u64,
+        skips: u64,
+    }
+
+    fn save() -> Saved {
+        let hoppers = std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+        let hopper_queue = std::mem::replace(
+            &mut *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()),
+            tick_queue::TickQueue::new(),
+        );
+        let dim_hoppers =
+            std::mem::take(&mut *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+        let dim_hopper_queues = std::mem::take(
+            &mut *dim_hopper_queues()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let sleep = std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
+        let marks = std::mem::take(&mut *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()));
+        let backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+        let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
+        let furnaces = std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
+        let furnace_due = std::mem::replace(
+            &mut *furnace_due_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            tick_queue::DueMachineQueue::new(),
+        );
+        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
+        let drop_pending = std::mem::take(
+            &mut *drop_pending()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let cells = std::mem::replace(
+            &mut *drop_cells().lock().unwrap_or_else(|e| e.into_inner()),
+            DropCells {
+                len: usize::MAX,
+                mark: 0,
+                first_eid: 0,
+                last_eid: 0,
+                built_tick: u64::MAX,
+                map: HashMap::new(),
+            },
+        );
+        Saved {
+            hoppers,
+            hopper_queue,
+            dim_hoppers,
+            dim_hopper_queues,
+            sleep,
+            marks,
+            backoff,
+            chests,
+            furnaces,
+            furnace_due,
+            drops,
+            drop_dims,
+            drop_pending,
+            cells,
+            region: test_region(),
+            tick_idx: TICK_IDX.load(Ordering::Relaxed),
+            runs: HOPPER_SCAN_RUNS.load(Ordering::Relaxed),
+            skips: HOPPER_SCAN_SKIPS.load(Ordering::Relaxed),
+        }
+    }
+
+    fn restore(saved: Saved) {
+        *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
+        *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.hopper_queue;
+        *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.dim_hoppers;
+        *dim_hopper_queues().lock().unwrap_or_else(|e| e.into_inner()) = saved.dim_hopper_queues;
+        *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
+        *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()) = saved.marks;
+        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
+        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
+        *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnaces;
+        *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
+        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
+        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
+        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_pending;
+        *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
+        set_test_region(saved.region.0, saved.region.1);
+        TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
+        HOPPER_SCAN_RUNS.store(saved.runs, Ordering::Relaxed);
+        HOPPER_SCAN_SKIPS.store(saved.skips, Ordering::Relaxed);
+    }
+
+    /// One warm chunk per dimension so the tick's `is_warm` gate passes, and a
+    /// clean queue so a leftover schedule cannot stand in for this test's.
+    fn begin() {
+        let mut region = HashSet::new();
+        for (_, x, z) in sites() {
+            region.insert((x >> 4, z >> 4));
+        }
+        // The custom-dimension arm places its hopper past the vanilla sites.
+        region.insert((192 >> 4, 0));
+        set_test_region(region.clone(), region);
+    }
+
+    /// One block site per dimension, far apart so a cross-dimension transfer
+    /// cannot look like its own.
+    fn sites() -> [(DimId, i32, i32); 3] {
+        [(DIMS[0], 0, 0), (DIMS[1], 64, 0), (DIMS[2], 128, 0)]
+    }
+
+    fn hopper_state(facing: &str) -> u32 {
+        let st = name_to_state("hopper").expect("hopper state");
+        breg()
+            .expect("block registry")
+            .with_prop(st, "facing", facing)
+    }
+
+    fn container_state(name: &str) -> u32 {
+        name_to_state(name).unwrap_or_else(|| panic!("{name} state"))
+    }
+
+    fn put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(ContainerKey::at(dim, pos))
+            .or_default()
+            .insert(slot, stack);
+    }
+
+    fn contents(dim: DimId, pos: BlockPos) -> Vec<(i64, u8)> {
+        let mut v: Vec<(i64, u8)> = chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ContainerKey::at(dim, pos))
+            .map(|m| m.values().map(|(item, cnt, _)| (*item, *cnt)).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Place a hopper through the production write path, so the dimension's own
+    /// registry and queue hold it exactly as a player placing one would.
+    fn place_hopper(cells: &mut Cells, dim: DimId, pos: BlockPos, facing: &str) {
+        cells.set(dim, pos.0, pos.1, pos.2, hopper_state(facing));
+        let registered = if dim == DimId::Overworld {
+            hoppers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&pos)
+        } else {
+            dim_hoppers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(dim, pos.0, pos.1, pos.2))
+        };
+        assert!(registered, "placing a hopper in {dim:?} must register it");
+    }
+
+    #[test]
+    fn hoppers_suck_item_entities_in_every_dimension() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let item = name_to_item("dirt").expect("dirt item");
+        for &(dim, hx, _) in &sites() {
+            let hopper_pos = (hx, PY, 0);
+            let mut cells = Cells::new();
+            place_hopper(&mut cells, dim, hopper_pos, "east");
+            cells.set(dim, hx + 1, PY, 0, container_state("chest"));
+            // The cell above must be air: a full collision shape there takes
+            // `suckInItems`' `doesBlockHopper` exit and no entity is ever
+            // collected in any dimension.
+            cells.set(dim, hx, PY + 1, 0, 0);
+            let eid = drop_spawn_in_dim(
+                dim,
+                DropSpawn {
+                    x: f64::from(hx) + 0.5,
+                    y: f64::from(PY) + 0.5,
+                    z: 0.5,
+                    item,
+                    cnt: 1,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                },
+            );
+            hopper_tick_dim(dim);
+            assert_eq!(
+                contents(dim, hopper_pos),
+                vec![(item, 1)],
+                "{dim:?}: the hopper must suck the item entity resting in its cell"
+            );
+            assert!(
+                !drops()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|d| d.eid == eid),
+                "{dim:?}: a fully consumed item entity leaves the pool"
+            );
+        }
+        restore(saved);
+    }
+
+    #[test]
+    fn hoppers_push_into_the_container_they_face_in_every_dimension() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let item = name_to_item("dirt").expect("dirt item");
+        for &(dim, hx, _) in &sites() {
+            let hopper_pos = (hx, PY, 0);
+            let mut cells = Cells::new();
+            place_hopper(&mut cells, dim, hopper_pos, "east");
+            cells.set(dim, hx + 1, PY, 0, container_state("barrel"));
+            put(dim, hopper_pos, 0, (item, 2, Vec::new()));
+            hopper_tick_dim(dim);
+            assert_eq!(
+                contents(dim, hopper_pos),
+                vec![(item, 1)],
+                "{dim:?}: the hopper must eject one item"
+            );
+            assert_eq!(
+                contents(dim, (hx + 1, PY, 0)),
+                vec![(item, 1)],
+                "{dim:?}: the barrel it faces must receive it"
+            );
+        }
+        restore(saved);
+    }
+
+    #[test]
+    fn hoppers_push_into_a_furnace_below_them_in_every_dimension() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let item = name_to_item("cobblestone").expect("cobblestone item");
+        for &(dim, hx, _) in &sites() {
+            let hopper_pos = (hx, PY, 0);
+            let furnace_pos = (dim, hx, PY - 1, 0);
+            let mut cells = Cells::new();
+            place_hopper(&mut cells, dim, hopper_pos, "down");
+            cells.set(dim, hx, PY - 1, 0, container_state("furnace"));
+            furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(furnace_pos, Furnace::empty());
+            put(dim, hopper_pos, 0, (item, 1, Vec::new()));
+            hopper_tick_dim(dim);
+            let input = furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&furnace_pos)
+                .expect("furnace entry")
+                .input
+                .clone();
+            assert_eq!(
+                input,
+                (item, 1, Vec::new()),
+                "{dim:?}: a hopper facing down fills the furnace's input slot"
+            );
+            assert!(
+                contents(dim, hopper_pos).is_empty(),
+                "{dim:?}: the ejected stack leaves the hopper"
+            );
+        }
+        restore(saved);
+    }
+
+    #[test]
+    fn hoppers_pull_from_the_container_above_them_in_every_dimension() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let item = name_to_item("oak_log").expect("oak log item");
+        for &(dim, hx, _) in &sites() {
+            let hopper_pos = (hx, PY, 0);
+            let above = (hx, PY + 1, 0);
+            let mut cells = Cells::new();
+            place_hopper(&mut cells, dim, hopper_pos, "east");
+            cells.set(dim, hx + 1, PY, 0, container_state("barrel"));
+            cells.set(dim, above.0, above.1, above.2, container_state("barrel"));
+            put(dim, above, 0, (item, 3, Vec::new()));
+            hopper_tick_dim(dim);
+            assert_eq!(
+                contents(dim, hopper_pos),
+                vec![(item, 1)],
+                "{dim:?}: the hopper must pull one item out of the barrel above it"
+            );
+            assert_eq!(
+                contents(dim, above),
+                vec![(item, 2)],
+                "{dim:?}: the source keeps the rest"
+            );
+        }
+        restore(saved);
+    }
+
+    /// The Overworld entry only ticks the Overworld: a Nether hopper registered
+    /// in the Nether section stays put until its own dimension is ticked, and
+    /// the Overworld registries never learn about it. This is the shape the
+    /// old Overworld-named tick could not express at all.
+    #[test]
+    fn a_dimension_tick_touches_only_its_own_registry() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let item = name_to_item("dirt").expect("dirt item");
+        let dim = DimId::Nether;
+        let (_, hx, _) = sites()[1];
+        let hopper_pos = (hx, PY, 0);
+        let mut cells = Cells::new();
+        place_hopper(&mut cells, dim, hopper_pos, "east");
+        cells.set(dim, hx + 1, PY, 0, container_state("chest"));
+        put(dim, hopper_pos, 0, (item, 2, Vec::new()));
+        assert!(
+            !hoppers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&hopper_pos),
+            "a Nether hopper must not register in the Overworld section"
+        );
+        hopper_tick();
+        assert_eq!(
+            contents(dim, hopper_pos),
+            vec![(item, 2)],
+            "the Overworld entry must not move a Nether hopper"
+        );
+        hopper_tick_dim(dim);
+        assert_eq!(
+            contents(dim, (hx + 1, PY, 0)),
+            vec![(item, 1)],
+            "the Nether tick moves it"
+        );
+        restore(saved);
+    }
+
+    /// A custom dimension is a dimension: the same tick, the same registry and
+    /// queue, no entry in the vanilla pair.
+    #[test]
+    fn a_custom_dimension_hopper_ticks_through_its_own_registry() {
+        let _guard = world_guard();
+        let saved = save();
+        begin();
+        let Some(custom) = DimId::all_registered()
+            .into_iter()
+            .find(|dim| !DIMS.contains(dim))
+        else {
+            restore(saved);
+            return;
+        };
+        let item = name_to_item("dirt").expect("dirt item");
+        let hx = 192;
+        let hopper_pos = (hx, PY, 0);
+        let mut cells = Cells::new();
+        place_hopper(&mut cells, custom, hopper_pos, "east");
+        cells.set(custom, hx + 1, PY, 0, container_state("chest"));
+        put(custom, hopper_pos, 0, (item, 2, Vec::new()));
+        hopper_tick_dim(custom);
+        assert_eq!(
+            contents(custom, (hx + 1, PY, 0)),
+            vec![(item, 1)],
+            "{custom:?}: a custom dimension hopper pushes like any other"
+        );
+        restore(saved);
     }
 }

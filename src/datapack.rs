@@ -284,12 +284,14 @@ pub(crate) fn datapack_enchantment_tag_members(tag: &str) -> Vec<String> {
     datapack_tag_members("enchantment", &dp_norm_id(tag))
 }
 
-/// Fully expanded member list of one tag id (`ns:name` without `#`).
+/// Fully expanded member list of one tag id (`ns:name` without `#`; bare ids
+/// normalize to `minecraft:<name>` via `dp_norm_id`).
 fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
+    let norm = dp_norm_id(id);
     let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     if let Some(map) = registry.tags.get(category) {
-        tag_expand_into(map, id, &mut HashSet::new(), &mut HashSet::new(), &mut out);
+        tag_expand_into(map, &norm, &mut HashSet::new(), &mut HashSet::new(), &mut out);
     }
     out
 }
@@ -299,13 +301,14 @@ fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
 /// loaded tag is authoritative even when it is empty, while an absent tag means
 /// no pack supplied that registry category at all.
 fn datapack_tag_members_loaded(category: &str, id: &str) -> Option<Vec<String>> {
+    let norm = dp_norm_id(id);
     let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
     let map = registry.tags.get(category)?;
-    if !map.contains_key(id) {
+    if !map.contains_key(&norm) {
         return None;
     }
     let mut out = Vec::new();
-    tag_expand_into(map, id, &mut HashSet::new(), &mut HashSet::new(), &mut out);
+    tag_expand_into(map, &norm, &mut HashSet::new(), &mut HashSet::new(), &mut out);
     Some(out)
 }
 

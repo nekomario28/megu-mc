@@ -16,7 +16,9 @@
 //! * `gallery_02_vanilla_day_vs_night_world` — the demo chunk scene
 //!   (terrain, grass, water, trees, sky) at vanilla noon (`t=6000`) and
 //!   midnight (`t=18000`); checks blue daylight vs dark night
-//!   (`02_vanilla_day.png`, `02_vanilla_night.png`).
+//!   (`02_vanilla_day.png`, `02_vanilla_night.png`). When the pinned client
+//!   JAR is discoverable the chunk uses that JAR's baked-model textures;
+//!   stripped checkouts keep the deterministic procedural fixture.
 //! * `gallery_03_megu_natural_cave_skylight_hdr_volumetric` — a synthetic
 //!   cave-rock HDR frame with a diagonal skylight aperture run through the
 //!   real `VolumetricLightPass` (MeguNatural vs Vanilla configs) and the
@@ -41,7 +43,7 @@
 //! [`megu_client_gpu::renderer::gpu_device_for_test`], the single skip
 //! owner `tools/gpu_skip_audit.py` accepts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use megu_client_gpu::atmosphere::{
     AtmosphereParams, BiomeAtmosphereBlender, CameraFluid, ChunkFadeTracker, VolumetricCaustics,
@@ -62,12 +64,19 @@ use megu_client_gpu::renderer::{
     gpu_device_for_test, write_rgba_png, CaptureFrameMeta, CapturedFrame, GpuDevice, GpuRenderer,
     OFFSCREEN_FORMAT,
 };
+use megu_client::world::BlockTable;
 use megu_client_gpu::vanilla_bootstrap::{is_valid_jar_candidate, VanillaAssetResolver};
+use megu_client_gpu::vanilla_jar::vanilla_jar_texture_layer;
 use megu_client_gpu::vanilla_world_assets::{
     VanillaColormap, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
 };
-use megu_client_gpu::{aligned_copy_bytes_per_row, build_demo_scene, Camera};
-use megu_client_mesh::RenderBackendPreference;
+use megu_client_gpu::{
+    aligned_copy_bytes_per_row, build_demo_scene, build_vanilla_demo_scene, Camera, DemoBlockTable,
+    DemoScene,
+};
+use megu_client_mesh::asset_pipeline::CompiledAssetBundle;
+use megu_client_mesh::{Direction, RenderBackendPreference};
+use megu_core::json::parse_json;
 use megu_core::rev::{UiLayer, UiLayerBus};
 use megu_core::ui_contract::SpriteId;
 use megu_ui::draw::{
@@ -842,17 +851,16 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     };
     let (w, h) = (320u32, 180u32);
     let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
-    renderer
-        .upload_scene(&build_demo_scene([8.0, 16.0, 26.0]))
-        .unwrap();
+    let _jar_terrain = upload_gallery_demo_scene(&mut renderer, [8.0, 16.0, 26.0]);
     renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
+    renderer.set_world_is_flat(true);
     // Pin the frame's determinism inputs through the live wiring, not through
     // constants: the window's frame clock is *derived* from the sun vector
     // (`live_day_time_ticks`), so a noon sun is what makes the resolved sky,
     // the world clock and the shadow cascade all read 6000.
     renderer.set_visual_style(VisualStylePreset::Vanilla);
     renderer.set_world_env_frame(
-        0,
+        FLAT_WORLD_DIMENSION_KIND,
         0.0,
         0.0,
         0,
@@ -1094,6 +1102,286 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     );
 }
 
+
+// ---------------------------------------------------------------------------
+// Jar-backed gallery terrain
+// ---------------------------------------------------------------------------
+//
+// Frames 01/02 are superflat-world captures (`tools/cf5_vanilla_capture.py`),
+// not Overworld noise-terrain captures. `set_world_is_flat` owns vanilla's
+// flat-world clear-color scale. The renderer has no public horizon override,
+// so the fixture uses a custom dimension id here: unknown ids resolve as
+// Overworld for the atmosphere/light-map producers, while the dimension-effect
+// horizon helper uses the base-class `0.0` rather than the Overworld's sea
+// level. Nether (`1`) or End (`2`) would zero the horizon too, but they would
+// also replace the sky/fog/lighting semantics this scene must keep.
+const FLAT_WORLD_DIMENSION_KIND: u8 = u8::MAX;
+
+/// One face of the gallery's direction-split material id, derived from the
+/// client JAR's baked block model. `tinted` is the model face's own
+/// `tintindex` fact: grass side texels are untinted while the top and the
+/// leaf sheets take the biome tint carried by the meshed quad.
+#[derive(Clone, Debug)]
+struct GalleryFaceMaterial {
+    texture: String,
+    tinted: bool,
+}
+
+/// `(block id, default state id)` rows from the sibling vanilla registry
+/// artifact. `DemoBlockTable::from_registry` deliberately owns mesh facts,
+/// but its first-state-per-block lookup can select an orientation other than
+/// the block's default (`oak_log[axis=x]` before `axis=y`); the demo's role
+/// geometry is the default cube/tree form, so the material resolver reads
+/// the registry's own `defaultState` instead of restating those properties.
+fn gallery_registry_default_states(blocks_path: &Path) -> Vec<(String, u32)> {
+    let text = std::fs::read_to_string(blocks_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", blocks_path.display()));
+    let json = parse_json(&text)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", blocks_path.display()));
+    json.as_array()
+        .unwrap_or_else(|| panic!("{} root is not an array", blocks_path.display()))
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.get_str("name")?;
+            let default_state = entry.get("defaultState")?.as_u64()?;
+            let id = u32::try_from(default_state).ok()?;
+            Some((
+                if name.contains(':') {
+                    name.to_owned()
+                } else {
+                    format!("minecraft:{name}")
+                },
+                id,
+            ))
+        })
+        .collect()
+}
+
+fn gallery_state_props(state_name: &str) -> (String, Vec<(String, String)>) {
+    let Some((base, props)) = state_name.split_once('[') else {
+        return (state_name.to_owned(), Vec::new());
+    };
+    let props = props
+        .trim_end_matches(']')
+        .split(',')
+        .filter_map(|part| {
+            part.split_once('=')
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        })
+        .collect();
+    (base.to_owned(), props)
+}
+
+fn baked_face_direction(
+    cullface: Option<Direction>,
+    normal: [f32; 3],
+) -> Option<Direction> {
+    cullface.or_else(|| {
+        const NORMALS: [[f32; 3]; 6] = [
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        Direction::ALL
+            .into_iter()
+            .find(|direction| NORMALS[*direction as usize] == normal)
+    })
+}
+
+/// Resolve the jar model's first material for each `Direction` slot of one
+/// demo role. The state name (including its properties) comes from the pinned
+/// registry artifact, so variant selection is data-driven rather than a
+/// gallery-local copy of vanilla's state table.
+fn gallery_baked_face_materials(
+    bundle: &CompiledAssetBundle,
+    block_table: &BlockTable,
+    default_states: &[(String, u32)],
+    role: megu_client_gpu::DemoBlockRole,
+) -> [Option<GalleryFaceMaterial>; 6] {
+    let registry_name = role.registry_name();
+    let state_id = default_states
+        .iter()
+        .find_map(|(name, state_id)| (name.as_str() == registry_name).then_some(*state_id))
+        .unwrap_or_else(|| panic!("registry artifact has no default state for {registry_name}"));
+    let state_name = block_table
+        .state_name(state_id)
+        .unwrap_or_else(|| panic!("registry has no name for default state {state_id}"));
+    let (block, props) = gallery_state_props(state_name);
+    let prop_refs: Vec<(&str, &str)> = props
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let baked = bundle
+        .bake_block_with_uvs(&block, &prop_refs, [0, 0, 0])
+        .unwrap_or_else(|error| panic!("client JAR cannot bake {state_name}: {error}"));
+    let mut faces = <[Option<GalleryFaceMaterial>; 6]>::default();
+    for quad in &baked {
+        let Some(direction) = baked_face_direction(quad.cullface, quad.normal) else {
+            continue;
+        };
+        let face = &mut faces[direction as usize];
+        if face.is_none() {
+            *face = Some(GalleryFaceMaterial {
+                texture: quad.texture.clone(),
+                tinted: quad.tintindex >= 0,
+            });
+        }
+    }
+    assert!(
+        faces.iter().all(Option::is_some),
+        "client JAR model for {state_name} does not cover every cube face: {faces:?}"
+    );
+    faces
+}
+
+/// Vanilla `LiquidBlockRenderer.setupSprites`: still on ±Y, flow on the four
+/// sides. Fluid blocks have element-less models, so the model baker cannot
+/// carry this fact; these two sprite ids are the small oracle pair already
+/// pinned by the generated graphics-facts artifact (`fluid_sprites/water`).
+fn gallery_water_face_materials() -> [Option<GalleryFaceMaterial>; 6] {
+    let material = |texture: &str| {
+        Some(GalleryFaceMaterial {
+            texture: texture.to_owned(),
+            tinted: true,
+        })
+    };
+    let mut faces = <[Option<GalleryFaceMaterial>; 6]>::default();
+    for direction in Direction::ALL {
+        faces[direction as usize] = material(match direction {
+            Direction::Down | Direction::Up => "minecraft:block/water_still",
+            _ => "minecraft:block/water_flow",
+        });
+    }
+    faces
+}
+
+fn gallery_material_slot(material_base: u32, role_index: usize, direction: Direction) -> u32 {
+    material_base + role_index as u32 * Direction::ALL.len() as u32 + direction as u32
+}
+
+/// Build the demo chunk from the pinned registry, upload the client JAR's
+/// block atlas, and retarget the demo quads to a tiny direction-split material
+/// band. The production state→face table is crate-private because live
+/// sessions own it; the gallery cannot call that seam from an integration
+/// test. Splitting the fixture's material ids by face exercises the same
+/// production atlas lookup in the terrain shader without duplicating mesh
+/// facts or hardcoding per-state ids.
+fn upload_jar_vanilla_demo_scene(
+    renderer: &mut GpuRenderer,
+    camera: [f32; 3],
+) -> Option<DemoScene> {
+    let jar = gallery_client_jar()?;
+    let table_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/block_states_1211.json");
+    let blocks_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/blocks_1211.json");
+    if !table_path.is_file() || !blocks_path.is_file() {
+        eprintln!(
+            "gallery terrain: {} or {} is absent; using the procedural demo palette",
+            table_path.display(),
+            blocks_path.display()
+        );
+        return None;
+    }
+    let block_table = BlockTable::from_json_file(&table_path)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", table_path.display()));
+    let default_states = gallery_registry_default_states(&blocks_path);
+    let demo_table = DemoBlockTable::from_registry(&block_table)
+        .expect("every demo role is a vanilla block");
+    let mut scene = build_vanilla_demo_scene(camera, &block_table)
+        .expect("registry-backed demo scene");
+
+    let (layer, report) = vanilla_jar_texture_layer(&jar)
+        .unwrap_or_else(|error| panic!("read client JAR {}: {error}", jar.display()));
+    assert!(
+        report.entries_loaded > 0,
+        "client JAR {} supplied no block asset entries",
+        jar.display()
+    );
+    let bundle = CompiledAssetBundle::build(&[layer])
+        .unwrap_or_else(|error| panic!("compile client JAR {} block atlas: {error}", jar.display()));
+    renderer
+        .upload_block_atlas(&bundle.atlas, &bundle.mipmaps)
+        .expect("upload vanilla block atlas");
+    let animated = renderer.set_atlas_animations(&bundle.animations, &bundle.atlas, &bundle.mipmaps, 0);
+    assert!(
+        animated > 0,
+        "the vanilla block atlas carries no animated sprite playback tables"
+    );
+
+    let mut role_faces = Vec::with_capacity(megu_client_gpu::DemoBlockRole::ALL.len());
+    for role in megu_client_gpu::DemoBlockRole::ALL {
+        role_faces.push(if role == megu_client_gpu::DemoBlockRole::Water {
+            gallery_water_face_materials()
+        } else {
+            gallery_baked_face_materials(&bundle, &block_table, &default_states, role)
+        });
+    }
+
+    let material_base = block_table.state_names().len() as u32;
+    let mut assignments = Vec::new();
+    for (role_index, faces) in role_faces.iter().enumerate() {
+        for direction in Direction::ALL {
+            let material = faces[direction as usize]
+                .as_ref()
+                .expect("every demo face material resolved above");
+            assignments.push((
+                gallery_material_slot(material_base, role_index, direction),
+                material.texture.clone(),
+            ));
+        }
+    }
+    let assignment_refs: Vec<(u32, &str)> = assignments
+        .iter()
+        .map(|(state, texture)| (*state, texture.as_str()))
+        .collect();
+    renderer
+        .set_block_state_sprites(&assignment_refs)
+        .expect("bind direction-split vanilla demo materials");
+
+    for quad in scene
+        .opaque_quads
+        .iter_mut()
+        .chain(scene.translucent_quads.iter_mut())
+    {
+        let mut retargeted = false;
+        for (role_index, role) in megu_client_gpu::DemoBlockRole::ALL.into_iter().enumerate() {
+            if quad.state_id != demo_table.state_id(role) {
+                continue;
+            }
+            let direction = quad.direction;
+            quad.state_id = gallery_material_slot(material_base, role_index, direction);
+            if !role_faces[role_index][direction as usize]
+                .as_ref()
+                .expect("face material")
+                .tinted
+            {
+                quad.tint = 0;
+            }
+            retargeted = true;
+            break;
+        }
+        assert!(
+            retargeted,
+            "registry demo emitted state {} outside its owning demo table",
+            quad.state_id
+        );
+    }
+    Some(scene)
+}
+
+fn upload_gallery_demo_scene(renderer: &mut GpuRenderer, camera: [f32; 3]) -> bool {
+    let Some(scene) = upload_jar_vanilla_demo_scene(renderer, camera) else {
+        renderer
+            .upload_scene(&build_demo_scene(camera))
+            .expect("demo scene upload");
+        return false;
+    };
+    renderer.upload_scene(&scene).expect("demo scene upload");
+    true
+}
+
 // ---------------------------------------------------------------------------
 // gallery_02 — Vanilla world at noon vs midnight
 // ---------------------------------------------------------------------------
@@ -1111,16 +1399,25 @@ fn gallery_02_vanilla_day_vs_night_world() {
         pitch_deg: -16.0,
         ..Camera::default()
     };
-    renderer
-        .upload_scene(&build_demo_scene(camera.position))
-        .expect("demo scene upload");
+    let jar_terrain = upload_gallery_demo_scene(&mut renderer, camera.position);
     renderer.upload_world_env_assets(&VanillaWorldAssets::fallback());
 
     renderer.set_visual_style(VisualStylePreset::Vanilla);
+    renderer.set_world_is_flat(true);
     let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
     let fades = ChunkFadeTracker::new();
     let render = |renderer: &mut GpuRenderer, ticks: u64, sun_dir: [f32; 3]| {
-        renderer.set_world_env_frame(0, 0.0, 0.0, 0, CameraFluid::None, false, 0, sun_dir, 0.0);
+        renderer.set_world_env_frame(
+            FLAT_WORLD_DIMENSION_KIND,
+            0.0,
+            0.0,
+            0,
+            CameraFluid::None,
+            false,
+            0,
+            sun_dir,
+            0.0,
+        );
         renderer
             .capture_frame_view(w, h, &camera, &atmosphere, &fades, ticks, &[], 0.0)
             .expect("world captured frame")
@@ -1140,6 +1437,26 @@ fn gallery_02_vanilla_day_vs_night_world() {
             count_matching(frame, |px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 > (w * h) as usize / 4,
             "{name} world frame is nearly black"
+        );
+    }
+
+    if jar_terrain {
+        // The procedural palette is one colour per face. Real 16×16 atlas art
+        // keeps high-frequency texel detail even after lighting and the fixed
+        // offscreen pipeline, so the foreground-third colour census separates
+        // "the JAR atlas reached the terrain shader" from a flat debug quad
+        // without pinning any vanilla texture byte values.
+        let bottom = &day[(w as usize * (h as usize * 2 / 3)) * 4..];
+        let distinct = bottom
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| [px[0], px[1], px[2]])
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(
+            distinct > 300,
+            "JAR-backed terrain still looks like flat palette fills: {distinct} distinct RGB values"
         );
     }
 
@@ -1168,6 +1485,31 @@ fn gallery_02_vanilla_day_vs_night_world() {
         top_lum / n as f64 > 90.0,
         "noon sky is not bright daylight: lum={}",
         top_lum / n as f64
+    );
+
+    // The fixed pose puts rows 24..32 of the centre column just across the
+    // horizon. Vanilla superflat keeps the lower hemisphere in the sky/fog
+    // gradient there; the Overworld sea-level horizon defect instead draws
+    // the black void disc across those exact pixels. Keep this resolution-
+    // local because the camera, terrain and output size are all pinned.
+    let mut lower_horizon_blue = 0usize;
+    for y in 24usize..32 {
+        for x in (w as usize / 2 - 4)..(w as usize / 2 + 5) {
+            let base = (y * w as usize + x) * 4;
+            let px = [
+                day[base],
+                day[base + 1],
+                day[base + 2],
+                day[base + 3],
+            ];
+            if px[2] > px[0].saturating_add(15) && luma8(px) > 80.0 {
+                lower_horizon_blue += 1;
+            }
+        }
+    }
+    assert!(
+        lower_horizon_blue > 30,
+        "superflat lower horizon is not sky/fog blue (void disc regression): {lower_horizon_blue}"
     );
 
     // Midnight: the whole frame must be far darker than noon, with a dim
@@ -2194,7 +2536,7 @@ fn gallery_05_vanilla_client_jar_textured_sky_frame() {
     // `environment/sun.png` texels, magnified across the screen.
     let (w, h) = (160u32, 90u32);
     let camera = Camera {
-        position: [8.0, 15.0, 26.0],
+        position: [8.0, 200.0, 26.0],
         yaw_deg: 0.0,
         pitch_deg: 75.0,
         ..Camera::default()

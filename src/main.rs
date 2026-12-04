@@ -485,11 +485,13 @@ fn mob_apply_fall_landing(
 }
 
 fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
+    let dim = m.dim;
+    let min_y = dim.min_y();
     // A mob in water or lava has its vertical motion owned by `LivingEntity.travel`
     // (`mob_fluid_travel_tick`), so the surface snap must not teleport it to the bed.
-    if mob_has_support(m.etype, mp.0, mp.1, mp.2)
-        || mob_in_water(m.etype, mp.0, mp.1, mp.2)
-        || mob_in_lava(m.etype, mp.0, mp.1, mp.2)
+    if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
     {
         mob_reset_fall_distance(m.eid);
         return None;
@@ -497,7 +499,7 @@ fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32,
     // snap to ground surface; while buried only allow snaps within step height
     // so a fully enclosed mob cannot teleport out through solid blocks
     let (land_x, land_z) = (mp.0.floor() as i32, mp.2.floor() as i32);
-    let mut sy = surface_y(land_x, land_z);
+    let mut sy = world_surface_dim(dim, land_x, land_z) as f64 + 1.0;
     // WORLD_SURFACE is a column-wide heightmap: in a roofed farm it names the
     // roof, not the platform under the mob. Never use it to snap a mob upward
     // through the building; when it is above the mob, scan the live column for
@@ -505,8 +507,8 @@ fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32,
     if sy > mp.1 + 1.2 {
         let mut by = mp.1.floor() as i32 - 1;
         let mut found_support = false;
-        while by >= MIN_Y {
-            if !mob_passable(block_at(land_x, by, land_z)) {
+        while by >= min_y {
+            if !mob_passable(block_at_dim(dim, land_x, by, land_z)) {
                 sy = by as f64 + 1.0;
                 found_support = true;
                 break;
@@ -518,8 +520,8 @@ fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32,
         }
     }
     let mut landed_in_water = false;
-    while sy > MIN_Y as f64 {
-        let below = block_at(land_x, sy as i32 - 1, land_z);
+    while sy > min_y as f64 {
+        let below = block_at_dim(dim, land_x, sy as i32 - 1, land_z);
         if !fluid_blocks_motion(below)
             && entity_fluid_state_of(below).is_some_and(|fs| fs.kind == EntityFluidKind::Water)
         {
@@ -529,27 +531,27 @@ fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32,
             break;
         }
     }
-    if (4286..=4293).contains(&block_at(land_x, sy as i32 - 1, land_z)) {
+    if (4286..=4293).contains(&block_at_dim(dim, land_x, sy as i32 - 1, land_z)) {
         sy -= 1.0 / 16.0;
     }
-    if !mob_cell_solid(mp.0, mp.1, mp.2) || sy - mp.1 <= 1.2 {
+    if !mob_cell_solid_dim(dim, mp.0, mp.1, mp.2) || sy - mp.1 <= 1.2 {
         // refuse snaps that phase through solid blocks (e.g. sealed under a cap)
         let (fx, fz) = (land_x, land_z);
         let mut yy = mp.1.floor() as i32 + 1;
         while yy < sy.floor() as i32 {
-            if !mob_passable(block_at(fx, yy, fz)) {
+            if !mob_passable(block_at_dim(dim, fx, yy, fz)) {
                 return None;
             }
             yy += 1;
         }
-        landed_in_water |= mob_in_water(m.etype, mp.0, sy, mp.2);
+        landed_in_water |= mob_in_water_dim(dim, m.etype, mp.0, sy, mp.2);
         let mut reset_in_path = landed_in_water;
         if !reset_in_path {
             let scan_top = mp.1.floor() as i32;
-            let scan_bottom = (sy.floor() as i32).max(MIN_Y);
+            let scan_bottom = (sy.floor() as i32).max(min_y);
             let mut yy = scan_bottom;
             while yy <= scan_top {
-                if mob_block_resets_fall_distance(block_at(fx, yy, fz)) {
+                if mob_block_resets_fall_distance(block_at_dim(dim, fx, yy, fz)) {
                     reset_in_path = true;
                     break;
                 }
@@ -562,7 +564,7 @@ fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32,
             (mp.1 - sy) as f32,
         ));
         let descent = (mp.1 - sy) as f32;
-        mob_apply_fall_landing(m, DimId::Overworld, mp.0, sy, mp.2, descent, resets_fall);
+        mob_apply_fall_landing(m, m.dim, mp.0, sy, mp.2, descent, resets_fall);
         mp.1 = sy;
         return landing;
     }
@@ -1627,34 +1629,7 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
             }
         }
         for m in hit {
-            // `Entity.thunderHit` per-type hooks: `Creeper.thunderHit` sets
-            // `DATA_IS_POWERED`; `MushroomCow.thunderHit` toggles the variant
-            // (with the same-bolt uuid guard).
-            if m.etype == 23 {
-                creeper_set_powered(m.eid);
-                broadcast_mob_meta(m.eid, 17, MetaValue::Boolean(true));
-            } else if m.etype == 70 && mooshroom_thunder_hit(m.eid, eid) {
-                let variant = if is_mooshroom_brown(m.eid) {
-                    "brown"
-                } else {
-                    "red"
-                };
-                broadcast_mob_meta(m.eid, 17, MetaValue::String(variant.to_owned()));
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                play_world_sound(
-                    dim,
-                    "entity.mooshroom.convert",
-                    SOUND_SOURCE_NEUTRAL,
-                    mx,
-                    my,
-                    mz,
-                    2.0,
-                    1.0,
-                );
-            }
-            *m.hp.lock().unwrap_or_else(|e| e.into_inner()) -= 5.0;
-            *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(160) as i32;
-            broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+            thunder_hit_apply(&m, dim, eid);
         }
     }
     for c in client_snapshot() {
@@ -1682,6 +1657,250 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     ) {
         spawn_skeleton_trap(dim, bx, by, bz);
     }
+}
+
+/// One struck mob's `Entity.thunderHit` outcome, dispatched through
+/// `vanilla_thunder_hit_action`: creeper charge, mooshroom variant toggle,
+/// pig/villager conversion and the turtle's `Float.MAX_VALUE` bolt replace the
+/// old creeper/mooshroom-only inline pair. `bolt_eid` feeds the mooshroom
+/// same-bolt uuid guard.
+fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
+    let kind = entity_spec_by_id(mob.etype)
+        .map(|spec| spec.name)
+        .unwrap_or("");
+    match vanilla_thunder_hit_action(kind, DIFFICULTY.load(Ordering::Relaxed) == 0) {
+        ThunderHitAction::NoEffect => {}
+        ThunderHitAction::BaseLightning => lightning_strike_damage(mob, 5.0, true),
+        ThunderHitAction::BaseLightningThenPowerCreeper => {
+            lightning_strike_damage(mob, 5.0, true);
+            creeper_set_powered(mob.eid);
+            broadcast_mob_meta(mob.eid, 17, MetaValue::Boolean(true));
+        }
+        ThunderHitAction::ToggleMooshroomVariant => {
+            if mooshroom_thunder_hit(mob.eid, bolt_eid) {
+                let variant = if is_mooshroom_brown(mob.eid) {
+                    "brown"
+                } else {
+                    "red"
+                };
+                broadcast_mob_meta(mob.eid, 17, MetaValue::String(variant.to_owned()));
+                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                play_world_sound(
+                    dim,
+                    "entity.mooshroom.convert",
+                    SOUND_SOURCE_NEUTRAL,
+                    mx,
+                    my,
+                    mz,
+                    2.0,
+                    1.0,
+                );
+            }
+        }
+        ThunderHitAction::LightningDamage(amount) => lightning_strike_damage(mob, amount, false),
+        ThunderHitAction::Convert(conversion) => {
+            if !thunder_hit_convert(mob, conversion) {
+                lightning_strike_damage(mob, 5.0, true);
+            }
+        }
+    }
+}
+
+/// `Entity.thunderHit`'s inherited damage: the bolt's amount goes through the
+/// `lightning_bolt` damage type so death loot keeps the `is_lightning`
+/// condition (`entities/turtle`'s bowl pool), the base path then lights the
+/// mob for 8 s, and a lethal hit dies through the normal environmental lane
+/// (`mob_env_die`: drops but no XP unless a player recently hurt it).
+fn lightning_strike_damage(mob: &Mob, amount: f32, ignite: bool) {
+    record_mob_loot_damage_source(mob.eid, &DamageSource::new("lightning_bolt"));
+    let hp = {
+        let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        *hp = (*hp - amount).max(0.0);
+        *hp
+    };
+    *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    *mob.last_hurt_tick
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(TICK_IDX.load(Ordering::Relaxed));
+    broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
+    if ignite {
+        *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(160) as i32;
+    }
+    if hp <= 0.0 {
+        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        mob_env_die(
+            mob.eid,
+            mob.etype,
+            x,
+            y,
+            z,
+            *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0,
+        );
+    }
+}
+
+/// The `/data`-visible entity fields a `thunderHit` conversion copies onto the
+/// newborn's id (`NoAI`, `CustomName`, `CustomNameVisible`,
+/// `PersistenceRequired`). Health, items and motion stay behind with the
+/// discarded entity, matching `Mob.convertTo`.
+fn thunder_hit_copy_extras(source: Option<&ExecTag>, new_eid: i32) {
+    let Some(source @ ExecTag::Compound(_)) = source else {
+        return;
+    };
+    const COPIED: [&str; 4] = [
+        "NoAI",
+        "CustomName",
+        "CustomNameVisible",
+        "PersistenceRequired",
+    ];
+    let mut root = ExecTag::Compound(std::collections::BTreeMap::new());
+    let ExecTag::Compound(new_fields) = &mut root else {
+        return;
+    };
+    for key in COPIED {
+        if let Some(value) = source.get(key) {
+            new_fields.insert(crate::nbt::NbtString::text(key), value.clone());
+        }
+    }
+    if new_fields.is_empty() {
+        return;
+    }
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(format!("e:{new_eid}"), root);
+}
+
+/// `Pig.thunderHit`/`Villager.thunderHit`'s conversion half: swap the struck
+/// mob for the conversion target, then replay `ThunderHitCopyRules` — position
+/// and rotation ride through `convert_live_mob`, while `NoAi`, the custom name
+/// (+visible flag), baby age (pig only) and `PersistenceRequired` move to the
+/// new entity id, the villager's brain POIs release inside the strike, and the
+/// pig's zombified form gets its golden sword. Returns `false` when the
+/// conversion cannot run so the caller falls back to base lightning damage.
+fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
+    let rules = conversion.copy_rules();
+    let old_eid = mob.eid;
+    // Snapshot every copy-rule input before the swap: the struck mob's per-eid
+    // registries stay keyed on the old id until the dead-eid prune.
+    let age = if rules.baby {
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&old_eid)
+            .copied()
+    } else {
+        None
+    };
+    let custom_name = if rules.custom_name {
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&old_eid)
+            .cloned()
+    } else {
+        None
+    };
+    let extras = data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("e:{old_eid}"))
+        .cloned();
+    let persistent = rules.persistence_required
+        && mob_persistence_flags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&old_eid)
+            .is_some_and(|flags| flags.persistence_required);
+    let drop_pos = {
+        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        (x, y, z)
+    };
+    let Some(target_etype) = name_to_etype(conversion.target_entity()) else {
+        return false;
+    };
+    // Vanilla discards the struck entity: a tether anchored on it drops its
+    // lead at the conversion point rather than following the newborn.
+    detach_tethers_involving(old_eid, Some(drop_pos));
+    let Some(new_mob) = convert_live_mob(mob, mob.dim, target_etype) else {
+        return false;
+    };
+    let new_eid = new_mob.eid;
+    if let Some(age) = age {
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(new_eid, age);
+    }
+    if let Some(name) = custom_name {
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(new_eid, name.clone());
+        broadcast_mob_custom_name(new_eid, &name);
+    }
+    if rules.no_ai || rules.custom_name_visible || rules.persistence_required {
+        thunder_hit_copy_extras(extras.as_ref(), new_eid);
+    }
+    if persistent {
+        update_mob_persistence_flags(new_eid, |flags| {
+            flags.persistence_required = true;
+        });
+    }
+    if conversion.releases_villager_pois() {
+        // `Villager.thunderHit` releases the brain's POI claims inside the
+        // strike; the villager tick's dead-eid sweep would release them a tick
+        // later, but the vanilla order runs here.
+        let mut villagers = village_lock(live_villagers());
+        if let Some(mut villager) = villagers.remove(&old_eid) {
+            let mut pois = village_lock(live_pois());
+            for registry in pois.values_mut() {
+                villager.release_pois(registry);
+            }
+        }
+    }
+    // `Villager.thunderHit` finalizes the witch with `MobSpawnType.CONVERSION`;
+    // the spawn path's lazy equipment/variant build covers the observable half.
+    // `adds_with_passengers` has no counterpart — a villager holds no seats.
+    if let Some(item_name) = conversion.mainhand_item() {
+        if let Some(item) = name_to_item(item_name) {
+            let spec_name = entity_spec_by_id(new_mob.etype)
+                .map(|spec| spec.name)
+                .unwrap_or("");
+            let packet = {
+                let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+                let eq = equipment.entry(new_eid).or_insert_with(|| {
+                    default_mob_equipment(
+                        spec_name,
+                        DIFFICULTY.load(Ordering::Relaxed),
+                        world_rng::next_u64(),
+                    )
+                });
+                eq.set(EquipmentSlot::MainHand, (item, 1, Vec::new()));
+                encode_set_equipment(new_eid, eq)
+            };
+            broadcast_seen(new_eid, move |_c| (0x5b, packet.clone()));
+        }
+    }
+    // The discarded entity's per-eid rows die with it; the live state already
+    // moved onto `new_eid` above.
+    live_mob_ages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&old_eid);
+    mob_custom_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&old_eid);
+    mob_persistence_flags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&old_eid);
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&format!("e:{old_eid}"));
+    true
 }
 
 /// The `SKELETON_TRAP` horse group: vanilla spawns four skeleton horses with a
@@ -2968,6 +3187,19 @@ fn live_natural_spawn_in_pack(
         finalize_natural_spawn_baby(&mob, pack_index);
         register_live_mob_for_despawn(&mut current, mob);
         true
+    })
+}
+
+fn etype_is(etype: i64, name: &str) -> bool {
+    entity_spec_by_id(etype).is_some_and(|spec| {
+        spec.name.strip_prefix("minecraft:").unwrap_or(spec.name) == name
+    })
+}
+
+fn etype_any(etype: i64, names: &[&str]) -> bool {
+    entity_spec_by_id(etype).is_some_and(|spec| {
+        let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
+        names.contains(&short)
     })
 }
 
@@ -4561,7 +4793,7 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
-    if mob.etype == 21 {
+    if etype_is(mob.etype, "command_block_minecart") {
         remove_command_minecart(eid);
     }
     mob_custom_names()
@@ -4576,33 +4808,36 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
         let (x, y, z, ..) = *pos;
         (x, y, z)
     });
-    if mob.dim == DimId::End && mob.etype == 30 {
+    if mob.dim == DimId::End && etype_is(mob.etype, "end_crystal") {
         end_dragon_fight_crystal_destroyed(x, y, z);
     }
     detach_tethers_involving(eid, Some((x, y, z)));
     Some((mob, state))
 }
 
-fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) {
+/// `Mob.convertTo`/`discard`+`addFreshEntity`: the struck mob is replaced in
+/// place by a fresh entity of `etype` — same position tuple (position and
+/// rotation), same dimension, default health — and the old id's destroy packet
+/// goes out. Returns the newborn so conversion callers can replay the copied
+/// entity state (`ThunderHitCopyRules`) under the new id.
+fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
     let pos = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(slot) = mobs.iter_mut().find(|entry| entry.eid == mob.eid) else {
-        return;
-    };
+    let slot = mobs.iter_mut().find(|entry| entry.eid == mob.eid)?;
     if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
-        return;
+        return None;
     }
-    let Some(spec) = entity_spec_by_id(etype) else {
-        return;
-    };
+    let spec = entity_spec_by_id(etype)?;
     let hp = default_mob_hp(spec.name);
-    *slot = new_live_mob(etype, dim, pos, hp, None);
+    let fresh = new_live_mob(etype, dim, pos, hp, None);
+    *slot = fresh.clone();
     live_mob_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&mob.eid);
     drop(mobs);
     broadcast_seen_destroy(mob.eid);
+    Some(fresh)
 }
 
 // ---------- entity tethers (vanilla lead / generic chain tether) ----------
@@ -4910,7 +5145,7 @@ fn tether_move(eid: i32, delta: [f64; 3]) {
     }
     let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = delta;
-    let grounded = mob.dim == DimId::Overworld && mob_has_support(mob.etype, x, y, z);
+    let grounded = mob_has_support_dim(mob.dim, mob.etype, x, y, z);
     broadcast_seen(eid, move |_c| {
         (0x70, entity_teleport(eid, x, y, z, yaw, pitch, grounded))
     });
@@ -4925,7 +5160,7 @@ fn tether_set_pos(eid: i32, x: f64, y: f64, z: f64) {
     let Some(mob) = mob else { return };
     let (.., yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, yaw, pitch);
-    let grounded = mob.dim == DimId::Overworld && mob_has_support(mob.etype, x, y, z);
+    let grounded = mob_has_support_dim(mob.dim, mob.etype, x, y, z);
     broadcast_seen(eid, move |_c| {
         (0x70, entity_teleport(eid, x, y, z, yaw, pitch, grounded))
     });
@@ -5045,7 +5280,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|mob| mob.eid == target && matches!(mob.etype, 15 | 78 | 122))
+        .find(|mob| mob.eid == target && etype_any(mob.etype, &["cat", "piglin", "wolf"]))
         .cloned();
     let Some(mob) = mob else { return false };
     let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -5102,7 +5337,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
     }
     if let Some((sitting, tamed)) = pet_update {
-        if mob.etype == 15 {
+        if etype_is(mob.etype, "cat") {
             let mut cats = sitting_cats().lock().unwrap_or_else(|e| e.into_inner());
             if sitting {
                 cats.insert(target);
@@ -5539,7 +5774,7 @@ fn live_mob_move(
             live_mob_block_boxes(dim, reg, sweep.min(), sweep.max())
         })
     };
-    let flying = matches!(mob.etype, 6 | 8 | 31 | 45 | 119);
+    let flying = etype_any(mob.etype, &["bat", "blaze", "ender_dragon", "ghast", "wither"]);
     if !flying && !in_fluid {
         let mut jumped = false;
         if let Some(next_y) = waypoint_y.filter(|_| result.jump) {
@@ -5570,22 +5805,21 @@ fn live_mob_move(
                 }
             }
         }
-        if !jumped && dim == DimId::Overworld {
+        if !jumped {
             if dx != 0.0 || dz != 0.0 {
                 mob_collide_move(mob, &mut pos, dx, dz);
-            } else if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
-                drop(pos);
-                let landed = landing::cow_land(mob, landing_pos, fall);
-                pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                if landed {
-                    pos.1 += 1.0 / 16.0;
+            } else if dim == DimId::Overworld {
+                if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
+                    drop(pos);
+                    let landed = landing::cow_land(mob, landing_pos, fall);
+                    pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    if landed {
+                        pos.1 += 1.0 / 16.0;
+                    }
                 }
+            } else {
+                mob_snap_y_dim(dim, mob, &mut pos);
             }
-        } else if !jumped {
-            let step = collides([pos.0, pos.1, pos.2], [dx, -0.25, dz], 0.6);
-            pos.0 += step.delta[0];
-            pos.1 += step.delta[1];
-            pos.2 += step.delta[2];
         }
     }
     if let Some(yaw) = result.look_yaw {
@@ -5597,12 +5831,7 @@ fn live_mob_move(
     let (x, y, z, yaw, pitch) = *pos;
     drop(pos);
     if old != (x, y, z, yaw, pitch) {
-        let grounded = !flying
-            && if dim == DimId::Overworld {
-                mob_has_support(mob.etype, x, y, z)
-            } else {
-                collides([x, y, z], [0.0, -1e-4, 0.0], 0.0).vertical_collision_below
-            };
+        let grounded = !flying && mob_has_support_dim(dim, mob.etype, x, y, z);
         broadcast_seen(mob.eid, |_| {
             (
                 0x70,
@@ -6359,7 +6588,7 @@ fn apply_live_mob_effects(
                 power,
             } => {
                 // The behavior aims from feet to feet. Shift the shot to body height on both ends.
-                origin[1] += if mob.etype == 31 { 2.0 } else { 1.0 };
+                origin[1] += if etype_is(mob.etype, "ender_dragon") { 2.0 } else { 1.0 };
                 let speed = match kind {
                     MobProjectileKind::WitchSplash(_) => 0.75,
                     MobProjectileKind::ShulkerBullet { .. } => 0.15,
@@ -6418,7 +6647,7 @@ fn apply_live_mob_effects(
                 broadcast_seen(mob.eid, |_| {
                     (
                         0x70,
-                        entity_teleport(mob.eid, x, y, z, yaw, pitch, mob.etype == 33),
+                        entity_teleport(mob.eid, x, y, z, yaw, pitch, etype_is(mob.etype, "enderman")),
                     )
                 });
             }
@@ -6782,9 +7011,10 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
             .map(|a| [a.x, a.y, a.z])
             .unwrap_or([prev[0] + prev[3], prev[1] + prev[4], prev[2] + prev[5]]);
         let cell = at.map(|coord| coord.floor() as i32);
-        if is_target_name(reg.name_of(block_at(cell[0], cell[1], cell[2]))) {
+        let dim = entity_dim_of(eid);
+        if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
             w1_live_target_projectile_hit(
-                DimId::Overworld,
+                dim,
                 RsPos(cell[0], cell[1], cell[2]),
                 at,
                 w1_dominant_axis([prev[3], prev[4], prev[5]]),
@@ -6802,14 +7032,15 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     if gamerule_live_value("projectilesCanBreakBlocks") != 0 {
         for a in after.iter().filter(|a| !a.stuck) {
             let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
+            let dim = entity_dim_of(a.eid);
             if matches!(
-                reg.name_of(block_at(cell[0], cell[1], cell[2])),
+                reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2])),
                 "minecraft:chorus_flower"
                     | "minecraft:pointed_dripstone"
                     | "minecraft:decorated_pot"
             ) {
-                set_block_dim(DimId::Overworld, cell[0], cell[1], cell[2], 0);
-                note_block_update_dim(DimId::Overworld, cell[0], cell[1], cell[2], 0);
+                set_block_dim(dim, cell[0], cell[1], cell[2], 0);
+                note_block_update_dim(dim, cell[0], cell[1], cell[2], 0);
             }
         }
     }
@@ -6964,7 +7195,7 @@ fn w1_vehicle_tick() {
                 new_yaw = yaw2 as f32;
                 let status = if env.on_water {
                     WmBoatStatus::InWater
-                } else if mob_has_support(mob.etype, pos[0], pos[1], pos[2]) {
+                } else if mob_has_support_dim(dim, mob.etype, pos[0], pos[1], pos[2]) {
                     WmBoatStatus::OnLand
                 } else {
                     WmBoatStatus::InAir
@@ -7093,7 +7324,7 @@ fn w1_vehicle_tick() {
                 } else {
                     (0.0, 0.0)
                 };
-                let grounded = mob_has_support(mob.etype, pos[0], pos[1], pos[2]);
+                let grounded = mob_has_support_dim(dim, mob.etype, pos[0], pos[1], pos[2]);
                 state.vel[0] = sx;
                 state.vel[2] = sz;
                 if input.jump
@@ -7275,7 +7506,7 @@ fn w1_hostile_mob_tick(
         W1LiveMobAi::Evoker(evoker) => {
             let sheep: Vec<(i32, [f64; 3])> = mobs_snap
                 .iter()
-                .filter(|sheep| sheep.etype == 87 && sheep.dim == dim)
+                .filter(|sheep| etype_is(sheep.etype, "sheep") && sheep.dim == dim)
                 .filter(|sheep| {
                     w1_wool_colors()
                         .lock()
@@ -7727,31 +7958,33 @@ fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
             vel: Mutex::new(fields.vel),
         });
     }
-    let candidates: Vec<_> = drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|item| {
-            Some(DroppedItemCandidate {
-                item_eid: item.eid,
-                item_id: i32::try_from(item.item).ok()?,
-                dim: DimId::Overworld,
-                x: item.x,
-                y: item.y,
-                z: item.z,
+    let candidates: Vec<_> = {
+        let world_drops = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        world_drops
+            .iter()
+            .filter_map(|item| {
+                Some(DroppedItemCandidate {
+                    item_eid: item.eid,
+                    item_id: i32::try_from(item.item).ok()?,
+                    dim: drop_dim_in(&dims, item.eid),
+                    x: item.x,
+                    y: item.y,
+                    z: item.z,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
     let outcome = mob_fire_and_persistence_tick_step(
         &mut tick_mobs,
         &candidates,
         TICK_IDX.load(Ordering::Relaxed),
         |mob| {
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-            mob_in_water(mob.etype, x, y, z)
+            mob_in_water_dim(mob.dim, mob.etype, x, y, z)
                 || (mob.dim == DimId::Overworld
                     && RAINING.load(Ordering::Relaxed) != 0
-                    && y.floor() as i32 + 1 >= height_at(x.floor() as i32, z.floor() as i32))
+                    && y.floor() as i32 + 1 >= height_at_dim(mob.dim, x.floor() as i32, z.floor() as i32))
         },
     );
     for eid in outcome.fire_damaged {
@@ -8263,7 +8496,7 @@ fn commit_live_mob_dimension(
         // pass did.
         let crystals = &mut stage.crystals;
         crystals.clear();
-        crystals.extend(stage.mobs.iter().filter(|mob| mob.etype == 30).map(|mob| {
+        crystals.extend(stage.mobs.iter().filter(|mob| etype_is(mob.etype, "end_crystal")).map(|mob| {
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
             DragonCrystal {
                 entity: mob.eid,
@@ -8349,7 +8582,7 @@ fn commit_live_mob_dimension(
         // pet's dimension; a sitting pet never moves. Mirrors the
         // behavior-effect teleport below — a mob that teleported is done for
         // the tick.
-        if matches!(m.etype, 15 | 122) {
+        if etype_any(m.etype, &["cat", "wolf"]) {
             let pet_state = live_mob_states()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8409,11 +8642,11 @@ fn commit_live_mob_dimension(
             *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         }
         // GP-1 hands vertical travel in fluids to LivingEntity.travel.
-        if dim == DimId::Overworld && (in_water || in_lava) {
-            if let Some(travel) = mob_fluid_travel_tick(m, &mut mp) {
+        if in_water || in_lava {
+            if let Some(travel) = mob_fluid_travel_tick_dim(dim, m, &mut mp) {
                 if travel.moved != [0.0; 3] {
                     let (x, y, z, yaw, pitch) = *mp;
-                    let grounded = mob_has_support(m.etype, x, y, z);
+                    let grounded = mob_has_support_dim(dim, m.etype, x, y, z);
                     broadcast_seen(m.eid, |_| {
                         (0x70, entity_teleport(m.eid, x, y, z, yaw, pitch, grounded))
                     });
@@ -8422,22 +8655,15 @@ fn commit_live_mob_dimension(
         } else {
             m.vel.lock().unwrap_or_else(|e| e.into_inner()).fill(0.0);
         }
-        let submerged = dim == DimId::Overworld
-            && mob_env.submerged_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
-                mob_drowning_submerged(m.etype, mp.0, mp.1, mp.2)
-            });
+        let submerged = mob_env.submerged_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
+            mob_drowning_submerged_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        });
         let mut damage = 0.0;
         if tick.is_multiple_of(server_ticks(10)) {
-            if m.etype != 31
-                && if dim == DimId::Overworld {
-                    mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
-                        mob_cell_solid(mp.0, mp.1 + 1.0, mp.2)
-                    })
-                } else {
-                    reg.blocks_motion(mob_env.above_or(plans.epoch_fresh(), || {
-                        block_at_cached_dim(dim, bx, by + 1, bz)
-                    }))
-                }
+            if !etype_is(m.etype, "ender_dragon")
+                && mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
+                    mob_cell_solid_dim(dim, mp.0, mp.1 + 1.0, mp.2)
+                })
             {
                 damage += 1.0;
             }
@@ -8445,7 +8671,7 @@ fn commit_live_mob_dimension(
                 damage += 4.0;
             }
         }
-        if !matches!(m.etype, 124 | 91) {
+        if !etype_any(m.etype, &["zombie", "skeleton"]) {
             let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
             if !submerged {
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;
@@ -8463,14 +8689,15 @@ fn commit_live_mob_dimension(
             // Skeletons and phantoms share the family predicates; zombies use
             // the same rule written inline (they have no dedicated helper).
             let sky_visible = mob_env.sky_visible_or(plans.epoch_fresh(), by, || {
-                by + 1 >= height_at(bx, bz) && block_at_cached(bx, by + 2, bz) == 0
+                by + 1 >= height_at_dim(dim, bx, bz) && block_at_cached_dim(dim, bx, by + 2, bz) == 0
             });
             let sky_light = if in_water || raining { 0.0 } else { 1.0 };
-            let mut sun_burn = match m.etype {
-                91 => skeleton_burns_in_sun(day, sky_visible, sky_light, false),
-                76 => phantom_burns_in_sun(day, sky_visible, sky_light),
-                124 => day && sky_visible && sky_light > 0.5,
-                _ => false,
+            let mut sun_burn = if etype_is(m.etype, "skeleton") {
+                skeleton_burns_in_sun(day, sky_visible, sky_light, false)
+            } else if etype_is(m.etype, "phantom") {
+                phantom_burns_in_sun(day, sky_visible, sky_light)
+            } else {
+                etype_is(m.etype, "zombie") && day && sky_visible && sky_light > 0.5
             };
             // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
             // vanilla's "sky visible" verdict is not enough — the sun ray the
@@ -8507,7 +8734,7 @@ fn commit_live_mob_dimension(
                 damage += 1.0;
             }
         }
-        if m.etype == 8 && in_water && tick.is_multiple_of(server_ticks(20)) {
+        if etype_is(m.etype, "blaze") && in_water && tick.is_multiple_of(server_ticks(20)) {
             damage += blaze_hazard_damage(BlazeHazard::Water);
         }
         // Powder snow freeze damage for mobs; the vanilla
@@ -8515,7 +8742,7 @@ fn commit_live_mob_dimension(
         // wither) is exempt.
         if tick.is_multiple_of(server_ticks(40))
             && gr_freeze_damage()
-            && !matches!(m.etype, 81 | 96 | 102 | 119)
+            && !etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"])
             && reg.name_of(feet_state) == "minecraft:powder_snow"
         {
             damage += 1.0;
@@ -8586,7 +8813,7 @@ fn commit_live_mob_dimension(
         // threshold every mob runs full — identical to before.
         if !(provoked
             || target.is_some()
-            || matches!(m.etype, 31 | 119)
+            || etype_any(m.etype, &["ender_dragon", "wither"])
             || nearest.is_some_and(|p| distance(&p) <= 48.0 * 48.0))
             && !live_should_tick_crowd_mob_ai(
                 i64::from(m.eid),
@@ -8600,9 +8827,12 @@ fn commit_live_mob_dimension(
             continue;
         }
 
-        if matches!(
+        if etype_any(
             m.etype,
-            8 | 15 | 31 | 33 | 45 | 51 | 67 | 78 | 88 | 93 | 116 | 118 | 119 | 122
+            &[
+                "blaze", "cat", "ender_dragon", "enderman", "ghast", "hoglin", "magma_cube",
+                "piglin", "shulker", "slime", "warden", "witch", "wither", "wolf",
+            ],
         ) {
             let hp = *m.hp.lock().unwrap_or_else(|e| e.into_inner());
             let effects = live_mob_behavior_step(
@@ -8616,7 +8846,7 @@ fn commit_live_mob_dimension(
                     in_water,
                     in_rain: raining
                         && by + 1
-                            >= mob_env.sky_height_or(plans.epoch_fresh(), || height_at(bx, bz)),
+                            >= mob_env.sky_height_or(plans.epoch_fresh(), || height_at_dim(dim, bx, bz)),
                     on_fire: reg.name_of(feet_state) == "minecraft:fire",
                     nearest_target: target.zip(perception).map(|(target, seen)| {
                         MobTargetSnapshot {
@@ -8643,23 +8873,22 @@ fn commit_live_mob_dimension(
         if w1_hostile_ai_owns(m.etype) {
             w1_hostile_mob_tick(m, dim, pos, target, perception, players, mobs_snap);
             // The phantom's Circle/Swoop/Climb evaluator owns its motion.
-            if m.etype == 76 {
+            if etype_is(m.etype, "phantom") {
                 continue;
             }
         }
 
-        if m.etype == 87
-            && dim == DimId::Overworld
+        if etype_is(m.etype, "sheep")
             && sheared()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&m.eid)
-            && mob_env.below_or(plans.epoch_fresh(), || block_at(bx, by - 1, bz))
+            && mob_env.below_or(plans.epoch_fresh(), || block_at_dim(dim, bx, by - 1, bz))
                 == name_to_state("grass_block").unwrap_or(u32::MAX)
             && ((m.eid as u64).wrapping_mul(1103515245) ^ tick)
                 .is_multiple_of(MOB_SPAWN_CHANCE_DENOMINATOR)
         {
-            set_block(bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
+            set_block_dim(dim, bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
             sheared()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8667,7 +8896,7 @@ fn commit_live_mob_dimension(
             // `Sheep.setSheared(false)` regrows the wool: the `0x10` bit of
             // `DATA_WOOL_ID` (index 17) clears for every tracker.
             broadcast_sheep_wool(m.eid);
-            note_block_update(bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
+            note_block_update_dim(dim, bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
         }
 
         // `AgeableMob.ageUp`: a bred baby ages one tick per tick until it
@@ -8809,7 +9038,7 @@ fn commit_live_mob_dimension(
                 broadcast_entity_spawn_to_dim(dim, eid, packet);
             }
         }
-        if m.etype == 23 {
+        if etype_is(m.etype, "creeper") {
             // Water must not clear an already-active fuse. `Creeper.ignite()`
             // (flint and steel) makes the fuse grow regardless of target —
             // vanilla's `isIgnited` bypasses the SwellGoal entirely.
@@ -8840,7 +9069,7 @@ fn commit_live_mob_dimension(
                 live_mob_breed(m, mate, dim, position, p.position);
             }
         }
-        let sitting = matches!(m.etype, 15 | 122)
+        let sitting = etype_any(m.etype, &["cat", "wolf"])
             && live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get(&m.eid).is_some_and(|state| {
                 matches!(&state.behavior, Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) if pet.sitting)
             });
@@ -8857,9 +9086,9 @@ fn commit_live_mob_dimension(
             in_water || in_lava,
         );
         if let Some(player) = target.filter(|p| result.attack_target == Some(p.client.eid)) {
-            if m.etype == 91 && dim == DimId::Overworld {
+            if etype_is(m.etype, "skeleton") {
                 live_skeleton_shoot(m, pos, player.pos);
-            } else if m.etype != 91
+            } else if !etype_is(m.etype, "skeleton")
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
@@ -10135,7 +10364,7 @@ fn materialize_generated_end_crystals() {
 /// controller's materialize events need.
 fn end_crystal_near(x: f64, y: f64, z: f64) -> bool {
     mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-        if mob.dim != DimId::End || mob.etype != 30 {
+        if mob.dim != DimId::End || !etype_is(mob.etype, "end_crystal") {
             return false;
         }
         let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -10199,7 +10428,7 @@ fn end_dragon_fight_events(
                     continue;
                 }
                 let dragon_alive = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter()
-                    .any(|mob| mob.dim == DimId::End && mob.etype == 31);
+                    .any(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"));
                 if !dragon_alive {
                     insert_live_mob(
                         31,
@@ -10255,8 +10484,8 @@ fn end_dragon_fight_events(
 /// entities cannot — the kill history, the portal state and the crystal count.
 fn end_dragon_fight_mirror_save(fight: &LiveDragonFight) {
     let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-    let dragon = mobs.iter().find(|mob| mob.dim == DimId::End && mob.etype == 31);
-    let crystals = mobs.iter().filter(|mob| mob.dim == DimId::End && mob.etype == 30).count();
+    let dragon = mobs.iter().find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"));
+    let crystals = mobs.iter().filter(|mob| mob.dim == DimId::End && etype_is(mob.etype, "end_crystal")).count();
     let portal_y = live_dragon_portal_y(DimId::End);
     set_end_dragon_fight_save(Some(EndDragonFightSave {
         dragon_killed: fight.kills > 0 && dragon.is_none(),
@@ -10280,7 +10509,7 @@ fn end_dragon_fight_tick() {
                 let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
                 let entity_present = mobs
                     .iter()
-                    .any(|mob| mob.dim == DimId::End && matches!(mob.etype, 30 | 31));
+                    .any(|mob| mob.dim == DimId::End && etype_any(mob.etype, &["end_crystal", "ender_dragon"]));
                 drop(mobs);
                 entity_present
                     || end_dragon_fight_save().is_some()
@@ -10301,7 +10530,7 @@ fn end_dragon_fight_tick() {
         let dragon_pos = {
             let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
             mobs.iter()
-                .find(|mob| mob.dim == DimId::End && mob.etype == 31)
+                .find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"))
                 .map(|mob| {
                     let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                     [x, y, z]
@@ -10317,7 +10546,7 @@ fn end_dragon_fight_tick() {
             let placed: Vec<[i32; 3]> = {
                 let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
                 mobs.iter()
-                    .filter(|mob| mob.dim == DimId::End && mob.etype == 30)
+                    .filter(|mob| mob.dim == DimId::End && etype_is(mob.etype, "end_crystal"))
                     .filter_map(|mob| {
                         let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                         let block = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
@@ -10898,16 +11127,19 @@ fn cart_comparator_signal(slots: &HashMap<i16, Stack>) -> i32 {
         0
     }
 }
-fn cart_in_water(pos: [f64; 3]) -> bool {
-    aabb_in_water(EntityAabb::from_dimensions(
-        pos[0], pos[1], pos[2], 0.98, 0.7,
-    ))
+fn cart_in_water_dim(dim: DimId, pos: [f64; 3]) -> bool {
+    aabb_in_water_dim(
+        dim,
+        EntityAabb::from_dimensions(pos[0], pos[1], pos[2], 0.98, 0.7),
+    )
 }
-struct CartRuntimeWorld;
+struct CartRuntimeWorld {
+    dim: DimId,
+}
 impl crate::minecart::World for CartRuntimeWorld {
     fn rail(&mut self, at: BlockPos) -> Option<crate::minecart::Rail> {
         let reg = crate::block_registry::breg()?;
-        let st = block_at(at.0, at.1, at.2);
+        let st = block_at_dim(self.dim, at.0, at.1, at.2);
         let name = reg.name_of(st);
         let powered = if is_powered_rail_name(name) {
             Some(reg.get_prop(st, "powered").as_deref() == Some("true"))
@@ -10933,11 +11165,11 @@ impl crate::minecart::World for CartRuntimeWorld {
     }
     fn move_cart(&mut self, pos: [f64; 3], delta: [f64; 3]) -> ([f64; 3], bool) {
         let aabb = EntityAabb::from_dimensions(pos[0], pos[1], pos[2], 0.98, 0.7);
-        let res = entity_collide_world(aabb, delta, false, 0.0, &[]);
+        let res = entity_collide_world_dim(self.dim, aabb, delta, false, 0.0, &[]);
         (res.delta, res.vertical_collision_below)
     }
     fn conductor(&mut self, at: BlockPos) -> bool {
-        let st = block_at(at.0, at.1, at.2);
+        let st = block_at_dim(self.dim, at.0, at.1, at.2);
         crate::block_registry::breg().is_some_and(|reg| reg.is_solid_render(st))
     }
 }
@@ -11010,7 +11242,7 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
         let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
         dl.iter()
             .filter(|d| {
-                if dims.get(&d.eid).copied().unwrap_or(DimId::Overworld) != dim {
+                if drop_dim_in(&dims, d.eid) != dim {
                     return false;
                 }
                 let db = d.bounding_box();
@@ -11054,7 +11286,7 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
 }
 
 fn cart_tick() {
-    let carts_snap: Vec<([u8; 16], i32, crate::minecart::State, bool)> = {
+    let carts_snap: Vec<([u8; 16], i32, crate::minecart::State, bool, DimId)> = {
         let region = region_guard();
         let gen = generated_content()
             .lock()
@@ -11073,7 +11305,7 @@ fn cart_tick() {
                     on_ground: c.on_ground(),
                     in_water: false,
                 };
-                Some((uuid, c.eid, state, c.has_loot_table()))
+                Some((uuid, c.eid, state, c.has_loot_table(), c.dim()))
             })
             .collect()
     };
@@ -11084,8 +11316,8 @@ fn cart_tick() {
         let ch = chests().lock().unwrap_or_else(|e| e.into_inner());
         carts_snap
             .iter()
-            .filter(|(_, _, _, loot_pending)| !*loot_pending)
-            .map(|(uuid, _, _, _)| {
+            .filter(|(_, _, _, loot_pending, _)| !*loot_pending)
+            .map(|(uuid, _, _, _, _)| {
                 let sig = ch
                     .get(&ContainerKey::Cart(*uuid))
                     .map(cart_comparator_signal)
@@ -11095,13 +11327,13 @@ fn cart_tick() {
             .collect()
     };
     let mut updates = Vec::new();
-    let mut world_view = CartRuntimeWorld;
-    for (uuid, eid, mut state, loot_pending) in carts_snap {
+    for (uuid, eid, mut state, loot_pending, cart_dim) in carts_snap {
         let old_pos = state.pos;
         let old_vel = state.velocity;
         let old_ground = state.on_ground;
-        state.in_water = cart_in_water(state.pos);
+        state.in_water = cart_in_water_dim(cart_dim, state.pos);
         let signal = signals.get(&uuid).copied().unwrap_or(0);
+        let mut world_view = CartRuntimeWorld { dim: cart_dim };
         state.tick(&mut world_view, loot_pending, signal);
         let is_hopper_cart = {
             let gen = generated_content().lock().unwrap_or_else(|e| e.into_inner());
@@ -11116,7 +11348,7 @@ fn cart_tick() {
             })
         };
         if is_hopper_cart {
-            hopper_minecart_suck(DimId::Overworld, uuid, state.pos);
+            hopper_minecart_suck(cart_dim, uuid, state.pos);
         }
         let pos_changed = state.pos != old_pos || state.on_ground != old_ground;
         let vel_changed = state.velocity != old_vel;
@@ -12068,10 +12300,21 @@ fn mob_passable(st: u32) -> bool {
         | 18594..=18665 | 19100..=19147 | 20374..=20397 | 22318
         | 22800..=22927 | 24748..=24901 | 26572..=26572)
 }
-fn mob_cell_solid(x: f64, y: f64, z: f64) -> bool {
+fn mob_cell_solid_dim(dim: DimId, x: f64, y: f64, z: f64) -> bool {
     // feet cell solid?
     let [cx, cy, cz] = [x, y, z].map(|v| v.floor() as i32);
-    !mob_passable(block_at_cached(cx, cy, cz))
+    !mob_passable(block_at_cached_dim(dim, cx, cy, cz))
+}
+
+fn mob_fluid_travel_tick_dim(
+    dim: DimId,
+    m: &Arc<Mob>,
+    mp: &mut (f64, f64, f64, f32, f32),
+) -> Option<FluidTravelOutcome> {
+    if dim != m.dim {
+        return None;
+    }
+    mob_fluid_travel_tick(m, mp)
 }
 fn ore_state(x: i32, y: i32, z: i32) -> u32 {
     let oh = ((x as i64).wrapping_mul(0x9E3779B1)
@@ -12468,7 +12711,7 @@ fn hidden_filler_with<F: FnMut(i32, i32, i32) -> u32>(
 /// The Overworld column height `host_rock` reads; other dimensions do not use it.
 fn filler_height(dim: DimId, x: i32, z: i32) -> i32 {
     if dim == DimId::Overworld {
-        height_at(x, z)
+        height_at_dim(dim, x, z)
     } else {
         0
     }
@@ -24455,7 +24698,7 @@ fn pre_edit_light_chunk(
         && worldgen::custom_surface_height(dim).is_none())
     .then(|| {
         std::array::from_fn::<_, 256, _>(|i| {
-            height_at(cx * 16 + (i & 15) as i32, cz * 16 + (i >> 4) as i32)
+            height_at_dim(dim, cx * 16 + (i & 15) as i32, cz * 16 + (i >> 4) as i32)
         })
     });
     for sy in (min_y..min_y + dim.height()).step_by(16) {
@@ -26523,29 +26766,28 @@ fn world_block_entity_tick() {
             for event in events {
                 match event {
                     WorldBlockEntityEvent::Cooked { pos, item, .. } => {
-                        // Item entities currently live in the Overworld
-                        // simulation — the bound `remove_live_brewing_stand`
-                        // already drops by.
-                        if dim == DimId::Overworld {
-                            if let Some(item) = name_to_item(&item) {
-                                drop_live_stack(
-                                    (
-                                        f64::from(pos.0) + 0.5,
-                                        f64::from(pos.1) + 0.5,
-                                        f64::from(pos.2) + 0.5,
-                                    ),
-                                    (item, 1, Vec::new()),
-                                );
-                            }
+                        // Item entities carry a dimension side index, so the
+                        // block entity drops in the dimension it cooked in.
+                        if let Some(item) = name_to_item(&item) {
+                            drop_live_stack_dim(
+                                dim,
+                                (
+                                    f64::from(pos.0) + 0.5,
+                                    f64::from(pos.1) + 0.5,
+                                    f64::from(pos.2) + 0.5,
+                                ),
+                                (item, 1, Vec::new()),
+                            );
                         }
                     }
                     WorldBlockEntityEvent::Brewed {
                         pos,
                         ejected_glass_bottle,
                     } => {
-                        if ejected_glass_bottle && dim == DimId::Overworld {
+                        if ejected_glass_bottle {
                             if let Some(item) = name_to_item("glass_bottle") {
-                                drop_live_stack(
+                                drop_live_stack_dim(
+                                    dim,
                                     (
                                         f64::from(pos.0) + 0.5,
                                         f64::from(pos.1) + 0.5,
@@ -30962,6 +31204,12 @@ mod sky_tower_parity_tests {
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         mobs: Vec<Arc<Mob>>,
+        clients: Vec<Arc<Client>>,
+        arrows: Vec<Arrow>,
+        entity_dims: HashMap<i32, DimId>,
+        generated: generated_content::Content,
+        region: RegionSets,
+        tick: u64,
     }
 
     impl SkyFixture {
@@ -30976,6 +31224,16 @@ mod sky_tower_parity_tests {
                     &mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
                 mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
+                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
+                arrows: std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner())),
+                entity_dims: std::mem::take(
+                    &mut *entity_dims().write().unwrap_or_else(|e| e.into_inner()),
+                ),
+                generated: std::mem::take(
+                    &mut *generated_content().lock().unwrap_or_else(|e| e.into_inner()),
+                ),
+                region: test_region(),
+                tick: TICK_IDX.load(Ordering::Relaxed),
             }
         }
     }
@@ -30988,6 +31246,15 @@ mod sky_tower_parity_tests {
             *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.drop_dims);
             *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
+            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.clients);
+            *arrows().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.arrows);
+            *entity_dims().write().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.entity_dims);
+            *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.generated);
+            set_test_region(self.region.0.clone(), self.region.1.clone());
+            TICK_IDX.store(self.tick, Ordering::Relaxed);
             mob_fall_distances()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -30998,11 +31265,19 @@ mod sky_tower_parity_tests {
     }
 
     #[cfg(megu_vanilla_data)]
-    fn sky_mob(eid: i32, etype: i64, x: f64, y: f64, z: f64, hp: f32) -> Arc<Mob> {
+    fn sky_mob_in_dim(
+        dim: DimId,
+        eid: i32,
+        etype: i64,
+        x: f64,
+        y: f64,
+        z: f64,
+        hp: f32,
+    ) -> Arc<Mob> {
         let mut uuid = [0u8; 16];
         uuid[..4].copy_from_slice(&eid.to_be_bytes());
         Arc::new(Mob {
-            dim: DimId::Overworld,
+            dim,
             eid,
             uuid,
             etype,
@@ -31017,6 +31292,11 @@ mod sky_tower_parity_tests {
             love: Mutex::new(0),
             air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
         })
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn sky_mob(eid: i32, etype: i64, x: f64, y: f64, z: f64, hp: f32) -> Arc<Mob> {
+        sky_mob_in_dim(DimId::Overworld, eid, etype, x, y, z, hp)
     }
 
     #[cfg(megu_vanilla_data)]
@@ -31208,6 +31488,224 @@ mod sky_tower_parity_tests {
             .get(&ContainerKey::Cart(uuid2))
             .is_none_or(|m| m.is_empty()));
     }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn end_projectile_breaks_chorus_flower_only_in_end() {
+        let _guard = world_guard();
+        let _fixture = SkyFixture::take();
+        let flower = name_to_state("chorus_flower").expect("chorus flower state");
+        let (x, y, z) = (401, 80, 401);
+        set_block_dim(DimId::End, x, y, z, flower);
+        set_block_dim(DimId::Overworld, x, y, z, flower);
+        let eid = 122_101;
+        set_entity_dim(eid, DimId::End);
+        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+            eid,
+            owner: -1,
+            x: x as f64 + 0.5,
+            y: y as f64 + 0.5,
+            z: z as f64 + 0.5,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 0.0,
+            ttl: 100,
+            dmg: 0.0,
+            fire: 0,
+            punch: 0,
+            kind: 0,
+            loy: 0,
+            ret_item: 0,
+            ret_comps: Vec::new(),
+            pierce: 0,
+            last_hit: -1,
+            stuck: false,
+            dmg_base: 0.0,
+            crit: false,
+            shake: 0,
+            pickup: 1,
+        });
+
+        w1_arrow_tick();
+
+        assert_eq!(
+            block_at_dim(DimId::End, x, y, z),
+            0,
+            "the projectile's own End cell must break"
+        );
+        assert_eq!(
+            block_at_dim(DimId::Overworld, x, y, z),
+            flower,
+            "the same Overworld cell must not be collateral damage"
+        );
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn nether_live_mob_commit_runs_lava_fluid_velocity() {
+        let _guard = world_guard();
+        let _fixture = SkyFixture::take();
+        TICK_IDX.store(1, Ordering::Relaxed);
+        let lava = name_to_state("lava").expect("lava state");
+        let (x, y, z) = (500, 80, 500);
+        for dx in 0..=1 {
+            for dy in 0..=1 {
+                set_block_dim(DimId::Nether, x + dx, y + dy, z, 0);
+                set_block_dim(DimId::Overworld, x + dx, y + dy, z, 0);
+            }
+        }
+        set_block_dim(DimId::Nether, x, y, z, lava);
+        set_test_region(HashSet::from([(31, 31)]), HashSet::new());
+        let cow = name_to_etype("cow").expect("cow entity type");
+        let mob = sky_mob_in_dim(
+            DimId::Nether,
+            122_110,
+            cow,
+            x as f64 + 0.5,
+            y as f64 + 0.2,
+            z as f64 + 0.5,
+            20.0,
+        );
+        *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = [0.2, 0.0, 0.0];
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        let (client, _receiver) = effect_tests::client_pair_with_eid(122_111);
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (x as f64 + 3.5, y as f64 + 1.0, z as f64 + 0.5, 0.0, 0.0, true);
+        let client = Arc::new(client);
+        let players = vec![LiveMobPlayer::new(&client)];
+        let mut stage = DimTickStage::default();
+        stage.mobs.push(mob.clone());
+        prepare_live_mob_dimension(DimId::Nether, &mut stage, &players);
+        assert!(
+            stage.hot.first().copied().unwrap_or(false),
+            "the fixture chunk is hot"
+        );
+        let reg = breg().expect("block registry");
+        let mut breed = Vec::new();
+
+        commit_live_mob_dimension(DimId::Nether, reg, &mut stage, &players, &mut breed);
+
+        let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            vel.iter().any(|component| component.abs() > 1e-9),
+            "the Nether lava travel branch must preserve fluid velocity; the old Overworld gate cleared it: {vel:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn tethered_mob_grounded_reads_nether_and_end_blocks() {
+        let _guard = world_guard();
+        let _fixture = SkyFixture::take();
+        let stone = test_stone_state();
+        let cow = name_to_etype("cow").expect("cow entity type");
+        for (case, dim, x) in [(0, DimId::Nether, 540), (1, DimId::End, 544)] {
+            let z = 540;
+            for other in [DimId::Overworld, DimId::Nether, DimId::End] {
+                set_block_dim(other, x, 64, z, if other == dim { stone } else { 0 });
+            }
+            let eid = 122_120 + case;
+            let mob = sky_mob_in_dim(dim, eid, cow, x as f64 + 0.5, 65.0, z as f64 + 0.5, 20.0);
+            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob);
+            let (client, mut receiver) = effect_tests::client_pair_with_eid(122_130 + case);
+            client
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid);
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::new(client));
+
+            tether_move(eid, [0.0, 0.0, 0.0]);
+
+            let (id, packet) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1))
+                .expect("tether teleport packet");
+            assert_eq!(id, 0x70);
+            assert_eq!(
+                packet.last(),
+                Some(&1),
+                "{dim:?} support must make the tether teleport grounded"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn nether_cart_tick_sucks_nether_drop_not_overworld_drop() {
+        let _guard = world_guard();
+        let _fixture = SkyFixture::take();
+        let (x, y, z) = (560, 64, 560);
+        set_test_region(HashSet::from([(35, 35)]), HashSet::new());
+        let uuid = [91u8; 16];
+        let mut cart =
+            generated_content::Cart::new_in_dim(122_140, uuid, (x, y, z), 0, DimId::Nether);
+        if let crate::nbt::Tag::Compound(fields) = &mut cart.data {
+            fields.insert(
+                crate::nbt::NbtString::text("id"),
+                crate::nbt::Tag::String(crate::nbt::NbtString::text("minecraft:hopper_minecart")),
+            );
+            fields.remove(&crate::nbt::NbtString::text("LootTable"));
+            fields.remove(&crate::nbt::NbtString::text("LootTableSeed"));
+        }
+        generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .carts
+            .push(cart);
+        let nether_item = name_to_item("rotten_flesh").expect("rotten flesh item");
+        let overworld_item = name_to_item("dirt").expect("dirt item");
+        let nether_drop = 122_141;
+        let overworld_drop = 122_142;
+        for (eid, item) in [(overworld_drop, overworld_item), (nether_drop, nether_item)] {
+            drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+                eid,
+                x: x as f64 + 0.5,
+                y: y as f64 + 1.5,
+                z: z as f64 + 0.5,
+                item,
+                cnt: 2,
+                comps: Vec::new(),
+                age: 100,
+                target: None,
+                thrower: None,
+            });
+        }
+        drop_dims()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nether_drop, DimId::Nether);
+
+        cart_tick();
+
+        assert_eq!(
+            chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ContainerKey::Cart(uuid))
+                .and_then(|slots| slots.get(&0))
+                .map(|stack| (stack.0, stack.1)),
+            Some((nether_item, 2)),
+            "the cart must collect the drop in its own Nether dimension"
+        );
+        let remaining: Vec<i32> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|drop| drop.eid)
+            .collect();
+        assert!(
+            !remaining.contains(&nether_drop),
+            "the Nether drop is consumed: {remaining:?}"
+        );
+        assert!(
+            remaining.contains(&overworld_drop),
+            "the Overworld drop at the same coordinates is untouched: {remaining:?}"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -38971,5 +39469,284 @@ mod entity_ticking_window_tests {
             39,
             "a `/forceload` chunk keeps its mobs in the pass with no player near them"
         );
+    }
+}
+
+/// Live `thunderHit` dispatch: `thunder_hit_apply` is the exact function
+/// `natural_lightning_strike` calls for every mob inside the bolt's box, so
+/// these tests exercise the production path rather than the enum alone.
+#[cfg(test)]
+mod thunder_hit_live_tests {
+    use super::*;
+
+    fn spawn_mob(name: &str, pos: (f64, f64, f64, f32, f32), hp: f32) -> Arc<Mob> {
+        let etype = name_to_etype(name).expect("registered entity type");
+        insert_live_mob_entity(etype, DimId::Overworld, pos, hp, None)
+            .expect("mob slot available")
+    }
+
+    fn mob_eids() -> HashSet<i32> {
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|m| m.eid)
+            .collect()
+    }
+
+    /// The single mob `thunder_hit_apply` added after the strike: conversions
+    /// replace the struck mob in place, so the newborn is the only unseen eid.
+    fn added_mob(before: &HashSet<i32>) -> Arc<Mob> {
+        let added: Vec<Arc<Mob>> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|m| !before.contains(&m.eid))
+            .cloned()
+            .collect();
+        assert_eq!(added.len(), 1, "a conversion adds exactly one mob");
+        added.into_iter().next().expect("one added mob")
+    }
+
+    /// Drop every per-eid row a thunder-hit mob can leave behind — live or
+    /// already discarded — so tests do not leak into the next world guard.
+    fn remove_test_mob(mob: &Mob) {
+        let eid = mob.eid;
+        remove_live_mob(eid);
+        mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        mob_persistence_flags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("e:{eid}"));
+        lk(mob_loot_hits()).remove(&eid);
+        forget_mob_meta(eid);
+    }
+
+    /// `Pig.thunderHit` outside peaceful: the pig is discarded and a
+    /// `zombified_piglin` takes its place — same position/rotation, baby age,
+    /// custom name and persistence copied, `NoAI` carried over, golden sword
+    /// in the main hand, and no lightning damage applied to the newborn.
+    #[test]
+    fn pig_thunder_hit_converts_to_armed_zombified_piglin() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let saved_diff = DIFFICULTY.swap(2, Ordering::Relaxed);
+        let pos = (4_242_001.5, 70.0, -4_242_001.5, 90.0, 0.0);
+        let pig = spawn_mob("pig", pos, 10.0);
+        let old_eid = pig.eid;
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(old_eid, MOB_BABY_START_AGE);
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(old_eid, "Babe".to_owned());
+        mark_mob_named_persistent(old_eid);
+        let mut root = ExecTag::Compound(std::collections::BTreeMap::new());
+        if let ExecTag::Compound(fields) = &mut root {
+            fields.insert(
+                crate::nbt::NbtString::text("NoAI"),
+                ExecTag::Byte(1),
+            );
+        }
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("e:{old_eid}"), root);
+
+        let before = mob_eids();
+        thunder_hit_apply(&pig, DimId::Overworld, 9_999_001);
+
+        assert!(!mob_eids().contains(&old_eid), "the pig is discarded");
+        let converted = added_mob(&before);
+        assert_eq!(
+            entity_spec_by_id(converted.etype).map(|spec| spec.name),
+            Some("minecraft:zombified_piglin")
+        );
+        let (x, y, z, yaw, pitch) = *converted.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((x, y, z, yaw, pitch), pos, "position and rotation carry over");
+        assert_eq!(
+            live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&converted.eid),
+            Some(&MOB_BABY_START_AGE),
+            "the pig-only baby copy rule keeps the exact age"
+        );
+        assert_eq!(
+            mob_custom_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&converted.eid),
+            Some(&"Babe".to_owned())
+        );
+        assert!(
+            mob_persistence_flags()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&converted.eid)
+                .is_some_and(|flags| flags.persistence_required),
+            "PersistenceRequired copies to the newborn"
+        );
+        let extras = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("e:{}", converted.eid))
+            .cloned();
+        assert!(
+            extras
+                .as_ref()
+                .and_then(|tag| tag.get("NoAI"))
+                == Some(&ExecTag::Byte(1)),
+            "NoAI copies to the newborn's /data extras"
+        );
+        let sword = name_to_item("golden_sword").expect("golden sword item");
+        let equipment = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&converted.eid)
+            .cloned()
+            .expect("the conversion arms the newborn");
+        let hand = equipment.get(EquipmentSlot::MainHand);
+        assert_eq!(hand.0, sword, "Pig.thunderHit arms the golden sword");
+        assert_eq!(hand.1, 1);
+        assert_eq!(
+            *converted.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            default_mob_hp("zombified_piglin"),
+            "the conversion does not also apply lightning damage"
+        );
+
+        remove_test_mob(&converted);
+        // The struck pig's orphaned per-eid rows go with it.
+        remove_test_mob(&pig);
+        DIFFICULTY.store(saved_diff, Ordering::Relaxed);
+    }
+
+    /// `Villager.thunderHit` outside peaceful: same conversion lane, witch
+    /// target, no weapon, and the custom name still follows the newborn.
+    #[test]
+    fn villager_thunder_hit_converts_to_witch() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let saved_diff = DIFFICULTY.swap(2, Ordering::Relaxed);
+        let pos = (4_343_002.5, 70.0, -4_343_002.5, 45.0, 0.0);
+        let villager = spawn_mob("villager", pos, 20.0);
+        let old_eid = villager.eid;
+        mob_custom_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(old_eid, "Elder".to_owned());
+
+        let before = mob_eids();
+        thunder_hit_apply(&villager, DimId::Overworld, 9_999_002);
+
+        assert!(!mob_eids().contains(&old_eid), "the villager is discarded");
+        let converted = added_mob(&before);
+        assert_eq!(
+            entity_spec_by_id(converted.etype).map(|spec| spec.name),
+            Some("minecraft:witch")
+        );
+        let (x, y, z, yaw, pitch) = *converted.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((x, y, z, yaw, pitch), pos);
+        assert_eq!(
+            mob_custom_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&converted.eid),
+            Some(&"Elder".to_owned())
+        );
+        let sword = name_to_item("golden_sword").expect("golden sword item");
+        let hand = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&converted.eid)
+            .map(|eq| eq.get(EquipmentSlot::MainHand).clone())
+            .unwrap_or((0, 0, Vec::new()));
+        assert_ne!(hand.0, sword, "Villager.thunderHit does not arm the witch");
+        assert_eq!(hand.1, 0, "the witch's main hand stays empty");
+
+        remove_test_mob(&converted);
+        remove_test_mob(&villager);
+        DIFFICULTY.store(saved_diff, Ordering::Relaxed);
+    }
+
+    /// `Turtle.thunderHit` hurts for `Float.MAX_VALUE` through the
+    /// `lightning_bolt` damage type: the turtle dies and the lightning-
+    /// conditioned `entities/turtle` pool drops its bowl.
+    #[test]
+    fn turtle_thunder_hit_dies_and_drops_the_lightning_bowl() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let saved_loot = GR_MOB_LOOT.swap(1, Ordering::Relaxed);
+        let pos = (4_444_003.5, 70.0, -4_444_003.5, 0.0, 0.0);
+        let turtle = spawn_mob("turtle", pos, 12.0);
+        let eid = turtle.eid;
+        let before_drops: HashSet<i32> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|d| d.eid)
+            .collect();
+
+        thunder_hit_apply(&turtle, DimId::Overworld, 9_999_003);
+
+        assert!(!mob_eids().contains(&eid), "Float.MAX_VALUE kills the turtle");
+        let bowl = name_to_item("bowl").expect("bowl item");
+        let spawned: Vec<(i64, u8)> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|d| !before_drops.contains(&d.eid))
+            .map(|d| (d.item, d.cnt))
+            .collect();
+        assert!(
+            spawned.iter().any(|&(item, cnt)| item == bowl && cnt == 1),
+            "the lightning-conditioned bowl pool must drop exactly one bowl: {spawned:?}"
+        );
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| before_drops.contains(&d.eid));
+        remove_test_mob(&turtle);
+        GR_MOB_LOOT.store(saved_loot, Ordering::Relaxed);
+    }
+
+    /// `ArmorStand.thunderHit` is an empty override: no damage, no fire, the
+    /// stand stays live.
+    #[test]
+    fn armor_stand_thunder_hit_is_a_no_op() {
+        let _guard = world_guard();
+        let pos = (4_545_004.5, 70.0, -4_545_004.5, 0.0, 0.0);
+        let stand = spawn_mob("armor_stand", pos, 10.0);
+        let eid = stand.eid;
+        let hp = *stand.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let fire = *stand.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+
+        thunder_hit_apply(&stand, DimId::Overworld, 9_999_004);
+
+        assert!(mob_eids().contains(&eid), "the stand is not removed");
+        assert_eq!(*stand.hp.lock().unwrap_or_else(|e| e.into_inner()), hp);
+        assert_eq!(
+            *stand.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()),
+            fire,
+            "ArmorStand.thunderHit never reaches the base fire path"
+        );
+        remove_test_mob(&stand);
     }
 }

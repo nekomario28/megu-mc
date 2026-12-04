@@ -1,0 +1,70 @@
+{
+  "ceilings": {
+    "between_closed_axis_order": {
+      "src/feature.rs": 9,
+      "src/fortress_monument.rs": 1,
+      "src/single_piece_structures.rs": 1,
+      "src/template_structures.rs": 1,
+      "src/tree.rs": 2
+    },
+    "inverted_float_chance_compare": {
+      "src/tree.rs": 1
+    },
+    "lazy_surface_mats_in_section_gate": {},
+    "silent_zero_block_fallback": {
+      "src/feature.rs": 1,
+      "src/template_structures.rs": 1
+    },
+    "worldgen_float_non_vanilla_trunc": {
+      "src/feature.rs": 8,
+      "src/generation_math.rs": 1,
+      "src/generation_providers.rs": 1,
+      "src/jigsaw_structures.rs": 1,
+      "src/structure_placement.rs": 1,
+      "src/structure_template.rs": 1,
+      "src/worldgen.rs": 6
+    }
+  },
+  "findings": {
+    "between_closed_axis_order": {
+      "src/feature.rs::DripSpike::build": 1,
+      "src/feature.rs::compute_carve_chunk": 1,
+      "src/feature.rs::coral_mushroom": 1,
+      "src/feature.rs::gen_cf": 3,
+      "src/feature.rs::gen_ice_spike": 2,
+      "src/feature.rs::huge_fungus_stem": 1,
+      "src/fortress_monument.rs::monument_simple_top": 1,
+      "src/single_piece_structures.rs::DesertPyramidPiece::post_process_with_heightmap": 1,
+      "src/template_structures.rs::Piece::portal_base": 1,
+      "src/tree.rs::TrunkPl::generate": 1,
+      "src/tree.rs::poplar_rhombus": 1
+    },
+    "inverted_float_chance_compare": {
+      "src/tree.rs::Deco::run": 1
+    },
+    "lazy_surface_mats_in_section_gate": {},
+    "silent_zero_block_fallback": {
+      "src/feature.rs::DebugIds::resolve": 1,
+      "src/template_structures.rs::Piece::data_marker": 1
+    },
+    "worldgen_float_non_vanilla_trunc": {
+      "src/feature.rs::CarveRun<'_, '_>::canyon": 1,
+      "src/feature.rs::DripSpike::build": 1,
+      "src/feature.rs::DripSpike::height_at": 1,
+      "src/feature.rs::drip_circle_is_stone": 2,
+      "src/feature.rs::drip_height": 1,
+      "src/feature.rs::gen_large_dripstone": 1,
+      "src/feature.rs::spc_decrease_charge": 1,
+      "src/generation_math.rs::OSimp::new_l": 1,
+      "src/generation_providers.rs::Bsp::get": 1,
+      "src/jigsaw_structures.rs::PosRuleTest::matches": 1,
+      "src/structure_placement.rs::FrequencyReduction::allows": 1,
+      "src/structure_template.rs::PosRuleTest::matches": 1,
+      "src/worldgen.rs::Gen::run_depth": 1,
+      "src/worldgen.rs::Gen::spawn_candidate": 1,
+      "src/worldgen.rs::Gen::spawn_radial_search": 2,
+      "src/worldgen.rs::Gen::test_cond": 1,
+      "src/worldgen.rs::quantize_coord": 1
+    }
+  }
+}

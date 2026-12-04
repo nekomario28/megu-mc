@@ -1318,6 +1318,71 @@ impl Start {
         let (x0, z0) = (cx << 4, cz << 4);
         bb_intersects(&self.bbox, &[x0, i32::MIN / 2, z0, x0 + 15, i32::MAX / 2, z0 + 15])
     }
+
+    /// `ScatteredFeaturePiece.heightPosition` (`ejp.d`) with the box its resolution moved, or
+    /// `None` for the piece families that carry no such state.
+    ///
+    /// 1.21.1 has exactly three `ScatteredFeaturePiece` subclasses — `SwampHutPiece`,
+    /// `DesertPyramidPiece`, `JungleTemplePiece` — and the port owns all three. Vanilla resolves
+    /// their ground height inside `postProcess` and keeps it for the piece's whole lifetime;
+    /// `BuriedTreasurePiece` (also `SinglePieceStructure`) extends `StructurePiece` directly and
+    /// carries nothing of the sort.
+    fn scattered_resolution(&self) -> Option<ScatteredResolution> {
+        match &self.pieces {
+            StartPieces::SwampHut(piece) => Some(ScatteredResolution {
+                h_pos: piece.height_state.h_pos,
+                bounds: piece.bounds,
+            }),
+            StartPieces::DesertPyramid(piece) => Some(ScatteredResolution {
+                h_pos: piece.height_state.h_pos,
+                bounds: piece.bounds,
+            }),
+            StartPieces::JungleTemple(piece) => Some(ScatteredResolution {
+                h_pos: piece.height_state.h_pos,
+                bounds: piece.bounds,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Restore the resolution an earlier chunk claimed for this piece: `heightPosition` plus the
+    /// box `BoundingBox.move` produced. `StructureStart.getBoundingBox()` is
+    /// `PiecesContainer.calculateBoundingBox()`, the live union of the pieces, so a single-piece
+    /// scattered start's cached union follows its piece.
+    fn set_scattered_resolution(&mut self, resolution: ScatteredResolution) {
+        match &mut self.pieces {
+            StartPieces::SwampHut(piece) => {
+                piece.height_state.h_pos = resolution.h_pos;
+                piece.bounds = resolution.bounds;
+            }
+            StartPieces::DesertPyramid(piece) => {
+                piece.height_state.h_pos = resolution.h_pos;
+                piece.bounds = resolution.bounds;
+            }
+            StartPieces::JungleTemple(piece) => {
+                piece.height_state.h_pos = resolution.h_pos;
+                piece.bounds = resolution.bounds;
+            }
+            _ => return,
+        }
+        self.bbox = resolution.bounds;
+    }
+}
+
+/// A `ScatteredFeaturePiece`'s resolved ground height together with the `BoundingBox` that one
+/// resolution moved.
+///
+/// Vanilla resolves it in the first `postProcess` the piece runs and early-returns on it
+/// afterwards: `ejp.a(LevelAccessor,int)` (`updateHeightPositionToLowestGroundHeight`) @0-8 and
+/// `ejp.a(LevelAccessor,BoundingBox,int)` (`updateAverageGroundHeight`) @0-8 both open with
+/// `if (this.heightPosition >= 0) return true`, and `ejp.a(StructurePieceSerializationContext,
+/// CompoundTag)` @30-37 persists the field as NBT `HPos`. Both writers store the height and then
+/// move the box by `heightPosition - boundingBox.minY() + yOffset` (@122-151 / @128-162), so the
+/// moved box is part of the same once-per-lifetime fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScatteredResolution {
+    h_pos: i32,
+    bounds: BB,
 }
 
 fn bb_intersects(a: &BB, b: &BB) -> bool {
@@ -1944,6 +2009,12 @@ struct RoundCache {
     /// Adapting-only starts: beard resolution asks for these without ever generating a
     /// non-adapting structure. `starts_cached` takes its adapting half from this cache.
     adapting_starts: AdaptingStartsFlight,
+    /// The scattered pieces' claimed height resolutions. Unlike the two flights above this is
+    /// *not* pure in its key: a placement writes the state the next chunk reads. It has to be
+    /// shared rather than per worker all the same, because two chunks of one `DesertPyramidPiece`
+    /// in the same wave would otherwise each resolve a height — which is exactly the cross-chunk
+    /// shift this cache exists to remove.
+    scattered: std::sync::Mutex<ScatteredCache>,
     #[cfg(all(test, megu_vanilla_data))]
     rings: RingsFlight,
     /// One lazily relocated chunk per `(seed, preset, set, ring index)`.
@@ -1964,6 +2035,7 @@ impl Default for RoundCache {
             // still asking for.
             starts: crate::worldgen::FlightCache::new(None),
             adapting_starts: crate::worldgen::FlightCache::new(None),
+            scattered: std::sync::Mutex::new(ScatteredCache::default()),
             #[cfg(all(test, megu_vanilla_data))]
             rings: crate::worldgen::FlightCache::new(None),
             ring_i: crate::worldgen::FlightCache::new(None),
@@ -2165,6 +2237,132 @@ fn starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<Start>> {
     })
 }
 
+/// `(seed, preset, structure idx, start chunk)` — the vanilla slot a start's mutated piece
+/// lives in, spelled the way the start cache keys on it.
+///
+/// The vanilla owner of this state is the `StructureStart` *instance* the origin chunk holds:
+/// `StructureManager.getStartForStructure` (@0-7) is a plain `StructureAccess.getStartForStructure`
+/// read, so every chunk a piece reaches post-processes the same object and therefore the same
+/// `StructurePiece` fields. The port's owner is the start cache, but that entry is `Arc`-shared and
+/// immutable, so the mutation placement performs is carried beside it under the same key.
+type ScatteredKey = (u64, u8, usize, u64);
+
+/// Retained resolutions — the port's slot for `ejp.d`.
+///
+/// A piece is resolved once and then read by every chunk it spans, so the working set is "the
+/// scattered starts near the generation front"; the FIFO bound only keeps a long-running level
+/// from growing it without limit. An evicted piece re-resolves in the next chunk that places it,
+/// which is the same answer until a chunk of that piece has placed blocks the heightmap read sees
+/// — the retention is therefore sized generously rather than tightly.
+const SCATTERED_CAP: usize = 4096;
+
+/// Chunks that resolved a scattered piece a sibling chunk had already frozen to a *different*
+/// value. Vanilla cannot produce this — one `StructureStart` instance, one `HPos` — so a non-zero
+/// count is a race in the port, never a vanilla difference, and it is the observable signal that
+/// a `ScatteredCache` entry did not reach the chunk that needed it.
+static SCATTERED_RE_RESOLUTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Default)]
+struct ScatteredCache {
+    map: HashMap<ScatteredKey, ScatteredResolution>,
+    ord: std::collections::VecDeque<ScatteredKey>,
+}
+
+impl ScatteredCache {
+    fn get(&self, key: &ScatteredKey) -> Option<ScatteredResolution> {
+        self.map.get(key).copied()
+    }
+
+    /// First claim wins: vanilla resolves once per piece lifetime and every later `postProcess`
+    /// returns early, so a *different* value can only come from a chunk that placed the same
+    /// piece before this claim landed. Returns whether that happened.
+    fn record(&mut self, key: ScatteredKey, resolution: ScatteredResolution) -> bool {
+        match self.map.get(&key) {
+            Some(existing) => {
+                let diverged = *existing != resolution;
+                if diverged {
+                    SCATTERED_RE_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                diverged
+            }
+            None => {
+                self.map.insert(key, resolution);
+                self.ord.push_back(key);
+                while self.ord.len() > SCATTERED_CAP {
+                    if let Some(old) = self.ord.pop_front() {
+                        self.map.remove(&old);
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The resolutions a serial (round-less) generator shares between its chunks.
+    static SCATTERED: std::cell::RefCell<ScatteredCache> =
+        std::cell::RefCell::new(ScatteredCache::default());
+}
+
+/// One placement pass' view of the store: the level tag every key carries, plus the cache the
+/// pass must read and write (the round's shared one for a worker, this thread's otherwise).
+///
+/// Taken once per `References::collect` / `place_step` so a placement never has to re-select the
+/// cache per start, and so the generator borrow those two hold stops mattering here.
+struct ScatteredStore {
+    seed: u64,
+    preset: u8,
+    round: Option<std::sync::Arc<RoundCache>>,
+}
+
+impl ScatteredStore {
+    fn of(g: &Gen) -> Self {
+        Self {
+            seed: g.wseed(),
+            preset: preset_tag(g.preset),
+            round: g.starts_round.and_then(round_cache),
+        }
+    }
+
+    fn key(&self, structure: usize, key: (i32, i32)) -> ScatteredKey {
+        (self.seed, self.preset, structure, packed(key.0, key.1))
+    }
+
+    /// The resolution this piece already claimed, if any.
+    ///
+    /// This is what `StructureManager.getStartForStructure` (@0-7) hands back in vanilla: not a
+    /// fresh `StructureStart`, but the instance the chunk that generated it holds — whose piece an
+    /// earlier chunk has already post-processed, `HPos` and moved box included.
+    fn get(&self, structure: usize, key: (i32, i32)) -> Option<ScatteredResolution> {
+        let key = self.key(structure, key);
+        match &self.round {
+            Some(cache) => cache
+                .scattered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key),
+            None => SCATTERED.with(|slot| slot.borrow().get(&key)),
+        }
+    }
+
+    /// Publish the resolution a placement just made, so this piece's other chunks inherit it
+    /// instead of re-scanning the heightmap. Returns whether another chunk had already claimed a
+    /// different one — the only way two chunks of one piece can place at different heights.
+    fn record(&self, structure: usize, key: (i32, i32), resolution: ScatteredResolution) -> bool {
+        let key = self.key(structure, key);
+        match &self.round {
+            Some(cache) => cache
+                .scattered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(key, resolution),
+            None => SCATTERED.with(|slot| slot.borrow_mut().record(key, resolution)),
+        }
+    }
+}
+
 /// Drop the cached starts. The cache keys on the level seed, so a new world already
 /// starts cold; this exists for a caller that reuses a seed with different structure data.
 #[cfg(all(test, megu_vanilla_data))]
@@ -2185,6 +2383,7 @@ pub(crate) fn reset_cache() {
     });
     RING_CACHE.with(|c| c.borrow_mut().clear());
     RING_CANDIDATES.with(|c| c.borrow_mut().clear());
+    SCATTERED.with(|slot| *slot.borrow_mut() = ScatteredCache::default());
     RING_I_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         c.map.clear();
@@ -2537,6 +2736,9 @@ impl References {
                 rng_after: HashMap::new(),
             };
         }
+        // The frozen scattered piece heights this chunk's placements start from (see
+        // `ScatteredStore`), resolved before the window scan below borrows the generator.
+        let scattered = ScatteredStore::of(g);
         // key -> starts, per structure id, in the encounter order of the window.
         let mut found: FoundStarts = HashMap::new();
         for (x, z) in interesting {
@@ -2548,11 +2750,26 @@ impl References {
                     continue;
                 };
                 let key = packed(start.key.0, start.key.1);
+                // The clone is the placement-time start, and vanilla's placement-time start is
+                // the *same* instance every chunk sees: `StructureStart.placeInChunk` runs on
+                // the object the origin chunk holds, so a piece an earlier chunk already froze
+                // keeps that height and that box. Only the pristine cache entry is per chunk.
+                // (The y-only move does not reach `intersects_chunk`, which ignores y, so the
+                // filter above and this overlay cannot disagree about which chunks the start
+                // reaches.)
+                let mut cloned = clone_start(start);
+                // Only the `ScatteredFeaturePiece` families carry a frozen height; every other
+                // piece family is rebuilt per chunk by vanilla too.
+                if cloned.scattered_resolution().is_some() {
+                    if let Some(resolution) = scattered.get(def.idx, start.key) {
+                        cloned.set_scattered_resolution(resolution);
+                    }
+                }
                 let entry = found
                     .entry(start.structure.clone())
                     .or_insert_with(|| (def.step, Vec::new(), HashMap::new()));
                 entry.1.push(key);
-                entry.2.insert(key, clone_start(start));
+                entry.2.insert(key, cloned);
             }
         }
         if found.is_empty() {
@@ -2617,7 +2834,11 @@ impl References {
         let Some(step_ids) = d.by_step.get(step) else {
             return;
         };
+        // The store this chunk's placements publish their scattered resolutions into.
+        let scattered = ScatteredStore::of(ctx.g);
         for (index, id) in step_ids.iter().enumerate() {
+            // The registry slot the scattered pieces below key their claimed height on.
+            let structure_idx = d.structures.get(id).map(|def| def.idx);
             let seed = population_seed
                 .wrapping_add(index as u64)
                 .wrapping_add(10_000u64.wrapping_mul(step as u64));
@@ -2647,6 +2868,25 @@ impl References {
                     }
                     mined = true;
                     place_start(ctx, start, &mut random, cx, cz);
+                    // A `ScatteredFeaturePiece` resolves its ground height once per piece
+                    // lifetime and reads it back on every later chunk, so publish the resolution
+                    // this placement just made: the piece's other chunks then place against the
+                    // same `HPos` and the same box instead of re-deriving both from their own
+                    // `postProcess` random (`elm.a` @4-10 draws `-random.nextInt(3)` before
+                    // `ejp.a` early-returns, so a re-derivation moves the whole piece).
+                    if let (Some(structure_idx), Some(resolution)) =
+                        (structure_idx, start.scattered_resolution())
+                    {
+                        if resolution.h_pos >= 0
+                            && scattered.record(structure_idx, start.key, resolution)
+                        {
+                            eprintln!(
+                                "SPIPE_SCATTER {} placed into chunk ({cx},{cz}) with {resolution:?}, \
+                                 which its own chunk ({},{}) had already resolved",
+                                start.structure, start.key.0, start.key.1
+                            );
+                        }
+                    }
                 }
             }
             let _ = mined;
@@ -5067,6 +5307,267 @@ mod pipeline_tests {
                     if loot_table == "minecraft:chests/village/village_weaponsmith"
             )),
             "the weapon smith's chest is staged as a chest loot container"
+        );
+    }
+
+    /// The height this scattered piece's first chunk froze, read back the way a later chunk's
+    /// `References::collect` reads it.
+    fn frozen_resolution(g: &Gen, idx: usize, key: (i32, i32)) -> Option<ScatteredResolution> {
+        ScatteredStore::of(g).get(idx, key)
+    }
+
+    /// One chunk's placed payloads and the number of cells the placement wrote.
+    type ChunkPlacement = (
+        Vec<(
+            (i32, i32, i32),
+            crate::generation_context::GenerationPayload,
+        )>,
+        usize,
+    );
+
+    /// Place one chunk's structures at `step` and report the payloads plus how many cells the
+    /// placement wrote.
+    fn place_chunk(g: &mut Gen, step: usize, (cx, cz): (i32, i32)) -> ChunkPlacement {
+        let pop = pop_seed(g.wseed(), cx * 16, cz * 16);
+        let mut refs = References::collect(g, cx, cz);
+        let mut ctx = FC::new(g);
+        refs.place_step(&mut ctx, step, pop, cx, cz);
+        (ctx.payloads, ctx.wr.len())
+    }
+
+    /// A `DesertPyramidPiece` that spans two chunks resolves its ground height exactly once, and
+    /// both chunks place against the box that one resolution moved.
+    ///
+    /// Vanilla keeps one `StructureStart` in the chunk that generated it and calls
+    /// `StructurePiece.postProcess` on **that instance** from every chunk the pieces reach
+    /// (`StructureManager.getStartForStructure` @0-7 reads the chunk's own `StructureAccess`
+    /// slot), so `ScatteredFeaturePiece.heightPosition` is frozen by the first chunk:
+    /// `ejp.a(LevelAccessor,int)` (`updateHeightPositionToLowestGroundHeight`) opens with
+    /// `if (this.heightPosition >= 0) return true` (@0-8) and `ejp.a(StructurePieceSerialization
+    /// Context,CompoundTag)` @30-37 persists the field as NBT `HPos`.
+    ///
+    /// The saved world's own start tag for seed 0, chunk (0,-188) is
+    /// `BB 0,69,-3008,20,83,-2988` with `HPos 71`, and that box reaches chunk (1,-188). The port
+    /// rebuilt the piece per chunk, so the second chunk re-derived the height from its own
+    /// `postProcess` random — `elm.a` draws `-random.nextInt(3)` (@4-10) on every chunk, even
+    /// after the height is frozen — and moved the whole pyramid one block. The archaeology cells
+    /// move with it: `DesertPyramidStructure.afterPlace` seeds its `Util.shuffle` from
+    /// `RandomSource.create(level.getSeed()).forkPositional().at(PiecesContainer
+    /// .calculateBoundingBox().getCenter())` (@107-140), so a moved box moves the center and
+    /// picks a different seven of the 83 recorded cells.
+    #[test]
+    fn desert_pyramid_resolves_its_height_once_across_the_chunk_boundary() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        use crate::generation_context::GenerationPayload;
+
+        reset_cache();
+        let d = defs().expect("structure definitions load");
+        let pyramid = d
+            .structures
+            .get("minecraft:desert_pyramid")
+            .expect("desert pyramid def");
+        let (step, idx) = (pyramid.step, pyramid.idx);
+        let mut g = Gen::load(0, crate::name_to_state).expect("overworld gen");
+
+        let cached = starts_cached(&mut g, 0, -188);
+        let start = cached
+            .iter()
+            .find(|s| s.structure == "minecraft:desert_pyramid")
+            .expect("the seed-0 desert pyramid the saved world stores in chunk (0,-188)");
+        assert_eq!(
+            start.key,
+            (0, -188),
+            "a start belongs to the chunk that generated it"
+        );
+        assert_eq!(
+            (start.bbox[0] >> 4, start.bbox[3] >> 4),
+            (0, 1),
+            "the piece spans chunks (0,-188) and (1,-188), got {:?}",
+            start.bbox
+        );
+
+        crate::feature::carve_ring(&mut g, 0, -188);
+        let (first, first_written) = place_chunk(&mut g, step, (0, -188));
+        assert!(
+            first_written > 0,
+            "chunk (0,-188) places the pyramid's west half"
+        );
+        let conflicts = SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let resolved = frozen_resolution(&g, idx, (0, -188))
+            .expect("the first chunk freezes the piece's ground height");
+        assert_eq!(
+            resolved.h_pos, 71,
+            "the saved world's `HPos` for this piece"
+        );
+        assert_eq!(
+            resolved.bounds,
+            [0, 69, -3008, 20, 83, -2988],
+            "the saved world's start tag for chunk (0,-188)"
+        );
+
+        crate::feature::carve_ring(&mut g, 1, -188);
+        let (second, second_written) = place_chunk(&mut g, step, (1, -188));
+        assert!(
+            second_written > 0,
+            "chunk (1,-188) places the pyramid's east half"
+        );
+        assert_eq!(
+            frozen_resolution(&g, idx, (0, -188)),
+            Some(resolved),
+            "chunk (1,-188) must read the frozen height, not re-derive it from its own random"
+        );
+        assert_eq!(
+            SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            conflicts,
+            "no chunk may resolve this piece a second time"
+        );
+
+        let brushables = |payloads: &[((i32, i32, i32), GenerationPayload)]| {
+            let mut out: Vec<(i32, i32, i32)> = payloads
+                .iter()
+                .filter(|(_, p)| matches!(p, GenerationPayload::Brushable { .. }))
+                .map(|(pos, _)| *pos)
+                .collect();
+            out.sort();
+            out
+        };
+        let west = brushables(&first);
+        let east = brushables(&second);
+        assert!(
+            west.iter().all(|pos| pos.0 >> 4 == 0),
+            "chunk (0,-188) only brushes its own cells, got {west:?}"
+        );
+        assert!(
+            east.iter().all(|pos| pos.0 >> 4 == 1),
+            "chunk (1,-188) only brushes its own cells, got {east:?}"
+        );
+        let mut union = west;
+        union.extend(east);
+        union.sort();
+        assert_eq!(
+            union,
+            vec![
+                (15, 66, -3002),
+                (15, 68, -3003),
+                (16, 66, -3002),
+                (17, 66, -3001),
+                (17, 68, -3002),
+                (17, 68, -2999),
+                (18, 68, -3001),
+                (18, 69, -2999),
+            ],
+            "seven shuffled picks plus the collapsed-roof cell, split across the two chunks"
+        );
+    }
+
+    /// The seam is not the desert pyramid's alone: the other ported `ScatteredFeaturePiece`
+    /// subclasses read the frozen height back the same way.
+    ///
+    /// `SwampHutPiece` and `JungleTemplePiece` resolve through `ejp.a(LevelAccessor,BoundingBox,
+    /// int)` (`updateAverageGroundHeight`), which averages `MOTION_BLOCKING_NO_LEAVES` over the
+    /// piece's columns **inside the placing chunk's box** (@78-106) and assigns
+    /// `heightPosition = sum / count` (@128-134). Which average wins is therefore a function of
+    /// the chunk, not of the piece, and only the frozen `HPos` keeps a cross-chunk hut in one
+    /// place — a second chunk that averaged its own columns would shift the entire hut.
+    #[test]
+    fn scattered_hut_resolves_its_height_once_across_the_chunk_boundary() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+
+        reset_cache();
+        let d = defs().expect("structure definitions load");
+        let mut g = Gen::load(0, crate::name_to_state).expect("overworld gen");
+
+        // Seed 0 has the native-recorded desert pyramid at chunk (0,-188); scan only the
+        // small neighbourhood around it. The port's own admission still decides which
+        // cross-chunk scattered start this pins, but the search is deterministic and bounded.
+        let sets: Vec<usize> = [
+            "minecraft:desert_pyramids",
+            "minecraft:swamp_huts",
+            "minecraft:jungle_temples",
+        ]
+        .iter()
+        .map(|id| *d.by_id.get(*id).unwrap_or_else(|| panic!("{id} set loads")))
+        .collect();
+        let seed = g.wseed();
+        let mut hit = None;
+        'scan: for cx in -2..=2 {
+            for cz in -192..=-184 {
+                if !sets
+                    .iter()
+                    .any(|&set| set_admits(d, &mut g, set, seed, cx, cz, 0))
+                {
+                    continue;
+                }
+                let cached = starts_cached(&mut g, cx, cz);
+                for start in cached.iter() {
+                    let Some(def) = d.structures.get(&start.structure) else {
+                        continue;
+                    };
+                    if start.scattered_resolution().is_none() {
+                        continue;
+                    }
+                    // Exactly two chunks in x, so "the second chunk" is unambiguous.
+                    if start.bbox[3] >> 4 != (start.bbox[0] >> 4) + 1 {
+                        continue;
+                    }
+                    hit = Some((
+                        start.key,
+                        start.bbox,
+                        start.structure.clone(),
+                        def.idx,
+                        def.step,
+                    ));
+                    break 'scan;
+                }
+            }
+        }
+        let (key, bbox, id, idx, step) =
+            hit.expect("a scattered start spanning two chunks near the seed-0 pyramid");
+        let chunk_z = bbox[2] >> 4;
+        let west = (bbox[0] >> 4, chunk_z);
+        let east = (bbox[3] >> 4, chunk_z);
+
+        assert!(
+            frozen_resolution(&g, idx, key).is_none(),
+            "the resolution store starts cold for a fresh key"
+        );
+        let conflicts = SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::feature::carve_ring(&mut g, west.0, west.1);
+        let (_, west_written) = place_chunk(&mut g, step, west);
+        let resolved = frozen_resolution(&g, idx, key)
+            .unwrap_or_else(|| panic!("{id} in chunk {west:?} resolves its ground height"));
+        assert!(resolved.h_pos >= 0, "{id} froze {resolved:?}");
+        // `BoundingBox.move(0, heightPosition - minY() + yOffset, 0)` puts the piece's box at
+        // `HPos + yOffset`, and the only offset either rule passes is `-random.nextInt(3)` (the
+        // pyramid) or 0 (the average rule).
+        let y_offset = resolved.bounds[1] - resolved.h_pos;
+        assert!(
+            (-2..=0).contains(&y_offset),
+            "{id} places its box at HPos + yOffset, got HPos {} with minY {}",
+            resolved.h_pos,
+            resolved.bounds[1]
+        );
+
+        crate::feature::carve_ring(&mut g, east.0, east.1);
+        let (_, east_written) = place_chunk(&mut g, step, east);
+        assert!(
+            west_written > 0 && east_written > 0,
+            "{id} writes across both of its chunks: {west_written} in {west:?}, \
+             {east_written} in {east:?}"
+        );
+        assert_eq!(
+            SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            conflicts,
+            "{id} in chunk {east:?} must read the average chunk {west:?} froze, not average \
+             its own columns"
+        );
+        assert_eq!(
+            frozen_resolution(&g, idx, key),
+            Some(resolved),
+            "{id} keeps the frozen resolution"
         );
     }
 }

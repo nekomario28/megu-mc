@@ -2628,7 +2628,7 @@ def enum_by_field(bytecode, owner, named):
     `TropicalFish$Pattern.KOB` names its `Base`.
     """
     constants = {}
-    for field, declared, pending in store_groups(static_body(bytecode, owner, named),
+    for field, _declared, pending in store_groups(static_body(bytecode, owner, named),
                                                  owner):
         if field is None or not any(
                 opcode == "new" and class_ref(operand) == owner

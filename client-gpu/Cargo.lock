@@ -804,6 +804,7 @@ dependencies = [
  "megu-kernel",
  "megu-proto",
  "mod-adapter-core",
+ "mod-offload",
  "pollster",
  "ureq",
  "wgpu",

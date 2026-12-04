@@ -13326,6 +13326,8 @@ mod wire_mods_tests {
         *live_mod_block_registry_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        crate::block_registry::mod_registry_test_support::reset_item_registry();
+        crate::block_registry::block_registry_test_support::reset_dense_registry();
         live_cap_reset();
         live_mod_refresh_hook_gate();
     }

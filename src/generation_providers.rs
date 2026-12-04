@@ -320,7 +320,17 @@ fn p_ya(j: &J) -> Option<YA> {
     }
 }
 pub(crate) enum HP {
-    /// `minecraft:uniform` = `eia`: one `nextInt(max - min + 1)`.
+    /// `minecraft:constant` = `ehw`: `value.resolveY(context)` and nothing else.
+    ///
+    /// `ConstantHeight.sample` (`ehw.a(ayw,dzv)`) is a single
+    /// `VerticalAnchor.resolveY` call - it never touches the `RandomSource`. Modelling it as a
+    /// degenerate `Uniform(value, value)` reads the same y but consumes one
+    /// `nextInt(1)`, and that skipped-or-extra draw moves every later value of the same
+    /// feature (the stream is per placed feature, so it cannot be caught downstream).
+    Const(YA),
+    /// `minecraft:uniform` = `eia`: one `nextInt(max - min + 1)`, drawn even when
+    /// `min == max` (`UniformHeight.sample` routes through `Mth.randomBetweenInclusive`,
+    /// which has no degenerate short circuit).
     Uniform(YA, YA),
     /// `minecraft:biased_to_bottom` = `ehv` (inner defaults to 1): two draws.
     Biased(YA, YA, i32),
@@ -332,6 +342,7 @@ pub(crate) enum HP {
 impl HP {
     pub(crate) fn get(&self, r: &mut Xor, min_y: i32, height: i32) -> i32 {
         match self {
+            HP::Const(v) => v.get(min_y, height),
             HP::Uniform(a, b) => r.next_inbetween(a.get(min_y, height), b.get(min_y, height)),
             HP::Biased(a, b, inner) => {
                 // ehv: k = nextInt(hi - lo - inner + 1); return nextInt(k + inner) + lo
@@ -377,10 +388,9 @@ pub(crate) fn p_hp(j: &J) -> Option<HP> {
     let ty = jstr(j, "type")?;
     let ty = ty.strip_prefix("minecraft:").unwrap_or(&ty);
     if ty == "constant" {
-        return Some(HP::Uniform(
-            p_ya(js(j, "value").or_else(|| js(j, "min_inclusive"))?)?,
-            p_ya(js(j, "value").or_else(|| js(j, "min_inclusive"))?)?,
-        ));
+        return Some(HP::Const(p_ya(
+            js(j, "value").or_else(|| js(j, "min_inclusive"))?,
+        )?));
     }
     let lo = p_ya(js(j, "min_inclusive")?)?;
     let hi = p_ya(js(j, "max_inclusive")?)?;
@@ -1070,39 +1080,79 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
                 || reg.in_tag(below, "minecraft:dirt")
                 || reg.name_of(below) == "minecraft:farmland"
         }
+        // `AzaleaBlock.mayPlaceOn` (`dfa.b` @1-25): `state.is(Blocks.CLAY) ||
+        // super.mayPlaceOn(state, ...)`, and the super is `BushBlock.mayPlaceOn`
+        // (`#minecraft:dirt` | farmland). The family default below *is* that super, so with no
+        // arm of their own the azaleas inherited it and lost the `clay` half of their own
+        // rule - the lush-cave floor a `lush_caves`/`clay_with_dripleaves` azalea sits on.
+        "minecraft:azalea" | "minecraft:flowering_azalea" => {
+            reg.name_of(below) == "minecraft:clay"
+                || reg.in_tag(below, "minecraft:dirt")
+                || reg.name_of(below) == "minecraft:farmland"
+        }
+        // `CactusBlock.canSurvive` (`dgj.a` @0-133):
+        //
+        // ```java
+        // for (Direction d : Direction.Plane.HORIZONTAL) {
+        //     BlockState side = level.getBlockState(pos.relative(d));
+        //     if (side.isSolid() || level.getFluidState(pos.relative(d)).is(FluidTags.LAVA))
+        //         return false;
+        // }
+        // BlockState below = level.getBlockState(pos.below());
+        // return (below.is(Blocks.CACTUS) || below.is(BlockTags.SAND))
+        //     && !level.getBlockState(pos.above()).liquid();
+        // ```
+        //
+        // The port tested only the neighbour ring and the support: the `liquid()` clause on the
+        // cell above (`dtc.k()`, the pinned `BlockStateBase.liquid` fact - water and lava, not
+        // "holds a fluid state", so a waterlogged slab above is fine) was missing entirely.
         "minecraft:cactus" => {
-            let base_ok = matches!(
-                reg.name_of(below),
-                "minecraft:cactus" | "minecraft:sand" | "minecraft:red_sand"
-            ) || reg.in_tag(below, "minecraft:sand");
-            if !base_ok {
-                return false;
-            }
             for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
                 let s = ctx.get(x + dx, y, z + dz);
                 if reg.is_solid(s) || reg.name_of(s) == "minecraft:lava" {
                     return false;
                 }
             }
-            true
+            (reg.name_of(below) == "minecraft:cactus" || reg.in_tag(below, "minecraft:sand"))
+                && !reg.is_liquid_block(ctx.get(x, y + 1, z))
         }
+        // `SugarCaneBlock.canSurvive` (`dnz.a` @12-139):
+        //
+        // ```java
+        // BlockState below = level.getBlockState(pos.below());
+        // if (below.is(this)) return true;
+        // if (!below.is(BlockTags.DIRT) && !below.is(BlockTags.SAND)) return false;
+        // BlockPos base = pos.below();
+        // for (Direction d : Direction.Plane.HORIZONTAL) {
+        //     BlockPos side = base.relative(d);
+        //     if (level.getFluidState(side).is(FluidTags.WATER)
+        //             || level.getBlockState(side).is(Blocks.FROSTED_ICE))
+        //         return true;
+        // }
+        // return false;
+        // ```
+        //
+        // Two non-vanilla broadenings are gone from this arm. The support test used `is_dirtish`
+        // (farmland and `dirt_path`, neither of which `#minecraft:dirt` holds) and
+        // `#minecraft:moss_replaceable` (`#base_stone_overworld` + `#cave_vines` + `#dirt`), so
+        // a cane on stone beside water survived in the port and not in the reference. The water
+        // scan read a `waterlogged=true` property in the cane's *own* y layer instead of the
+        // support layer's fluid state; `FluidState.is(FluidTags.WATER)` covers flowing water and
+        // waterlogged blocks through `fluid_name`.
         "minecraft:sugar_cane" => {
             if reg.name_of(below) == "minecraft:sugar_cane" {
                 return true;
             }
-            if !(is_dirtish(reg, below)
-                || reg.in_tag(below, "minecraft:sand")
-                || reg.in_tag(below, "minecraft:moss_replaceable"))
-            {
+            if !(reg.in_tag(below, "minecraft:dirt") || reg.in_tag(below, "minecraft:sand")) {
                 return false;
             }
             for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
                 let s = ctx.get(x + dx, y - 1, z + dz);
-                if is_water_st(reg, s) || reg.name_of(s) == "minecraft:frosted_ice" {
-                    return true;
-                }
-                let s2 = ctx.get(x + dx, y, z + dz);
-                if reg.get_prop(s2, "waterlogged").as_deref() == Some("true") {
+                if matches!(
+                    reg.fluid_name(s),
+                    "minecraft:water" | "minecraft:flowing_water"
+                ) || reg.name_of(s) == "minecraft:frosted_ice"
+                {
                     return true;
                 }
             }
@@ -1152,12 +1202,21 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
                     && (reg.in_tag(below, "minecraft:dirt")
                         || reg.name_of(below) == "minecraft:farmland"))
         }
+        // `BigDripleafBlock.canSurvive` (`dfv.a` @16-52): `below.is(this) ||
+        // below.is(Blocks.BIG_DRIPLEAF_STEM) || below.is(BlockTags.BIG_DRIPLEAF_PLACEABLE)`,
+        // where the pinned `tags/block/big_dripleaf_placeable.json` expands to
+        // `#minecraft:small_dripleaf_placeable` (clay, moss_block) + `#minecraft:dirt` +
+        // `minecraft:farmland`. The arm spelled those two literals out and added `is_dirtish`
+        // (which also accepts the non-vanilla `dirt_path`), but it never tested `big_dripleaf`
+        // below, so a dripleaf stacked on a dripleaf was refused. `BigDripleafStemBlock`'s own
+        // `canSurvive` (`dfw.a` @16-73) is the same support test *plus* an above-side conjunct
+        // (`above.is(BIG_DRIPLEAF_STEM) || above.is(BIG_DRIPLEAF)`) and no `BIG_DRIPLEAF`
+        // support; this shared arm implements the `BigDripleafBlock` half for both names.
         "minecraft:big_dripleaf" | "minecraft:big_dripleaf_stem" => {
             let bn = reg.name_of(below);
-            matches!(
-                bn,
-                "minecraft:clay" | "minecraft:moss_block" | "minecraft:big_dripleaf_stem"
-            ) || is_dirtish(reg, below)
+            bn == "minecraft:big_dripleaf"
+                || bn == "minecraft:big_dripleaf_stem"
+                || reg.in_tag(below, "minecraft:big_dripleaf_placeable")
         }
         "minecraft:hanging_roots" | "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
             let above = ctx.get(x, y + 1, z);
@@ -1214,6 +1273,19 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
         "minecraft:spore_blossom" => {
             reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, at)
         }
+        // `DeadBushBlock.mayPlaceOn` (`dhx.b(dtc,dcc,jd)` @0-7) is one tag test and no
+        // family super: `state.is(BlockTags.DEAD_BUSH_MAY_PLACE_ON)`, which the pinned
+        // `tags/block/dead_bush_may_place_on.json` expands to `#minecraft:sand` +
+        // `#minecraft:terracotta` + `#minecraft:dirt`. Falling through to the `BushBlock`
+        // default below asked for `#minecraft:dirt`/farmland under the cell, which the
+        // badlands/eroded_badlands (`red_sand`, terracotta) and desert (`sand`) surface
+        // never satisfies: measured against the reference, `patch_dead_bush` placed 0 of
+        // the 387 native dead bushes across 268 chunks (badlands 181, eroded_badlands 87,
+        // desert 61) and 0 spurious ones, so this survival test was the whole difference.
+        // `SimpleBlockFeature.place` (`edl`, offsets 29-42) draws the state first and then
+        // gates the write on `BlockState.canSurvive`, so the RNG stream is unchanged by
+        // the refusal - only the writes were missing.
+        "minecraft:dead_bush" => reg.in_tag(below, "minecraft:dead_bush_may_place_on"),
         _ => {
             // `BushBlock.mayPlaceOn` (`dgh.b(dtc,dcc,jd)`): `state.is(Blocks.FARMLAND)` or
             // `state.is(BlockTags.DIRT)` below, and nothing else. The family is saplings,
@@ -1641,6 +1713,46 @@ mod tests {
         (0..n).map(|_| hp.get(&mut r, -64, 384)).collect()
     }
 
+    /// `ConstantHeight.sample` (`ehw.a(ayw,dzv)`) resolves the anchor and returns; the
+    /// `RandomSource` argument is never read. A `height_range` placement over a constant
+    /// height therefore adds **no** draw to the placed feature's stream.
+    ///
+    /// This is the guard for that rule: reading `constant` as a degenerate `Uniform`
+    /// (`next_inbetween(v, v)`) yields the same y but consumes a `nextInt(1)`, so the rest of
+    /// the feature's draws move and every block it places after the first `height_range`
+    /// step lands elsewhere. The old shape fails both assertions below.
+    #[test]
+    fn a_constant_height_provider_consumes_no_random_draw() {
+        let (min_y, height) = (-64, 384);
+        let hp = p_hp(&j(
+            r#"{"type":"constant","value":{"below_top":7}}"#,
+        ))
+        .unwrap();
+        assert!(
+            matches!(hp, HP::Const(YA::BelowTop(7))),
+            "`constant` must parse to ConstantHeight, not Uniform(v, v)"
+        );
+        let mut r = rng(2024);
+        let before = r.state128();
+        assert_eq!(hp.get(&mut r, min_y, height), 319 - 7);
+        assert_eq!(
+            r.state128(),
+            before,
+            "ConstantHeight.sample must not draw from the RandomSource"
+        );
+        // The same anchor as an explicit `uniform` *does* draw: the two JSON shapes are not
+        // interchangeable, which is why they cannot share a variant.
+        let mut r = rng(2024);
+        let before = r.state128();
+        let same_anchor = HP::Uniform(YA::BelowTop(7), YA::BelowTop(7));
+        assert_eq!(same_anchor.get(&mut r, min_y, height), 319 - 7);
+        assert_ne!(
+            r.state128(),
+            before,
+            "UniformHeight.sample always draws, so it must not be used for `constant`"
+        );
+    }
+
     // ---------- JSON parsing ----------
 
     #[test]
@@ -1739,9 +1851,9 @@ mod tests {
             hp,
             HP::VeryBias(YA::BelowTop(16), YA::AboveBottom(8), 1)
         ));
-        // constant height provider.
+        // constant height provider: `ConstantHeight`, not a degenerate `Uniform`.
         let hp = p_hp(&j(r#"{"type":"constant","value":{"absolute":42}}"#)).unwrap();
-        assert!(matches!(hp, HP::Uniform(YA::Abs(42), YA::Abs(42))));
+        assert!(matches!(hp, HP::Const(YA::Abs(42))));
         assert!(p_hp(&j(r#"{"type":"nope"}"#)).is_none());
         assert!(
             p_hp(&j(r#"{"type":"uniform"}"#)).is_none(),

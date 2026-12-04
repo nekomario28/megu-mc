@@ -56,11 +56,11 @@ use std::time::{Duration, Instant};
 use crate::block_registry::{breg, BReg};
 use crate::worldgen::DimId;
 use crate::{
-    block_at, block_at_cached, block_at_cached_dim, drowned_should_hide_in_water,
-    enderman_stared_at, entity_distance_sq, entity_spec_by_id, height_at, item_to_name,
-    live_mob_block_hit, live_mob_states, mob_cell_solid, mob_drowning_submerged, mob_in_lava,
-    mob_in_water, pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client,
-    LiveMobPlayer, Mob, MobBehaviorState, CHUNK_VERSION_SEQ,
+    block_at_cached_dim, block_at_dim, drowned_should_hide_in_water, enderman_stared_at,
+    entity_distance_sq, entity_spec_by_id, height_at_dim, item_to_name, live_mob_block_hit,
+    live_mob_states, mob_drowning_submerged_dim, mob_in_lava_dim, mob_in_water_dim, mob_passable,
+    pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client, LiveMobPlayer, Mob,
+    MobBehaviorState, CHUNK_VERSION_SEQ,
 };
 
 // ---------------------------------------------------------------------------
@@ -350,17 +350,15 @@ pub(crate) struct MobEnv {
     pub feet_state: u32,
     pub in_water: bool,
     pub in_lava: bool,
-    /// `mob_drowning_submerged(etype, x, y, z)` at `probe_pos` (OW only).
+    /// `mob_drowning_submerged_dim(dim, etype, x, y, z)` at `probe_pos`.
     pub submerged: bool,
-    /// `mob_cell_solid(x, y+1, z)` at `probe_pos` (OW only).
+    /// `mob_cell_solid(x, y+1, z)` on `dim`'s block view.
     pub cell_solid: bool,
-    /// `block_at_cached_dim(dim, bx, by+1, bz)` for non-OW dims.
-    pub above_state: u32,
-    /// `height_at(bx, bz)`.
+    /// `height_at_dim(dim, bx, bz)`.
     pub sky_height: i32,
-    /// `block_at_cached(bx, by+2, bz)`.
+    /// `block_at_cached_dim(dim, bx, by+2, bz)`.
     pub sky_air2: u32,
-    /// `block_at(bx, by-1, bz)` for the sheep graze check (OW only).
+    /// `block_at_dim(dim, bx, by-1, bz)` for the sheep graze check.
     pub below_block: u32,
 }
 
@@ -396,8 +394,9 @@ impl MobEnv {
         }
     }
 
-    /// `by + 1 >= height_at(bx, bz) && block_at_cached(bx, by + 2, bz) == 0`,
-    /// probed or recomputed — same epoch rule as `submerged_or`.
+    /// `by + 1 >= height_at_dim(dim, bx, bz) && block_at_cached_dim(dim, bx,
+    /// by + 2, bz) == 0`, probed or recomputed — same epoch rule as
+    /// `submerged_or`.
     pub(crate) fn sky_visible_or(&self, fresh: bool, by: i32, compute: impl FnOnce() -> bool) -> bool {
         if fresh {
             by + 1 >= self.sky_height && self.sky_air2 == 0
@@ -406,7 +405,7 @@ impl MobEnv {
         }
     }
 
-    /// `height_at(bx, bz)` for the rain check — same epoch rule.
+    /// `height_at_dim(dim, bx, bz)` for the rain check — same epoch rule.
     pub(crate) fn sky_height_or(&self, fresh: bool, compute: impl FnOnce() -> i32) -> i32 {
         if fresh {
             self.sky_height
@@ -415,7 +414,8 @@ impl MobEnv {
         }
     }
 
-    /// `block_at(bx, by - 1, bz)` for the sheep graze check — same epoch rule.
+    /// `block_at_dim(dim, bx, by - 1, bz)` for the sheep graze check — same
+    /// epoch rule.
     pub(crate) fn below_or(&self, fresh: bool, compute: impl FnOnce() -> u32) -> u32 {
         if fresh {
             self.below_block
@@ -424,15 +424,6 @@ impl MobEnv {
         }
     }
 
-    /// `block_at_cached_dim(dim, bx, by + 1, bz)` for non-OW suffocation —
-    /// same epoch rule.
-    pub(crate) fn above_or(&self, fresh: bool, compute: impl FnOnce() -> u32) -> u32 {
-        if fresh {
-            self.above_state
-        } else {
-            compute()
-        }
-    }
 }
 
 /// Pet-teleport plan for etype 15|122. `state` is the recorded
@@ -513,41 +504,38 @@ pub(crate) struct MobPlan {
 // ---------------------------------------------------------------------------
 
 /// The env probe block serial `commit_live_mob_dimension` ran inline. Reads are
-/// the same expressions, same order, same early-outs.
-pub(crate) fn env_probe(dim: DimId, reg: &BReg, etype: i64, pos: (f64, f64, f64)) -> MobEnv {
+/// the same expressions, same order, same early-outs — every one of them
+/// through `dim`'s own reader, so a Nether or End mob probes its own blocks
+/// instead of the Overworld blocks at the same coordinates.
+///
+/// `_reg` is the seam's registry hand-off from the caller: every read below is
+/// either a dimension-keyed block view or a `reg`-free predicate, so the probe
+/// needs no registry of its own — but the parameter stays because the caller
+/// and the inline fallback share this signature.
+pub(crate) fn env_probe(dim: DimId, _reg: &BReg, etype: i64, pos: (f64, f64, f64)) -> MobEnv {
     let [bx, by, bz] = [
         pos.0.floor() as i32,
         pos.1.floor() as i32,
         pos.2.floor() as i32,
     ];
     let feet_state = block_at_cached_dim(dim, bx, by, bz);
-    let ow = dim == DimId::Overworld;
-    let (in_water, in_lava) = if ow {
-        (
-            mob_in_water(etype, pos.0, pos.1, pos.2),
-            mob_in_lava(etype, pos.0, pos.1, pos.2),
-        )
-    } else {
-        (
-            reg.has_water(feet_state),
-            reg.fluid_name(feet_state) == "minecraft:lava",
-        )
-    };
+    // `Entity.getOnPos`'s cell above the feet: `Mob.checkInsideBlocks` asks
+    // whether it suffocates while the non-Overworld branch asks whether it
+    // blocks motion, so both consumers read this one cell.
+    let above_state = block_at_cached_dim(dim, bx, by + 1, bz);
     MobEnv {
         probe_pos: pos,
         feet_state,
-        in_water,
-        in_lava,
-        submerged: ow && mob_drowning_submerged(etype, pos.0, pos.1, pos.2),
-        cell_solid: ow && mob_cell_solid(pos.0, pos.1 + 1.0, pos.2),
-        above_state: if ow {
-            0
-        } else {
-            block_at_cached_dim(dim, bx, by + 1, bz)
-        },
-        sky_height: height_at(bx, bz),
-        sky_air2: block_at_cached(bx, by + 2, bz),
-        below_block: if ow { block_at(bx, by - 1, bz) } else { 0 },
+        in_water: mob_in_water_dim(dim, etype, pos.0, pos.1, pos.2),
+        in_lava: mob_in_lava_dim(dim, etype, pos.0, pos.1, pos.2),
+        submerged: mob_drowning_submerged_dim(dim, etype, pos.0, pos.1, pos.2),
+        // `mob_cell_solid(pos.0, pos.1 + 1.0, pos.2)` is
+        // `!mob_passable(block_at_cached(that cell))`; the same cell, the same
+        // predicate, read on `dim`'s block view.
+        cell_solid: !mob_passable(above_state),
+        sky_height: height_at_dim(dim, bx, bz),
+        sky_air2: block_at_cached_dim(dim, bx, by + 2, bz),
+        below_block: block_at_dim(dim, bx, by - 1, bz),
     }
 }
 
@@ -1282,6 +1270,18 @@ struct MobJobInput {
     eye_height: f32,
 }
 
+/// `true` for the entity types that carry a tameable pet behavior — the
+/// registry decides which those are (`MobBehaviorState::for_etype` builds the
+/// cat and wolf states from the same table the live mob gets), so the probe
+/// never names an entity id. A parrot carries a pet state but no follow
+/// teleport (`pet_probe` matches cat and wolf only).
+fn has_pet_follow_state(etype: i64) -> bool {
+    matches!(
+        MobBehaviorState::for_etype(etype),
+        Some(MobBehaviorState::Cat(_) | MobBehaviorState::Wolf(_))
+    )
+}
+
 /// One mob's probe bundle. Shared by the pool's compute closure and (through
 /// [`env_or`] and [`MobPlanSet::targeting`]) by the inline fallback, so the
 /// off-tick and serial paths run the same expressions.
@@ -1298,7 +1298,7 @@ fn probe_mob(
 ) -> Result<MobPlan, ()> {
     let reg = breg().ok_or(())?;
     let env = env_probe(dim, reg, job.mob.etype, job.pos);
-    let pet = matches!(job.mob.etype, 15 | 122)
+    let pet = has_pet_follow_state(job.mob.etype)
         .then(|| pet_probe(dim, reg, job.mob.eid, job.pos, players));
     let provoked = job.hurt_at.elapsed() < Duration::from_secs(10);
     let targeting = compute_targeting(
@@ -1543,7 +1543,6 @@ mod tests {
             in_lava: false,
             submerged: true,
             cell_solid: true,
-            above_state: 0,
             sky_height: 64,
             sky_air2: 0,
             below_block: 0,
@@ -1946,7 +1945,6 @@ mod tests {
             && a.env.in_lava == b.env.in_lava
             && a.env.submerged == b.env.submerged
             && a.env.cell_solid == b.env.cell_solid
-            && a.env.above_state == b.env.above_state
             && a.env.sky_height == b.env.sky_height
             && a.env.sky_air2 == b.env.sky_air2
             && a.env.below_block == b.env.below_block
@@ -2353,5 +2351,221 @@ mod tests {
             hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
             eye_height: spec.eye_height,
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // `env_probe` is dimension-complete: every read below describes the
+    // dimension the probe was asked about. Each fixture seeds ONE coordinate in
+    // all three dimensions with different blocks, so an answer that came from
+    // the Overworld reader instead of the probed dimension's reporter cannot
+    // agree with the assertions.
+    // -----------------------------------------------------------------------
+
+    /// One seeded overlay cell, restored on drop. `set_block_dim` would also
+    /// book light edits, band patches and scheduled fluid/leaf ticks — side
+    /// effects a read-only probe fixture would have to unpick — and the block
+    /// views `env_probe` reads consult the overlay first, so writing it is
+    /// enough to pin the answer.
+    #[cfg(megu_vanilla_data)]
+    struct SeededCell {
+        dim: DimId,
+        x: i32,
+        y: i32,
+        z: i32,
+        saved: Option<u32>,
+    }
+
+    #[cfg(megu_vanilla_data)]
+    impl SeededCell {
+        fn set(dim: DimId, x: i32, y: i32, z: i32, st: u32) -> Self {
+            let key = (dim, x >> 4, z >> 4);
+            let mut w = crate::world().write(&key);
+            let saved = w
+                .entry(key)
+                .or_default()
+                .insert(crate::local_idx(x, y, z), st);
+            Self {
+                dim,
+                x,
+                y,
+                z,
+                saved,
+            }
+        }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    impl Drop for SeededCell {
+        fn drop(&mut self) {
+            let key = (self.dim, self.x >> 4, self.z >> 4);
+            let idx = crate::local_idx(self.x, self.y, self.z);
+            let mut w = crate::world().write(&key);
+            let cell = w.entry(key).or_default();
+            match self.saved {
+                Some(prev) => {
+                    cell.insert(idx, prev);
+                }
+                None => {
+                    cell.remove(&idx);
+                }
+            }
+        }
+    }
+
+    /// The one cell every fixture writes: feet at `(5, 60, 5)`, head at
+    /// `(5, 61, 5)`.
+    #[cfg(megu_vanilla_data)]
+    const SEED_CELL: (i32, i32, i32) = (5, 60, 5);
+
+    /// A zombie's probe position — 0.6 x 1.95 with a 1.74 eye height, so its
+    /// body spans the feet column `60..=61` and its eye sits inside `(5,61,5)`.
+    #[cfg(megu_vanilla_data)]
+    const PROBE_POS: (f64, f64, f64) = (5.5, 60.0, 5.5);
+
+    /// Seed `[Overworld, Nether, End]`'s feet and head cells at
+    /// [`SEED_CELL`] with the states given, in one call so no fixture can
+    /// seed one dimension and probe another.
+    #[cfg(megu_vanilla_data)]
+    fn seed_three_dims(feet: [u32; 3], above: [u32; 3]) -> Vec<SeededCell> {
+        let dims = [DimId::Overworld, DimId::Nether, DimId::End];
+        let (x, y, z) = SEED_CELL;
+        let mut cells = Vec::with_capacity(2 * dims.len());
+        for (k, dim) in dims.into_iter().enumerate() {
+            cells.push(SeededCell::set(dim, x, y, z, feet[k]));
+            cells.push(SeededCell::set(dim, x, y + 1, z, above[k]));
+        }
+        cells
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn probe_dim(dim: DimId, etype: i64) -> MobEnv {
+        let reg = breg().expect("the block registry loads with vanilla data");
+        env_probe(dim, reg, etype, PROBE_POS)
+    }
+
+    /// Nether lava is the Nether's: the Nether probe reads the Nether cell, so
+    /// the Overworld water at the very same coordinates neither wets the mob
+    /// nor hides the lava it is standing in.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn env_probe_reads_nether_lava_not_overworld_water() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let water = crate::name_to_state("water").expect("water");
+        let lava = crate::name_to_state("lava").expect("lava");
+        let air = crate::name_to_state("air").unwrap_or(0);
+        let _seeded = seed_three_dims([water, lava, air], [water, lava, air]);
+        let etype = crate::name_to_etype("minecraft:zombie").expect("zombie");
+
+        let nether = probe_dim(DimId::Nether, etype);
+        assert_eq!(
+            nether.feet_state, lava,
+            "the Nether probe must read the Nether feet cell"
+        );
+        assert!(
+            nether.in_lava,
+            "a Nether mob standing in Nether lava is in lava"
+        );
+        assert!(!nether.in_water, "Nether lava is not Nether water");
+        assert!(
+            !nether.submerged,
+            "a lava cell does not submerge the eye in water"
+        );
+        assert!(!nether.cell_solid, "lava does not suffocate");
+
+        let overworld = probe_dim(DimId::Overworld, etype);
+        assert_eq!(
+            overworld.feet_state, water,
+            "the Overworld probe must read the Overworld feet cell"
+        );
+        assert!(
+            overworld.in_water,
+            "the Overworld mob at that cell is in water"
+        );
+        assert!(!overworld.in_lava, "Overworld water is not lava");
+        assert!(
+            overworld.submerged,
+            "the eye sits inside the water cell above the feet"
+        );
+
+        let end = probe_dim(DimId::End, etype);
+        assert_eq!(
+            end.feet_state, air,
+            "the End probe must read the End feet cell"
+        );
+        assert!(
+            !end.in_water && !end.in_lava,
+            "the End cell at these coordinates is dry"
+        );
+    }
+
+    /// Water is detected in the dimension that holds it. The Overworld cell is
+    /// air, so an `env_probe` that fell back to the Overworld readers would
+    /// report Nether and End water as dry.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn env_probe_reads_nether_and_end_water_from_their_own_cells() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let air = crate::name_to_state("air").unwrap_or(0);
+        let water = crate::name_to_state("water").expect("water");
+        let _seeded = seed_three_dims([air, water, water], [air, water, water]);
+        let etype = crate::name_to_etype("minecraft:zombie").expect("zombie");
+
+        for dim in [DimId::Nether, DimId::End] {
+            let env = probe_dim(dim, etype);
+            assert_eq!(
+                env.feet_state, water,
+                "{dim:?}: the probe must read its own water cell"
+            );
+            assert!(env.in_water, "{dim:?}: the mob is standing in water");
+            assert!(!env.in_lava, "{dim:?}: water is not lava");
+            assert!(
+                env.submerged,
+                "{dim:?}: the eye sits inside the water cell above the feet"
+            );
+            assert!(!env.cell_solid, "{dim:?}: water does not suffocate");
+        }
+
+        let overworld = probe_dim(DimId::Overworld, etype);
+        assert_eq!(overworld.feet_state, air, "the Overworld cell is air");
+        assert!(
+            !overworld.in_water && !overworld.in_lava && !overworld.submerged,
+            "Nether and End water must not wet the Overworld mob at that cell"
+        );
+    }
+
+    /// The suffocating head cell is the probed dimension's: the End holds stone
+    /// above the feet while the same coordinates are air in the Overworld and
+    /// lava in the Nether, and only the End probe reports the cell solid.
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn env_probe_reads_the_end_suffocating_cell_not_the_overworld_one() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let air = crate::name_to_state("air").unwrap_or(0);
+        let lava = crate::name_to_state("lava").expect("lava");
+        let stone = crate::name_to_state("stone").expect("stone");
+        // Overworld: solid feet, air head. Nether: lava. End: air feet, stone head.
+        let _seeded = seed_three_dims([stone, lava, air], [air, lava, stone]);
+        let etype = crate::name_to_etype("minecraft:zombie").expect("zombie");
+
+        let end = probe_dim(DimId::End, etype);
+        assert!(
+            end.cell_solid,
+            "a solid End head cell suffocates a mob standing in the End"
+        );
+        assert_eq!(end.feet_state, air, "the End feet cell is the End's air");
+
+        let overworld = probe_dim(DimId::Overworld, etype);
+        assert!(!overworld.cell_solid, "an air head cell does not suffocate");
+        assert_eq!(
+            overworld.feet_state, stone,
+            "the Overworld feet cell is solid"
+        );
+
+        let nether = probe_dim(DimId::Nether, etype);
+        assert!(!nether.cell_solid, "lava does not suffocate");
+        assert!(nether.in_lava, "the Nether mob is standing in lava");
     }
 }

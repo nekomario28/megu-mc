@@ -3233,6 +3233,111 @@ pub fn wind_charge_flips_block(block: &str) -> bool {
         || block == "lever"
 }
 
+/// The conversion half of a vanilla `thunderHit` override. `Pig` and
+/// `Villager` use the same shared copy rules (`NoAi`, custom name, custom-name
+/// visibility, persistence), then differ in the type-specific details these
+/// accessors expose to the conversion owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThunderHitConversion {
+    ZombifiedPiglinFromPig,
+    WitchFromVillager,
+}
+
+/// The entity-state fields a conversion copies before discarding the struck
+/// mob. Position/rotation, `NoAi`, custom name state and persistence are common
+/// to both vanilla conversions; baby state is pig-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThunderHitCopyRules {
+    pub position_rotation: bool,
+    pub no_ai: bool,
+    pub baby: bool,
+    pub custom_name: bool,
+    pub custom_name_visible: bool,
+    pub persistence_required: bool,
+}
+
+impl ThunderHitConversion {
+    pub fn target_entity(self) -> &'static str {
+        match self {
+            Self::ZombifiedPiglinFromPig => "zombified_piglin",
+            Self::WitchFromVillager => "witch",
+        }
+    }
+
+    /// `Pig.thunderHit` puts a golden sword in the conversion's main hand;
+    /// `Villager.thunderHit` does not arm the witch.
+    pub fn mainhand_item(self) -> Option<&'static str> {
+        match self {
+            Self::ZombifiedPiglinFromPig => Some("golden_sword"),
+            Self::WitchFromVillager => None,
+        }
+    }
+
+    pub fn copy_rules(self) -> ThunderHitCopyRules {
+        ThunderHitCopyRules {
+            position_rotation: true,
+            no_ai: true,
+            baby: matches!(self, Self::ZombifiedPiglinFromPig),
+            custom_name: true,
+            custom_name_visible: true,
+            persistence_required: true,
+        }
+    }
+
+    /// `Villager.thunderHit` finalizes the witch with `MobSpawnType.CONVERSION`;
+    /// the pig conversion constructs the zombified piglin without that spawn
+    /// finalizer.
+    pub fn finalizes_conversion_spawn(self) -> bool {
+        matches!(self, Self::WitchFromVillager)
+    }
+
+    /// The villager conversion releases the villager's brain POIs and adds the
+    /// witch with its passengers; the pig conversion does neither.
+    pub fn releases_villager_pois(self) -> bool {
+        matches!(self, Self::WitchFromVillager)
+    }
+
+    pub fn adds_with_passengers(self) -> bool {
+        matches!(self, Self::WitchFromVillager)
+    }
+}
+
+/// Exact owner-level outcome of the six vanilla 1.21.1 `thunderHit` overrides.
+/// `BaseLightning` is the inherited lightning damage/fire path; conversion
+/// failure or peaceful difficulty falls back to it for pig and villager.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThunderHitAction {
+    NoEffect,
+    BaseLightning,
+    BaseLightningThenPowerCreeper,
+    ToggleMooshroomVariant,
+    Convert(ThunderHitConversion),
+    LightningDamage(f32),
+}
+
+/// Dispatch by entity type and difficulty. Bytecode evidence:
+/// `ArmorStand.thunderHit` is an empty method; `Turtle.thunderHit` hurts for
+/// `Float.MAX_VALUE`; `Creeper` delegates to base lightning then powers; `MushroomCow` toggles
+/// red/brown behind the bolt-UUID guard; `Pig` and `Villager` convert only when
+/// difficulty is not peaceful. This is an algorithmic dispatch over the six
+/// overrides, not a content lookup: the target/equipment facts are exposed by
+/// [`ThunderHitConversion`] for the conversion owner.
+pub fn vanilla_thunder_hit_action(entity_name: &str, peaceful: bool) -> ThunderHitAction {
+    match mob_behavior_id(entity_name) {
+        "armor_stand" => ThunderHitAction::NoEffect,
+        "turtle" => ThunderHitAction::LightningDamage(f32::MAX),
+        "creeper" => ThunderHitAction::BaseLightningThenPowerCreeper,
+        "mooshroom" => ThunderHitAction::ToggleMooshroomVariant,
+        "pig" if !peaceful => {
+            ThunderHitAction::Convert(ThunderHitConversion::ZombifiedPiglinFromPig)
+        }
+        "villager" if !peaceful => {
+            ThunderHitAction::Convert(ThunderHitConversion::WitchFromVillager)
+        }
+        _ => ThunderHitAction::BaseLightning,
+    }
+}
+
 /// Bogged arrows apply Poison I for the 1.21.1 four-second tipped-arrow hit.
 pub fn bogged_arrow_poison() -> (i32, u16) {
     (0, 80)
@@ -3246,10 +3351,36 @@ pub fn bogged_max_hp() -> f32 {
     16.0
 }
 
-/// Shearing removes both head mushrooms and leaves the bogged alive; vanilla
-/// drops the two mushroom items and makes the operation irreversible.
-pub fn bogged_shear_mushrooms(sheared: bool) -> Option<(&'static str, u8)> {
-    (!sheared).then_some(("brown_mushroom", 2))
+/// `Bogged.readyForShearing`: `!isSheared() && isAlive()`.
+pub fn bogged_ready_for_shearing(alive: bool, sheared: bool) -> bool {
+    !sheared && alive
+}
+
+/// Server-side `Bogged.shear`: roll the data-driven
+/// `minecraft:shearing/bogged` shearing table, then write `DATA_SHEARED`.
+/// The table performs two independent red/brown mushroom rolls. Returning `None`
+/// is fail-closed when the loot table or item registry is unavailable; a live
+/// shear caller must not consume the interaction on that missing-data path.
+pub(crate) fn shear_bogged(mob: &Mob) -> Option<Vec<Stack>> {
+    if !etype_is(mob.etype, "bogged") {
+        return None;
+    }
+    let alive = *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+    if !bogged_ready_for_shearing(alive, is_bogged_sheared(mob.eid)) {
+        return None;
+    }
+    let mut rng = Lcg::new(world_rng::next_u64());
+    let loot = crate::chest_loot::evaluate_loot_table_by_id(
+        "minecraft:shearing/bogged",
+        &crate::chest_loot::LootContext::default(),
+        &mut rng,
+    )?;
+    let mut stacks = Vec::with_capacity(loot.len());
+    for item in &loot {
+        stacks.push(loot_item_to_stack_logged(item, None)?);
+    }
+    set_bogged_sheared(mob.eid, true);
+    Some(stacks)
 }
 
 // ---------- P2: mob gamerules ----------
@@ -7356,9 +7487,195 @@ mod mob_behaviors_tests {
         assert_eq!(bogged_arrow_poison(), (0, 80));
         assert_eq!(bogged_attack_interval_ticks(), 70);
         assert_eq!(bogged_max_hp(), 16.0);
-        assert_eq!(bogged_shear_mushrooms(false), Some(("brown_mushroom", 2)));
-        assert_eq!(bogged_shear_mushrooms(true), None);
+        assert!(bogged_ready_for_shearing(true, false));
+        assert!(!bogged_ready_for_shearing(false, false));
+        assert!(!bogged_ready_for_shearing(true, true));
     }
+}
+
+/// Regression tests for the vanilla `thunderHit` and shearing owners.
+#[cfg(test)]
+mod thunder_shear_parity_tests {
+    use super::*;
+
+    /// The four previously missing `thunderHit` overrides keep their exact
+    /// outcomes; peaceful difficulty selects the inherited base lightning path
+    /// for the two conversion mobs without consuming the conversion.
+    #[test]
+    fn thunder_hit_dispatch_matches_the_six_vanilla_overrides() {
+        assert_eq!(
+            vanilla_thunder_hit_action("armor_stand", false),
+            ThunderHitAction::NoEffect
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("turtle", false),
+            ThunderHitAction::LightningDamage(f32::MAX)
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("creeper", false),
+            ThunderHitAction::BaseLightningThenPowerCreeper
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("mooshroom", false),
+            ThunderHitAction::ToggleMooshroomVariant
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("pig", false),
+            ThunderHitAction::Convert(ThunderHitConversion::ZombifiedPiglinFromPig)
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("villager", false),
+            ThunderHitAction::Convert(ThunderHitConversion::WitchFromVillager)
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("pig", true),
+            ThunderHitAction::BaseLightning
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("villager", true),
+            ThunderHitAction::BaseLightning
+        );
+        assert_eq!(
+            vanilla_thunder_hit_action("cow", false),
+            ThunderHitAction::BaseLightning
+        );
+
+        let piglin = ThunderHitConversion::ZombifiedPiglinFromPig;
+        assert_eq!(piglin.target_entity(), "zombified_piglin");
+        assert_eq!(piglin.mainhand_item(), Some("golden_sword"));
+        assert_eq!(
+            piglin.copy_rules(),
+            ThunderHitCopyRules {
+                position_rotation: true,
+                no_ai: true,
+                baby: true,
+                custom_name: true,
+                custom_name_visible: true,
+                persistence_required: true,
+            }
+        );
+        assert!(!piglin.finalizes_conversion_spawn());
+        assert!(!piglin.releases_villager_pois());
+        assert!(!piglin.adds_with_passengers());
+
+        let witch = ThunderHitConversion::WitchFromVillager;
+        assert_eq!(witch.target_entity(), "witch");
+        assert_eq!(witch.mainhand_item(), None);
+        assert_eq!(
+            witch.copy_rules(),
+            ThunderHitCopyRules {
+                position_rotation: true,
+                no_ai: true,
+                baby: false,
+                custom_name: true,
+                custom_name_visible: true,
+                persistence_required: true,
+            }
+        );
+        assert!(witch.finalizes_conversion_spawn());
+        assert!(witch.releases_villager_pois());
+        assert!(witch.adds_with_passengers());
+    }
+
+    /// `minecraft:shearing/bogged` is two independent one-count rolls over the
+    /// red/brown mushroom entries. Deterministic seeds must reach both varieties
+    /// through the table rather than a fixed single-mushroom outcome.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn bogged_shear_rolls_the_data_driven_mushroom_table_and_sets_sheared() {
+        let _guard = world_guard();
+        let bogged = new_live_mob(
+            name_to_etype("bogged").expect("bogged is a registered type"),
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            16.0,
+            None,
+        );
+        let eid = bogged.eid;
+        let old_rng = world_rng::saved_state();
+        set_bogged_sheared(eid, false);
+        let mut saw_red = false;
+        let mut saw_brown = false;
+        for seed in 1..=64_u64 {
+            set_bogged_sheared(eid, false);
+            world_rng::seed(seed);
+            let stacks = shear_bogged(&bogged).expect("bogged shearing loot table must resolve");
+            assert!(is_bogged_sheared(eid), "shearing writes DATA_SHEARED");
+            assert_eq!(
+                stacks.iter().map(|stack| stack.1 as i32).sum::<i32>(),
+                2,
+                "the vanilla table has exactly two one-count rolls"
+            );
+            for stack in stacks {
+                match item_to_name(stack.0).unwrap_or("") {
+                    "red_mushroom" | "minecraft:red_mushroom" => {
+                        saw_red = true;
+                        assert_eq!(stack.1, 1);
+                    }
+                    "brown_mushroom" | "minecraft:brown_mushroom" => {
+                        saw_brown = true;
+                        assert_eq!(stack.1, 1);
+                    }
+                    other => panic!("unexpected bogged shear drop {other}"),
+                }
+            }
+            if saw_red && saw_brown {
+                break;
+            }
+        }
+        assert!(saw_red, "64 deterministic seeds never rolled a red mushroom");
+        assert!(saw_brown, "64 deterministic seeds never rolled a brown mushroom");
+        set_bogged_sheared(eid, true);
+        assert!(shear_bogged(&bogged).is_none(), "a sheared bogged is not shearable");
+        set_bogged_sheared(eid, false);
+        *bogged.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        assert!(shear_bogged(&bogged).is_none(), "a dead bogged is not shearable");
+        *bogged.hp.lock().unwrap_or_else(|e| e.into_inner()) = 16.0;
+        set_bogged_sheared(eid, false);
+        world_rng::restore(old_rng);
+        forget_mob_meta(eid);
+    }
+
+    /// The turtle's bowl is not a hardcoded `thunderHit` drop: vanilla's
+    /// `entities/turtle` table has a one-roll bowl pool conditioned on
+    /// `damage_source_properties` tag `minecraft:is_lightning`. The behavior
+    /// half only needs the bytecode `Float.MAX_VALUE` lightning hurt; the death
+    /// loot owner must preserve that lightning damage type.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn turtle_bowl_comes_from_lightning_conditioned_death_loot() {
+        let mut lightning_ctx = crate::chest_loot::LootContext {
+            damage_source_is_lightning: true,
+            ..Default::default()
+        };
+        let mut rng = Lcg::new(0x5EED_7AB1);
+        let drops = crate::chest_loot::evaluate_loot_table_by_id(
+            "minecraft:entities/turtle",
+            &lightning_ctx,
+            &mut rng,
+        )
+        .expect("turtle death loot table must resolve");
+        assert!(
+            drops
+                .iter()
+                .any(|item| item.item.trim_start_matches("minecraft:") == "bowl" && item.count == 1),
+            "lightning death loot must contain exactly one bowl roll: {drops:?}"
+        );
+        lightning_ctx.damage_source_is_lightning = false;
+        let drops = crate::chest_loot::evaluate_loot_table_by_id(
+            "minecraft:entities/turtle",
+            &lightning_ctx,
+            &mut rng,
+        )
+        .expect("turtle death loot table must resolve");
+        assert!(
+            !drops
+                .iter()
+                .any(|item| item.item.trim_start_matches("minecraft:") == "bowl"),
+            "the bowl pool is conditional on lightning damage: {drops:?}"
+        );
+    }
+
 }
 
 /// P2 parity tests: neutral-mob gamerules and entity cramming.

@@ -11667,8 +11667,8 @@ fn build_stable_shadow_uniforms(
     for (index, &end) in splits.iter().enumerate() {
         uniforms.cascade_splits[index] = end;
     }
-    for lane in splits.len()..4 {
-        uniforms.cascade_splits[lane] = far;
+    for slot in uniforms.cascade_splits.iter_mut().skip(splits.len()) {
+        *slot = far;
     }
     StableShadow { uniforms, orthos }
 }

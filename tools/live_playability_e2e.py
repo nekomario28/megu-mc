@@ -457,6 +457,7 @@ class SessionResult:
     overlay_waited: bool = False
     create_factory_bytes: int = 0
     create_factory_valid: bool = False
+    integrated_child_cleanup: dict = field(default_factory=dict)
 
     def combined_lines(self):
         return self.stderr_lines + self.stdout_text.splitlines()
@@ -472,6 +473,96 @@ def _scrub_env(extra):
 
 def valid_create_factory(data):
     return len(data) >= 9 and data[:4] in (b"MCF1", b"MCF2")
+
+
+def _linux_child_pids(pid):
+    """Direct child process ids of ``pid`` on Linux, empty elsewhere."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return set()
+    children = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(errors="replace")
+        except OSError:
+            continue
+        for line in status.splitlines():
+            parts = line.split()
+            if line.startswith("PPid:") and len(parts) > 1 and parts[1] == str(pid):
+                children.add(int(entry.name))
+                break
+    return children
+
+
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+        if stat.rpartition(")")[2].split()[0] == "Z":
+            return False
+    except OSError:
+        pass
+    except (IndexError, ValueError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def wait_for_integrated_servers(pids, timeout):
+    """Wait for integrated-server child processes a client may outlive.
+
+    The client guard is supposed to SIGTERM and reap its server, but the gate
+    must not make the next launch depend on that client-side contract holding
+    in every shipped binary. Two servers sharing one world write the same
+    ``world_overlay.bin.tmp`` name; when their atomic renames interleave the
+    loser sees ENOENT and the restart leg reports a spurious persistence
+    failure. Track direct children while the client runs, then do not return
+    until those servers have exited (or this bounded cleanup timeout expires).
+    """
+    deadline = time.monotonic() + timeout
+    initial = {pid for pid in pids if _pid_alive(pid)}
+    remaining = set(initial)
+    stats = {
+        "tracked": len(pids),
+        "lingering": len(initial),
+        "waited": bool(initial),
+        "sigterm": False,
+        "sigkill": False,
+    }
+    while remaining and time.monotonic() < deadline:
+        remaining = {pid for pid in remaining if _pid_alive(pid)}
+        if not remaining:
+            return stats
+        time.sleep(0.05)
+    stats["sigterm"] = bool(remaining)
+    for pid in remaining:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    kill_deadline = time.monotonic() + 5.0
+    while time.monotonic() < kill_deadline:
+        remaining = {pid for pid in remaining if _pid_alive(pid)}
+        if not remaining:
+            return stats
+        time.sleep(0.05)
+    stats["sigkill"] = bool(remaining)
+    for pid in remaining:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    return stats
 
 
 def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
@@ -518,6 +609,17 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
 
     stderr_lines = []
     stdout_parts = []
+    integrated_child_pids = set()
+    integrated_child_lock = threading.Lock()
+    integrated_child_scan_stop = threading.Event()
+
+    def scan_integrated_children():
+        while not integrated_child_scan_stop.is_set():
+            found = _linux_child_pids(proc.pid)
+            if found:
+                with integrated_child_lock:
+                    integrated_child_pids.update(found)
+            integrated_child_scan_stop.wait(0.05)
 
     def read_stderr():
         for raw in proc.stderr:
@@ -529,6 +631,7 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
     threads = [
         threading.Thread(target=read_stderr, daemon=True),
         threading.Thread(target=read_stdout, daemon=True),
+        threading.Thread(target=scan_integrated_children, daemon=True),
     ]
     for thread in threads:
         thread.start()
@@ -560,6 +663,11 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
         except subprocess.TimeoutExpired:
             result.exit_code = None
 
+    integrated_child_scan_stop.set()
+    with integrated_child_lock:
+        tracked_child_pids = set(integrated_child_pids)
+    result.integrated_child_cleanup = wait_for_integrated_servers(
+        tracked_child_pids, save_timeout)
     for thread in threads:
         thread.join(timeout=5)
     proc.stdout.close()

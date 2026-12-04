@@ -2430,6 +2430,9 @@ impl Client {
         });
         state.tx_queue = Some(queue);
         state.tx_writer = Some(writer);
+        drop(state);
+        #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+        aeronautics_portal_sync_for_client(self);
         Ok(())
     }
 
@@ -10798,6 +10801,15 @@ fn end_portal_spawn_sound(dim: DimId, x: f64, y: f64, z: f64) {
 /// replays vanilla `sendGameRulesToPlayer` for every client — entity event 22
 /// (reduced F3 debug) or 23 (full), addressed to the recipient's own entity.
 fn gamerule_watch_tick() {
+    // `main.rs` orders this play-protocol stage after `aeronautics_sync` in
+    // the consolidated game tick. The portal drain therefore runs in the same
+    // tick the physics pass produced it, while this file remains the owner of
+    // the player/protocol commit seam.
+    #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+    {
+        aeronautics_portal_transfer_tick();
+        aeronautics_portal_straddle_tick();
+    }
     static LAST: AtomicI32 = AtomicI32::new(-1);
     let now = gamerule_live_value("reducedDebugInfo") != 0;
     let last = LAST.swap(now as i32, Ordering::Relaxed);
@@ -12020,6 +12032,539 @@ fn switch_client_dimension(
     // sender locks were released above so this re-enters them cleanly.
     drop(ack);
     chunk_send_for_client(me, true);
+    #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+    aeronautics_portal_sync_for_client(me);
+}
+
+/// The dimension id MSP1 names on the wire. Registered dimensions use their
+/// canonical id; an unregistered synthetic slot still gets a deterministic
+/// fallback rather than an empty resource location.
+fn seamless_dimension_wire_id(dim: DimId) -> String {
+    let id = dim.dimension_id();
+    if id.is_empty() {
+        format!("megu:dim_{}", dim.raw())
+    } else {
+        id.to_string()
+    }
+}
+
+/// Emit one `megu:portal_seamless_v1` packet to a client. Vanilla clients
+/// ignore the unknown plugin channel; Megu clients fail closed in the shared
+/// codec when the frame is malformed.
+fn send_seamless_portal_packet(me: &Client, packet: &SeamlessPortalPacket) {
+    debug_assert_eq!(SEAMLESS_PORTAL_CHANNEL, "megu:portal_seamless_v1");
+    let mut body = Vec::with_capacity(SEAMLESS_PORTAL_CHANNEL.len() + 64);
+    write_str(&mut body, SEAMLESS_PORTAL_CHANNEL);
+    body.extend_from_slice(&encode_seamless_portal_packet(packet));
+    let _ = send_packet(
+        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+        body,
+    );
+}
+
+/// Emit the MSP1 commit half of an authoritative dimension switch. The
+/// vanilla respawn/chunk stream remains the compatibility path; this frame is
+/// the seamless client's crossfade/momentum contract for the same transition.
+fn send_seamless_dim_commit(
+    me: &Client,
+    target_dim: DimId,
+    landing: (f64, f64, f64),
+    entry_vel: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) {
+    static MSP1_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
+    let commit = SeamlessDimCommit {
+        transfer_id: MSP1_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+        target_dim_id: seamless_dimension_wire_id(target_dim),
+        landing_pos: [landing.0, landing.1, landing.2],
+        landing_vel: [
+            entry_vel[0] as f32,
+            entry_vel[1] as f32,
+            entry_vel[2] as f32,
+        ],
+        landing_yaw: yaw,
+        landing_pitch: pitch,
+        crossfade_ms: seamless_portal::DEFAULT_CROSSFADE_MS,
+        keep_momentum: true,
+    };
+    send_seamless_portal_packet(me, &SeamlessPortalPacket::CommitTransfer(commit));
+}
+
+// ---------------------------------------------------------------------------
+// Aeronautics portal coupling (mod-suite + create-offload)
+// ---------------------------------------------------------------------------
+
+/// `APS1` is the subworld-sync extension frame carrying one airship straddle.
+/// The existing SW6D decoder rejects unknown magic and ignores the frame, so
+/// current clients keep the base pose stream while portal-aware clients can
+/// consume both halves of the hull. Everything after the header is fixed-width
+/// big-endian numeric data; there are no attacker-controlled lengths.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+const AERONAUTICS_PORTAL_STRADDLE_MAGIC: [u8; 4] = *b"APS1";
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+const AERONAUTICS_PORTAL_STRADDLE_VERSION: u8 = 1;
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+type AeronauticsPortalCellKey = (DimId, i32, i32, i32);
+
+/// Upper bound on remembered endpoint cells: gate registration must not grow
+/// the lookup map without limit (`unbounded-global-registry`).
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+const MAX_PORTAL_ENDPOINTS: usize = 4096;
+
+/// Every interior cell of each confirmed gate endpoint, pointing at all gate
+/// ids that endpoint participates in. Vanilla portal pairing is many-to-one,
+/// so one destination frame can appear in several confirmed pairs.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_endpoint_gates() -> &'static Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>> {
+    static ENDPOINTS: OnceLock<Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>>> = OnceLock::new();
+    ENDPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Vertical-aperture geometry for one scanned nether-portal interior. For an
+/// X-spanning portal `u=+X, v=+Y, n=+Z`; for a Z-spanning one `u=-Z` keeps the
+/// basis right-handed (`u × v = +X`). The sign is a geometry convention, not a
+/// content table, and the same basis feeds both the kernel and the MSP1 gate.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_plane_frame(frame: NetherPortalFrame) -> Option<mod_offload::portal_link::PortalPlaneFrame> {
+    let centre_x = (f64::from(frame.min_x) + f64::from(frame.max_x) + 1.0) / 2.0;
+    let centre_y = (f64::from(frame.min_y) + f64::from(frame.max_y) + 1.0) / 2.0;
+    let centre_z = (f64::from(frame.min_z) + f64::from(frame.max_z) + 1.0) / 2.0;
+    let (u, v) = if frame.axis_x {
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    } else {
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+    };
+    mod_offload::portal_link::PortalPlaneFrame::new(
+        [centre_x, centre_y, centre_z],
+        u,
+        v,
+        f64::from(frame.width()) / 2.0,
+        f64::from(frame.height()) / 2.0,
+    )
+    .ok()
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_endpoint_hash(dim: DimId, frame: NetherPortalFrame) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for value in [
+        dim.raw() as i32,
+        frame.min_x,
+        frame.min_y,
+        frame.min_z,
+        frame.max_x,
+        frame.max_y,
+        frame.max_z,
+        i32::from(frame.axis_x),
+    ] {
+        hash = aeronautics_portal_hash_bytes(hash, &value.to_be_bytes());
+    }
+    hash
+}
+
+/// Stable identity of one confirmed endpoint pair. Endpoint order is canonical
+/// so crossing the same physical pair from either side replaces one gate rather
+/// than accumulating a duplicate reverse record.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_gate_id(
+    source_dim: DimId,
+    source_frame: NetherPortalFrame,
+    target_dim: DimId,
+    target_frame: NetherPortalFrame,
+) -> u64 {
+    let a = aeronautics_portal_endpoint_hash(source_dim, source_frame);
+    let b = aeronautics_portal_endpoint_hash(target_dim, target_frame);
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = aeronautics_portal_hash_bytes(hash, &lo.to_be_bytes());
+    aeronautics_portal_hash_bytes(hash, &hi.to_be_bytes())
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_remember_endpoint(
+    map: &mut HashMap<AeronauticsPortalCellKey, Vec<u64>>,
+    dim: DimId,
+    frame: NetherPortalFrame,
+    gate_id: u64,
+) {
+    for x in frame.min_x..=frame.max_x {
+        for y in frame.min_y..=frame.max_y {
+            for z in frame.min_z..=frame.max_z {
+                let key = (dim, x, y, z);
+                if !map.contains_key(&key) && map.len() >= MAX_PORTAL_ENDPOINTS {
+                    continue;
+                }
+                let ids = map.entry(key).or_default();
+                if !ids.contains(&gate_id) {
+                    ids.push(gate_id);
+                }
+            }
+        }
+    }
+}
+
+/// Convert the validated kernel gate into the MSP1 rectangle the client
+/// already renders through. MSP1 expresses in-plane rotation as one yaw about
+/// world Y, so only vertical portal apertures (horizontal `u`, vertical `v`)
+/// are representable exactly; anything else is rejected rather than visually
+/// approximated.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_gate_spec(
+    gate: &mod_offload::portal_link::PortalGateLink,
+) -> Result<megu_proto::seamless_portal::SeamlessGateSpec, String> {
+    let source_raw = u32::try_from(gate.source_dim).map_err(|_| "negative source dimension".to_string())?;
+    let target_raw = u32::try_from(gate.target_dim).map_err(|_| "negative target dimension".to_string())?;
+    let source_dim = DimId::from_raw(source_raw);
+    let target_dim = DimId::from_raw(target_raw);
+    for frame in [&gate.source_frame, &gate.target_frame] {
+        if frame.u[1].abs() > 1.0e-6
+            || frame.u[0].hypot(frame.u[2]) < 1.0 - 1.0e-6
+            || (frame.v[1] - 1.0).abs() > 1.0e-6
+        {
+            return Err("gate aperture is not a vertical portal frame".to_string());
+        }
+    }
+    let (su, tu) = (gate.source_frame.u, gate.target_frame.u);
+    let dot = (su[0] * tu[0] + su[2] * tu[2]).clamp(-1.0, 1.0);
+    let cross_y = su[0] * tu[2] - su[2] * tu[0];
+    let yaw_delta_deg = (-cross_y.atan2(dot).to_degrees()) as f32;
+    let f32x3 = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
+    let spec = megu_proto::seamless_portal::SeamlessGateSpec {
+        gate_id: gate.gate_id,
+        source_dim: seamless_dimension_wire_id(source_dim),
+        target_dim: seamless_dimension_wire_id(target_dim),
+        source_center: gate.source_frame.origin,
+        source_normal: f32x3(gate.source_frame.n),
+        source_right: f32x3(gate.source_frame.u),
+        source_up: f32x3(gate.source_frame.v),
+        half_width: gate.source_frame.half_u as f32,
+        half_height: gate.source_frame.half_v as f32,
+        target_center: gate.target_frame.origin,
+        target_normal: f32x3(gate.target_frame.n),
+        yaw_delta_deg,
+        scale_ratio: gate.scale as f32,
+        max_recursion: megu_proto::seamless_portal::DEFAULT_GATE_MAX_RECURSION,
+    };
+    spec.validate().map_err(|error| format!("MSP1 gate rejected: {error}"))?;
+    Ok(spec)
+}
+
+/// Current gate table as one PLK1 frame. Removal of the last gate still has
+/// to reach clients, so the empty table encodes explicitly instead of
+/// collapsing into "no packet" (which would leave a stale gate cached).
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_links_wire_bytes() -> Vec<u8> {
+    aeronautics_bridge_portal_links_encoded()
+        .unwrap_or_else(|| mod_offload::portal_link::PortalLinkTable::new().encode())
+}
+
+/// Carry the authoritative PLK1 table on the existing subworld channel. It is
+/// one standalone frame distinguished by magic, exactly like SW6D: vanilla
+/// clients ignore the unknown plugin channel and older Megu decoders reject
+/// the non-SW6D payload without disturbing later pose frames.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn send_aeronautics_portal_link_table(me: &Client) {
+    let body = subworld_sync_custom_payload(&aeronautics_portal_links_wire_bytes());
+    let _ = send_packet(
+        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+        body,
+    );
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn broadcast_aeronautics_portal_link_table() {
+    for client in client_snapshot() {
+        send_aeronautics_portal_link_table(&client);
+    }
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn broadcast_aeronautics_portal_packet(packet: &SeamlessPortalPacket) {
+    for client in client_snapshot() {
+        send_seamless_portal_packet(&client, packet);
+    }
+}
+
+/// Register a portal pair only after live travel geometry confirmed both real
+/// frames. Vanilla does not bind a fixed destination at ignition time — the
+/// destination search depends on the traveller's entry position — so inferring
+/// a pair earlier would fabricate gate geometry. A traversal that reused or
+/// materialised the destination is the first point where both ends are facts.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn register_aeronautics_portal_gate_pair(
+    source_dim: DimId,
+    source_frame: NetherPortalFrame,
+    target_dim: DimId,
+    target_frame: NetherPortalFrame,
+) {
+    let (Some(source_plane), Some(target_plane)) = (
+        aeronautics_portal_plane_frame(source_frame),
+        aeronautics_portal_plane_frame(target_frame),
+    ) else {
+        return;
+    };
+    let gate_id = aeronautics_portal_gate_id(source_dim, source_frame, target_dim, target_frame);
+    let Ok(link) = mod_offload::portal_link::PortalGateLink::new(
+        gate_id,
+        source_dim.raw() as i32,
+        target_dim.raw() as i32,
+        source_plane,
+        target_plane,
+    ) else {
+        return;
+    };
+    if let Err(error) = aeronautics_bridge_upsert_portal_gate(link) {
+        eprintln!("[aero] portal gate {gate_id}: {error}");
+        return;
+    }
+    {
+        let mut endpoints = aeronautics_portal_endpoint_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        aeronautics_portal_remember_endpoint(&mut endpoints, source_dim, source_frame, gate_id);
+        aeronautics_portal_remember_endpoint(&mut endpoints, target_dim, target_frame, gate_id);
+    }
+    broadcast_aeronautics_portal_link_table();
+    match aeronautics_portal_gate_spec(&link) {
+        Ok(spec) => broadcast_aeronautics_portal_packet(&SeamlessPortalPacket::RegisterGate(spec)),
+        Err(error) => eprintln!("[aero] portal gate {gate_id} visual sync skipped: {error}"),
+    }
+}
+
+/// Drop every confirmed gate pair touching a portal cell that no longer scans
+/// as a complete portal. Removal is keyed by real interior cells, so breaking
+/// either endpoint retracts the physics gate and the client window together.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn remove_aeronautics_portal_gates_at(dim: DimId, x: i32, y: i32, z: i32) {
+    let ids: Vec<u64> = {
+        let mut endpoints = aeronautics_portal_endpoint_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ids = endpoints.remove(&(dim, x, y, z)).unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in &ids {
+            endpoints.retain(|_, gate_ids| {
+                gate_ids.retain(|gate_id| gate_id != id);
+                !gate_ids.is_empty()
+            });
+        }
+        ids
+    };
+    if ids.is_empty() {
+        return;
+    }
+    for gate_id in ids {
+        aeronautics_bridge_remove_portal_gate(gate_id);
+        broadcast_aeronautics_portal_packet(&SeamlessPortalPacket::RemoveGate { gate_id });
+    }
+    broadcast_aeronautics_portal_link_table();
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_push_vec3(out: &mut Vec<u8>, values: [f64; 3]) {
+    for value in values {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_push_clip(out: &mut Vec<u8>, clip: &mod_offload::portal_link::HalfSpaceClip) {
+    out.extend_from_slice(&clip.dim.to_be_bytes());
+    aeronautics_portal_push_vec3(out, clip.plane_point);
+    aeronautics_portal_push_vec3(out, clip.keep_normal);
+}
+
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_push_pose(out: &mut Vec<u8>, pose: &mod_offload::portal_link::RigidBodyPose) {
+    out.extend_from_slice(&pose.dim.to_be_bytes());
+    aeronautics_portal_push_vec3(out, pose.pos);
+    aeronautics_portal_push_vec3(out, pose.vel);
+    aeronautics_portal_push_vec3(out, pose.omega);
+    for value in pose.quat {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    aeronautics_portal_push_vec3(out, pose.half_extents);
+}
+
+/// Encode one fixed-size `APS1` straddle record: ship/gate identity, direction,
+/// both half-space clips, and the mirrored rigid pose. The frame is bounded by
+/// construction (262 bytes), so no length prefix or allocation attack surface
+/// is introduced on the subworld channel.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn encode_aeronautics_portal_straddle(straddle: &AirshipPortalStraddle) -> Vec<u8> {
+    let mut out = Vec::with_capacity(262);
+    out.extend_from_slice(&AERONAUTICS_PORTAL_STRADDLE_MAGIC);
+    out.push(AERONAUTICS_PORTAL_STRADDLE_VERSION);
+    out.extend_from_slice(&straddle.ship_id.to_be_bytes());
+    out.extend_from_slice(&straddle.gate_id.to_be_bytes());
+    out.push(u8::from(straddle.reverse));
+    aeronautics_portal_push_clip(&mut out, &straddle.primary_clip);
+    out.extend_from_slice(&straddle.mirror_dim.to_be_bytes());
+    aeronautics_portal_push_pose(&mut out, &straddle.mirror_pose);
+    aeronautics_portal_push_clip(&mut out, &straddle.mirror_clip);
+    out
+}
+
+/// Send the portal half of subworld state to one client entering a level. The
+/// authoritative gate list is read through its PLK1 encoding (the same artifact
+/// persistence uses), converted to MSP1 gate records for clients, and every
+/// straddle touching the client's level rides the existing subworld-sync
+/// channel as an additive APS1 frame. With no gates the function is one lock
+/// and emits nothing — exactly the vanilla-client/no-portal steady state.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_sync_for_client(me: &Client) {
+    let Some(encoded) = aeronautics_bridge_portal_links_encoded() else {
+        return;
+    };
+    let Ok(table) = mod_offload::portal_link::PortalLinkTable::decode(&encoded) else {
+        eprintln!("[aero] portal link table did not round-trip for client sync");
+        return;
+    };
+    send_aeronautics_portal_link_table(me);
+    let dim = (*me.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+    for gate in table.gates() {
+        if gate.source_dim != dim && gate.target_dim != dim {
+            continue;
+        }
+        match aeronautics_portal_gate_spec(gate) {
+            Ok(spec) => send_seamless_portal_packet(me, &SeamlessPortalPacket::RegisterGate(spec)),
+            Err(error) => eprintln!("[aero] portal gate {} visual sync skipped: {error}", gate.gate_id),
+        }
+    }
+    for (ship_id, _ship_dim, _pos, _vel) in aeronautics_bridge_ship_summaries() {
+        let Some(straddle) = aeronautics_bridge_portal_straddle(ship_id) else {
+            continue;
+        };
+        if straddle.primary_clip.dim != dim && straddle.mirror_dim != dim {
+            continue;
+        }
+        let payload = encode_aeronautics_portal_straddle(&straddle);
+        let body = subworld_sync_custom_payload(&payload);
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+            body,
+        );
+    }
+}
+
+/// Live per-tick straddle fanout. Gate registration is event-driven and the
+/// baseline is replayed on join/dimension entry; this sends only the moving
+/// mirror state. Checking the PLK1 artifact first keeps a ship-rich world with
+/// no portal gates at exact zero work, and each emitted frame reuses the
+/// existing `megu:subworld_sync_v1` transport as an additive APS1 record.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_straddle_tick() -> usize {
+    if aeronautics_bridge_portal_links_encoded().is_none() {
+        return 0;
+    }
+    let clients = client_snapshot();
+    let mut emitted = 0usize;
+    for (ship_id, _ship_dim, _pos, _vel) in aeronautics_bridge_ship_summaries() {
+        let Some(straddle) = aeronautics_bridge_portal_straddle(ship_id) else {
+            continue;
+        };
+        let payload = encode_aeronautics_portal_straddle(&straddle);
+        let body = subworld_sync_custom_payload(&payload);
+        for client in &clients {
+            let dim = (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+            if straddle.primary_clip.dim != dim && straddle.mirror_dim != dim {
+                continue;
+            }
+            let _ = send_packet(
+                &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+                body.clone(),
+            );
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+/// Camera basis angles for Minecraft's look vector convention
+/// `[-sin(yaw)cos(pitch), -sin(pitch), cos(yaw)cos(pitch)]`.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_yaw_pitch(forward: [f64; 3]) -> (f32, f32) {
+    let horizontal = forward[0].hypot(forward[2]);
+    (
+        (-forward[0]).atan2(forward[2]).to_degrees() as f32,
+        (-forward[1]).atan2(horizontal).to_degrees() as f32,
+    )
+}
+
+/// Drain and commit rider eye crossings produced by the Aeronautics physics
+/// pass. The bridge keeps the passenger attachment itself; this seam changes
+/// only the player's dimension/pose through the normal anti-cheat-aware
+/// dimension switch and never calls the vanilla dismount path. Returns the
+/// number of riders committed, making a gate-free/empty tick observable as
+/// exact zero work.
+#[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+fn aeronautics_portal_transfer_tick() -> usize {
+    let transfers = aeronautics_bridge_drain_portal_transfers();
+    if transfers.is_empty() {
+        return 0;
+    }
+    let gates = aeronautics_bridge_portal_links_encoded().and_then(|bytes| {
+        mod_offload::portal_link::PortalLinkTable::decode(&bytes).ok()
+    });
+    let clients = client_snapshot();
+    let mut committed = 0usize;
+    for transfer in transfers {
+        let Some(me) = clients.iter().find(|client| client.eid == transfer.player_eid).cloned() else {
+            continue;
+        };
+        let Some(table) = gates.as_ref() else {
+            continue;
+        };
+        let Some(gate) = table.gate(transfer.gate_id) else {
+            continue;
+        };
+        let expected_target = if transfer.reverse { gate.source_dim } else { gate.target_dim };
+        let from_dim = if transfer.reverse { gate.target_dim } else { gate.source_dim };
+        if expected_target != transfer.target_dim {
+            continue;
+        }
+        let Ok(target_raw) = u32::try_from(transfer.target_dim) else {
+            continue;
+        };
+        let target_dim = DimId::from_raw(target_raw);
+        let current_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        if current_dim.raw() as i32 != from_dim {
+            // The crossing is stale: a respawn, command teleport or an earlier
+            // transfer already moved the rider out of the aperture's source side.
+            continue;
+        }
+        let (px, py, pz, _, _, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (lx, ly, lz) = *me.lastp.lock().unwrap_or_else(|e| e.into_inner());
+        let entry_vel = [px - lx, py - ly, pz - lz];
+        let eye_height = client_eye_y(&me, current_dim, px, py, pz) - py;
+        let (yaw, pitch) = aeronautics_portal_yaw_pitch(transfer.target_forward);
+        let landing = (
+            transfer.target_eye[0],
+            transfer.target_eye[1] - eye_height,
+            transfer.target_eye[2],
+        );
+        let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+        switch_client_dimension(&me, target_dim, (landing.0, landing.1, landing.2, yaw, pitch), view);
+        send_seamless_dim_commit(&me, target_dim, landing, entry_vel, yaw, pitch);
+        committed += 1;
+    }
+    committed
 }
 
 /// The registry name of the block a nether portal's interior is made of.
@@ -13182,6 +13727,8 @@ fn clear_detached_nether_portal(dim: DimId, x: i32, y: i32, z: i32) {
         if nether_portal_frame_at(dim, seed.0, seed.1, seed.2).is_some() {
             continue;
         }
+        #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+        remove_aeronautics_portal_gates_at(dim, seed.0, seed.1, seed.2);
         for (px, py, pz) in connected_portal_cells(dim, seed) {
             if !is_nether_portal_state(block_at_dim(dim, px, py, pz)) {
                 continue;
@@ -13461,6 +14008,10 @@ fn enter_portal(
                     } else {
                         yaw
                     };
+                #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+                if let Some(source_frame) = source_frame {
+                    register_aeronautics_portal_gate_pair(dim, source_frame, ndim, destination_frame);
+                }
                 (
                     portal_position_in_frame(destination_frame, relative, PLAYER_ENTITY_DIMENSIONS),
                     yaw,
@@ -13468,6 +14019,19 @@ fn enter_portal(
             } else {
                 let (nx, ny, nz) =
                     materialize_nether_landing(ndim, nx, ny, nz, portal_policy);
+                #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+                if let Some(source_frame) = source_frame {
+                    if let Some(destination_frame) = portal_frame_at(
+                        ndim,
+                        nx,
+                        ny,
+                        nz,
+                        link.portal_block,
+                        link.frame_block,
+                    ) {
+                        register_aeronautics_portal_gate_pair(dim, source_frame, ndim, destination_frame);
+                    }
+                }
                 ((nx as f64 + 1.0, ny as f64, nz as f64 + 0.5), yaw)
             };
         // `NetherPortalBlock.getExitPortal`'s tail runs `PortalShape
@@ -13488,43 +14052,7 @@ fn enter_portal(
     // the standard dimension-switch packets: Megu clients that prefetched
     // the destination crossfade with zero loading screen while vanilla
     // clients ignore the unknown channel and continue cleanly.
-    {
-        static MSP1_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
-        let target_dim_id = {
-            let id = target_dim.dimension_id();
-            if id.is_empty() {
-                format!("megu:dim_{}", target_dim.raw())
-            } else {
-                id.to_string()
-            }
-        };
-        let commit = SeamlessDimCommit {
-            transfer_id: MSP1_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
-            target_dim_id,
-            landing_pos: [landing.0, landing.1, landing.2],
-            landing_vel: [
-                entry_vel[0] as f32,
-                entry_vel[1] as f32,
-                entry_vel[2] as f32,
-            ],
-            landing_yaw: yaw,
-            landing_pitch: pitch,
-            crossfade_ms: seamless_portal::DEFAULT_CROSSFADE_MS,
-            keep_momentum: true,
-        };
-        // The shared constant is the wire id the client decodes on — pin it.
-        debug_assert_eq!(SEAMLESS_PORTAL_CHANNEL, "megu:portal_seamless_v1");
-        let mut body = Vec::with_capacity(SEAMLESS_PORTAL_CHANNEL.len() + 64);
-        write_str(&mut body, SEAMLESS_PORTAL_CHANNEL);
-        body.extend_from_slice(&encode_seamless_portal_packet(
-            &SeamlessPortalPacket::CommitTransfer(commit),
-        ));
-        let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-            LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
-            body,
-        );
-    }
+    send_seamless_dim_commit(me, target_dim, landing, entry_vel, yaw, pitch);
     let arrival = block_at_dim(
         target_dim,
         landing.0.floor() as i32,
@@ -13739,6 +14267,19 @@ fn non_player_nether_arrival(
         link.frame_block,
     ) else {
         let (nx, ny, nz) = materialize_nether_landing(ndim, nx, ny, nz, policy);
+        #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+        if let Some(source_frame) = source_frame {
+            if let Some(destination_frame) = portal_frame_at(
+                ndim,
+                nx,
+                ny,
+                nz,
+                link.portal_block,
+                link.frame_block,
+            ) {
+                register_aeronautics_portal_gate_pair(dim, source_frame, ndim, destination_frame);
+            }
+        }
         return Some(NonPlayerPortalArrival {
             dim: ndim,
             position: portal_find_collision_free_position(
@@ -13749,6 +14290,10 @@ fn non_player_nether_arrival(
             motion,
         });
     };
+    #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
+    if let Some(source_frame) = source_frame {
+        register_aeronautics_portal_gate_pair(dim, source_frame, ndim, destination_frame);
+    }
     let relative = source_frame
         .map(|frame| portal_relative_position(frame, pos, dimensions))
         .unwrap_or((0.5, 0.0, 0.0));
@@ -22618,12 +23163,13 @@ fn sync_allay_equipment(target: i32, stack: Stack) {
     broadcast_seen(target, move |_| (0x5b, packet.clone()));
 }
 
-/// `Mob.mobInteract` for the utility trio: iron golem ingot repair, snow golem
-/// pumpkin shear and allay sample give/take. `villager_raid_interact_mob`
-/// decides; this applies the inventory and wire consequences — held-stack
-/// consume/damage plus the slot echo, the interaction sound, the health
-/// metadata a healed golem owes watchers, and the equipment packet an allay's
-/// hand needs. Returns `true` when the click was consumed.
+/// `Mob.mobInteract` for the utility mobs: iron golem ingot repair, snow golem
+/// pumpkin shear, bogged shearing and allay sample give/take.
+/// `villager_raid_interact_mob` decides the trio outcomes; this applies the
+/// inventory and wire consequences — held-stack consume/damage plus the slot
+/// echo, the interaction sound, the health metadata a healed golem owes
+/// watchers, and the equipment packet an allay's hand needs. Returns `true`
+/// when the click was consumed.
 fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
         return false;
@@ -22638,14 +23184,38 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         .as_ref()
         .and_then(|st| item_to_name(st.0))
         .unwrap_or("air");
-    let mob_kind = mobs()
+    let mob = mobs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|m| m.eid == target)
+        .cloned();
+    let Some(kind) = mob
+        .as_ref()
         .and_then(|m| entity_spec_by_id(m.etype))
-        .map(|spec| spec.name);
-    let Some(kind) = mob_kind else { return false };
+        .map(|spec| spec.name.strip_prefix("minecraft:").unwrap_or(spec.name))
+    else {
+        return false;
+    };
+    // `Bogged.mobInteract` with shears (`Shearable.shear`): the data-driven
+    // `minecraft:shearing/bogged` table rolls the mushroom drops,
+    // `set_bogged_sheared` writes `DATA_SHEARED` (entity data index 16)
+    // itself, the shear sound plays entity-attached, and the shears take one
+    // durability point outside creative.
+    if kind == "bogged" && is_shear_tool(held.as_ref().map(|st| st.0).unwrap_or(0)) {
+        let Some(mob) = mob else { return false };
+        let Some(stacks) = shear_bogged(&mob) else { return false };
+        let (mx, my, mz) = mob_xyz(&mob);
+        for (item, count, comps) in stacks {
+            drop_spawn_scattered(mob.dim, mx, my + 0.5, mz, item, count, comps, 0, None, None);
+        }
+        broadcast_entity_sound(target, "minecraft:entity.bogged.shear", SOUND_SOURCE_PLAYERS);
+        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+            damage_inv_slot(me, slot);
+            inventory_slot_resync(me, slot);
+        }
+        return true;
+    }
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let Some(outcome) = villager_raid_interact_mob(dim, target, kind, held_name, me.eid) else {
         return false;
@@ -22691,6 +23261,146 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod bogged_shear_interact_tests {
+    use super::*;
+    use crate::animal_interaction_tests::{drop_eids, held_client, test_mob};
+
+    /// `Bogged.mobInteract` with shears runs `Shearable.shear` through
+    /// `utility_mob_interact`: the data-driven `minecraft:shearing/bogged`
+    /// table drops its two mushroom rolls at the mob, `set_bogged_sheared`
+    /// flips `DATA_SHEARED` (meta index 16), and the shears lose a durability
+    /// point outside creative. A second click on the sheared bogged falls
+    /// through unconsumed.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn bogged_right_click_with_shears_shears_and_damages_the_tool() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let slot = held_player_menu_slot(0);
+        let shears = name_to_item("shears").expect("shears item");
+        let me = held_client(940_001, slot, shears, 1);
+        let bogged = test_mob(
+            940_010,
+            name_to_etype("bogged").expect("bogged entity type"),
+            DimId::Overworld,
+        );
+        let eid = bogged.eid;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(bogged.clone());
+        set_bogged_sheared(eid, false);
+        let before = drop_eids();
+
+        let control = play_c2s_use_entity_interact(&me, eid, slot);
+        assert!(
+            matches!(control, PlayPacketControl::Skip),
+            "shearing consumes the interact"
+        );
+        assert!(is_bogged_sheared(eid), "DATA_SHEARED index 16 flips");
+        let spawned: Vec<(i64, u8, String)> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|d| !before.contains(&d.eid))
+            .map(|d| {
+                (
+                    d.item,
+                    d.cnt,
+                    item_to_name(d.item).unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            spawned.len(),
+            2,
+            "the bogged table performs exactly two one-count mushroom rolls: {spawned:?}"
+        );
+        for (_, cnt, name) in &spawned {
+            assert!(name.ends_with("mushroom"), "bogged drops mushrooms, got {name}");
+            assert_eq!(*cnt, 1);
+        }
+        let hand = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        assert_eq!(hand.0, shears, "the shears stay in hand");
+        assert!(
+            comp_varint(&hand.2, COMP_DAMAGE).unwrap_or(0) > 0,
+            "survival shears take one durability point"
+        );
+
+        // Already sheared: `readyForShearing` refuses and the click falls
+        // through to the ordinary handlers.
+        let again = play_c2s_use_entity_interact(&me, eid, slot);
+        assert!(matches!(again, PlayPacketControl::Handled));
+
+        // Creative mode never damages the tool.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        set_bogged_sheared(eid, false);
+        let creative = play_c2s_use_entity_interact(&me, eid, slot);
+        assert!(matches!(creative, PlayPacketControl::Skip));
+        let creative_hand = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        assert_eq!(
+            comp_varint(&creative_hand.2, COMP_DAMAGE).unwrap_or(0),
+            comp_varint(&hand.2, COMP_DAMAGE).unwrap_or(0),
+            "creative shear leaves the durability untouched"
+        );
+
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != eid);
+        forget_mob_meta(eid);
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| before.contains(&d.eid));
+    }
+
+    /// A non-shear held item never reaches `Shearable.shear`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn bogged_right_click_without_shears_does_nothing() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let slot = held_player_menu_slot(0);
+        let dirt = name_to_item("dirt").expect("dirt item");
+        let me = held_client(940_002, slot, dirt, 1);
+        let bogged = test_mob(
+            940_011,
+            name_to_etype("bogged").expect("bogged entity type"),
+            DimId::Overworld,
+        );
+        let eid = bogged.eid;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(bogged.clone());
+        set_bogged_sheared(eid, false);
+
+        let control = play_c2s_use_entity_interact(&me, eid, slot);
+        assert!(!matches!(control, PlayPacketControl::Skip));
+        assert!(!is_bogged_sheared(eid), "no shear without shears");
+
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != eid);
+        forget_mob_meta(eid);
+    }
 }
 
 /// `minecraft:wolf` in the 1.21.1 entity-type registry; the other dyed collar
@@ -33953,6 +34663,171 @@ mod interest_sync_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&77));
+    }
+}
+
+#[cfg(all(test, feature = "mod-suite"))]
+mod aeronautics_portal_transfer_tests {
+    use super::*;
+
+    #[cfg(feature = "create-offload")]
+    fn transfer_test_frames() -> (NetherPortalFrame, NetherPortalFrame) {
+        (
+            NetherPortalFrame {
+                axis_x: true,
+                min_x: 0,
+                min_y: 65,
+                min_z: 0,
+                max_x: 1,
+                max_y: 67,
+                max_z: 0,
+            },
+            NetherPortalFrame {
+                axis_x: true,
+                min_x: 8,
+                min_y: 68,
+                min_z: 8,
+                max_x: 9,
+                max_y: 70,
+                max_z: 8,
+            },
+        )
+    }
+
+    #[cfg(feature = "create-offload")]
+    struct PortalTransferCleanup {
+        eid: i32,
+        gate_id: u64,
+    }
+
+    #[cfg(feature = "create-offload")]
+    impl Drop for PortalTransferCleanup {
+        fn drop(&mut self) {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|client| client.eid != self.eid);
+            aeronautics_bridge_remove_portal_gate(self.gate_id);
+            aeronautics_portal_endpoint_gates()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            if let Ok(mut bridge) = aeronautics_bridge().lock() {
+                bridge.passengers.remove(&self.eid);
+                bridge
+                    .pending_passenger_transfers
+                    .retain(|transfer| transfer.player_eid != self.eid);
+            }
+        }
+    }
+
+    /// A drained rider-eye crossing uses the production dimension-switch seam:
+    /// the player lands in `target_dim` at the mapped eye position with the
+    /// ship attachment still present. Nothing in the commit passes through
+    /// `player_dismount` or the vanilla mount teardown.
+    #[cfg(feature = "create-offload")]
+    #[test]
+    fn drained_airship_portal_transfer_moves_rider_without_unmounting() {
+        let _guard = crate::world_guard();
+        let eid = 991_771;
+        let ship_id = 77;
+        let (source_frame, target_frame) = transfer_test_frames();
+        register_aeronautics_portal_gate_pair(
+            DimId::Overworld,
+            source_frame,
+            DimId::Nether,
+            target_frame,
+        );
+        let gate_id = aeronautics_portal_gate_id(
+            DimId::Overworld,
+            source_frame,
+            DimId::Nether,
+            target_frame,
+        );
+        assert!(
+            aeronautics_bridge_portal_links_encoded().is_some(),
+            "the confirmed pair registered in the bridge"
+        );
+        let _cleanup = PortalTransferCleanup { eid, gate_id };
+        let (me, _peer) = parity_58_c2s_tests::p58_client("portal_rider", eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        {
+            let mut bridge = aeronautics_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            bridge.passengers.insert(eid, (ship_id, [0.0, 1.0, 0.0]));
+            bridge.pending_passenger_transfers.clear();
+            bridge.pending_passenger_transfers.push(AirshipPassengerPortalTransfer {
+                player_eid: eid,
+                ship_id,
+                gate_id,
+                target_dim: DimId::Nether.raw() as i32,
+                target_eye: [9.0, 71.62, 8.5],
+                target_forward: [0.0, 0.0, 1.0],
+                reverse: false,
+            });
+        }
+
+        assert_eq!(aeronautics_portal_transfer_tick(), 1);
+        assert_eq!(
+            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            DimId::Nether
+        );
+        let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((pos.0, pos.2), (9.0, 8.5));
+        assert!(
+            (pos.1 - 70.0).abs() < 1.0e-6,
+            "target_eye minus the live eye height lands at feet y=70, got {}",
+            pos.1
+        );
+        assert_eq!((pos.3, pos.4), (0.0, 0.0));
+        let mounted = aeronautics_bridge()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passengers
+            .get(&eid)
+            .copied();
+        assert_eq!(
+            mounted,
+            Some((ship_id, [0.0, 1.0, 0.0])),
+            "the bridge attachment is preserved rather than unmounted"
+        );
+    }
+
+    /// With no queued eye crossing the production drain is exact zero work:
+    /// no client is switched, moved, or otherwise touched.
+    #[cfg(feature = "create-offload")]
+    #[test]
+    fn non_portal_tick_is_zero_work() {
+        let _guard = crate::world_guard();
+        let eid = 991_772;
+        let (me, _peer) = parity_58_c2s_tests::p58_client("portal_idle", eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        aeronautics_bridge()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_passenger_transfers
+            .clear();
+        let before_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let before_pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(aeronautics_portal_transfer_tick(), 0);
+        assert_eq!(aeronautics_portal_straddle_tick(), 0);
+        assert_eq!(
+            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            before_dim
+        );
+        assert_eq!(
+            *me.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            before_pos
+        );
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.eid != eid);
     }
 }
 

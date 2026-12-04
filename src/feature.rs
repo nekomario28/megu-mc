@@ -3825,18 +3825,17 @@ fn spc_decrease_charge(pos: (i32, i32, i32), origin: (i32, i32, i32), charge: i3
     (1).max((charge as f32 * ratio * 0.5) as i32)
 }
 
-/// `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): the cell **above** the cursor is air -
-/// the growth target - and at most two sensor/shrieker cells exist in the
-/// `-4..4 x 0..2 x -4..4` box.
+/// `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): the cell **above** the cursor is air
+/// or a water block whose fluid is `Fluids.WATER` (a source), and at most two
+/// sensor/shrieker cells exist in the `-4..4 x 0..2 x -4..4` box.
 ///
-/// The bytecode's second arm is `state.is(Blocks.WATER) && !state.getFluidState().is(FluidTags.WATER)`,
-/// which cannot hold for the water block (`dga.G` = `Blocks.WATER`), so a water cell above the
-/// cursor is **not** a growth target. The port used to accept a water source here and grew
-/// sensors/shriekers into standing water.
+/// The bytecode is `state.isAir() || (state.is(Blocks.WATER) &&
+/// state.getFluidState().is(Fluids.WATER))`: offsets 11-38 branch to the accepting
+/// arm for air, then for `Blocks.WATER` whose fluid is `epf.c` (`Fluids.WATER`).
+/// Flowing water fails because its fluid is `FLOWING_WATER`.
 fn spc_can_place_growth(ctx: &mut FC, reg: &BReg, pos: (i32, i32, i32)) -> bool {
-    // `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): `$$1.d()` is `above()`, and the cell
-    // accepts `state.isAir() || (state.is(Blocks.WATER) && state.getFluidState().is(Fluids.WATER))`
-    // (source water only — `Fluids.WATER`, not `FLOWING_WATER`).
+    // `$$1.d()` is `above()`; the water arm is a source-water acceptance arm, not a
+    // rejection arm.
     let target = ctx.get(pos.0, pos.1 + 1, pos.2);
     let is_source_water =
         reg.name_of(target) == "minecraft:water" && reg.fluid_name(target) == "minecraft:water";
@@ -4479,22 +4478,31 @@ mod sculk_patch_entry_tests {
         assert!(spc_can_spread_from(&mut ctx, reg, origin));
     }
 
-    /// `dmq.a(dcx,jd)` (`canPlaceGrowth`) reads the cell **above** the cursor and requires
-    /// `isAir()`. Its second arm (`is(Blocks.WATER) && !fluidState.is(WATER)`) is
-    /// unsatisfiable too, so a growth must not be placed into standing water.
+    /// `dmq.a(dcx,jd)` (`canPlaceGrowth`) reads the cell **above** the cursor. Its
+    /// bytecode accepts `isAir()` and accepts a `Blocks.WATER` cell whose fluid is
+    /// `Fluids.WATER`; only non-source water and non-air/non-water blocks refuse the growth.
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn sculk_growth_target_must_be_air() {
+    fn sculk_growth_target_accepts_air_or_source_water() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
         let source = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        let flowing = reg.with_prop(source, "level", "4");
         let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
         let cursor = (0, 64, 0);
         ctx.set(0, 65, 0, source);
-        assert!(!spc_can_place_growth(&mut ctx, reg, cursor));
+        assert!(
+            spc_can_place_growth(&mut ctx, reg, cursor),
+            "dmq.a offsets 18-38 accept Blocks.WATER with Fluids.WATER"
+        );
+        ctx.set(0, 65, 0, flowing);
+        assert!(
+            !spc_can_place_growth(&mut ctx, reg, cursor),
+            "flowing water's fluid is FLOWING_WATER, not Fluids.WATER"
+        );
         ctx.set(0, 65, 0, reg.state_of("minecraft:air", None));
         assert!(spc_can_place_growth(&mut ctx, reg, cursor));
         // the sensor/shrieker budget is still counted in the box around the cursor
@@ -5147,6 +5155,9 @@ fn gen_basalt_pillar(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
     y -= 1;
     for dx in -3i32..=3 {
         for dz in -3i32..=3 {
+            // `ebj` 360..387: the bytecode multiplies `Mth.abs(dx)` by `Mth.abs(dz)`
+            // directly (`imul` at 370); it is not a squared-distance radius. The cell is
+            // drawn for `nextInt(10) < 10 - d`.
             if rng.next_bound(10) >= 10 - (dx.abs() * dz.abs()) {
                 continue;
             }
@@ -5169,6 +5180,28 @@ fn gen_basalt_pillar(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
 /// `Feature.isAirOrLeaves`: air, or any block in the vanilla leaves tag.
 fn is_air_or_leaves(reg: &BReg, st: u32) -> bool {
     reg.is_air(st) || reg.in_tag(st, "minecraft:leaves")
+}
+
+/// `Mth.ceil(float)`: truncate, then bump when the value was above its truncation
+/// (`(int)value` + `value > (float)i`), which is not `f32::ceil` for negatives.
+fn mth_ceil_f32(f: f32) -> i32 {
+    let i = f as i32;
+    if f > i as f32 {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// `IceSpikeFeature.isDirt` (`ecq.b`) is `BlockTags.DIRT`, and every fill test in that
+/// feature is `isAir() || isDirt() || is(SNOW_BLOCK) || is(ICE)` (offsets 316..351 and
+/// 407..442); the pillar walk under the spike adds `is(PACKED_ICE)` (637..645).
+///
+/// This is *not* `isAirOrLeaves`: leaves are the huge-mushroom envelope's predicate, and
+/// reading them here wrote ice over forest leaves while leaving every dirt cell untouched,
+/// which is the `packed_ice -> dirt` half of the ice-spike capture.
+fn ice_spike_fillable(reg: &BReg, st: u32, snow: u32, ice_block: u32) -> bool {
+    reg.is_air(st) || reg.in_tag(st, "minecraft:dirt") || st == snow || st == ice_block
 }
 
 /// `IceSpikeFeature` (`ecq`). The `&&`/`||` short circuits matter: the corner
@@ -5198,7 +5231,11 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
 
     for h in 0..height {
         let f = (1.0 - h as f32 / height as f32) * radius_max as f32;
-        let r = f.floor() as i32;
+        // `ecq` 166..171: `aoi.f(F)I` = `Mth.ceil(f)`. `floor` — which this used — is one
+        // cell thinner for every `0 < f < 1`, i.e. at the tip of every spike and on the
+        // whole of every `radius_max <= 1` spike, so the cone was too small exactly where
+        // the capture shows `air -> packed_ice` missing and `packed_ice -> air` present.
+        let r = mth_ceil_f32(f);
         for dx in -r..=r {
             let fx = dx.abs() as f32 - 0.25;
             for dz in -r..=r {
@@ -5208,15 +5245,16 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
                 // out of clippy's way - the shape of the comparison is the reference's.
                 let outside = fx * fx + fz * fz > f * f;
                 let inside = (dx == 0 && dz == 0) || !outside;
+                // `ecq` 219..249 rejects an outside cell *before* the rim roll at 252..294,
+                // so no `nextFloat` is drawn for it. Rolling first - the shape of this loop
+                // until now - consumed one extra draw per candidate outside the circle and
+                // shifted every later cell of the cone.
+                if !inside {
+                    continue;
+                }
                 let edge = dx != -r && dx != r && dz != -r && dz != r;
                 // the draw happens only when the cell is on the rim (Java `||`)
-                let passes = if edge {
-                    true
-                } else {
-                    let roll = rng.next_f32() > 0.75;
-                    !roll
-                };
-                if !(inside && passes) {
+                if !edge && rng.next_f32() > 0.75 {
                     continue;
                 }
                 for (yy, sign) in [(h, 1), (h, -1)] {
@@ -5225,7 +5263,7 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
                     }
                     let q = (p.0 + dx, p.1 + yy * sign, p.2 + dz);
                     let at = ctx.get(q.0, q.1, q.2);
-                    if is_air_or_leaves(reg, at) || at == snow || at == ice_block {
+                    if ice_spike_fillable(reg, at, snow, ice_block) {
                         ctx.set(q.0, q.1, q.2, packed);
                     }
                 }
@@ -5243,7 +5281,7 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
             }
             while q.1 > 50 {
                 let at = ctx.get(q.0, q.1, q.2);
-                if !(is_air_or_leaves(reg, at) || at == snow || at == ice_block || at == packed) {
+                if !(ice_spike_fillable(reg, at, snow, ice_block) || at == packed) {
                     break;
                 }
                 ctx.set(q.0, q.1, q.2, packed);
@@ -7467,16 +7505,25 @@ fn count_every_layer_positions(
     // ```
     //
     // Three details each move every later draw (and every later layer):
-    // the count is re-sampled *inside* the layer loop, the column height is
-    // `MOTION_BLOCKING` (not the OCEAN_FLOOR every other modifier here reads),
-    // and the layer scan uses `isEmpty() = isAir() || WATER || LAVA`.
+    // the count is `this.count.sample(random)` *in the loop condition*, so it is
+    // re-evaluated on every iteration and a drawing provider advances the stream
+    // between candidates; the column height is `MOTION_BLOCKING` (not the
+    // OCEAN_FLOOR every other modifier here reads), and the layer scan uses
+    // `isEmpty() = isAir() || WATER || LAVA`.
     let Some(reg) = breg() else { return };
     let trace = cel_trace(pos);
     let mut layer = 0i32;
     loop {
-        let n = ip.get(rng).max(0);
         let mut any = false;
-        for _ in 0..n {
+        // `eim.a_` 14..24 reads `this.count.sample(random)` in the `for` **condition**, not
+        // hoisted above it: the provider is re-sampled on every single iteration, and a
+        // provider that draws (`uniform`, `biased_to_bottom`, ...) therefore advances the
+        // stream between candidates. Sampling once per layer is only equivalent for a
+        // provider that draws nothing, which is the constant `count` the nether forests
+        // use; every ranged count moved every candidate of every layer after the first.
+        let mut j = 0i32;
+        while j < ip.get(rng) {
+            j += 1;
             let x = pos.0 + rng.next_bound(16);
             let z = pos.2 + rng.next_bound(16);
             let top = ctx.heightmap(HeightmapKind::MotionBlocking, x, z);
@@ -7635,8 +7682,10 @@ fn ore_air_discard_ok(
     if discard <= 0.0 {
         return true;
     }
-    // OreFeature.shouldSkipAirCheck returns false at chance=1: that means
-    // inspect the neighbours, not reject the cell. Endpoints consume no RNG.
+    // `OreFeature.shouldSkipAirCheck`: chance <= 0 skips the neighbour scan,
+    // chance >= 1 never skips it, and otherwise the skip is `nextFloat() >= chance`.
+    // The `fcmpl` operand order is easy to invert: the pinned oracle vectors pin both
+    // sides of the comparison. Endpoints consume no RNG.
     if discard < 1.0 && r.next_f32() >= discard {
         return true;
     }
@@ -7940,6 +7989,50 @@ pub(crate) fn ore_cells_for_test(
     let mut v: Vec<(i32, i32, i32)> = ctx.wr.keys().copied().collect();
     v.sort();
     v
+}
+
+/// `OreFeature.shouldSkipAirCheck` bytecode: at offsets 16-31 the middle chance arm is
+/// `random.nextFloat() >= chance`; `fcmpl`'s operand order makes the `<` reading tempting
+/// but backwards. Pin both sides of that comparison with one exposed neighbour: vanilla
+/// accepts the high-draw cell without inspecting air, and rejects the low-draw cell after
+/// inspecting it.
+#[cfg(all(test, megu_vanilla_data))]
+#[test]
+fn ore_air_discard_uses_vanilla_less_than_comparison() {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
+    let reg = breg().expect("block registry");
+    let stone = reg.state_of("minecraft:stone", None);
+    let air = reg.state_of("minecraft:air", None);
+    let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
+    let mut ctx = FC::new(&mut g);
+    ctx.test_default_air = true;
+    let pos = (0, 64, 0);
+    for d in 0..6u8 {
+        let (dx, dy, dz) = dir_off(d);
+        ctx.set(pos.0 + dx, pos.1 + dy, pos.2 + dz, stone);
+    }
+    // EAST is deliberately exposed. Whether that matters is decided solely by the
+    // bytecode's float comparison.
+    ctx.set(pos.0 + 1, pos.1, pos.2, air);
+
+    let low_seed = (0u64..256)
+        .find(|seed| Xor::seed_worldgen(*seed).next_f32() < 0.5)
+        .expect("a low nextFloat seed in the first 256 seeds");
+    let high_seed = (0u64..256)
+        .find(|seed| Xor::seed_worldgen(*seed).next_f32() >= 0.5)
+        .expect("a high nextFloat seed in the first 256 seeds");
+
+    let mut low = Xor::seed_worldgen(low_seed);
+    assert!(
+        !ore_air_discard_ok(0.5, reg, &mut ctx, pos, &mut low),
+        "nextFloat < discardChance performs the air scan and rejects the exposed cell"
+    );
+    let mut high = Xor::seed_worldgen(high_seed);
+    assert!(
+        ore_air_discard_ok(0.5, reg, &mut ctx, pos, &mut high),
+        "nextFloat >= discardChance skips the air scan even with an exposed neighbour"
+    );
 }
 
 /// Pins the ore geometry and the full feature-population capture to SHA-256 while
@@ -11226,7 +11319,7 @@ fn apply_carvers_body(g: &mut Gen, tx: i32, tz: i32, grid: Option<&OriginGrid>) 
 /// read a neighbour's carver air. `begin_carve` makes the later per-chunk populate a no-op for
 /// its own carver stage, so the ring is carved once and the claims are made in the order the
 /// serial loop made them — which is also the order the outputs are committed in.
-fn carve_ring(g: &mut Gen, sx: i32, sz: i32) {
+pub(crate) fn carve_ring(g: &mut Gen, sx: i32, sz: i32) {
     let jobs = if g.starts_round.is_some() {
         crate::worldgen::terrain_jobs()
     } else {
@@ -12829,29 +12922,37 @@ pub(crate) fn feat_prof_record(name: &str, ns: u128) {
     e.0 += ns;
     e.1 += 1;
 }
-/// Dumps the feature-profile counters the test-gated probes fill.
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) fn feat_prof_dump() {
-    let Some(m) = FEAT_PROF.get() else { return };
-    let m = m.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v: Vec<(String, u128, u64)> = m.iter().map(|(k, (t, c))| (k.clone(), *t, *c)).collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.1));
-    let total: u128 = v.iter().map(|x| x.1).sum();
-    eprintln!("FEATPROF total={:.1}ms", total as f64 / 1e6);
-    let scans = crate::generation_context::HM_SCAN_N.load(std::sync::atomic::Ordering::Relaxed);
-    let cells = crate::generation_context::HM_SCAN_CELLS.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!("FEATPROF wg-heightmap scans={scans} cells={cells}");
-    eprintln!(
-        "FEATPROF terrain reads={:.1}ms n={} ({:.0} ns/call)",
-        crate::generation_context::READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-        crate::generation_context::READ_N.load(std::sync::atomic::Ordering::Relaxed),
-        crate::generation_context::READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
-            / crate::generation_context::READ_N
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .max(1) as f64
-    );
-    for (name, ns, cnt) in v.iter().take(25) {
-        eprintln!("FEATPROF {:8.2}ms n={cnt:5}  {name}", *ns as f64 / 1e6);
+/// Test-only access to the feature-profile counters the diagnostic probes fill.
+#[cfg(test)]
+pub(crate) mod feature_test_support {
+    use super::FEAT_PROF;
+
+    /// Dumps the feature-profile counters the diagnostic probes fill.
+    pub(crate) fn feat_prof_dump() {
+        let Some(m) = FEAT_PROF.get() else { return };
+        let m = m.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(String, u128, u64)> =
+            m.iter().map(|(k, (t, c))| (k.clone(), *t, *c)).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let total: u128 = v.iter().map(|x| x.1).sum();
+        eprintln!("FEATPROF total={:.1}ms", total as f64 / 1e6);
+        let scans = crate::generation_context::HM_SCAN_N.load(std::sync::atomic::Ordering::Relaxed);
+        let cells =
+            crate::generation_context::HM_SCAN_CELLS.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("FEATPROF wg-heightmap scans={scans} cells={cells}");
+        eprintln!(
+            "FEATPROF terrain reads={:.1}ms n={} ({:.0} ns/call)",
+            crate::generation_context::READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 1e6,
+            crate::generation_context::READ_N.load(std::sync::atomic::Ordering::Relaxed),
+            crate::generation_context::READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / crate::generation_context::READ_N
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1) as f64
+        );
+        for (name, ns, cnt) in v.iter().take(25) {
+            eprintln!("FEATPROF {:8.2}ms n={cnt:5}  {name}", *ns as f64 / 1e6);
+        }
     }
 }
 
@@ -15050,5 +15151,135 @@ mod wg_terrain_fix_carver_tests {
         // A `debug_settings` that is not an object fails the carver, as the codec does.
         assert!(CarverDebug::parse(Some(&J::Num(1.0))).is_none());
         assert!(CarverDebug::parse(None).is_some_and(|d| !d.on()));
+    }
+}
+
+/// Three placement/shape readings the 1.21.1 bytecode pins and the M2 captures measured. Each
+/// test drives the production function; the old reading fails it.
+#[cfg(all(test, megu_vanilla_data))]
+mod placement_resample_and_ice_basalt_shape_tests {
+    use super::*;
+
+    /// `CountOnEveryLayerPlacement.getPositions` (`eim.a_`) bounds its inner loop with
+    /// `this.count.sample(random)` *in the loop condition* (offsets 14..24), so the provider is
+    /// re-sampled on every iteration and a drawing provider advances the stream between
+    /// candidates. The old reading hoisted one sample per layer, which is only the same for a
+    /// provider that draws nothing (`count: 8` and `count: 6` in the nether forests are
+    /// `ConstantInt`) - every ranged count moved every candidate of every layer after the first.
+    ///
+    /// Two floors per column (y=10, y=30) give every column exactly two layers, so the candidate
+    /// coordinates are a pure function of the stream. Seed 2 yields four candidates under the
+    /// bytecode and three under the hoisted reading.
+    #[test]
+    fn count_on_every_layer_resamples_the_count_every_iteration() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("block registry");
+        let stone = reg.state_of("minecraft:stone", None);
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        for x in 0..16 {
+            for z in 0..16 {
+                ctx.set(x, 10, z, stone);
+                ctx.set(x, 30, z, stone);
+            }
+        }
+        let mut rng = Xor::seed_worldgen(2);
+        let mut out: Vec<(i32, i32, i32)> = Vec::new();
+        count_every_layer_positions(&IP::Uniform(1, 2), &mut ctx, &mut rng, (0, 0, 0), &mut out);
+        let xz: Vec<(i32, i32)> = out.iter().map(|p| (p.0, p.2)).collect();
+        assert_eq!(
+            xz,
+            vec![(8, 6), (3, 13), (4, 15), (11, 9)],
+            "one sample per iteration: two candidates in layer 0 and two in layer 1; \
+             sampling once per layer gives [(8, 6), (3, 13), (7, 10)]"
+        );
+    }
+
+    /// `IceSpikeFeature.place` (`ecq`) writes packed ice into
+    /// `isAir() || isDirt() || is(SNOW_BLOCK) || is(ICE)` (offsets 316..351, 407..442) and takes
+    /// its per-layer radius from `Mth.ceil(f)` (166..171).
+    ///
+    /// Both reading errors are visible in one seeded run on a snow shelf over dirt: the cone
+    /// reaches `(-2, 63, 0)` (a cell at `|dx| = 2`, which `floor(f)` shrinks to radius 2 for that
+    /// row, making the cell a rim cell that the same seed's roll rejects) and `(-1, 57, 0)` is
+    /// written *over dirt*, which `isAir() || isLeaves()` never touches.
+    #[test]
+    fn ice_spike_radius_is_ceil_and_the_fill_predicate_is_dirt() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("block registry");
+        let snow = reg.state_of("minecraft:snow_block", None);
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let packed = reg.state_of("minecraft:packed_ice", None);
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        g.min_y = 0;
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        for x in -4..=4 {
+            for z in -4..=4 {
+                ctx.set(x, 60, z, snow);
+                for y in 55..60 {
+                    ctx.set(x, y, z, dirt);
+                }
+            }
+        }
+        let mut rng = Xor::seed_worldgen(42);
+        gen_ice_spike(&mut ctx, &mut rng, (0, 62, 0));
+        assert_eq!(
+            ctx.get(-2, 63, 0),
+            packed,
+            "Mth.ceil(f): the |dx| = 2 cell of that row is an interior cell of a radius-3 row, \
+             not a rolled radius-2 rim cell"
+        );
+        assert_eq!(
+            ctx.get(-1, 57, 0),
+            packed,
+            "the downward cone replaces DIRT-tag cells; `isAir() || isLeaves()` skipped them all"
+        );
+    }
+
+    /// `BasaltPillarFeature.place` (`ebj`, 360..387) draws the 7x7 skirt with the axis
+    /// product `Mth.abs(dx) * Mth.abs(dz)` and keeps the cell for `nextInt(10) < 10 - d`.
+    /// The squared-distance reading sums `dx * dx + dz * dz` instead and is a disc rather
+    /// than vanilla's cross-shaped skirt.
+    ///
+    /// Seed 2 draws 2 for `(-3, -2)`: the product reading accepts it (`2 < 10 - 6`) and the
+    /// squared reading rejects it (`2 >= 10 - 13`). The exact native cell/RNG fixture in
+    /// `generation_contract_tests` independently pins the full pillar.
+    #[test]
+    fn basalt_pillar_skirt_uses_the_axis_product() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("block registry");
+        let netherrack = reg.state_of("minecraft:netherrack", None);
+        let basalt = reg.state_of("minecraft:basalt", None);
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        g.min_y = 0;
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        // A ceiling cell for the guard, the column's floor, and the shelf the skirt's drill
+        // lands on three cells below it.
+        for x in -4..=4 {
+            for z in -4..=4 {
+                ctx.set(x, 63, z, netherrack);
+                ctx.set(x, 59, z, netherrack);
+                ctx.set(x, 55, z, netherrack);
+            }
+        }
+        let mut rng = Xor::seed_worldgen(2);
+        gen_basalt_pillar(&mut ctx, &mut rng, (0, 62, 0));
+        assert_eq!(
+            ctx.get(0, 56, 0),
+            basalt,
+            "the skirt's centre is inside the disc under either reading"
+        );
+        assert_eq!(
+            ctx.get(-3, 56, -2),
+            basalt,
+            "the |dx| * |dz| product is 6, so this seed's draw of 2 accepts the cell; \
+             the squared-distance reading would reject it"
+        );
     }
 }

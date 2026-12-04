@@ -4,7 +4,7 @@
 
 use crate::block_registry::BReg;
 use crate::generation_leaf_queue::LeafQueue;
-use crate::generation_math::Xor;
+use crate::generation_math::{mth_cos, mth_sin, Xor};
 use crate::json::J;
 
 pub(crate) type P3 = (i32, i32, i32);
@@ -357,6 +357,17 @@ pub(crate) fn hoff(d: u8) -> (i32, i32) {
     }
 }
 
+/// `MegaJungleTrunkPlacer.placeTrunk` (`ehk.a`) computes its spiral arm offsets with
+/// `Mth.cos`/`Mth.sin` (`ayo.b`/`ayo.a` @75-103), the 65536-entry lookup table, not the
+/// platform libm functions. The table step is small but the result is truncated with `f2i`,
+/// so angles near an integer boundary land on different spiral cells.
+fn mega_jungle_spiral_offsets(angle: f32, step: i32) -> (i32, i32) {
+    (
+        (1.5f32 + mth_cos(angle) * step as f32) as i32,
+        (1.5f32 + mth_sin(angle) * step as f32) as i32,
+    )
+}
+
 pub(crate) struct TreeNode {
     pub center: P3,
     pub foliage_radius: i32,
@@ -468,11 +479,14 @@ impl TrunkPl {
                 if matches!(self.ty, TP::MegaJungle) {
                     let mut i = height - 2 - rng.next_bound(4);
                     while i > height / 2 {
-                        let f = rng.next_f32() * std::f32::consts::PI * 2.0;
+                        // Bytecode multiplies by the single f32 constant 6.2831855;
+                        // `(x * pi) * 2` rounds twice and can select another table cell.
+                        let f = rng.next_f32() * 6.2831855f32;
                         let (mut jv, mut kv) = (0i32, 0i32);
                         for l in 0..5i32 {
-                            jv = (1.5f32 + f.cos() * l as f32) as i32;
-                            kv = (1.5f32 + f.sin() * l as f32) as i32;
+                            let (sx, sz) = mega_jungle_spiral_offsets(f, l);
+                            jv = sx;
+                            kv = sz;
                             let p = (start.0 + jv, start.1 + i - 3 + l / 2, start.2 + kv);
                             // The spiral uses `TrunkPlacer.placeLog` (`ehm.b`, gate
                             // `TreeFeature.isFree`), not the `MutableBlockPos` overload
@@ -1260,9 +1274,6 @@ pub(crate) enum FP {
     Fancy {
         height: i32,
     },
-    Jungle {
-        height: i32,
-    },
     MegaPine {
         crown: IP,
     },
@@ -1284,7 +1295,7 @@ pub(crate) enum FP {
     },
     MegaJungle {
         height: i32,
-    }, // vanilla mega_jungle ≈ jungle with giant flag
+    },
 }
 impl FP {
     pub fn invalid(&self, rng: &mut Xor, dx: i32, y: i32, dz: i32, r: i32, giant: bool) -> bool {
@@ -1297,7 +1308,7 @@ impl FP {
                 let g = dz as f32 + 0.5;
                 f * f + g * g > (r * r) as f32
             }
-            FP::Jungle { .. } | FP::MegaPine { .. } | FP::MegaJungle { .. } => {
+            FP::MegaPine { .. } | FP::MegaJungle { .. } => {
                 if dx + dz >= 7 {
                     return true;
                 }
@@ -1343,7 +1354,6 @@ impl FP {
             FP::Blob { height }
             | FP::Bush { height }
             | FP::Fancy { height }
-            | FP::Jungle { height }
             | FP::MegaJungle { height } => *height,
             FP::DarkOak => 4,
             FP::Acacia => 0,
@@ -1454,7 +1464,7 @@ impl FP {
                     gen_square(self, out, ctx, rng, node.center, r, y, node.giant, fsp);
                 }
             }
-            FP::Jungle { .. } | FP::MegaJungle { .. } => {
+            FP::MegaJungle { .. } => {
                 let h = if node.giant {
                     fh
                 } else {
@@ -2248,28 +2258,30 @@ impl RootP {
             w.1 += 1;
         }
         roots.push((trunk_pos.0, trunk_pos.1 - 1, trunk_pos.2));
-        // `MangroveRootPlacer.generate` (`egf.a(ddc,BiConsumer,ayw,jd,jd,efe)`) takes
-        // both the feature origin and the trunk position, and uses **the origin** for
-        // every horizontal probe:
+        // `MangroveRootPlacer.placeRoots` (`egf.a(ddc,BiConsumer,ayw,jd,jd,efe)`)
+        // takes both the feature origin and the trunk position. `TreeFeature.doPlace`
+        // passes `origin` as slot 4 and `getTrunkOrigin(origin, random)` as slot 5
+        // (`edq.a` @201-210), and the horizontal probes use that trunk position:
         //
-        //    5: pos.mutable() ; 12..46: while (cursor.getY() < trunkPos.getY()) cursor.move(UP)
+        //    5: origin.mutable() ; 12..46: while (cursor.getY() < trunkPos.getY()) cursor.move(UP)
         //   49: roots.add(trunkPos.below())
         //   62: for (Direction dir : Direction.Plane.HORIZONTAL)
-        //   92:   BlockPos side = origin.relative(dir)          // origin, not trunkPos
-        //  106:   tryPlaceRoots(level, random, side, dir, origin, roots, 0)
-        //  136:   roots.add(origin.relative(dir))
+        //   92:   BlockPos side = trunkPos.relative(dir)
+        //  106:   simulateRoots(level, random, side, dir, trunkPos, roots, 0)
+        //  136:   roots.add(trunkPos.relative(dir))
         //
-        // `tryPlaceRoots` measures each recursive step with `side.distManhattan(origin)`
-        // and `getPotentialRoots` branches on that distance (`len > maxRootLength - 3`,
-        // `len > maxRootLength`), which decides both the root shape *and* how many
-        // `random.nextFloat()` draws the step consumes. Probing from the trunk position
-        // adds `trunk_offset_y` (1..3 for the pinned `mangrove` config) to every distance,
-        // so the root tree and the draw count diverged from the first side.
+        // `simulateRoots` measures each recursive step with `side.distManhattan(trunkPos)`
+        // and `potentialRootPositions` branches on that distance (`dist > maxRootWidth - 3`,
+        // `dist > maxRootWidth`), which decides both the root shape *and* how many
+        // `random.nextFloat()`/`nextBoolean()` draws the step consumes. Probing from the
+        // lower feature origin subtracts `trunk_offset_y` (1..3 for the pinned `mangrove`
+        // config) from every distance, so the root tree and the draw count diverged from
+        // the first side.
         for d in plane_horizontal() {
             let (ox, oz) = hoff(d);
-            let start = (pos.0 + ox, pos.1, pos.2 + oz);
+            let start = (trunk_pos.0 + ox, trunk_pos.1, trunk_pos.2 + oz);
             let mut off = vec![];
-            if !self.can_grow(ctx, rng, start, d, pos, &mut off, 0) {
+            if !self.can_grow(ctx, rng, start, d, trunk_pos, &mut off, 0) {
                 return None;
             }
             roots.extend(off);
@@ -2690,12 +2702,23 @@ impl LeafShape {
 ///   from any depth re-enters bucket 0 and resets the cursor. `BReg::distance_from_log` mirrors
 ///   that on purpose; do not "correct" it to `empty`.
 ///
-/// The remaining M2 `*_leaves[distance=...]` parity delta is not this walk. The dominant `±1`
-/// cells are exactly the cells where the reference world's value equals `min(neighbour)+1`
-/// (95% against a 65-74% baseline for the rest): those are the leaves `StructureTemplate
-/// .updateShapeAtEdge` scheduled a one-tick `LeavesBlock.updateShape`/`updateDistance` fix for
-/// after the tree was placed. This function records them (`schedule_leaf_edge_fast`), and a chunk
-/// export taken before the runtime drains them carries the pre-tick field.
+/// The set split above is not inferred: `TreeFeature.place` builds four sets and hands the
+/// lambda `edq.a(dds,Set,Set,Set,ejj)` `(level, set7, set9, set6)`, which forwards them as
+/// `updateLeaves(level, box, s2=set7, s3=set9, s4=set6)`; in `doPlace` the *first* `BiConsumer`
+/// goes to the root placer and the *second* to the trunk placer, so `set6`=roots, `set7`=logs,
+/// `set8`=foliage, `set9`=decorations.
+///
+/// The remaining M2 `*_leaves[distance=...]` delta is **not** the suspended edge ticks that an
+/// earlier reading blamed. A reference (`native`) chunk that carries the class is saved with
+/// `InhabitedTime: 0` **and** its pending `minecraft:*_leaves` `block_ticks` still queued (500 in
+/// seed -4291758 chunk (0,0), where 227 cells differ), so the reference palette *is* the
+/// pre-tick `updateLeaves` output plus `updateShapeAtEdge` - the same two things this file
+/// produces. A `distance` that differs is therefore this walk disagreeing with Java on one thing
+/// only: the *iteration order* of the seven `HashSet<BlockPos>` buckets, modelled by
+/// `generation_leaf_queue::LeafQueue` (`Vec3i.hashCode` = `(y + z*31)*31 + x` xored with its
+/// own `>>> 16`, confirmed against the pinned jar). The residual is a defect of that model, not
+/// of the cursor/seed/prefill rules here; do not "repair" it by rewriting leaves to their true
+/// BFS distance, which would be further from the reference, not closer.
 fn update_leaves(
     ctx: &mut FC,
     logs: &[P3],
@@ -3153,11 +3176,11 @@ fn p_fp(j: &J) -> Option<(FP, IP, IP)> {
         "fancy_foliage_placer" => FP::Fancy {
             height: jint(j, "height", 4),
         },
-        "jungle_foliage_placer" => FP::Jungle {
+        // `FoliagePlacerType.<clinit>` @66-74 binds `jungle_foliage_placer` to
+        // `MegaJungleFoliagePlacer.CODEC`; 1.21.1 has no separate JungleFoliagePlacer
+        // class or `mega_jungle_foliage_placer` registry key.
+        "jungle_foliage_placer" => FP::MegaJungle {
             height: jint(j, "height", 2),
-        },
-        "mega_jungle_foliage_placer" => FP::MegaJungle {
-            height: jint(j, "height", 10),
         },
         "mega_pine_foliage_placer" => FP::MegaPine {
             crown: ip(js(j, "crown_height")?),
@@ -3478,9 +3501,9 @@ mod tests {
     /// Every expected value below was produced by the pinned `TreeFeature.updateLeaves`
     /// (`edq.a(dcx,ejj,Set,Set,Set)`) itself, invoked through the repository's own
     /// `tools/leaf-distance-oracle/LeafDistanceOracle.java` harness on exactly this scene, not by
-    /// this port. It is the guard for the M2 `*_leaves[distance=...]` class: those diffs are the
-    /// suspended `Block{minecraft:*_leaves}:1` edge ticks, so "make every leaf its BFS distance"
-    /// here would break native fidelity instead of restoring it.
+    /// this port. It is the guard against "make every leaf its BFS distance": the reference world
+    /// is saved with its leaf ticks still pending, so its palette carries this walk's depth, not
+    /// the settled distance.
     #[test]
     fn trunk_column_ring_settles_at_the_native_bucket_depth() {
         // Touches process-global generator/registry state; serialized on the world guard.
@@ -3534,6 +3557,75 @@ mod tests {
                 "native bucket depth at {x},{y},{z}"
             );
         }
+    }
+
+    /// `updateLeaves`' three set arguments are not symmetric, and each asymmetry is observable.
+    ///
+    /// Bytecode basis (`edq.place`/`edq.doPlace`/the lambda `edq.a(dds,Set,Set,Set,ejj)`): the
+    /// box is `BoundingBox.encapsulatingPositions(Iterables.concat(set6, set7, set8, set9))`, the
+    /// seed is `buckets[0].addAll(s2)` and the prefill is `Sets.union(s3, s4)` of the same
+    /// call, which `doPlace` populates as set6=roots, set7=logs, set8=foliage, set9=decorations
+    /// so that `(s2, s3, s4)` arrive as `(logs, decorations, roots)`.
+    /// So `foliage` widens the box and nothing else, while `roots`/`decorations` are prefilled -
+    /// and a prefilled cell is both never written and a wall the walk cannot propagate through.
+    ///
+    /// The scene is a two-leaf column above one log, so each clause isolates one term:
+    ///
+    /// * no `foliage` ⇒ the box is the log alone ⇒ nothing is in it ⇒ both leaves keep 7;
+    /// * `foliage` = the lower leaf ⇒ the box reaches it but not the upper one ⇒ 1 then 7;
+    /// * `foliage` = both ⇒ 1 then 2, which also proves `foliage` is never prefilled (a
+    ///   prefilled leaf would never be written at all);
+    /// * `roots` = the lower leaf ⇒ prefilled ⇒ 7 for both, since the walk cannot step through
+    ///   it to reach the upper leaf.
+    #[test]
+    fn foliage_widens_the_box_while_roots_are_prefilled() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let log_state = reg.state_of("minecraft:oak_log", None);
+        let leaf_state = reg.state_of("minecraft:oak_leaves", None);
+        let run = |foliage: &[P3], roots: &[P3]| -> (Option<String>, Option<String>) {
+            let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+            for x in -1..=1 {
+                for y in 0..=3 {
+                    for z in -1..=1 {
+                        g.feat_write(x, y, z, 0);
+                    }
+                }
+            }
+            g.feat_write(0, 0, 0, log_state);
+            g.feat_write(0, 1, 0, leaf_state);
+            g.feat_write(0, 2, 0, leaf_state);
+            let mut ctx = FC::new(&mut g);
+            let logs = [(0, 0, 0)];
+            // `min`/`max` are the foliage markers' extent: they are the box, not placements.
+            let _ = update_leaves(&mut ctx, &logs, roots, foliage, &[]);
+            let mut d = |y: i32| {
+                reg.get_prop(ctx.get(0, y, 0), "distance")
+                    .map(|v| v.to_string())
+            };
+            (d(1), d(2))
+        };
+        assert_eq!(
+            run(&[], &[]),
+            (Some("7".into()), Some("7".into())),
+            "foliage is the only term that grows the box past the trunk"
+        );
+        assert_eq!(
+            run(&[(0, 1, 0)], &[]),
+            (Some("1".into()), Some("7".into())),
+            "the box follows the foliage extent exactly"
+        );
+        assert_eq!(
+            run(&[(0, 1, 0), (0, 2, 0)], &[]),
+            (Some("1".into()), Some("2".into())),
+            "foliage widens the box but is never prefilled"
+        );
+        assert_eq!(
+            run(&[(0, 1, 0), (0, 2, 0)], &[(0, 1, 0)]),
+            (Some("7".into()), Some("7".into())),
+            "a prefilled cell is never written and stops the walk"
+        );
     }
 
     #[test]
@@ -3839,7 +3931,7 @@ mod tests {
             ("mega_spruce", "giant", "mega_pine"),
             ("mega_pine", "giant", "mega_pine"),
             ("jungle_tree", "straight", "blob"),
-            ("mega_jungle_tree", "mega_jungle", "jungle"),
+            ("mega_jungle_tree", "mega_jungle", "mega_jungle"),
             ("acacia", "forking", "acacia"),
             ("dark_oak", "dark_oak", "dark_oak"),
             ("mangrove", "upwards_branching", "random_spread"),
@@ -3867,7 +3959,7 @@ mod tests {
                     | ("spruce", FP::Spruce { .. })
                     | ("pine", FP::Pine { .. })
                     | ("mega_pine", FP::MegaPine { .. })
-                    | ("jungle", FP::Jungle { .. } | FP::MegaJungle { .. })
+                    | ("mega_jungle", FP::MegaJungle { .. })
                     | ("acacia", FP::Acacia)
                     | ("dark_oak", FP::DarkOak)
                     | ("random_spread", FP::RandomSpread { .. })
@@ -4156,6 +4248,182 @@ mod tests {
             !out.iter()
                 .any(|p| p.1 == -1 && p.0.abs() > 2 || p.1 == -1 && p.2.abs() > 2),
             "no leaf may sit outside the r=2 lower blob"
+        );
+    }
+
+    /// The mega-jungle spiral uses vanilla's `Mth` sine table. The angle bit pattern
+    /// below is not arbitrary: at `step=4`, table sine gives `1.5 + sin(angle)*4`
+    /// just below 2 (`f2i` = 1), while platform libm sine lands just above 2. This is
+    /// the boundary case that decides which cell a spiral log and foliage attachment
+    /// occupy.
+    #[test]
+    fn mega_jungle_spiral_offsets_use_the_vanilla_sine_table() {
+        let angle = f32::from_bits(0x3e00_55fe);
+        assert_eq!(mega_jungle_spiral_offsets(angle, 4), (5, 1));
+    }
+
+    /// `MegaJungleFoliagePlacer.createFoliage` (`efw.a`) takes the configured foliage
+    /// height without a draw for the double-trunk top attachment, but draws
+    /// `1 + random.nextInt(2)` for every branch attachment (bytecode @2-22). Its rows
+    /// then run downward from the foliage offset with
+    /// `radius + attachment.radiusOffset + 1 - y` (@28-79). The counts below are the
+    /// exact circular rows for the pinned `mega_jungle_tree` values `radius=2`,
+    /// `height=2`, `offset=0`, `radiusOffset=0`.
+    #[test]
+    fn mega_jungle_foliage_rows_and_branch_rng_match_vanilla() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let fsp = Bsp::Simple(reg.state_of("minecraft:jungle_leaves", None));
+        let fp = FP::MegaJungle { height: 2 };
+
+        // The top attachment is `doubleTrunk=true`: no height draw, rows r=3/4/5.
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed(9);
+        let before = rng.state128();
+        let node = TreeNode {
+            center: (0, 80, 0),
+            foliage_radius: 0,
+            giant: true,
+        };
+        let mut out = Vec::new();
+        fp.generate_into(
+            &mut out,
+            0,
+            &IP::Const(2),
+            &mut ctx,
+            &mut rng,
+            &node,
+            2,
+            2,
+            &fsp,
+        );
+        assert_eq!(
+            rng.state128(),
+            before,
+            "the double-trunk top attachment uses foliageHeight directly (@8-10)"
+        );
+        assert_eq!(out.len(), 208, "mega-jungle top crown row count");
+        for (y, count) in [(80, 44), (79, 68), (78, 96)] {
+            assert_eq!(
+                out.iter().filter(|p| p.1 == y).count(),
+                count,
+                "wrong leaf count on mega-jungle row y={y}"
+            );
+        }
+        assert!(out.contains(&(4, 80, 0)), "r=3 positive giant rim missing");
+        assert!(out.contains(&(5, 79, 1)), "r=4 compressed rim missing");
+        assert!(out.contains(&(6, 78, 0)), "r=5 compressed rim missing");
+        assert!(
+            !out.contains(&(4, 80, 4)),
+            "the circular cut must remove the r=3 corner"
+        );
+
+        // A spiral-arm attachment has `doubleTrunk=false`: exactly one `nextInt(2)`
+        // chooses a height of one or two rows before any leaf is written.
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed(9);
+        let mut control = Xor::seed(9);
+        let drawn_h = 1 + control.next_bound(2);
+        let node = TreeNode {
+            center: (32, 80, 32),
+            foliage_radius: -2,
+            giant: false,
+        };
+        let mut out = Vec::new();
+        fp.generate_into(
+            &mut out,
+            0,
+            &IP::Const(2),
+            &mut ctx,
+            &mut rng,
+            &node,
+            2,
+            2,
+            &fsp,
+        );
+        assert_eq!(
+            rng.state128(),
+            control.state128(),
+            "a non-double-trunk attachment consumes exactly one nextInt(2) (@13-21)"
+        );
+        let expected = if drawn_h == 1 { 18 } else { 47 };
+        assert_eq!(
+            out.len(),
+            expected,
+            "branch radiusOffset=-2 rows must use the drawn height {drawn_h}"
+        );
+    }
+
+    /// `MegaPineFoliagePlacer.createFoliage` (`efx.a`) walks upward from
+    /// `pos.y - foliageHeight + offset` through `pos.y + offset`; the base radius is
+    /// `radius + radiusOffset + floor((pos.y - y) / foliageHeight * 3.5)` (@10-68), and
+    /// an equal radius on an even absolute y expands by one (@70-98). The previous
+    /// unexpanded radius is the comparison value (@138-140), which gives the pinned
+    /// fh=7 row counts below at an even crown top y=80.
+    #[test]
+    fn mega_pine_crown_radius_progression_matches_vanilla() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let fsp = Bsp::Simple(reg.state_of("minecraft:spruce_leaves", None));
+        let fp = FP::MegaPine {
+            crown: IP::Const(7),
+        };
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed(9);
+        let node = TreeNode {
+            center: (0, 80, 0),
+            foliage_radius: 0,
+            giant: true,
+        };
+        let mut out = Vec::new();
+        fp.generate_into(
+            &mut out,
+            0,
+            &IP::Const(0),
+            &mut ctx,
+            &mut rng,
+            &node,
+            7,
+            0,
+            &fsp,
+        );
+        assert_eq!(out.len(), 224, "mega-pine fh=7 crown leaf count");
+        for (y, count) in [
+            (73, 44),
+            (74, 68),
+            (75, 24),
+            (76, 44),
+            (77, 12),
+            (78, 24),
+            (79, 4),
+            (80, 4),
+        ] {
+            assert_eq!(
+                out.iter().filter(|p| p.1 == y).count(),
+                count,
+                "wrong leaf count on mega-pine row y={y}"
+            );
+        }
+        // These three cells exist only because the equal-radius even-row bump fired.
+        for p in [(5, 74, 0), (4, 76, 0), (3, 78, 0)] {
+            assert!(out.contains(&p), "even-row expanded rim cell {p:?} missing");
+        }
+        // The giant top row is the 2x2 cap `(0..=1, 0..=1)`, not a plus-shaped
+        // single-trunk cap.
+        for p in [(0, 80, 0), (1, 80, 0), (0, 80, 1), (1, 80, 1)] {
+            assert!(out.contains(&p), "mega-pine top cap cell {p:?} missing");
+        }
+        assert!(
+            !out.contains(&(-1, 80, 0)),
+            "the double-trunk top cap must not extend negative at r=0"
         );
     }
 
@@ -4483,15 +4751,17 @@ mod tests {
         }
     }
 
-    /// `MangroveRootPlacer.generate` (`egf.a`) probes the four horizontal sides from
-    /// the **feature origin**, not from the trunk position: `origin.relative(dir)`,
-    /// and `tryPlaceRoots` measures every recursive step with
-    /// `side.distManhattan(origin)`. The distance feeds `len > maxRootLength - 3` /
-    /// `len > maxRootLength` in `getPotentialRoots`, which picks both the root shape
-    /// and how many `nextFloat()`/`nextBoolean()` draws the step takes, so probing
-    /// from `pos + trunk_offset_y` (1..3) desynced the root tree and the stream.
+    /// `MangroveRootPlacer.placeRoots` (`egf.a`) probes the four horizontal sides from
+    /// the **trunk position**, not the feature origin: `trunkPos.relative(dir)` at
+    /// bytecode @92-99, `simulateRoots(..., trunkPos, ...)` at @106-117, and the final
+    /// `roots.add(trunkPos.relative(dir))` at @136-145. `TreeFeature.doPlace` passes
+    /// `getTrunkOrigin(origin, random)` as that slot (`edq.a` @201-210). The distance
+    /// feeds `dist > maxRootWidth - 3` / `dist > maxRootWidth` in `potentialRootPositions`,
+    /// which picks both the root shape and how many `nextFloat()`/`nextBoolean()` draws
+    /// the step takes, so probing from the lower origin desynced the root tree and the
+    /// stream.
     #[test]
-    fn mangrove_roots_probe_the_origin_ring_not_the_trunk_ring() {
+    fn mangrove_roots_probe_the_trunk_ring_not_the_origin_ring() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
@@ -4533,17 +4803,88 @@ mod tests {
         let roots = rp
             .generate(&mut ctx, &mut rng, origin, trunk)
             .expect("air everywhere: the roots grow");
-        // `roots.add(trunkPos.below())` is the only root above the origin.
-        assert!(
-            roots.iter().all(|p| p.1 < trunk.1),
-            "no root may sit at the trunk level: {roots:?}"
+        assert_eq!(
+            roots.first(),
+            Some(&(trunk.0, trunk.1 - 1, trunk.2)),
+            "placeRoots @49 adds trunkPos.below() before the horizontal probes"
         );
         for (ox, oz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
             assert!(
-                roots.contains(&(origin.0 + ox, origin.1, origin.2 + oz)),
-                "origin.relative({ox},{oz}) must be a root position: {roots:?}"
+                roots.contains(&(trunk.0 + ox, trunk.1, trunk.2 + oz)),
+                "trunkPos.relative({ox},{oz}) must be a root position: {roots:?}"
             );
         }
+    }
+
+    /// The probe base is not just where the ring starts: it is the `rootPos` argument
+    /// whose Manhattan distance selects the branches and RNG draws in
+    /// `potentialRootPositions` (`egf.a(jd,ji,ayw,jd)` @13-139). With `maxRootWidth=2`,
+    /// a first step beside the trunk is at distance 1 from the trunk (middle band: one
+    /// `nextFloat`, two candidates) but distance 3 from the lower feature origin (outer
+    /// band: no draw). Blocking both candidates isolates that difference to exactly one
+    /// draw for each of the four horizontal probes.
+    #[test]
+    fn mangrove_root_probe_distance_uses_the_trunk_position() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let rp = RootP {
+            trunk_off_y: IP::Const(2),
+            root_bsp: Bsp::Simple(reg.state_of(
+                "minecraft:mangrove_roots",
+                Some(&mkprops(&[("waterlogged", "false")])),
+            )),
+            above_chance: None,
+            above_bsp: None,
+            grow_through: vec!["#minecraft:mangrove_roots_can_grow_through".to_string()],
+            muddy_in: vec![
+                "minecraft:mud".to_string(),
+                "minecraft:muddy_mangrove_roots".to_string(),
+            ],
+            muddy_bsp: Bsp::Simple(reg.state_of(
+                "minecraft:muddy_mangrove_roots",
+                Some(&mkprops(&[("axis", "y")])),
+            )),
+            max_w: 2,
+            max_l: 15,
+            skew: 1.0,
+        };
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let stone = reg.state_of("minecraft:stone", None);
+        // For each horizontal first step, block both `below` and `side.below` at
+        // y=61. The probe then ends after the distance predicate has (or has not)
+        // consumed its draw, keeping the count independent of later recursion.
+        for (ox, oz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            for step in [1, 2] {
+                ctx.set(ox * step, 61, oz * step, stone);
+            }
+        }
+        let mut rng = Xor::seed(7);
+        let before = rng.state128();
+        let roots = rp
+            .generate(&mut ctx, &mut rng, (0, 60, 0), (0, 62, 0))
+            .expect("the blocked probes still permit the ring positions themselves");
+        assert_eq!(
+            roots.len(),
+            5,
+            "only trunkPos.below() and the four first probe cells can be placed: {roots:?}"
+        );
+        assert_ne!(
+            rng.state128(),
+            before,
+            "the middle-band distance predicate must consume randomness"
+        );
+        let mut control = Xor::seed(7);
+        for _ in 0..4 {
+            control.next_f32();
+        }
+        assert_eq!(
+            rng.state128(),
+            control.state128(),
+            "exactly one nextFloat per horizontal probe when trunkPos is the distance base"
+        );
     }
 
     /// `TrunkPlacer.setDirtAt` (`ehm.a` + `ehm.c`) writes the dirt provider

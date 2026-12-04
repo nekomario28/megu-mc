@@ -38,7 +38,6 @@ import hashlib
 import io
 import json
 import math
-import os
 from pathlib import Path
 import socket
 import struct
@@ -272,7 +271,7 @@ class ManifestRulesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="megu-cf5-libs-") as tmp:
             libs = Path(tmp)
             manifest = SyntheticManifest.manifest()
-            for name, rel in vc.linux_library_entries(manifest):
+            for _name, rel in vc.linux_library_entries(manifest):
                 target = libs / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if rel.endswith("-natives-linux.jar"):
@@ -297,7 +296,7 @@ class ManifestRulesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="megu-cf5-natives-") as tmp:
             libs = Path(tmp)
             manifest = SyntheticManifest.manifest()
-            for name, rel in vc.linux_library_entries(manifest):
+            for _name, rel in vc.linux_library_entries(manifest):
                 target = libs / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if rel.endswith("-natives-linux.jar"):
@@ -1539,6 +1538,74 @@ class GalleryFrameSidecarTest(PinnedJarFixture):
                 vc.main(["--capture-gallery-scenes"])
 
 
+# --- vanilla's unsecure-server toast -----------------------------------------
+
+
+class ToastSettleTest(PinnedJarFixture):
+    """`SystemToast.UNSECURE_SERVER_WARNING` must never reach a captured frame.
+
+    Joining an offline dedicated server (`online-mode=false`) makes Vanilla
+    raise the "Chat messages can't be verified" system toast, and `F1` hides
+    the HUD but not system toasts, so the gallery waits it out once per client
+    session. These pin the constant, the fail-closed validation, the CLI flag
+    and the value the gallery metadata records.
+    """
+
+    def test_the_wait_covers_the_display_time_and_the_fade(self):
+        # `SystemToast.DISPLAY_TIME` is 5000 ms; the toast then fades out, and
+        # the join-to-toast gap follows the server's join marker.
+        self.assertGreater(vc.TOAST_SETTLE_SECONDS, 5.0)
+        self.assertLess(vc.TOAST_SETTLE_SECONDS, 10.0)
+
+    def test_a_zero_wait_sleeps_not_at_all(self):
+        with unittest.mock.patch("time.sleep") as sleep:
+            vc.settle_client_toasts(0.0)
+        sleep.assert_not_called()
+
+    def test_a_positive_wait_sleeps_exactly_once_for_that_long(self):
+        with unittest.mock.patch("time.sleep") as sleep:
+            vc.settle_client_toasts(vc.TOAST_SETTLE_SECONDS)
+        sleep.assert_called_once_with(vc.TOAST_SETTLE_SECONDS)
+
+    def test_negative_and_nan_waits_fail_closed_instead_of_clamping(self):
+        for value in (-1.0, float("nan")):
+            with self.subTest(value=value):
+                with unittest.mock.patch("time.sleep") as sleep:
+                    with self.assertRaises(vc.CaptureError):
+                        vc.settle_client_toasts(value)
+                sleep.assert_not_called()
+
+    def test_the_cli_flag_defaults_to_the_constant_and_is_passed_through(self):
+        with unittest.mock.patch.object(vc, "run_gallery_capture",
+                                        return_value={}) as capture:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(vc.main([
+                    "--capture-gallery-scenes",
+                    "--out-dir", str(self.root / "default"),
+                ]), 0)
+                self.assertEqual(vc.main([
+                    "--capture-gallery-scenes",
+                    "--out-dir", str(self.root / "explicit"),
+                    "--toast-wait", "0.25",
+                ]), 0)
+        self.assertEqual(
+            [call.kwargs["toast_wait"] for call in capture.call_args_list],
+            [vc.TOAST_SETTLE_SECONDS, 0.25],
+        )
+
+    def test_a_negative_toast_wait_fails_closed_before_any_launch(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = vc.main([
+                "--capture-gallery-scenes",
+                "--out-dir", str(self.root / "out"),
+                "--toast-wait", "-1",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("toast settle wait", err.getvalue())
+        self.assertFalse((self.root / "out").exists())
+
+
 # --- gallery orchestration (offline, no Java) ---------------------------------
 
 
@@ -1723,10 +1790,11 @@ class GalleryOrchestrationTest(PinnedJarFixture):
         self.stack.enter_context(
             unittest.mock.patch("subprocess.Popen", side_effect=self._fake_client)
         )
-        # The scene settle is a real wait in production; here the fake world is
-        # already in its final state, so waiting proves nothing and costs the
-        # suite five seconds per scene.
-        self.stack.enter_context(
+        # The scene settle and the toast wait are real waits in production;
+        # here the fake world is already in its final state and no toast is
+        # drawn, so waiting proves nothing and costs the suite seconds per
+        # scene. The handle is kept so a test can assert what was waited for.
+        self.sleep = self.stack.enter_context(
             unittest.mock.patch("time.sleep", return_value=None)
         )
 
@@ -1831,6 +1899,55 @@ class GalleryOrchestrationTest(PinnedJarFixture):
         self.assertTrue(hud.meta["camera_pose"]["support_cell"])
         self.assertAlmostEqual(hud.meta["camera_pose"]["eye"][1], 15.62,
                                places=6)
+
+    def test_the_toast_wait_runs_once_per_client_before_its_first_frame(self):
+        order = []
+        capture = vc.capture_scene
+
+        def record_capture(*args, **kwargs):
+            order.append(("capture", args[0].name))
+            return capture(*args, **kwargs)
+
+        def record_sleep(seconds):
+            order.append(("sleep", seconds))
+
+        self.sleep.side_effect = record_sleep
+        self._patch("capture_scene", new=record_capture)
+        summary = vc.run_gallery_capture(self.out_dir)
+
+        toast_waits = [index for index, (kind, value) in enumerate(order)
+                       if kind == "sleep" and value == vc.TOAST_SETTLE_SECONDS]
+        captures = [index for index, (kind, _) in enumerate(order)
+                    if kind == "capture"]
+        # One wait per client session — two extents, two clients, four scenes —
+        # and each session's wait precedes that session's first frame.
+        self.assertEqual(len(toast_waits), 2)
+        self.assertEqual(len(captures), len(vc.GALLERY_SCENES))
+        self.assertLess(toast_waits[0], captures[0])
+        self.assertLess(toast_waits[1], captures[1])
+        self.assertEqual(summary["toast_settle_seconds"],
+                         vc.TOAST_SETTLE_SECONDS)
+        recorded = json.loads(
+            (self.out_dir / "gallery-scenes.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(recorded["toast_settle_seconds"],
+                         vc.TOAST_SETTLE_SECONDS)
+
+    def test_a_zero_toast_wait_skips_the_wait_and_records_it(self):
+        summary = vc.run_gallery_capture(self.out_dir, scenes=[self.SCENE],
+                                         toast_wait=0.0)
+        waited = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertNotIn(vc.TOAST_SETTLE_SECONDS, waited)
+        self.assertNotIn(0.0, waited)
+        self.assertEqual(summary["toast_settle_seconds"], 0.0)
+
+    def test_a_negative_toast_wait_is_refused_before_the_server_boots(self):
+        with self.assertRaises(vc.CaptureError) as raised:
+            vc.run_gallery_capture(self.out_dir, scenes=[self.SCENE],
+                                   toast_wait=-0.5)
+        self.assertIn("toast settle wait", str(raised.exception))
+        self.assertEqual(self.processes, [])
+        self.assertFalse(self.out_dir.exists())
 
     def test_a_readback_drift_fails_closed_without_frames(self):
         FakeRcon.pose_offset = 0.5

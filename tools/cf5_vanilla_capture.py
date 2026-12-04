@@ -50,6 +50,13 @@ Modes:
                       on a generated collision block and reports the eye height
                       it actually rendered at.
 
+                      One session-level wait is recorded instead of hidden too:
+                      joining an offline server raises Vanilla's
+                      `UNSECURE_SERVER_WARNING` system toast, which `F1` does
+                      not hide, so each client waits `TOAST_SETTLE_SECONDS`
+                      (`--toast-wait`) after the join and before its first frame
+                      and the gallery summary records what it waited.
+
   --capture-title --out-dir DIR
   --capture-world --out-dir DIR (--world-dir PATH | --server-addr HOST:PORT)
                       Launches the real client under Xvfb in an isolated
@@ -69,6 +76,7 @@ Usage:
         (--world-dir PATH | --server-addr HOST:PORT) [--scene 02_vanilla_day.png]
     python3 tools/cf5_vanilla_capture.py --capture-gallery-scenes
         --server-jar PATH --out-dir DIR [--scenes 02_vanilla_day.png ...]
+        [--toast-wait SECONDS]
 
 Exit: 0 success, 2 fail-closed (missing input, crash, bad frame, bad usage).
 
@@ -175,6 +183,28 @@ SERVER_BOOT_TIMEOUT_SECONDS = 300.0
 SERVER_STOP_TIMEOUT_SECONDS = 60.0
 JOIN_TIMEOUT_SECONDS = 180.0
 LEAVE_TIMEOUT_SECONDS = 120.0
+# Vanilla owner: `SystemToast` (`net.minecraft.client.gui.components.toasts`)
+# with `DISPLAY_TIME = 5000L` ms, enqueued by `ClientPacketListener.handleLogin`
+# as `SystemToast.SystemToastIds.UNSECURE_SERVER_WARNING` when the client joins
+# a server that cannot enforce secure chat — exactly this capture's server
+# (`online-mode=false` + `enforce-secure-profile=false`, both pinned in
+# `generate_server_properties`). Megu owner: the CF-5 gallery harness, which
+# must hand the parity comparison a frame that is the scene and nothing else.
+# F1 hides the HUD but not system toasts, so the toast was landing across the
+# top half of a 160x90 frame. There is no options.txt or server.properties
+# switch for it (`onlyShowSecureChat` filters unsigned chat lines, not the
+# toast; both pinned files already set the permissive chat values), so the fix
+# is to wait the toast out once per client session: 5.0 s of display plus the
+# fade-out, with margin for the join-to-toast gap.
+#
+# Why this is a constant and not extracted data (recorded debt, per AGENTS.md):
+# the duration lives in a client-only class, and both pinned inputs —
+# `server.jar` and Mojang's server mappings — carry no client classes, so
+# `tools/vanilla_bytecode_lookup.py` cannot reach `SystemToast` at all. It is a
+# single recorded timing constant, not a content table, and it is recorded in
+# the gallery metadata (`toast_settle_seconds`) so a frame's provenance says
+# how long the capture waited for the toast to clear.
+TOAST_SETTLE_SECONDS = 6.5
 RCON_TIMEOUT_SECONDS = 30.0
 # A RCON frame is `length|request_id|type|payload\0\0`; anything near a
 # megabyte is not a command reply.
@@ -587,7 +617,7 @@ def extract_natives(manifest, libraries_dir, dest):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     count = 0
-    for name, rel in linux_library_entries(manifest):
+    for _name, rel in linux_library_entries(manifest):
         if not rel.endswith("-natives-linux.jar"):
             continue
         with zipfile.ZipFile(libraries_dir / rel) as archive:
@@ -2755,7 +2785,36 @@ def capture_scene(scene, context, gl_info, hud_hidden):
     }, hud_hidden
 
 
-def run_extent_group(group, context, ready_timeout=READY_TIMEOUT_SECONDS):
+def validate_toast_wait(seconds):
+    """The toast settle wait as a float, refusing a frame-corrupting value.
+
+    A negative wait would capture the toast it exists to clear, so it is a
+    fail-closed input error rather than a clamped zero; NaN is refused for the
+    same reason (it compares false against every bound).
+    """
+    seconds = float(seconds)
+    if not seconds >= 0.0:
+        raise CaptureError(
+            f"toast settle wait must be a non-negative number of seconds, "
+            f"got {seconds!r}"
+        )
+    return seconds
+
+
+def settle_client_toasts(seconds):
+    """Wait out Vanilla's client system toasts: once per client session.
+
+    Called after the client window has focus and before this session's first
+    `capture_scene`, because `SystemToast.UNSECURE_SERVER_WARNING` is up from
+    the moment the join completes and `F1` does not hide it.
+    """
+    seconds = validate_toast_wait(seconds)
+    if seconds > 0.0:
+        time.sleep(seconds)
+
+
+def run_extent_group(group, context, ready_timeout=READY_TIMEOUT_SECONDS,
+                     toast_settle_seconds=TOAST_SETTLE_SECONDS):
     """One client launch for every scene that shares this window size."""
     width, height = group[0].width, group[0].height
     game_dir = context.out_dir / f"gameDir-{width}x{height}"
@@ -2800,6 +2859,9 @@ def run_extent_group(group, context, ready_timeout=READY_TIMEOUT_SECONDS):
                 "name the adapter that produced the pixels"
             )
         focus_client_window(context.xdotool, display)
+        # Once per client join, never per scene: the toast is a session event,
+        # so later scenes in this group inherit the cleared screen.
+        settle_client_toasts(toast_settle_seconds)
         results = []
         hud_hidden = False
         for scene in group:
@@ -2822,14 +2884,20 @@ def run_gallery_capture(out_dir, *, server_jar=None, scenes=None, java=None,
                         client_jar=None, version_json=None, libraries_dir=None,
                         assets_dir=None, server_port=None, rcon_port=None,
                         rcon_password=None, memory="1G",
-                        ready_timeout=READY_TIMEOUT_SECONDS):
+                        ready_timeout=READY_TIMEOUT_SECONDS,
+                        toast_wait=TOAST_SETTLE_SECONDS):
     """Boot the pinned server, drive the real client, capture every scene.
 
     Fail-closed end to end: the server jar pin, the block registry pin, the
     client install, every RCON command, every readback and every frame are
     checked before the next step runs, and all three processes (server, client,
     Xvfb) are torn down on any path out.
+
+    `toast_wait` is the per-client-session wait that clears Vanilla's
+    `UNSECURE_SERVER_WARNING` system toast (`TOAST_SETTLE_SECONDS`); it is
+    validated before the server boots and recorded in the gallery metadata.
     """
+    toast_wait = validate_toast_wait(toast_wait)
     selected = select_gallery_scenes(scenes)
     jar = select_server_jar(server_jar)
     if not jar["ok"]:
@@ -2903,7 +2971,10 @@ def run_gallery_capture(out_dir, *, server_jar=None, scenes=None, java=None,
                 world=world,
             )
             for group in group_scenes_by_extent(selected):
-                frames.extend(run_extent_group(group, context, ready_timeout))
+                frames.extend(
+                    run_extent_group(group, context, ready_timeout,
+                                     toast_settle_seconds=toast_wait)
+                )
             rcon.command("stop")
     finally:
         _terminate(server, "minecraft-server", timeout=SERVER_STOP_TIMEOUT_SECONDS)
@@ -2920,6 +2991,7 @@ def run_gallery_capture(out_dir, *, server_jar=None, scenes=None, java=None,
         ).hexdigest(),
         "natives_extracted": native_count,
         "world_build": world,
+        "toast_settle_seconds": toast_wait,
         "scene_specs": {scene.name: scene.spec() for scene in selected},
         "frames": frames,
     }
@@ -2954,6 +3026,13 @@ def main(argv=None):
                              "02_vanilla_day.png world)")
     parser.add_argument("--scenes", nargs="+", default=None, metavar="PNG",
                         help="scene subset for --capture-gallery-scenes")
+    parser.add_argument("--toast-wait", type=float, default=TOAST_SETTLE_SECONDS,
+                        metavar="SECONDS",
+                        help="seconds to wait after the client joins, once per "
+                             "client session and before its first frame, so "
+                             "Vanilla's unsecure-chat system toast has expired "
+                             f"(default {TOAST_SETTLE_SECONDS}; 0 disables the "
+                             "wait)")
     parser.add_argument("--server-jar", help="pinned Vanilla 1.21.1 server.jar")
     parser.add_argument("--server-memory", default="1G",
                         help="dedicated server heap (default 1G)")
@@ -2999,7 +3078,7 @@ def main(argv=None):
                 java=args.java, client_jar=args.client_jar,
                 version_json=args.version_json,
                 libraries_dir=args.libraries_dir, assets_dir=args.assets_dir,
-                memory=args.server_memory,
+                memory=args.server_memory, toast_wait=args.toast_wait,
             )
         except CaptureError as error:
             print(f"cf5 vanilla capture: FAIL {error}", file=sys.stderr)

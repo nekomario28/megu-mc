@@ -488,28 +488,66 @@ impl PoiRegistry {
         })
     }
 
-    /// `ServerLevel.isVillage(pos)` (`aqu.c(jd)`), which 1.21.1 reduces to
-    /// `isCloseToVillage(pos, 1)` (`aqu.a(Ljd;I)Z`):
-    /// `sectionsToVillage(SectionPos.of(pos)) <= 1`. The distance comes from
-    /// `PoiManager`'s `DistanceTracker` (`ces$a`), whose source test (`ces.g(J)`)
-    /// is a section holding a `minecraft:home` record that is *occupied*
-    /// (`PoiTypes.HOME`, `PoiManager$Occupancy.IS_OCCUPIED`), and whose
-    /// propagation (`aqq.a(JJI)`) walks the 3x3x3 section neighbourhood. A
-    /// section is therefore a village when a claimed bed sits in it, and
-    /// `pos` is in a village when its own or an adjacent section does.
-    fn is_village(&self, pos: BlockPos) -> bool {
+    /// `ServerLevel.isCloseToVillage(pos, sections)` (`aqu.a(Ljd;I)Z`):
+    /// `sectionsToVillage(SectionPos.of(pos)) <= sections`. The distance comes
+    /// from `PoiManager`'s `DistanceTracker` (`ces$a`), whose source test
+    /// (`ces.g(J)`) is a section holding a `minecraft:home` record that is
+    /// *occupied* (`PoiTypes.HOME`, `PoiManager$Occupancy.IS_OCCUPIED`), and
+    /// whose propagation (`aqq.a(JJI)`) walks the 3x3x3 section neighbourhood.
+    /// The registry's section Chebyshev distance is the fixed point of that
+    /// propagation. Vanilla additionally caps tracked distances at 6.
+    fn is_close_to_village(&self, pos: BlockPos, sections: i32) -> bool {
+        if !(0..=6).contains(&sections) {
+            return false;
+        }
         let (sx, sy, sz) = (
             pos.0.div_euclid(16),
             pos.1.div_euclid(16),
             pos.2.div_euclid(16),
         );
+        let distance = sections as u32;
         self.records.iter().any(|(&(x, y, z), poi)| {
             poi.kind == PoiKind::Bed
                 && poi.occupied()
-                && x.div_euclid(16).abs_diff(sx) <= 1
-                && y.div_euclid(16).abs_diff(sy) <= 1
-                && z.div_euclid(16).abs_diff(sz) <= 1
+                && x.div_euclid(16).abs_diff(sx) <= distance
+                && y.div_euclid(16).abs_diff(sy) <= distance
+                && z.div_euclid(16).abs_diff(sz) <= distance
         })
+    }
+
+    /// `ServerLevel.isVillage(pos)` (`aqu.c(jd)`), which 1.21.1 reduces to
+    /// `isCloseToVillage(pos, 1)`. A section is therefore a village when a
+    /// claimed bed sits in it, and `pos` is in a village when its own or an
+    /// adjacent section does.
+    fn is_village(&self, pos: BlockPos) -> bool {
+        self.is_close_to_village(pos, 1)
+    }
+
+    /// `PoiManager.getCountInRange(HOME, pos, radius, IS_OCCUPIED)`. The range
+    /// stream first clips to the square (`ces.lambda$getInSquare$3`) and then
+    /// to the Euclidean sphere (`ces.lambda$getInRange$4`,
+    /// `pos.distSqr(Vec3i) <= radius^2`). The sphere already implies the
+    /// square clipping predicate, so this uses the spherical bytecode
+    /// predicate directly.
+    fn occupied_home_pois_in_range(&self, pos: BlockPos, radius: i32) -> u64 {
+        if radius < 0 {
+            return 0;
+        }
+        let radius_sq = i64::from(radius) * i64::from(radius);
+        self.records
+            .iter()
+            .filter(|(&(x, y, z), poi)| {
+                if poi.kind != PoiKind::Bed || !poi.occupied() {
+                    return false;
+                }
+                let (dx, dy, dz) = (
+                    i64::from(x) - i64::from(pos.0),
+                    i64::from(y) - i64::from(pos.1),
+                    i64::from(z) - i64::from(pos.2),
+                );
+                dx * dx + dy * dy + dz * dz <= radius_sq
+            })
+            .count() as u64
     }
 }
 
@@ -7605,6 +7643,359 @@ impl SiegeWorld for LiveSiegeWorld<'_> {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// `net.minecraft.world.entity.npc.CatSpawner` (`cmg`, pinned server
+// `server-1.21.1.jar` sha1 a8ae1f986e20cc91442b6b2b64d62bcd065618d7).
+// The custom spawner owns only the cadence and target selection. Its world
+// operations stay behind one seam so the bytecode-order state machine can be
+// exercised without a live world, exactly like `VillageSiege` above.
+
+trait CatSpawnerRandom {
+    /// `RandomSource.nextInt(bound)`.
+    fn next_int(&mut self, bound: i32) -> i32;
+    /// `RandomSource.nextBoolean()`.
+    fn next_bool(&mut self) -> bool;
+}
+
+/// Live random source: the shared world random stream used by the other live
+/// custom spawners.
+struct WorldCatSpawnerRandom;
+
+impl CatSpawnerRandom for WorldCatSpawnerRandom {
+    fn next_int(&mut self, bound: i32) -> i32 {
+        world_rng::next_below(bound.max(1) as u32) as i32
+    }
+
+    fn next_bool(&mut self) -> bool {
+        world_rng::next_below(2) != 0
+    }
+}
+
+trait CatSpawnerWorld {
+    /// `GameRules.RULE_DOMOBSPAWNING` on the ticking level.
+    fn do_mob_spawning(&self) -> bool;
+    /// `ServerLevel.getRandomPlayer()`: empty/non-spectator player list returns
+    /// `None` before a random draw; otherwise one `nextInt(size)` draw selects
+    /// the player and `player.blockPosition()` supplies the anchor.
+    fn random_cat_player(&self, rng: &mut dyn CatSpawnerRandom) -> Option<BlockPos>;
+    /// `LevelReader.hasChunksAt(minX, minZ, maxX, maxZ)` in the overload that
+    /// the spawner calls around the candidate position.
+    fn cat_chunks_loaded(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool;
+    /// `SpawnPlacements.isSpawnPositionOk(CAT, level, pos)` (`ON_GROUND` for cats).
+    fn cat_spawn_position_ok(&self, pos: BlockPos) -> bool;
+    /// `ServerLevel.isCloseToVillage(pos, sections)`.
+    fn cat_close_to_village(&self, pos: BlockPos, sections: i32) -> bool;
+    /// `PoiManager.getCountInRange(HOME, pos, radius, IS_OCCUPIED)`.
+    fn occupied_home_pois_in_range(&self, pos: BlockPos, radius: i32) -> u64;
+    /// `level.getEntitiesOfClass(Cat, new AABB(pos).inflate(xz, y, xz)).size()`.
+    fn cats_in_inflated_box(&mut self, pos: BlockPos, horizontal: f64, vertical: f64) -> usize;
+    /// `structureManager.getStructureWithPieceAt(pos, StructureTags.CATS_SPAWN_IN).isValid()`.
+    fn cats_spawn_in_structure(&self, pos: BlockPos) -> bool;
+    /// `CatSpawner.spawnCat`: entity creation, `finalizeSpawn`, `moveTo` and
+    /// `addFreshEntityWithPassengers`. The pinned bytecode has no
+    /// `setPersistenceRequired()` call. Returns whether creation succeeded;
+    /// all live spawn work is owned by the adapter.
+    fn spawn_cat(&mut self, pos: BlockPos) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CatSpawner {
+    /// `cmg.c:I` (`nextTick`). The constructor (`cmg.<init>`) only invokes
+    /// `Object.<init>`, so a fresh spawner starts at the Java field default 0:
+    /// its first eligible tick decrements to -1, resets to 1200 and evaluates
+    /// one candidate immediately.
+    next_tick: i32,
+}
+
+impl CatSpawner {
+    const TICK_DELAY: i32 = 1200;
+
+    /// `cmg.tick(ServerLevel, boolean, boolean)`. `spawnFriendlies` is tested
+    /// before `doMobSpawning`, the countdown is pre-decremented before its
+    /// positive test, and the random-player query happens before the four
+    /// offset draws. All randomness after an attempt therefore has the fixed
+    /// vanilla order: player pick (when players exist), X magnitude, X sign,
+    /// Z magnitude, Z sign.
+    fn tick(
+        &mut self,
+        world: &mut impl CatSpawnerWorld,
+        rng: &mut dyn CatSpawnerRandom,
+        spawn_friendlies: bool,
+    ) -> i32 {
+        if !spawn_friendlies || !world.do_mob_spawning() {
+            return 0;
+        }
+        self.next_tick = self.next_tick.wrapping_sub(1);
+        if self.next_tick > 0 {
+            return 0;
+        }
+        self.next_tick = Self::TICK_DELAY;
+        let Some(player_pos) = world.random_cat_player(rng) else {
+            return 0;
+        };
+        let dx = (8 + rng.next_int(24)) * if rng.next_bool() { -1 } else { 1 };
+        let dz = (8 + rng.next_int(24)) * if rng.next_bool() { -1 } else { 1 };
+        let pos = (
+            player_pos.0.wrapping_add(dx),
+            player_pos.1,
+            player_pos.2.wrapping_add(dz),
+        );
+        if !world.cat_chunks_loaded(
+            pos.0.wrapping_sub(10),
+            pos.2.wrapping_sub(10),
+            pos.0.wrapping_add(10),
+            pos.2.wrapping_add(10),
+        ) {
+            return 0;
+        }
+        if world.cat_spawn_position_ok(pos) {
+            if world.cat_close_to_village(pos, 2) {
+                return self.spawn_in_village(world, pos);
+            }
+            if world.cats_spawn_in_structure(pos) {
+                return self.spawn_in_hut(world, pos);
+            }
+        }
+        0
+    }
+
+    /// `cmg.spawnInVillage`: more than four occupied `HOME` records in a
+    /// 48-block Euclidean range and fewer than five cats in the unit-block
+    /// AABB inflated by `(48, 8, 48)`.
+    fn spawn_in_village(&mut self, world: &mut impl CatSpawnerWorld, pos: BlockPos) -> i32 {
+        if world.occupied_home_pois_in_range(pos, 48) > 4
+            && world.cats_in_inflated_box(pos, 48.0, 8.0) < 5
+        {
+            return self.spawn_cat(world, pos);
+        }
+        0
+    }
+
+    /// `cmg.spawnInHut`: fewer than one cat in the unit-block AABB inflated by
+    /// `(16, 8, 16)`.
+    fn spawn_in_hut(&mut self, world: &mut impl CatSpawnerWorld, pos: BlockPos) -> i32 {
+        if world.cats_in_inflated_box(pos, 16.0, 8.0) < 1 {
+            return self.spawn_cat(world, pos);
+        }
+        0
+    }
+
+    /// `cmg.spawnCat`: entity creation failure is the only zero-return path
+    /// after `finalizeSpawn`; successful creation returns exactly one spawn.
+    fn spawn_cat(&mut self, world: &mut impl CatSpawnerWorld, pos: BlockPos) -> i32 {
+        i32::from(world.spawn_cat(pos))
+    }
+}
+
+/// Strict `AABB.intersects` (`ewx.a(DDDDDD)Z`) between the entity's own box
+/// and `new AABB(block).inflate(horizontal, vertical, horizontal)`. Vanilla's
+/// constructor makes the block box `[x, x+1] × [y, y+1] × [z, z+1]`, and
+/// `inflate` subtracts/adds the full value on both sides.
+fn cat_box_intersects(
+    pos: BlockPos,
+    horizontal: f64,
+    vertical: f64,
+    entity_pos: (f64, f64, f64),
+    width: f32,
+    height: f32,
+) -> bool {
+    let half_width = f64::from(width) * 0.5;
+    let entity_min = (
+        entity_pos.0 - half_width,
+        entity_pos.1,
+        entity_pos.2 - half_width,
+    );
+    let entity_max = (
+        entity_pos.0 + half_width,
+        entity_pos.1 + f64::from(height),
+        entity_pos.2 + half_width,
+    );
+    let box_min = (
+        f64::from(pos.0) - horizontal,
+        f64::from(pos.1) - vertical,
+        f64::from(pos.2) - horizontal,
+    );
+    let box_max = (
+        f64::from(pos.0) + 1.0 + horizontal,
+        f64::from(pos.1) + 1.0 + vertical,
+        f64::from(pos.2) + 1.0 + horizontal,
+    );
+    box_min.0 < entity_max.0
+        && box_max.0 > entity_min.0
+        && box_min.1 < entity_max.1
+        && box_max.1 > entity_min.1
+        && box_min.2 < entity_max.2
+        && box_max.2 > entity_min.2
+}
+
+/// `EntityType.CAT.isBlockDangerous(state)`. The burning half is the same
+/// `NodeEvaluator` block classification the path-type owner already carries;
+/// the three contact hazards and powder snow are its `DamageOther` /
+/// `DamageCautious` / `PowderSnow` rows. Pointed dripstone shares
+/// `DamageCautious` with wither rose in pathfinding but is not dangerous to
+/// entities, so the wither-rose block id remains the discriminator.
+fn cat_spawn_block_dangerous(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    match classify_block_state_path_type(reg, state) {
+        BlockPathType::DamageFire | BlockPathType::DamageOther | BlockPathType::PowderSnow => true,
+        BlockPathType::DamageCautious => reg.name_of(state) == "minecraft:wither_rose",
+        _ => false,
+    }
+}
+
+/// `NaturalSpawner.isValidEmptySpawnBlock` for CAT: no full collision shape,
+/// no signal source, empty fluid, no `#prevent_mob_spawning_inside`, and no
+/// entity-dangerous block.
+fn cat_valid_empty_spawn_block(reg: &crate::block_registry::BReg, pos: BlockPos) -> bool {
+    let state = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+    !reg.is_collision_shape_full_block(state)
+        && !rs_block_from_state(reg, state).is_signal_source()
+        && !reg.is_liquid(state)
+        && !reg.in_tag(state, "minecraft:prevent_mob_spawning_inside")
+        && !cat_spawn_block_dangerous(reg, state)
+}
+
+/// The one entity `CatSpawner` is defined for. Keeping the registry lookup
+/// outside the world seam makes the adapter read the configured type rather
+/// than re-dispatching a literal at every scan.
+fn cat_entity_type() -> Option<i64> {
+    entity_spec_by_name("cat").map(|spec| spec.id)
+}
+
+struct LiveCatSpawnerWorld<'a> {
+    /// Non-spectator Overworld player positions, already converted to the
+    /// floored `player.blockPosition()` lattice.
+    players: &'a [BlockPos],
+}
+
+impl CatSpawnerWorld for LiveCatSpawnerWorld<'_> {
+    fn do_mob_spawning(&self) -> bool {
+        gamerule_live_value("doMobSpawning") != 0
+    }
+
+    fn random_cat_player(&self, rng: &mut dyn CatSpawnerRandom) -> Option<BlockPos> {
+        if self.players.is_empty() {
+            return None;
+        }
+        self.players
+            .get(rng.next_int(self.players.len() as i32) as usize)
+            .copied()
+    }
+
+    fn cat_chunks_loaded(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool {
+        // `LevelReader.hasChunksAt(int,int,int,int)` scans every chunk
+        // section-coordinate in the inclusive rectangle (`dcz.b(IIII)Z`).
+        for cx in (min_x >> 4)..=(max_x >> 4) {
+            for cz in (min_z >> 4)..=(max_z >> 4) {
+                if !chunk_is_materialized_for_tick(DimId::Overworld, cx, cz) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn cat_spawn_position_ok(&self, pos: BlockPos) -> bool {
+        // `SpawnPlacements.isSpawnPositionOk` resolves CAT to
+        // `SpawnPlacementTypes.ON_GROUND` (`buj$1.isSpawnPositionOk`): first
+        // the world border, then `below.isValidSpawn`, then the two valid
+        // empty blocks at feet/head. `isValidSpawn` is the solid-face rule
+        // already owned by the natural spawner's placement machinery.
+        let (min_x, min_z, max_x, max_z) = world_border()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bounds(border_now_ms());
+        if !(min_x..max_x).contains(&f64::from(pos.0))
+            || !(min_z..max_z).contains(&f64::from(pos.2))
+        {
+            return false;
+        }
+        let Some(reg) = breg() else {
+            return false;
+        };
+        let below = block_at_dim(DimId::Overworld, pos.0, pos.1 - 1, pos.2);
+        SpawnPlacementType::OnGround.allows(SpawnPlacementContext {
+            ground_supports_spawn: default_is_valid_spawn(
+                reg.side_solid(below, 1),
+                reg.luminance_of(below),
+            ),
+            clear_here: cat_valid_empty_spawn_block(reg, pos),
+            clear_above: cat_valid_empty_spawn_block(reg, (pos.0, pos.1 + 1, pos.2)),
+            ..SpawnPlacementContext::default()
+        })
+    }
+
+    fn cat_close_to_village(&self, pos: BlockPos, sections: i32) -> bool {
+        with_village_pois(DimId::Overworld, |pois| pois.is_close_to_village(pos, sections))
+    }
+
+    fn occupied_home_pois_in_range(&self, pos: BlockPos, radius: i32) -> u64 {
+        with_village_pois(DimId::Overworld, |pois| {
+            pois.occupied_home_pois_in_range(pos, radius)
+        })
+    }
+
+    fn cats_in_inflated_box(&mut self, pos: BlockPos, horizontal: f64, vertical: f64) -> usize {
+        let Some(cat_type) = cat_entity_type() else {
+            return 0;
+        };
+        let Some(spec) = entity_spec_by_id(cat_type) else {
+            return 0;
+        };
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|mob| {
+                if mob.dim != DimId::Overworld || mob.etype != cat_type {
+                    return false;
+                }
+                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                cat_box_intersects(pos, horizontal, vertical, (x, y, z), spec.width, spec.height)
+            })
+            .count()
+    }
+
+    fn cats_spawn_in_structure(&self, pos: BlockPos) -> bool {
+        let wanted: HashSet<String> =
+            datapack_tag_members("worldgen/structure", "minecraft:cats_spawn_in")
+                .into_iter()
+                .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        let query = |g: &mut worldgen::Gen| feature::structure_tag_contains_pos(g, &wanted, pos);
+        if worldgen::on_tick_thread() {
+            worldgen::try_with_gen_dim(DimId::Overworld, query).unwrap_or(false)
+        } else {
+            worldgen::with_gen_dim(DimId::Overworld, query).unwrap_or(false)
+        }
+    }
+
+    fn spawn_cat(&mut self, pos: BlockPos) -> bool {
+        let center = (
+            f64::from(pos.0) + 0.5,
+            f64::from(pos.1),
+            f64::from(pos.2) + 0.5,
+        );
+        let Some(mob) = live_spawn_named(
+            DimId::Overworld,
+            "cat",
+            (center.0, center.1, center.2, 0.0, 0.0),
+        ) else {
+            return false;
+        };
+        // `Cat.finalizeSpawn` is the owning spawn-time path for the variant
+        // roll and the `cats_spawn_as_black` override. Resolve the memo now,
+        // while the cat is still at the exact spawn position, rather than
+        // letting the first tracker packet re-derive it after motion. The
+        // pinned `cmg.spawnCat` bytecode has no `setPersistenceRequired()`
+        // call.
+        let _ = mob_meta_rolls_for(&mob);
+        true
+    }
+}
+
 struct SpecialSpawnState {
     /// Next game tick a patrol attempt is due (`PatrolSpawner.nextTick`).
     patrol_next: u64,
@@ -7630,6 +8021,9 @@ struct SpecialSpawnState {
     /// `SIEGE_DONE`, so a world that never reaches midnight draws nothing and
     /// spawns nothing from this arm.
     siege: VillageSiege,
+    /// `CatSpawner`: the village/swamp-hut cat countdown. Its constructor is
+    /// empty, so Java's field default 0 is authoritative.
+    cat: CatSpawner,
 }
 
 impl Default for SpecialSpawnState {
@@ -7652,6 +8046,7 @@ impl Default for SpecialSpawnState {
             shrieker_cooldowns: HashMap::new(),
             // `VillageSiege.<init>` opens in `SIEGE_DONE`; see [`VillageSiege`].
             siege: VillageSiege::default(),
+            cat: CatSpawner::default(),
         }
     }
 }
@@ -8032,12 +8427,10 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
         }
     }
 
-    // `VillageSiege`: the midnight roll and the 20-zombie siege. This is the
-    // last custom spawner arm, matching `ServerLevel.customSpawners` order after
-    // the trader, patrol and phantom spawners. `ServerChunkCache.tickChunks`
-    // only reaches `tickCustomSpawners` inside the `doMobSpawning` gate, and
-    // `spawnHostiles` is `MinecraftServer.isSpawningMonsters()` — difficulty
-    // outside Peaceful — so a Peaceful world still runs `tick` and disarms.
+    // `CatSpawner` and `VillageSiege` are custom spawners, and
+    // `ServerChunkCache.tickChunks` only reaches `tickCustomSpawners` inside
+    // the `doMobSpawning` gate. Cat keeps its own bytecode gate too because
+    // `cmg.tick` reads the rule even when invoked independently.
     if gamerule_live_value("doMobSpawning") != 0 {
         let spawn_hostiles = DIFFICULTY.load(Ordering::Relaxed) != 0;
         let players: Vec<BlockPos> = overworld_players
@@ -8050,6 +8443,19 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
                 )
             })
             .collect();
+
+        // `CatSpawner`: `spawnFriendlies` is the server animal-spawning
+        // switch (`server.properties` `spawn-animals`).
+        {
+            let mut world = LiveCatSpawnerWorld { players: &players };
+            let mut rng = WorldCatSpawnerRandom;
+            state.cat.tick(&mut world, &mut rng, vanilla_properties().spawn_animals);
+        }
+
+        // `VillageSiege`: the midnight roll and the 20-zombie siege.
+        // `spawnHostiles` is `MinecraftServer.isSpawningMonsters()` —
+        // difficulty outside Peaceful — so a Peaceful world still runs `tick`
+        // and disarms.
         let mut world = LiveSiegeWorld {
             clients,
             reg: breg(),
@@ -11432,6 +11838,7 @@ mod p2_parity_village_tests {
                 insomnia_next: u64::MAX,
                 ..SpecialSpawnState::default()
             };
+            state.cat.next_tick = i32::MAX;
         };
 
         let _mob_rule = Rules::take(&["doMobSpawning"]);
@@ -11592,6 +11999,356 @@ mod p2_parity_village_tests {
             self.draws += 1;
             self.floats.pop_front().unwrap_or(0.0)
         }
+    }
+
+    /// Scripted `CatSpawnerWorld`: every world read is a field and every spawn
+    /// is a log entry. `random_cat_player` deliberately implements the
+    /// vanilla empty-list early return here as well, so draw-count assertions
+    /// measure the state machine's ordering rather than a test-side shortcut.
+    struct CatProbe {
+        mob_spawning: bool,
+        players: Vec<BlockPos>,
+        chunks_loaded: bool,
+        position_ok: bool,
+        close_village: bool,
+        occupied_home_pois: u64,
+        cats: usize,
+        structure: bool,
+        spawn_ok: bool,
+        spawned: Vec<BlockPos>,
+        box_queries: Vec<(BlockPos, f64, f64)>,
+    }
+
+    impl Default for CatProbe {
+        fn default() -> Self {
+            Self {
+                mob_spawning: true,
+                players: Vec::new(),
+                chunks_loaded: true,
+                position_ok: true,
+                close_village: false,
+                occupied_home_pois: 0,
+                cats: 0,
+                structure: false,
+                spawn_ok: true,
+                spawned: Vec::new(),
+                box_queries: Vec::new(),
+            }
+        }
+    }
+
+    impl CatSpawnerWorld for CatProbe {
+        fn do_mob_spawning(&self) -> bool {
+            self.mob_spawning
+        }
+
+        fn random_cat_player(&self, rng: &mut dyn CatSpawnerRandom) -> Option<BlockPos> {
+            if self.players.is_empty() {
+                return None;
+            }
+            let len = self.players.len() as i32;
+            let pick = rng.next_int(len).rem_euclid(len) as usize;
+            self.players.get(pick).copied()
+        }
+
+        fn cat_chunks_loaded(&self, _min_x: i32, _min_z: i32, _max_x: i32, _max_z: i32) -> bool {
+            self.chunks_loaded
+        }
+
+        fn cat_spawn_position_ok(&self, _pos: BlockPos) -> bool {
+            self.position_ok
+        }
+
+        fn cat_close_to_village(&self, _pos: BlockPos, _sections: i32) -> bool {
+            self.close_village
+        }
+
+        fn occupied_home_pois_in_range(&self, _pos: BlockPos, _radius: i32) -> u64 {
+            self.occupied_home_pois
+        }
+
+        fn cats_in_inflated_box(&mut self, pos: BlockPos, horizontal: f64, vertical: f64) -> usize {
+            self.box_queries.push((pos, horizontal, vertical));
+            self.cats
+        }
+
+        fn cats_spawn_in_structure(&self, _pos: BlockPos) -> bool {
+            self.structure
+        }
+
+        fn spawn_cat(&mut self, pos: BlockPos) -> bool {
+            if self.spawn_ok {
+                self.spawned.push(pos);
+            }
+            self.spawn_ok
+        }
+    }
+
+    /// Counting scripted random source for `CatSpawner`: `next_int` and
+    /// `next_bool` are separate scripts because the bytecode's X/Z magnitude
+    /// and sign draws alternate in a fixed order.
+    #[derive(Default)]
+    struct CatRng {
+        ints: std::collections::VecDeque<i32>,
+        bools: std::collections::VecDeque<bool>,
+        draws: usize,
+    }
+
+    impl CatSpawnerRandom for CatRng {
+        fn next_int(&mut self, _bound: i32) -> i32 {
+            self.draws += 1;
+            self.ints.pop_front().unwrap_or(0)
+        }
+
+        fn next_bool(&mut self) -> bool {
+            self.draws += 1;
+            self.bools.pop_front().unwrap_or(false)
+        }
+    }
+
+    /// `cmg.<init>` is empty, so a fresh spawner starts at Java's field
+    /// default 0. Both gamerule/friendly gates return before the decrement;
+    /// the first eligible tick resets to 1200 and an empty player list returns
+    /// before `ServerLevel.random` is touched.
+    #[test]
+    fn cat_spawner_gates_cadence_and_empty_world_zero_draw() {
+        for (spawn_friendlies, mob_spawning) in [(false, true), (true, false), (false, false)] {
+            let mut spawner = CatSpawner::default();
+            let mut world = CatProbe { mob_spawning, ..Default::default() };
+            let mut rng = CatRng::default();
+            assert_eq!(spawner.tick(&mut world, &mut rng, spawn_friendlies), 0);
+            assert_eq!(spawner.next_tick, 0, "a gated tick returns before the pre-decrement");
+            assert_eq!(rng.draws, 0, "a gated tick draws nothing");
+        }
+
+        let mut spawner = CatSpawner::default();
+        let mut world = CatProbe::default();
+        let mut rng = CatRng::default();
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(spawner.next_tick, CatSpawner::TICK_DELAY);
+        assert_eq!(rng.draws, 0, "getRandomPlayer returns before a draw with no players");
+
+        for _ in 0..1_199 {
+            assert_eq!(spawner.tick(&mut world, &mut rng, true), 0);
+        }
+        assert_eq!(spawner.next_tick, 1, "the countdown runs 1200 ticks between attempts");
+        assert_eq!(rng.draws, 0, "ordinary countdown ticks draw nothing");
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(spawner.next_tick, CatSpawner::TICK_DELAY);
+        assert_eq!(rng.draws, 0, "the next empty-player attempt still draws nothing");
+    }
+
+    /// One player still costs the `getRandomPlayer` selection draw, then the
+    /// bytecode's four offset draws in X magnitude/sign, Z magnitude/sign
+    /// order. Here `(8+0)*+1` and `(8+23)*-1` move `(100,64,100)` to
+    /// `(108,64,69)`.
+    #[test]
+    fn cat_spawner_player_and_offset_draw_order_matches_bytecode() {
+        let mut world = CatProbe {
+            players: vec![(100, 64, 100)],
+            structure: true,
+            ..CatProbe::default()
+        };
+        let mut spawner = CatSpawner::default();
+        let mut rng = CatRng {
+            ints: [0, 0, 23].into_iter().collect(),
+            bools: [false, true].into_iter().collect(),
+            draws: 0,
+        };
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 1);
+        assert_eq!(rng.draws, 5, "player selection plus four offset draws");
+        assert_eq!(world.spawned, vec![(108, 64, 69)]);
+        assert_eq!(world.box_queries, vec![((108, 64, 69), 16.0, 8.0)]);
+    }
+
+    /// `spawnInVillage` uses strictly `> 4` occupied HOME records and strictly
+    /// `< 5` cats; both boundary values refuse.
+    #[test]
+    fn cat_spawner_village_threshold_and_cat_cap_are_strict() {
+        let pos = (3, 64, -9);
+        for (homes, cats, expected) in [(4, 0, 0), (5, 0, 1), (5, 5, 0), (5, 4, 1)] {
+            let mut world = CatProbe {
+                occupied_home_pois: homes,
+                cats,
+                ..CatProbe::default()
+            };
+            let mut spawner = CatSpawner::default();
+            assert_eq!(spawner.spawn_in_village(&mut world, pos), expected);
+            assert_eq!(world.box_queries.len(), if homes > 4 { 1 } else { 0 });
+            if expected == 1 {
+                assert_eq!(world.spawned, vec![pos]);
+            }
+        }
+    }
+
+    /// `spawnInHut` is the tighter one-cat cap in the `(16, 8, 16)` inflated
+    /// box. The structure query itself belongs to `tick`; this unit pins only
+    /// the bytecode branch it calls.
+    #[test]
+    fn cat_spawner_hut_cap_is_one_cat() {
+        let pos = (-20, 64, 40);
+        for (cats, expected) in [(0, 1), (1, 0)] {
+            let mut world = CatProbe {
+                cats,
+                ..CatProbe::default()
+            };
+            let mut spawner = CatSpawner::default();
+            assert_eq!(spawner.spawn_in_hut(&mut world, pos), expected);
+            assert_eq!(world.box_queries, vec![(pos, 16.0, 8.0)]);
+        }
+    }
+
+    /// `tick` chooses village before structure, never enters either branch on
+    /// a failed placement check, and the loaded-area refusal happens after the
+    /// five random draws.
+    #[test]
+    fn cat_spawner_branch_order_placement_and_loaded_area_gates() {
+        let mut world = CatProbe {
+            players: vec![(0, 64, 0)],
+            close_village: true,
+            structure: true,
+            occupied_home_pois: 5,
+            ..CatProbe::default()
+        };
+        let mut spawner = CatSpawner::default();
+        let mut rng = CatRng::default();
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 1);
+        assert_eq!(world.box_queries, vec![((8, 64, 8), 48.0, 8.0)], "village wins before the hut branch");
+
+        let mut world = CatProbe {
+            players: vec![(0, 64, 0)],
+            close_village: true,
+            occupied_home_pois: 5,
+            position_ok: false,
+            ..CatProbe::default()
+        };
+        let mut spawner = CatSpawner::default();
+        let mut rng = CatRng::default();
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 0);
+        assert!(world.box_queries.is_empty(), "failed placement skips both spawn branches");
+
+        let mut world = CatProbe {
+            players: vec![(0, 64, 0)],
+            chunks_loaded: false,
+            ..CatProbe::default()
+        };
+        let mut spawner = CatSpawner::default();
+        let mut rng = CatRng::default();
+        assert_eq!(spawner.tick(&mut world, &mut rng, true), 0);
+        assert_eq!(rng.draws, 5, "the loaded-area check follows the vanilla random draws");
+    }
+
+    /// `new AABB(pos).inflate(h, v, h)` expands the unit cube by the full
+    /// amount on each side and `AABB.intersects` is strict: exact face contact
+    /// is not overlap. The dimensions here are the data-driven adult cat box
+    /// (`0.6 × 0.7`).
+    #[test]
+    fn cat_spawner_scan_box_uses_strict_entity_aabb_intersection() {
+        let pos = (0, 64, 0);
+        let overlapping = (16.0, 64.0, 0.5);
+        assert!(cat_box_intersects(pos, 16.0, 8.0, overlapping, 0.6, 0.7));
+        // Query maxX is 17; an entity whose maxX is exactly 17 only touches
+        // the query face, so vanilla's strict `>`/`<` comparison excludes it.
+        let half_width = f64::from(0.6_f32) * 0.5;
+        let touching = (17.0 + half_width, 64.0, 0.5);
+        assert!(!cat_box_intersects(pos, 16.0, 8.0, touching, 0.6, 0.7));
+        // Query minY is 56 and maxY is 73 for this block/inflation pair.
+        assert!(cat_box_intersects(pos, 16.0, 8.0, (0.5, 72.5, 0.5), 0.6, 0.7));
+        assert!(!cat_box_intersects(pos, 16.0, 8.0, (0.5, 73.0, 0.5), 0.6, 0.7));
+    }
+
+    /// `PoiManager.getCountInRange(HOME, ..., IS_OCCUPIED)` is Euclidean and
+    /// ignores unclaimed beds; `isCloseToVillage(pos, 2)` uses the occupied-bed
+    /// section distance rather than the raw POI count query.
+    #[test]
+    fn cat_spawner_poi_queries_use_occupied_home_records() {
+        let mut pois = PoiRegistry::default();
+        let claimant = [7u8; 16];
+        pois.register((32, 64, 16), PoiKind::Bed);
+        pois.register((48, 64, 0), PoiKind::Bed);
+        pois.register((49, 64, 0), PoiKind::Bed);
+        pois.register((0, 64, 0), PoiKind::Bed);
+        assert!(pois.claim((32, 64, 16), claimant));
+        assert!(pois.claim((48, 64, 0), claimant));
+        assert!(pois.claim((49, 64, 0), claimant));
+        // (48,0) is exactly radius 48 and included; (49,0) is one beyond it.
+        // The unclaimed bed at the origin does not satisfy IS_OCCUPIED.
+        assert_eq!(pois.occupied_home_pois_in_range((0, 64, 0), 48), 2);
+        assert!(pois.is_close_to_village((0, 64, 0), 2));
+        assert!(!pois.is_close_to_village((64, 64, 64), 2));
+    }
+
+    /// The black hut cat is not a second hardcoded spawn path in CatSpawner:
+    /// `spawnCat` calls `Cat.finalizeSpawn`, whose existing metadata seam reads
+    /// the `cats_spawn_as_black` structure tag and the cat-variant registry.
+    /// This test loads the real vanilla pack (the global registry starts empty
+    /// and is filled by `reload_datapacks`, so reading it without loading would
+    /// depend on whichever test ran first) and pins the datapack/registry facts
+    /// that coupling depends on — with the namespaced keys the loader stores.
+    #[test]
+    fn cat_spawner_hut_black_variant_is_the_finalize_spawn_data_path() {
+        crate::test_support::require_vanilla_data();
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
+        let spawn_in = datapack_tag_members("worldgen/structure", "minecraft:cats_spawn_in");
+        let black = datapack_tag_members("worldgen/structure", "minecraft:cats_spawn_as_black");
+        assert!(spawn_in.iter().any(|id| id == "minecraft:swamp_hut"));
+        assert!(black.iter().any(|id| id == "minecraft:swamp_hut"));
+        assert!(cat_variant_id("minecraft:all_black").is_some());
+    }
+
+    /// Live-arm integration: on an empty-client world the first cat attempt
+    /// still runs its countdown/reset, but `getRandomPlayer` returns before
+    /// the shared world random stream is touched. The other custom-spawner
+    /// arms are parked so this assertion isolates the cat arm.
+    #[test]
+    fn cat_spawner_live_empty_world_first_attempt_is_zero_draw() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _rules = Rules::take(&["doMobSpawning"]);
+        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_time = WORLD_TIME.swap(1_000, Ordering::Relaxed);
+        let old_tick = TICK.swap(7, Ordering::Relaxed);
+        let old_rng = world_rng::saved_state();
+        let old_spawn = {
+            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *state)
+        };
+        struct Restore(Vec<Arc<Mob>>, u64, u64, u64, SpecialSpawnState);
+        impl std::ops::Drop for Restore {
+            fn drop(&mut self) {
+                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+                WORLD_TIME.store(self.1, Ordering::Relaxed);
+                TICK.store(self.2, Ordering::Relaxed);
+                world_rng::restore(self.3);
+                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                    std::mem::take(&mut self.4);
+            }
+        }
+        let _restore = Restore(old_mobs, old_time, old_tick, old_rng, old_spawn);
+
+        gamerule_atomic_store("doMobSpawning", 1);
+        {
+            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.patrol_next = u64::MAX;
+            state.insomnia_next = u64::MAX;
+            state.trader_tick_delay = u32::MAX;
+            state.cat = CatSpawner::default();
+        }
+        world_rng::restore(42);
+        live_special_spawn_tick(&[]);
+        assert_eq!(
+            world_rng::saved_state(),
+            42,
+            "the empty-player cat attempt must not touch the shared random stream"
+        );
+        assert_eq!(
+            special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()).cat.next_tick,
+            CatSpawner::TICK_DELAY,
+            "the first eligible empty-world tick still resets the vanilla countdown"
+        );
     }
 
     /// `VillageSiege.tick` step 25-66: the roll happens only when
@@ -11850,6 +12607,7 @@ mod p2_parity_village_tests {
             state.patrol_next = u64::MAX;
             state.insomnia_next = u64::MAX;
             state.trader_tick_delay = u32::MAX;
+            state.cat.next_tick = i32::MAX;
         };
 
         // `doMobSpawning=false`: the whole spawn block is skipped, so the stream

@@ -275,8 +275,12 @@ python3 tests/vanilla_block_hook_completeness_audit_test.py
 python3 tools/vanilla_block_hook_completeness_audit.py
 python3 tests/vanilla_mechanics_completeness_audit_test.py
 python3 tools/vanilla_mechanics_completeness_audit.py
+python3 tests/vanilla_interaction_completeness_audit_test.py
+python3 tools/vanilla_interaction_completeness_audit.py
 python3 tests/live_runtime_seam_audit_test.py
 python3 tools/live_runtime_seam_audit.py
+python3 tests/worldgen_parity_defect_audit_test.py
+python3 tools/worldgen_parity_defect_audit.py
 
 python3 tests/clippy_ratchet_test.py
 

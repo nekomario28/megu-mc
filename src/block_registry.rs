@@ -11,7 +11,7 @@ use crate::json::{jarr, jbool, jnum, jparse, js, jstr, J};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Item-id base for dynamically registered items, shared by every loader.
 ///
@@ -252,27 +252,58 @@ pub(crate) fn live_mod_log_catalog_name_fallback() {
 }
 
 /// The [`create_adapter::blockstates::JarFirstItemRegistry`] behind
-/// [`live_create_item_table`], built and frozen once per process.
+/// [`live_create_item_table`].
 ///
-/// Built from the published JAR-first block table
-/// ([`live_mod_block_registry`], which the boot scan
-/// publishes before the dense registry loads) plus
-/// [`live_mod_jar_declared_items`]. It deliberately does **not** consult
-/// [`breg`]: [`live_create_block_item_id`] runs *inside* `BReg::load`, so
-/// reaching for the dense table here would re-enter the `BREG` `OnceLock`.
+/// Production builds this once from the boot scan. The same leaked-generation
+/// pattern as `BREG` lets tests replace the mod-registry authority without
+/// mutating an item table another borrower still holds. It deliberately does
+/// **not** consult [`breg`]: [`live_create_block_item_id`] runs *inside*
+/// `BReg::load`, so reaching for the dense table here would re-enter it.
+#[cfg(feature = "mod-suite")]
+static LIVE_CREATE_ITEM_REGISTRY: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "mod-suite")]
+fn live_create_item_registry_ref(
+    ptr: usize,
+) -> &'static create_adapter::blockstates::JarFirstItemRegistry {
+    // SAFETY: private accessor whose callers pass only nonzero values loaded
+    // from LIVE_CREATE_ITEM_REGISTRY. Those values are Box::into_raw allocations
+    // published after construction, immutable, and intentionally never freed.
+    unsafe { &*(ptr as *const create_adapter::blockstates::JarFirstItemRegistry) }
+}
+
 #[cfg(feature = "mod-suite")]
 fn live_create_item_registry() -> &'static create_adapter::blockstates::JarFirstItemRegistry {
-    static TABLE: std::sync::OnceLock<create_adapter::blockstates::JarFirstItemRegistry> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let block_registry = live_mod_block_registry();
-        let table = live_create_item_registry_from(
-            block_registry.as_deref(),
-            &live_mod_jar_declared_items(),
-        );
-        eprintln!("[live-mods] item registry: {}", table.summary());
-        table
-    })
+    let current = LIVE_CREATE_ITEM_REGISTRY.load(Ordering::Acquire);
+    if current != 0 {
+        return live_create_item_registry_ref(current);
+    }
+    let block_registry = live_mod_block_registry();
+    let table = live_create_item_registry_from(
+        block_registry.as_deref(),
+        &live_mod_jar_declared_items(),
+    );
+    eprintln!("[live-mods] item registry: {}", table.summary());
+    let next = Box::into_raw(Box::new(table)) as usize;
+    match LIVE_CREATE_ITEM_REGISTRY.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => live_create_item_registry_ref(next),
+        Err(existing) => {
+            // The losing allocation was never published; leave it leaked rather
+            // than reconstructing a raw box in this cold race path.
+            live_create_item_registry_ref(existing)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mod-suite"))]
+pub(crate) mod mod_registry_test_support {
+    use super::{Ordering, LIVE_CREATE_ITEM_REGISTRY};
+
+    /// Reset the modded item table generation after replacing the published
+    /// block-registry authority. Old tables remain leaked and immutable.
+    pub(crate) fn reset_item_registry() {
+        LIVE_CREATE_ITEM_REGISTRY.store(0, Ordering::Release);
+    }
 }
 
 /// [`create_adapter::blockstates::create_jar_first_item_table`] over explicit
@@ -3663,9 +3694,62 @@ const _: fn(&str, f32) -> DynamicBlockEntry = DynamicBlockEntry::new;
 const _: fn(&BReg) -> Option<&create_adapter::blockstates::CreateBlockRegistry> =
     BReg::create_registry;
 
-static BREG: std::sync::OnceLock<Option<BReg>> = std::sync::OnceLock::new();
+// The dense registry is immutable for a production run, but it is derived
+// from the mod-registry authority published before it. Tests replace that
+// authority repeatedly; leaked immutable generations plus an atomic current
+// pointer preserve production performance and make that replacement explicit
+// without ever mutating or freeing a registry another thread borrowed.
+static BREG: AtomicUsize = AtomicUsize::new(0);
+const BREG_MISSING: usize = 1;
+
+fn breg_ref(ptr: usize) -> &'static BReg {
+    // SAFETY: private accessor whose callers pass only real registry values
+    // loaded from BREG. Those values are Box::into_raw allocations published
+    // after construction, immutable, and intentionally never freed.
+    unsafe { &*(ptr as *const BReg) }
+}
+
 pub(crate) fn breg() -> Option<&'static BReg> {
-    BREG.get_or_init(BReg::load).as_ref()
+    let current = BREG.load(Ordering::Acquire);
+    if current == BREG_MISSING {
+        return None;
+    }
+    if current != 0 {
+        return Some(breg_ref(current));
+    }
+    let loaded = BReg::load();
+    let next = match loaded {
+        Some(reg) => Box::into_raw(Box::new(reg)) as usize,
+        None => BREG_MISSING,
+    };
+    match BREG.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(existing) => {
+            // A losing registry allocation was never published; leave it leaked
+            // rather than reconstructing a raw box in this cold race path.
+            if existing == BREG_MISSING {
+                return None;
+            }
+            return Some(breg_ref(existing));
+        }
+    }
+    if next == BREG_MISSING {
+        None
+    } else {
+        Some(breg_ref(next))
+    }
+}
+
+#[cfg(all(test, feature = "mod-suite"))]
+pub(crate) mod block_registry_test_support {
+    use super::{Ordering, BREG};
+
+    /// Start a fresh dense-registry generation. Old generations are leaked
+    /// immutable tables, so borrowers remain valid; the next `breg()` call
+    /// rebuilds from the mod-registry authority the test just installed.
+    pub(crate) fn reset_dense_registry() {
+        BREG.store(0, Ordering::Release);
+    }
 }
 
 // ---------- block-entity facts ----------
@@ -4122,6 +4206,42 @@ mod tag_tests {
         }
         assert!(reg.in_tag(reg.state_of("grass_block", None), "minecraft:dirt"));
         assert!(!reg.in_tag(reg.state_of("stone", None), "minecraft:dirt"));
+    }
+
+    /// `DeadBushBlock.mayPlaceOn` (`dhx.b(dtc,dcc,jd)` @0-7) is a single
+    /// `state.is(BlockTags.DEAD_BUSH_MAY_PLACE_ON)` test, so the tag has to be published by
+    /// this registry or worldgen survival for `minecraft:dead_bush` silently refuses every
+    /// cell again (the shape that cost 387 dead bushes across 268 badlands/desert chunks).
+    /// The pinned tag is `#minecraft:sand` + `#minecraft:terracotta` + `#minecraft:dirt`,
+    /// all three nested, so this also pins that two levels of tag expansion survive.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn dead_bush_may_place_on_tag_reaches_sand_terracotta_and_dirt() {
+        let reg = super::breg().expect("registry");
+        for name in [
+            "sand",
+            "red_sand",
+            "terracotta",
+            "red_terracotta",
+            "white_terracotta",
+            "dirt",
+            "grass_block",
+            "coarse_dirt",
+            "podzol",
+        ] {
+            let st = reg.state_of(name, None);
+            assert!(
+                reg.in_tag(st, "minecraft:dead_bush_may_place_on"),
+                "{name} must be in #minecraft:dead_bush_may_place_on"
+            );
+        }
+        for name in ["farmland", "dirt_path", "stone", "gravel", "clay", "cobblestone"] {
+            let st = reg.state_of(name, None);
+            assert!(
+                !reg.in_tag(st, "minecraft:dead_bush_may_place_on"),
+                "{name} must not be in #minecraft:dead_bush_may_place_on"
+            );
+        }
     }
 }
 

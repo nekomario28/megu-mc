@@ -935,7 +935,7 @@ def class_report(jar, mappings, name):
     parsed = jar.parse(internal)
     fields = []
     for obf_name, descriptor, _ in parsed.fields:
-        declared = mappings.field_type(internal, obf_name)
+        _declared = mappings.field_type(internal, obf_name)
         fields.append({
             "name": mappings.field_name(internal, obf_name, descriptor),
             "obf": obf_name,
