@@ -11,7 +11,7 @@ use crate::json::{jarr, jbool, jnum, jparse, js, jstr, J};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Item-id base for dynamically registered items, shared by every loader.
 ///
@@ -254,55 +254,38 @@ pub(crate) fn live_mod_log_catalog_name_fallback() {
 /// The [`create_adapter::blockstates::JarFirstItemRegistry`] behind
 /// [`live_create_item_table`].
 ///
-/// Production builds this once from the boot scan. The same leaked-generation
-/// pattern as `BREG` lets tests replace the mod-registry authority without
-/// mutating an item table another borrower still holds. It deliberately does
-/// **not** consult [`breg`]: [`live_create_block_item_id`] runs *inside*
-/// `BReg::load`, so reaching for the dense table here would re-enter it.
+/// Production builds this once from the boot scan. The
+/// [`crate::registry_cell::RegistryCell`] leaks each immutable generation so
+/// tests can replace the mod-registry authority without mutating an item
+/// table another borrower still holds. It deliberately does **not** consult
+/// [`breg`]: [`live_create_block_item_id`] runs *inside* `BReg::load`, so
+/// reaching for the dense table here would re-enter it.
 #[cfg(feature = "mod-suite")]
-static LIVE_CREATE_ITEM_REGISTRY: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "mod-suite")]
-fn live_create_item_registry_ref(
-    ptr: usize,
-) -> &'static create_adapter::blockstates::JarFirstItemRegistry {
-    // SAFETY: private accessor whose callers pass only nonzero values loaded
-    // from LIVE_CREATE_ITEM_REGISTRY. Those values are Box::into_raw allocations
-    // published after construction, immutable, and intentionally never freed.
-    unsafe { &*(ptr as *const create_adapter::blockstates::JarFirstItemRegistry) }
-}
+static LIVE_CREATE_ITEM_REGISTRY: crate::registry_cell::RegistryCell<
+    create_adapter::blockstates::JarFirstItemRegistry,
+> = crate::registry_cell::RegistryCell::new();
 
 #[cfg(feature = "mod-suite")]
 fn live_create_item_registry() -> &'static create_adapter::blockstates::JarFirstItemRegistry {
-    let current = LIVE_CREATE_ITEM_REGISTRY.load(Ordering::Acquire);
-    if current != 0 {
-        return live_create_item_registry_ref(current);
-    }
-    let block_registry = live_mod_block_registry();
-    let table = live_create_item_registry_from(
-        block_registry.as_deref(),
-        &live_mod_jar_declared_items(),
-    );
-    eprintln!("[live-mods] item registry: {}", table.summary());
-    let next = Box::into_raw(Box::new(table)) as usize;
-    match LIVE_CREATE_ITEM_REGISTRY.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => live_create_item_registry_ref(next),
-        Err(existing) => {
-            // The losing allocation was never published; leave it leaked rather
-            // than reconstructing a raw box in this cold race path.
-            live_create_item_registry_ref(existing)
-        }
-    }
+    LIVE_CREATE_ITEM_REGISTRY.get_or_init(|| {
+        let block_registry = live_mod_block_registry();
+        let table = live_create_item_registry_from(
+            block_registry.as_deref(),
+            &live_mod_jar_declared_items(),
+        );
+        eprintln!("[live-mods] item registry: {}", table.summary());
+        Box::new(table)
+    })
 }
 
 #[cfg(all(test, feature = "mod-suite"))]
 pub(crate) mod mod_registry_test_support {
-    use super::{Ordering, LIVE_CREATE_ITEM_REGISTRY};
+    use super::LIVE_CREATE_ITEM_REGISTRY;
 
     /// Reset the modded item table generation after replacing the published
     /// block-registry authority. Old tables remain leaked and immutable.
     pub(crate) fn reset_item_registry() {
-        LIVE_CREATE_ITEM_REGISTRY.store(0, Ordering::Release);
+        LIVE_CREATE_ITEM_REGISTRY.reset();
     }
 }
 
@@ -3696,59 +3679,28 @@ const _: fn(&BReg) -> Option<&create_adapter::blockstates::CreateBlockRegistry> 
 
 // The dense registry is immutable for a production run, but it is derived
 // from the mod-registry authority published before it. Tests replace that
-// authority repeatedly; leaked immutable generations plus an atomic current
-// pointer preserve production performance and make that replacement explicit
-// without ever mutating or freeing a registry another thread borrowed.
-static BREG: AtomicUsize = AtomicUsize::new(0);
-const BREG_MISSING: usize = 1;
-
-fn breg_ref(ptr: usize) -> &'static BReg {
-    // SAFETY: private accessor whose callers pass only real registry values
-    // loaded from BREG. Those values are Box::into_raw allocations published
-    // after construction, immutable, and intentionally never freed.
-    unsafe { &*(ptr as *const BReg) }
-}
+// authority repeatedly; the cell leaks each immutable generation so
+// borrowers keep valid `&'static` tables while the next read rebuilds from
+// the authority the test just installed. `BREG_MISSING` is the
+// aligned-dangling sentinel the cell publishes for "assets absent" — stored
+// as an address, never dereferenced.
+const BREG_MISSING: usize = std::mem::align_of::<BReg>();
+static BREG: crate::registry_cell::OptRegistryCell<BReg> =
+    crate::registry_cell::OptRegistryCell::new(BREG_MISSING);
 
 pub(crate) fn breg() -> Option<&'static BReg> {
-    let current = BREG.load(Ordering::Acquire);
-    if current == BREG_MISSING {
-        return None;
-    }
-    if current != 0 {
-        return Some(breg_ref(current));
-    }
-    let loaded = BReg::load();
-    let next = match loaded {
-        Some(reg) => Box::into_raw(Box::new(reg)) as usize,
-        None => BREG_MISSING,
-    };
-    match BREG.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {}
-        Err(existing) => {
-            // A losing registry allocation was never published; leave it leaked
-            // rather than reconstructing a raw box in this cold race path.
-            if existing == BREG_MISSING {
-                return None;
-            }
-            return Some(breg_ref(existing));
-        }
-    }
-    if next == BREG_MISSING {
-        None
-    } else {
-        Some(breg_ref(next))
-    }
+    BREG.get_or_init(|| BReg::load().map(Box::new))
 }
 
 #[cfg(all(test, feature = "mod-suite"))]
 pub(crate) mod block_registry_test_support {
-    use super::{Ordering, BREG};
+    use super::BREG;
 
     /// Start a fresh dense-registry generation. Old generations are leaked
     /// immutable tables, so borrowers remain valid; the next `breg()` call
     /// rebuilds from the mod-registry authority the test just installed.
     pub(crate) fn reset_dense_registry() {
-        BREG.store(0, Ordering::Release);
+        BREG.reset();
     }
 }
 
@@ -5220,5 +5172,74 @@ mod mod_item_table_tests {
             );
         }
         assert_eq!(live_create_block_item_id("zzzmod:absent"), -1);
+    }
+}
+
+/// The leaked-generation cells behind `breg()` and the modded item table: a
+/// reset must publish a fresh generation while every borrowed `&'static`
+/// stays valid. Assertions are authority-agnostic — a concurrent
+/// `fresh_suite` may swap the mod-registry authority mid-test, so each
+/// generation is checked for internal consistency rather than equality with
+/// its sibling.
+#[cfg(all(test, feature = "mod-suite"))]
+mod registry_generation_tests {
+    use super::*;
+
+    /// Every complete `BReg` pushes `bname`, `props` and `n_states` together
+    /// per block and resizes the state-indexed columns as one, so a freed or
+    /// half-built table cannot satisfy that — reading it off the leaked old
+    /// generation proves the generation stayed intact. (`idx` is excluded:
+    /// a modded id that shadows an existing name overwrites its slot.)
+    fn assert_complete(reg: &BReg) {
+        assert_eq!(reg.props.len(), reg.bname.len());
+        assert_eq!(reg.n_states.len(), reg.bname.len());
+        assert_eq!(reg.st_blk.len(), reg.st_fl.len());
+    }
+
+    #[test]
+    fn dense_registry_reset_publishes_a_fresh_valid_generation() {
+        let first = breg();
+        block_registry_test_support::reset_dense_registry();
+        let second = breg();
+
+        assert!(
+            matches!((first, second), (None, None) | (Some(_), Some(_))),
+            "breg() availability must not flip across a reset"
+        );
+        if let (Some(old), Some(new)) = (first, second) {
+            assert_ne!(
+                old as *const BReg, new as *const BReg,
+                "reset must publish a newly built generation"
+            );
+            assert_complete(old);
+            assert_complete(new);
+        }
+        // (None, None): the pack is absent in minimal checkouts, so the
+        // cell republishes its absent answer — still exercising reset.
+    }
+
+    /// The item table is infallible — the catalog fallback arm guarantees a
+    /// table even with no JARs — so both generations always exist.
+    #[test]
+    fn item_registry_reset_publishes_a_fresh_valid_generation() {
+        let old = live_create_item_registry();
+        let old_addr = old as *const _ as usize;
+        mod_registry_test_support::reset_item_registry();
+        let new = live_create_item_registry();
+
+        assert_ne!(
+            new as *const _ as usize, old_addr,
+            "reset must publish a newly built generation"
+        );
+        for table in [old, new] {
+            let entries = table.entries();
+            for (index, (item, _)) in entries.iter().enumerate() {
+                assert_eq!(
+                    create_item_id_in(entries, item, LIVE_CREATE_ITEM_BASE),
+                    LIVE_CREATE_ITEM_BASE + index as i64,
+                    "{item}"
+                );
+            }
+        }
     }
 }

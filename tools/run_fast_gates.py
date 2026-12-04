@@ -62,6 +62,8 @@ GATES = (
     "tests/cfg_fork_audit_test.py",
     "tools/lock_order_audit.py",
     "tests/lock_order_audit_test.py",
+    "tools/registry_cell_guard.py",
+    "tests/registry_cell_guard_test.py",
     "tools/playblocker_guard_audit.py",
     "tests/playblocker_guard_test.py",
     "tools/trademark_hygiene_audit.py --strict",

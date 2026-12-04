@@ -42,6 +42,7 @@ use pack_source::{
 };
 #[cfg(test)]
 use pack_source::{zip_u32, PackLocationPattern, PackMcmeta, MC_RE_MAX_REP, ZIP_MAX_ENTRY_BYTES};
+mod registry_cell;
 mod stream_gen;
 mod tick_stats;
 mod tick_workers;

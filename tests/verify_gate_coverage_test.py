@@ -76,6 +76,11 @@ EXEMPT_TEST_FILES = {
         "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
         "shell script outside the Python-gate-test edit scope that added this test."
     ),
+    "registry_cell_guard_test.py": (
+        "Hermetic fixture tests for tools/registry_cell_guard.py; invoked by "
+        "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
+        "shell script outside the Python-gate-test edit scope that added this test."
+    ),
 }
 
 _FEATURES_TABLE = re.compile(r"(?ms)^\[features\]\s*\n(.*?)(?=^\[|\Z)")
