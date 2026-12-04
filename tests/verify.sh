@@ -95,6 +95,13 @@ python3 tests/pixel_parity_gate.py --self-test
 # cases are hermetic: `--capture` is exercised through an injected runner, so
 # this gate never invokes Cargo.
 python3 tests/cf5_pixel_proof_test.py
+# The client visual/interaction smoke harness (glyph coverage, multi-chunk
+# rasterization, player visibility, hand handedness, sprint) writes per-scene
+# JSON fragments a validator must read fail-closed. Its cases are hermetic:
+# `--run` is exercised through an injected runner, so this gate never
+# invokes Cargo. The GPU capture itself is `tools/client_visual_smoke.py
+# --run`, a central/manual mode.
+python3 tests/client_visual_smoke_test.py
 # Bytecode-grounded 1.21.1 gameplay specification gates: hermetic `--audit`
 # plus planted-regression tests (entity physics, redstone/piston/fluid/portal,
 # combat/explosion/food/leash, spawning/slime/breeding/villager/raid).

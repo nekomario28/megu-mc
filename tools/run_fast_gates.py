@@ -110,6 +110,7 @@ GATES = (
     "tests/install_linux_test.py",
     "tests/startup_bench_test.py",
     "tests/cf5_pixel_proof_test.py",
+    "tests/client_visual_smoke_test.py",
     "tests/cf5_vanilla_capture_test.py",
     "tests/m2_chunk_diff_inspector_test.py",
     "tests/m3_worldgen_perf_proof_test.py",
