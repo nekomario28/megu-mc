@@ -383,7 +383,10 @@ fn readback_rgba(
     );
     queue.submit([encoder.finish()]);
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll device");
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -391,9 +394,14 @@ fn readback_rgba(
         let _ = tx.send(result);
     });
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll readback");
-    rx.recv().expect("readback channel").expect("map readback");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("readback channel")
+        .expect("map readback");
     let mapped = slice.get_mapped_range().expect("mapped range");
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height as usize {

@@ -3911,9 +3911,14 @@ mod tests {
             tx.send(result).unwrap();
         });
         ctx.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
             .unwrap();
-        rx.recv().unwrap().unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
         let mapped = slice.get_mapped_range().unwrap();
         bytemuck::cast_slice(&mapped).to_vec()
     }

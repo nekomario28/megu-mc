@@ -299,7 +299,12 @@ fn v5_shared_quad_index_rotation_parity_and_staging_ring_zero_steady_allocs() {
         );
         ctx.queue.submit([encoder.finish()]);
     }
-    ctx.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    ctx.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .ok();
     assert_eq!(ring.staging_ring_uploads, 20);
     assert_eq!(
         ring.staging_ring_allocs, construction_allocs,
@@ -345,8 +350,15 @@ fn read_buffer(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
     let bytes = slice.get_mapped_range().unwrap().to_vec();
     dst.unmap();
     bytes
@@ -398,8 +410,15 @@ fn read_mip(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
     let raw = slice.get_mapped_range().unwrap().to_vec();
     dst.unmap();
     let mut out = Vec::with_capacity((width * height) as usize);

@@ -364,7 +364,10 @@ fn readback_rgba8(
     );
     queue.submit([encoder.finish()]);
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll device");
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -372,9 +375,14 @@ fn readback_rgba8(
         let _ = tx.send(result);
     });
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll readback");
-    rx.recv().expect("readback channel").expect("map readback");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("readback channel")
+        .expect("map readback");
     let mapped = slice.get_mapped_range().expect("mapped range");
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height as usize {
@@ -664,4 +672,70 @@ fn apply_rejects_zero_sized_targets() {
         )
         .expect_err("zero height must fail closed");
     assert_eq!(err, HdrTonemapError::InvalidSize);
+}
+
+/// The histogram readback is pipelined, not synchronous: `apply` submits
+/// the histogram + `map_async` and a later frame's non-blocking service
+/// pass collects the bins. This proves the async path actually executes —
+/// counters show submits and completions, zero failures, and the adapted
+/// EV responds to the scene's histogram a frame or more later.
+#[test]
+fn histogram_readback_is_pipelined_and_feeds_adaptation() {
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let (w, h) = (32u32, 32u32);
+    // Wide EV range + dark scene: the histogram target sits well above 0
+    // EV, so `adapted_ev` must climb once bins land.
+    let config = HdrTonemapConfig {
+        mode: TonemapMode::Agx,
+        min_ev: -8.0,
+        max_ev: 8.0,
+        hdr_enabled: true,
+        ..HdrTonemapConfig::default()
+    };
+    let mut pipeline = HdrPostPipeline::new(&ctx.device, config, ctx.pipeline_cache());
+    let dark = vec![[0.02f32, 0.02, 0.02, 1.0]; (w * h) as usize];
+    let input = hdr_input_texture(&ctx.device, &ctx.queue, w, h, &dark);
+    let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
+    let output = srgb_output_texture(&ctx.device, w, h);
+    let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let apply = |pipeline: &mut HdrPostPipeline| {
+        pipeline
+            .apply(
+                &ctx.device,
+                &ctx.queue,
+                &input_view,
+                (w, h),
+                &output_view,
+                (w, h),
+                0.5,
+            )
+            .expect("pipelined apply");
+    };
+    for _ in 0..4 {
+        apply(&mut pipeline);
+    }
+    // Flush the queue so the outstanding histogram readback MUST have
+    // landed before the next service pass — deterministic, no sleep.
+    ctx.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
+        .expect("flush queue");
+    for _ in 0..8 {
+        apply(&mut pipeline);
+    }
+
+    let stats = pipeline.histogram_readback_counters();
+    assert!(stats.submitted >= 1, "no histogram submit: {stats:?}");
+    assert!(stats.completed >= 1, "readback never landed: {stats:?}");
+    assert_eq!(stats.failed, 0, "readback failures: {stats:?}");
+    assert!(
+        pipeline.adapted_ev() > 0.5,
+        "dark-scene adaptation did not respond: adapted_ev={}",
+        pipeline.adapted_ev()
+    );
 }

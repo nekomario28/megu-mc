@@ -265,7 +265,10 @@ fn gpu_passes_construct_and_encode_without_validation_errors() {
     );
     ctx.queue.submit([encoder.finish()]);
     ctx.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll world-env test device");
 
     let slice = readback.slice(..);
@@ -274,9 +277,14 @@ fn gpu_passes_construct_and_encode_without_validation_errors() {
         let _ = tx.send(result);
     });
     ctx.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll world-env readback");
-    rx.recv().expect("readback channel").expect("map readback");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("readback channel")
+        .expect("map readback");
     let pixels = slice.get_mapped_range().expect("readback range").to_vec();
     readback.unmap();
     let pixel = |x: usize, y: usize| {

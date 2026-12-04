@@ -14885,7 +14885,9 @@ impl GpuApp {
                     submission_index: None,
                     timeout: Some(std::time::Duration::from_secs(10)),
                 });
-                if let Ok(Ok(())) = rx2.recv() {
+                // Bounded like the poll above: a map that outlives its
+                // budget must fail the dump, never park the render thread.
+                if let Ok(Ok(())) = rx2.recv_timeout(std::time::Duration::from_secs(10)) {
                     match slice.get_mapped_range() {
                         Ok(data) => {
                             let mut img = format!("P6\n{} {}\n255\n", w, h).into_bytes();

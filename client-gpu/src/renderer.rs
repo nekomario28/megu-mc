@@ -21447,8 +21447,10 @@ impl GpuRenderer {
         }
 
         // Stage 2 (MeguNatural): AgX + auto-exposure + dual-Kawase bloom
-        // HDR -> LDR. `apply` submits internally (the histogram readback
-        // needs the CPU), which is why this stage sits between submits.
+        // HDR -> LDR. `apply` submits internally (histogram dispatch plus
+        // the composite encoder), which is why this stage sits between
+        // submits; its histogram readback is pipelined through
+        // `map_async` and never parks the render thread.
         if plan.hdr {
             let hdr_view = post_fx.hdr_view.clone();
             let ldr_a_view = post_fx.ldr_a_view.clone();

@@ -606,9 +606,14 @@ fn pass_encodes_visible_pixels_on_real_headless_gpu_when_available() {
         let _ = tx.send(result);
     });
     ctx.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .unwrap();
-    rx.recv().unwrap().unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
     let mapped = slice.get_mapped_range().unwrap();
     let mut lit_pixels = 0usize;
     for row in 0..height as usize {

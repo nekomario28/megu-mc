@@ -53,7 +53,10 @@ fn read_pixel(
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })
         .expect("poll");
     let mut pixel = [0u8; 4];
     let mapped = slice.get_mapped_range().expect("mapped");

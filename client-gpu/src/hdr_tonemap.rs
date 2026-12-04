@@ -722,8 +722,6 @@ const UNIFORM_COUNT: usize = COMPOSITE_UNIFORM + 1;
 pub enum HdrTonemapError {
     /// A texture dimension was zero.
     InvalidSize,
-    /// The histogram readback could not be produced.
-    HistogramReadback(String),
     /// The internal bloom targets were missing after [`HdrTonemap::apply`]
     /// rebuilt them. Reported rather than asserted so a driver-side allocation
     /// failure skips one frame instead of taking the client down.
@@ -734,9 +732,6 @@ impl std::fmt::Display for HdrTonemapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidSize => write!(f, "hdr tonemap requires nonzero texture dimensions"),
-            Self::HistogramReadback(reason) => {
-                write!(f, "hdr histogram readback failed: {reason}")
-            }
             Self::TargetsMissing => write!(f, "hdr tonemap bloom targets were not built"),
         }
     }
@@ -777,6 +772,24 @@ struct FrameBindings {
     composite: wgpu::BindGroup,
 }
 
+/// Histogram readback pipeline counters — diagnostics and the test seam
+/// proving the asynchronous readback actually runs (and how often the
+/// in-flight throttle skips a submit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistogramReadbackCounters {
+    /// Histogram dispatches submitted.
+    pub submitted: u64,
+    /// Readbacks whose bins landed and fed eye adaptation.
+    pub completed: u64,
+    /// Readbacks that failed (poll/map error); adaptation holds the last
+    /// good bins rather than dropping the frame.
+    pub failed: u64,
+    /// Frames that skipped a histogram submit because the previous
+    /// readback was still in flight — the self-throttle keeping a
+    /// backed-up GPU queue from accumulating readback work.
+    pub skipped_in_flight: u64,
+}
+
 /// The MeguNatural HDR post pipeline. Owns the histogram compute pass, the
 /// Dual Kawase bloom pyramid, the tonemap composite, and the temporal
 /// eye-adaptation state (`adapted_ev`).
@@ -794,6 +807,16 @@ pub struct HdrPostPipeline {
     uniforms: Vec<wgpu::Buffer>,
     hist_storage: wgpu::Buffer,
     hist_readback: wgpu::Buffer,
+    /// At most one `map_async` is ever outstanding on `hist_readback`:
+    /// [`Self::submit_histogram`] skips while this is armed, so a
+    /// backed-up GPU queue can never accumulate readback work and the
+    /// render thread never parks on a drain.
+    hist_pending: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    /// Newest landed histogram bins — always at least one frame old.
+    /// Eye adaptation is an exponential smoother, so the lag is
+    /// imperceptible; `None` until the first readback lands.
+    hist_latest_bins: Option<[u32; TONEMAP_HISTOGRAM_BINS]>,
+    hist_counters: HistogramReadbackCounters,
     targets: Option<BloomTargets>,
 }
 
@@ -1023,6 +1046,9 @@ impl HdrPostPipeline {
             uniforms,
             hist_storage,
             hist_readback,
+            hist_pending: None,
+            hist_latest_bins: None,
+            hist_counters: HistogramReadbackCounters::default(),
             targets: None,
         }
     }
@@ -1042,9 +1068,20 @@ impl HdrPostPipeline {
         self.adapted_ev
     }
 
-    /// Reset eye adaptation to 0 EV (e.g. on world/session change).
+    /// Histogram readback pipeline counters — the test/diagnostic seam
+    /// proving the asynchronous readback runs off the frame path.
+    pub fn histogram_readback_counters(&self) -> HistogramReadbackCounters {
+        self.hist_counters
+    }
+
+    /// Reset eye adaptation to 0 EV (e.g. on world/session change). The
+    /// newest landed bins are dropped too — they describe the pre-reset
+    /// scene and must not steer the fresh meter; an in-flight readback
+    /// cannot be cancelled and lands once more before the pipeline
+    /// re-converges on the new scene.
     pub fn reset_adaptation(&mut self) {
         self.adapted_ev = 0.0;
+        self.hist_latest_bins = None;
     }
 
     /// Run histogram -> bloom -> composite over `input`, writing `output`.
@@ -1061,6 +1098,12 @@ impl HdrPostPipeline {
         output_size: (u32, u32),
         dt_secs: f32,
     ) -> Result<(), HdrTonemapError> {
+        // Collect the in-flight histogram readback WITHOUT blocking —
+        // runs even while the HDR path is off or this call early-returns,
+        // so a pending map cannot linger across a preset toggle or an
+        // error frame.
+        self.service_histogram_readback(device);
+
         if input_size.0 == 0
             || input_size.1 == 0
             || output_size.0 == 0
@@ -1074,13 +1117,18 @@ impl HdrPostPipeline {
             .ok_or(HdrTonemapError::TargetsMissing)?;
 
         if self.config.hdr_path_active() {
-            // 1. Histogram + eye adaptation (own submit: CPU needs the bins).
-            self.write_histogram_uniform(input_size, queue);
-            let bins = self.read_histogram(device, queue, &frame.histogram, input_size)?;
-            if let Some(target_ev) = compute_target_exposure_from_histogram(&bins) {
-                self.adapted_ev =
-                    step_adapted_exposure(self.adapted_ev, target_ev, dt_secs, &self.config);
+            // Eye adaptation consumes the newest LANDED histogram — at
+            // least one frame old. The meter is an exponential smoother,
+            // so the lag is imperceptible, and the render thread never
+            // parks on the full-queue drain the old synchronous readback
+            // forced every frame.
+            if let Some(bins) = &self.hist_latest_bins {
+                if let Some(target_ev) = compute_target_exposure_from_histogram(bins) {
+                    self.adapted_ev =
+                        step_adapted_exposure(self.adapted_ev, target_ev, dt_secs, &self.config);
+                }
             }
+            self.submit_histogram(device, queue, &frame.histogram, input_size);
         }
 
         let exposure = if self.config.hdr_path_active() {
@@ -1466,18 +1514,80 @@ impl HdrPostPipeline {
         self.encode_pass(encoder, &self.composite_pipeline, output, composite_bind);
     }
 
-    /// Histogram pass in its own submit; returns the 256 bin counts.
-    /// Called before the main encoder because the CPU needs the bins to
-    /// advance eye adaptation for this frame's composite uniforms.
-    fn read_histogram(
-        &self,
+    /// Service the in-flight histogram readback without blocking:
+    /// `Poll` drives wgpu's map callbacks for already-finished work and
+    /// returns immediately; `try_recv` takes the result only when the GPU
+    /// already completed the copy. A still-running readback stays pending
+    /// and the next frame's pass retries — the render thread never waits.
+    fn service_histogram_readback(&mut self, device: &wgpu::Device) {
+        let Some(pending) = self.hist_pending.take() else {
+            return;
+        };
+        if device.poll(wgpu::PollType::Poll).is_err() {
+            // Device-level failure: the map can never land. Count it and
+            // release the slot — the next submit re-arms the pipeline.
+            self.hist_counters.failed += 1;
+            return;
+        }
+        match pending.try_recv() {
+            Ok(Ok(())) => {
+                // The map succeeded, so the buffer IS mapped — the range
+                // read is infallible for a full slice; unmap regardless
+                // of its outcome to release the buffer for the next
+                // submit.
+                let bins = self
+                    .hist_readback
+                    .slice(..)
+                    .get_mapped_range()
+                    .ok()
+                    .map(|mapped| {
+                        let mut bins = [0u32; TONEMAP_HISTOGRAM_BINS];
+                        for (i, chunk) in mapped.as_chunks::<4>().0.iter().enumerate() {
+                            bins[i] = u32::from_le_bytes(*chunk);
+                        }
+                        bins
+                    });
+                self.hist_readback.unmap();
+                match bins {
+                    Some(bins) => {
+                        self.hist_latest_bins = Some(bins);
+                        self.hist_counters.completed += 1;
+                    }
+                    None => self.hist_counters.failed += 1,
+                }
+            }
+            Ok(Err(_)) => self.hist_counters.failed += 1,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.hist_pending = Some(pending);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.hist_counters.failed += 1;
+            }
+        }
+    }
+
+    /// Submit this frame's histogram dispatch and stage its readback —
+    /// WITHOUT waiting. The bins land in `hist_readback`; the `map_async`
+    /// result is collected by a later [`Self::service_histogram_readback`]
+    /// pass, so eye adaptation runs a frame or more behind the image
+    /// instead of parking the render thread on a full queue drain. While
+    /// a previous readback is still in flight the submit is skipped
+    /// entirely: piling histogram work onto an already-backed-up queue is
+    /// exactly the stall this path exists to remove.
+    fn submit_histogram(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         histogram_bind: &wgpu::BindGroup,
         input_size: (u32, u32),
-    ) -> Result<[u32; TONEMAP_HISTOGRAM_BINS], HdrTonemapError> {
+    ) {
+        if self.hist_pending.is_some() {
+            self.hist_counters.skipped_in_flight += 1;
+            return;
+        }
         // Zero the bin counters, dispatch, copy to the readback buffer.
         queue.write_buffer(&self.hist_storage, 0, &HISTOGRAM_ZERO_BYTES);
+        self.write_histogram_uniform(input_size, queue);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hdr-histogram-encoder"),
@@ -1504,29 +1614,12 @@ impl HdrPostPipeline {
         );
         queue.submit([encoder.finish()]);
 
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
         let slice = self.hist_readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
-        rx.recv()
-            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?
-            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| HdrTonemapError::HistogramReadback(e.to_string()))?;
-        let mut bins = [0u32; TONEMAP_HISTOGRAM_BINS];
-        for (i, chunk) in mapped.as_chunks::<4>().0.iter().enumerate() {
-            bins[i] = u32::from_le_bytes(*chunk);
-        }
-        drop(mapped);
-        self.hist_readback.unmap();
-        Ok(bins)
+        self.hist_pending = Some(rx);
+        self.hist_counters.submitted += 1;
     }
 }
