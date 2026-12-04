@@ -2925,6 +2925,11 @@ impl WorldSaveSnapshot {
     }
 
     fn write(self, dir: &std::path::Path) -> Result<(), String> {
+        // The whole transaction — canonical files, companions, sidecar and
+        // the generation publish — holds the directory's session lock, so a
+        // peer process can never interleave a staging path, a `.bak`
+        // rotation or a generation install with this save.
+        let _session_lock = lock_world_save_dir(dir)?;
         let interval = connection_limits::backup_interval();
         let overworld = wrap_world_payload(&self.overworld);
         let mut specs = vec![SnapshotMemberSpec::new(
@@ -3003,6 +3008,93 @@ fn remove_world_save(path: &std::path::Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---------- cross-process save ownership ----------
+//
+// Every save transaction — the canonical overlay writes, the companion
+// writes/removals, the Create sidecar and the snapshot-generation publish —
+// runs under an advisory lock on `<dir>/world_session.lock`. Two servers (or
+// a crash/relaunch overlap) sharing one world directory used to interleave
+// the fixed `<name>.tmp` staging siblings: `File::create` truncated the
+// other writer's in-flight bytes and the loser's rename failed ENOENT — the
+// `world_overlay.bin.tmp` race the live E2E exposed. Serialized transactions
+// can never share a staging path, a `.bak` rotation or a generation install,
+// so each published generation stays one writer's consistent member set.
+//
+// The lock is per-transaction, not per-process: it releases when the save
+// ends, and the OS drops it if the holder dies — a relaunched server never
+// waits on a dead peer, and crash recovery is unchanged (an orphaned `.tmp`
+// is still reclaimed by the next writer's truncate). The lock file itself is
+// inert: created on demand, never parsed, and safe to delete between
+// transactions — deleting it mid-save would let a peer lock a fresh inode
+// and break the exclusion, so it is never unlinked by the save path.
+
+/// The advisory lock file a save transaction in `dir` holds.
+const WORLD_SESSION_LOCK_FILE: &str = "world_session.lock";
+
+fn world_session_lock_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(WORLD_SESSION_LOCK_FILE)
+}
+
+/// Exclusively lock `dir`'s session file for one save transaction, creating
+/// the directory and the (inert, never-parsed) lock file as needed. Blocks
+/// until any peer's transaction finishes; the returned file must outlive the
+/// transaction — dropping it releases the lock.
+fn lock_world_save_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    // An unconfigured `world_save_dir()` is the empty base: its files are
+    // cwd-relative, so the lock file is too — "." names the same directory.
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("cannot create save directory {}: {error}", dir.display()))?;
+    let path = world_session_lock_path(dir);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
+    Ok(file)
+}
+
+/// The directories one batch job mutates: each file op's parent for
+/// Write/Remove, the snapshot dir itself for publication (its manifest and
+/// generation tree live inside it). Sorted and deduplicated so two
+/// processes holding overlapping directory sets cannot deadlock.
+fn save_batch_lock_dirs(ops: &[SaveBatchOp]) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = ops
+        .iter()
+        .map(|op| match op {
+            SaveBatchOp::Write { path, .. } | SaveBatchOp::Remove(path) => path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(
+                    || std::path::PathBuf::from("."),
+                    std::path::Path::to_path_buf,
+                ),
+            SaveBatchOp::PublishSnapshot { dir, .. } => {
+                if dir.as_os_str().is_empty() {
+                    std::path::PathBuf::from(".")
+                } else {
+                    dir.clone()
+                }
+            }
+        })
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn lock_world_save_dirs(dirs: &[std::path::PathBuf]) -> Result<Vec<std::fs::File>, String> {
+    dirs.iter().map(|dir| lock_world_save_dir(dir)).collect()
+}
+
 /// Write `framed` to `path` via `path.tmp` (fsynced), then rename over it.
 ///
 /// Backups are `path.bak` (the previous save, so at most one autosave old),
@@ -3177,31 +3269,47 @@ impl SaveBatchWorker {
             };
             let interval = connection_limits::backup_interval();
             let mut first_error = None;
-            for op in &job.ops {
-                let (path, result) = match op {
-                    SaveBatchOp::Write { path, bytes } => {
-                        (path.clone(), write_world_file(path, bytes, interval))
+            // The whole job is one save transaction per directory it touches:
+            // hold every session lock before the first op so a peer process
+            // can never interleave a staging path, a `.bak` rotation or a
+            // generation install with this batch. A lock that cannot be taken
+            // fails the job closed — writing without ownership is how the
+            // `world_overlay.bin.tmp` race corrupted saves.
+            let session_locks = match lock_world_save_dirs(&save_batch_lock_dirs(&job.ops)) {
+                Ok(locks) => Some(locks),
+                Err(error) => {
+                    eprintln!("async save batch refused: {error}");
+                    first_error = Some(error);
+                    None
+                }
+            };
+            if session_locks.is_some() {
+                for op in &job.ops {
+                    let (path, result) = match op {
+                        SaveBatchOp::Write { path, bytes } => {
+                            (path.clone(), write_world_file(path, bytes, interval))
+                        }
+                        SaveBatchOp::Remove(path) => (path.clone(), remove_world_save(path)),
+                        SaveBatchOp::PublishSnapshot { dir, members } => {
+                            let path = world_snapshot_manifest_path(dir);
+                            // A torn member must never be ratified. The worker still
+                            // attempts every write above so one disk error does not
+                            // skip unrelated companions, but publication is gated on
+                            // the whole member set having landed cleanly.
+                            let result = if first_error.is_some() {
+                                Ok(())
+                            } else {
+                                publish_world_snapshot(dir, members)
+                            };
+                            (path, result)
+                        }
+                    };
+                    if let Err(error) = result {
+                        if first_error.is_none() {
+                            first_error = Some(format!("{}: {error}", path.display()));
+                        }
+                        eprintln!("async save batch to {} failed: {error}", path.display());
                     }
-                    SaveBatchOp::Remove(path) => (path.clone(), remove_world_save(path)),
-                    SaveBatchOp::PublishSnapshot { dir, members } => {
-                        let path = world_snapshot_manifest_path(dir);
-                        // A torn member must never be ratified. The worker still
-                        // attempts every write above so one disk error does not
-                        // skip unrelated companions, but publication is gated on
-                        // the whole member set having landed cleanly.
-                        let result = if first_error.is_some() {
-                            Ok(())
-                        } else {
-                            publish_world_snapshot(dir, members)
-                        };
-                        (path, result)
-                    }
-                };
-                if let Err(error) = result {
-                    if first_error.is_none() {
-                        first_error = Some(format!("{}: {error}", path.display()));
-                    }
-                    eprintln!("async save batch to {} failed: {error}", path.display());
                 }
             }
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10103,6 +10211,181 @@ mod save_backup_tests {
         );
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Cross-process ownership of the save directory. `world_session.lock` is an
+/// advisory `flock` held for one save transaction, so two writers sharing a
+/// world directory can never interleave a staging path, a `.bak` rotation or
+/// a generation install — the `world_overlay.bin.tmp` ENOENT race the live
+/// E2E exposed.
+#[cfg(test)]
+mod world_save_lock_tests {
+    use super::*;
+    use std::fs::TryLockError;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("spine-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The lock excludes a second open of the same session file — the same
+    /// exclusion a peer process gets — and releases on drop, which is also
+    /// what process death does for a crashed writer.
+    #[test]
+    fn session_lock_excludes_peers_and_releases_on_drop() {
+        let dir = scratch("primitive");
+        let held = lock_world_save_dir(&dir).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(world_session_lock_path(&dir))
+            .unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(held);
+        other.try_lock().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two writers racing one directory used to share `<name>.tmp` staging
+    /// paths: truncation tore bytes and the loser's rename failed ENOENT.
+    /// Serialized transactions make every published generation one writer's
+    /// consistent member set — proven here for the companion overlay files
+    /// (`world_overlay_nether.bin`/`world_overlay_end.bin`), not only the
+    /// Overworld's `world_overlay.bin`.
+    #[test]
+    fn concurrent_save_transactions_publish_complete_generations() {
+        let dir = scratch("concurrent");
+        const WRITES: usize = 20;
+        fn tagged(tag: u8) -> WorldSaveSnapshot {
+            WorldSaveSnapshot {
+                overworld: vec![tag; 2048],
+                companions: [
+                    (DimId::Nether, Some(vec![tag ^ 0x5A; 512])),
+                    (DimId::End, Some(vec![tag ^ 0xA5; 256])),
+                ],
+                create_factory: None,
+            }
+        }
+        std::thread::scope(|scope| {
+            for tag in [0xAAu8, 0xBBu8] {
+                let dir = &dir;
+                scope.spawn(move || {
+                    for _ in 0..WRITES {
+                        tagged(tag).write(dir).unwrap();
+                    }
+                });
+            }
+        });
+        // Every transaction published exactly one generation.
+        let manifest = read_world_snapshot_manifest(&dir).unwrap().unwrap();
+        assert_eq!(manifest.current.generation, (2 * WRITES) as u64);
+        // Every canonical file — companions included — holds one writer's
+        // complete payload, never a byte-level mix of two saves.
+        for (name, tags) in [
+            (WORLD_FILE, [0xAAu8, 0xBB]),
+            ("world_overlay_nether.bin", [0xAA ^ 0x5A, 0xBB ^ 0x5A]),
+            ("world_overlay_end.bin", [0xAA ^ 0xA5, 0xBB ^ 0xA5]),
+        ] {
+            let payload = unwrap_world_payload(std::fs::read(dir.join(name)).unwrap()).unwrap();
+            assert!(
+                payload.iter().all(|&b| b == payload[0]),
+                "{name} must be one writer's complete payload"
+            );
+            assert!(tags.contains(&payload[0]), "{name} carries a writer tag");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deterministic half: while one process holds the session lock a
+    /// peer's save transaction cannot even start — it blocks inside
+    /// `lock_world_save_dir` until the holder's transaction ends. Releasing
+    /// the lock (or the holder dying — the OS drops `flock` either way) lets
+    /// the peer complete.
+    #[test]
+    fn a_second_process_waits_for_the_session_lock() {
+        let dir = scratch("xproc");
+        let held = lock_world_save_dir(&dir).unwrap();
+        let exe = std::env::current_exe().expect("test binary path");
+        let log = std::fs::File::create(dir.join("child.log")).expect("child log");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "world_save_lock_tests::session_lock_child_writer",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("MEGU_SESSION_LOCK_CHILD_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(log))
+            .spawn()
+            .expect("spawn the peer writer");
+        // The child announces it is about to save, then blocks on the lock
+        // the parent still holds.
+        let ready = dir.join("child-ready");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if ready.exists() {
+                break;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "peer writer exited before reaching the save"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "peer writer never reached the save"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A peer that finishes inside this window means the lock does not
+        // exclude a second process.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "peer writer finished while the session lock was held"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "peer writer failed: {status}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "peer writer did not finish after the lock was released"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let manifest = read_world_snapshot_manifest(&dir).unwrap().unwrap();
+        assert_eq!(manifest.current.generation, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of [`a_second_process_waits_for_the_session_lock`]: writes
+    /// a ready marker, then runs one real save transaction against the
+    /// directory the parent names. In the suite itself the env var is unset
+    /// and this is a no-op.
+    #[test]
+    fn session_lock_child_writer() {
+        let Some(dir) = std::env::var_os("MEGU_SESSION_LOCK_CHILD_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("child-ready"), b"ready").unwrap();
+        WorldSaveSnapshot {
+            overworld: b"peer-writer".to_vec(),
+            companions: [(DimId::Nether, None), (DimId::End, None)],
+            create_factory: None,
+        }
+        .write(&dir)
+        .unwrap();
     }
 }
 

@@ -26044,6 +26044,17 @@ fn rotate_save_backups(dir: &std::path::Path, snapshot: &WorldSaveSnapshot, forc
     {
         return;
     }
+    // The `.bak.N` shift below mutates `backups/` by rename; hold the same
+    // session lock the live save transaction takes so two servers sharing
+    // this directory cannot interleave backup generations either. Rotation
+    // is best-effort — a lock that cannot be taken skips it, never the save.
+    let _session_lock = match lock_world_save_dir(dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("[spine] {error}");
+            return;
+        }
+    };
     let backup_dir = dir.join("backups");
     let mut rotated = rotate_one_backup(
         &backup_dir,
