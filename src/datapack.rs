@@ -660,10 +660,26 @@ fn compute_datapack_tree_digest(
         if !seen.insert(name) {
             return Err(format!("duplicate datapack {name}"));
         }
-        let (_, path, zip) = sources
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .ok_or_else(|| format!("missing datapack {name}"))?;
+        // `vanilla_jar` is the synthetic base pack injected from the official
+        // JAR when no extracted `vanilla/` directory shadows it: it has no
+        // on-disk tree to walk, but its bytes are still cache inputs, so the
+        // digest mixes them in directly. Without this arm the digest errored
+        // as "missing datapack" and the DPC1 cache was never written whenever
+        // the jar fallback was active.
+        let Some((_, path, zip)) = sources.iter().find(|(n, _, _)| n == name) else {
+            if name == "vanilla_jar" {
+                if let Some(data) = vanilla_jar_data() {
+                    dpc1_frame(&mut hash, name.as_bytes());
+                    hash.update(b"vanilla-jar");
+                    for (entry_path, body) in &data.entries {
+                        dpc1_frame(&mut hash, entry_path.as_bytes());
+                        dpc1_frame(&mut hash, body);
+                    }
+                    continue;
+                }
+            }
+            return Err(format!("missing datapack {name}"));
+        };
         dpc1_frame(&mut hash, name.as_bytes());
         if *zip {
             hash.update(b"zip");

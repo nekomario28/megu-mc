@@ -5870,8 +5870,9 @@ const DT_BYPASSES_SHIELD_EXTRA: &[&str] = &["falling_anvil", "falling_stalactite
 struct DamageTypeFacts {
     /// Bare registry id → the loaded entry.
     profiles: HashMap<String, DamageTypeProfile>,
-    /// `message_id` → the bare registry id that declares it. The pack walk is
-    /// sorted, so the first id a shared message id names is the representative.
+    /// `message_id` → the bare registry id that declares it. Absorption runs
+    /// vanilla entries first and packs on top, so the last id a shared message
+    /// id names is the representative — pack overrides win the resolution.
     message_ids: HashMap<String, String>,
 }
 
@@ -5887,8 +5888,7 @@ impl DamageTypeFacts {
         let message_id = profile.message_id.trim();
         if !message_id.is_empty() {
             self.message_ids
-                .entry(message_id.to_owned())
-                .or_insert_with(|| id.to_owned());
+                .insert(message_id.to_owned(), id.to_owned());
         }
         self.profiles.insert(id.to_owned(), profile);
     }
@@ -11944,6 +11944,7 @@ mod vanilla_cmdblk_tests {
         let _world = world_guard();
         clear_pack_state();
         let f = CmdblkFixture::new("zip");
+        f.put("datapacks/vanilla/.keep", b"");
         let zip = make_zip(&[
             ("pack.mcmeta", br#"{"pack":{"pack_format":48,"description":"z"}}"#),
             ("data/zz/function/hello.mcfunction", b"say hello\ntime add 1\n"),
