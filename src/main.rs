@@ -39553,6 +39553,7 @@ mod thunder_hit_live_tests {
     /// `zombified_piglin` takes its place — same position/rotation, baby age,
     /// custom name and persistence copied, `NoAI` carried over, golden sword
     /// in the main hand, and no lightning damage applied to the newborn.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn pig_thunder_hit_converts_to_armed_zombified_piglin() {
         let _guard = world_guard();
@@ -39652,6 +39653,7 @@ mod thunder_hit_live_tests {
 
     /// `Villager.thunderHit` outside peaceful: same conversion lane, witch
     /// target, no weapon, and the custom name still follows the newborn.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn villager_thunder_hit_converts_to_witch() {
         let _guard = world_guard();
@@ -39701,6 +39703,7 @@ mod thunder_hit_live_tests {
     /// `Turtle.thunderHit` hurts for `Float.MAX_VALUE` through the
     /// `lightning_bolt` damage type: the turtle dies and the lightning-
     /// conditioned `entities/turtle` pool drops its bowl.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn turtle_thunder_hit_dies_and_drops_the_lightning_bowl() {
         let _guard = world_guard();
