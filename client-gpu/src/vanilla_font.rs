@@ -1952,7 +1952,8 @@ mod tests {
         std::fs::create_dir_all(&version_dir).unwrap();
         std::fs::write(version_dir.join("1.21.1.jar"), stored_zip(entries)).unwrap();
         let chain = AssetPackChain::for_session(&fake_paths(&tmp.0));
-        let definition = load_vanilla_font_definition(&chain).expect("synthetic font definition");
+        let definition = load_vanilla_font_definition_with_options(&chain, VanillaFontOptions::default())
+            .expect("synthetic font definition");
         compute_vanilla_font_metrics(&definition, &chain)
     }
 
