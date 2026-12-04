@@ -2984,13 +2984,22 @@ fn fallback_arm_skin() -> [u8; (ARM_SKIN_SIZE * ARM_SKIN_SIZE * 4) as usize] {
     // own vanilla unwrap region — `PlayerModel.createMesh` gives the left arm
     // its own `texOffs(32, 48)` sheet area rather than mirroring the right
     // arm's `(40, 16)`, so a region left empty draws an invisible hand. The
-    // unused regions of the sheet stay transparent.
-    for &(origin_u, origin_v) in &[(ARM_SKIN_U, ARM_SKIN_V), (LEFT_ARM_SKIN_U, LEFT_ARM_SKIN_V)] {
+    // left region also carries a cuff at the wrist end so it is the arm's
+    // own sheet content, not a clone of the right arm's: vanilla's separate
+    // `texOffs` exists precisely so the two hands can differ, and the band
+    // lands on the texels the first-person pose actually shows — the
+    // shoulder band above unwraps onto the arm end the view carries below
+    // the frame. The unused regions of the sheet stay transparent.
+    for &(origin_u, origin_v, cuffed_wrist) in &[
+        (ARM_SKIN_U, ARM_SKIN_V, false),
+        (LEFT_ARM_SKIN_U, LEFT_ARM_SKIN_V, true),
+    ] {
         for y in origin_v..origin_v + 16 {
             for x in origin_u..origin_u + 16 {
                 let color: [u8; 3] = match (x - origin_u, y - origin_v) {
                     (4..=7, 0..=3) | (_, 4..=7) => [58, 115, 133],
                     (_, 8) => [47, 96, 111],
+                    (_, 14..=15) if cuffed_wrist => [58, 115, 133],
                     (8..=11, 0..=3) | (_, 9..=15) => [184, 134, 105],
                     _ => continue,
                 };
