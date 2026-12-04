@@ -103,6 +103,67 @@ SCENES = {
         "minimums": {"walk_distance": 5.0, "speed_ratio": 1.18},
         "adapter_required": False,
     },
+    "hud_ingame_overlay": {
+        "required": (
+            "sprite_quads",
+            "distinct_sprite_cells",
+            "ui_sprite_quads",
+            "gui_sprite_atlas_bound",
+            "hud_diff_px",
+        ),
+        "minimums": {
+            "sprite_quads": 40.0,
+            "distinct_sprite_cells": 15.0,
+            "ui_sprite_quads": 20.0,
+            "gui_sprite_atlas_bound": 0.5,
+            "hud_diff_px": 1500.0,
+        },
+        "adapter_required": True,
+    },
+    "inventory_item_icons": {
+        "required": (
+            "icon_quads",
+            "distinct_icon_cells",
+            "ui_item_icon_quads",
+            "item_icon_atlas_bound",
+            "ui_diff_px",
+        ),
+        "minimums": {
+            "icon_quads": 30.0,
+            "distinct_icon_cells": 10.0,
+            "ui_item_icon_quads": 15.0,
+            "item_icon_atlas_bound": 0.5,
+            "ui_diff_px": 8000.0,
+        },
+        "adapter_required": True,
+    },
+    "first_person_swing": {
+        "required": ("geom_delta_mid", "hand_px_swing", "hand_return_gap_px"),
+        "minimums": {
+            "geom_delta_mid": 0.004,
+            "geom_return_gap": 0.003,
+            "hand_px_swing": 80.0,
+            "hand_return_gap_px": 60.0,
+        },
+        "adapter_required": True,
+    },
+    "chunk_fade_in": {
+        "required": (
+            "fade_alpha_mid",
+            "fade_alpha_full",
+            "terrain_diff_full",
+            "fade_effect_px",
+            "sections_resident",
+        ),
+        "minimums": {
+            "fade_alpha_mid": 0.4,
+            "fade_alpha_full": 0.99,
+            "terrain_diff_full": 4000.0,
+            "fade_effect_px": 800.0,
+            "sections_resident": 9.0,
+        },
+        "adapter_required": True,
+    },
 }
 SCENE_ORDER = tuple(SCENES)
 

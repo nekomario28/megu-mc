@@ -32,6 +32,26 @@
 //!   player measurably faster than walk input through
 //!   `LiveSession::step_local_player_physics`, the same kernel the window
 //!   feeds from `move_input`.
+//! * `visual_smoke_hud_ingame_overlay` — the survival HUD must bind real
+//!   `hud/*` + `mob_effect/*` GUI sprites through `render_into_with_gui_atlas`
+//!   and the `UiLayer::Screen` retained path. A sprite-quad census counts
+//!   quads in the `u ∈ [-4,-3]` sentinel range and the distinct atlas cells
+//!   they sample; the GPU frame must show `gui_sprite_atlas_bound` and a
+//!   pixel diff vs a sky-only baseline. The "HUD missing/invisible" and
+//!   "procedural fallback instead of vanilla sprites" classes die here.
+//! * `visual_smoke_inventory_item_icons` — the window-0 player inventory
+//!   must resolve every filled slot's `namespaced_id` against the
+//!   `ItemIconAtlas`, producing `u ∈ [-2,-1]` icon quads over many distinct
+//!   cells. An unmapped id paints the swatch+monogram fallback — the
+//!   "items render as blank/colored squares" class.
+//! * `visual_smoke_first_person_swing` — `swing_progress` 0→0.5→1.0 must
+//!   displace the held-item geometry mid-cycle and return to rest at the
+//!   end (the vanilla sin cycle closes at t=1), proven on vertices and on
+//!   rendered pixels. The "frozen/static hand" class.
+//! * `visual_smoke_chunk_fade_in` — a `ChunkFadeTracker`-noted chunk column
+//!   must render fog-coloured at alpha 0, half-lit at 0.5, and fully opaque
+//!   past `fade_seconds`, with mid-fade pixels strictly between the
+//!   endpoints. The "pop-in / missing fade" class.
 //!
 //! Every scene writes a JSON fragment to `$MEGU_VISUAL_SMOKE_REPORT/<scene>.json`
 //! only after all of its assertions pass, so `tools/client_visual_smoke.py`
@@ -55,18 +75,25 @@ use megu_client_gpu::viewmodel_pass::{
     build_offhand_viewmodel_geometry, build_viewmodel_geometry, ViewmodelVertex,
     VIEWMODEL_MAX_INDICES, VIEWMODEL_MAX_VERTICES,
 };
+use megu_client_gpu::window::PLAYER_INVENTORY_SCHEMA;
 use megu_client_gpu::Camera;
 use megu_client_mesh::entity_rig::{
     build_entity_rig_mesh_with_pose, classify_entity_rig, EntityRigPose,
 };
 use megu_client_mesh::RenderBackendPreference;
 use megu_core::rev::{UiLayer, UiLayerBus};
+use megu_core::ui_contract::SpriteId;
+use megu_ui::container_screen::{ContainerScreenState, GuiSpace, UiItemStack};
 use megu_ui::draw::{
-    font_atlas, GuiSpriteAtlas, ItemIconAtlas, UiDrawList, UiVertex, ATLAS_COLS, GLYPH_SIZE,
-    WHITE_TILE_INDEX,
+    font_atlas, hud_sprite_ids, GuiSpriteAtlas, GuiSpriteEntry, ItemIconAtlas,
+    ItemIconAtlasBuilder, UiDrawList, UiVertex, ATLAS_COLS, GLYPH_SIZE, WHITE_TILE_INDEX,
+};
+use megu_ui::hud_sprite_catalog::{
+    CROSSHAIR_ATTACK_INDICATOR_BACKGROUND, CROSSHAIR_ATTACK_INDICATOR_PROGRESS,
+    HOTBAR_ATTACK_INDICATOR_BACKGROUND, HOTBAR_ATTACK_INDICATOR_PROGRESS, HUD_AIR_BURSTING,
 };
 use megu_ui::retained_cache::UiRetainedCache;
-use megu_ui::state::{Screen, UiState};
+use megu_ui::state::{LiveStatusEffect, Screen, UiState};
 
 // ---------------------------------------------------------------------------
 // Report fragments — the contract tools/client_visual_smoke.py validates.
@@ -282,10 +309,22 @@ fn capture_rgba(
     height: u32,
     camera: &Camera,
 ) -> (Vec<u8>, CaptureFrameMeta) {
+    capture_rgba_with_fades(renderer, width, height, camera, &ChunkFadeTracker::new())
+}
+
+/// [`capture_rgba`] with a caller-owned [`ChunkFadeTracker`] — the chunk
+/// fade-in scene needs the tracker to persist across frames so ages advance
+/// under `tick` instead of resetting to fully opaque every capture.
+fn capture_rgba_with_fades(
+    renderer: &mut GpuRenderer,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    fades: &ChunkFadeTracker,
+) -> (Vec<u8>, CaptureFrameMeta) {
     let atmosphere = BiomeAtmosphereBlender::new(AtmosphereParams::default());
-    let fades = ChunkFadeTracker::new();
     let frame = renderer
-        .capture_frame_view(width, height, camera, &atmosphere, &fades, 6000, &[], 0.0)
+        .capture_frame_view(width, height, camera, &atmosphere, fades, 6000, &[], 0.0)
         .expect("capture_frame_view must succeed on an OFFSCREEN_FORMAT renderer");
     assert_eq!(
         frame.rgba.len(),
@@ -293,6 +332,79 @@ fn capture_rgba(
         "captured RGBA payload must match the requested extent"
     );
     (frame.rgba, frame.meta)
+}
+
+// ---------------------------------------------------------------------------
+// Atlas-quad census — the sprite/icon counterpart of `census_ui_glyphs`.
+//
+// The tessellator stamps a uv sentinel per atlas class: `@gui_uv` HUD blits
+// (`UiCommand::ItemIcon` carrying an encoded sprite rect) bias `u` by -4 into
+// [-4,-3], item-icon atlas quads bias by -2 into [-2,-1], and font/fill/text
+// quads keep `u ∈ [0,1]`. A HUD or container whose atlas lookups all miss
+// emits only procedural vector quads — solid-range — so counting sprite and
+// icon quads plus their *distinct* un-biased atlas cells is the structural
+// proof the real texture path ran, independent of pixel thresholds.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct AtlasQuadCensus {
+    sprite_quads: usize,
+    icon_quads: usize,
+    font_quads: usize,
+    distinct_sprite_cells: usize,
+    distinct_icon_cells: usize,
+}
+
+/// `[u0, v0, u1, v1]` bounds of one quad's four vertices.
+fn quad_uv_bounds(quad: &[UiVertex]) -> (f64, f64, f64, f64) {
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for v in quad {
+        let u = f64::from(v.uv[0]);
+        let v = f64::from(v.uv[1]);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    (u_min, u_max, v_min, v_max)
+}
+
+/// Quantize an un-biased atlas uv rect to a 1/1024 grid — fine enough that
+/// distinct sprite cells and icon cells never collide, coarse enough that
+/// float noise cannot split one cell into two.
+fn quantized_cell(u0: f64, v0: f64, u1: f64, v1: f64) -> (i64, i64, i64, i64) {
+    (
+        (u0 * 1024.0).round() as i64,
+        (v0 * 1024.0).round() as i64,
+        (u1 * 1024.0).round() as i64,
+        (v1 * 1024.0).round() as i64,
+    )
+}
+
+fn census_atlas_quads(vertices: &[UiVertex]) -> AtlasQuadCensus {
+    let mut sprite_cells: BTreeSet<(i64, i64, i64, i64)> = BTreeSet::new();
+    let mut icon_cells: BTreeSet<(i64, i64, i64, i64)> = BTreeSet::new();
+    let mut census = AtlasQuadCensus::default();
+    for quad in vertices.chunks_exact(4) {
+        let (u_min, u_max, v_min, v_max) = quad_uv_bounds(quad);
+        if u_min < -3.0 {
+            census.sprite_quads += 1;
+            sprite_cells.insert(quantized_cell(u_min + 4.0, v_min, u_max + 4.0, v_max));
+            continue;
+        }
+        if u_min < -1.0 {
+            census.icon_quads += 1;
+            icon_cells.insert(quantized_cell(u_min + 2.0, v_min, u_max + 2.0, v_max));
+            continue;
+        }
+        census.font_quads += 1;
+    }
+    census.distinct_sprite_cells = sprite_cells.len();
+    census.distinct_icon_cells = icon_cells.len();
+    census
 }
 
 // ---------------------------------------------------------------------------
@@ -861,5 +973,644 @@ fn visual_smoke_sprint_state_machine() {
             ("speed_ratio", sprint / walk),
         ],
         None,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 6 — the in-game HUD must bind real GUI sprites. Every `hud_sprite`
+// lookup that misses the atlas degrades to a procedural vector quad, so the
+// structural proof is a sprite-quad census over many *distinct* atlas cells —
+// plus a GPU frame where the bound sprite atlas actually sampled.
+// ---------------------------------------------------------------------------
+
+/// Named HUD sprite keys the survival fixture below can request: hotbar
+/// chrome, crosshair + attack plate, heart/food/armor rows, air bubbles, the
+/// XP bar, the status-effect plate and its `mob_effect/*` icon, and the
+/// HOTBAR-mode gauge keys (bound for completeness; the fixture stays in
+/// vanilla's default CROSSHAIR mode).
+fn hud_smoke_sprite_keys() -> Vec<&'static str> {
+    vec![
+        hud_sprite_ids::HOTBAR,
+        hud_sprite_ids::HOTBAR_SELECTION,
+        hud_sprite_ids::CROSSHAIR,
+        hud_sprite_ids::EXPERIENCE_BAR_BACKGROUND,
+        hud_sprite_ids::EXPERIENCE_BAR_PROGRESS,
+        hud_sprite_ids::HEART_CONTAINER,
+        hud_sprite_ids::HEART_FULL,
+        hud_sprite_ids::HEART_HALF,
+        hud_sprite_ids::FOOD_EMPTY,
+        hud_sprite_ids::FOOD_HALF,
+        hud_sprite_ids::FOOD_FULL,
+        hud_sprite_ids::ARMOR_EMPTY,
+        hud_sprite_ids::ARMOR_HALF,
+        hud_sprite_ids::ARMOR_FULL,
+        hud_sprite_ids::AIR,
+        HUD_AIR_BURSTING,
+        hud_sprite_ids::EFFECT_BACKGROUND,
+        "mob_effect/speed",
+        CROSSHAIR_ATTACK_INDICATOR_BACKGROUND,
+        CROSSHAIR_ATTACK_INDICATOR_PROGRESS,
+        HOTBAR_ATTACK_INDICATOR_BACKGROUND,
+        HOTBAR_ATTACK_INDICATOR_PROGRESS,
+    ]
+}
+
+/// Synthetic 256×256 GUI-sprite atlas: one opaque 16×16 cell per named HUD
+/// key (distinct deterministic colours), plus a single `SpriteId` entry so
+/// `GuiSpriteAtlas::is_empty()` stays false and the GPU upload path runs —
+/// `is_empty` only inspects `SpriteId` placements, never `named_entries`.
+fn hud_smoke_sprite_atlas() -> GuiSpriteAtlas {
+    const CELL: u32 = 16;
+    const GRID: u32 = 16;
+    const SIDE: u32 = 256;
+    let mut rgba = vec![0u8; (SIDE * SIDE * 4) as usize];
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let cell = (y / CELL) * GRID + (x / CELL);
+            let o = ((y * SIDE + x) * 4) as usize;
+            rgba[o] = (cell as u8).wrapping_mul(67).wrapping_add(48);
+            rgba[o + 1] = (cell as u8).wrapping_mul(131).wrapping_add(96);
+            rgba[o + 2] = (cell as u8).wrapping_mul(197).wrapping_add(160);
+            rgba[o + 3] = 255;
+        }
+    }
+    // Cell (15, 15) — disjoint from every named-key cell (keys occupy cells
+    // 0..=21) — keeps `entries` non-empty for the upload gate.
+    let slot_cell = GuiSpriteEntry {
+        uv_min: [240.0 / SIDE as f32, 240.0 / SIDE as f32],
+        uv_max: [1.0, 1.0],
+        width: CELL,
+        height: CELL,
+        nine_slice_border: [0; 4],
+    };
+    let mut atlas =
+        GuiSpriteAtlas::from_packed(SIDE, SIDE, rgba, vec![(SpriteId::Slot, slot_cell)]);
+    for (index, key) in hud_smoke_sprite_keys().iter().enumerate() {
+        let (cx, cy) = (index as u32 % GRID, index as u32 / GRID);
+        atlas.insert_named_sprite(
+            *key,
+            GuiSpriteEntry {
+                uv_min: [
+                    cx as f32 * CELL as f32 / SIDE as f32,
+                    cy as f32 * CELL as f32 / SIDE as f32,
+                ],
+                uv_max: [
+                    (cx + 1) as f32 * CELL as f32 / SIDE as f32,
+                    (cy + 1) as f32 * CELL as f32 / SIDE as f32,
+                ],
+                width: CELL,
+                height: CELL,
+                nine_slice_border: [0; 4],
+            },
+        );
+    }
+    atlas
+}
+
+#[test]
+fn visual_smoke_hud_ingame_overlay() {
+    // Survival HUD with every sprite family lit at once: partial health
+    // (full+half hearts), armor and hunger mid-row, low air, an XP level,
+    // a recharging attack (crosshair plate), a hotbar selection, and one
+    // beneficial status effect. `attack_cooldown` is the attack *strength*
+    // (`< 1.0` draws the plate); `air = 255` keeps bubbles on screen.
+    let mut ui = UiState::new();
+    ui.screen = Screen::InGameHud;
+    {
+        let hud = &mut ui.hud;
+        hud.health = 15.0;
+        hud.max_health = 20.0;
+        hud.armor = 11;
+        hud.hunger = 17;
+        hud.air = 255;
+        hud.xp_level = 7;
+        hud.xp_progress = 0.55;
+        hud.attack_cooldown = 0.4;
+        hud.selected_slot = 4;
+        hud.hotbar = [
+            Some("Sw".to_string()),
+            Some("Ax".to_string()),
+            Some("Bk".to_string()),
+            Some("Tr".to_string()),
+            Some("Bw".to_string()),
+            Some("Sh".to_string()),
+            Some("Fd".to_string()),
+            None,
+            None,
+        ];
+        hud.status_effects.push(LiveStatusEffect {
+            effect_id: 1,
+            name: "speed".to_string(),
+            display_name: "Speed".to_string(),
+            amplifier: 0,
+            duration_ticks: 600,
+            ambient: false,
+            beneficial: true,
+        });
+    }
+
+    // The production HUD path: `UiState::render_into_with_gui_atlas` (what
+    // `window.rs::build_screen_ui` calls) -> `UiRetainedCache` on
+    // `UiLayer::Screen` -> composite -> `update_ui_mesh_parts`.
+    let sprites = hud_smoke_sprite_atlas();
+    let icons = ItemIconAtlas::default();
+    let mut list = UiDrawList::new();
+    ui.render_into_with_gui_atlas(320, 180, &mut list, Some(&sprites));
+
+    let mut cache = UiRetainedCache::new();
+    let mut bus = UiLayerBus::new();
+    let layer = UiLayer::Screen;
+    layer.bump(&mut bus);
+    cache.begin_frame(&bus);
+    cache.update_layer(layer, &list, 320, 180, &icons, &sprites);
+    let (vertices, indices) = cache.composite();
+    assert!(
+        !vertices.is_empty() && indices.len().is_multiple_of(6),
+        "in-game HUD must tessellate whole quads"
+    );
+
+    let census = census_atlas_quads(vertices);
+    assert!(
+        census.sprite_quads >= 40,
+        "survival HUD must emit >=40 GUI-sprite quads (hotbar, hearts, food, \
+         armor, air, XP, crosshair, effects), got {} (icon={}, font={}) — \
+         an invisible or fully procedural HUD fails here",
+        census.sprite_quads,
+        census.icon_quads,
+        census.font_quads
+    );
+    assert!(
+        census.distinct_sprite_cells >= 15,
+        "HUD sprites must cover >=15 distinct atlas cells, got {} — a single \
+         repeated cell means the named-sprite bindings collapsed",
+        census.distinct_sprite_cells
+    );
+    assert!(
+        census.font_quads >= 8,
+        "HUD text (XP level, hotbar labels) must emit font quads, got {}",
+        census.font_quads
+    );
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.upload_gui_sprite_atlas(&sprites);
+    renderer.update_ui_mesh_parts(320, 180, vertices, indices);
+    cache.mark_uploaded();
+
+    let camera = Camera {
+        position: [8.0, 20.0, 24.0],
+        yaw_deg: 0.0,
+        pitch_deg: -20.0,
+        ..Camera::default()
+    };
+    let (hud_pixels, meta) = capture_rgba(&mut renderer, 320, 180, &camera);
+
+    // Sky-only baseline on a second adapter: the HUD's visible footprint is
+    // the diff, so a HUD that tessellates but paints nothing still fails.
+    let baseline_ctx = gpu_device_for_test(RenderBackendPreference::Auto)
+        .expect("second adapter for baseline must exist when the first did");
+    let mut baseline = GpuRenderer::new(baseline_ctx, OFFSCREEN_FORMAT);
+    let (sky_pixels, _) = capture_rgba(&mut baseline, 320, 180, &camera);
+    let hud_diff = count_differing(&hud_pixels, &sky_pixels, 12);
+    assert!(
+        hud_diff > 1500,
+        "HUD frame must differ from the sky baseline on >1500 pixels, got \
+         {hud_diff} — hearts/hotbar/crosshair are not reaching the framebuffer"
+    );
+    assert!(
+        meta.gui_sprite_atlas_bound,
+        "HUD frame must bind the packed GUI-sprite atlas — @gui_uv quads \
+         otherwise sample the 1x1 placeholder"
+    );
+    assert!(
+        meta.ui_sprite_quads as usize >= census.sprite_quads / 2,
+        "GPU sprite-quad count ({}) must track the CPU census ({}) — \
+         the upload seam dropped HUD sprites",
+        meta.ui_sprite_quads,
+        census.sprite_quads
+    );
+
+    report_scene(
+        "hud_ingame_overlay",
+        &[
+            ("sprite_quads", census.sprite_quads as f64),
+            ("distinct_sprite_cells", census.distinct_sprite_cells as f64),
+            ("icon_quads", census.icon_quads as f64),
+            ("font_quads", census.font_quads as f64),
+            ("ui_sprite_quads", f64::from(meta.ui_sprite_quads)),
+            ("ui_item_icon_quads", f64::from(meta.ui_item_icon_quads)),
+            ("ui_solid_quads", f64::from(meta.ui_solid_quads)),
+            (
+                "gui_sprite_atlas_bound",
+                if meta.gui_sprite_atlas_bound {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            ("hud_diff_px", hud_diff as f64),
+        ],
+        Some(meta.adapter.as_str()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 7 — a container screen's item icons must resolve to the item-icon
+// atlas. An id the atlas does not carry falls back to a swatch+monogram —
+// solid-range quads, not icon-range — which is exactly the "items render as
+// blank/colored squares" defect class.
+// ---------------------------------------------------------------------------
+
+/// Twelve namespaced item ids cycled across every filled slot — enough
+/// distinct atlas cells to prove icons are not collapsing onto one texture.
+const INVENTORY_SMOKE_ITEM_IDS: [&str; 12] = [
+    "minecraft:diamond",
+    "minecraft:iron_sword",
+    "minecraft:cobblestone",
+    "minecraft:torch",
+    "minecraft:bread",
+    "minecraft:bow",
+    "minecraft:shield",
+    "minecraft:bucket",
+    "minecraft:arrow",
+    "minecraft:book",
+    "minecraft:compass",
+    "minecraft:clock",
+];
+
+#[test]
+fn visual_smoke_inventory_item_icons() {
+    // The window-0 player inventory (`E` key): 46 slots, indices 9..=44 the
+    // 27+9 player region, 45 the offhand. Every slot gets a real stack with
+    // a namespaced id — `draw_stack` only emits `ItemIcon` when
+    // `namespaced_id` is non-empty, and only atlas hits become icon quads.
+    let mut screen = ContainerScreenState::new(&PLAYER_INVENTORY_SCHEMA, 0, 1, "Inventory");
+    let mut filled = 0usize;
+    for index in 9..=45i32 {
+        let id = INVENTORY_SMOKE_ITEM_IDS[index as usize % INVENTORY_SMOKE_ITEM_IDS.len()];
+        screen.slots[index as usize] =
+            UiItemStack::new(index as u32 + 1, 1 + (index % 3) as u8).with_namespaced_id(id);
+        filled += 1;
+    }
+    assert_eq!(filled, 37, "9..=45 must cover 36 player slots + offhand");
+
+    // One opaque 16x16 cell per item id — distinct colours so the GPU frame
+    // shows the atlas actually sampled, not a shared swatch.
+    let mut builder = ItemIconAtlasBuilder::new();
+    for (i, id) in INVENTORY_SMOKE_ITEM_IDS.iter().enumerate() {
+        let mut px = [0u8; 16 * 16 * 4];
+        for p in px.chunks_exact_mut(4) {
+            p[0] = (i as u8).wrapping_mul(41).wrapping_add(210);
+            p[1] = (i as u8).wrapping_mul(83).wrapping_add(70);
+            p[2] = (i as u8).wrapping_mul(149).wrapping_add(30);
+            p[3] = 255;
+        }
+        assert!(builder.add(*id, 16, 16, &px), "icon atlas must accept {id}");
+    }
+    let icons = builder.finish();
+    assert_eq!(
+        icons.len(),
+        INVENTORY_SMOKE_ITEM_IDS.len(),
+        "every fixture item id must land in the atlas"
+    );
+
+    // Production path: `render_device` through `GuiSpace` (what
+    // `window.rs::build_container_overlay` calls) -> `UiLayer::Overlay`.
+    let sprites = GuiSpriteAtlas::default();
+    let space = GuiSpace::from_physical(320.0, 240.0, 1).expect("gui space for 320x240");
+    let mut list = UiDrawList::new();
+    screen.render_device(space, None, &sprites, &mut list);
+
+    let mut cache = UiRetainedCache::new();
+    let mut bus = UiLayerBus::new();
+    let layer = UiLayer::Overlay;
+    layer.bump(&mut bus);
+    cache.begin_frame(&bus);
+    cache.update_layer(layer, &list, 320, 240, &icons, &sprites);
+    let (vertices, indices) = cache.composite();
+    assert!(
+        !vertices.is_empty() && indices.len().is_multiple_of(6),
+        "container screen must tessellate whole quads"
+    );
+
+    let census = census_atlas_quads(vertices);
+    assert!(
+        census.icon_quads >= 30,
+        "37 filled slots must emit >=30 icon-atlas quads, got {} — stacks \
+         without a namespaced id or atlas hit paint swatch fallbacks instead",
+        census.icon_quads
+    );
+    assert!(
+        census.distinct_icon_cells >= 10,
+        "item icons must cover >=10 distinct atlas cells, got {} — every \
+         slot sampling one cell means icon lookup collapsed",
+        census.distinct_icon_cells
+    );
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    renderer.upload_item_icon_atlas(&icons);
+    renderer.update_ui_mesh_parts(320, 240, vertices, indices);
+    cache.mark_uploaded();
+
+    let camera = Camera {
+        position: [8.0, 20.0, 24.0],
+        yaw_deg: 0.0,
+        pitch_deg: -20.0,
+        ..Camera::default()
+    };
+    let (ui_pixels, meta) = capture_rgba(&mut renderer, 320, 240, &camera);
+
+    let baseline_ctx = gpu_device_for_test(RenderBackendPreference::Auto)
+        .expect("second adapter for baseline must exist when the first did");
+    let mut baseline = GpuRenderer::new(baseline_ctx, OFFSCREEN_FORMAT);
+    let (sky_pixels, _) = capture_rgba(&mut baseline, 320, 240, &camera);
+    let ui_diff = count_differing(&ui_pixels, &sky_pixels, 12);
+    assert!(
+        ui_diff > 8000,
+        "inventory frame must differ from the sky baseline on >8000 pixels \
+         (panel + 37 icons), got {ui_diff} — the screen is not rasterizing"
+    );
+    assert!(
+        meta.item_icon_atlas_bound,
+        "inventory frame must bind the packed item-icon atlas"
+    );
+    assert!(
+        meta.ui_item_icon_quads as usize >= census.icon_quads / 2,
+        "GPU icon-quad count ({}) must track the CPU census ({})",
+        meta.ui_item_icon_quads,
+        census.icon_quads
+    );
+
+    report_scene(
+        "inventory_item_icons",
+        &[
+            ("icon_quads", census.icon_quads as f64),
+            ("distinct_icon_cells", census.distinct_icon_cells as f64),
+            ("slots_with_items", filled as f64),
+            ("ui_item_icon_quads", f64::from(meta.ui_item_icon_quads)),
+            (
+                "item_icon_atlas_bound",
+                if meta.item_icon_atlas_bound { 1.0 } else { 0.0 },
+            ),
+            ("ui_diff_px", ui_diff as f64),
+            ("font_quads", census.font_quads as f64),
+        ],
+        Some(meta.adapter.as_str()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 8 — the first-person swing must animate: `swing_progress` is the
+// vanilla 0→1 attack cycle whose sin-based offsets return to the rest pose
+// at both ends, so mid-swing must displace the hand geometry while the end
+// of the cycle lands back on it. A frozen or stuck hand fails both halves.
+// ---------------------------------------------------------------------------
+
+/// Largest per-component position delta between two same-topology vertex
+/// slices — the swing's geometric signature.
+fn max_position_delta(a: &[ViewmodelVertex], b: &[ViewmodelVertex]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "swing frames must emit identical vertex counts"
+    );
+    let mut max = 0.0f32;
+    for (va, vb) in a.iter().zip(b.iter()) {
+        for axis in 0..3 {
+            max = max.max((va.position[axis] - vb.position[axis]).abs());
+        }
+    }
+    max
+}
+
+/// Held-item viewmodel geometry at one `swing_progress` value.
+fn swing_geometry_at(swing: f32) -> (Vec<ViewmodelVertex>, usize) {
+    let mut vm = held_viewmodel();
+    vm.swing_progress = swing;
+    let mut verts = vec![ViewmodelVertex::default(); VIEWMODEL_MAX_VERTICES];
+    let mut indices = vec![0u16; VIEWMODEL_MAX_INDICES];
+    let info = build_viewmodel_geometry(&vm, 16.0 / 9.0, None, 0.0, &mut verts, &mut indices)
+        .expect("swing viewmodel geometry must build");
+    (verts[..info.vertex_count].to_vec(), info.vertex_count)
+}
+
+#[test]
+fn visual_smoke_first_person_swing() {
+    // Geometry census first: rest (0.0), mid-swing (0.5 — the sin peaks),
+    // cycle end (1.0 — back at rest). Same builder, same topology.
+    let (rest_geom, vertex_count) = swing_geometry_at(0.0);
+    let (mid_geom, mid_count) = swing_geometry_at(0.5);
+    let (end_geom, end_count) = swing_geometry_at(1.0);
+    assert_eq!(vertex_count, mid_count);
+    assert_eq!(vertex_count, end_count);
+    let geom_mid_delta = max_position_delta(&rest_geom, &mid_geom);
+    let geom_end_delta = max_position_delta(&rest_geom, &end_geom);
+    assert!(
+        geom_mid_delta > 0.005,
+        "swing_progress 0.5 must displace hand geometry (delta={geom_mid_delta:.4}) — \
+         a frozen-hand regression emits the rest pose at every frame"
+    );
+    assert!(
+        geom_end_delta < geom_mid_delta * 0.05 && geom_end_delta < 0.002,
+        "swing_progress 1.0 must return toward rest (end={geom_end_delta:.6} vs \
+         mid={geom_mid_delta:.4}) — the vanilla cycle closes at t=1"
+    );
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let tex_w = 16u32;
+    let tex_h = 16u32;
+    let mut tex = vec![0u8; (tex_w * tex_h * 4) as usize];
+    for px in tex.chunks_exact_mut(4) {
+        px[0] = 220;
+        px[1] = 60;
+        px[2] = 40;
+        px[3] = 255;
+    }
+    renderer.upload_viewmodel_surface_texture(tex_w, tex_h, &tex);
+
+    let camera = Camera {
+        position: [8.0, 20.0, 24.0],
+        yaw_deg: 0.0,
+        pitch_deg: -20.0,
+        ..Camera::default()
+    };
+    let render_swing = |renderer: &mut GpuRenderer, swing: f32| -> (Vec<u8>, CaptureFrameMeta) {
+        let mut vm = held_viewmodel();
+        vm.swing_progress = swing;
+        renderer.set_first_person_viewmodel(vm);
+        renderer.set_offhand_viewmodel(FirstPersonViewmodel::default());
+        renderer.set_viewmodel_extras(None, false, [1.0, 1.0, 1.0], 0.0);
+        renderer.set_offhand_viewmodel_extras(None, false);
+        capture_rgba(renderer, 320, 180, &camera)
+    };
+
+    let (rest_px, _) = render_swing(&mut renderer, 0.0);
+    let (mid_px, _) = render_swing(&mut renderer, 0.5);
+    let (end_px, meta) = render_swing(&mut renderer, 1.0);
+
+    let swing_px = count_differing(&mid_px, &rest_px, 12);
+    let return_px = count_differing(&end_px, &rest_px, 12);
+    assert!(
+        swing_px > 100,
+        "mid-swing frame must differ from rest on >100 pixels, got {swing_px} — \
+         the swing transform never reached the rasterizer"
+    );
+    assert!(
+        return_px * 8 <= swing_px,
+        "cycle end must land near rest (return={return_px}px vs swing={swing_px}px) — \
+         a hand stuck mid-swing keeps the full deflection at t=1"
+    );
+
+    report_scene(
+        "first_person_swing",
+        &[
+            ("geometry_vertices", vertex_count as f64),
+            ("geom_delta_mid", f64::from(geom_mid_delta)),
+            ("geom_delta_end", f64::from(geom_end_delta)),
+            (
+                "geom_return_gap",
+                f64::from(geom_mid_delta - geom_end_delta),
+            ),
+            ("hand_px_swing", swing_px as f64),
+            ("hand_px_return", return_px as f64),
+            ("hand_return_gap_px", swing_px as f64 - return_px as f64),
+        ],
+        Some(meta.adapter.as_str()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 9 — a newly arrived chunk column must fade in: `ChunkFadeTracker`
+// ages each noted chunk from alpha 0 to 1 over `fade_seconds`, and the
+// terrain draw mixes fog->lit by that alpha. A pop-in regression (alpha
+// stuck at 1, or fade ignored entirely) collapses the start/end diff.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn visual_smoke_chunk_fade_in() {
+    // Same 3x3 stone world and camera as `world_multi_chunk` — the opaque
+    // endpoint must rasterize identically, so the proven >8% terrain floor
+    // carries over.
+    let live = session_with_stone_chunks_at(&stone_chunk_grid(1), [8.0, 20.0, 24.0]);
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let uploaded = renderer.update_live_terrain(&live.world);
+    assert!(
+        uploaded >= 1,
+        "update_live_terrain must queue section uploads"
+    );
+    let camera = Camera {
+        position: [8.0, 42.0, 40.0],
+        yaw_deg: 0.0,
+        pitch_deg: -55.0,
+        ..Camera::default()
+    };
+
+    // Structural tracker census: notes register at alpha 0, re-notes keep
+    // progress, untracked columns report opaque.
+    let mut fades = ChunkFadeTracker::new();
+    for &(cx, cz) in &stone_chunk_grid(1) {
+        assert!(fades.note_chunk(cx, cz), "first note must register");
+        assert!(!fades.note_chunk(cx, cz), "re-note must keep fade progress");
+    }
+    assert_eq!(fades.len(), 9, "all 9 chunk columns must be tracked");
+    let alpha_start = fades.fade_alpha(-1, -1);
+    assert_eq!(
+        alpha_start, 0.0,
+        "a fresh note must start fully transparent"
+    );
+    assert!(fades.is_fading(-1, -1) && fades.any_fading());
+    assert_eq!(fades.fade_alpha(7, 7), 1.0, "untracked chunks stay opaque");
+    assert!(!fades.is_fading(7, 7));
+
+    // Drain section uploads while every chunk sits at alpha 0 — ages only
+    // advance under `tick`, so drain frames cannot leak fade progress.
+    let mut drains = 0usize;
+    while renderer.live_section_count() < 9 && drains < 16 {
+        let _ = capture_rgba_with_fades(&mut renderer, 160, 90, &camera, &fades);
+        drains += 1;
+    }
+    assert_eq!(
+        renderer.live_section_count(),
+        9,
+        "all 9 stone sections must reach the GPU after upload drain \
+         (drains={drains}, pending={})",
+        renderer.pending_upload_count()
+    );
+
+    // Frame A: every tracked chunk at alpha 0 (fog-only terrain).
+    let (fade_start_px, _) = capture_rgba_with_fades(&mut renderer, 320, 180, &camera, &fades);
+
+    // Half the 0.25 s fade -> alpha 0.5.
+    fades.tick(0.125);
+    let alpha_mid = fades.fade_alpha(-1, -1);
+    assert!(
+        (alpha_mid - 0.5).abs() < 0.01,
+        "half the fade window must read alpha ~0.5, got {alpha_mid}"
+    );
+    assert!(fades.is_fading(-1, -1) && fades.any_fading());
+    let (fade_mid_px, _) = capture_rgba_with_fades(&mut renderer, 320, 180, &camera, &fades);
+
+    // Past the window -> alpha 1.0, tracker reports done.
+    fades.tick(0.2);
+    let alpha_end = fades.fade_alpha(-1, -1);
+    assert_eq!(alpha_end, 1.0, "age past fade_seconds must clamp to opaque");
+    assert!(!fades.is_fading(-1, -1), "completed fades stop reporting");
+    assert!(!fades.any_fading());
+    let (fade_end_px, meta) = capture_rgba_with_fades(&mut renderer, 320, 180, &camera, &fades);
+
+    // Sky-only baseline: same camera, no terrain — the world_multi_chunk
+    // comparison, now gated on the fade having completed.
+    let baseline_ctx = gpu_device_for_test(RenderBackendPreference::Auto)
+        .expect("second adapter for baseline must exist when the first did");
+    let mut baseline = GpuRenderer::new(baseline_ctx, OFFSCREEN_FORMAT);
+    let (sky_px, _) = capture_rgba(&mut baseline, 320, 180, &camera);
+
+    let frame_px = (320 * 180) as usize;
+    let terrain_px = count_differing(&fade_end_px, &sky_px, 12);
+    assert!(
+        terrain_px > frame_px / 12,
+        "opaque-fade frame must rasterize the 3x3 terrain (>8% of pixels), \
+         got {terrain_px}/{frame_px} — a fade stuck below 1.0 leaves the \
+         world fog-coloured"
+    );
+    let fade_effect = count_differing(&fade_start_px, &fade_end_px, 12);
+    assert!(
+        fade_effect > 1000,
+        "alpha 0 vs alpha 1 must differ over the terrain area, got \
+         {fade_effect} — the fade alpha never reached the draw"
+    );
+    let mid_vs_start = count_differing(&fade_mid_px, &fade_start_px, 12);
+    let mid_vs_end = count_differing(&fade_mid_px, &fade_end_px, 12);
+    assert!(
+        mid_vs_start > 200 && mid_vs_end > 200,
+        "mid-fade must sit strictly between the endpoints \
+         (vs_start={mid_vs_start}, vs_end={mid_vs_end}) — a stuck or \
+         binary fade fails one side"
+    );
+
+    report_scene(
+        "chunk_fade_in",
+        &[
+            ("fade_alpha_start", f64::from(alpha_start)),
+            ("fade_alpha_mid", f64::from(alpha_mid)),
+            ("fade_alpha_full", f64::from(alpha_end)),
+            ("sections_resident", renderer.live_section_count() as f64),
+            ("terrain_diff_full", terrain_px as f64),
+            ("fade_effect_px", fade_effect as f64),
+            ("fade_mid_vs_start_px", mid_vs_start as f64),
+            ("fade_mid_vs_full_px", mid_vs_end as f64),
+        ],
+        Some(meta.adapter.as_str()),
     );
 }
