@@ -73,6 +73,11 @@ INTEGRATED SINGLEPLAYER RUNTIME DATA:\n\
     Generation is opt-in through --accept-eula plus a user-supplied or\n\
     Mojang-downloaded pinned 1.21.1 server jar. It uses Python 3 and Java 21\n\
     locally; --no-runtime-data is the explicit multiplayer-only escape.\n\
+    The client graphics/world facts artifacts are generated on a\n\
+    best-effort basis from the pinned official client jar and mappings\n\
+    (found locally or downloaded with --download-vanilla-server); when the\n\
+    inputs are unavailable the install still succeeds and the client\n\
+    degrades observably instead of failing.\n\
 \n\
 OPTIONS:\n\
     --minecraft-dir <dir>  Minecraft directory (default: the OS-standard one)\n\
@@ -96,11 +101,17 @@ OPTIONS:\n\
     --vanilla-server-jar <path>\n\
                            Use your official 1.21.1 server jar to generate\n\
                            integrated-singleplayer runtime data\n\
+    --vanilla-client-jar <path>\n\
+                           Use your official 1.21.1 client jar for the\n\
+                           client graphics/world facts artifacts; when omitted\n\
+                           the installer probes the usual launcher locations\n\
     --download-vanilla-server\n\
                            Download that jar from Mojang's pinned object URL\n\
                            when no user-supplied/cached copy is available;\n\
                            also permits pinned CC0 mapping downloads needed\n\
-                           for physical block-state generation\n\
+                           for physical block-state generation, plus the pinned\n\
+                           client jar and client mappings for the facts\n\
+                           artifacts\n\
     --accept-eula          You accept https://aka.ms/MinecraftEULA and allow\n\
                            one local offline vanilla-server run to capture\n\
                            registry data (never implied or automatic)\n\
@@ -171,6 +182,7 @@ struct Cli {
     bootstrap_jar: Option<PathBuf>,
     server_bin: Option<PathBuf>,
     vanilla_server_jar: Option<PathBuf>,
+    vanilla_client_jar: Option<PathBuf>,
     download_vanilla_server: bool,
     accept_eula: bool,
     no_runtime_data: bool,
@@ -209,6 +221,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         bootstrap_jar: None,
         server_bin: None,
         vanilla_server_jar: None,
+        vanilla_client_jar: None,
         download_vanilla_server: false,
         accept_eula: false,
         no_runtime_data: false,
@@ -239,6 +252,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--mode" | "--client" | "--server" | "--portable" | "--non-interactive"
             | "--interactive" => true,
             "--vanilla-server-jar"
+            | "--vanilla-client-jar"
             | "--download-vanilla-server"
             | "--accept-eula"
             | "--no-runtime-data" => {
@@ -263,6 +277,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             | "--bootstrap-jar"
             | "--server-bin"
             | "--vanilla-server-jar"
+            | "--vanilla-client-jar"
             | "--mc-version"
             | "--mode" => {
                 index += 1;
@@ -278,6 +293,9 @@ fn parse(args: &[String]) -> Result<Cli, String> {
                     "--server-bin" => cli.server_bin = Some(path_value(flag, value)?),
                     "--vanilla-server-jar" => {
                         cli.vanilla_server_jar = Some(path_value(flag, value)?)
+                    }
+                    "--vanilla-client-jar" => {
+                        cli.vanilla_client_jar = Some(path_value(flag, value)?)
                     }
                     "--client-sha256" => {
                         cli.client_sha256 = Some(
@@ -359,10 +377,13 @@ fn parse(args: &[String]) -> Result<Cli, String> {
         return Err("--non-interactive conflicts with --interactive".into());
     }
     if cli.no_runtime_data
-        && (cli.accept_eula || cli.download_vanilla_server || cli.vanilla_server_jar.is_some())
+        && (cli.accept_eula
+            || cli.download_vanilla_server
+            || cli.vanilla_server_jar.is_some()
+            || cli.vanilla_client_jar.is_some())
     {
         return Err(
-            "--no-runtime-data conflicts with --accept-eula, --download-vanilla-server and --vanilla-server-jar"
+            "--no-runtime-data conflicts with --accept-eula, --download-vanilla-server, --vanilla-server-jar and --vanilla-client-jar"
                 .into(),
         );
     }
@@ -838,6 +859,30 @@ const VANILLA_SERVER_URL: &str =
 const BLOCKS_JSON_SHA256: &str =
     "7d1d95c4e0255f9f269293e8077c7923c9ec0ff902a9a475ed131da8b26bc654";
 const BLOCKS_JSON_URL: &str = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/d56346a4e32defcd28d9ba6750957c12001e78d6/data/pc/1.21.1/blocks.json";
+
+// The client graphics/world facts extractors read the pinned official CLIENT
+// jar (a different artifact than the dedicated server jar above) plus the
+// official client mappings, which Mojang does not redistribute: they are a
+// user-supplied or explicitly-downloaded input and only their sha256 is
+// pinned. Both extractors embed their own jar/mappings contract; the values
+// here are the same pins `tools/vanilla_{graphics,world}_facts.py` enforce.
+const VANILLA_CLIENT_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
+const VANILLA_CLIENT_JAR_URL: &str =
+    "https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar";
+const VANILLA_CLIENT_MAPPINGS_SHA256: &str =
+    "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec";
+const VANILLA_CLIENT_MAPPINGS_URL: &str = "https://piston-data.mojang.com/v1/objects/2244b6f072256667bcd9a73df124d6c58de77992/client.txt";
+const VANILLA_GRAPHICS_FACTS_PY: &str =
+    include_str!("../../../tools/vanilla_graphics_facts.py");
+const VANILLA_WORLD_FACTS_PY: &str = include_str!("../../../tools/vanilla_world_facts.py");
+/// Runtime-root-relative paths of the two client facts artifacts. They are
+/// deliberately NOT in `RUNTIME_REQUIRED`: a server-only install must not
+/// fail when no client jar exists, so generation is best-effort and the
+/// artifacts are installed only when they validate.
+const CLIENT_FACTS_ARTIFACTS: [&str; 2] = [
+    "assets/vanilla_graphics_facts_1211.json",
+    "assets/vanilla_world_facts_1211.json",
+];
 
 // These are Megu's own clean-room generator/checker sources, embedded by
 // reference (not copied) so the installer remains usable from a bare release
@@ -2056,6 +2101,1024 @@ fn binary_runtime_asset_valid(path: &Path, rel: &str) -> bool {
     }
 }
 
+/// `#RRGGBB`/`#RRGGBBAA`-style hex colour literal the facts artifacts carry.
+fn valid_hex_color(text: &str) -> bool {
+    text.strip_prefix('#').is_some_and(|body| {
+        (body.len() == 6 || body.len() == 8)
+            && body.chars().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
+fn graphics_facts_header_valid(asset: &Json, generator: &str, version: f64) -> bool {
+    asset.get("format").and_then(Json::as_f64) == Some(1.0)
+        && asset.get("minecraft").and_then(Json::as_str) == Some("1.21.1")
+        && asset.get("generated_by").and_then(Json::as_str) == Some(generator)
+        && asset.get("extractor_version").and_then(Json::as_f64) == Some(version)
+        && asset.get("jar_sha1").and_then(Json::as_str) == Some(VANILLA_CLIENT_JAR_SHA1)
+        && asset.get("mappings_sha256").and_then(Json::as_str)
+            == Some(VANILLA_CLIENT_MAPPINGS_SHA256)
+}
+
+/// `assets/vanilla_graphics_facts_1211.json`: the pinned client-jar visual
+/// facts `client-app/src/visual_facts.rs` reads — atlas sources, sprite
+/// animations, fluid sprites, mob-effect icons, dye order, dyed entity
+/// textures, block/item tint providers, item-use durations, firework shapes
+/// and the redstone wire tint.
+///
+/// Provenance pins the CLIENT jar sha1 and the official client mappings
+/// sha256 (not the server jar the other facts artifacts carry): the
+/// bytecode tier read exactly those inputs. Section counts and ordering
+/// invariants mirror `tools/vanilla_graphics_facts.py::validate`, so a
+/// truncated, reordered or hand-edited artifact fails closed instead of
+/// installing and silently degrading client visuals.
+fn graphics_facts_asset_valid(path: &Path) -> bool {
+    let Some(asset) = runtime_json_asset(path, 500_000) else {
+        return false;
+    };
+    if !graphics_facts_header_valid(&asset, "tools/vanilla_graphics_facts.py", 4.0) {
+        return false;
+    }
+
+    let Some(dyes) = asset.get("dyes") else {
+        return false;
+    };
+    let Some(order) = dyes.get("order").and_then(Json::as_array) else {
+        return false;
+    };
+    let Some(entries) = dyes.get("entries").and_then(Json::as_array) else {
+        return false;
+    };
+    if order.len() != 16 || entries.len() != 16 {
+        return false;
+    }
+    let mut dye_names = Vec::with_capacity(16);
+    let mut dye_ids = std::collections::HashSet::new();
+    for row in entries {
+        let Some(id) = integer_number(row.get("id")) else {
+            return false;
+        };
+        let Some(name) = row.get("name").and_then(Json::as_str) else {
+            return false;
+        };
+        // `firework`/`sRGB` are the two dye colours every DyeColor constant
+        // carries; `text` is the optional chat colour (blue and black have
+        // none) and serializes as null.
+        let text_ok = match row.get("text") {
+            None | Some(megu_core::json::JsonValue::Null) => true,
+            Some(value) => value.as_str().is_some_and(valid_hex_color),
+        };
+        if !valid_minecraft_name(name)
+            || !dye_ids.insert(id as u64)
+            || row
+                .get("firework")
+                .and_then(Json::as_str)
+                .is_none_or(|color| !valid_hex_color(color))
+            || row
+                .get("sRGB")
+                .and_then(Json::as_str)
+                .is_none_or(|color| !valid_hex_color(color))
+            || !text_ok
+        {
+            return false;
+        }
+        dye_names.push(name);
+    }
+    // `order` is the same dye sequence the entries carry, in declaration order.
+    if order
+        .iter()
+        .zip(dye_names.iter())
+        .any(|(expected, actual)| expected.as_str() != Some(*actual))
+    {
+        return false;
+    }
+
+    let Some(effects) = asset.get("mob_effects") else {
+        return false;
+    };
+    let Some(effect_entries) = effects.get("entries").and_then(Json::as_array) else {
+        return false;
+    };
+    if effect_entries.len() != 39 {
+        return false;
+    }
+    let Some(categories) = effects.get("category_order").and_then(Json::as_array) else {
+        return false;
+    };
+    let mut category_names: Vec<&str> = categories.iter().filter_map(Json::as_str).collect();
+    category_names.sort_unstable();
+    if category_names != ["BENEFICIAL", "HARMFUL", "NEUTRAL"] {
+        return false;
+    }
+    let mut effect_ids = std::collections::HashSet::new();
+    for row in effect_entries {
+        let (Some(id), Some(sprite)) = (
+            row.get("id").and_then(Json::as_str),
+            row.get("sprite").and_then(Json::as_str),
+        ) else {
+            return false;
+        };
+        if !valid_minecraft_name(id)
+            || sprite.is_empty()
+            || !effect_ids.insert(id)
+            || !matches!(
+                row.get("category").and_then(Json::as_str),
+                Some("BENEFICIAL" | "HARMFUL" | "NEUTRAL")
+            )
+            || row
+                .get("rgb")
+                .and_then(Json::as_str)
+                .is_none_or(|color| !valid_hex_color(color))
+        {
+            return false;
+        }
+    }
+
+    let Some(wire) = asset.get("redstone_wire_tint") else {
+        return false;
+    };
+    let Some(rgb) = wire.get("rgb").and_then(Json::as_array) else {
+        return false;
+    };
+    if rgb.len() != 16
+        || rgb.iter().any(|color| {
+            color
+                .as_str()
+                .is_none_or(|text| !valid_hex_color(text))
+        })
+    {
+        return false;
+    }
+
+    let Some(providers) = asset.get("block_tint_providers").and_then(Json::as_array) else {
+        return false;
+    };
+    if providers.len() != 12 {
+        return false;
+    }
+    for row in providers {
+        for key in ["blocks", "calls", "constants", "fields", "kinds", "unresolved"] {
+            if row.get(key).and_then(Json::as_array).is_none() {
+                return false;
+            }
+        }
+        if row.get("returns_missing").and_then(Json::as_bool).is_none()
+            || row.get("tint_index_gate").and_then(Json::as_bool).is_none()
+        {
+            return false;
+        }
+    }
+
+    let Some(materials) = asset.get("model_materials") else {
+        return false;
+    };
+    let Some(material_entries) = materials.as_object() else {
+        return false;
+    };
+    if material_entries.is_empty()
+        || !material_entries
+            .iter()
+            .any(|(key, _)| key == "fire_0")
+        || !material_entries
+            .iter()
+            .any(|(key, _)| key == "fire_1")
+    {
+        return false;
+    }
+    for (_, material) in material_entries {
+        if material
+            .get("sprite")
+            .and_then(Json::as_str)
+            .is_none_or(str::is_empty)
+            || material
+                .get("atlas")
+                .and_then(Json::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return false;
+        }
+    }
+
+    let Some(animated) = asset.get("animated_sprites") else {
+        return false;
+    };
+    let Some(animated_entries) = animated.as_object() else {
+        return false;
+    };
+    for (_, animation) in animated_entries {
+        let frames = integer_number(animation.get("frame_count"));
+        if frames.is_none_or(|count| count < 1.0)
+            || animation
+                .get("frametime")
+                .is_some_and(|value| integer_number(Some(value)).is_none_or(|t| t < 1.0))
+            || animation
+                .get("interpolate")
+                .is_some_and(|value| value.as_bool().is_none())
+        {
+            return false;
+        }
+    }
+
+    let Some(fluids) = asset.get("fluid_sprites") else {
+        return false;
+    };
+    for fluid in ["water", "lava"] {
+        let Some(sprites) = fluids.get(fluid).and_then(|entry| entry.get("sprites")) else {
+            return false;
+        };
+        for key in ["still", "flow"] {
+            if sprites
+                .get(key)
+                .and_then(Json::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return false;
+            }
+        }
+    }
+
+    let Some(use_facts) = asset.get("item_use") else {
+        return false;
+    };
+    let Some(food) = use_facts.get("food") else {
+        return false;
+    };
+    let default_eat = finite_number(food.get("default_eat_seconds"));
+    let fast_eat = finite_number(food.get("fast_eat_seconds"));
+    if default_eat.is_none_or(|value| value <= 0.0)
+        || fast_eat.is_none_or(|value| value <= 0.0)
+        || default_eat <= fast_eat
+    {
+        return false;
+    }
+    let Some(crossbow) = use_facts.get("crossbow") else {
+        return false;
+    };
+    if finite_number(crossbow.get("charge_seconds")).is_none_or(|value| value <= 0.0)
+        || integer_number(crossbow.get("charge_ticks")).is_none_or(|ticks| ticks < 1.0)
+    {
+        return false;
+    }
+    const USE_ANIMS: [&str; 9] = [
+        "EAT", "DRINK", "BLOCK", "BOW", "SPEAR", "CROSSBOW", "SPYGLASS", "TOOT_HORN", "BRUSH",
+    ];
+    let Some(use_entries) = use_facts.get("entries").and_then(Json::as_array) else {
+        return false;
+    };
+    let mut use_ids: Vec<&str> = Vec::with_capacity(use_entries.len());
+    for row in use_entries {
+        let Some(id) = row.get("id").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(id)
+            || !USE_ANIMS.contains(&row.get("use_anim").and_then(Json::as_str).unwrap_or(""))
+            || integer_number(row.get("use_ticks")).is_none_or(|ticks| ticks < 1.0)
+            || row.get("source").and_then(Json::as_str).is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        use_ids.push(id);
+    }
+    if use_ids.is_empty() || use_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return false;
+    }
+    let Some(dependent) = use_facts.get("stack_dependent").and_then(Json::as_array) else {
+        return false;
+    };
+    let mut dependent_ids: Vec<&str> = Vec::with_capacity(dependent.len());
+    for row in dependent {
+        let Some(id) = row.get("id").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(id)
+            || row.get("source").and_then(Json::as_str).is_none_or(str::is_empty)
+            || !USE_ANIMS.contains(&row.get("use_anim").and_then(Json::as_str).unwrap_or(""))
+        {
+            return false;
+        }
+        dependent_ids.push(id);
+    }
+    if dependent_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return false;
+    }
+
+    let Some(enchantments) = asset
+        .get("crossbow_charge_enchantments")
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    if enchantments.is_empty() {
+        return false;
+    }
+    for row in enchantments {
+        if !namespaced_field(row, "enchantment")
+            || !namespaced_field(row, "effect")
+            || finite_number(row.get("base")).is_none()
+            || finite_number(row.get("per_level_above_first")).is_none()
+            || integer_number(row.get("max_level")).is_none_or(|level| level < 1.0)
+            || !namespaced_field(row, "operation")
+            || !namespaced_field(row, "value_type")
+        {
+            return false;
+        }
+    }
+
+    let Some(shapes) = asset
+        .get("firework")
+        .and_then(|firework| firework.get("shapes"))
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    if shapes.is_empty() {
+        return false;
+    }
+    let mut shape_ids: Vec<f64> = Vec::with_capacity(shapes.len());
+    let mut shape_names = std::collections::HashSet::new();
+    for row in shapes {
+        let Some(id) = finite_number(row.get("id")) else {
+            return false;
+        };
+        let Some(name) = row.get("name").and_then(Json::as_str) else {
+            return false;
+        };
+        if !shape_names.insert(name) {
+            return false;
+        }
+        match row.get("spawn").and_then(Json::as_str) {
+            Some("ball") => {
+                if finite_number(row.get("radius")).is_none_or(|radius| radius <= 0.0)
+                    || integer_number(row.get("steps")).is_none_or(|steps| steps < 1.0)
+                {
+                    return false;
+                }
+            }
+            Some("shape") => {
+                let coords_valid = row
+                    .get("coords")
+                    .and_then(Json::as_array)
+                    .is_some_and(|coords| {
+                        coords.len() >= 2
+                            && coords.iter().all(|point| {
+                                point
+                                    .as_array()
+                                    .is_some_and(|pair| pair.len() == 2)
+                            })
+                    });
+                if finite_number(row.get("scale")).is_none_or(|scale| scale <= 0.0)
+                    || !coords_valid
+                {
+                    return false;
+                }
+            }
+            Some("burst") => {}
+            _ => return false,
+        }
+        shape_ids.push(id);
+    }
+    if shape_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return false;
+    }
+
+    let Some(color_rows) = asset.get("item_color_providers").and_then(Json::as_array) else {
+        return false;
+    };
+    const ITEM_COLOR_KINDS: [&str; 9] = [
+        "dyed",
+        "wolf_armor",
+        "potion",
+        "map",
+        "firework",
+        "spawn_egg",
+        "block_tint",
+        "grass",
+        "foliage",
+    ];
+    const REQUIRED_ITEM_COLOR_KINDS: [&str; 6] = [
+        "dyed",
+        "potion",
+        "map",
+        "firework",
+        "spawn_egg",
+        "block_tint",
+    ];
+    let mut seen_kinds = std::collections::HashSet::new();
+    let mut provider_items = std::collections::HashSet::new();
+    for row in color_rows {
+        let Some(kind) = row.get("kind").and_then(Json::as_str) else {
+            return false;
+        };
+        if !ITEM_COLOR_KINDS.contains(&kind) {
+            return false;
+        }
+        seen_kinds.insert(kind);
+        match row.get("gate") {
+            None | Some(megu_core::json::JsonValue::Null) => {}
+            Some(value) => {
+                let gate = integer_number(Some(value));
+                if gate.is_none_or(|value| value != 0.0 && value != 1.0) {
+                    return false;
+                }
+            }
+        }
+        // `highlight` is the optional hovered-state colour and serializes as
+        // null for the providers that have none.
+        let highlight_ok = match row.get("highlight") {
+            None | Some(megu_core::json::JsonValue::Null) => true,
+            Some(value) => value.as_str().is_some_and(valid_hex_color),
+        };
+        if row
+            .get("default")
+            .and_then(Json::as_str)
+            .is_none_or(|color| !valid_hex_color(color))
+            || !highlight_ok
+        {
+            return false;
+        }
+        if row.get("source").and_then(Json::as_str).is_none_or(str::is_empty) {
+            return false;
+        }
+        let Some(items) = row.get("items").and_then(Json::as_array) else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return false;
+            };
+            if !valid_namespaced_name(name) || !provider_items.insert(name) {
+                return false;
+            }
+        }
+    }
+    if !REQUIRED_ITEM_COLOR_KINDS
+        .iter()
+        .all(|kind| seen_kinds.contains(kind))
+    {
+        return false;
+    }
+
+    // The resource-tier sections the client also reads: presence plus the
+    // container shape, since their rows are jar-member facts rather than
+    // registry tables.
+    let Some(atlases) = asset.get("atlas_sources") else {
+        return false;
+    };
+    let Some(atlas_entries) = atlases.as_object() else {
+        return false;
+    };
+    if atlas_entries.len() != 14
+        || atlas_entries.iter().any(|(_, atlas)| {
+            atlas
+                .get("sources")
+                .and_then(Json::as_array)
+                .is_none_or(|sources| sources.is_empty())
+        })
+    {
+        return false;
+    }
+    let Some(tint_models) = asset.get("block_tint_models") else {
+        return false;
+    };
+    let Some(tint_model_entries) = tint_models.as_object() else {
+        return false;
+    };
+    if tint_model_entries.len() != 23
+        || tint_model_entries.iter().any(|(_, model)| {
+            model
+                .get("models")
+                .and_then(Json::as_array)
+                .is_none_or(|models| models.is_empty())
+                || model
+                    .get("tintindexes")
+                    .and_then(Json::as_array)
+                    .is_none_or(|indexes| indexes.is_empty())
+        })
+    {
+        return false;
+    }
+    let Some(dyed) = asset.get("dyed_entity_textures") else {
+        return false;
+    };
+    let Some(dyed_entries) = dyed.as_object() else {
+        return false;
+    };
+    if dyed_entries.len() != 3
+        || dyed_entries.iter().any(|(_, family)| {
+            let Some(pattern) = family.get("pattern").and_then(Json::as_str) else {
+                return true;
+            };
+            let Some(dyes) = family
+                .get("by_dye")
+                .and_then(|table| table.as_object())
+            else {
+                return true;
+            };
+            // `by_dye` is keyed by the dye order names and each texture is the
+            // family's `{dye}` pattern with that dye substituted in.
+            pattern.is_empty()
+                || !pattern.contains("{dye}")
+                || dyes.len() != 16
+                || dyes.iter().any(|(dye, texture)| {
+                    let expected = pattern.replace("{dye}", dye);
+                    !dye_names.contains(&dye.as_str())
+                        || texture.as_str() != Some(expected.as_str())
+                })
+        })
+    {
+        return false;
+    }
+    asset.get("derivation").and_then(Json::as_object).is_some_and(|d| {
+        [
+            "dyes",
+            "mob_effects",
+            "dyed_entity_textures",
+            "redstone_wire_tint",
+            "block_tint_providers",
+            "item_use",
+            "crossbow_charge_enchantments",
+            "model_materials",
+            "firework",
+        ]
+        .iter()
+        .all(|section| d.iter().any(|(key, _)| key == section))
+    })
+}
+
+/// `assets/vanilla_world_facts_1211.json`: the pinned client/server-jar world
+/// facts both `client-app/src/visual_facts.rs` and the server's entity,
+/// spawner and variant readers consume — biome visuals, map decorations,
+/// entity types and renderer facts, mob variants, creative tabs, spawn
+/// placements and `finalizeSpawn` overrides.
+///
+/// Same provenance contract as the graphics artifact (client jar sha1 +
+/// pinned mappings sha256, extractor version 3). Counts mirror
+/// `tools/vanilla_world_facts.py`'s `EXPECTED` table and its `validate()`
+/// ordering invariants, so a truncated or reordered artifact fails closed.
+fn world_facts_asset_valid(path: &Path) -> bool {
+    let Some(asset) = runtime_json_asset(path, 500_000) else {
+        return false;
+    };
+    if !graphics_facts_header_valid(&asset, "tools/vanilla_world_facts.py", 3.0) {
+        return false;
+    }
+
+    let Some(biomes) = asset.get("biome_visuals") else {
+        return false;
+    };
+    let Some(biome_entries) = biomes.get("entries").and_then(|table| table.as_object()) else {
+        return false;
+    };
+    if biomes.get("count").and_then(json_u64) != Some(64)
+        || biome_entries.len() != 64
+    {
+        return false;
+    }
+    for (identifier, entry) in biome_entries {
+        if !identifier.starts_with("minecraft:") {
+            return false;
+        }
+        for field in [
+            "sky_color",
+            "fog_color",
+            "water_color",
+            "water_fog_color",
+        ] {
+            if integer_number(entry.get(field)).is_none() {
+                return false;
+            }
+        }
+        for field in ["grass_color_override", "foliage_color_override"] {
+            match entry.get(field) {
+                None | Some(megu_core::json::JsonValue::Null) => {}
+                Some(value) if integer_number(Some(value)).is_some() => {}
+                Some(_) => return false,
+            }
+        }
+        if entry
+            .get("grass_color_modifier")
+            .and_then(Json::as_str)
+            .is_none()
+        {
+            return false;
+        }
+        for field in ["temperature", "downfall"] {
+            if finite_number(entry.get(field)).is_none() {
+                return false;
+            }
+        }
+        if entry.get("has_precipitation").and_then(Json::as_bool).is_none() {
+            return false;
+        }
+    }
+
+    let Some(decorations) = asset.get("map_decorations").and_then(Json::as_array) else {
+        return false;
+    };
+    if decorations.len() != 35 {
+        return false;
+    }
+    let mut decoration_ids = std::collections::HashSet::new();
+    for row in decorations {
+        let Some(id) = row.get("id").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(id)
+            || !decoration_ids.insert(id)
+            || row.get("constant").and_then(Json::as_str).is_none_or(str::is_empty)
+            || row
+                .get("sprite")
+                .and_then(Json::as_str)
+                .is_none_or(|sprite| sprite.is_empty() || sprite.contains('/'))
+            || integer_number(row.get("map_color")).is_none()
+            || row.get("show_on_item_frame").and_then(Json::as_bool).is_none()
+            || row.get("track_count").and_then(Json::as_bool).is_none()
+            || row.get("exploration_map_element").and_then(Json::as_bool).is_none()
+        {
+            return false;
+        }
+    }
+
+    let Some(entities) = asset.get("entity_types").and_then(Json::as_array) else {
+        return false;
+    };
+    if entities.len() != 130 {
+        return false;
+    }
+    const REMOVAL_POLICIES: [&str; 3] = ["always", "never", "conditional"];
+    const PICK_UP_LOOT_POLICIES: [&str; 4] = ["always", "spawn_roll", "self_copy", "never"];
+    let mut entity_ids: Vec<&str> = Vec::with_capacity(entities.len());
+    let mut behaviour_counts = [0usize; 5];
+    for row in entities {
+        let Some(id) = row.get("id").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(id) || entity_ids.contains(&id) {
+            return false;
+        }
+        for field in ["width", "height"] {
+            if finite_number(row.get(field)).is_none_or(|value| value < 0.0) {
+                return false;
+            }
+        }
+        if row.get("category").and_then(Json::as_str).is_none_or(str::is_empty)
+            || row.get("fire_immune").and_then(Json::as_bool).is_none()
+            || integer_number(row.get("client_tracking_range"))
+                .is_none_or(|range| range < 0.0)
+            || integer_number(row.get("update_interval")).is_none_or(|ticks| ticks <= 0.0)
+            || [
+                "is_monster_subclass",
+                "implements_enemy",
+                "persists_from_bucket",
+                "can_pick_up_loot",
+            ]
+            .iter()
+            .any(|field| row.get(field).and_then(Json::as_bool).is_none())
+            || row.get("entity_class").and_then(Json::as_str).is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        match row.get("should_despawn_in_peaceful") {
+            None | Some(megu_core::json::JsonValue::Null) => {}
+            Some(value) if value.as_bool().is_some() => {}
+            Some(_) => return false,
+        }
+        let removal = row.get("remove_when_far_away").and_then(Json::as_str);
+        if removal.is_some_and(|policy| !REMOVAL_POLICIES.contains(&policy)) {
+            return false;
+        }
+        let pickup_site = row.get("can_pick_up_loot_site").and_then(Json::as_str);
+        if pickup_site.is_none_or(|site| !PICK_UP_LOOT_POLICIES.contains(&site)) {
+            return false;
+        }
+        let can_pick_up = row.get("can_pick_up_loot").and_then(Json::as_bool) == Some(true);
+        if can_pick_up != matches!(pickup_site, Some("always" | "spawn_roll")) {
+            return false;
+        }
+        match row.get("max_health") {
+            None | Some(megu_core::json::JsonValue::Null) => {
+                if removal.is_some() {
+                    return false;
+                }
+            }
+            Some(value) if finite_number(Some(value)).is_some_and(|health| health > 0.0) => {}
+            Some(_) => return false,
+        }
+        if row.get("persists_from_bucket").and_then(Json::as_bool) == Some(true)
+            && row
+                .get("requires_custom_persistence")
+                .and_then(Json::as_array)
+                .is_none()
+        {
+            return false;
+        }
+        entity_ids.push(id);
+        if row.get("should_despawn_in_peaceful").and_then(Json::as_bool) == Some(true) {
+            behaviour_counts[0] += 1;
+        }
+        if removal == Some("never") {
+            behaviour_counts[1] += 1;
+        }
+        if removal == Some("conditional") {
+            behaviour_counts[2] += 1;
+        }
+        if can_pick_up {
+            behaviour_counts[3] += 1;
+        }
+        if row.get("persists_from_bucket").and_then(Json::as_bool) == Some(true) {
+            behaviour_counts[4] += 1;
+        }
+    }
+    // The class-hierarchy histogram the extractor pins: a moved hierarchy
+    // changes these counts before any single row looks wrong.
+    if behaviour_counts != [33, 32, 18, 16, 6] {
+        return false;
+    }
+
+    let Some(variants) = asset.get("mob_variants") else {
+        return false;
+    };
+    let Some(variant_entries) = variants.as_object() else {
+        return false;
+    };
+    const VARIANT_COUNTS: [(&str, u64); 9] = [
+        ("wolf", 9),
+        ("cat", 11),
+        ("frog", 3),
+        ("parrot", 5),
+        ("fox", 2),
+        ("rabbit", 7),
+        ("axolotl", 5),
+        ("horse", 7),
+        ("boat", 9),
+    ];
+    if variant_entries.len() != VARIANT_COUNTS.len() {
+        return false;
+    }
+    for (family, expected) in VARIANT_COUNTS {
+        let Some(table) = variants.get(family) else {
+            return false;
+        };
+        let Some(rows) = table.get("entries").and_then(Json::as_array) else {
+            return false;
+        };
+        if table.get("count").and_then(json_u64) != Some(expected)
+            || rows.len() as u64 != expected
+            || table.get("class").and_then(Json::as_str).is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        let mut variant_ids = std::collections::HashSet::new();
+        let mut ordinals = Vec::new();
+        for row in rows {
+            let Some(id) = row.get("id").and_then(Json::as_str) else {
+                return false;
+            };
+            if !valid_namespaced_name(id) || !variant_ids.insert(id) {
+                return false;
+            }
+            if let Some(ordinal) = integer_number(row.get("ordinal")) {
+                ordinals.push(ordinal as u64);
+            }
+        }
+        if !ordinals.is_empty() && ordinals != (0..ordinals.len() as u64).collect::<Vec<_>>() {
+            return false;
+        }
+    }
+
+    for section in ["entity_shadow_radii", "entity_default_textures"] {
+        let Some(rows) = asset.get(section).and_then(Json::as_array) else {
+            return false;
+        };
+        if rows.len() != 130 || rows.iter().zip(entity_ids.iter()).any(|(row, id)| {
+            row.get("id").and_then(Json::as_str) != Some(*id)
+        }) {
+            return false;
+        }
+        for row in rows {
+            if row
+                .get("renderer")
+                .and_then(Json::as_str)
+                .is_none_or(|class| !class.starts_with("net.minecraft."))
+            {
+                return false;
+            }
+        }
+        if section == "entity_shadow_radii" {
+            for row in rows {
+                if finite_number(row.get("radius")).is_none_or(|radius| radius < 0.0)
+                    || row.get("origin").and_then(Json::as_str).is_none_or(str::is_empty)
+                {
+                    return false;
+                }
+            }
+        } else {
+            for row in rows {
+                let source = row.get("source").and_then(Json::as_str);
+                let texture = row.get("texture");
+                let is_null = matches!(texture, None | Some(megu_core::json::JsonValue::Null));
+                // `constant` is the one answer the method returns; `choice`
+                // selects between candidate paths and `state` has no constant
+                // at all — both report `texture: null`.
+                match source {
+                    Some("constant") if !is_null => {}
+                    Some("choice") if is_null => {
+                        let candidates = row
+                            .get("candidates")
+                            .and_then(Json::as_array)
+                            .is_some_and(|list| list.len() >= 2);
+                        if !candidates {
+                            return false;
+                        }
+                    }
+                    Some("state") if is_null => {
+                        if row.get("candidates").and_then(Json::as_array).is_some_and(|list| {
+                            !list.is_empty()
+                        }) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                let candidates = row.get("candidates").and_then(Json::as_array);
+                for value in std::iter::once(texture).chain(
+                    candidates
+                        .into_iter()
+                        .flat_map(|list| list.iter().map(Some)),
+                ) {
+                    if let Some(text) = value.and_then(Json::as_str) {
+                        if text.is_empty()
+                            || !text
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '/')
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(tabs) = asset.get("creative_tabs") else {
+        return false;
+    };
+    let Some(tab_rows) = tabs.get("tabs").and_then(Json::as_array) else {
+        return false;
+    };
+    if tabs.get("count").and_then(json_u64) != Some(14) || tab_rows.len() != 14 {
+        return false;
+    }
+    let mut tab_ids = std::collections::HashSet::new();
+    for tab in tab_rows {
+        let Some(id) = tab.get("id").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(id) || !tab_ids.insert(id) {
+            return false;
+        }
+        let Some(items) = tab.get("items").and_then(Json::as_array) else {
+            return false;
+        };
+        let count = integer_number(tab.get("count"));
+        if count.is_none_or(|value| value != items.len() as f64)
+            || items.iter().any(|item| {
+                item.as_str()
+                    .is_none_or(|name| !valid_namespaced_name(name))
+            })
+            || tab.get("title").and_then(Json::as_str).is_none_or(|title| {
+                !title.starts_with("itemGroup.")
+            })
+            || integer_number(tab.get("column")).is_none_or(|column| column < 0.0)
+        {
+            return false;
+        }
+        let Some(generators) = tab.get("generators").and_then(Json::as_array) else {
+            return false;
+        };
+        let mut positions = Vec::with_capacity(generators.len());
+        for marker in generators {
+            let position = integer_number(marker.get("after"));
+            if marker
+                .get("generator")
+                .and_then(Json::as_str)
+                .is_none_or(str::is_empty)
+                || position.is_none_or(|value| value < 0.0 || value > items.len() as f64)
+            {
+                return false;
+            }
+            positions.push(position.unwrap() as u64);
+        }
+        if positions.windows(2).any(|pair| pair[0] > pair[1]) {
+            return false;
+        }
+    }
+
+    let Some(placements) = asset.get("spawn_placements") else {
+        return false;
+    };
+    let Some(placement_rows) = placements.get("rows").and_then(Json::as_array) else {
+        return false;
+    };
+    if placements.get("count").and_then(json_u64) != Some(74) || placement_rows.len() != 74 {
+        return false;
+    }
+    let mut placed_entities = std::collections::HashSet::new();
+    for row in placement_rows {
+        let Some(entity) = row.get("entity").and_then(Json::as_str) else {
+            return false;
+        };
+        if !valid_namespaced_name(entity) || !placed_entities.insert(entity) {
+            return false;
+        }
+        for field in [
+            "entity",
+            "placement_type",
+            "heightmap",
+            "predicate_owner",
+            "predicate_method",
+        ] {
+            if row.get(field).and_then(Json::as_str).is_none_or(str::is_empty) {
+                return false;
+            }
+        }
+        for field in ["placement_type", "heightmap"] {
+            let value = row.get(field).and_then(Json::as_str).unwrap_or("");
+            if value.is_empty()
+                || !value
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                || !value.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        if row
+            .get("predicate_owner")
+            .and_then(Json::as_str)
+            .is_none_or(|owner| !owner.starts_with("net.minecraft."))
+        {
+            return false;
+        }
+    }
+
+    let Some(finalise) = asset.get("finalize_spawn") else {
+        return false;
+    };
+    let Some(overrides) = finalise.get("overrides").and_then(Json::as_array) else {
+        return false;
+    };
+    if overrides.len() != 46
+        || finalise.get("override_count").and_then(json_u64) != Some(46)
+        || overrides.iter().any(|row| {
+            row.get("class")
+                .and_then(Json::as_str)
+                .is_none_or(|class| !class.starts_with("net.minecraft."))
+                || row.get("calls_super").and_then(Json::as_bool).is_none()
+        })
+    {
+        return false;
+    }
+    let Some(mobs) = finalise.get("mobs").and_then(|table| table.as_object()) else {
+        return false;
+    };
+    const BABY_RULES: [&str; 4] = ["group_data", "size_threshold", "flat_roll", "own_roll"];
+    for (entity, row) in mobs {
+        if !entity.starts_with("minecraft:") {
+            return false;
+        }
+        let Some(chain) = row.get("finalize_chain").and_then(Json::as_array) else {
+            return false;
+        };
+        let chain_valid = !chain.is_empty()
+            && chain.first().is_some_and(|step| {
+                step.get("class").and_then(Json::as_str)
+                    == row.get("declaring_class").and_then(Json::as_str)
+            })
+            && chain.iter().all(|step| {
+                step.get("class")
+                    .and_then(Json::as_str)
+                    .is_some_and(|class| class.starts_with("net.minecraft."))
+                    && BABY_RULES.contains(&step.get("baby_rule").and_then(Json::as_str).unwrap_or(""))
+            });
+        if !chain_valid {
+            return false;
+        }
+        if !BABY_RULES.contains(&row.get("baby_rule").and_then(Json::as_str).unwrap_or("")) {
+            return false;
+        }
+    }
+    let Some(variants) = finalise.get("tropical_fish_common_variants").and_then(Json::as_array)
+    else {
+        return false;
+    };
+    variants.len() == 22
+        && asset.get("obf").and_then(|table| table.as_object()).is_some()
+        && asset.get("derivation").and_then(Json::as_object).is_some()
+}
+
 fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -2072,6 +3135,8 @@ fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
         "assets/block_behaviour_facts_1211.json" => behaviour_facts_asset_valid(path),
         "assets/block_entity_facts_1211.json" => block_entity_facts_asset_valid(path),
         "assets/villager_type_facts_1211.json" => villager_type_facts_asset_valid(path),
+        "assets/vanilla_graphics_facts_1211.json" => graphics_facts_asset_valid(path),
+        "assets/vanilla_world_facts_1211.json" => world_facts_asset_valid(path),
         _ => binary_runtime_asset_valid(path, rel),
     }
 }
@@ -2271,6 +3336,564 @@ fn acquire_blocks_json(cli: &Cli, runtime_cache: &Path) -> io::Result<PathBuf> {
     }
     std::fs::rename(&part, &cache)?;
     Ok(cache)
+}
+
+// --- client graphics/world facts (best-effort) ------------------------------
+//
+// `assets/vanilla_graphics_facts_1211.json` and
+// `assets/vanilla_world_facts_1211.json` are client-required runtime data:
+// `client-app/src/visual_facts.rs` loads both and the server's entity,
+// spawner and variant readers consume the world table. Unlike
+// RUNTIME_REQUIRED they are generated best-effort — a missing pinned client
+// jar, mappings file or JDK warns and skips rather than failing an install
+// whose server payload is otherwise complete, and the installed files are
+// only moved into place after passing the same strict validators
+// `runtime_path_present` applies to every other `assets/*.json`.
+
+fn verified_vanilla_client_jar(path: &Path) -> io::Result<PathBuf> {
+    let digest = sha1_file(path)?;
+    if digest != VANILLA_CLIENT_JAR_SHA1 {
+        return Err(invalid_runtime(format!(
+            "{} is not the pinned official 1.21.1 client jar (sha1 {}, expected {})",
+            path.display(),
+            digest,
+            VANILLA_CLIENT_JAR_SHA1
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Jar locations probed under each "minecraft-style" game dir — the same
+/// coverage `client-app/src/integrated.rs::local_vanilla_jar_candidates`
+/// uses, plus the `versions/megu-1.21.1/` profile jar the launcher stages
+/// (byte-identical to the vanilla client) and the root-level legacy name.
+const CLIENT_VERSION_JAR: &str = "versions/1.21.1/1.21.1.jar";
+const CLIENT_MEGU_JAR: &str = "versions/megu-1.21.1/megu-1.21.1.jar";
+const CLIENT_PRISM_JAR: &str =
+    "libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar";
+const CLIENT_MODRINTH_JAR: &str = "ModrinthApp/meta/versions/1.21.1/1.21.1.jar";
+const CLIENT_CACHE_JAR: &str = "megu/versions/1.21.1/1.21.1.jar";
+
+/// Pure, testable candidate list mirroring the client-side discovery:
+/// `minecraft_dirs` are game dirs (install roots, `~/.minecraft`, Flatpak)
+/// probed for `versions/...` jars; `prism_instances_dirs` are Prism
+/// `instances/` dirs whose parent holds `libraries/` and whose grandparent
+/// holds `ModrinthApp/meta/`. OS-standard dirs are appended inside so tests
+/// only inject the environment, never the filesystem.
+fn client_jar_candidates_for_os(
+    os: installer::OsKind,
+    home: &Path,
+    appdata: Option<&Path>,
+    localappdata: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    xdg_cache_home: Option<&Path>,
+    minecraft_dirs: &[PathBuf],
+    prism_instances_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut jars = Vec::new();
+    let mut minecraft_dirs: Vec<PathBuf> = minecraft_dirs.to_vec();
+    minecraft_dirs.push(installer::detect_minecraft_dir_for_os(os, home, appdata));
+    if os == installer::OsKind::Linux {
+        minecraft_dirs.push(home.join(installer::FLATPAK_MINECRAFT_DIR));
+    }
+    for dir in &minecraft_dirs {
+        jars.push(dir.join(CLIENT_VERSION_JAR));
+        jars.push(dir.join(CLIENT_MEGU_JAR));
+        jars.push(dir.join("1.21.1.jar"));
+    }
+
+    let mut instances_dirs = prism_instances_dirs.to_vec();
+    instances_dirs.push(installer::detect_prism_instances_dir_for_os(
+        os,
+        home,
+        appdata,
+        xdg_data_home,
+    ));
+    if os == installer::OsKind::Linux {
+        instances_dirs.push(
+            home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"),
+        );
+    }
+    for instances in &instances_dirs {
+        if let Some(prism) = instances.parent() {
+            jars.push(prism.join(CLIENT_PRISM_JAR));
+        }
+        if let Some(data) = instances.parent().and_then(Path::parent) {
+            jars.push(data.join(CLIENT_MODRINTH_JAR));
+        }
+    }
+
+    let cache = match os {
+        installer::OsKind::Windows => localappdata
+            .map(Path::to_path_buf)
+            .or_else(|| Some(home.join("AppData").join("Local"))),
+        installer::OsKind::MacOs => Some(home.join("Library").join("Caches")),
+        installer::OsKind::Linux => xdg_cache_home
+            .map(Path::to_path_buf)
+            .or_else(|| Some(home.join(".cache"))),
+    };
+    if let Some(cache) = cache {
+        jars.push(cache.join(CLIENT_CACHE_JAR));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    jars.retain(|path| seen.insert(path.clone()));
+    jars
+}
+
+fn client_jar_candidates(
+    minecraft_dirs: &[PathBuf],
+    prism_instances_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let env_path = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let Some(home) = installer::home_dir() else {
+        return minecraft_dirs
+            .iter()
+            .flat_map(|dir| {
+                [
+                    dir.join(CLIENT_VERSION_JAR),
+                    dir.join(CLIENT_MEGU_JAR),
+                    dir.join("1.21.1.jar"),
+                ]
+            })
+            .collect();
+    };
+    client_jar_candidates_for_os(
+        installer::host_os_kind(),
+        &home,
+        env_path("APPDATA").as_deref(),
+        env_path("LOCALAPPDATA").as_deref(),
+        env_path("XDG_DATA_HOME").as_deref(),
+        env_path("XDG_CACHE_HOME").as_deref(),
+        minecraft_dirs,
+        prism_instances_dirs,
+    )
+}
+
+/// Locate the pinned official 1.21.1 client jar for the facts extractors.
+/// Every source is sha1-verified, so a wrong jar is skipped with a warning
+/// rather than failing the install. Returns `None` (after warning) when no
+/// source produces the pinned jar and downloading was not opted into.
+fn acquire_vanilla_client_jar(
+    cli: &Cli,
+    runtime_cache: &Path,
+    minecraft_dirs: &[PathBuf],
+    prism_instances_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    for explicit in [
+        cli.vanilla_client_jar.clone(),
+        std::env::var_os("MEGU_VANILLA_CLIENT_JAR").map(PathBuf::from),
+        std::env::var_os("MEGU_VANILLA_JAR").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match verified_vanilla_client_jar(&explicit) {
+            Ok(jar) => return Some(jar),
+            Err(err) => eprintln!("megu-installer: warning: {err}; trying other client-jar sources"),
+        }
+    }
+
+    let cache_jar = runtime_cache.join("client-1.21.1.jar");
+    if cache_jar.is_file() {
+        match verified_vanilla_client_jar(&cache_jar) {
+            Ok(jar) => return Some(jar),
+            Err(err) => {
+                eprintln!("megu-installer: warning: {err}; falling through to rediscovery")
+            }
+        }
+    }
+    for candidate in client_jar_candidates(minecraft_dirs, prism_instances_dirs) {
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Ok(jar) = verified_vanilla_client_jar(&candidate) {
+            return Some(jar);
+        }
+    }
+
+    if cli.download_vanilla_server {
+        match ensure_real_directory(runtime_cache)
+            .and_then(|_| download_verified_client_jar(runtime_cache))
+        {
+            Ok(Some(jar)) => return Some(jar),
+            Ok(None) => {}
+            Err(err) => eprintln!("megu-installer: warning: client jar download failed: {err}"),
+        }
+    }
+    eprintln!(
+        "megu-installer: warning: no pinned vanilla 1.21.1 client jar found; client graphics/world facts will be missing and the client will use its observable fallbacks{}",
+        if cli.download_vanilla_server {
+            ""
+        } else {
+            " (rerun with --download-vanilla-server, --vanilla-client-jar <path>, or MEGU_VANILLA_CLIENT_JAR to provide it)"
+        }
+    );
+    None
+}
+
+fn download_verified_client_jar(runtime_cache: &Path) -> io::Result<Option<PathBuf>> {
+    let cache_jar = runtime_cache.join("client-1.21.1.jar");
+    let part = runtime_cache.join(format!("client-1.21.1.jar.part-{}", std::process::id()));
+    if download_release_file(VANILLA_CLIENT_JAR_URL, &part).is_none() {
+        let _ = std::fs::remove_file(&part);
+        eprintln!("megu-installer: warning: failed to download the official Mojang 1.21.1 client jar");
+        return Ok(None);
+    }
+    match verified_vanilla_client_jar(&part) {
+        Ok(_) => {
+            if cache_jar.exists() {
+                let _ = std::fs::remove_file(&part);
+                eprintln!(
+                    "megu-installer: warning: refusing to replace existing cached client jar {}",
+                    cache_jar.display()
+                );
+                return Ok(None);
+            }
+            match std::fs::rename(&part, &cache_jar) {
+                Ok(()) => Ok(Some(cache_jar)),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&part);
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&part);
+            eprintln!("megu-installer: warning: {err}");
+            Ok(None)
+        }
+    }
+}
+
+/// Locate the pinned official client mappings the extractors' bytecode tier
+/// resolves obfuscated names through. Every candidate is sha256-verified; the
+/// extractor records only the digest, never the file.
+fn acquire_vanilla_client_mappings(cli: &Cli, runtime_cache: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![runtime_cache.join("client-mappings-1.21.1.txt")];
+    if let Some(path) = std::env::var_os("MEGU_VANILLA_MAPPINGS").map(PathBuf::from) {
+        candidates.push(path);
+    }
+    if let Some(home) = installer::home_dir() {
+        candidates.push(home.join(".cache/megu-audit/client-1.21.1.txt"));
+    }
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        match sha256_file(&path) {
+            Ok(digest) if digest == VANILLA_CLIENT_MAPPINGS_SHA256 => return Some(path),
+            Ok(digest) => eprintln!(
+                "megu-installer: warning: {} has sha256 {}, expected the pinned client mappings {}",
+                path.display(),
+                digest,
+                VANILLA_CLIENT_MAPPINGS_SHA256
+            ),
+            Err(err) => {
+                eprintln!("megu-installer: warning: cannot hash {}: {err}", path.display())
+            }
+        }
+    }
+    if cli.download_vanilla_server {
+        let cache = runtime_cache.join("client-mappings-1.21.1.txt");
+        let part = runtime_cache.join(format!(
+            "client-mappings-1.21.1.txt.part-{}",
+            std::process::id()
+        ));
+        if ensure_real_directory(runtime_cache).is_ok()
+            && download_release_file(VANILLA_CLIENT_MAPPINGS_URL, &part).is_some()
+        {
+            match sha256_file(&part) {
+                Ok(digest) if digest == VANILLA_CLIENT_MAPPINGS_SHA256 => {
+                    if cache.exists() {
+                        let _ = std::fs::remove_file(&part);
+                    } else if std::fs::rename(&part, &cache).is_ok() {
+                        return Some(cache);
+                    }
+                }
+                Ok(digest) => {
+                    let _ = std::fs::remove_file(&part);
+                    eprintln!(
+                        "megu-installer: warning: downloaded client mappings sha256 {}, expected {}",
+                        digest, VANILLA_CLIENT_MAPPINGS_SHA256
+                    );
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&part);
+                    eprintln!("megu-installer: warning: cannot hash downloaded client mappings: {err}");
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&part);
+            eprintln!("megu-installer: warning: failed to download the pinned client mappings");
+        }
+    }
+    eprintln!(
+        "megu-installer: warning: no pinned client mappings found; client graphics/world facts will be missing{}",
+        if cli.download_vanilla_server {
+            ""
+        } else {
+            " (rerun with --download-vanilla-server or MEGU_VANILLA_MAPPINGS to provide them)"
+        }
+    );
+    None
+}
+
+/// The extractors' `--write` path always runs the bytecode tier, which shells
+/// out to `javap`; without a JDK both runs are guaranteed to fail, so probe
+/// once and say so plainly instead of surfacing two extractor errors.
+fn javap_available() -> bool {
+    match std::process::Command::new("javap").output() {
+        Ok(_) => true,
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// Write the two facts extractors into `dir`. They must live in a `tools/`
+/// subdirectory of the stage root: each resolves `ROOT` as its parent's
+/// parent and reads `assets/blocks_1211.json` / `datapacks/vanilla` beside it.
+fn write_client_facts_tools(dir: &Path) -> io::Result<()> {
+    ensure_real_directory(dir)?;
+    for (name, source) in [
+        ("vanilla_graphics_facts.py", VANILLA_GRAPHICS_FACTS_PY),
+        ("vanilla_world_facts.py", VANILLA_WORLD_FACTS_PY),
+    ] {
+        let path = dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(invalid_runtime(format!(
+                    "{} has an unsafe or incompatible file type",
+                    path.display()
+                )));
+            }
+        }
+        let current = std::fs::read(&path).unwrap_or_default();
+        if current != source.as_bytes() {
+            std::fs::write(&path, source)?;
+        }
+    }
+    Ok(())
+}
+
+/// Run both pinned extractors against `stage` (`--write` lands the artifacts
+/// in `stage/assets/`). `pack` is the vanilla datapack the world extractor
+/// cross-checks biomes against — the freshly generated `stage/datapacks/
+/// vanilla` during full generation, the installed `root/datapacks/vanilla`
+/// on the facts-only path. Every failure warns and continues.
+fn generate_client_facts_in_stage(
+    cli: &Cli,
+    runtime_cache: &Path,
+    stage: &Path,
+    minecraft_dirs: &[PathBuf],
+    prism_instances_dirs: &[PathBuf],
+    pack: &Path,
+) -> io::Result<()> {
+    if !javap_available() {
+        // `--write` always runs the bytecode tier, which shells out to
+        // `javap`; without a JDK both extractor runs are guaranteed to fail,
+        // so skip them (and the jar/mappings acquisition) entirely.
+        eprintln!(
+            "megu-installer: warning: javap was not found; the extractors' bytecode tier cannot run, so client graphics/world facts cannot be generated — install a JDK to produce them"
+        );
+        return Ok(());
+    }
+    let Some(jar) =
+        acquire_vanilla_client_jar(cli, runtime_cache, minecraft_dirs, prism_instances_dirs)
+    else {
+        return Ok(());
+    };
+    let Some(mappings) = acquire_vanilla_client_mappings(cli, runtime_cache) else {
+        return Ok(());
+    };
+    write_client_facts_tools(&stage.join("tools"))?;
+    let jar_arg = jar.to_string_lossy().into_owned();
+    let mappings_arg = mappings.to_string_lossy().into_owned();
+    let pack_arg = pack.to_string_lossy().into_owned();
+    let tools = stage.join("tools");
+    let graphics = tools.join("vanilla_graphics_facts.py");
+    let graphics_args = [
+        "--write".to_owned(),
+        "--jar".to_owned(),
+        jar_arg.clone(),
+        "--mappings".to_owned(),
+        mappings_arg.clone(),
+    ];
+    let graphics_arg_refs = graphics_args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Err(err) = run_python_script(&graphics, &graphics_arg_refs) {
+        eprintln!("megu-installer: warning: vanilla graphics facts generation failed: {err}");
+    }
+    let world = tools.join("vanilla_world_facts.py");
+    let world_args = [
+        "--write".to_owned(),
+        "--jar".to_owned(),
+        jar_arg,
+        "--mappings".to_owned(),
+        mappings_arg,
+        "--pack".to_owned(),
+        pack_arg,
+    ];
+    let world_arg_refs = world_args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Err(err) = run_python_script(&world, &world_arg_refs) {
+        eprintln!("megu-installer: warning: vanilla world facts generation failed: {err}");
+    }
+    Ok(())
+}
+
+/// Move whichever facts artifacts the stage produced and that pass the strict
+/// validators into `root/assets/`. Best-effort: absent or invalid outputs are
+/// skipped with a warning, never an error — the client degrades observably.
+fn install_client_facts_artifacts(stage: &Path, root: &Path) {
+    for rel in CLIENT_FACTS_ARTIFACTS {
+        let from = stage.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&from) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            eprintln!(
+                "megu-installer: warning: generated {rel} has an unsafe file type; skipping install"
+            );
+            continue;
+        }
+        if !runtime_asset_file_valid(&from, rel) {
+            eprintln!(
+                "megu-installer: warning: generated {rel} failed validation; skipping install (the client will use its observable fallbacks)"
+            );
+            continue;
+        }
+        let to = root.join(rel);
+        if std::fs::symlink_metadata(&to).is_ok() {
+            // A present-but-invalid file is why regeneration ran; the
+            // no-replace contract still applies, so say so instead of
+            // silently leaving the corrupt artifact in place.
+            if !runtime_asset_file_valid(&to, rel) {
+                eprintln!(
+                    "megu-installer: warning: existing {rel} failed validation and will not be overwritten; remove it to regenerate"
+                );
+            }
+            continue;
+        }
+        let result = (|| -> io::Result<()> {
+            validate_existing_components_below_root(root, rel)?;
+            if let Some(parent) = to.parent() {
+                let parent_rel = parent.strip_prefix(root).map_err(|_| {
+                    invalid_runtime(format!(
+                        "runtime-data parent {} escapes {}",
+                        parent.display(),
+                        root.display()
+                    ))
+                })?;
+                ensure_real_directory_below_root(root, parent_rel)?;
+            }
+            validate_existing_components_below_root(root, rel)?;
+            move_file_no_replace(&from, &to)
+        })();
+        if let Err(err) = result {
+            eprintln!("megu-installer: warning: could not install {rel}: {err}");
+        }
+    }
+}
+
+fn missing_client_facts(root: &Path) -> Vec<&'static str> {
+    CLIENT_FACTS_ARTIFACTS
+        .iter()
+        .copied()
+        .filter(|rel| !runtime_path_present(root, rel))
+        .collect()
+}
+
+/// Game dirs and Prism `instances/` dirs the client-jar discovery probes:
+/// the install root itself (a client game dir or a Prism instance's
+/// `.minecraft`) plus the Prism instances dir when the command knows it.
+fn client_facts_probe_dirs(cli: &Cli, root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let minecraft_dirs = vec![root.to_path_buf()];
+    let mut prism_instances_dirs: Vec<PathBuf> = cli.instances_dir.iter().cloned().collect();
+    if cli.command == Command::Prism {
+        // runtime_root is `<instances>/<name>/.minecraft`.
+        if let Some(instances) = root.parent().and_then(Path::parent) {
+            prism_instances_dirs.push(instances.to_path_buf());
+        }
+    }
+    (minecraft_dirs, prism_instances_dirs)
+}
+
+/// Stage the inputs the facts extractors resolve relative to their own
+/// location: `tools/` for the scripts and `assets/blocks_1211.json` for the
+/// graphics registry cross-check. `datapacks/vanilla` is passed to the world
+/// extractor explicitly instead of being copied.
+fn prepare_client_facts_stage(stage: &Path, root: &Path) -> io::Result<()> {
+    ensure_real_directory(&stage.join("tools"))?;
+    ensure_real_directory(&stage.join("assets"))?;
+    let blocks = root.join("assets/blocks_1211.json");
+    if blocks.is_file() {
+        std::fs::copy(&blocks, stage.join("assets/blocks_1211.json"))?;
+    } else {
+        eprintln!(
+            "megu-installer: warning: {} is missing; graphics facts generation will fail its registry cross-check",
+            blocks.display()
+        );
+    }
+    Ok(())
+}
+
+/// Facts-only regeneration for an install whose RUNTIME_REQUIRED payload is
+/// already complete: stage a minimal `tools/` + `assets/` layout, run the
+/// extractors and move whatever validates into `root/assets/`. Fully
+/// best-effort — every failure warns and returns.
+fn ensure_client_facts(cli: &Cli, root: &Path) {
+    let missing = missing_client_facts(root);
+    if missing.is_empty() {
+        return;
+    }
+    if cli.no_runtime_data {
+        eprintln!(
+            "megu-installer: note: client facts artifacts missing ({}) — skipped because --no-runtime-data was explicit",
+            missing.join(", ")
+        );
+        return;
+    }
+    eprintln!(
+        "megu-installer: note: client facts artifacts missing ({}) — attempting best-effort generation",
+        missing.join(", ")
+    );
+    let runtime_cache = root.join("megu-runtime");
+    if let Err(err) = ensure_real_directory(&runtime_cache) {
+        eprintln!("megu-installer: warning: cannot prepare {}: {err}", runtime_cache.display());
+        return;
+    }
+    let stage = runtime_cache.join(format!("facts-stage-{}", std::process::id()));
+    if stage.exists() || std::fs::symlink_metadata(&stage).is_ok() {
+        eprintln!(
+            "megu-installer: warning: refusing to reuse existing facts staging directory {}",
+            stage.display()
+        );
+        return;
+    }
+    if let Err(err) = std::fs::create_dir_all(&stage) {
+        eprintln!("megu-installer: warning: cannot create facts staging dir: {err}");
+        return;
+    }
+
+    let (minecraft_dirs, prism_instances_dirs) = client_facts_probe_dirs(cli, root);
+    let pack = root.join("datapacks/vanilla");
+    let result = prepare_client_facts_stage(&stage, root).and_then(|()| {
+        generate_client_facts_in_stage(
+            cli,
+            &runtime_cache,
+            &stage,
+            &minecraft_dirs,
+            &prism_instances_dirs,
+            &pack,
+        )
+    });
+    install_client_facts_artifacts(&stage, root);
+    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(err) = result {
+        eprintln!("megu-installer: warning: client facts generation failed: {err}");
+    }
 }
 
 fn write_embedded_python_tools(dir: &Path) -> io::Result<PathBuf> {
@@ -2755,6 +4378,25 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
         )));
     }
     move_runtime_output(&stage, root)?;
+    // Client graphics/world facts are best-effort: move_runtime_output has
+    // already relocated blocks_1211.json and datapacks/vanilla, so restage
+    // the extractor inputs and let the world extractor cross-check biomes
+    // against the freshly installed pack.
+    let (minecraft_dirs, prism_instances_dirs) = client_facts_probe_dirs(cli, root);
+    let facts_result = prepare_client_facts_stage(&stage, root).and_then(|()| {
+        generate_client_facts_in_stage(
+            cli,
+            &runtime_cache,
+            &stage,
+            &minecraft_dirs,
+            &prism_instances_dirs,
+            &root.join("datapacks/vanilla"),
+        )
+    });
+    if let Err(err) = facts_result {
+        eprintln!("megu-installer: warning: client facts generation failed: {err}");
+    }
+    install_client_facts_artifacts(&stage, root);
     // The stage is installer-owned scratch space. Keep it on failure for
     // diagnostics, but do not leave duplicate reports/test vectors behind after
     // the validated outputs have been moved into the runtime root.
@@ -2765,6 +4407,7 @@ fn generate_runtime_data(cli: &Cli, root: &Path) -> io::Result<()> {
 fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
     let missing = missing_runtime_data(root);
     if missing.is_empty() {
+        ensure_client_facts(cli, root);
         return Ok(false);
     }
     if cli.no_runtime_data {
@@ -2772,6 +4415,7 @@ fn ensure_runtime_data(cli: &Cli, root: &Path) -> io::Result<bool> {
             "megu-installer: warning: installing without integrated-singleplayer runtime data because --no-runtime-data was explicit (missing {})",
             missing.join(", ")
         );
+        ensure_client_facts(cli, root);
         return Ok(false);
     }
     if runtime_data_partially_present(root) {
@@ -3189,6 +4833,7 @@ fn run_interactive_selector() -> Result<Option<Cli>, String> {
         bootstrap_jar: None,
         server_bin: None,
         vanilla_server_jar: None,
+        vanilla_client_jar: None,
         download_vanilla_server: false,
         accept_eula: false,
         no_runtime_data: false,
@@ -3493,6 +5138,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             bootstrap_jar: None,
             server_bin: None,
             vanilla_server_jar: None,
+            vanilla_client_jar: None,
             download_vanilla_server: accept_eula,
             accept_eula,
             no_runtime_data: false,
@@ -3512,6 +5158,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             bootstrap_jar: None,
             server_bin: None,
             vanilla_server_jar: None,
+            vanilla_client_jar: None,
             download_vanilla_server: accept_eula,
             accept_eula,
             no_runtime_data: false,
@@ -3531,6 +5178,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             bootstrap_jar: None,
             server_bin: None,
             vanilla_server_jar: None,
+            vanilla_client_jar: None,
             download_vanilla_server: accept_eula,
             accept_eula,
             no_runtime_data: false,
@@ -3550,6 +5198,7 @@ fn parse_gui_selection(raw: &str) -> Result<Option<Cli>, String> {
             bootstrap_jar: None,
             server_bin: None,
             vanilla_server_jar: None,
+            vanilla_client_jar: None,
             download_vanilla_server: accept_eula,
             accept_eula,
             no_runtime_data: false,
@@ -4476,6 +6125,273 @@ mod tests {
         out
     }
 
+    /// A structurally valid client graphics-facts artifact: the header pins
+    /// the CLIENT jar sha1 and the official client mappings sha256, and every
+    /// section carries the counts, ordering and cross-references the pinned
+    /// extractor emits.
+    fn graphics_facts_json() -> String {
+        let mut out = String::from(
+            "{\"format\":1,\"minecraft\":\"1.21.1\",\"generated_by\":\
+             \"tools/vanilla_graphics_facts.py\",\"extractor_version\":4,\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_CLIENT_JAR_SHA1);
+        out.push_str("\",\"mappings_sha256\":\"");
+        out.push_str(VANILLA_CLIENT_MAPPINGS_SHA256);
+        out.push_str("\",\"dyes\":{\"order\":[");
+        let dye_names = (0..16)
+            .map(|index| format!("\"dye{index}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&dye_names);
+        out.push_str("],\"entries\":[");
+        for index in 0..16 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{index},\"name\":\"dye{index}\",\"firework\":\"#FFFFFF\",\"sRGB\":\"#FFFFFF\",\"text\":\"#FFFFFF\"}}"
+            ));
+        }
+        out.push_str("]},\"mob_effects\":{\"category_order\":[\"BENEFICIAL\",\"HARMFUL\",\"NEUTRAL\"],\"entries\":[");
+        for index in 0..39 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"effect{index}\",\"sprite\":\"effect{index}\",\"category\":\"{}\",\"rgb\":\"#FFFFFF\"}}",
+                ["BENEFICIAL", "HARMFUL", "NEUTRAL"][index % 3]
+            ));
+        }
+        out.push_str("],\"unused_icons\":[]},\"redstone_wire_tint\":{\"rgb\":[");
+        out.push_str(
+            &vec!["\"#FFFFFF\""; 16]
+                .join(","),
+        );
+        out.push_str("]},\"block_tint_providers\":[");
+        for index in 0..12 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str("{\"blocks\":[],\"calls\":[],\"constants\":[],\"fields\":[],\"kinds\":[],\"returns_missing\":false,\"tint_index_gate\":false,\"unresolved\":[]}");
+        }
+        out.push_str("],\"model_materials\":{\"fire_0\":{\"sprite\":\"fire_0\",\"atlas\":\"blocks\"},\"fire_1\":{\"sprite\":\"fire_1\",\"atlas\":\"blocks\"}},\"animated_sprites\":{\"anim0\":{\"frame_count\":2,\"frametime\":10,\"interpolate\":true}},\"fluid_sprites\":{\"water\":{\"sprites\":{\"still\":\"block/water_still\",\"flow\":\"block/water_flow\"}},\"lava\":{\"sprites\":{\"still\":\"block/lava_still\",\"flow\":\"block/lava_flow\"}}},\"item_use\":{\"food\":{\"default_eat_seconds\":1.6,\"fast_eat_seconds\":0.8},\"crossbow\":{\"charge_seconds\":1.25,\"charge_ticks\":25},\"entries\":[{\"id\":\"minecraft:apple\",\"use_anim\":\"EAT\",\"use_ticks\":32,\"source\":\"test\"},{\"id\":\"minecraft:bow\",\"use_anim\":\"BOW\",\"use_ticks\":40,\"source\":\"test\"}],\"stack_dependent\":[]},\"crossbow_charge_enchantments\":[{\"enchantment\":\"minecraft:quick_charge\",\"effect\":\"minecraft:crossbow_charge_time\",\"base\":-0.25,\"per_level_above_first\":-0.25,\"max_level\":3,\"operation\":\"minecraft:add\",\"value_type\":\"minecraft:linear\"}],\"firework\":{\"shapes\":[{\"id\":0,\"name\":\"small_ball\",\"spawn\":\"ball\",\"radius\":0.25,\"steps\":2},{\"id\":1,\"name\":\"burst\",\"spawn\":\"burst\"}]},\"item_color_providers\":[");
+        for (index, kind) in [
+            "dyed",
+            "potion",
+            "map",
+            "firework",
+            "spawn_egg",
+            "block_tint",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"kind\":\"{kind}\",\"gate\":null,\"default\":\"#FF000000\",\"items\":[\"minecraft:item{index}\"],\"source\":\"test\"}}"
+            ));
+        }
+        out.push_str("],\"atlas_sources\":{");
+        for index in 0..14 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"atlas{index}\":{{\"sources\":[{{\"type\":\"directory\",\"source\":\"textures/atlas{index}\"}}]}}"
+            ));
+        }
+        out.push_str("},\"block_tint_models\":{");
+        for index in 0..23 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"model{index}\":{{\"models\":[\"block/model{index}\"],\"tintindexes\":[0]}}"
+            ));
+        }
+        out.push_str("},\"dyed_entity_textures\":{");
+        for (index, family) in ["bed", "llama", "shulker"].iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            let mut dyes = String::new();
+            for dye in 0..16 {
+                if dye != 0 {
+                    dyes.push(',');
+                }
+                dyes.push_str(&format!("\"dye{dye}\":\"entity/{family}/dye{dye}\""));
+            }
+            out.push_str(&format!(
+                "\"{family}\":{{\"pattern\":\"entity/{family}/{{dye}}\",\"by_dye\":{{{dyes}}}}}"
+            ));
+        }
+        out.push_str("},\"derivation\":{\"dyes\":{},\"mob_effects\":{},\"dyed_entity_textures\":{},\"redstone_wire_tint\":{},\"block_tint_providers\":{},\"item_use\":{},\"crossbow_charge_enchantments\":{},\"model_materials\":{},\"firework\":{}}}");
+        out
+    }
+
+    /// The 130 entity ids the world fixture's three aligned tables share, in
+    /// registry order.
+    fn world_entity_ids() -> Vec<String> {
+        (0..130)
+            .map(|index| format!("minecraft:entity{index}"))
+            .collect()
+    }
+
+    /// A structurally valid world-facts artifact: the header pins the CLIENT
+    /// jar sha1 and the official client mappings sha256, and every section
+    /// carries the pinned registry counts, the entity behaviour histogram and
+    /// the aligned id orderings the extractor emits.
+    fn world_facts_json() -> String {
+        const VARIANT_COUNTS: [(&str, usize); 9] = [
+            ("wolf", 9),
+            ("cat", 11),
+            ("frog", 3),
+            ("parrot", 5),
+            ("fox", 2),
+            ("rabbit", 7),
+            ("axolotl", 5),
+            ("horse", 7),
+            ("boat", 9),
+        ];
+        let entity_ids = world_entity_ids();
+        let mut out = String::from(
+            "{\"format\":1,\"minecraft\":\"1.21.1\",\"generated_by\":\
+             \"tools/vanilla_world_facts.py\",\"extractor_version\":3,\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_CLIENT_JAR_SHA1);
+        out.push_str("\",\"mappings_sha256\":\"");
+        out.push_str(VANILLA_CLIENT_MAPPINGS_SHA256);
+        out.push_str("\",\"biome_visuals\":{\"count\":64,\"entries\":{");
+        for index in 0..64 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"minecraft:biome{index}\":{{\"sky_color\":1,\"fog_color\":2,\"water_color\":3,\"water_fog_color\":4,\"grass_color_override\":null,\"foliage_color_override\":null,\"grass_color_modifier\":\"none\",\"temperature\":0.5,\"downfall\":0.5,\"has_precipitation\":false}}"
+            ));
+        }
+        out.push_str("}},\"map_decorations\":[");
+        for index in 0..35 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"minecraft:deco{index}\",\"constant\":\"DECO{index}\",\"sprite\":\"deco{index}\",\"map_color\":-1,\"show_on_item_frame\":false,\"track_count\":true,\"exploration_map_element\":false}}"
+            ));
+        }
+        out.push_str("],\"entity_types\":[");
+        for (index, id) in entity_ids.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            // The pinned class-hierarchy histogram: 33 peaceful despawns,
+            // 32 never / 18 conditional removals, 16 pickups, 6
+            // bucket-persistent mobs.
+            let despawn = index < 33;
+            let removal = if index < 32 {
+                Some("never")
+            } else if index < 50 {
+                Some("conditional")
+            } else {
+                None
+            };
+            let pickup = index < 16;
+            let persists = index < 6;
+            let mut row = format!(
+                "{{\"id\":\"{id}\",\"width\":0.6,\"height\":1.8,\"category\":\"MONSTER\",\
+                 \"fire_immune\":false,\"client_tracking_range\":8,\"update_interval\":2,\
+                 \"is_monster_subclass\":false,\"implements_enemy\":false,\
+                 \"persists_from_bucket\":{persists},\"can_pick_up_loot\":{pickup},\
+                 \"entity_class\":\"net.minecraft.world.entity.Entity\",\
+                 \"should_despawn_in_peaceful\":{despawn},"
+            );
+            if let Some(policy) = removal {
+                row.push_str(&format!(
+                    "\"remove_when_far_away\":\"{policy}\",\"max_health\":20.0,"
+                ));
+            } else {
+                row.push_str("\"max_health\":null,");
+            }
+            row.push_str(&format!(
+                "\"can_pick_up_loot_site\":\"{}\",\"requires_custom_persistence\":{}}}",
+                if pickup { "always" } else { "never" },
+                if persists {
+                    "[\"isPassenger\"]"
+                } else {
+                    "null"
+                }
+            ));
+            out.push_str(&row);
+        }
+        out.push_str("],\"mob_variants\":{");
+        for (family_index, (family, count)) in VARIANT_COUNTS.iter().enumerate() {
+            if family_index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"{family}\":{{\"kind\":\"enum\",\"class\":\"net.minecraft.world.entity.Variant\",\"count\":{count},\"entries\":["
+            ));
+            for index in 0..*count {
+                if index != 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"id\":\"minecraft:{family}{index}\",\"ordinal\":{index}}}"
+                ));
+            }
+            out.push_str("]}");
+        }
+        out.push_str("},\"entity_shadow_radii\":[");
+        for (index, id) in entity_ids.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"{id}\",\"origin\":\"LivingEntityRenderer\",\"radius\":0.5,\"renderer\":\"net.minecraft.client.renderer.entity.Entity{index}Renderer\"}}"
+            ));
+        }
+        out.push_str("],\"entity_default_textures\":[");
+        for (index, id) in entity_ids.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"{id}\",\"constant\":\"net.minecraft.client.renderer.entity.Entity{index}Renderer\",\"renderer\":\"net.minecraft.client.renderer.entity.Entity{index}Renderer\",\"source\":\"constant\",\"texture\":\"entity/texture{index}\"}}"
+            ));
+        }
+        out.push_str("],\"creative_tabs\":{\"count\":14,\"tabs\":[");
+        for index in 0..14 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":\"minecraft:tab{index}\",\"items\":[\"minecraft:item{index}\"],\"count\":1,\"title\":\"itemGroup.tab{index}\",\"column\":0,\"generators\":[]}}"
+            ));
+        }
+        out.push_str("]},\"spawn_placements\":{\"count\":74,\"rows\":[");
+        for index in 0..74 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"entity\":\"minecraft:spawn{index}\",\"placement_type\":\"on_ground\",\"heightmap\":\"motion_blocking\",\"predicate_owner\":\"net.minecraft.world.entity.Entity\",\"predicate_method\":\"checkSpawn\"}}"
+            ));
+        }
+        out.push_str("]},\"finalize_spawn\":{\"override_count\":46,\"overrides\":[");
+        for index in 0..46 {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str("{\"class\":\"net.minecraft.world.entity.Mob\",\"calls_super\":true}");
+        }
+        out.push_str("],\"mobs\":{\"minecraft:zombie\":{\"baby_rule\":\"own_roll\",\"declaring_class\":\"net.minecraft.world.entity.Mob\",\"finalize_chain\":[{\"class\":\"net.minecraft.world.entity.Mob\",\"baby_rule\":\"own_roll\"}]}},\"tropical_fish_common_variants\":[");
+        out.push_str(&vec!["0"; 22].join(","));
+        out.push_str("]},\"obf\":{},\"derivation\":{}}");
+        out
+    }
+
     fn write_valid_binary_assets(root: &Path) {
         let assets = root.join("assets");
         let mut predicates = vec![31u8; 26_684];
@@ -5229,5 +7145,218 @@ mod tests {
         assert!(props.contains("online-mode=true"), "{props}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    // ---------------------------------------------------- client facts
+
+    #[test]
+    fn client_facts_are_best_effort_outside_runtime_required() {
+        let root = scratch_dir("client-facts-missing");
+        write_minimal_runtime_tree(&root);
+        // A runtime-complete tree without the client facts still satisfies
+        // the server payload contract: the facts are client-only extras.
+        assert!(missing_runtime_data(&root).is_empty());
+        assert_eq!(
+            missing_client_facts(&root),
+            CLIENT_FACTS_ARTIFACTS.to_vec()
+        );
+        // Installing validated artifacts satisfies the client check.
+        std::fs::write(
+            root.join("assets/vanilla_graphics_facts_1211.json"),
+            graphics_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("assets/vanilla_world_facts_1211.json"),
+            world_facts_json(),
+        )
+        .unwrap();
+        assert!(missing_client_facts(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn client_facts_validators_accept_pinned_shapes() {
+        let root = scratch_dir("client-facts-valid");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let graphics = root.join("assets/vanilla_graphics_facts_1211.json");
+        let world = root.join("assets/vanilla_world_facts_1211.json");
+        std::fs::write(&graphics, graphics_facts_json()).unwrap();
+        std::fs::write(&world, world_facts_json()).unwrap();
+        assert!(runtime_asset_file_valid(
+            &graphics,
+            "assets/vanilla_graphics_facts_1211.json"
+        ));
+        assert!(runtime_asset_file_valid(
+            &world,
+            "assets/vanilla_world_facts_1211.json"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn client_facts_validators_reject_foreign_or_broken_artifacts() {
+        let root = scratch_dir("client-facts-broken");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let graphics = root.join("assets/vanilla_graphics_facts_1211.json");
+        let world = root.join("assets/vanilla_world_facts_1211.json");
+        let graphics_good = graphics_facts_json();
+        let world_good = world_facts_json();
+        for broken in [
+            // Wrong extractor provenance.
+            graphics_good.replacen(
+                "tools/vanilla_graphics_facts.py",
+                "tools/other.py",
+                1,
+            ),
+            // Server-jar provenance instead of the client jar pin.
+            graphics_good.replacen(VANILLA_CLIENT_JAR_SHA1, VANILLA_SERVER_SHA1, 1),
+            // Truncated dye table (comma included so the JSON stays parseable
+            // and the count invariant is what rejects it).
+            graphics_good.replacen(
+                ",{\"id\":15,\"name\":\"dye15\",\"firework\":\"#FFFFFF\",\"sRGB\":\"#FFFFFF\",\"text\":\"#FFFFFF\"}",
+                "",
+                1,
+            ),
+            // Reordered item-use rows.
+            graphics_good.replacen(
+                "\"entries\":[{\"id\":\"minecraft:apple\",\"use_anim\":\"EAT\",\"use_ticks\":32,\"source\":\"test\"},{\"id\":\"minecraft:bow\"",
+                "\"entries\":[{\"id\":\"minecraft:bow\",\"use_anim\":\"BOW\",\"use_ticks\":40,\"source\":\"test\"},{\"id\":\"minecraft:apple\"",
+                1,
+            ),
+            // Wrong extractor version.
+            graphics_good.replacen("\"extractor_version\":4", "\"extractor_version\":3", 1),
+        ] {
+            std::fs::write(&graphics, broken).unwrap();
+            assert!(
+                !runtime_asset_file_valid(
+                    &graphics,
+                    "assets/vanilla_graphics_facts_1211.json"
+                ),
+                "graphics fixture must fail validation"
+            );
+        }
+        for broken in [
+            world_good.replacen(
+                "tools/vanilla_world_facts.py",
+                "tools/other.py",
+                1,
+            ),
+            world_good.replacen(VANILLA_CLIENT_JAR_SHA1, VANILLA_SERVER_SHA1, 1),
+            // Registry count drift.
+            world_good.replacen("\"count\":64", "\"count\":63", 1),
+            // Behaviour histogram drift: one fewer peaceful despawn.
+            world_good.replacen(
+                "\"should_despawn_in_peaceful\":true",
+                "\"should_despawn_in_peaceful\":false",
+                1,
+            ),
+            // Missing mob-variant family.
+            world_good.replacen("\"mob_variants\"", "\"mob_variants_x\"", 1),
+            world_good.replacen("\"extractor_version\":3", "\"extractor_version\":4", 1),
+        ] {
+            std::fs::write(&world, broken).unwrap();
+            assert!(
+                !runtime_asset_file_valid(&world, "assets/vanilla_world_facts_1211.json"),
+                "world fixture must fail validation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn client_jar_candidates_probe_game_dirs_then_os_dirs() {
+        let home = Path::new("/home/test");
+        let probe = PathBuf::from("/games/megu");
+        let custom_instances = PathBuf::from("/custom/prismlauncher/instances");
+        let jars = client_jar_candidates_for_os(
+            installer::OsKind::Linux,
+            home,
+            None,
+            None,
+            Some(Path::new("/xdg/data")),
+            Some(Path::new("/xdg/cache")),
+            std::slice::from_ref(&probe),
+            std::slice::from_ref(&custom_instances),
+        );
+        // Install-root game dirs are probed first, in order.
+        assert_eq!(jars[0], probe.join(CLIENT_VERSION_JAR));
+        assert_eq!(jars[1], probe.join(CLIENT_MEGU_JAR));
+        assert_eq!(jars[2], probe.join("1.21.1.jar"));
+        // The OS-standard dirs follow, with the Flatpak fallback on Linux.
+        assert!(jars.contains(&home.join(".minecraft/versions/1.21.1/1.21.1.jar")));
+        assert!(jars.contains(
+            &home.join(".var/app/com.mojang.Minecraft/.minecraft/versions/1.21.1/1.21.1.jar")
+        ));
+        assert!(jars.contains(
+            &Path::new("/xdg/data")
+                .join("PrismLauncher/instances")
+                .parent()
+                .unwrap()
+                .join(CLIENT_PRISM_JAR)
+        ));
+        assert!(jars.contains(
+            &Path::new("/xdg/data")
+                .join("ModrinthApp/meta/versions/1.21.1/1.21.1.jar")
+        ));
+        // Injected Prism instances contribute libraries/ and ModrinthApp/meta/.
+        assert!(jars.contains(&PathBuf::from(
+            "/custom/prismlauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar"
+        )));
+        assert!(jars.contains(&PathBuf::from(
+            "/custom/ModrinthApp/meta/versions/1.21.1/1.21.1.jar"
+        )));
+        // XDG cache dir last.
+        assert_eq!(
+            jars.last().unwrap(),
+            &PathBuf::from("/xdg/cache/megu/versions/1.21.1/1.21.1.jar")
+        );
+        // Dedup keeps the first occurrence.
+        let unique = jars.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), jars.len());
+    }
+
+    #[test]
+    fn vanilla_client_jar_flag_parses_and_conflicts() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cli = parse(&args(&[
+            "client",
+            "--vanilla-client-jar",
+            "/tmp/client.jar",
+            "--accept-eula",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cli.vanilla_client_jar,
+            Some(PathBuf::from("/tmp/client.jar"))
+        );
+        // Server and Prism lanes may also pin the client jar.
+        assert!(parse(&args(&[
+            "server",
+            "--dir",
+            "x",
+            "--vanilla-client-jar",
+            "j"
+        ]))
+        .is_ok());
+        assert!(parse(&args(&["prism", "--vanilla-client-jar", "j"])).is_ok());
+        // Portable/uninstall have no runtime data to generate.
+        assert!(parse(&args(&[
+            "portable",
+            "--dir",
+            "x",
+            "--vanilla-client-jar",
+            "j"
+        ]))
+        .is_err());
+        assert!(parse(&args(&["uninstall", "--vanilla-client-jar", "j"])).is_err());
+        // --no-runtime-data and a pinned jar contradict each other.
+        assert!(parse(&args(&[
+            "client",
+            "--vanilla-client-jar",
+            "j",
+            "--no-runtime-data"
+        ]))
+        .is_err());
     }
 }
