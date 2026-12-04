@@ -149,7 +149,7 @@ fn rich_audio_2d_ui_bgm_bypass_stays_dry_and_stereo() {
     }));
     assert!(ring.try_push(AudioCmd::PlayDecoded {
         voice_id: 7,
-        pcm: Arc::new(DecodedPcm::Stereo(stereo.clone())),
+        pcm: Arc::new(DecodedPcm::Stereo(Arc::new(stereo.clone()))),
         pos: [3.0, 64.0, 0.0],
         entity_id: None,
         volume: 1.0,
@@ -157,6 +157,7 @@ fn rich_audio_2d_ui_bgm_bypass_stays_dry_and_stereo() {
         attenuation_distance: 16.0,
         is_2d: true,
         category: 1,
+        label: "music.test".to_string(),
     }));
     for _ in 0..5 {
         core.step_one_block(&ring, &telemetry);
@@ -551,7 +552,7 @@ fn rich_audio_3d_voice_returns_the_reverb_bus_to_zero_cost_idle() {
     // One second of 3D tone a couple of blocks away.
     assert!(ring.try_push(AudioCmd::PlayDecoded {
         voice_id: 11,
-        pcm: Arc::new(DecodedPcm::Mono(sine(440.0, FS as usize))),
+        pcm: Arc::new(DecodedPcm::Mono(Arc::new(sine(440.0, FS as usize)))),
         pos: [2.0, 64.0, 0.0],
         entity_id: None,
         volume: 1.0,
@@ -559,6 +560,7 @@ fn rich_audio_3d_voice_returns_the_reverb_bus_to_zero_cost_idle() {
         attenuation_distance: 16.0,
         is_2d: false,
         category: 3,
+        label: "test.tone".to_string(),
     }));
     // Admission is metered, so the voice exists only after the first block —
     // the acoustic result has to arrive once it does, exactly as the Lane B

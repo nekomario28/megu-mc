@@ -853,6 +853,14 @@ impl SoundMixer {
         self.entity_positions.remove(&entity_id);
     }
 
+    /// Drop every tracked entity pose (dimension reset reuses entity ids
+    /// for different mobs — a stale pose would misplace the next sound).
+    /// Live voices keep their last position, exactly like a per-entity
+    /// [`Self::remove_entity_position`].
+    pub fn clear_entity_positions(&mut self) {
+        self.entity_positions.clear();
+    }
+
     /// Last reported position of `entity_id` (diagnostics/tests).
     pub fn entity_position(&self, entity_id: i32) -> Option<[f32; 3]> {
         self.entity_positions.get(&entity_id).copied()
@@ -929,7 +937,9 @@ impl SoundMixer {
     /// `true` when the event plays as a 2D stereo voice — Music, UI/global
     /// sounds, and non-positioned non-entity events never see the
     /// spatializer (no cave reverb, no underwater LP, no mono squash).
-    fn is_2d_bypass(ev: &PlaySoundEvent) -> bool {
+    /// `pub(crate)` so `AudioRuntime`'s dedicated-mix-thread bridge applies
+    /// the identical verdict before posting `AudioCmd::PlayDecoded`.
+    pub(crate) fn is_2d_bypass(ev: &PlaySoundEvent) -> bool {
         let norm = normalize_sound_name(&ev.label);
         let is_music = ev.category == 1
             && (norm.starts_with("music.")
@@ -1220,6 +1230,24 @@ impl SoundMixer {
         self.voices.retain(|v| !v.done);
         AudioLimiter::limit_mix_buffer(out, self.limiter.max_volume_cap());
         self.samples_rendered += frames as u64;
+    }
+
+    /// Ingest one subtitle record voiced off-mixer — the dedicated
+    /// [`crate::audio_out::AudioMixThread`] stages cues on its telemetry
+    /// queue and `AudioRuntime` folds them back here, so
+    /// [`Self::drain_subtitle`]/[`Self::drain_spatial_subtitle_cues`] see
+    /// one ordered feed regardless of which mixer admitted the sound.
+    /// `stats.subtitle_cues` is deliberately NOT bumped: the mix thread
+    /// already counted the admission on its own telemetry.
+    pub fn ingest_subtitle_record(&mut self, rec: SubtitleCueRecord) {
+        self.spatial_subtitles.push_back(rec.cue.clone());
+        self.subtitles.push_back(rec);
+        while self.subtitles.len() > SUBTITLE_LOG_CAP {
+            self.subtitles.pop_front();
+        }
+        while self.spatial_subtitles.len() > SUBTITLE_LOG_CAP {
+            self.spatial_subtitles.pop_front();
+        }
     }
 
     /// Pop the oldest pending subtitle cue.

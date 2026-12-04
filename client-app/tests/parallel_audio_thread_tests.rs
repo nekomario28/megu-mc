@@ -23,11 +23,11 @@ use megu_client::sound_assets::{DecodedPcm, MIX_SAMPLE_RATE};
 /// One second of a constant tone — long enough that no voice finishes
 /// inside the test window.
 fn mono_clip() -> DecodedPcm {
-    DecodedPcm::Mono(vec![0.25; MIX_SAMPLE_RATE as usize])
+    DecodedPcm::Mono(Arc::new(vec![0.25; MIX_SAMPLE_RATE as usize]))
 }
 
 fn stereo_clip() -> DecodedPcm {
-    DecodedPcm::Stereo(vec![[0.2, -0.2]; MIX_SAMPLE_RATE as usize])
+    DecodedPcm::Stereo(Arc::new(vec![[0.2, -0.2]; MIX_SAMPLE_RATE as usize]))
 }
 
 fn play_cmd(voice_id: u64, mono: &Arc<DecodedPcm>, stereo: &Arc<DecodedPcm>) -> AudioCmd {
@@ -44,6 +44,7 @@ fn play_cmd(voice_id: u64, mono: &Arc<DecodedPcm>, stereo: &Arc<DecodedPcm>) -> 
         attenuation_distance: 16.0,
         is_2d,
         category: 0,
+        label: format!("test.voice.{voice_id}"),
     }
 }
 

@@ -414,19 +414,21 @@ pub enum SoundSourceData {
 
 /// Decoded PCM payload — `Mono` for world sounds and legacy callers,
 /// `Stereo` for 2D-bypassed assets (Music/UI) that must keep their L/R.
+/// Samples live behind `Arc` so the synchronous mixer and the dedicated
+/// `AudioMixThread` share one decode allocation with zero copies.
 #[derive(Clone, Debug)]
 pub enum DecodedPcm {
     /// 48 kHz mono samples.
-    Mono(Vec<f32>),
+    Mono(std::sync::Arc<Vec<f32>>),
     /// 48 kHz `[L, R]` frames.
-    Stereo(Vec<[f32; 2]>),
+    Stereo(std::sync::Arc<Vec<[f32; 2]>>),
 }
 
 impl DecodedPcm {
     /// Mono copy — downmixes stereo `(L+R)*0.5` for 3D use.
     pub fn to_mono(&self) -> Vec<f32> {
         match self {
-            Self::Mono(v) => v.clone(),
+            Self::Mono(v) => (**v).clone(),
             Self::Stereo(v) => v.iter().map(|f| (f[0] + f[1]) * 0.5).collect(),
         }
     }
@@ -816,7 +818,7 @@ impl SoundLibrary {
             }
             return false;
         }
-        let pcm = Arc::new(DecodedPcm::Mono((*pcm).clone()));
+        let pcm = Arc::new(DecodedPcm::Mono(std::sync::Arc::new((*pcm).clone())));
         if let Some(entry) = self.decode_cache.get_mut(path) {
             self.pcm_cache_bytes -= entry.bytes;
             entry.pcm = pcm;
@@ -989,8 +991,12 @@ impl SoundLibrary {
             }
         };
         Ok(match pcm {
-            (DecodedPcm::Mono(v), rate) => DecodedPcm::Mono(resample_if_needed(&v, rate)),
-            (DecodedPcm::Stereo(v), rate) => DecodedPcm::Stereo(resample_stereo(&v, rate)),
+            (DecodedPcm::Mono(v), rate) => {
+                DecodedPcm::Mono(std::sync::Arc::new(resample_if_needed(&v, rate)))
+            }
+            (DecodedPcm::Stereo(v), rate) => {
+                DecodedPcm::Stereo(std::sync::Arc::new(resample_stereo(&v, rate)))
+            }
         })
     }
 
@@ -1460,7 +1466,7 @@ fn decode_vorbis(
             for &s in samples.iter().take(frames.min(samples.len())) {
                 mono.push(s);
                 if mono.len() >= cap_samples {
-                    return Ok((DecodedPcm::Mono(mono), rate));
+                    return Ok((DecodedPcm::Mono(std::sync::Arc::new(mono)), rate));
                 }
             }
         } else {
@@ -1478,15 +1484,15 @@ fn decode_vorbis(
                 }
                 stereo.push([l, r_acc / (channels - r_idx) as f32]);
                 if stereo.len() >= cap_samples {
-                    return Ok((DecodedPcm::Stereo(stereo), rate));
+                    return Ok((DecodedPcm::Stereo(std::sync::Arc::new(stereo)), rate));
                 }
             }
         }
     }
     if stereo_mode {
-        Ok((DecodedPcm::Stereo(stereo), rate))
+        Ok((DecodedPcm::Stereo(std::sync::Arc::new(stereo)), rate))
     } else {
-        Ok((DecodedPcm::Mono(mono), rate))
+        Ok((DecodedPcm::Mono(std::sync::Arc::new(mono)), rate))
     }
 }
 

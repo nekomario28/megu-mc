@@ -25,16 +25,17 @@ use std::time::{Duration, Instant};
 
 use megu_client_mesh::tactile_effects::EnvironmentAudioHint;
 
-use crate::audio_qol::AudioLimiter;
+use crate::audio_qol::{AudioLimiter, SoundAdmission, SoundKey, DEFAULT_MAX_CONCURRENT_SAME_SOUND};
 use crate::protocol::{WireSoundEvent, WireStopSound};
-use crate::session::{AudioStats, OpenAirWorld, PlaySoundEvent, SoundMixer};
+use crate::session::{AudioStats, OpenAirWorld, PlaySoundEvent, SoundMixer, SubtitleCueRecord};
 use crate::sound_assets::{
-    normalize_sound_name, placeholder_pcm, sound_name_for_id, DecodedPcm, ResolvedSound,
-    SoundEventRegistry, SoundLibrary, SoundSourceData, MIX_SAMPLE_RATE,
+    normalize_sound_name, placeholder_pcm, sound_name_for_id, sound_name_hash, DecodedPcm,
+    ResolvedSound, SoundEventRegistry, SoundLibrary, SoundSourceData, MIX_SAMPLE_RATE,
 };
 use crate::spatial_audio::{
     vanilla_spatial_gains, AcousticEnvironment, ListenerPose, SharedListenerFdnBus,
-    SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset,
+    SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset, SpatialSubtitleCue,
+    SubtitleDirection,
 };
 
 /// PCM format every sink consumes: signed 16-bit stereo interleaved at
@@ -2250,6 +2251,20 @@ pub struct AudioRuntime {
     /// Seed counter feeding [`synthesize_armor_foley_pcm`] — each trigger
     /// advances it so successive clinks differ while staying reproducible.
     next_foley_seed: u64,
+    /// Caller-assigned voice ids for `PlayDecoded` commands posted to the
+    /// dedicated mix thread — monotonically increasing so voice-scoped
+    /// commands (`UpdateVoicePos`, `StopVoice`) always name a live voice.
+    /// The foley path keeps its own `FOLEY_VOICE_ID_BASE` range.
+    next_voice_id: u64,
+    /// Last listener eye position (`update_listener` feet + 1.62) — the
+    /// fallback emission point `submit_play` resolves for entity-bound
+    /// sounds whose entity the tracker does not know yet, mirroring the
+    /// synchronous mixer's `admit` fallback.
+    listener_eye_pos: [f32; 3],
+    /// Last reported entity pose + when it was seen — the finite
+    /// difference between `update_entity_position` calls is the source
+    /// velocity posted on `AudioCmd::UpdateEntityPos` for Doppler.
+    entity_track: BTreeMap<i32, ([f64; 3], Instant)>,
 }
 
 impl AudioRuntime {
@@ -2314,6 +2329,9 @@ impl AudioRuntime {
             scratch_i16: Vec::new(),
             warned_null: false,
             finished: false,
+            next_voice_id: 1,
+            listener_eye_pos: [0.0; 3],
+            entity_track: BTreeMap::new(),
             decode: None,
             decode_spawn_failed: false,
             decode_outstanding: 0,
@@ -2400,13 +2418,58 @@ impl AudioRuntime {
 
     /// Feed a live entity position (`teleport_entity`/`move_entity*` world
     /// tracking applied upstream) so `sound_entity` voices follow it.
+    /// Updates the synchronous mixer, the runtime's pose/velocity tracker,
+    /// and — once the dedicated mix thread owns the sink — posts
+    /// `AudioCmd::UpdateEntityPos` with a finite-difference velocity for
+    /// Doppler. Exact-repeat poses are deduplicated so a stationary
+    /// entity costs no ring traffic.
     pub fn update_entity_position(&mut self, entity_id: i32, pos: [f64; 3]) {
         self.mixer.set_entity_position(entity_id, pos);
+        // Same finite guard the mixer applies — a pose that cannot voice
+        // must not enter the tracker or reach the mix thread's engines.
+        let pos_f = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+        if !pos_f.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let now = Instant::now();
+        let prev = self.entity_track.get(&entity_id).copied();
+        if prev.is_some_and(|(p, _)| p == pos) {
+            return;
+        }
+        let vel = prev.map_or([0.0; 3], |(p, at)| {
+            let dt = now.saturating_duration_since(at).as_secs_f64().max(1e-3);
+            let mut v = [0.0_f32; 3];
+            for i in 0..3 {
+                let d = (pos[i] - p[i]) / dt;
+                v[i] = if d.is_finite() {
+                    (d as f32).clamp(-256.0, 256.0)
+                } else {
+                    0.0
+                };
+            }
+            v
+        });
+        self.entity_track.insert(entity_id, (pos, now));
+        let _ = self.submit_cmd_nonblocking(AudioCmd::UpdateEntityPos {
+            entity_id,
+            pos: pos_f,
+            vel,
+        });
     }
 
     /// Drop a tracked entity (`remove_entities`/`remove_entity` packet).
     pub fn remove_entity_position(&mut self, entity_id: i32) {
         self.mixer.remove_entity_position(entity_id);
+        self.entity_track.remove(&entity_id);
+        let _ = self.submit_cmd_nonblocking(AudioCmd::RemoveEntityPos { entity_id });
+    }
+
+    /// Drop every tracked entity pose (dimension reset reuses entity ids
+    /// for different mobs — a stale pose would misplace the next sound).
+    pub fn clear_entity_positions(&mut self) {
+        self.mixer.clear_entity_positions();
+        self.entity_track.clear();
+        let _ = self.submit_cmd_nonblocking(AudioCmd::ClearEntityPositions);
     }
 
     /// Resolve a wire event to `(sound name, label)` — the packet name
@@ -2466,6 +2529,7 @@ impl AudioRuntime {
     /// via [`Self::drain_decode_results`].
     pub fn ingest(&mut self, ev: &WireSoundEvent) {
         self.drain_decode_results();
+        self.service_mix_subtitles();
         let Some((name, label)) = self.wire_sound_name(ev) else {
             return;
         };
@@ -2511,7 +2575,20 @@ impl AudioRuntime {
     /// Ingest one decoded `stop_sound` packet.
     pub fn ingest_stop(&mut self, s: &WireStopSound) {
         self.drain_decode_results();
-        self.mixer.submit_stop(s.category, s.name.as_deref());
+        self.service_mix_subtitles();
+        if self.mix_thread.is_some() {
+            // Dedicated mix thread: the packet's name/category filter
+            // crosses the ring as `StopSound` — same `None`-matches-all
+            // flag semantics the synchronous `submit_stop` applies.
+            if !self.submit_cmd_nonblocking(AudioCmd::StopSound {
+                category: s.category,
+                name: s.name.clone(),
+            }) {
+                self.mixer.stats.queue_dropped += 1;
+            }
+        } else {
+            self.mixer.submit_stop(s.category, s.name.as_deref());
+        }
         // Retain the stop while decodes are outstanding: a matching job
         // still in flight must not start sounding after this stop —
         // the same category/name rule the mixer applies to queued events.
@@ -2656,11 +2733,7 @@ impl AudioRuntime {
         self.mixer.stats.placeholder_voices += 1;
         self.submit_play(PlaySoundEvent {
             label: label.to_string(),
-            pcm: Arc::new(placeholder_pcm(
-                name,
-                ev.category,
-                self.mixer.sample_rate(),
-            )),
+            pcm: Arc::new(placeholder_pcm(name, ev.category, self.mixer.sample_rate())),
             stereo_pcm: None,
             is_placeholder: true,
             category: ev.category,
@@ -2677,12 +2750,56 @@ impl AudioRuntime {
     /// entity-position accounting and queue submission happen for both
     /// the synchronous placeholder path and async decode results.
     fn submit_play(&mut self, ev: PlaySoundEvent) {
+        if self.mix_thread.is_some() {
+            self.submit_play_to_mix(ev);
+            return;
+        }
         if let Some(eid) = ev.entity_id {
             if self.mixer.entity_position(eid).is_none() {
                 self.mixer.stats.entity_pos_unresolved += 1;
             }
         }
         self.mixer.submit(ev);
+    }
+
+    /// Dedicated-mix-thread mirror of [`Self::submit_play`]: the decoded
+    /// event crosses the ring as `AudioCmd::PlayDecoded` carrying the same
+    /// label, scalars, entity binding and 2D-bypass verdict the
+    /// synchronous mixer would apply — both paths voice identically.
+    /// `max_range_m` already carries `attenuation_distance *
+    /// max(volume, 1.0)` (or the wire `range` override); the mix thread
+    /// re-derives that same product, so dividing recovers the attenuation
+    /// distance — the exact mirror of `SoundMixer::admit`'s `ref_distance`
+    /// math. A full ring drops the command and counts `queue_dropped`,
+    /// never silently.
+    fn submit_play_to_mix(&mut self, ev: PlaySoundEvent) {
+        if let Some(eid) = ev.entity_id {
+            if !self.entity_track.contains_key(&eid) {
+                self.mixer.stats.entity_pos_unresolved += 1;
+            }
+        }
+        let is_2d = SoundMixer::is_2d_bypass(&ev);
+        let pcm = match ev.stereo_pcm {
+            Some(stereo) => DecodedPcm::Stereo(stereo),
+            None => DecodedPcm::Mono(ev.pcm),
+        };
+        let voice_id = self.next_voice_id;
+        self.next_voice_id = self.next_voice_id.wrapping_add(1).max(1);
+        let attenuation_distance = ev.max_range_m / ev.volume.max(1.0);
+        if !self.submit_cmd_nonblocking(AudioCmd::PlayDecoded {
+            voice_id,
+            pcm: Arc::new(pcm),
+            pos: ev.position.unwrap_or(self.listener_eye_pos),
+            entity_id: ev.entity_id,
+            volume: ev.volume,
+            pitch: ev.pitch,
+            attenuation_distance,
+            is_2d,
+            category: ev.category,
+            label: ev.label,
+        }) {
+            self.mixer.stats.queue_dropped += 1;
+        }
     }
 
     /// Non-blocking trigger for the procedural armor-equipment micro-foley
@@ -2729,6 +2846,7 @@ impl AudioRuntime {
                 attenuation_distance: 0.0,
                 is_2d: true,
                 category: SOUND_CATEGORY_PLAYERS,
+                label: "megu.armor_foley".to_string(),
             });
         }
         self.submit_play(PlaySoundEvent {
@@ -2803,6 +2921,11 @@ impl AudioRuntime {
         };
         self.last_listener_pos = Some(pos);
         self.last_listener_at = Some(now);
+        self.listener_eye_pos = [
+            pos[0] as f32,
+            (pos[1] + 1.62) as f32, // feet -> eye height
+            pos[2] as f32,
+        ];
         self.mixer.set_listener(ListenerPose {
             position: [
                 pos[0] as f32,
@@ -2859,17 +2982,13 @@ impl AudioRuntime {
             // once before going silent.
             let mut recovered = false;
             if self.sink_kind == AudioSinkKind::Auto {
-                for candidate in
-                    detect_available_sinks_for_os(host_os(), native_backend_available)
+                for candidate in detect_available_sinks_for_os(host_os(), native_backend_available)
                 {
                     if sink_kind_label(&candidate) == failed {
                         continue;
                     }
                     if let Ok(next) = open_native(&candidate) {
-                        eprintln!(
-                            "megu-client audio: switched to {} sink",
-                            next.label()
-                        );
+                        eprintln!("megu-client audio: switched to {} sink", next.label());
                         self.sink = next;
                         recovered = true;
                         break;
@@ -2888,8 +3007,24 @@ impl AudioRuntime {
         self.drain_subtitles();
     }
 
+    /// Fold subtitle cues the dedicated mix thread staged at voice
+    /// admission into the synchronous mixer's cue feeds. The mix thread
+    /// cannot write the sidecar/stderr itself, so records cross back over
+    /// the telemetry mutex and land in the same queues `drain_subtitle`
+    /// reads — keeping the sidecar file, stderr stream and UI cue feed
+    /// honest on the dedicated path. Cheap no-op without a mix thread.
+    pub fn service_mix_subtitles(&mut self) {
+        let Some(thread) = &self.mix_thread else {
+            return;
+        };
+        for rec in thread.drain_subtitles() {
+            self.mixer.ingest_subtitle_record(rec);
+        }
+    }
+
     /// Emit pending subtitle cues to stderr and the sidecar file.
     fn drain_subtitles(&mut self) {
+        self.service_mix_subtitles();
         while let Some(sub) = self.mixer.drain_subtitle() {
             let dir = match sub.cue.direction {
                 crate::spatial_audio::SubtitleDirection::Left => "<",
@@ -2949,6 +3084,7 @@ impl AudioRuntime {
                 preset: SpatialAudioPreset::Realistic,
                 sample_rate: MIX_SAMPLE_RATE,
                 max_volume_cap: self.mixer.limiter.max_volume_cap(),
+                max_concurrent_same_sound: self.mixer.limiter.max_concurrent_same_sound(),
                 environment: self.acoustic_environment.clone(),
             },
         );
@@ -2978,12 +3114,7 @@ impl AudioRuntime {
     /// synchronous mixer directly and, when a dedicated
     /// [`AudioMixThread`] owns the sink, forwards the same retune as a
     /// [`AudioCmd::SetVolumes`] so both paths hear the same sliders.
-    pub fn set_volume_profile(
-        &mut self,
-        master: f32,
-        categories: [f32; 10],
-        max_volume_cap: f32,
-    ) {
+    pub fn set_volume_profile(&mut self, master: f32, categories: [f32; 10], max_volume_cap: f32) {
         self.mixer.set_master_gain(master);
         for (category, gain) in categories.iter().enumerate() {
             self.mixer.set_category_gain(category as i32, *gain);
@@ -3001,23 +3132,39 @@ impl AudioRuntime {
         &self.mixer.stats
     }
 
-    /// End-of-session summary line for the headless event stream.
+    /// End-of-session summary line for the headless event stream. The
+    /// dedicated mix thread keeps its own voice/event counters — they are
+    /// folded in here so the line reports what actually sounded, not the
+    /// parked synchronous mixer's zeros.
     pub fn report_line(&self) -> String {
         let s = self.stats();
+        let (events, voices, stolen, suppressed, subtitles) = self
+            .mix_thread
+            .as_ref()
+            .map(AudioMixThread::telemetry)
+            .map_or((0, 0, 0, 0, 0), |t| {
+                (
+                    t.events_submitted.load(Ordering::Relaxed),
+                    t.voices_started.load(Ordering::Relaxed),
+                    t.voices_stolen.load(Ordering::Relaxed),
+                    t.events_suppressed.load(Ordering::Relaxed),
+                    t.subtitle_cues.load(Ordering::Relaxed),
+                )
+            });
         format!(
             "sink={} events={} voices={} stolen={} suppressed={} placeholder={} \
              unknown_id={} missing_event={} decode_err={} decode_drop={} subtitles={}",
             self.sink_label(),
-            s.events_submitted,
-            s.voices_started,
-            s.voices_stolen,
-            s.events_suppressed,
+            s.events_submitted + events,
+            s.voices_started + voices,
+            s.voices_stolen + stolen,
+            s.events_suppressed + suppressed,
             s.placeholder_voices,
             s.unknown_sound_id,
             s.missing_event_def,
             s.decode_errors,
             s.decode_dropped,
-            s.subtitle_cues,
+            s.subtitle_cues + subtitles,
         )
     }
 
@@ -3028,8 +3175,15 @@ impl AudioRuntime {
         }
         self.finished = true;
         // Stop and join the dedicated mix thread first — it owns the real
-        // sink once enabled (`self.sink` is a null stand-in by then).
-        self.mix_thread = None;
+        // sink once enabled (`self.sink` is a null stand-in by then). Its
+        // staged subtitle cues drain before the handle drops so the final
+        // report and sidecar see every admitted voice.
+        if let Some(mut thread) = self.mix_thread.take() {
+            thread.shutdown();
+            for rec in thread.drain_subtitles() {
+                self.mixer.ingest_subtitle_record(rec);
+            }
+        }
         // Then the decode worker: the queue is closed (backlog
         // discarded), the in-flight decode finishes, and its result is
         // dropped with the channel — at most one decode is awaited.
@@ -3105,6 +3259,8 @@ struct PendingVoice {
     /// sample end instead of retiring the voice. Defaults to `false`, so
     /// every one-shot constructor keeps its exact previous behavior.
     looping: bool,
+    /// Sound-event label — `StopSound` name matching and subtitle cues.
+    label: String,
 }
 
 /// Lightweight commands the Render Thread posts to the Audio Mix Thread
@@ -3152,6 +3308,10 @@ pub enum AudioCmd {
         is_2d: bool,
         /// Vanilla sound-source id (`0..=9`) selecting the category gain.
         category: i32,
+        /// Sound-event label (`PlaySoundEvent::label`) — `StopSound` name
+        /// matching and subtitle cues read it exactly like the
+        /// synchronous mixer's admitted voices.
+        label: String,
     },
     /// Play an already-decoded clip as a vanilla looping `SoundInstance` —
     /// the `play_looping` entry point. Identical to [`Self::PlayDecoded`]
@@ -3181,6 +3341,8 @@ pub enum AudioCmd {
         is_2d: bool,
         /// Vanilla sound-source id (`0..=9`) selecting the category gain.
         category: i32,
+        /// Sound-event label — `StopSound` name matching and subtitle cues.
+        label: String,
     },
     /// Live volume retune: master gain, the ten per-category gains, and
     /// the bus limiter ceiling — the dedicated-thread mirror of
@@ -3221,6 +3383,16 @@ pub enum AudioCmd {
         /// Finite velocity in blocks/second, derived upstream.
         vel: [f32; 3],
     },
+    /// Forget an entity's tracked pose (`remove_entities`/dimension reset) —
+    /// entity-bound voices keep their last position, exactly like the
+    /// synchronous mixer's removed map entry.
+    RemoveEntityPos {
+        /// Entity no longer tracked.
+        entity_id: i32,
+    },
+    /// Drop every tracked entity pose (dimension reset reuses entity ids
+    /// for different mobs — a stale pose would misplace the next sound).
+    ClearEntityPositions,
     /// Acoustic raycast result from a Lane B worker: fold the traced
     /// occlusion loss and reverb send into the running voice's scene. The
     /// mix thread never raycasts itself.
@@ -3285,6 +3457,17 @@ pub enum AudioCmd {
     /// device may be going away — so it cuts immediately and frees every
     /// slot instead of ramping.
     StopAll,
+    /// Stop Sound with the packet's optional name/category filter — the
+    /// mix-thread mirror of `SoundMixer::submit_stop`. Queued and sounding
+    /// voices whose label/category match ramp out; `None` fields match
+    /// everything, exactly like the wire flag bits.
+    StopSound {
+        /// Sound-source category filter (`None` = any).
+        category: Option<i32>,
+        /// Event-name filter, `minecraft:`-normalized like the sync path
+        /// (`None` = any).
+        name: Option<String>,
+    },
     /// Ask the mix thread to exit its loop cleanly.
     Shutdown,
 }
@@ -3325,7 +3508,10 @@ impl AudioCmdRing {
     /// Empty ring with `capacity` slots; `capacity` must be a power of two
     /// (it becomes the wrap mask).
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity.is_power_of_two(), "ring capacity must be a power of two");
+        assert!(
+            capacity.is_power_of_two(),
+            "ring capacity must be a power of two"
+        );
         Self {
             slots: (0..capacity)
                 .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
@@ -3414,7 +3600,35 @@ pub struct AudioMixTelemetry {
     pub commands_processed: AtomicU64,
     /// Sink `push` calls that returned an error.
     pub sink_errors: AtomicU64,
+    /// Voices admitted onto a slot — the mix-thread mirror of
+    /// `AudioStats::voices_started`.
+    pub voices_started: AtomicU64,
+    /// Live voices replaced by a full-slot steal — `voices_stolen`.
+    pub voices_stolen: AtomicU64,
+    /// Voices retired by a stop command — `voices_stopped`.
+    pub voices_stopped: AtomicU64,
+    /// Voices that finished naturally — `voices_finished`.
+    pub voices_finished: AtomicU64,
+    /// Play commands admitted onto the pending queue — the mix-thread
+    /// mirror of `AudioStats::events_submitted`.
+    pub events_submitted: AtomicU64,
+    /// Subtitle cues admitted on the mix thread — the mix-thread mirror of
+    /// `AudioStats::subtitle_cues` (counted at admission, not at drain).
+    pub subtitle_cues: AtomicU64,
+    /// Subtitle cues admitted on the mix thread, drained by the caller into
+    /// the synchronous mixer's cue queues (bounded like `SUBTITLE_LOG_CAP`).
+    pub subtitles: Mutex<VecDeque<SubtitleCueRecord>>,
+    /// Voices dropped by same-sound coalescing — the mix-thread mirror of
+    /// `AudioStats::events_suppressed`.
+    pub events_suppressed: AtomicU64,
+    /// Voices admitted at reduced gain by same-sound coalescing — the
+    /// mix-thread mirror of `AudioStats::events_attenuated`.
+    pub events_attenuated: AtomicU64,
 }
+
+/// Retained mix-thread subtitle cues waiting for the caller-side drain —
+/// same bound as the synchronous mixer's `SUBTITLE_LOG_CAP`.
+const SUBTITLE_TELEMETRY_CAP: usize = 256;
 
 /// One pre-allocated voice slot. `pcm: None` marks the slot free; slot
 /// memory (including an idle `SpatialAudioEngine` once admitted) is
@@ -3456,6 +3670,8 @@ struct MixVoiceSlot {
     /// `true` for a vanilla looping `SoundInstance`: the render cursor wraps
     /// modulo the clip length and only a stop command retires the voice.
     looping: bool,
+    /// Sound-event label — `StopSound` name matching and subtitle cues.
+    label: String,
     /// De-click release envelope, `1.0` while sounding. `release_step == 0.0`
     /// is the normal state (no stop requested), so the per-frame multiply is
     /// by exactly `1.0` and the render is bit-identical to the un-enveloped
@@ -3484,6 +3700,7 @@ impl MixVoiceSlot {
             vanilla_range_m: None,
             velocity: [0.0; 3],
             looping: false,
+            label: String::new(),
             release_gain: 1.0,
             release_step: 0.0,
         }
@@ -3498,13 +3715,16 @@ impl MixVoiceSlot {
 
     /// Start the de-click release ramp. Idempotent: a second stop request
     /// while a ramp is already running must not reset the envelope to full —
-    /// that would step the gain back up and click again.
-    fn begin_release(&mut self, sample_rate: u32) {
+    /// that would step the gain back up and click again. Returns `true`
+    /// only when this call actually started the ramp, so stop counters
+    /// count voices, not repeated stop commands.
+    fn begin_release(&mut self, sample_rate: u32) -> bool {
         if !self.active || self.release_step > 0.0 {
-            return;
+            return false;
         }
         self.release_gain = 1.0;
         self.release_step = Self::release_step_for(sample_rate);
+        true
     }
 
     /// Next `out.len()` mono samples for the spatial path (zeros past the
@@ -3725,6 +3945,12 @@ pub struct AudioMixCore {
     reverb_seeded: bool,
     /// `AudioCmd::Shutdown` drained — the run loop exits at block end.
     wants_shutdown: bool,
+    /// Output frames rendered so far — the `at_sample` stamp subtitle cues
+    /// carry, in the same units `SoundMixer::samples_rendered` uses.
+    frames_rendered: u64,
+    /// Same-sound coalescing limiter — the mix-thread mirror of the
+    /// synchronous mixer's `SoundMixer::limiter`, keyed per mix block.
+    limiter: AudioLimiter,
 }
 
 impl AudioMixCore {
@@ -3753,6 +3979,8 @@ impl AudioMixCore {
             out_i16: [0; AUDIO_MIX_BLOCK_SAMPLES],
             reverb_seeded: false,
             wants_shutdown: false,
+            frames_rendered: 0,
+            limiter: AudioLimiter::with_limits(opts.max_volume_cap, opts.max_concurrent_same_sound),
         }
     }
 
@@ -3780,7 +4008,7 @@ impl AudioMixCore {
             let Some(cmd) = ring.try_pop() else {
                 break;
             };
-            self.apply(cmd);
+            self.apply(cmd, telemetry);
             telemetry.commands_processed.fetch_add(1, Ordering::Relaxed);
         }
         // Metered admission: engine construction is the only
@@ -3790,13 +4018,13 @@ impl AudioMixCore {
             let Some(voice) = self.pending.pop_front() else {
                 break;
             };
-            self.admit_voice(voice);
+            self.admit_voice(voice, telemetry);
         }
         self.mix_block(telemetry);
     }
 
     /// Apply one command to voice/listener state (control path).
-    fn apply(&mut self, cmd: AudioCmd) {
+    fn apply(&mut self, cmd: AudioCmd, telemetry: &AudioMixTelemetry) {
         match cmd {
             AudioCmd::UpdateListener {
                 pos,
@@ -3815,18 +4043,23 @@ impl AudioMixCore {
                 attenuation_distance,
                 is_2d,
                 category,
-            } => self.queue_voice(PendingVoice {
-                voice_id,
-                pcm,
-                pos,
-                entity_id,
-                volume,
-                pitch,
-                attenuation_distance,
-                is_2d,
-                category,
-                looping: false,
-            }),
+                label,
+            } => {
+                telemetry.events_submitted.fetch_add(1, Ordering::Relaxed);
+                self.queue_voice(PendingVoice {
+                    voice_id,
+                    pcm,
+                    pos,
+                    entity_id,
+                    volume,
+                    pitch,
+                    attenuation_distance,
+                    is_2d,
+                    category,
+                    looping: false,
+                    label,
+                });
+            }
             AudioCmd::PlayDecodedLooping {
                 voice_id,
                 pcm,
@@ -3837,18 +4070,23 @@ impl AudioMixCore {
                 attenuation_distance,
                 is_2d,
                 category,
-            } => self.queue_voice(PendingVoice {
-                voice_id,
-                pcm,
-                pos,
-                entity_id,
-                volume,
-                pitch,
-                attenuation_distance,
-                is_2d,
-                category,
-                looping: true,
-            }),
+                label,
+            } => {
+                telemetry.events_submitted.fetch_add(1, Ordering::Relaxed);
+                self.queue_voice(PendingVoice {
+                    voice_id,
+                    pcm,
+                    pos,
+                    entity_id,
+                    volume,
+                    pitch,
+                    attenuation_distance,
+                    is_2d,
+                    category,
+                    looping: true,
+                    label,
+                });
+            }
             AudioCmd::SetVolumes {
                 master,
                 categories,
@@ -3861,6 +4099,10 @@ impl AudioMixCore {
                 pos,
                 vel,
             } => self.update_entity_pos(entity_id, pos, vel),
+            AudioCmd::RemoveEntityPos { entity_id } => {
+                self.entities.remove(&entity_id);
+            }
+            AudioCmd::ClearEntityPositions => self.entities.clear(),
             AudioCmd::ApplyAcousticResult {
                 voice_id,
                 occlusion_db,
@@ -3875,11 +4117,17 @@ impl AudioMixCore {
                 volume,
                 pitch,
             } => self.update_voice_gain(voice_id, volume, pitch),
-            AudioCmd::StopVoice { voice_id } => self.stop_voice(voice_id),
-            AudioCmd::StopCategory { category } => self.stop_category(category),
+            AudioCmd::StopVoice { voice_id } => self.stop_voice(voice_id, telemetry),
+            AudioCmd::StopCategory { category } => self.stop_category(category, telemetry),
+            AudioCmd::StopSound { category, name } => {
+                self.stop_sound(category, name.as_deref(), telemetry);
+            }
             AudioCmd::StopAll => {
                 self.pending.clear();
                 for slot in &mut self.slots {
+                    if slot.active {
+                        telemetry.voices_stopped.fetch_add(1, Ordering::Relaxed);
+                    }
                     slot.active = false;
                     slot.pcm = None;
                 }
@@ -3975,7 +4223,7 @@ impl AudioMixCore {
     /// so it is dropped outright; a sounding voice ramps out over
     /// `VOICE_RELEASE_SECONDS` and then frees its slot. A second request for
     /// a voice already ramping is a no-op (never a gain step back up).
-    fn stop_voice(&mut self, voice_id: u64) {
+    fn stop_voice(&mut self, voice_id: u64, telemetry: &AudioMixTelemetry) {
         self.pending.retain(|v| v.voice_id != voice_id);
         let sample_rate = self.sample_rate;
         if let Some(slot) = self
@@ -3983,19 +4231,49 @@ impl AudioMixCore {
             .iter_mut()
             .find(|s| s.active && s.voice_id == voice_id)
         {
-            slot.begin_release(sample_rate);
+            if slot.begin_release(sample_rate) {
+                telemetry.voices_stopped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
     /// `StopCategory`: vanilla "stop sound by source". Every queued or
     /// sounding voice in `category` stops (ramping when it was already
     /// sounding); other categories are untouched.
-    fn stop_category(&mut self, category: i32) {
+    fn stop_category(&mut self, category: i32, telemetry: &AudioMixTelemetry) {
         self.pending.retain(|v| v.category != category);
         let sample_rate = self.sample_rate;
         for slot in &mut self.slots {
-            if slot.category == category {
-                slot.begin_release(sample_rate);
+            if slot.active && slot.category == category && slot.begin_release(sample_rate) {
+                telemetry.voices_stopped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `StopSound`: the wire `stop_sound` packet's name/category filter —
+    /// the mix-thread mirror of `SoundMixer::submit_stop`. Queued voices
+    /// matching the filter are dropped; sounding voices ramp out. `None`
+    /// fields match everything, exactly like the packet's flag bits, and
+    /// names compare under `normalize_sound_name` on both sides.
+    fn stop_sound(
+        &mut self,
+        category: Option<i32>,
+        name: Option<&str>,
+        telemetry: &AudioMixTelemetry,
+    ) {
+        let name = name.map(normalize_sound_name);
+        let matches = |cat: i32, label: &str| {
+            category.is_none_or(|c| c == cat)
+                && name
+                    .as_deref()
+                    .is_none_or(|n| n == normalize_sound_name(label))
+        };
+        self.pending.retain(|v| !matches(v.category, &v.label));
+        let sample_rate = self.sample_rate;
+        for slot in &mut self.slots {
+            if slot.active && matches(slot.category, &slot.label) && slot.begin_release(sample_rate)
+            {
+                telemetry.voices_stopped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -4128,17 +4406,51 @@ impl AudioMixCore {
 
     /// Admit one decoded clip into a slot (free slot first, priority steal
     /// when all 64 are busy). Runs on the command path only.
-    fn admit_voice(&mut self, voice: PendingVoice) {
+    fn admit_voice(&mut self, voice: PendingVoice, telemetry: &AudioMixTelemetry) {
+        // Entity-bound voices start at the latest tracked pose; an
+        // untracked entity falls back to this thread's listener position —
+        // the same `unwrap_or(listener)` the synchronous `admit` applies,
+        // and always current because `UpdateListener` streams over the
+        // ring even when the caller-side `update_listener` never ran.
+        let (position, velocity) = match voice.entity_id {
+            Some(eid) => self
+                .entities
+                .get(&eid)
+                .copied()
+                .unwrap_or((self.listener.position, [0.0; 3])),
+            None => (voice.pos, [0.0; 3]),
+        };
+        // Same-sound coalescing — the mix-thread mirror of
+        // `SoundMixer::admit`'s `register_sound`: identical
+        // `(sound, cell)` pairs arriving in one mix block attenuate, then
+        // suppress, instead of stacking into clipping. The block index is
+        // the mixer's `render_calls` equivalent — the limiter's tick.
+        // Runs before slot selection so a suppressed voice never burns a
+        // steal, an admission order, or a subtitle cue.
+        let key = SoundKey::at_block(
+            sound_name_hash(&voice.label),
+            position[0].floor() as i32,
+            position[1].floor() as i32,
+            position[2].floor() as i32,
+        );
+        let tick = self.frames_rendered / AUDIO_MIX_BLOCK_FRAMES as u64;
+        let admission_gain = match self.limiter.register_sound(key, tick) {
+            SoundAdmission::Play => 1.0,
+            SoundAdmission::Attenuate { gain } => {
+                telemetry.events_attenuated.fetch_add(1, Ordering::Relaxed);
+                gain
+            }
+            SoundAdmission::Suppress => {
+                telemetry.events_suppressed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
         self.order += 1;
         let order = self.order;
         let idx = self.slot_for_admission();
-        // Entity-bound voices start at the latest tracked pose when the
-        // command's position is still the caller's best guess — the same
-        // fallback the synchronous mixer applies.
-        let (position, velocity) = voice
-            .entity_id
-            .and_then(|eid| self.entities.get(&eid).copied())
-            .unwrap_or((voice.pos, [0.0; 3]));
+        if self.slots[idx].active {
+            telemetry.voices_stolen.fetch_add(1, Ordering::Relaxed);
+        }
         let gain = if voice.volume.is_finite() {
             voice.volume.clamp(0.0, 1.0)
         } else {
@@ -4147,9 +4459,11 @@ impl AudioMixCore {
         // Volume sliders fold in at admission: `master * category[source]`
         // scales the voice gain only — the vanilla range law above keeps
         // using the raw packet volume.
-        let gain =
-            (gain * self.master_gain * self.category_gain[voice.category.clamp(0, 9) as usize])
-                .clamp(0.0, 1.0);
+        let gain = (gain
+            * self.master_gain
+            * self.category_gain[voice.category.clamp(0, 9) as usize]
+            * admission_gain)
+            .clamp(0.0, 1.0);
         // Vanilla range law `attenuation_distance * max(volume, 1.0)`,
         // normalized once: non-finite or non-positive means unbounded —
         // the same rule `SpatialAudioEngine::set_max_range` applies.
@@ -4180,13 +4494,12 @@ impl AudioMixCore {
             // instead of the vanilla linear fade. Modded sounds can declare
             // the same class through `SpatialAudioEngine::set_acoustic_class`.
             let acoustic_class = if voice.volume.is_finite() && voice.volume > 1.0 {
-                let ref_distance = if voice.attenuation_distance.is_finite()
-                    && voice.attenuation_distance > 0.0
-                {
-                    voice.attenuation_distance
-                } else {
-                    16.0
-                };
+                let ref_distance =
+                    if voice.attenuation_distance.is_finite() && voice.attenuation_distance > 0.0 {
+                        voice.attenuation_distance
+                    } else {
+                        16.0
+                    };
                 SoundAcousticClass::LongRange {
                     max_range_blocks: audible_range_m,
                     ref_distance,
@@ -4201,6 +4514,31 @@ impl AudioMixCore {
             engine.set_listener(self.listener);
             Some(engine)
         };
+        // Subtitle cue — the mix-thread mirror of `SoundMixer::admit`'s
+        // record: direction/loudness from the engine (or the centered 2D
+        // default), stamped with the event label, queued for the caller to
+        // drain into the synchronous mixer's cue feeds.
+        let mut cue = engine
+            .as_ref()
+            .map(SpatialAudioEngine::subtitle_cue)
+            .unwrap_or(SpatialSubtitleCue {
+                direction: crate::spatial_audio::SubtitleDirection::Center,
+                loudness: gain,
+                distance_m: 0.0,
+                label: String::new(),
+            });
+        cue.label = voice.label.clone();
+        telemetry.subtitle_cues.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut subs) = telemetry.subtitles.lock() {
+            if subs.len() >= SUBTITLE_TELEMETRY_CAP {
+                subs.pop_front();
+            }
+            subs.push_back(SubtitleCueRecord {
+                name: voice.label.clone(),
+                cue,
+                at_sample: self.frames_rendered,
+            });
+        }
         let slot = &mut self.slots[idx];
         *slot = MixVoiceSlot {
             active: true,
@@ -4218,9 +4556,11 @@ impl AudioMixCore {
             vanilla_range_m,
             velocity,
             looping: voice.looping,
+            label: voice.label,
             release_gain: 1.0,
             release_step: 0.0,
         };
+        telemetry.voices_started.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One 128-frame block: per-voice render → spatialization → shared FDN
@@ -4254,12 +4594,7 @@ impl AudioMixCore {
                 // sin-azimuth stereo pan, recomputed per block so listener
                 // turns track live. Gains already include `slot.gain`.
                 let listener = self.listener;
-                let (gl, gr) = vanilla_spatial_gains(
-                    &listener,
-                    slot.position,
-                    range,
-                    slot.gain,
-                );
+                let (gl, gr) = vanilla_spatial_gains(&listener, slot.position, range, slot.gain);
                 slot.render_mono(&mut self.mono_scratch);
                 for f in 0..AUDIO_MIX_BLOCK_FRAMES {
                     let s = self.mono_scratch[f];
@@ -4271,8 +4606,15 @@ impl AudioMixCore {
             }
             if slot.active {
                 active += 1;
+            } else {
+                // Render retired the voice (clip end or finished release
+                // ramp) — the mix-thread mirror of `AudioStats::voices_finished`.
+                telemetry.voices_finished.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.frames_rendered = self
+            .frames_rendered
+            .saturating_add(AUDIO_MIX_BLOCK_FRAMES as u64);
         // The shared bus runs even with zero voices so a finishing tail
         // decays instead of cutting off — same semantics as `SoundMixer`.
         // It is skipped while nothing has excited it and again once it has
@@ -4323,6 +4665,9 @@ pub struct AudioMixThreadOptions {
     pub preset: SpatialAudioPreset,
     /// Bus limiter ceiling (`qol.max_volume_cap`).
     pub max_volume_cap: f32,
+    /// Same-sound coalescing budget (`qol.max_concurrent_same_sound`) — the
+    /// mix-thread mirror of the synchronous mixer's `AudioLimiter`.
+    pub max_concurrent_same_sound: u8,
     /// Shared humidity/snow/terrain environment for spatialized voices.
     pub environment: AcousticEnvironment,
 }
@@ -4333,6 +4678,7 @@ impl Default for AudioMixThreadOptions {
             sample_rate: MIX_SAMPLE_RATE,
             preset: SpatialAudioPreset::Realistic,
             max_volume_cap: 1.0,
+            max_concurrent_same_sound: DEFAULT_MAX_CONCURRENT_SAME_SOUND,
             environment: AcousticEnvironment::default(),
         }
     }
@@ -4463,8 +4809,8 @@ impl AudioMixThread {
                 break;
             }
             let now = Instant::now();
-            let starved = (now.saturating_duration_since(next_due).as_nanos()
-                / period_nanos) as u64;
+            let starved =
+                (now.saturating_duration_since(next_due).as_nanos() / period_nanos) as u64;
             if core.requires_realtime_cadence() && starved > UNDERRUN_GRACE_BLOCKS {
                 telemetry
                     .underruns
@@ -4511,9 +4857,7 @@ impl AudioMixThread {
     /// `true` while the OS thread is running (manual mode reports `false`
     /// until [`Self::start`]).
     pub fn is_running(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     /// Blocks mixed and written to the sink.
@@ -4539,6 +4883,23 @@ impl AudioMixThread {
     /// Producer-side drops when the ring was full.
     pub fn dropped_commands(&self) -> u64 {
         self.ring.dropped_commands()
+    }
+
+    /// Shared telemetry atomics — the counters `report_line` folds in.
+    pub fn telemetry(&self) -> &AudioMixTelemetry {
+        &self.telemetry
+    }
+
+    /// Pop subtitle cues the mix thread staged at voice admission, in
+    /// admission order. The caller folds them into the synchronous
+    /// mixer's cue feeds so the sidecar file, stderr stream and UI cue
+    /// feed stay live on the dedicated path.
+    pub fn drain_subtitles(&self) -> Vec<SubtitleCueRecord> {
+        self.telemetry
+            .subtitles
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_else(|e| e.into_inner().drain(..).collect())
     }
 
     /// Ask the thread to stop and join it. Idempotent; also runs in `Drop`.
@@ -4733,12 +5094,19 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_rx = seen.clone();
         let mut pipe = DecodePipeline::spawn_with(move |job| {
-            seen_rx.lock().unwrap_or_else(|e| e.into_inner()).push(job.order);
+            seen_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job.order);
             decoded_outcome()
         })
         .unwrap();
         for i in 0..5u64 {
-            assert!(pipe.queue.push(test_decode_job(i, &format!("s{i}"), 1)).accepted);
+            assert!(
+                pipe.queue
+                    .push(test_decode_job(i, &format!("s{i}"), 1))
+                    .accepted
+            );
         }
         let mut got = Vec::new();
         for _ in 0..5 {
@@ -4750,7 +5118,10 @@ mod tests {
         }
         pipe.shutdown();
         assert_eq!(got, vec![0, 1, 2, 3, 4], "results must stay in order");
-        assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![0, 1, 2, 3, 4]
+        );
     }
 
     #[test]
@@ -4764,7 +5135,11 @@ mod tests {
         })
         .unwrap();
         for i in 0..8u64 {
-            assert!(pipe.queue.push(test_decode_job(i, &format!("s{i}"), 1)).accepted);
+            assert!(
+                pipe.queue
+                    .push(test_decode_job(i, &format!("s{i}"), 1))
+                    .accepted
+            );
         }
         // Let the worker pick up the first job, then close: the backlog
         // must be discarded — shutdown waits on at most the in-flight
@@ -4804,7 +5179,11 @@ mod tests {
         for h in [&h1, &h3] {
             std::fs::create_dir_all(dir.join(format!("objects/{}", &h[..2]))).unwrap();
         }
-        std::fs::write(dir.join(format!("objects/{}/{}", &h1[..2], h1)), b"ogg-bytes").unwrap();
+        std::fs::write(
+            dir.join(format!("objects/{}/{}", &h1[..2], h1)),
+            b"ogg-bytes",
+        )
+        .unwrap();
         std::fs::write(
             dir.join(format!("objects/{}/{}", &h3[..2], h3)),
             br#"{"test.ping": {"sounds": [{"name": "test/ping1"}]}}"#,
@@ -5115,7 +5494,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            rt.stats().events_submitted, 0,
+            rt.stats().events_submitted,
+            0,
             "stopped decode must never reach the mixer"
         );
         assert_eq!(rt.mixer.voice_count(), 0);
@@ -5146,7 +5526,10 @@ mod tests {
 
     impl AudioSink for CaptureSink {
         fn push(&mut self, pcm: &[i16]) -> Result<(), String> {
-            self.blocks.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(pcm);
+            self.blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(pcm);
             Ok(())
         }
         fn label(&self) -> &'static str {
@@ -5169,11 +5552,9 @@ mod tests {
     }
 
     fn mono_tone(frames: usize) -> Arc<DecodedPcm> {
-        Arc::new(DecodedPcm::Mono(
-            (0..frames)
-                .map(|i| (i as f32 * 0.05).sin() * 0.5)
-                .collect(),
-        ))
+        Arc::new(DecodedPcm::Mono(Arc::new(
+            (0..frames).map(|i| (i as f32 * 0.05).sin() * 0.5).collect(),
+        )))
     }
 
     fn play_cmd(voice_id: u64, pcm: &Arc<DecodedPcm>, pos: [f32; 3], category: i32) -> AudioCmd {
@@ -5187,6 +5568,7 @@ mod tests {
             attenuation_distance: 16.0,
             is_2d: false,
             category,
+            label: "test.tone".to_string(),
         }
     }
 
@@ -5205,6 +5587,7 @@ mod tests {
             attenuation_distance: 16.0,
             is_2d: true,
             category,
+            label: "test.tone".to_string(),
         }
     }
 
@@ -5248,7 +5631,7 @@ mod tests {
         // Strictly increasing ramp, all below the limiter knee: a wrap shows
         // up as a jump back to the first value.
         let clip: Vec<f32> = (0..64).map(|i| 0.1 + i as f32 * 0.005).collect();
-        let pcm = Arc::new(DecodedPcm::Mono(clip.clone()));
+        let pcm = Arc::new(DecodedPcm::Mono(Arc::new(clip.clone())));
         assert!(ring.try_push(play_looping_cmd(11, &pcm, SOUND_CATEGORY_WEATHER)));
         for _ in 0..3 {
             core.step_one_block(&ring, &telemetry);
@@ -5282,7 +5665,7 @@ mod tests {
     #[test]
     fn one_shot_voice_still_retires_at_sample_end() {
         let (mut core, captured, ring, telemetry) = capturing_core();
-        let pcm = Arc::new(DecodedPcm::Mono(vec![0.25; 64]));
+        let pcm = Arc::new(DecodedPcm::Mono(Arc::new(vec![0.25; 64])));
         assert!(ring.try_push(AudioCmd::PlayDecoded {
             voice_id: 61,
             pcm: Arc::clone(&pcm),
@@ -5293,6 +5676,7 @@ mod tests {
             attenuation_distance: 16.0,
             is_2d: true,
             category: SOUND_CATEGORY_BLOCK,
+            label: "test.tone".to_string(),
         }));
         for _ in 0..2 {
             core.step_one_block(&ring, &telemetry);
@@ -5314,7 +5698,7 @@ mod tests {
     #[test]
     fn empty_pcm_looping_voice_retires_without_hanging() {
         let (mut core, captured, ring, telemetry) = capturing_core();
-        let pcm = Arc::new(DecodedPcm::Mono(Vec::new()));
+        let pcm = Arc::new(DecodedPcm::Mono(Arc::new(Vec::new())));
         assert!(ring.try_push(play_looping_cmd(51, &pcm, SOUND_CATEGORY_WEATHER)));
         core.step_one_block(&ring, &telemetry);
         assert_eq!(telemetry.blocks_mixed.load(Ordering::Relaxed), 1);
@@ -5336,7 +5720,7 @@ mod tests {
     #[test]
     fn stop_voice_ramps_a_looping_voice_out_and_frees_the_slot() {
         let (mut core, captured, ring, telemetry) = capturing_core();
-        let pcm = Arc::new(DecodedPcm::Mono(vec![0.4; 4096]));
+        let pcm = Arc::new(DecodedPcm::Mono(Arc::new(vec![0.4; 4096])));
         assert!(ring.try_push(play_looping_cmd(31, &pcm, SOUND_CATEGORY_WEATHER)));
         core.step_one_block(&ring, &telemetry);
         let level = f32_to_s16(0.4);
@@ -5377,8 +5761,8 @@ mod tests {
     #[test]
     fn stop_category_stops_only_that_categories_voices() {
         let (mut core, captured, ring, telemetry) = capturing_core();
-        let rain = Arc::new(DecodedPcm::Mono(vec![0.2; 512]));
-        let ambience = Arc::new(DecodedPcm::Mono(vec![0.2; 512]));
+        let rain = Arc::new(DecodedPcm::Mono(Arc::new(vec![0.2; 512])));
+        let ambience = Arc::new(DecodedPcm::Mono(Arc::new(vec![0.2; 512])));
         assert!(ring.try_push(play_looping_cmd(41, &rain, SOUND_CATEGORY_WEATHER)));
         assert!(ring.try_push(play_looping_cmd(42, &ambience, SOUND_CATEGORY_AMBIENT)));
         core.step_one_block(&ring, &telemetry);
@@ -5391,9 +5775,7 @@ mod tests {
             core.step_one_block(&ring, &telemetry);
         }
         assert!(
-            !core.slots
-                .iter()
-                .any(|s| s.active && s.voice_id == 41),
+            !core.slots.iter().any(|s| s.active && s.voice_id == 41),
             "the stopped category's loop must be gone"
         );
         assert!(
@@ -5522,7 +5904,7 @@ mod tests {
             submerged: false,
         }));
         // Short tone so the voice ends inside the capture window.
-        let pcm = Arc::new(DecodedPcm::Mono(vec![0.5; 480]));
+        let pcm = Arc::new(DecodedPcm::Mono(Arc::new(vec![0.5; 480])));
         // Right-side source at -X, 4 m out (well inside 16 m range).
         assert!(ring.try_push(play_cmd(1, &pcm, [-4.0, 64.0, 0.0], 3)));
         for _ in 0..12 {
@@ -5610,9 +5992,7 @@ mod tests {
             "all slots should be sounding after the steal"
         );
         assert!(
-            core.slots
-                .iter()
-                .any(|s| s.active && s.voice_id == 1000),
+            core.slots.iter().any(|s| s.active && s.voice_id == 1000),
             "protected players-category voice must survive admission"
         );
         // Now flood with more ambient: the protected voice must STILL be
@@ -5624,9 +6004,7 @@ mod tests {
             core.step_one_block(&ring, &telemetry);
         }
         assert!(
-            core.slots
-                .iter()
-                .any(|s| s.active && s.voice_id == 1000),
+            core.slots.iter().any(|s| s.active && s.voice_id == 1000),
             "protected voice was stolen by ambient spam"
         );
         // And a 2D bypass voice (music/UI) is the last thing to go.
@@ -5640,6 +6018,7 @@ mod tests {
             attenuation_distance: 0.0,
             is_2d: true,
             category: SOUND_CATEGORY_MUSIC,
+            label: "music.test".to_string(),
         }));
         for _ in 0..4 {
             core.step_one_block(&ring, &telemetry);
@@ -5721,6 +6100,7 @@ mod tests {
             attenuation_distance: 16.0,
             is_2d: false,
             category: 3,
+            label: "test.thunder".to_string(),
         }));
         core.step_one_block(&ring, &telemetry);
         let engine = core
@@ -5737,6 +6117,269 @@ mod tests {
             "volume > 1 must admit the long-range class: {:?}",
             engine.acoustic_class()
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Dedicated-mix-thread bridge (AUDIO-PIPELINE-GUARD)
+    // ------------------------------------------------------------------
+
+    /// `stop_sound` on the ring must apply the packet's flag semantics:
+    /// `None` fields match everything, names normalize through
+    /// `normalize_sound_name`, and only matching voices stop.
+    #[test]
+    fn ring_stop_sound_matches_name_and_category_filters() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        let tone = mono_tone(8192);
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        assert!(ring.try_push(play_cmd(31, &tone, [0.0, 64.0, 8.0], 4)));
+        // Same label as 31 but a different category — a name-only stop
+        // must reach both; a category-scoped stop must reach only one.
+        assert!(ring.try_push(AudioCmd::PlayDecoded {
+            voice_id: 32,
+            pcm: Arc::clone(&tone),
+            pos: [0.0, 64.0, 8.0],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: false,
+            category: 9,
+            label: "test.tone".to_string(),
+        }));
+        assert!(ring.try_push(AudioCmd::PlayDecoded {
+            voice_id: 33,
+            pcm: Arc::clone(&tone),
+            pos: [0.0, 64.0, 8.0],
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: false,
+            category: 4,
+            label: "other.boom".to_string(),
+        }));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.voices_started.load(Ordering::Relaxed), 3);
+
+        // Name filter with a `minecraft:`-namespaced wire name: the
+        // packet's identifier form must still match the bare label.
+        assert!(ring.try_push(AudioCmd::StopSound {
+            category: None,
+            name: Some("minecraft:test.tone".to_string()),
+        }));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.voices_stopped.load(Ordering::Relaxed), 2);
+        assert!(
+            core.slots.iter().any(|s| s.active && s.voice_id == 33),
+            "the non-matching label must keep sounding"
+        );
+
+        // Category-only filter stops the survivor.
+        assert!(ring.try_push(AudioCmd::StopSound {
+            category: Some(4),
+            name: None,
+        }));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.voices_stopped.load(Ordering::Relaxed), 3);
+    }
+
+    /// An entity-bound `PlayDecoded` must voice at the tracked entity pose
+    /// — not the caller's placeholder position — and follow
+    /// `UpdateEntityPos` while it sounds.
+    #[test]
+    fn entity_bound_voice_admits_at_tracked_pose_and_follows_updates() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        assert!(ring.try_push(AudioCmd::UpdateEntityPos {
+            entity_id: 7,
+            pos: [3.0, 64.0, 3.0],
+            vel: [0.0; 3],
+        }));
+        core.step_one_block(&ring, &telemetry);
+
+        // `pos` is the caller's best guess (the listener) — admission must
+        // prefer the tracked entity pose, like `SoundMixer::admit`.
+        assert!(ring.try_push(AudioCmd::PlayDecoded {
+            voice_id: 41,
+            pcm: mono_tone(8192),
+            pos: [0.0, 64.0, 0.0],
+            entity_id: Some(7),
+            volume: 1.0,
+            pitch: 1.0,
+            attenuation_distance: 16.0,
+            is_2d: false,
+            category: 4,
+            label: "entity.test.mob".to_string(),
+        }));
+        core.step_one_block(&ring, &telemetry);
+        let slot = core
+            .slots
+            .iter()
+            .find(|s| s.active && s.voice_id == 41)
+            .expect("entity voice admitted");
+        assert_eq!(slot.position, [3.0, 64.0, 3.0]);
+        assert!(slot.engine.is_some(), "entity sound must spatialize");
+
+        assert!(ring.try_push(AudioCmd::UpdateEntityPos {
+            entity_id: 7,
+            pos: [5.0, 64.0, 3.0],
+            vel: [2.0, 0.0, 0.0],
+        }));
+        core.step_one_block(&ring, &telemetry);
+        let slot = core
+            .slots
+            .iter()
+            .find(|s| s.active && s.voice_id == 41)
+            .expect("entity voice still sounding");
+        assert_eq!(slot.position, [5.0, 64.0, 3.0]);
+        assert_eq!(slot.velocity, [2.0, 0.0, 0.0]);
+    }
+
+    /// Admission must stage the subtitle cue on the mix telemetry with the
+    /// event label and the block-rendered sample stamp, and retire a
+    /// finished voice through `voices_finished`.
+    #[test]
+    fn admission_stages_subtitle_cue_and_counts_voice_lifecycle() {
+        let (mut core, _captured, ring, telemetry) = capturing_core();
+        assert!(ring.try_push(AudioCmd::UpdateListener {
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            submerged: false,
+        }));
+        let tone = mono_tone(4096);
+        assert!(ring.try_push(play_cmd(51, &tone, [0.0, 64.0, 6.0], 4)));
+        core.step_one_block(&ring, &telemetry);
+        assert_eq!(telemetry.events_submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.voices_started.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.subtitle_cues.load(Ordering::Relaxed), 1);
+        {
+            let subs = telemetry
+                .subtitles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(subs.len(), 1);
+            let rec = subs.front().expect("one staged cue");
+            assert_eq!(rec.name, "test.tone");
+            assert_eq!(rec.at_sample, 0, "first block stamps sample 0");
+        }
+
+        // 4096 frames at 128/block retires after 32 blocks.
+        for _ in 0..40 {
+            core.step_one_block(&ring, &telemetry);
+        }
+        assert_eq!(telemetry.voices_finished.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.active_voices.load(Ordering::Relaxed), 0);
+    }
+
+    /// End-to-end on the production seam: `AudioRuntime` with a null sink
+    /// and the dedicated mix thread must voice ingested wire sounds
+    /// (placeholder path — no asset library), follow entity poses fed via
+    /// `update_entity_position`, honor `stop_sound`, and fold subtitle
+    /// cues + counters back for `report_line`.
+    #[test]
+    fn dedicated_mix_thread_voices_wire_events_stops_and_subtitles() {
+        let mut rt = foley_runtime(1.0);
+        rt.enable_dedicated_mix_thread();
+
+        fn counts(rt: &AudioRuntime) -> (u64, u64, u64) {
+            rt.mix_thread()
+                .map(AudioMixThread::telemetry)
+                .map(|t| {
+                    (
+                        t.voices_started.load(Ordering::Relaxed),
+                        t.voices_stopped.load(Ordering::Relaxed),
+                        t.events_submitted.load(Ordering::Relaxed),
+                    )
+                })
+                .unwrap_or_default()
+        }
+        let wait_for = |f: &dyn Fn(&AudioRuntime) -> bool, rt: &AudioRuntime| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if f(rt) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            f(rt)
+        };
+
+        // Positional `sound_effect`-shaped event → placeholder tone on the ring.
+        rt.ingest(&WireSoundEvent {
+            name: Some("test.ping".to_string()),
+            registry_id: None,
+            category: 4,
+            position: Some([1.0, 64.0, 1.0]),
+            entity_id: None,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            fixed_range: None,
+        });
+        // Entity-bound event for an untracked entity → unresolved counter,
+        // then the pose feed must reach the mix thread's entity map.
+        rt.ingest(&WireSoundEvent {
+            name: Some("test.boop".to_string()),
+            registry_id: None,
+            category: 4,
+            position: None,
+            entity_id: Some(42),
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+            fixed_range: None,
+        });
+        assert_eq!(rt.stats().entity_pos_unresolved, 1);
+        rt.update_entity_position(42, [5.0, 64.0, 5.0]);
+
+        assert!(
+            wait_for(&|rt| counts(rt).0 >= 2, &rt),
+            "both wire events must voice on the dedicated mix thread"
+        );
+        assert_eq!(
+            counts(&rt).2,
+            2,
+            "two PlayDecoded commands crossed the ring"
+        );
+
+        // stop_sound by name kills only the matching label.
+        rt.ingest_stop(&WireStopSound {
+            category: None,
+            name: Some("minecraft:test.ping".to_string()),
+        });
+        assert!(
+            wait_for(&|rt| counts(rt).1 >= 1, &rt),
+            "stop_sound must reach the mix thread"
+        );
+
+        // Subtitle cues staged at admission fold back into the sync mixer's
+        // feeds — the same queues the sidecar/stderr/UI path drains.
+        rt.service_mix_subtitles();
+        let cues = rt.mixer.drain_spatial_subtitle_cues();
+        let names: Vec<&str> = cues.iter().map(|c| c.label.as_str()).collect();
+        assert!(names.contains(&"test.ping"), "cues: {names:?}");
+        assert!(names.contains(&"test.boop"), "cues: {names:?}");
+
+        let line = rt.report_line();
+        assert!(line.contains("events=2"), "{line}");
+        assert!(line.contains("voices=2"), "{line}");
+        assert!(line.contains("placeholder=2"), "{line}");
+        assert!(line.contains("subtitles=2"), "{line}");
+        rt.finish();
     }
 }
 

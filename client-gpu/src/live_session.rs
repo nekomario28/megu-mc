@@ -5487,6 +5487,10 @@ impl LiveSession {
 
     /// Drain the UI's spatial cue feed independently from audio-side logging.
     pub fn drain_subtitle_cues(&mut self) -> Vec<SpatialSubtitleCue> {
+        // The dedicated mix thread stages cues on its telemetry queue —
+        // fold them into the synchronous mixer's feeds first so this drain
+        // sees one ordered stream regardless of which path voiced the sound.
+        self.audio.service_mix_subtitles();
         self.audio.mixer.drain_spatial_subtitle_cues()
     }
 
@@ -6684,12 +6688,16 @@ impl LiveSession {
     }
 
     /// Update a known entity location for entity-bound sound packets.
+    /// Also feeds the audio entity trackers so `sound_entity` voices
+    /// follow the mob instead of freezing at the ingest snapshot.
     pub fn set_entity_position(&mut self, entity_id: i32, position: [f64; 3]) {
         self.entity_positions.insert(entity_id, position);
+        self.audio.update_entity_position(entity_id, position);
     }
 
     pub fn remove_entity_position(&mut self, entity_id: i32) {
         self.entity_positions.remove(&entity_id);
+        self.audio.remove_entity_position(entity_id);
         // An orb that despawned (collected or merged) must not leave its XP
         // value behind for a later entity that reuses the id.
         self.experience_orb_values.remove(&entity_id);
@@ -6727,12 +6735,17 @@ impl LiveSession {
 
     /// Accept a decoded 0x68 or 0x67 sound event on the interactive client.
     pub fn ingest_sound_event(&mut self, mut event: WireSoundEvent) {
+        // Entity-bound sounds keep their `entity_id`: the mixer (or the
+        // dedicated mix thread) follows the live pose fed by
+        // `set_entity_position`, so the voice tracks the mob. The tracked
+        // position only seeds `event.position` as the admission-time
+        // emission point — clearing `entity_id` here is what froze
+        // entity sounds at the ingest snapshot.
         if let Some(position) = event
             .entity_id
             .and_then(|id| self.entity_positions.get(&id))
         {
             event.position = Some(position.map(|coord| coord as f32));
-            event.entity_id = None;
         }
         self.audio.ingest(&event);
     }
@@ -11045,9 +11058,11 @@ impl LiveSession {
         self.sync_local_player_render();
         if let Some(pose) = self.pose {
             // Dedicated mix thread: stream the pose over the lock-free
-            // ring instead of touching the caller-side mixer. The
-            // synchronous call stays the headless/unit-test fallback.
-            let sent = self.audio.submit_cmd_nonblocking(AudioCmd::UpdateListener {
+            // ring — `update_listener` below still runs for the
+            // caller-side mirrors (`listener_eye_pos` is the fallback
+            // emission point `submit_play` resolves for events carrying
+            // no position), so both paths stay fed.
+            self.audio.submit_cmd_nonblocking(AudioCmd::UpdateListener {
                 pos: [
                     pose.feet[0] as f32,
                     (pose.feet[1] + 1.62) as f32,
@@ -11058,12 +11073,11 @@ impl LiveSession {
                 pitch_deg: pose.pitch,
                 submerged: self.listener_submerged,
             });
-            if !sent {
-                self.audio
-                    .update_listener(pose.feet, Some(pose.yaw), Some(pose.pitch));
-            }
+            self.audio
+                .update_listener(pose.feet, Some(pose.yaw), Some(pose.pitch));
             if let Some(entity_id) = self.player_entity_id {
                 self.entity_positions.insert(entity_id, pose.feet);
+                self.audio.update_entity_position(entity_id, pose.feet);
             }
         }
     }
@@ -13939,6 +13953,7 @@ impl LiveSession {
                 ..
             } => {
                 self.entity_positions.insert(eid, [x, y, z]);
+                self.audio.update_entity_position(eid, [x, y, z]);
                 if let Ok(type_id) = u16::try_from(entity_type) {
                     if let Some(spec) = classify_entity_rig(type_id) {
                         // OptiFine CEM: a registered `.jem`/`.jpm` model whose
@@ -13968,6 +13983,7 @@ impl LiveSession {
             PlayEvent::RemoveEntities { eids } => {
                 for eid in &eids {
                     self.entity_positions.remove(eid);
+                    self.audio.remove_entity_position(*eid);
                     self.entity_rigs.remove(eid);
                     self.entity_equipment.retain(|(e, _), _| e != eid);
                     self.entity_metadata.remove(eid);
@@ -13980,6 +13996,7 @@ impl LiveSession {
             | PlayEvent::TeleportEntity { eid, .. } => {
                 if let Some(tracked) = self.world.entities.get(&eid) {
                     self.entity_positions.insert(eid, tracked.pos);
+                    self.audio.update_entity_position(eid, tracked.pos);
                 }
             }
             PlayEvent::SetEquipment { eid, entries } => {
@@ -14167,6 +14184,7 @@ impl LiveSession {
                 // mount, never the passenger directly: the seat owns the pose,
                 // and a second writer is what made riding jitter.
                 self.entity_positions.insert(vehicle, [x, y, z]);
+                self.audio.update_entity_position(vehicle, [x, y, z]);
                 let _ = self.world.apply_play_event(&PlayEvent::TeleportEntity {
                     eid: vehicle,
                     x,
@@ -15834,6 +15852,7 @@ impl LiveSession {
         self.audio.mixer.refresh_acoustics();
         self.pending_end_credits = false;
         self.entity_positions.clear();
+        self.audio.clear_entity_positions();
         self.entity_metadata.clear();
         if let (Some(player), Some(metadata)) = (self.player_entity_id, kept_player_metadata) {
             self.entity_metadata.insert(player, metadata);
