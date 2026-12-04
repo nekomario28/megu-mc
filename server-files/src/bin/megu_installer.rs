@@ -4712,7 +4712,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn runtime_data_detection_requires_item_potion_and_sound_facts() {
         let root = scratch_dir("component-facts");
         write_minimal_runtime_tree(&root);
