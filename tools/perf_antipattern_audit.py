@@ -85,7 +85,15 @@ BLOCKING = re.compile(
     rb'(?:std::)?thread::sleep'
     rb'|std::fs::(?:read|read_to_string|read_dir|write|create_dir_all)'
     rb'|(?:std::fs::)?File::(?:open|create)'
-    rb'|\.sync_all\s*\(')
+    rb'|\.sync_all\s*\('
+    # Synchronous GPU/chan waits on the render thread: an unbounded
+    # `wait_indefinitely` poll or a blocking/bounded `recv` parks the
+    # frame for as long as the GPU queue or peer takes — pacing waits
+    # belong in `about_to_wait`, never inside frame work.
+    rb'|wgpu::PollType::wait_indefinitely'
+    rb'|\.poll\s*\(\s*wgpu::PollType'
+    rb'|\.recv\s*\(\s*\)'
+    rb'|\.recv_timeout\s*\(')
 GPU_CREATE = re.compile(
     rb'\.create_(?:buffer_init|buffer|texture|render_pipeline|compute_pipeline)\s*\(')
 REMOVE_ZERO = re.compile(rb'\.remove\(\s*0\s*\)')

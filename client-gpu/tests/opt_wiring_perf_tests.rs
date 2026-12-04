@@ -130,7 +130,7 @@ fn compact_debug_hud_host_sampling_is_throttled_while_frame_stats_update() {
     // 500 ms — never once per frame.
     let dt = 1.0f32 / 120.0;
     for _ in 0..120 {
-        live.record_frame_and_refresh_compact_debug_hud(dt, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(dt, dt, &mut ui);
     }
 
     assert_eq!(live.frame_timings.frame_count(), 120);
@@ -181,7 +181,7 @@ fn compute_strategy_and_kernel_autotuner_are_consumed() {
     assert_eq!(live.active_kernel_mode(), expected_mode);
     let mut ui = UiState::new(); // compact debug HUD stays Off: autotuner still feeds
     for _ in 0..8 {
-        live.record_frame_and_refresh_compact_debug_hud(0.008, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.008, 0.008, &mut ui);
     }
     assert!(
         live.kernel_autotuner()

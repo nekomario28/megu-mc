@@ -41,6 +41,13 @@ class PerfAntipatternTests(unittest.TestCase):
             ('client-gpu/src/window.rs',
              'fn render_audit_probe() { std::fs::write("x", b"y"); }',
              'frame_blocking'),
+            ('client-gpu/src/window.rs',
+             'fn render_audit_probe(device: &Device) { '
+             'let _ = device.poll(wgpu::PollType::wait_indefinitely()); }',
+             'frame_blocking'),
+            ('client-gpu/src/renderer.rs',
+             'fn encode_audit_probe(rx: &Receiver<()>) { let _ = rx.recv(); }',
+             'frame_blocking'),
             ('client-gpu/src/live_session.rs',
              'fn render_voxel_probe() { std::thread::sleep(std::time::Duration::from_millis(1)); }',
              'frame_blocking'),

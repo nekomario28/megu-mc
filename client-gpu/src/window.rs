@@ -3126,6 +3126,14 @@ pub struct GpuApp {
     last_subworld_helm: Option<SubWorldHelmCmd>,
     last_frame: Instant,
     frame_start: Instant,
+    /// Wall time the last `get_current_texture` spent blocked on swapchain
+    /// backpressure (vsync/Fifo queue depth). Subtracted from the frame's
+    /// elapsed so adaptive work budgets see frame WORK, never pacing waits.
+    swapchain_acquire_wait: Duration,
+    /// Frame work (`render_frame` elapsed minus acquire wait) of the last
+    /// completed frame — the sample the mid-frame controller feeds use,
+    /// since this frame's own work is only known after submit.
+    last_frame_work: Duration,
     fatal: Option<String>,
     /// Multi-dimension seamless-gate registry + bounded destination
     /// chunk cache (`megu:portal_seamless_v1` tags 0x05-0x07), fed by
@@ -4353,6 +4361,8 @@ impl GpuApp {
             last_space_press: None,
             last_frame: Instant::now(),
             frame_start: Instant::now(),
+            swapchain_acquire_wait: Duration::ZERO,
+            last_frame_work: Duration::ZERO,
             fatal: None,
         };
         for message in startup_status {
@@ -4969,6 +4979,8 @@ impl GpuApp {
         user_shadow_quality: BuiltinShadowQuality,
         metrics_probe: &mut CpuSampler,
         active: &ActiveWindow,
+        frame_work: Duration,
+        acquire_wait: Duration,
     ) -> F3DebugOverlay {
         let mut overlay = F3DebugOverlay {
             enabled: true,
@@ -5013,6 +5025,14 @@ impl GpuApp {
             format!(
                 "Megu mesh: {} pending, {} uploads, {} deferred",
                 stats.mesh_jobs_pending, stats.pending_uploads, stats.deferred_uploads
+            ),
+            // Frame WORK vs swapchain-acquire backpressure: the split the
+            // adaptive budgets price. A large acquire share under vsync is
+            // pacing, not work — it must never reach the budget feeds.
+            format!(
+                "Megu frame: {:.2} ms work, {:.2} ms acquire",
+                frame_work.as_secs_f64() * 1_000.0,
+                acquire_wait.as_secs_f64() * 1_000.0,
             ),
         ];
         let host = sample_host_metrics(metrics_probe);
@@ -12891,7 +12911,9 @@ impl GpuApp {
 
         self.update_scene_settings(elapsed_secs);
         self.sync_live_scene(rain_level, elapsed_secs);
-        let live_hud_metadata = self.sync_live_hud(dt);
+        // The session's adaptive budgets consume the last completed frame's
+        // WORK time — this frame's own work is only known after submit.
+        let live_hud_metadata = self.sync_live_hud(dt, self.last_frame_work.as_secs_f32());
         let goggles_draw = self.build_block_inspector_overlay(viewport);
         // The frame camera is resolved before the live assets stage: the
         // entity/BER cull is vanilla's per-entity predicate against this
@@ -13495,7 +13517,7 @@ impl GpuApp {
         }
     }
 
-    fn sync_live_hud(&mut self, dt: f32) -> Option<LiveHudMetadata> {
+    fn sync_live_hud(&mut self, dt: f32, frame_work_sec: f32) -> Option<LiveHudMetadata> {
         let live = self.live.as_mut()?;
         // Chat rows before the clone, so the opt-in scroll lock can tell how
         // many lines actually arrived this frame.
@@ -13568,7 +13590,7 @@ impl GpuApp {
         // Natural + Fancy opts into the hybrid parallax set.
         live.cloud_deck_mode =
             cloud_deck_mode(self.ui.settings.visual.preset, self.render_config.clouds);
-        live.record_frame_and_refresh_compact_debug_hud(dt, &mut self.ui);
+        live.record_frame_and_refresh_compact_debug_hud(dt, frame_work_sec, &mut self.ui);
         let locale = self.ui.settings.locale;
         if self.live_ui_locale != Some(locale) {
             live.set_ui_locale(locale.code());
@@ -13995,6 +14017,8 @@ impl GpuApp {
                 self.active
                     .as_ref()
                     .expect("visible frame has an active window"),
+                self.last_frame_work,
+                self.swapchain_acquire_wait,
             );
             self.f3_overlay_built = Some(Instant::now());
         }
@@ -14536,7 +14560,13 @@ impl GpuApp {
             active.renderer.set_world_is_flat(live.world_is_flat());
         }
         let sky = active.renderer.set_camera(camera, w as f32 / h as f32);
-        match active.surface.get_current_texture() {
+        // Vsync/Fifo backpressure parks the render thread inside this call —
+        // time it separately so `observe_frame_budget` can price frame WORK
+        // instead of the pacing wait.
+        let acquire_start = Instant::now();
+        let surface_frame = active.surface.get_current_texture();
+        self.swapchain_acquire_wait = acquire_start.elapsed();
+        match surface_frame {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 let view = frame
@@ -14914,27 +14944,40 @@ impl GpuApp {
     }
 
     fn observe_frame_budget(&mut self, frame_begin: Instant) {
-        let stage = self.governor.observe_frame(frame_begin.elapsed());
-        // Live P95 feedback edge: the session's real measured
-        // frame-time window feeds the renderer's adaptive upload-budget
-        // controller — `upload_budget_p95_observations` counts each
-        // observation so the loop is provably live, not dead code. The
-        // Jain–Chlamtac P² streaming P95 is the primary source once its
-        // five markers bootstrap; the ring-window P95 covers startup.
+        // Frame WORK = render-loop elapsed minus the swapchain acquire's
+        // vsync/Fifo backpressure. Every adaptive work budget below prices
+        // this, never the raw elapsed: under vsync the elapsed sits at the
+        // refresh interval regardless of how cheap the frame was, which
+        // pins each controller's hold band and lets the budget PID's
+        // wound-up integral ratchet `budget_scale` to its floor.
+        let frame_work = frame_begin
+            .elapsed()
+            .saturating_sub(self.swapchain_acquire_wait);
+        self.last_frame_work = frame_work;
+        let stage = self.governor.observe_frame(frame_work);
+        // Live P95 feedback edge: the session's real measured frame-WORK
+        // window feeds the renderer's adaptive upload-budget controller —
+        // `upload_budget_p95_observations` counts each observation so the
+        // loop is provably live, not dead code. The Jain–Chlamtac P²
+        // streaming P95 is the primary source once its five markers
+        // bootstrap; the ring-window P95 covers startup. While any
+        // observation exists it owns `ChunkUploadBudget::adapt` — the
+        // renderer's own render-interval P95 is vsync-quantized like the
+        // frame period and yields to this feed.
         if let (Some(live), Some(active)) = (&mut self.live, &mut self.active) {
             let p95_ms = live
                 .p95_frame_ms()
                 .unwrap_or_else(|| live.frame_timings.frame_ms_p95());
             if p95_ms.is_finite() && p95_ms > 0.0 {
                 active.renderer.observe_frame_p95_ms(p95_ms);
-            }
-            // The same measured P95 feeds the mesher-side upload budget
-            // inside the live world — `MeshCache::report_frame_time_p95_us`
-            // adapts `MeshCache::upload_budget`, which previously had no
-            // production caller.
-            let mesh_p95_us = active.renderer.last_upload_frame_p95_us();
-            if mesh_p95_us.is_finite() && mesh_p95_us > 0.0 {
-                live.world.mesh_cache.report_frame_time_p95_us(mesh_p95_us);
+                // The same measured work-P95 feeds the mesher-side upload
+                // budget inside the live world — `MeshCache::report_frame_time_p95_us`
+                // adapts `MeshCache::upload_budget`, which previously had no
+                // production caller and was fed the renderer's
+                // render-interval (period) P95.
+                live.world
+                    .mesh_cache
+                    .report_frame_time_p95_us(p95_ms * 1_000.0);
             }
         }
         self.apply_governor_stage(stage);
@@ -21716,7 +21759,7 @@ mod tests {
         let mut live = LiveSession::offline_with_null_audio();
         live.push_chat_line("<Steve> one".to_string());
         app.attach_live(live);
-        app.sync_live_hud(0.05);
+        app.sync_live_hud(0.05, 0.05);
         app.ui.chat_scroll.scroll_by(2);
 
         // Vanilla: the newest line wins, so the offset never moves.
@@ -21724,7 +21767,7 @@ mod tests {
             .as_mut()
             .expect("live session")
             .push_chat_line("<Alex> two".to_string());
-        app.sync_live_hud(0.05);
+        app.sync_live_hud(0.05, 0.05);
         assert_eq!(app.ui.chat_scroll.scroll_offset, 2);
         assert_eq!(app.ui.chat_scroll.unread_while_scrolled, 0);
 
@@ -21734,7 +21777,7 @@ mod tests {
             .as_mut()
             .expect("live session")
             .push_chat_line("<Steve> three".to_string());
-        app.sync_live_hud(0.05);
+        app.sync_live_hud(0.05, 0.05);
         assert!(app.ui.chat_scroll.unread_while_scrolled >= 1);
         assert!(app.ui.chat_scroll.scroll_offset > 2);
     }

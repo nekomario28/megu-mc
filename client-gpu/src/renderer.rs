@@ -4099,6 +4099,14 @@ impl TransferTopologyBudget {
     }
 }
 
+/// Bound on one [`UploadStagingRing::stage_copy`] map wait: the slot's
+/// prior submitted copies normally finish in microseconds, so a slot
+/// still busy after this budget means the GPU queue is behind — the
+/// write falls back to `queue.write_buffer` instead of parking the
+/// render thread. Per batch at most `staging_ring_slots` calls can burn
+/// it before the no-free-slot path takes over.
+const STAGE_COPY_MAP_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// Persistent `MAP_WRITE | COPY_SRC` staging ring backing chunk uploads:
 /// `slot_count` fixed-size staging buffers rotate through staged copies
 /// so steady-state uploads issue zero `create_buffer` calls. Each
@@ -4230,17 +4238,23 @@ impl UploadStagingRing {
         slice.map_async(wgpu::MapMode::Write, move |result| {
             let _ = tx.send(result);
         });
+        // The map resolves once this slot's prior submitted copies finish —
+        // under GPU backlog that is real frame time parked on the render
+        // thread, once per staged section write. Bound the wait and let the
+        // designed `write_buffer` fallback serve instead of stalling on
+        // `wait_indefinitely`.
         let mapped = device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())
-            .and_then(|_| {
-                rx.recv()
-                    .map_err(|_| "map_async channel closed".to_string())
-                    .and_then(|r| r.map_err(|e| format!("map_async: {e}")))
-            });
-        if mapped.is_err() {
-            // A staging slot that will not map must never stall uploads:
-            // fall back to the queue's own staging path and count it.
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(STAGE_COPY_MAP_WAIT),
+            })
+            .ok()
+            .and_then(|_| rx.recv_timeout(STAGE_COPY_MAP_WAIT).ok())
+            .and_then(|result| result.ok());
+        if mapped.is_none() {
+            // A staging slot that will not map inside its budget must never
+            // stall uploads: fall back to the queue's own staging path and
+            // count it.
             self.staging_ring_fallbacks += 1;
             queue.write_buffer(dst, dst_offset, bytes);
             return;
@@ -5191,9 +5205,19 @@ pub struct GpuRenderer {
     pub gpu_indirect_record_uploads_skipped: u64,
     /// Frame-depth pyramid builds recorded after composed world passes.
     pub gpu_hiz_pyramid_builds: u64,
-    /// Real frame-P95 observations fed to the upload budget through
-    /// [`Self::observe_frame_p95_ms`], cumulative.
+    /// Frame-P95 observations fed to the upload budget through the P95
+    /// edges ([`Self::observe_frame_p95_ms`] and the internal
+    /// render-interval measurement), cumulative.
     pub upload_budget_p95_observations: u64,
+    /// `true` once an external frame-cost feed exists — the window's
+    /// `observe_frame_p95_ms` calls carry frame WORK time (swapchain
+    /// backpressure excluded), while this renderer's own
+    /// `upload_frame_ms` ring measures render-to-render intervals that
+    /// are vsync-quantized like the frame period. Once latched, the
+    /// external feed owns [`ChunkUploadBudget::adapt`] and the internal
+    /// interval measurement keeps only feeding the diagnostic
+    /// `last_upload_frame_p95_us`.
+    external_p95_feed: bool,
     /// Transfer-layer sizing from the memory topology
     /// ([`MemoryTransferStrategy`] x [`MemoryFootprintClass`]) — never a
     /// quality dial.
@@ -14945,6 +14969,7 @@ impl GpuRenderer {
             gpu_indirect_record_uploads_skipped: 0,
             gpu_hiz_pyramid_builds: 0,
             upload_budget_p95_observations: 0,
+            external_p95_feed: false,
             transfer_budget,
             memory_footprint_class,
             staging_ring_uploads: 0,
@@ -18658,7 +18683,20 @@ impl GpuRenderer {
             }
         }
         self.upload_budget.begin_frame();
-        if self.upload_frame_ms.is_empty() {
+        if self.external_p95_feed {
+            // An external frame-cost feed (the window's
+            // `observe_frame_p95_ms`, carrying frame WORK time) owns
+            // `adapt`: this ring's render-to-render interval is
+            // vsync-quantized like the frame period, so adapting on it
+            // would pin the hold band or double-throttle beside the
+            // honest signal. The interval P95 still refreshes for the
+            // `last_upload_frame_p95_us` diagnostic.
+            self.last_upload_frame_p95_us = if self.upload_frame_ms.is_empty() {
+                0.0
+            } else {
+                self.upload_frame_p95_us()
+            };
+        } else if self.upload_frame_ms.is_empty() {
             // No measured interval yet — `adapt(0)` reads as "no
             // evidence of stress" and lets the adaptive cap regrow.
             self.upload_budget.adapt(0.0);
@@ -18667,7 +18705,8 @@ impl GpuRenderer {
             // The counted live feedback edge: real measured frame P95.
             let p95_ms = self.upload_frame_p95_us() / 1_000.0;
             self.last_upload_frame_p95_us = p95_ms * 1_000.0;
-            self.observe_frame_p95_ms(p95_ms);
+            self.upload_budget.adapt(p95_ms * 1_000.0);
+            self.upload_budget_p95_observations += 1;
         }
         self.drain_pending_uploads();
         self.flush_region_arenas();
@@ -19358,26 +19397,31 @@ impl GpuRenderer {
         self.gpu_indirect_enabled = enabled;
     }
 
-    /// Feed one real frame-time P95 observation (milliseconds) into the
+    /// Feed one real frame-cost P95 observation (milliseconds) into the
     /// upload budget's adaptive controller — the render/governor loop's
-    /// live feedback edge. [`Self::begin_render_upload_frame`] calls this
-    /// with the renderer's own measured window; `GpuApp` additionally
-    /// feeds the session's `FrameTimingStats` P95 on windowed frames.
+    /// live feedback edge. [`Self::begin_render_upload_frame`] feeds the
+    /// renderer's own measured render-interval window while no external
+    /// feed exists; this call is the windowed/embedder edge and latches
+    /// [`Self::external_p95_feed`], after which the external WORK-time P95
+    /// owns `adapt` (the internal interval is vsync-quantized).
     pub fn observe_frame_p95_ms(&mut self, p95_ms: f64) {
         self.upload_budget.adapt(p95_ms * 1_000.0);
         self.upload_budget_p95_observations += 1;
+        self.external_p95_feed = true;
     }
 
-    /// The windowed frame-P95 [`Self::begin_render_upload_frame`] last
-    /// measured, in microseconds (`0.0` before the first interval). The
-    /// window loop forwards it to the live world's
-    /// `MeshCache::report_frame_time_p95_us` so the mesher-side upload
-    /// budget adapts on the same observation.
+    /// The render-interval P95 [`Self::begin_render_upload_frame`] last
+    /// measured, in microseconds (`0.0` before the first interval) —
+    /// diagnostic only: it is vsync-quantized like the frame period, so
+    /// the windowed upload budgets consume the session's frame-WORK P95
+    /// through [`Self::observe_frame_p95_ms`] instead.
     pub fn last_upload_frame_p95_us(&self) -> f64 {
         self.last_upload_frame_p95_us
     }
 
-    /// Real P95 observations fed through [`Self::observe_frame_p95_ms`].
+    /// Frame-P95 observations fed through the upload-budget edges —
+    /// the internal render-interval measurement (headless/embedder
+    /// loops) or [`Self::observe_frame_p95_ms`] (windowed feeds).
     pub fn upload_budget_p95_observations(&self) -> u64 {
         self.upload_budget_p95_observations
     }

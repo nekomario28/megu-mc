@@ -3770,7 +3770,8 @@ pub struct LiveSession {
     /// `/proc`/DRM reads the compact debug HUD would otherwise do every frame.
     pub sys_sample_count: u64,
     /// Adaptive packed-nibble kernel autotuner seeded from
-    /// `compute_strategy` and fed real frame times by
+    /// `compute_strategy` and fed real frame WORK times (swapchain
+    /// backpressure excluded) by
     /// `record_frame_and_refresh_compact_debug_hud` and real mesh-batch durations
     /// by [`Self::poll`].
     kernel_autotuner: KernelAutotuner,
@@ -3790,13 +3791,15 @@ pub struct LiveSession {
     /// Counted challenger-probe dispatches — proves the probe loop
     /// executes live, not just exists.
     kernel_probe_count: u64,
-    /// Jain–Chlamtac `P²` streaming frame-time quantiles (136 bytes
+    /// Jain–Chlamtac `P²` streaming frame-WORK-time quantiles (136 bytes
     /// each, zero heap): P95 feeds the anti-windup budget PID and the
     /// window's upload-budget edge; P99 is the live 1%-low telemetry.
+    /// Work time excludes swapchain-acquire backpressure — see
+    /// [`Self::record_frame_and_refresh_compact_debug_hud`].
     frame_p2_p95: P2QuantileEstimator,
     frame_p2_p99: P2QuantileEstimator,
     /// Anti-windup PID regulating the per-poll mesh-rebuild budget
-    /// scale toward a 60 FPS-class frame time from the streaming P95.
+    /// scale toward a 60 FPS-class frame WORK time from the streaming P95.
     pid_budget: PidBudgetController,
     /// Latest PID output in `[0.05, 1.0]`; `1.0` until the P² P95
     /// bootstraps its five markers. `mesh_rebuild_budget` multiplies
@@ -4794,7 +4797,7 @@ impl LiveSession {
         let hw_caps = detect_host_hardware_caps();
         let compute_strategy = select_compute_strategy(&hw_caps);
         // Seed the autotuner with the strategy's static kernel preference;
-        // `record_frame_and_refresh_compact_debug_hud` feeds it real frame times.
+        // `record_frame_and_refresh_compact_debug_hud` feeds it real frame WORK times.
         let kernel_autotuner =
             KernelAutotuner::new(if compute_strategy.prefer_lut_over_recompute() {
                 ComputeKernelMode::LutBatch
@@ -10668,7 +10671,7 @@ impl LiveSession {
     /// what lets `observe_sample` enter its challenger-evaluation block
     /// at all — feeding it only `selected_mode()` kept every challenger
     /// statistic at zero samples forever. The dispatched mode is
-    /// recorded in `executed_kernel_mode` so the frame-time feed in
+    /// recorded in `executed_kernel_mode` so the frame-work feed in
     /// `record_frame_and_refresh_compact_debug_hud` credits the same arm the poll
     /// ran.
     fn dispatch_kernel_mode(&mut self) -> ComputeKernelMode {
@@ -12364,13 +12367,14 @@ impl LiveSession {
         self.autotuner_sample_count
     }
 
-    /// Streaming P² P95 of live frame times (ms) — `None` until five
-    /// valid samples bootstrap the five-marker estimate.
+    /// Streaming P² P95 of live frame WORK times (ms) — swapchain
+    /// backpressure excluded — `None` until five valid samples bootstrap
+    /// the five-marker estimate.
     pub fn p95_frame_ms(&self) -> Option<f64> {
         self.frame_p2_p95.estimate()
     }
 
-    /// Streaming P² P99 of live frame times (ms) — the 1%-low edge.
+    /// Streaming P² P99 of live frame WORK times (ms) — the 1%-low edge.
     pub fn p99_frame_ms(&self) -> Option<f64> {
         self.frame_p2_p99.estimate()
     }
@@ -12406,37 +12410,53 @@ impl LiveSession {
     }
 
     /// Record frame timing and advance visual transitions before HUD rendering.
+    ///
+    /// `frame_dt_sec` is the frame PERIOD (begin-to-begin wall time) — it
+    /// drives animation clocks, the HUD fps ring and the compact-HUD sampler.
+    /// `frame_work_sec` is the frame WORK (render-loop elapsed minus
+    /// swapchain-acquire backpressure) and is the only honest input for the
+    /// adaptive work budgets below: under vsync or an fps cap the period is
+    /// pinned at the pacing interval no matter how cheap the frame was, so a
+    /// period-fed P95 sits inside every controller's hold band forever and
+    /// the budget PID's wound-up integral ratchets `budget_scale` to its
+    /// floor — the chronic mesh-starvation behind visible "gaku-gaku".
+    /// A non-positive/non-finite work sample skips the controller feeds
+    /// (first frame, headless callers that only know the period).
     pub fn record_frame_and_refresh_compact_debug_hud(
         &mut self,
         frame_dt_sec: f32,
+        frame_work_sec: f32,
         ui: &mut UiState,
     ) {
         self.sync_kinetic_live_parts(frame_dt_sec);
         let frame_us = f64::from(frame_dt_sec) * 1_000_000.0;
         let frame_ms = frame_us / 1_000.0;
         self.frame_timings.push_frame_ms(frame_ms);
-        // P² streaming quantiles over the live frame stream: P95 prices
+        // P² streaming quantiles over the live frame-WORK stream: P95 prices
         // the budget PID and the window's upload edge, P99 is the
         // 1%-low telemetry — O(1) memory, no heap per sample.
-        self.frame_p2_p95.observe(frame_ms);
-        self.frame_p2_p99.observe(frame_ms);
-        // Feed the adaptive kernel autotuner real frame-time feedback; the
-        // controller discards out-of-range samples itself. The sample
-        // credits the mode the poll actually dispatched under — during a
-        // challenger probe that is the probed arm, not the incumbent.
-        let frame_ns = (f64::from(frame_dt_sec) * 1_000_000_000.0) as u64;
-        let kernel_mode = self.executed_kernel_mode;
-        self.kernel_autotuner.observe_sample(kernel_mode, frame_ns);
-        self.autotuner_sample_count += 1;
-        // The discounted-UCB bandit prices the drain profile this poll
-        // actually ran — `select_arm` in `poll` picked it, this frame's
-        // measured cost scores it.
-        self.ducb.observe(self.ducb_arm_selected, frame_ns);
-        self.ducb_sample_count += 1;
-        // Anti-windup PID consumes the streaming P95 once the five-marker
-        // bootstrap lands; `mesh_rebuild_budget` multiplies by the scale.
-        if let Some(p95_ms) = self.frame_p2_p95.estimate() {
-            self.budget_scale = self.pid_budget.update(p95_ms);
+        if frame_work_sec.is_finite() && frame_work_sec > 0.0 {
+            let work_ms = f64::from(frame_work_sec) * 1_000.0;
+            self.frame_p2_p95.observe(work_ms);
+            self.frame_p2_p99.observe(work_ms);
+            // Feed the adaptive kernel autotuner real frame-time feedback; the
+            // controller discards out-of-range samples itself. The sample
+            // credits the mode the poll actually dispatched under — during a
+            // challenger probe that is the probed arm, not the incumbent.
+            let frame_ns = (f64::from(frame_work_sec) * 1_000_000_000.0) as u64;
+            let kernel_mode = self.executed_kernel_mode;
+            self.kernel_autotuner.observe_sample(kernel_mode, frame_ns);
+            self.autotuner_sample_count += 1;
+            // The discounted-UCB bandit prices the drain profile this poll
+            // actually ran — `select_arm` in `poll` picked it, this frame's
+            // measured cost scores it.
+            self.ducb.observe(self.ducb_arm_selected, frame_ns);
+            self.ducb_sample_count += 1;
+            // Anti-windup PID consumes the streaming P95 once the five-marker
+            // bootstrap lands; `mesh_rebuild_budget` multiplies by the scale.
+            if let Some(p95_ms) = self.frame_p2_p95.estimate() {
+                self.budget_scale = self.pid_budget.update(p95_ms);
+            }
         }
         if frame_dt_sec.is_finite() && frame_dt_sec > 0.0 {
             self.compact_debug_hud_sys_accum_ms += frame_dt_sec * 1_000.0;
@@ -21360,9 +21380,9 @@ mod tests {
         assert!(live.chunk_fades.is_fading(0, 0));
 
         let mut ui = UiState::new();
-        live.record_frame_and_refresh_compact_debug_hud(0.125, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.125, 0.125, &mut ui);
         assert!((live.chunk_fades.fade_alpha(0, 0) - 0.5).abs() < 0.001);
-        live.record_frame_and_refresh_compact_debug_hud(0.125, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.125, 0.125, &mut ui);
         assert!(!live.chunk_fades.is_fading(0, 0));
 
         live.apply_event(ClientPlayEvent::Play(PlayEvent::UnloadChunk {
@@ -21378,7 +21398,7 @@ mod tests {
         let (mut live, _) = session();
         let mut ui = UiState::new();
         ui.settings.qol.compact_debug_hud.enabled = false;
-        live.record_frame_and_refresh_compact_debug_hud(0.02, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.02, 0.02, &mut ui);
         assert_eq!(live.frame_timings.frame_count(), 1);
         assert_eq!(ui.hud.compact_debug_hud_data.fps, None);
 
@@ -21387,7 +21407,7 @@ mod tests {
             ui.settings.qol.compact_debug_hud_preset(),
             CompactDebugHudPreset::Basic
         );
-        live.record_frame_and_refresh_compact_debug_hud(0.02, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.02, 0.02, &mut ui);
         assert!((ui.hud.compact_debug_hud_data.fps.unwrap() - 50.0).abs() < 0.01);
         assert!((ui.hud.compact_debug_hud_data.fps_one_percent_low.unwrap() - 50.0).abs() < 0.01);
         assert_eq!(ui.hud.compact_debug_hud_data.loaded_chunks, Some(0));
@@ -21397,7 +21417,7 @@ mod tests {
             ui.settings.qol.compact_debug_hud_preset(),
             CompactDebugHudPreset::Advanced
         );
-        live.record_frame_and_refresh_compact_debug_hud(0.04, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(0.04, 0.04, &mut ui);
         assert_eq!(live.frame_timings.frame_count(), 3);
         assert!((live.frame_timings.frame_ms_avg() - 26.666_666).abs() < 0.001);
         assert!((ui.hud.compact_debug_hud_data.fps.unwrap() - 37.5).abs() < 0.01);
@@ -24407,6 +24427,66 @@ mod tests {
         );
     }
 
+    /// Vsync-locked cheap frames: the adaptive work budgets must price
+    /// frame WORK (5 ms here), never the 16.67 ms period vsync pins — a
+    /// period-fed P95 sits inside every controller's hold band forever and
+    /// the budget PID's wound-up integral ratchets `budget_scale` to its
+    /// floor, the chronic mesh starvation behind visible stutter.
+    #[test]
+    fn frame_budgets_consume_work_time_not_vsync_period() {
+        let (mut live, _tx) = session();
+        let mut ui = UiState::new();
+        // 240 vsync-locked 60 Hz frames whose real work is only 5 ms.
+        for _ in 0..240 {
+            live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, 0.005, &mut ui);
+        }
+        let p95 = live
+            .p95_frame_ms()
+            .expect("P² P95 bootstraps on work samples");
+        assert!(
+            p95 < 10.0,
+            "P95 must track frame WORK (~5 ms), got {p95} ms — a \
+             period-fed signal would read ~16.7 ms here"
+        );
+        assert!(
+            live.frame_budget_scale() > 0.9,
+            "cheap vsync-locked frames must keep the PID at full budget, \
+             got {}",
+            live.frame_budget_scale()
+        );
+        // The HUD fps ring still records the real period — 60 fps, not 200.
+        assert!(
+            (live.frame_timings.frame_ms_avg() - 1000.0 / 60.0).abs() < 0.5,
+            "HUD timing keeps the frame period: {}",
+            live.frame_timings.frame_ms_avg()
+        );
+    }
+
+    /// A non-positive work sample (first frame, or a headless caller that
+    /// only knows the period) must not feed the adaptive controllers — a
+    /// 0 ms "frame" would poison the P² quantiles low and read as
+    /// unbounded headroom.
+    #[test]
+    fn nonpositive_frame_work_skips_budget_feeds() {
+        let (mut live, _tx) = session();
+        let mut ui = UiState::new();
+        for _ in 0..8 {
+            live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, 0.0, &mut ui);
+        }
+        assert!(
+            live.p95_frame_ms().is_none(),
+            "zero work samples must not bootstrap the P² estimate"
+        );
+        assert_eq!(live.autotuner_samples(), 0);
+        assert_eq!(live.ducb_samples(), 0);
+        assert_eq!(live.frame_budget_scale(), 1.0);
+        assert_eq!(
+            live.frame_timings.frame_count(),
+            8,
+            "HUD ring still records"
+        );
+    }
+
     #[test]
     fn poll_consumes_ducb_select_arm_as_drain_profile() {
         let (mut live, _tx) = session();
@@ -24417,7 +24497,7 @@ mod tests {
         for _ in 0..4 {
             live.poll([8.0, 20.0, 24.0], &[]);
             caps.push((live.ducb_selected_arm(), live.offthread_submit_cap()));
-            live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, &mut ui);
+            live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, 1.0 / 60.0, &mut ui);
         }
         assert_eq!(
             caps,
@@ -24578,7 +24658,7 @@ mod tests {
         // The samples must flow into the Compact Debug HUD copy path as well.
         let mut ui = megu_ui::state::UiState::new();
         ui.settings.qol.compact_debug_hud.enabled = true;
-        live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, &mut ui);
+        live.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, 1.0 / 60.0, &mut ui);
         assert!(
             ui.hud.compact_debug_hud_data.mspt.is_some()
                 && ui.hud.compact_debug_hud_data.tps.is_some(),
