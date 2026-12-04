@@ -19,10 +19,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use megu_client_ui::draw::{
-    GLYPH_SIZE, TextMetrics, UiColor, UiDrawList, clear_font_atlas, clear_text_metrics,
-    build_font_atlas, font_atlas, glyph_advance, install_font_atlas, install_text_metrics,
-    installed_advance, line_height, rasterize_draw_list, tessellate_draw_list, text_height,
-    text_width,
+    FONT_ATLAS_HEIGHT, FONT_ATLAS_WIDTH, GLYPH_SIZE, TextMetrics, UiColor, UiDrawList,
+    clear_font_atlas, clear_text_metrics, build_font_atlas, font_atlas, font_atlas_rgba,
+    glyph_advance, install_font_atlas, install_text_metrics, installed_advance, line_height,
+    rasterize_draw_list, tessellate_draw_list, text_height, text_width,
 };
 use megu_client_ui::font_cjk::{
     GlyphAtlas, GlyphBitmap, ProviderCell, clear_external_font, install_external_font,
@@ -327,6 +327,56 @@ fn provider_cell_wins_over_a_unifont_glyph_for_the_same_codepoint() {
     let ys: Vec<i32> = mesh.vertices.iter().map(|v| v.position[1] as i32).collect();
     assert_eq!(*ys.iter().min().unwrap(), 20, "`ascent: 7` puts the box top on the baseline");
     assert_eq!(*ys.iter().max().unwrap(), 28, "8 px provider box");
+
+    reset_installs();
+}
+
+/// The GPU consumes exactly what [`install_font_atlas`] publishes:
+/// `GpuRenderer::upload_font_atlas` accepts a sheet only when its pixel
+/// buffer covers `width * height * 4`, and every baked provider rect the
+/// tessellator emits must land inside that same image — `ClampToEdge`
+/// turns an out-of-range UV into solid edge texels, the white-block
+/// regression class. A sheet that fails either check is *silently*
+/// substituted: the renderer keeps sampling the previous texture while
+/// the CPU UV space already moved. Pin the publish contract on a real
+/// provider sheet so the swap can never half-land again.
+#[test]
+fn installed_sheet_satisfies_the_gpu_upload_contract() {
+    let _guard = pipeline();
+    reset_installs();
+    let mut atlas = GlyphAtlas::default();
+    atlas.insert_cell('é', accented_e_acute());
+    install_external_font(atlas);
+    let sheet = build_font_atlas();
+    install_font_atlas(sheet);
+
+    let installed = font_atlas();
+    assert!(installed.width > 0 && installed.height > 0);
+    assert!(
+        installed.rgba.len() >= installed.width as usize * installed.height as usize * 4,
+        "upload_font_atlas rejects a short rgba — the sheet must carry every texel"
+    );
+    // The install must actually have swapped the sheet: a provider chain
+    // extends it below the built-in tile region, so the published dims can
+    // no longer be the built-in ones.
+    assert!(
+        (installed.width, installed.height) != (FONT_ATLAS_WIDTH, FONT_ATLAS_HEIGHT),
+        "install_font_atlas must publish the extended provider sheet, not the built-in one"
+    );
+    assert_eq!(
+        font_atlas_rgba().len(),
+        installed.rgba.len(),
+        "font_atlas_rgba must expose the same payload the GPU upload consumes"
+    );
+    // Every baked provider rect stays inside the sheet it was baked into.
+    let cell = installed.cell('é').expect("provider cell must be baked");
+    for uv in cell.uv {
+        assert!(
+            (0.0..=1.0).contains(&uv),
+            "provider cell uv {:?} escapes the sheet it indexes",
+            cell.uv
+        );
+    }
 
     reset_installs();
 }

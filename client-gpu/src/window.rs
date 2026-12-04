@@ -4931,6 +4931,18 @@ impl GpuApp {
         if self.vanilla_ascii_loaded && self.vanilla_unifont_loaded {
             return;
         }
+        // The probe publishes three pieces as one commit — the glyph atlas,
+        // the baked provider sheet every text quad's UVs index, and the GPU
+        // texture those UVs sample. Without a live renderer the sheet would
+        // swap CPU-side while `ui-font-atlas` kept the built-in image
+        // `GpuRenderer::new` uploaded at construction, and the loaded
+        // latches would then suppress every later probe: each quad samples
+        // texels the new UV space never painted (the beta.3 white-block
+        // regression). Defer the whole probe until `init_gpu` has published
+        // `self.active`, so a partial commit is unrepresentable.
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
         if let Some(load) =
             crate::vanilla_font::try_load_local_minecraft_fonts_detailed(&self.session_paths)
         {
@@ -4942,9 +4954,7 @@ impl GpuApp {
             // so the sheet and the atlas must be installed together.
             let sheet = megu_ui::draw::build_font_atlas();
             megu_ui::draw::install_font_atlas(sheet.clone());
-            if let Some(active) = self.active.as_mut() {
-                active.renderer.upload_font_atlas(&sheet);
-            }
+            active.renderer.upload_font_atlas(&sheet);
         }
     }
 
@@ -7843,6 +7853,12 @@ impl GpuApp {
             crate::vanilla_font::set_font_options(desired_font_options);
             self.vanilla_ascii_loaded = false;
             self.vanilla_unifont_loaded = false;
+            // Dropping the latches only helps if something re-probes:
+            // Vanilla re-resolves the provider chain (`flb`) on this exact
+            // change, so run the probe now. It commits the glyph atlas,
+            // baked sheet and GPU upload together and defers itself while
+            // no renderer exists (boot apply before `init_gpu`).
+            self.maybe_load_vanilla_fonts();
         }
         // Built-in sorting stays off unless the player opted in *and* no
         // installed mod already owns the feature: the Mod Manager's deference
@@ -10601,11 +10617,6 @@ impl GpuApp {
             }
         }
         self.ensure_vanilla_assets_bootstrap();
-        // Same local-install scan feeds the font pipeline: a real
-        // `ascii.png` + Unifont `.hex` upgrade text rendering to the
-        // authentic vanilla font when the host has 1.21.1 installed.
-        // Silent no-op on offline hosts / CI.
-        self.maybe_load_vanilla_fonts();
         // The same JAR feeds the GUI-sprite atlas (`widget/*` chrome →
         // `ui_quad` binding 5). First call decodes; later `init_gpu`s
         // just re-upload the resident atlas after device/surface loss.
@@ -10655,6 +10666,13 @@ impl GpuApp {
         self.active = Some(active);
         let settings = self.ui.settings.clone();
         self.apply_settings(&settings);
+        // Same local-install scan feeds the font pipeline: a real
+        // `ascii.png` + Unifont `.hex` upgrade text rendering to the
+        // authentic vanilla font when the host has 1.21.1 installed.
+        // Runs only after `self.active` is published — the probe commits
+        // the baked sheet and its GPU upload as one unit. Silent no-op on
+        // offline hosts / CI.
+        self.maybe_load_vanilla_fonts();
         self.maybe_regrab();
         Ok(())
     }
