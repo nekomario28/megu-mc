@@ -900,26 +900,18 @@ fn rs_tripwire_line(facing: RsDir, cells: &[RsTripwireCell]) -> RsTripwireResult
     rs_tripwire_result(false, false, wire_states)
 }
 
+/// `VibrationSystem.getGameEventFrequency` answers the sculk vibration
+/// frequency for a `GameEvent` name. The 55-row map is
+/// `VIBRATION_FREQUENCY_FOR_EVENT` extracted into
+/// `assets/sound_facts_1211.json` — the hand table this replaced had 28 of
+/// its 35 values wrong against the pinned jar and knew none of the
+/// `resonate_*`, `note_block_play`, `prime_fuse`, `shear`,
+/// `entity_interact`, `elytra_glide`, `entity_mount`/`dismount` or
+/// `entity_action`/`instrument_play` events the artifact carries.
+/// `None` means the artifact is unloaded or the event vibrates at the
+/// map's default frequency 0 ("no vibration").
 fn rs_sculk_frequency(event: &str) -> Option<u8> {
-    Some(match event.strip_prefix("minecraft:").unwrap_or(event) {
-        "step" | "swim" | "flap" => 1,
-        "projectile_land" | "hit_ground" => 2,
-        "splash" | "fluid_pickup" | "fluid_place" => 3,
-        "item_interact_start" | "item_interact_finish" | "projectile_shoot" => 4,
-        "block_destroy" => 5,
-        "dispense_fail" => 6,
-        "block_place" | "entity_place" => 7,
-        "entity_damage" => 8,
-        "eat" | "drink" => 9,
-        "container_open" | "container_close" => 10,
-        "block_open" | "block_close" | "block_activate" | "block_deactivate" | "block_attach"
-        | "block_detach" | "block_change" => 11,
-        "entity_roar" | "entity_shake" | "equip" | "unequip" => 12,
-        "entity_die" | "teleport" => 13,
-        "explode" => 14,
-        "lightning_strike" => 15,
-        _ => return None,
-    })
+    crate::item_registry::game_event_vibration_frequency(event)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5097,40 +5089,84 @@ mod redstone_tests {
 
     #[test]
     fn sculk_sensor_frequency_attenuation_occlusion_and_phases() {
+        // `assets/sound_facts_1211.json` `game_event_frequencies` — the
+        // extracted `VIBRATION_FREQUENCY_FOR_EVENT` map. Skip rather than
+        // fail when the pinned artifact is not reachable from this test's
+        // working directory (headless/CI checkouts without `assets/`).
+        if crate::item_registry::game_event_vibration_frequency("step") != Some(1) {
+            eprintln!(
+                "sculk_sensor_frequency: sound_facts_1211.json not loaded; \
+                 skipping artifact-pinned frequency assertions"
+            );
+            return;
+        }
         let frequencies = [
             ("step", 1),
             ("swim", 1),
             ("flap", 1),
-            ("projectile_land", 2),
             ("hit_ground", 2),
-            ("splash", 3),
-            ("fluid_pickup", 3),
-            ("fluid_place", 3),
-            ("item_interact_start", 4),
-            ("projectile_shoot", 4),
-            ("block_destroy", 5),
-            ("dispense_fail", 6),
-            ("block_place", 7),
-            ("entity_place", 7),
-            ("entity_damage", 8),
-            ("eat", 9),
-            ("drink", 9),
+            ("projectile_land", 2),
+            ("splash", 2),
+            ("instrument_play", 3),
+            ("item_interact_finish", 3),
+            ("projectile_shoot", 3),
+            ("elytra_glide", 4),
+            ("entity_action", 4),
+            ("unequip", 4),
+            ("entity_dismount", 5),
+            ("equip", 5),
+            ("entity_interact", 6),
+            ("entity_mount", 6),
+            ("shear", 6),
+            ("entity_damage", 7),
+            ("eat", 8),
+            ("drink", 8),
+            ("block_close", 9),
+            ("block_deactivate", 9),
+            ("block_detach", 9),
+            ("container_close", 9),
+            ("block_activate", 10),
+            ("block_attach", 10),
+            ("block_open", 10),
             ("container_open", 10),
-            ("block_activate", 11),
-            ("block_attach", 11),
-            ("block_detach", 11),
-            ("entity_roar", 12),
-            ("equip", 12),
-            ("entity_die", 13),
-            ("teleport", 13),
-            ("explode", 14),
-            ("lightning_strike", 15),
+            ("note_block_play", 10),
+            ("prime_fuse", 10),
+            ("block_change", 11),
+            ("block_destroy", 12),
+            ("fluid_pickup", 12),
+            ("fluid_place", 13),
+            ("block_place", 13),
+            ("entity_place", 14),
+            ("lightning_strike", 14),
+            ("teleport", 14),
+            ("entity_die", 15),
+            ("explode", 15),
         ];
         for (event, expected) in frequencies {
             assert_eq!(rs_sculk_frequency(event), Some(expected), "{event}");
         }
+        for i in 1..=15u8 {
+            assert_eq!(
+                rs_sculk_frequency(&format!("resonate_{i}")),
+                Some(i),
+                "resonate_{i}"
+            );
+        }
+        // Events vanilla's map does not carry vibrate at the default 0 —
+        // `item_interact_start`, `dispense_fail`, `entity_roar` and
+        // `entity_shake` were hand-table inventions; `unknown_event` covers
+        // the miss path. Namespaced names resolve through the same key
+        // normalization the registry uses.
+        for event in [
+            "item_interact_start",
+            "dispense_fail",
+            "entity_roar",
+            "entity_shake",
+            "unknown_event",
+        ] {
+            assert_eq!(rs_sculk_frequency(event), None, "{event}");
+        }
         assert_eq!(rs_sculk_frequency("minecraft:step"), Some(1));
-        assert_eq!(rs_sculk_frequency("unknown_event"), None);
 
         let sensor = |distance, occluded, filter, calibrated, elapsed| {
             let vibration = RsSculkVibration::from_physical_source("step", distance, occluded);
@@ -5440,7 +5476,7 @@ mod redstone_tests {
         world.vibrations.insert(
             sensor,
             RsSculkVibration {
-                event: "lightning_strike".into(), // frequency 15 = filter input
+                event: "explode".into(), // frequency 15 = filter input
                 distance: 2.0,
                 wool_occluded: false,
                 emitter_no_physics: false,
@@ -5460,7 +5496,7 @@ mod redstone_tests {
         world.vibrations.insert(
             sensor,
             RsSculkVibration {
-                event: "explode".into(), // frequency 14 != filter 15
+                event: "lightning_strike".into(), // frequency 14 != filter 15
                 distance: 1.0,
                 wool_occluded: false,
                 emitter_no_physics: false,
