@@ -119,6 +119,13 @@ after the explicit runtime-data/EULA consent. It validates the complete
 `assets/*_1211` pack and fails closed rather than installing a partial
 singleplayer runtime.
 
+Once a prebuilt `megu-installer` and runtime artifact tree exist,
+[tools/installer_e2e.py](../tools/installer_e2e.py) proves the install
+end to end: it runs the binary into sandboxed fake trees and re-checks the
+installed result against the installer's own contracts. See
+[installer-e2e.md](installer-e2e.md) for the env-var inputs and scenarios;
+`python3 tools/installer_e2e.py --self-test` is the hermetic gate.
+
 ## 4. Release bundle
 
 ```sh

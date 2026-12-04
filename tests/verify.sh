@@ -193,6 +193,7 @@ python3 tools/vanilla_data/version_pack.py --self-test
 python3 tools/parity_cache.py --self-test
 python3 tools/release_bundle.py --self-test
 python3 tests/release_bundle_test.py
+python3 tools/installer_e2e.py --self-test
 python3 tests/release_workflow_test.py
 python3 tests/xplat_packaging_test.py
 python3 tests/alpha_release_smoke.py --self-test

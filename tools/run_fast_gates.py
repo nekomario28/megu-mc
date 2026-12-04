@@ -78,6 +78,10 @@ GATES = (
     "tests/java_toolchain_test.py",
     "tests/verify_gate_coverage_test.py",
     "tests/installer_cross_os_test.py",
+    # Hermetic self-test for the env-driven installer E2E harness: synthetic
+    # artifacts only, no prebuilt installer or runtime tree required. The live
+    # run is env-gated (MEGU_E2E_INSTALLER) and skips observably when unset.
+    "tools/installer_e2e.py --self-test",
     "tests/wiring_audit_test.py",
     "tests/public_export_test.py",
     "tests/release_bundle_test.py",
