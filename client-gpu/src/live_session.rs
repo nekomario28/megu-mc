@@ -3295,6 +3295,14 @@ pub struct LiveSession {
     /// Vanilla rig classification per tracked entity id, populated on
     /// `add_entity` through `classify_entity_rig` (all 130 EntityType ids).
     entity_rigs: BTreeMap<i32, EntityRigSpec>,
+    /// `add_entity` spawns per wire entity-type id that
+    /// `classify_entity_rig` rejected — the population the draw path's
+    /// `GenericProxy` fallback covers. Bounded by distinct wire ids so an
+    /// audit can name what fell through; `unclassified_entity_spawns` holds
+    /// the true total either way.
+    pub unclassified_entity_types: BTreeMap<u32, u64>,
+    /// Total `add_entity` spawns that produced no `entity_rigs` entry.
+    pub unclassified_entity_spawns: u64,
     /// Decoded equipment patches per `(entity_id, equipment_slot)` from
     /// `set_equipment`, decoded through `decode_item_stack_components`.
     entity_equipment: BTreeMap<(i32, u8), ItemStackComponents>,
@@ -4885,6 +4893,8 @@ impl LiveSession {
             entity_positions: BTreeMap::new(),
             experience_orb_values: BTreeMap::new(),
             entity_rigs: BTreeMap::new(),
+            unclassified_entity_types: BTreeMap::new(),
+            unclassified_entity_spawns: 0,
             entity_equipment: BTreeMap::new(),
             entity_metadata: BTreeMap::new(),
             entity_motion: BTreeMap::new(),
@@ -10153,6 +10163,28 @@ impl LiveSession {
         self.entity_rigs.get(&entity_id)
     }
 
+    /// Record an `add_entity` whose type id `classify_entity_rig` rejected.
+    /// The draw path resolves it through `classify_entity_rig_or_fallback` —
+    /// a named modded archetype when the configuration-phase
+    /// `minecraft:entity_type` registry supplied one, else the
+    /// `modded:unresolved` `GenericProxy` — so the fallback is counted per
+    /// wire id and reported once per id on stderr, never silently.
+    fn note_unclassified_entity_spawn(&mut self, eid: i32, entity_type: i32) {
+        /// Distinct wire ids worth an stderr line each; the counters record
+        /// every spawn regardless.
+        const REPORTED_TYPE_LIMIT: usize = 16;
+        self.unclassified_entity_spawns = self.unclassified_entity_spawns.saturating_add(1);
+        let key = u32::try_from(entity_type).unwrap_or(u32::MAX);
+        let count = self.unclassified_entity_types.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count == 1 && self.unclassified_entity_types.len() <= REPORTED_TYPE_LIMIT {
+            eprintln!(
+                "megu-client-gpu: entity {eid} spawned with unclassified entity_type \
+                 {entity_type}; rig resolves through the GenericProxy fallback"
+            );
+        }
+    }
+
     /// Main-hand item id a tracked entity holds (equipment slot 0) —
     /// `Some` lets rigged holders (the fox's mouth slot) rebuild their
     /// mesh on pick-up/drop without a pose change.
@@ -13844,6 +13876,9 @@ impl LiveSession {
                         let _ = self.world.animations.bind_entity(eid, cem_name);
                         self.entity_rigs.insert(eid, spec);
                     }
+                }
+                if !self.entity_rigs.contains_key(&eid) {
+                    self.note_unclassified_entity_spawn(eid, entity_type);
                 }
                 // `FireworkRocketEntity.tick()` at `life == 0` plays
                 // `SoundEvents.FIREWORK_ROCKET_LAUNCH` (volume 3, pitch 1) once

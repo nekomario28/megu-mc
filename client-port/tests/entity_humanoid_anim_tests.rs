@@ -984,7 +984,8 @@ fn row_json(row: &EntityTypeFacts) -> String {
     format!(
         concat!(
             r#"{{"id":{:?},"width":{:?},"height":{:?},"eye_height":{},"#,
-            r#""category":{:?},"fire_immune":{},"client_tracking_range":{}}}"#,
+            r#""category":{:?},"fire_immune":{},"client_tracking_range":{},"#,
+            r#""max_health":{}}}"#,
         ),
         row.id,
         row.width,
@@ -994,6 +995,8 @@ fn row_json(row: &EntityTypeFacts) -> String {
         row.category,
         row.fire_immune,
         row.client_tracking_range,
+        row.max_health
+            .map_or_else(|| "null".to_owned(), |value| format!("{value:?}")),
     )
 }
 

@@ -453,6 +453,11 @@ pub struct EntityTypeFacts {
     pub fire_immune: bool,
     /// `clientTrackingRange` in chunks (the builder default when unset).
     pub client_tracking_range: i32,
+    /// `LivingEntity.getMaxHealth` — the extractor emits the field only on
+    /// living registrations, so `Some` is the artifact's own mob/living
+    /// split: every `Some` row must classify into a mob archetype, and no
+    /// projectile, vehicle or display row may claim one.
+    pub max_health: Option<f32>,
 }
 
 /// The `entity_types` rows of `assets/vanilla_world_facts_1211.json`, addressed
@@ -609,6 +614,11 @@ fn entity_type_facts(row: &JsonValue) -> Result<EntityTypeFacts, String> {
             .ok_or_else(|| format!("{id}: fire_immune is not a boolean"))?,
         client_tracking_range: facts_integer(row, "client_tracking_range")
             .map_err(|detail| format!("{id}: {detail}"))?,
+        max_health: row
+            .get("max_health")
+            .and_then(JsonValue::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value as f32),
         id,
         width,
         height,

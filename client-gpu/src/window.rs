@@ -42,7 +42,9 @@ use megu_client::settings::{
 };
 use megu_client::spatial_audio::{AcousticEnvironment, SpatialAudioPreset, TerrainEchoProbe};
 use megu_client::visual_facts;
-use megu_client::world::{protocol_767_entity_name, TrackedBlockEntity, TrackedEntity};
+use megu_client::world::{
+    entity_type_registry_name, protocol_767_entity_name, TrackedBlockEntity, TrackedEntity,
+};
 use megu_client::zsh_command_bar::{is_allowed_chat_character, ZshCommandBar};
 use megu_client_mesh::ber_instancing::{
     beacon_beam_yaw, build_extended_ber_mesh, classify_vanilla_ber_extended,
@@ -3673,6 +3675,10 @@ struct LiveEntityRenderCache {
     stained_casters: Vec<StainedCasterVertex>,
     /// Earliest next stained-caster rebuild (20 Hz, the server cadence).
     next_stained_refresh: Option<Instant>,
+    /// Registry names already reported as vanilla `NoopRenderer` entities —
+    /// the skip is correct behaviour, but it is logged once per name so a
+    /// misclassified id is never a silent absence.
+    noop_renderer_reported: std::collections::HashSet<&'static str>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -3702,6 +3708,7 @@ impl Default for LiveEntityRenderCache {
             outline_triangles: Vec::new(),
             stained_casters: Vec::new(),
             next_stained_refresh: None,
+            noop_renderer_reported: std::collections::HashSet::new(),
         }
     }
 }
@@ -18526,8 +18533,16 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
         .map_or(0.0, |state| (state.max(0) as f32 / 2.0).clamp(0.0, 1.0));
     pose.primed_fuse = visual.tnt_fuse;
     pose.base.swing_progress = entity_swing_progress(tracked, visual.swing_ticks);
-    pose.main_hand_item = tracked.is_some_and(|entity| entity.equipment_slots & 1 != 0);
-    pose.offhand_item = tracked.is_some_and(|entity| entity.equipment_slots & 2 != 0);
+    // `LivingEntity.itemInHand`/`offhandItem`: the authoritative fact is the
+    // decoded stack `set_equipment` last wrote for the slot, not the
+    // `equipment_slots` seen-mask — that mask only ever gains bits, so a
+    // dropped or unequipped item would leave a phantom held-item prism.
+    pose.main_hand_item = live
+        .entity_equipment_stack(eid, EQUIPMENT_SLOT_MAIN_HAND)
+        .is_some_and(|stack| stack.item_id > 0 && stack.count > 0);
+    pose.offhand_item = live
+        .entity_equipment_stack(eid, EQUIPMENT_SLOT_OFF_HAND)
+        .is_some_and(|stack| stack.item_id > 0 && stack.count > 0);
     pose.using_item = tracked.is_some_and(|entity| entity.last_animation == Some(0));
     pose
 }
@@ -18956,6 +18971,8 @@ fn equipment_item_for(stack: &ItemStackComponents) -> Option<EquipmentItem> {
 }
 
 /// Vanilla equipment wire slots, in `ClientboundSetEquipmentPacket` order.
+const EQUIPMENT_SLOT_MAIN_HAND: u8 = 0;
+const EQUIPMENT_SLOT_OFF_HAND: u8 = 1;
 const EQUIPMENT_SLOT_HEAD: u8 = 5;
 const EQUIPMENT_SLOT_CHEST: u8 = 4;
 const EQUIPMENT_SLOT_LEGS: u8 = 3;
@@ -19324,6 +19341,23 @@ fn stage_live_entity(
     camera_basis: [[f32; 3]; 2],
     dt: f32,
 ) {
+    // `EntityRenderDispatcher` registers `NoopRenderer` for the entities
+    // vanilla draws nothing for — `marker`, `interaction`,
+    // `area_effect_cloud` — so the rig, shadow, outline and held-item lanes
+    // all stay empty for them. The artifact's `entity_default_textures`
+    // rows carry the class per id, keeping the skip data-driven; an absent
+    // artifact or row keeps the drawable path rather than inventing
+    // invisibility. Logged once per name so a wrong row is never silent.
+    if vanilla_entity_is_noop_rendered(spec.name) {
+        if cache.noop_renderer_reported.insert(spec.name) {
+            eprintln!(
+                "megu-client-gpu: {} renders through vanilla NoopRenderer; \
+                 skipping rig draw",
+                spec.name
+            );
+        }
+        return;
+    }
     let sample = interpolate_entity(cache, eid, pos, tracked, dt);
     let mut pose = entity_rig_pose(live, eid, tracked);
     // `CapeLayer` (`gnv`): the cloak trails the body — the interpolation
@@ -19644,6 +19678,16 @@ fn stage_additive_overlays<'a>(
     }
 }
 
+/// Whether the artifact's `entity_default_textures` row for `entity` names
+/// vanilla's `NoopRenderer` — the renderer `EntityRenderDispatcher` registers
+/// for entities it draws nothing for. `false` without the artifact or row:
+/// the skip must never invent invisibility for an entity whose facts did not
+/// load.
+fn vanilla_entity_is_noop_rendered(entity: &str) -> bool {
+    const NOOP_RENDERER: &str = "net.minecraft.client.renderer.entity.NoopRenderer";
+    world_facts::active().and_then(|facts| facts.entity_renderer_class(entity)) == Some(NOOP_RENDERER)
+}
+
 /// Tracked entities the vanilla rig table left unclassified — modded or
 /// out-of-range registry ids `add_entity` could not resolve — each paired
 /// with the visible `GenericProxy` fallback spec from
@@ -19657,9 +19701,14 @@ fn unrigged_entity_fallbacks(
         .iter()
         .filter(|(eid, _)| live.entity_rig(**eid).is_none())
         .map(|(eid, tracked)| {
+            // The configuration-phase `minecraft:entity_type` registry names
+            // the id when the server sent one (modded entries); without it
+            // every unrigged entity collapses to `modded:unresolved` and the
+            // `MODDED_FAMILIES` archetype table never runs in production.
+            let name = entity_type_registry_name(tracked.entity_type);
             let spec = classify_entity_rig_or_fallback(
-                u32::try_from(tracked.entity_type.max(0)).unwrap_or(u32::MAX),
-                None,
+                u32::try_from(tracked.entity_type).unwrap_or(u32::MAX),
+                name,
             );
             (*eid, spec, tracked.pos, tracked)
         })
@@ -27117,6 +27166,183 @@ mod tests {
         assert_eq!(refs.len(), 2);
         assert!(cache.entity_meshes.contains_key(&50));
         assert!(cache.entity_meshes.contains_key(&51));
+    }
+
+    /// `LivingEntity.itemInHand`/`offhandItem` resolve from the decoded
+    /// `set_equipment` stacks — the `equipment_slots` seen-mask only gains
+    /// bits, so a cleared hand must read empty while the stale bit stays
+    /// set. Reading the mask kept a phantom held item after unequip.
+    #[test]
+    fn rig_pose_hand_items_come_from_equipment_stacks_not_the_seen_mask() {
+        use megu_client::protocol::{
+            encode_item_stack_components, ClientPlayEvent, ItemStackComponents, PlayEvent,
+        };
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 62, 124, [0.0, 64.0, 0.0]);
+        let stack = |name: &str| ItemStackComponents {
+            count: 1,
+            item_id: megu_proto::table::ProtocolTable::v767_builtin()
+                .registry_id("minecraft:item", name)
+                .unwrap() as i32,
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        let equip = |live: &mut LiveSession, slot: u8, stack: &ItemStackComponents| {
+            live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEquipment {
+                eid: 62,
+                entries: vec![megu_client::protocol::EquipmentEntry {
+                    slot,
+                    item_wire: encode_item_stack_components(stack).unwrap(),
+                }],
+            }))
+            .unwrap();
+        };
+        equip(
+            &mut live,
+            EQUIPMENT_SLOT_MAIN_HAND,
+            &stack("minecraft:iron_sword"),
+        );
+        let pose = entity_rig_pose(&live, 62, live.world.entities.get(&62));
+        assert!(
+            pose.main_hand_item,
+            "main-hand stack must pose the held item"
+        );
+        assert!(!pose.offhand_item);
+
+        equip(
+            &mut live,
+            EQUIPMENT_SLOT_MAIN_HAND,
+            &ItemStackComponents {
+                count: 0,
+                item_id: 0,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        );
+        let tracked = live.world.entities.get(&62);
+        assert_ne!(
+            tracked.unwrap().equipment_slots & 1,
+            0,
+            "the seen-mask keeps the bit — the defect shape this guards"
+        );
+        let pose = entity_rig_pose(&live, 62, tracked);
+        assert!(
+            !pose.main_hand_item,
+            "a cleared stack must not leave a phantom held item"
+        );
+    }
+
+    /// The configuration-phase `minecraft:entity_type` registry names
+    /// out-of-table ids: an unrigged entity whose registry entry matches a
+    /// `MODDED_FAMILIES` token resolves that archetype — never
+    /// `modded:unresolved` — while a truly novel name keeps the visible
+    /// `GenericProxy` under its real name.
+    #[test]
+    fn unrigged_entities_resolve_named_modded_archetypes() {
+        use megu_client::world::install_entity_type_registry_names;
+        use megu_client_mesh::entity_rig::EntityRigArchetype;
+        // The fixture mirrors the builtin table for every classifiable id so
+        // a concurrent reader sees identical answers; only ids past 129
+        // carry modded names, which no other test's entity_type reaches.
+        let mut names: Vec<String> = (0..=129u16)
+            .map(|id| {
+                megu_client_mesh::entity_rig::classify_entity_rig(id)
+                    .unwrap()
+                    .name
+                    .to_owned()
+            })
+            .collect();
+        names.push("mymod:stone_drake".to_owned()); // 130 → Avian ("drake")
+        names.push("othermod:garden_golem".to_owned()); // 131 → Biped ("golem")
+        names.push("xen:gribble".to_owned()); // 132 → GenericProxy, real name
+        install_entity_type_registry_names(names);
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 80, 130, [0.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, 81, 131, [2.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, 82, 132, [4.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, 83, 9_999, [6.0, 64.0, 0.0]);
+
+        let specs: std::collections::BTreeMap<i32, EntityRigSpec> =
+            unrigged_entity_fallbacks(&live)
+                .map(|(eid, spec, _, _)| (eid, spec))
+                .collect();
+        install_entity_type_registry_names(Vec::new());
+        assert_eq!(specs.len(), 4);
+        assert_eq!(specs[&80].archetype, EntityRigArchetype::Avian);
+        assert_eq!(specs[&80].name, "mymod:stone_drake");
+        assert_eq!(specs[&81].archetype, EntityRigArchetype::Biped);
+        assert_eq!(specs[&82].archetype, EntityRigArchetype::GenericProxy);
+        assert_eq!(specs[&82].name, "xen:gribble", "the real name survives");
+        assert_eq!(
+            specs[&83].name, "modded:unresolved",
+            "an id with no registry name keeps the unresolved proxy"
+        );
+    }
+
+    /// Vanilla registers `NoopRenderer` for `marker`, `interaction` and
+    /// `area_effect_cloud` — the artifact's `entity_default_textures` rows
+    /// carry that class per id, and `stage_live_entity` must stage nothing
+    /// for them: no rig mesh, no staged draw ref, no shadow/outline id.
+    /// Every other vanilla id still stages.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn noop_renderer_entities_stage_nothing() {
+        let _facts = world_facts_test();
+        let mut noop = Vec::new();
+        for id in 0..=129u16 {
+            let spec = megu_client_mesh::entity_rig::classify_entity_rig(id).unwrap();
+            if vanilla_entity_is_noop_rendered(spec.name) {
+                noop.push(spec.name);
+            }
+        }
+        assert_eq!(
+            noop,
+            vec![
+                "minecraft:area_effect_cloud",
+                "minecraft:interaction",
+                "minecraft:marker"
+            ],
+            "the artifact's NoopRenderer set is the pinned 1.21.1 triple"
+        );
+
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 70, 68, [0.0, 64.0, 0.0]);
+        let spec = *live.entity_rig(70).unwrap();
+        let mut cache = LiveEntityRenderCache::default();
+        let mut refs = Vec::new();
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            70,
+            spec,
+            [0.0, 64.0, 0.0],
+            live.world.entities.get(&70),
+            test_camera_basis(),
+            0.05,
+        );
+        assert!(refs.is_empty(), "NoopRenderer must stage no draw refs");
+        assert!(!cache.entity_meshes.contains_key(&70));
+        assert!(cache.noop_renderer_reported.contains("minecraft:marker"));
+
+        window_test_add_entity(&mut live, 71, 124, [2.0, 64.0, 0.0]);
+        let spec = *live.entity_rig(71).unwrap();
+        stage_live_entity(
+            &live,
+            &mut cache,
+            &mut refs,
+            None,
+            None,
+            71,
+            spec,
+            [2.0, 64.0, 0.0],
+            live.world.entities.get(&71),
+            test_camera_basis(),
+            0.05,
+        );
+        assert_eq!(refs.len(), 1, "the zombie beside it still stages its rig");
     }
 
     /// Phase-1 seamless transfer: the MSP1 channel decoder feeds the

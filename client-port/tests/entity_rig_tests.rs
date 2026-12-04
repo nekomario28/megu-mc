@@ -4,8 +4,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use megu_client_mesh::entity_rig::{
     build_entity_from_cem_boxes, build_entity_rig_mesh, build_entity_rig_mesh_with_pose,
-    classify_entity_rig, entity_mesh_fingerprint, CemBox, EntityPose, EntityRigArchetype,
-    EntityRigPart, EntityRigPose, PLAYER_PARTS_ALL, PLAYER_PART_HAT,
+    classify_entity_rig, entity_mesh_fingerprint, entity_rig_facts, CemBox, EntityPose,
+    EntityRigArchetype, EntityRigPart, EntityRigPose, PLAYER_PARTS_ALL, PLAYER_PART_HAT,
 };
 use megu_client_mesh::vanilla_plus_3d::ExtrudedMesh;
 
@@ -389,4 +389,61 @@ fn golden_fingerprints_cover_all_eight_templates() {
             14271231537484498720,
         ]
     );
+}
+
+/// Classification coverage guard driven by the generated artifact, not a
+/// hand-maintained mob list: `entity_types[].max_health` is emitted only
+/// for `LivingEntity` registrations, so it is the artifact's own living/mob
+/// split. Every living row — the hostile and passive mobs, the aquatic and
+/// ambient creatures, the armor stand, the golems, the villager and the
+/// player — must classify into one of the six mob archetypes; every
+/// non-living row (projectiles, vehicles, displays, markers) must stay in
+/// `ProjectileOrItem`/`VehicleOrHanging`. A mob id drifting into the
+/// catch-all, or a projectile claiming a mob rig, fails here; a clean-room
+/// checkout skips instead of passing vacuously.
+#[test]
+fn living_entities_classify_into_mob_archetypes() {
+    const MOB_ARCHETYPES: [EntityRigArchetype; 6] = [
+        EntityRigArchetype::Biped,
+        EntityRigArchetype::Quadruped,
+        EntityRigArchetype::Avian,
+        EntityRigArchetype::Arthropod,
+        EntityRigArchetype::SlimeCube,
+        EntityRigArchetype::Aquatic,
+    ];
+    const NON_LIVING_ARCHETYPES: [EntityRigArchetype; 2] = [
+        EntityRigArchetype::ProjectileOrItem,
+        EntityRigArchetype::VehicleOrHanging,
+    ];
+    let Some(facts) = entity_rig_facts() else {
+        eprintln!("skip: vanilla_world_facts_1211.json is not generated");
+        return;
+    };
+    let mut living = 0usize;
+    for id in 0..=129u16 {
+        let Some(row) = facts.entity(id) else {
+            continue;
+        };
+        let spec = classify_entity_rig(id).expect("protocol id must classify");
+        if row.max_health.is_some() {
+            living += 1;
+            assert!(
+                MOB_ARCHETYPES.contains(&spec.archetype),
+                "{} (id {id}) is a living entity but classified {:?}",
+                row.id,
+                spec.archetype
+            );
+        } else {
+            assert!(
+                NON_LIVING_ARCHETYPES.contains(&spec.archetype),
+                "{} (id {id}) is not a living entity but classified {:?}",
+                row.id,
+                spec.archetype
+            );
+        }
+    }
+    // The pinned 1.21.1 jar registers 84 living entity types; a count drift
+    // means the extractor's `max_health` field moved, not that the mob set
+    // shrank.
+    assert_eq!(living, 84, "living entity rows in the pinned artifact");
 }

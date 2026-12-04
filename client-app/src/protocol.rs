@@ -7541,6 +7541,16 @@ impl ProtocolClient {
         }
         let capture_sounds = registry_name == "minecraft:sound_event";
         let mut sound_names = capture_sounds.then(|| Vec::with_capacity(count));
+        // `minecraft:entity_type` names index the play-phase `add_entity`
+        // `entity_type` VarInt exactly like `sound_event` names index the
+        // audio registry — wire order is the registry id. Captured so
+        // out-of-table (modded) ids resolve a real name for rig
+        // classification instead of `modded:unresolved`.
+        let capture_entity_types = registry_name == "minecraft:entity_type";
+        // `Vec::new`, not `with_capacity(count)`: the count is wire data, so
+        // a lying packet must fail on the first short entry, not on a
+        // multi-GiB pre-allocation.
+        let mut entity_type_names = capture_entity_types.then(Vec::new);
         for idx in 0..count {
             let entry_name = r.read_string(256)?;
             let has_nbt = r.read_bool()?;
@@ -7549,6 +7559,9 @@ impl ProtocolClient {
                 // Wire order is the registry id (id = index); Mod
                 // namespaces ride along verbatim — the audio library's
                 // layered map keys them as `modid:event`.
+                names.push(entry_name.clone());
+            }
+            if let Some(names) = &mut entity_type_names {
                 names.push(entry_name.clone());
             }
             if registry_name == "minecraft:dimension_type" {
@@ -7576,6 +7589,9 @@ impl ProtocolClient {
                     names,
                 ));
             }
+        }
+        if let Some(names) = entity_type_names {
+            crate::world::install_entity_type_registry_names(names);
         }
         Ok(())
     }
@@ -11356,5 +11372,45 @@ mod tests {
             .expect("26.x is tolerated");
         assert_eq!(client.s2c_ledger.families(), 2);
         assert!(client.unmodeled_s2c_frames() >= 2);
+    }
+
+    /// `registry_data` for `minecraft:entity_type` installs the server-sent
+    /// names positionally: play-phase `add_entity` ids index the same
+    /// registry, so an out-of-table (modded) id resolves its real name for
+    /// rig classification instead of `modded:unresolved`. Ids past the sent
+    /// registry fall back to the pinned builtin table, and clearing the
+    /// install restores it.
+    #[test]
+    fn registry_data_entity_type_names_index_the_play_entity_type_id() {
+        use crate::world::{entity_type_registry_name, install_entity_type_registry_names};
+        let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
+        let mut body = Vec::new();
+        write_string(&mut body, "minecraft:entity_type");
+        write_varint(&mut body, 3);
+        for name in ["minecraft:zombie", "minecraft:cow", "mymod:drake"] {
+            write_string(&mut body, name);
+            body.push(0); // no entry NBT
+        }
+        client
+            .parse_registry_data(&body)
+            .expect("entity_type registry parses");
+        assert_eq!(
+            entity_type_registry_name(0),
+            Some("minecraft:zombie"),
+            "wire id 0 is the first sent entry"
+        );
+        assert_eq!(entity_type_registry_name(2), Some("mymod:drake"));
+        // Past the sent registry the pinned builtin table answers.
+        assert_eq!(
+            entity_type_registry_name(124),
+            Some("minecraft:zombie"),
+            "builtin fallback for ids the server registry does not reach"
+        );
+        install_entity_type_registry_names(Vec::new());
+        assert_eq!(
+            entity_type_registry_name(0),
+            Some("minecraft:allay"),
+            "clearing restores the builtin table"
+        );
     }
 }

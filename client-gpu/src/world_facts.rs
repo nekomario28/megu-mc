@@ -332,6 +332,17 @@ impl WorldFacts {
     pub fn entity_shadow_radius(&self, entity: &str) -> Option<f32> {
         self.entity_shadow_radii.get(entity_key(entity)).copied()
     }
+
+    /// The official renderer class one `entity_default_textures` row was
+    /// extracted from (`net.minecraft.client.renderer.entity.*`), e.g.
+    /// `…entity.NoopRenderer` for the entities vanilla draws nothing for.
+    /// `None` without the entity sections or for an id the artifact does not
+    /// carry — callers keep their drawable path rather than invent a skip.
+    pub fn entity_renderer_class(&self, entity: &str) -> Option<&str> {
+        self.entity_textures
+            .get(entity_key(entity))
+            .map(|row| row.renderer.as_str())
+    }
 }
 
 /// `minecraft:allay` -> `allay`; a bare name is already a key.

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 use megu_core::coords::{CoordMap, DimIndex, SectionKey};
@@ -3767,6 +3767,48 @@ pub fn protocol_767_entity_name(entity_type: i32) -> Option<&'static str> {
     TABLE
         .get_or_init(megu_proto::ProtocolTable::v767_builtin)
         .registry_name("minecraft:entity_type", u32::try_from(entity_type).ok()?)
+}
+
+/// `minecraft:entity_type` registry entry names the server sent in the
+/// configuration-phase `registry_data`, positional exactly as the play-phase
+/// `add_entity` `entity_type` VarInt indexes them. `protocol_767_entity_name`
+/// answers the pinned builtin ids; this table names the entries it does not
+/// know — modded registry rows — so rig classification resolves real names
+/// instead of `modded:unresolved`. Replaced wholesale on every `entity_type`
+/// registry packet, the same replace-on-arrival contract
+/// `dimension_types_by_id` keeps. Names are interned at install so the
+/// per-frame draw-path lookup stays allocation-free.
+static ENTITY_TYPE_REGISTRY_NAMES: RwLock<Vec<&'static str>> = RwLock::new(Vec::new());
+
+fn entity_type_registry_slot() -> std::sync::RwLockWriteGuard<'static, Vec<&'static str>> {
+    ENTITY_TYPE_REGISTRY_NAMES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Install the `minecraft:entity_type` registry names from one
+/// `registry_data` packet. Called by the configuration-phase parser; tests
+/// install fixtures directly. An empty vector clears the table. Each name is
+/// leaked once per install — registry sizes are bounded and installs happen
+/// once per connection, so the interning cost is noise.
+pub fn install_entity_type_registry_names(names: Vec<String>) {
+    *entity_type_registry_slot() = names
+        .into_iter()
+        .map(|name| &*Box::leak(name.into_boxed_str()))
+        .collect();
+}
+
+/// Registry name for a play-phase entity-type id: the server-sent registry
+/// entry when the configuration phase captured one, else the pinned builtin
+/// table. `None` for an id neither source knows.
+pub fn entity_type_registry_name(entity_type: i32) -> Option<&'static str> {
+    let index = usize::try_from(entity_type).ok()?;
+    ENTITY_TYPE_REGISTRY_NAMES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(index)
+        .copied()
+        .or_else(|| protocol_767_entity_name(entity_type))
 }
 
 /// Decode one item frame's `DATA_ITEM` slot value plus `DATA_ROTATION`
