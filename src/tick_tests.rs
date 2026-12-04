@@ -11610,7 +11610,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
         Vec<(i32, f64, f64, f64, i16, i32)>,
         usize,
         Vec<i32>,
-        u64,
+        Vec<u64>,
     );
     let run = |parallel: bool| -> RunObs {
         let _fixture = Travel4dWorld::take();
@@ -11637,6 +11637,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        reset_mob_can_pick_up_loot_for_tests();
         sitting_cats()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -11707,8 +11708,10 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .insert(9_102);
         refresh_hot();
 
+        let mut tick_rng = Vec::new();
         for _ in 0..12 {
             mob_tick();
+            tick_rng.push(world_rng::saved_state());
         }
 
         let xp_obs: Vec<(i32, f64, f64, f64, i16, i32)> = xps()
@@ -11733,7 +11736,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             xp_obs,
             drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
             state_keys,
-            world_rng::saved_state(),
+            tick_rng,
         )
     };
 
@@ -11756,6 +11759,12 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
     };
     crate::tick_workers::set_parallel_override(None);
 
+    for (tick, (serial_state, parallel_state)) in serial.5.iter().zip(&parallel.5).enumerate() {
+        assert_eq!(
+            serial_state, parallel_state,
+            "rng state first diverges after tick {tick}"
+        );
+    }
     assert_eq!(
         serial, parallel,
         "parallel mob_tick diverged from serial observables"

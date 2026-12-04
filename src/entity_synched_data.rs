@@ -114,6 +114,21 @@ fn mob_can_pick_up_loot_was_assigned(eid: i32) -> bool {
         .contains_key(&eid)
 }
 
+/// Test-fixture reset for the per-eid pickup assignment: without it a
+/// serial-then-parallel comparison reuses the first run's assignment and the
+/// second run silently skips the finalizeSpawn draw.
+#[cfg(test)]
+pub(crate) fn reset_mob_can_pick_up_loot_for_tests() {
+    mob_can_pick_up_loot_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    mob_meta_rolls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// `Mob.setCanPickUpLoot`: overwrite this mob's own pickup boolean.
 pub(crate) fn set_mob_can_pick_up_loot(eid: i32, can_pick_up: bool) {
     mob_can_pick_up_loot_rolls()
