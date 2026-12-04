@@ -3311,6 +3311,21 @@ pub struct LiveSession {
     /// Latest sneak key state mirrored from [`PlayerMovement::sneak`] —
     /// feeds `interact`'s secondary-action flag.
     pub sneaking: bool,
+    /// Vanilla `LocalPlayer.isSprinting()` — the persistent sprint entity
+    /// state `aiStep` maintains. It, not the raw sprint key, feeds the
+    /// physics speed modifier, the FOV kick and the `player_command`
+    /// START/STOP_SPRINTING wire flag.
+    pub sprinting: bool,
+    /// Vanilla `LocalPlayer.sprintTriggerTime`: ticks left in the
+    /// double-tap-forward window (`Options.sprintWindow`, seven ticks).
+    sprint_trigger_time: i32,
+    /// Forward-impulse edge tracker: the double-tap window arms on a fresh
+    /// forward press and is consumed by the next press inside the window.
+    forward_held: bool,
+    /// `Entity.horizontalCollision` latched by the previous physics step —
+    /// the run-sprint stop gate reads the last move's collision, matching
+    /// vanilla `aiStep` (the decision runs before this tick's `Entity.move`).
+    last_collided_horizontal: bool,
     /// Local-movement physics mirror advanced by [`Self::predict_movement`]
     /// (sneak edge prevention runs inside `step_player_physics`).
     physics_state: PlayerPhysicsState,
@@ -4849,6 +4864,10 @@ impl LiveSession {
             entity_motion_accumulator: 0.0,
             mob_effects: BTreeMap::new(),
             sneaking: false,
+            sprinting: false,
+            sprint_trigger_time: 0,
+            forward_held: false,
+            last_collided_horizontal: false,
             physics_state: PlayerPhysicsState::default(),
             physics_accumulator: 0.0,
             start_elytra_requested: false,
@@ -10133,6 +10152,112 @@ impl LiveSession {
         self.game_mode == GAME_MODE_SPECTATOR
     }
 
+    /// Vanilla `LocalPlayer.setSprinting`: the entity flag and the
+    /// `player_command` START/STOP_SPRINTING wire packet move together on a
+    /// state transition, never on a raw key edge.
+    fn set_sprinting(&mut self, sprinting: bool) {
+        if self.sprinting == sprinting {
+            return;
+        }
+        self.sprinting = sprinting;
+        self.player_command(if sprinting { 3 } else { 4 });
+    }
+
+    /// Vanilla `LocalPlayer.aiStep`'s sprint decision, run once per 20 Hz
+    /// physics step before `travel`. A running sprint ends on the
+    /// `shouldStopRunSprinting` gates (no forward impulse, a horizontal
+    /// collision, surface swimming, sneak, a ridden vehicle); a fresh sprint
+    /// starts on the held sprint key or on a second forward press inside the
+    /// `sprintTriggerTime` double-tap window. `canStartSprinting` requires
+    /// enough food, no blindness, no sprint-forbidding item use, the ground
+    /// or being underwater, and no surface swim.
+    ///
+    /// `sprint_key` is the resolved sprint binding state (`Options.keySprint`
+    /// down, after `toggleSprint` latching); `forward`/`strafe`/`sneak` are
+    /// this step's impulses. The stop gates read the *previous* step's
+    /// collision, ground and fluid flags — vanilla decides in `aiStep`
+    /// before that tick's `Entity.move` rewrites them.
+    #[allow(clippy::too_many_arguments)]
+    fn update_sprinting(&mut self, forward: f32, strafe: f32, sprint_key: bool, sneak: bool) {
+        /// `Options.sprintWindow` default: the double-tap window in ticks.
+        const SPRINT_WINDOW_TICKS: i32 = 7;
+        /// `FoodData.hasEnoughFoodToSprint`: `foodLevel > 6`.
+        const MIN_SPRINT_FOOD: i32 = 6;
+
+        if self.sprint_trigger_time > 0 {
+            self.sprint_trigger_time -= 1;
+        }
+        let forward_down = forward > 0.0;
+        let forward_edge = forward_down && !self.forward_held;
+        self.forward_held = forward_down;
+
+        let underwater = self.physics_state.eye_in_water || self.physics_state.swimming;
+        // `isInWater() && !isUnderWater()`: on the surface you cannot
+        // run-sprint; submerged you sprint-swim instead.
+        let surface_water = self.physics_state.in_water && !underwater;
+        let creative_flying = self.physics_state.is_creative_flying;
+        // On foot a sprint needs the forward impulse (`hasForwardImpulse`);
+        // creative flight's `getFlyingSpeed` sprint is directional-agnostic,
+        // so any move vector sustains it (vanilla doubles `flyingSpeed`
+        // while `isSprinting`, whatever the heading).
+        let moving = if creative_flying {
+            forward != 0.0 || strafe != 0.0
+        } else {
+            forward_down
+        };
+        let blind = self
+            .player_entity_id
+            .and_then(|id| self.mob_effects.get(&id))
+            .is_some_and(|effects| effects.contains_key(&BLINDNESS_EFFECT_ID));
+        // `canStartSprinting` — flying players bypass the food gate exactly
+        // like vanilla's `abilities.mayfly || isAllowedToFly()`, and the
+        // ground/underwater requirement only gates the on-foot paths.
+        let can_start = (self.hud.hunger as i32 > MIN_SPRINT_FOOD
+            || self.player_abilities.may_fly())
+            && !blind
+            && !self.item_use.active
+            && (creative_flying || self.physics_state.on_ground || underwater)
+            && !surface_water
+            && self.riding_vehicle.is_none();
+
+        // Sneak, an item that forbids sprint and walking backwards all clear
+        // the double-tap window outright (vanilla `aiStep`).
+        if sneak || self.item_use.active || forward < 0.0 {
+            self.sprint_trigger_time = 0;
+        }
+
+        // `shouldStopRunSprinting`: the running sprint ends on any of these.
+        if self.sprinting
+            && (!moving
+                || self.last_collided_horizontal
+                || surface_water
+                || sneak
+                || self.riding_vehicle.is_some())
+        {
+            self.set_sprinting(false);
+        }
+        if self.sprinting || !can_start || !moving {
+            return;
+        }
+        if sprint_key {
+            // `Options.keySprint.isDown()` while moving starts sprint — the
+            // key path carries no ground requirement, so it also flies.
+            self.set_sprinting(true);
+        } else if forward_edge {
+            // Double-tap forward: the first press arms `sprintTriggerTime`,
+            // the second press inside the window consumes it into a sprint.
+            // On foot only — vanilla gates this path on ground/underwater.
+            if creative_flying {
+                return;
+            }
+            if self.sprint_trigger_time > 0 {
+                self.set_sprinting(true);
+            } else {
+                self.sprint_trigger_time = SPRINT_WINDOW_TICKS;
+            }
+        }
+    }
+
     /// Local-movement prediction against live world collision: mirrors
     /// `sim.rs`'s shared-physics step so the GPU session gets vanilla
     /// collision, step-up, fluid drag, and sneak edge protection
@@ -10210,6 +10335,10 @@ impl LiveSession {
         // re-checks the airborne/not-wet gate, which is vanilla's
         // `isFallFlying` = `!onGround() && shared flag 7`.
         let start_elytra = std::mem::take(&mut self.start_elytra_requested);
+        // `LocalPlayer.aiStep` decides sprint before `travel`; `sprint` here
+        // is the resolved sprint-key state, and `self.sprinting` — the
+        // gated `isSprinting()` — is what the kernel's speed modifier reads.
+        self.update_sprinting(forward, strafe, sprint, sneak);
         let state = PlayerPhysicsState {
             pos: base.feet,
             ultra_warm: self.world.dimension.name == "minecraft:the_nether",
@@ -10223,7 +10352,7 @@ impl LiveSession {
                 strafe,
                 jump,
                 sneak,
-                sprint,
+                sprint: self.sprinting,
                 yaw_deg: yaw,
                 pitch_deg: pitch,
                 start_elytra,
@@ -10234,6 +10363,7 @@ impl LiveSession {
         )
         .ok()?;
         self.physics_state = result.state;
+        self.last_collided_horizontal = result.collided_horizontal;
         Some(PlayerPose {
             feet: result.state.pos,
             yaw,
@@ -23861,6 +23991,61 @@ mod tests {
         assert!(live.death_screen_state().unwrap().hardcore);
         assert!(!live.request_respawn(), "hardcore never requests respawn");
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Vanilla `LocalPlayer.aiStep` sprint: the sprint *state* — not the raw
+    /// key — owns the physics flag and the START/STOP_SPRINTING wire packet.
+    /// Covers the held-key start, the forward-release stop, the double-tap
+    /// window and the food gate.
+    #[test]
+    fn sprint_state_machine_gates_and_wire_flag() {
+        let (mut live, _tx, rx) = session_with_commands();
+        live.status = SessionStatus::Playing;
+        live.player_entity_id = Some(11);
+        live.hud.hunger = 20;
+        live.physics_state.on_ground = true;
+        while rx.try_recv().is_ok() {}
+
+        // Held sprint key + forward impulse starts the sprint and emits
+        // START_SPRINTING (entity action 3) exactly once on the transition.
+        live.update_sprinting(1.0, 0.0, true, false);
+        assert!(live.sprinting, "sprint key + forward must engage sprint");
+        live.update_sprinting(1.0, 0.0, true, false);
+        assert!(live.sprinting);
+        let mut starts = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, WorkerCommand::PlayerCommand { action: 3, .. }) {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1, "START_SPRINTING rides the state edge once");
+
+        // Releasing forward ends the sprint and emits STOP_SPRINTING (4).
+        live.update_sprinting(0.0, 0.0, true, false);
+        assert!(!live.sprinting, "no forward impulse stops the sprint");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::PlayerCommand { action: 4, .. })
+        ));
+
+        // Double-tap forward engages sprint with no sprint key: first press
+        // arms the window, the second press inside it consumes into sprint.
+        live.update_sprinting(1.0, 0.0, false, false); // press 1: arm
+        assert!(!live.sprinting);
+        live.update_sprinting(0.0, 0.0, false, false); // release
+        live.update_sprinting(1.0, 0.0, false, false); // press 2: sprint
+        assert!(live.sprinting, "double-tap forward must engage sprint");
+        live.update_sprinting(0.0, 0.0, false, false); // release -> stop
+        assert!(!live.sprinting);
+
+        // Starving below the food gate blocks both triggers.
+        live.hud.hunger = 4;
+        live.update_sprinting(1.0, 0.0, true, false);
+        live.update_sprinting(0.0, 0.0, false, false);
+        live.update_sprinting(1.0, 0.0, false, false);
+        live.update_sprinting(0.0, 0.0, false, false);
+        live.update_sprinting(1.0, 0.0, false, false);
+        assert!(!live.sprinting, "food <= 6 must block sprint");
     }
 
     /// Fixture keeping the command receiver so serverbound dispatches

@@ -8119,7 +8119,9 @@ impl GpuApp {
 
     fn clear_gameplay_controls(&mut self) {
         let stop_sneak = self.keys.down;
-        let stop_sprint = self.keys.sprint;
+        // The sprint *state*, not the key: a double-tap sprint runs with the
+        // sprint key released, so `keys.sprint` alone would miss the stop.
+        let stop_sprint = self.live.as_ref().is_some_and(|live| live.sprinting);
         self.keys = Keys::default();
         self.left_mouse_held = false;
         self.right_mouse_held = false;
@@ -13090,8 +13092,11 @@ impl GpuApp {
         if self.live.is_none() && !self.paused {
             self.camera.apply_move(self.keys.move_input(), dt.min(0.1));
         }
+        // Vanilla `GameRenderer`'s FOV kick reads `LocalPlayer.isSprinting()`
+        // — the gated sprint state — not the raw sprint key.
+        let sprinting = self.live.as_ref().is_some_and(|live| live.sprinting);
         self.camera_controller
-            .tick(dt, !self.paused && self.keys.sprint);
+            .tick(dt, !self.paused && sprinting);
 
         if let Some(live) = &mut self.live {
             // Server `player_look_at` cinematics steer the actual camera
@@ -15106,22 +15111,16 @@ impl GpuApp {
             }
         }
         if bound.has(VanillaAction::Sprint) {
-            // Sprint transitions ride `player_command` (3 start / 4 stop) —
-            // emitted once per edge, with the same
-            // `Options.toggleSprint` latch rule as sneak.
-            let next = latched_key_state(
+            // `Options.keySprint` state only: `keys.sprint` is the "sprint
+            // key held" input `LiveSession::update_sprinting` reads each
+            // physics step. The `isSprinting` state machine — not this key
+            // edge — owns the START/STOP_SPRINTING `player_command` wire
+            // flag, so no packet is emitted here.
+            self.keys.sprint = latched_key_state(
                 self.keys.sprint,
                 pressed,
                 self.ui.settings.vanilla.toggle_sprint,
             );
-            if next != self.keys.sprint {
-                self.keys.sprint = next;
-                if !self.paused {
-                    if let Some(live) = &mut self.live {
-                        live.player_command(if next { 3 } else { 4 });
-                    }
-                }
-            }
         }
         if bound.has(VanillaAction::Zoom) {
             self.camera_controller.set_zoomed(pressed && !self.paused);
