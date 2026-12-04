@@ -1630,7 +1630,7 @@ fn runtime_json_asset(path: &Path, max_nodes: usize) -> Option<Json> {
     megu_core::json::parse_json_with_limits(&text, limits, false).ok()
 }
 
-fn unique_object_entries<'a>(value: &'a Json) -> Option<Vec<(&'a str, &'a Json)>> {
+fn unique_object_entries(value: &Json) -> Option<Vec<(&str, &Json)>> {
     let entries = value.as_object()?;
     let mut seen = std::collections::HashSet::new();
     for (key, _) in entries {
@@ -3380,16 +3380,30 @@ const CLIENT_CACHE_JAR: &str = "megu/versions/1.21.1/1.21.1.jar";
 /// `instances/` dirs whose parent holds `libraries/` and whose grandparent
 /// holds `ModrinthApp/meta/`. OS-standard dirs are appended inside so tests
 /// only inject the environment, never the filesystem.
-fn client_jar_candidates_for_os(
+/// The OS path environment the client-jar discovery probes, bundled so the
+/// candidate walk reads as one input instead of a positional argument list.
+struct JarSearchEnv<'a> {
     os: installer::OsKind,
-    home: &Path,
-    appdata: Option<&Path>,
-    localappdata: Option<&Path>,
-    xdg_data_home: Option<&Path>,
-    xdg_cache_home: Option<&Path>,
-    minecraft_dirs: &[PathBuf],
-    prism_instances_dirs: &[PathBuf],
-) -> Vec<PathBuf> {
+    home: &'a Path,
+    appdata: Option<&'a Path>,
+    localappdata: Option<&'a Path>,
+    xdg_data_home: Option<&'a Path>,
+    xdg_cache_home: Option<&'a Path>,
+    minecraft_dirs: &'a [PathBuf],
+    prism_instances_dirs: &'a [PathBuf],
+}
+
+fn client_jar_candidates_for_os(env: &JarSearchEnv<'_>) -> Vec<PathBuf> {
+    let JarSearchEnv {
+        os,
+        home,
+        appdata,
+        localappdata,
+        xdg_data_home,
+        xdg_cache_home,
+        minecraft_dirs,
+        prism_instances_dirs,
+    } = *env;
     let mut jars = Vec::new();
     let mut minecraft_dirs: Vec<PathBuf> = minecraft_dirs.to_vec();
     minecraft_dirs.push(installer::detect_minecraft_dir_for_os(os, home, appdata));
@@ -3462,16 +3476,16 @@ fn client_jar_candidates(
             })
             .collect();
     };
-    client_jar_candidates_for_os(
-        installer::host_os_kind(),
-        &home,
-        env_path("APPDATA").as_deref(),
-        env_path("LOCALAPPDATA").as_deref(),
-        env_path("XDG_DATA_HOME").as_deref(),
-        env_path("XDG_CACHE_HOME").as_deref(),
+    client_jar_candidates_for_os(&JarSearchEnv {
+        os: installer::host_os_kind(),
+        home: &home,
+        appdata: env_path("APPDATA").as_deref(),
+        localappdata: env_path("LOCALAPPDATA").as_deref(),
+        xdg_data_home: env_path("XDG_DATA_HOME").as_deref(),
+        xdg_cache_home: env_path("XDG_CACHE_HOME").as_deref(),
         minecraft_dirs,
         prism_instances_dirs,
-    )
+    })
 }
 
 /// Locate the pinned official 1.21.1 client jar for the facts extractors.
@@ -7269,16 +7283,16 @@ mod tests {
         let home = Path::new("/home/test");
         let probe = PathBuf::from("/games/megu");
         let custom_instances = PathBuf::from("/custom/prismlauncher/instances");
-        let jars = client_jar_candidates_for_os(
-            installer::OsKind::Linux,
+        let jars = client_jar_candidates_for_os(&JarSearchEnv {
+            os: installer::OsKind::Linux,
             home,
-            None,
-            None,
-            Some(Path::new("/xdg/data")),
-            Some(Path::new("/xdg/cache")),
-            std::slice::from_ref(&probe),
-            std::slice::from_ref(&custom_instances),
-        );
+            appdata: None,
+            localappdata: None,
+            xdg_data_home: Some(Path::new("/xdg/data")),
+            xdg_cache_home: Some(Path::new("/xdg/cache")),
+            minecraft_dirs: std::slice::from_ref(&probe),
+            prism_instances_dirs: std::slice::from_ref(&custom_instances),
+        });
         // Install-root game dirs are probed first, in order.
         assert_eq!(jars[0], probe.join(CLIENT_VERSION_JAR));
         assert_eq!(jars[1], probe.join(CLIENT_MEGU_JAR));
