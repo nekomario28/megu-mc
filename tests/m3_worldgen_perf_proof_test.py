@@ -160,12 +160,14 @@ class FakeConsole:
     refuse the arm).
     """
 
-    def __init__(self, argv, cwd, *, log_path=None, env=None, preloaded=False):
+    def __init__(self, argv, cwd, *, log_path=None, env=None, preloaded=False,
+                 freeze_acks=True):
         self.argv = list(argv)
         self.cwd = Path(cwd)
         self.lines = []
         self.commands = []
         self.forced = preloaded
+        self.freeze_acks = freeze_acks
         self.returncode = None
         self._process = FakeProcess()
         self._log_path = log_path
@@ -178,6 +180,11 @@ class FakeConsole:
 
     def send(self, command):
         self.commands.append(command)
+        if command == "tick freeze":
+            if self.freeze_acks:
+                time.sleep(0.001)
+                self.lines.append("[Server thread/INFO] The game is frozen")
+            return
         if "forceload add" in command:
             self.forced = True
         if "save-all flush" in command:
@@ -498,6 +505,34 @@ class VanillaRunnerContracts(unittest.TestCase):
             self.assertTrue(any(command.startswith("forceload") or "forceload add" in command
                                 for command in console.commands))
             self.assertIn("save-all flush", console.commands)
+            # The game clock is frozen before the window is forceloaded: without it the
+            # saved chunks carry whatever the live ticks added after generation.
+            freeze_at = console.commands.index("tick freeze")
+            forceload_at = next(i for i, command in enumerate(console.commands)
+                                if "forceload add" in command)
+            self.assertLess(freeze_at, forceload_at,
+                            "tick freeze must precede the forceload phase")
+            self.assertLess(freeze_at,
+                            next(i for i, command in enumerate(console.commands)
+                                 if command.startswith("say ")),
+                            "tick freeze must precede the phase marker")
+
+    def test_phase_refuses_when_the_game_never_freezes(self):
+        """A server that never acknowledges `tick freeze` is not a pure-worldgen arm."""
+        with tempfile.TemporaryDirectory(prefix="m3-nofreeze-") as name:
+            workdir = Path(name)
+            console = FakeConsole(["java"], workdir, freeze_acks=False)
+            with mock.patch.object(m3.m2, "ConsoleProcess",
+                                   lambda *a, **kw: console), \
+                 mock.patch.object(m3, "prepare_server_dir",
+                                   lambda rundir, **kw: Path(rundir).mkdir(parents=True)
+                                   or Path(rundir)):
+                with self.assertRaises(m3.PerfError) as raised:
+                    m3.measure_vanilla_arm(
+                        "java", "/jar/server.jar", workdir, "minecraft:overworld", 0,
+                        {"origin": [0, 0], "n": 1}, arm_label="cold", workdir=workdir,
+                        y_window=(-64, 384), freeze_timeout_s=0.5)
+            self.assertIn("tick freeze", str(raised.exception))
 
     def build_receipt_with(self, *, vanilla_arm, name="vanilla-receipt.json"):
         """`build_vanilla_receipt` with the JVM and the jar replaced by a stub."""
@@ -539,6 +574,7 @@ class VanillaRunnerContracts(unittest.TestCase):
         self.assertEqual(receipt["config"]["runner"]["world_policy"], "fresh-per-arm")
         self.assertEqual(receipt["config"]["runner"]["post_generation_ticks"], 0)
         self.assertEqual(receipt["config"]["runner"]["players"], 0)
+        self.assertIs(receipt["config"]["runner"]["tick_freeze"], True)
         self.assertEqual(receipt["config"]["runner"]["gamerules"]["randomTickSpeed"], 0)
         self.assertIn("sha1", receipt["config"]["runner"]["jar"])
         self.assertEqual(receipt["config"]["air_definition"], m3.AIR_DEFINITION)

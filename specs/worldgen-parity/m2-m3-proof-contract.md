@@ -210,7 +210,7 @@ the measured arms, so the identity cannot be asserted independently of the measu
 | distribution | `sample_count >= 3`, `p50 <= p95 <= p99 <= max`, none of them `None` |
 | work identity | `work.total_chunks`/`work.non_air_blocks` equal **both** measured arms (cold and warm) |
 | self-consistency | both the port receipt and the vanilla baseline must report identical `chunks` and `non_air_blocks` across their own cold and warm passes (pooled and per seed); a baseline that mutates its own chunks between passes cannot prove equal work |
-| vanilla runner contract | a `vanilla` baseline must declare `config.runner` matching `tools/m3_worldgen_perf_proof.py --print-vanilla-runner` (`world_policy == "fresh-per-arm"`, `players == 0`, `post_generation_ticks == 0`, `randomTickSpeed == 0`, and mutation gamerules disabled so cold and warm measure pure worldgen only) |
+| vanilla runner contract | a `vanilla` baseline must declare `config.runner` matching `tools/m3_worldgen_perf_proof.py --print-vanilla-runner` (`world_policy == "fresh-per-arm"`, `players == 0`, `post_generation_ticks == 0`, `tick_freeze == true`, `randomTickSpeed == 0`, and mutation gamerules disabled so cold and warm measure pure worldgen only) |
 | equal work | every field of the invariant matches the vanilla receipt |
 | throughput | per dimension and per arm, `megu phase_ms / vanilla phase_ms <= --max-ratio` (default `1.0`) |
 | tick telemetry | measured, non-empty, `mean_ms <= 50`, `p99_ms <= --max-p99-tick-ms` (default `50.0`), `overrun_rate <= --max-overrun-rate` (default `0.01`) |

@@ -66,7 +66,11 @@ never verified):
 * **`--run-vanilla`** produces the baseline itself: the pinned 1.21.1 bundler, driven over
   its own console exactly as `tools/carve-agent/native_fixture.sh` drives it (no agent, no
   mod, no patched jar), with `VANILLA_RUNNER_RECIPE` in force - a fresh world directory per
-  arm, zero players, zero post-generation ticks, the mutation gamerules off. `phase_ms` is
+  arm, zero players, zero post-generation ticks, the mutation gamerules off, and `tick
+  freeze` held from before the `forceload` through `stop` so the saved window is pure
+  worldgen (a ticking window let scheduled fluid ticks and precipitation add cells the
+  port's dump never produces - the 177-block drift and the non-air mismatches this gate
+  was built for). `phase_ms` is
   the wall time from the console marker before the `forceload` of the window to the moment
   every chunk of it answers `if loaded`, i.e. the same generation-only phase the port's own
   `[wgdump]` line reports; JVM startup and the save are recorded beside it, never inside it.
@@ -310,6 +314,14 @@ VANILLA_RUNNER_RECIPE = {
     "world_policy": "fresh-per-arm",
     "post_generation_ticks": 0,
     "players": 0,
+    # `tick freeze` is what makes `post_generation_ticks: 0` true rather than aspirational:
+    # gamerules cannot stop the scheduled block/fluid ticks worldgen queues (fluid spread is
+    # the observed drift), and a forceloaded chunk is entity-ticking, so every tick between
+    # generation and save mutates the counted window. Freezing stops `ServerLevel.tick`
+    # entirely (weather, scheduled block/fluid ticks, raids, entities, chunk ticks,
+    # precipitation) while `ServerChunkCache.tick` keeps promoting and draining generation
+    # tasks - the same contract `tools/carve-agent/native_fixture.sh` captures M2 with.
+    "tick_freeze": True,
     "gamerules": {
         "randomTickSpeed": 0,
         "doFireTick": False,
@@ -467,6 +479,12 @@ def vanilla_runner_findings(vanilla):
         findings.append(
             f"the vanilla baseline declares {runner.get('players')!r} player(s) in the world; a "
             "joined player loads, spawns and ticks the measured window")
+    if runner.get("tick_freeze") is not True:
+        findings.append(
+            "the vanilla baseline does not declare `tick_freeze`; without `tick freeze` the "
+            "forceloaded window keeps ticking between generation and save, so scheduled "
+            "block/fluid ticks queued by worldgen (fluid spread), precipitation and entity "
+            "ticks mutate the counted cells - the drift this gate exists to reject")
     gamerules = runner.get("gamerules")
     if not isinstance(gamerules, dict):
         findings.append("the vanilla baseline's runner declares no gamerules; the mutation "
@@ -987,12 +1005,16 @@ def _loaded_tokens(console, window, chunks, *, settle_s):
 
 def measure_vanilla_arm(java, jar, base, dimension_id, seed, window, *, arm_label, workdir,
                         y_window, recipe=None, java_args=None, timeout_s=900,
-                        startup_timeout_s=None, phase_timeout_s=None, save_timeout_s=300.0):
-    """One pure-worldgen arm of the baseline: fresh world, zero ticks after the window.
+                        startup_timeout_s=None, phase_timeout_s=None, save_timeout_s=300.0,
+                        freeze_timeout_s=15.0):
+    """One pure-worldgen arm of the baseline: fresh world, frozen clock, zero ticks.
 
     `phase_ms` is the generation phase alone - the console marker immediately before the
     window's `forceload` to the moment every chunk of the window answers `if loaded` - so it
-    is the same quantity as the port's `[wgdump] ... in T` line. Startup and the save are
+    is the same quantity as the port's `[wgdump] ... in T` line. The game clock is frozen
+    (`tick freeze`) before the `forceload` and stays frozen through `save-all` and `stop`,
+    so the saved chunks hold generation output only - no scheduled fluid ticks, no
+    precipitation, no entity ticks. Startup and the save are
     recorded beside it (`startup_ms`, `save_ms`) and are not part of it.
     """
     recipe = json.loads(json.dumps(recipe or VANILLA_RUNNER_RECIPE))
@@ -1018,6 +1040,19 @@ def measure_vanilla_arm(java, jar, base, dimension_id, seed, window, *, arm_labe
         preloaded = _loaded_tokens(console, console_window, chunks, settle_s=2.0)
         if preloaded:
             raise PerfError(f"{dimension_id} seed {seed} ({arm_label}): {SPAWN_GUARD_REASON}")
+
+        # Freeze the game clock before the window exists: `tick freeze` clears
+        # `runGameElements`, so `ServerLevel.tick` skips weather, the scheduled
+        # block/fluid tick queues, raids, entities and chunk ticks, while
+        # `ServerChunkCache.tick` still promotes chunks and drains the generation
+        # tasks. The saved window is then pure worldgen - the same state the port's
+        # dump measures - instead of worldgen plus whatever the live ticks added
+        # before `save-all` (the baseline's own cold/warm drift was that mutation).
+        freeze_mark = console.mark()
+        console.send("tick freeze")
+        _wait_for(console, lambda lines: any("frozen" in line.lower() for line in lines),
+                  freeze_timeout_s, f"{dimension_id} seed {seed} ({arm_label}): tick freeze",
+                  since=freeze_mark)
 
         mark = console.mark()
         console.send(f"say {PHASE_START_TOKEN}")
@@ -1109,6 +1144,9 @@ def _runner_record(recipe, *, jar_binding, java_path, java_args):
         "probe_interval_ms": TICK_POLL_S * 1000.0,
         "distribution": "aggregate only (see the arm's `distribution`)",
         "spawn_guard": SPAWN_GUARD_REASON,
+        "tick_freeze": ("`tick freeze` is sent after startup and before the forceload; "
+                        "the game clock stays frozen through save-all and stop, so the "
+                        "saved window is pure worldgen"),
         "air_definition": AIR_DEFINITION,
     }
     return runner

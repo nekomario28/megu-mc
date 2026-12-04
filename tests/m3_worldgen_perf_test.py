@@ -263,10 +263,20 @@ class PerfProofContracts(unittest.TestCase):
         runner["post_generation_ticks"] = 20
         runner["players"] = 1
         runner["world_policy"] = "reuse-cold-world"
+        runner["tick_freeze"] = False
         findings = m3.verify_receipt(receipt, vanilla)
         for needle in ("sets randomTickSpeed=3", "post-generation tick(s)",
-                       "1 player(s)", "world_policy is 'reuse-cold-world'"):
+                       "1 player(s)", "world_policy is 'reuse-cold-world'",
+                       "`tick_freeze`"):
             self.assertTrue(any(needle in finding for finding in findings), (needle, findings))
+
+    def test_vanilla_runner_rejects_an_unfrozen_world(self):
+        """A runner that never froze the clock measured worldgen plus live ticks."""
+        receipt = make_receipt()
+        vanilla = make_receipt(engine="vanilla")
+        vanilla["config"]["runner"].pop("tick_freeze")
+        findings = m3.verify_receipt(receipt, vanilla)
+        self.assertTrue(any("`tick_freeze`" in finding for finding in findings), findings)
 
     def test_print_vanilla_runner_prints_a_recipe_that_verifies(self):
         code, stdout, _err = run_cli(["--print-vanilla-runner"])
