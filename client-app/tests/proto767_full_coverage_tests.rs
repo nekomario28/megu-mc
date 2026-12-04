@@ -721,7 +721,9 @@ fn play_structure_block_encoder_emits_the_full_screen_state() {
         &vi(2),
         &utf("meta"),
         &0.75f32.to_be_bytes(),
-        &424242i64.to_be_bytes(),
+        // vanilla writes the seed as a VarLong, not a fixed eight bytes;
+        // for a positive i32-range value the VarInt helper emits identical bytes
+        &vi(424242),
         // ignore entities (0x01) + show bounding box (0x04)
         &[0x05],
     ]);

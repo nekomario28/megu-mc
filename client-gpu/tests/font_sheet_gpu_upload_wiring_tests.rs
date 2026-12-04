@@ -23,7 +23,7 @@
 /// Body of the method whose `fn name(` starts at `start`, bounded by the
 /// next 4-space-indented `fn` item (doc comments between items are
 /// included harmlessly — they carry no call-site tokens).
-fn method_body<'a>(source: &'a str, start: usize) -> &'a str {
+fn method_body(source: &str, start: usize) -> &str {
     let tail = &source[start..];
     let end = tail
         .find("\n    fn ")

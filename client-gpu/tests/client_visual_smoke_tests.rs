@@ -294,7 +294,7 @@ fn differing_centroid_x(
 ) -> Option<f64> {
     let mut sum = 0u64;
     let mut count = 0u64;
-    for (index, _) in frame.chunks_exact(4).enumerate() {
+    for (index, _) in frame.as_chunks::<4>().0.iter().enumerate() {
         if pixels_differ(pixel_at(frame, index), pixel_at(baseline, index), tol) {
             sum += (index as u64) % u64::from(width);
             count += 1;
@@ -388,7 +388,7 @@ fn census_atlas_quads(vertices: &[UiVertex]) -> AtlasQuadCensus {
     let mut sprite_cells: BTreeSet<(i64, i64, i64, i64)> = BTreeSet::new();
     let mut icon_cells: BTreeSet<(i64, i64, i64, i64)> = BTreeSet::new();
     let mut census = AtlasQuadCensus::default();
-    for quad in vertices.chunks_exact(4) {
+    for quad in vertices.as_chunks::<4>().0.iter() {
         let (u_min, u_max, v_min, v_max) = quad_uv_bounds(quad);
         if u_min < -3.0 {
             census.sprite_quads += 1;
@@ -441,7 +441,7 @@ fn census_ui_glyphs(vertices: &[UiVertex]) -> GlyphCensus {
         sprite_quads: 0,
         icon_quads: 0,
     };
-    for quad in vertices.chunks_exact(4) {
+    for quad in vertices.as_chunks::<4>().0.iter() {
         let u_min = quad
             .iter()
             .map(|v| f64::from(v.uv[0]))
@@ -566,11 +566,15 @@ fn visual_smoke_title_text_glyphs() {
     };
     let (pixels, meta) = capture_rgba(&mut renderer, 320, 180, &camera);
     let bright = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| luma([p[0], p[1], p[2], p[3]]) > 180)
         .count();
     let dark = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| luma([p[0], p[1], p[2], p[3]]) < 60)
         .count();
     let total = pixels.len() / 4;
@@ -852,7 +856,7 @@ fn visual_smoke_first_person_hand() {
     let tex_w = 16u32;
     let tex_h = 16u32;
     let mut tex = vec![0u8; (tex_w * tex_h * 4) as usize];
-    for px in tex.chunks_exact_mut(4) {
+    for px in tex.as_chunks_mut::<4>().0.iter_mut() {
         px[0] = 220;
         px[1] = 60;
         px[2] = 40;
@@ -1261,13 +1265,13 @@ fn visual_smoke_inventory_item_icons() {
     let mut builder = ItemIconAtlasBuilder::new();
     for (i, id) in INVENTORY_SMOKE_ITEM_IDS.iter().enumerate() {
         let mut px = [0u8; 16 * 16 * 4];
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0.iter_mut() {
             p[0] = (i as u8).wrapping_mul(41).wrapping_add(210);
             p[1] = (i as u8).wrapping_mul(83).wrapping_add(70);
             p[2] = (i as u8).wrapping_mul(149).wrapping_add(30);
             p[3] = 255;
         }
-        assert!(builder.add(*id, 16, 16, &px), "icon atlas must accept {id}");
+        assert!(builder.add(id, 16, 16, &px), "icon atlas must accept {id}");
     }
     let icons = builder.finish();
     assert_eq!(
@@ -1428,7 +1432,7 @@ fn visual_smoke_first_person_swing() {
     let tex_w = 16u32;
     let tex_h = 16u32;
     let mut tex = vec![0u8; (tex_w * tex_h * 4) as usize];
-    for px in tex.chunks_exact_mut(4) {
+    for px in tex.as_chunks_mut::<4>().0.iter_mut() {
         px[0] = 220;
         px[1] = 60;
         px[2] = 40;
