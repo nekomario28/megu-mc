@@ -106,7 +106,17 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
     let client = Client {
         eid,
         uuid: [0; 16],
-        name: "totem-test".into(),
+        // Per-name stores (effect max-health bonuses, equipment attributes)
+        // key on this string, so a dedicated entity id must also carry a
+        // dedicated name: any concurrent `tick_effects` rewrites the shared
+        // key even when the other client has no Health Boost at all. The
+        // legacy default 4242 keeps its historic name because the combat
+        // fixture cleanup and a dozen `client_pair()` users are built on it.
+        name: if eid == 4242 {
+            "totem-test".into()
+        } else {
+            format!("totem-test-{eid}")
+        },
         player_attack_damage_id: None,
         pos: Mutex::new((0.0, 70.0, 0.0, 0.0, 0.0, true)),
         teleport: Mutex::new(Default::default()),
