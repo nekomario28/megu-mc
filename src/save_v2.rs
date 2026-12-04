@@ -3055,6 +3055,10 @@ fn lock_world_save_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
         .read(true)
         .write(true)
         .create(true)
+        // The lock file is inert state; opening it must never truncate a peer's
+        // lock token or contents. This explicit false only documents that
+        // ownership comes from flocking the inode, not bytes inside it.
+        .truncate(false)
         .open(&path)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
     file.lock()

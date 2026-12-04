@@ -209,8 +209,8 @@ mod tests {
             None
         };
 
-        assert!(cell.get_or_init(&absent).is_none());
-        assert!(cell.get_or_init(&absent).is_none());
+        assert!(cell.get_or_init(absent).is_none());
+        assert!(cell.get_or_init(absent).is_none());
         assert_eq!(
             builds.load(Ordering::Acquire),
             1,
@@ -219,7 +219,7 @@ mod tests {
 
         cell.reset();
         let present = || -> Option<Box<u64>> { Some(Box::new(42)) };
-        assert_eq!(cell.get_or_init(&present).copied(), Some(42));
+        assert_eq!(cell.get_or_init(present).copied(), Some(42));
     }
 
     /// Racing first readers must share one build: the serialized init is the

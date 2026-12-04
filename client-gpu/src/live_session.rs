@@ -20820,10 +20820,10 @@ mod tests {
         );
     }
 
-    /// SW6D spawn frame carrying an arbitrary pose, pivot and voxel hull in
-    /// an arbitrary dimension — the generalized form of
-    /// `sw6d_portal_ship_frame` for rotated, scaled and offset-origin cases.
-    fn sw6d_portal_record_frame(
+    /// Inputs for one generalized SW6D spawn record. Grouping them keeps the
+    /// wire helper at the owning record boundary instead of growing an
+    /// positional argument list every time the portal contract gains a field.
+    struct Sw6dPortalRecordSpec {
         subworld_id: u64,
         dimension_id: u32,
         pos: [f64; 3],
@@ -20832,7 +20832,12 @@ mod tests {
         pivot: [f32; 3],
         voxels: Vec<([i16; 3], u32)>,
         revision: u64,
-    ) -> Vec<u8> {
+    }
+
+    /// SW6D spawn frame carrying an arbitrary pose, pivot and voxel hull in
+    /// an arbitrary dimension — the generalized form of
+    /// `sw6d_portal_ship_frame` for rotated, scaled and offset-origin cases.
+    fn sw6d_portal_record_frame(spec: Sw6dPortalRecordSpec) -> Vec<u8> {
         use megu_proto::subworld_wire::{
             encode_sw6d_frame, SubworldFrameMode, SubworldPoseRecord,
             SubworldSyncFrame as WireSubworldSyncFrame,
@@ -20841,16 +20846,16 @@ mod tests {
         encode_sw6d_frame(&WireSubworldSyncFrame {
             mode: SubworldFrameMode::Spawn,
             records: vec![SubworldPoseRecord {
-                subworld_id,
-                dimension_id,
-                revision,
-                pos,
-                quat,
-                vel,
+                subworld_id: spec.subworld_id,
+                dimension_id: spec.dimension_id,
+                revision: spec.revision,
+                pos: spec.pos,
+                quat: spec.quat,
+                vel: spec.vel,
                 ang_vel: [0.0; 3],
-                pivot,
+                pivot: spec.pivot,
                 flags: 0,
-                voxels,
+                voxels: spec.voxels,
             }],
         })
         .expect("portal SW6D record frame encodes")
@@ -20878,16 +20883,16 @@ mod tests {
         let pivot = [5.5f32, 0.5, 0.5];
         live.apply_event(framed(
             SUBWORLD_SYNC_CHANNEL,
-            &sw6d_portal_record_frame(
-                77,
-                0,
-                [0.5, 0.5, 0.3],
+            &sw6d_portal_record_frame(Sw6dPortalRecordSpec {
+                subworld_id: 77,
+                dimension_id: 0,
+                pos: [0.5, 0.5, 0.3],
                 quat,
-                [0.0, 0.0, -0.1],
+                vel: [0.0, 0.0, -0.1],
                 pivot,
-                voxels.clone(),
-                1,
-            ),
+                voxels: voxels.clone(),
+                revision: 1,
+            }),
         ))
         .unwrap();
 
@@ -20945,7 +20950,8 @@ mod tests {
             center_local.map(|component| component * 2.0),
         )
         .expect("unit mirror orientation rotates the pivot");
-        let expected_origin = std::array::from_fn(|axis| mirror_pose.pos[axis] - rotated[axis]);
+        let expected_origin: [f64; 3] =
+            std::array::from_fn(|axis| mirror_pose.pos[axis] - rotated[axis]);
         for axis in 0..3 {
             assert!(
                 (f64::from(mirror.transform.position[axis]) - expected_origin[axis]).abs()
@@ -20979,16 +20985,16 @@ mod tests {
         // e.g. a hull that crossed earlier or a same-id spawn in dim 1.
         live.apply_event(framed(
             SUBWORLD_SYNC_CHANNEL,
-            &sw6d_portal_record_frame(
-                77,
-                1,
-                [0.5, 0.5, 50.5],
-                [0.0, 0.0, 0.0, 1.0],
-                [0.0; 3],
-                [0.5, 0.5, 0.5],
-                vec![([0, 0, 0], 1)],
-                1,
-            ),
+            &sw6d_portal_record_frame(Sw6dPortalRecordSpec {
+                subworld_id: 77,
+                dimension_id: 1,
+                pos: [0.5, 0.5, 50.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0; 3],
+                pivot: [0.5, 0.5, 0.5],
+                voxels: vec![([0, 0, 0], 1)],
+                revision: 1,
+            }),
         ))
         .unwrap();
         let authoritative_transform = live
@@ -21075,16 +21081,16 @@ mod tests {
 
         live.apply_event(framed(
             SUBWORLD_SYNC_CHANNEL,
-            &sw6d_portal_record_frame(
-                77,
-                9,
-                [0.5, 0.5, 0.5],
-                [0.0, 0.0, 0.0, 1.0],
-                [0.0; 3],
-                [0.5, 0.5, 0.5],
-                vec![([0, 0, 0], 1)],
-                1,
-            ),
+            &sw6d_portal_record_frame(Sw6dPortalRecordSpec {
+                subworld_id: 77,
+                dimension_id: 9,
+                pos: [0.5, 0.5, 0.5],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0; 3],
+                pivot: [0.5, 0.5, 0.5],
+                voxels: vec![([0, 0, 0], 1)],
+                revision: 1,
+            }),
         ))
         .unwrap();
         live.poll([0.0; 3], &[]);

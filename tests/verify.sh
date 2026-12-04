@@ -146,6 +146,7 @@ python3 tests/chunk_triage_test.py
 python3 tests/port_triage_test.py
 python3 tests/structure_capture_test.py
 python3 tests/m2_worldgen_parity_test.py
+python3 tests/feature_candidate_audit_test.py
 python3 tests/p0_2_audit_test.py
 python3 tests/public_export_test.py
 python3 tests/shimcheck_test.py

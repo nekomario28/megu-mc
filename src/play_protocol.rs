@@ -34701,7 +34701,7 @@ mod aeronautics_portal_transfer_tests {
     }
 
     #[cfg(feature = "create-offload")]
-    impl Drop for PortalTransferCleanup {
+    impl std::ops::Drop for PortalTransferCleanup {
         fn drop(&mut self) {
             clients()
                 .lock()

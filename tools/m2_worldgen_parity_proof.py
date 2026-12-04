@@ -449,8 +449,8 @@ def build_inventory(packs):
 
     inventory = {
         "schema": INVENTORY_SCHEMA,
-        # Resolved roots, not the spelling the caller happened to pass: `datapacks`
-        # and `/home/.../datapacks` are the same input and must digest identically,
+        # Resolved roots, not the spelling the caller happened to pass: relative
+        # and absolute spellings of the same directory must digest identically,
         # while a genuinely different directory still binds a different digest.
         "pack_roots": [str(Path(pack).resolve()) for pack in packs],
         "dimensions": dimensions,
