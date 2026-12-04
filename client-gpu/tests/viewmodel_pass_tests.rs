@@ -199,29 +199,38 @@ fn bare_arm_block_and_item_geometry_are_finite_indexed_cuboids() {
 }
 
 #[test]
-fn bare_arm_uses_neutral_directional_shade_with_right_arm_skin_uvs() {
-    let vm = viewmodel(None, false);
+fn bare_arm_uses_neutral_directional_shade_with_its_own_hand_skin_uvs() {
     // The empty hand is the off hand's, so its geometry comes from the
-    // off-hand pass; the arm's own skin rects are the wide-arm ones either way
-    // (the left arm's `mirror()` UV flip is audit HP-15, still open).
-    let (info, vertices, _indices) = build_off_hand(&vm);
-    let first = vertices[0];
-    assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
-    assert!((first.color[0] - first.color[1]).abs() < 1e-6);
-    assert!((first.color[1] - first.color[2]).abs() < 1e-6);
-    assert!(first.color[0] > 0.45 && first.color[0] <= 1.0);
-    assert!((first.color[3] - 1.0).abs() < 1e-6);
-    for vertex in &vertices[..info.vertex_count] {
-        assert!(
-            (40.0 / 64.0..=56.0 / 64.0).contains(&vertex.uv[0]),
-            "unexpected bare arm U coordinate: {}",
-            vertex.uv[0]
-        );
-        assert!(
-            (16.0 / 64.0..=32.0 / 64.0).contains(&vertex.uv[1]),
-            "unexpected bare arm V coordinate: {}",
-            vertex.uv[1]
-        );
+    // off-hand pass; vanilla gives each physical arm its own sheet region —
+    // `texOffs(40, 16)` right, `texOffs(32, 48)` left — so the expected rects
+    // follow `main_hand_left`.
+    for (main_hand_left, u, v) in [
+        // Right-handed: the off hand is the left arm.
+        (false, 32.0 / 64.0..=48.0 / 64.0, 48.0 / 64.0..=64.0 / 64.0),
+        // Left-handed: the off hand is the right arm.
+        (true, 40.0 / 64.0..=56.0 / 64.0, 16.0 / 64.0..=32.0 / 64.0),
+    ] {
+        let mut vm = viewmodel(None, false);
+        vm.main_hand_left = main_hand_left;
+        let (info, vertices, _indices) = build_off_hand(&vm);
+        let first = vertices[0];
+        assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
+        assert!((first.color[0] - first.color[1]).abs() < 1e-6);
+        assert!((first.color[1] - first.color[2]).abs() < 1e-6);
+        assert!(first.color[0] > 0.45 && first.color[0] <= 1.0);
+        assert!((first.color[3] - 1.0).abs() < 1e-6);
+        for vertex in &vertices[..info.vertex_count] {
+            assert!(
+                u.contains(&vertex.uv[0]),
+                "unexpected bare arm U coordinate: {}",
+                vertex.uv[0]
+            );
+            assert!(
+                v.contains(&vertex.uv[1]),
+                "unexpected bare arm V coordinate: {}",
+                vertex.uv[1]
+            );
+        }
     }
 }
 

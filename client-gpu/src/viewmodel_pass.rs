@@ -2980,20 +2980,25 @@ fn viewmodel_projection(aspect: f32) -> [[f32; 4]; 4] {
 
 fn fallback_arm_skin() -> [u8; (ARM_SKIN_SIZE * ARM_SKIN_SIZE * 4) as usize] {
     let mut rgba = [0; (ARM_SKIN_SIZE * ARM_SKIN_SIZE * 4) as usize];
-    // Paint the shoulder and sleeve above the exposed forearm. The unused
-    // regions of the sheet stay transparent.
-    for y in 16..32 {
-        for x in 40..56 {
-            let color: [u8; 3] = match (x, y) {
-                (44..=47, 16..=19) | (_, 20..=23) => [58, 115, 133],
-                (_, 24) => [47, 96, 111],
-                (48..=51, 16..=19) | (_, 25..=31) => [184, 134, 105],
-                _ => continue,
-            };
-            let shade = ((x ^ y) & 3) as i8 * 2 - 3;
-            let [r, g, b] = color.map(|channel| channel.saturating_add_signed(shade));
-            let offset = ((y * ARM_SKIN_SIZE + x) * 4) as usize;
-            rgba[offset..offset + 4].copy_from_slice(&[r, g, b, 255]);
+    // Paint the shoulder and sleeve above the exposed forearm in each arm's
+    // own vanilla unwrap region — `PlayerModel.createMesh` gives the left arm
+    // its own `texOffs(32, 48)` sheet area rather than mirroring the right
+    // arm's `(40, 16)`, so a region left empty draws an invisible hand. The
+    // unused regions of the sheet stay transparent.
+    for &(origin_u, origin_v) in &[(ARM_SKIN_U, ARM_SKIN_V), (LEFT_ARM_SKIN_U, LEFT_ARM_SKIN_V)] {
+        for y in origin_v..origin_v + 16 {
+            for x in origin_u..origin_u + 16 {
+                let color: [u8; 3] = match (x - origin_u, y - origin_v) {
+                    (4..=7, 0..=3) | (_, 4..=7) => [58, 115, 133],
+                    (_, 8) => [47, 96, 111],
+                    (8..=11, 0..=3) | (_, 9..=15) => [184, 134, 105],
+                    _ => continue,
+                };
+                let shade = ((x ^ y) & 3) as i8 * 2 - 3;
+                let [r, g, b] = color.map(|channel| channel.saturating_add_signed(shade));
+                let offset = ((y * ARM_SKIN_SIZE + x) * 4) as usize;
+                rgba[offset..offset + 4].copy_from_slice(&[r, g, b, 255]);
+            }
         }
     }
     rgba

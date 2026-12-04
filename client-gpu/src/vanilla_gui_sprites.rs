@@ -1536,7 +1536,20 @@ mod tests {
             "no typed catalog id is present in this jar"
         );
         assert!(!assets.has_widget_skin());
-        assert!(assets.notes.is_empty(), "notes: {:?}", assets.notes);
+        // The jar carries GUI textures but no typed catalog sprite, so every
+        // widget/HUD lookup stays procedural — the fallback-diagnostics note
+        // is the expected sole entry.
+        assert_eq!(
+            assets.notes.len(),
+            1,
+            "only the procedural-placeholder note is expected: {:?}",
+            assets.notes
+        );
+        assert!(
+            assets.notes[0].contains("procedural placeholder"),
+            "notes: {:?}",
+            assets.notes
+        );
         for (key, color) in [
             ("sprites/custom/foo.png", [10, 20, 30, 255]),
             ("container/custom_panel.png", [40, 50, 60, 255]),

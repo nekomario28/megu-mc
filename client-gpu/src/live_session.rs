@@ -23848,7 +23848,11 @@ mod tests {
             Some(chest)
         );
         let tracked = live.local_player_tracked.as_ref().expect("mirror row");
-        assert_eq!(tracked.equipment_slots & 0b100001, 0b100001);
+        // `equipment_slots` bit i is wire slot i — mainhand 0, chest 4.
+        assert_eq!(
+            tracked.equipment_slots & ((1 << 0) | (1 << 4)),
+            (1 << 0) | (1 << 4)
+        );
 
         // A wire `add_entity` under the player's own id must not
         // double-draw: the mirror yields to the server-spawned row.
