@@ -1814,13 +1814,12 @@ check "basalt columns treat cave_air and void_air as no support" \
   '    reg.name_of(below_st) != "minecraft:air" && !BC_CANNOT_PLACE_ON.contains(&reg.name_of(below_st))' \
   feature::generation_contract_tests::basalt_columns_need_a_non_air_support
 
-check "count_on_every_layer re-samples the count inside every layer pass" \
-  src/feature.rs '    let mut layer = 0i32;
-    loop {
-        let n = ip.get(rng).max(0);' \
-  '    let mut layer = 0i32;
-    let n = ip.get(rng).max(0);
-    loop {' \
+check "count_on_every_layer re-samples the count for every candidate" \
+  src/feature.rs '        let mut j = 0i32;
+        while j < ip.get(rng) {' \
+  '        let mut j = 0i32;
+        let n = ip.get(rng);
+        while j < n {' \
   feature::generation_contract_tests::count_on_every_layer_walks_motion_blocking_layers
 
 check "count_on_every_layer counts a fluid cell as an empty layer" \
@@ -2085,14 +2084,20 @@ check "a jigsaw piece stages its container Items" \
   src/jigsaw_structures.rs 'Ok(payload) => ctx.payloads.push((p, payload)),' 'Ok(_payload) => {}' \
   jigsaw_furnace_contents_reach_the_furnace_store
 
-# Native runs `StructureTemplate.placeInWorld`'s two shape passes for every caller,
-# including `SinglePoolElement`. Dropping them leaves a fence/pane/wall placed by an
-# earlier piece unconnected to a block a later piece writes beside it (measured on
-# seed 4242 chunk (-96,35): a mineshaft rail beside a trial-chamber wall).
-check "a jigsaw piece runs placeInWorld's shape passes" \
-  src/jigsaw_structures.rs '        let changed = crate::structure_template::apply_shape_passes(&written, ctx, reg);' \
-  '        let changed: Vec<(Pos, u32)> = Vec::new();' \
-  jigsaw_piece_shape_pass_connects_an_earlier_fence_to_its_wall
+# `SinglePoolElement.getSettings` places with `knownShape = true`, so
+# `placeInWorld` skips its shape passes; the connection a later piece needs is
+# deferred to `LevelChunk.postProcessGeneration`'s `SHAPE_CHECK_BLOCKS` pass,
+# which consumes the marks placement files. Dropping the mark leaves a
+# fence/pane/wall placed by an earlier piece unconnected to a block a later
+# piece writes beside it.
+check "a jigsaw piece files the shape marks chunk promotion consumes" \
+  src/jigsaw_structures.rs '        if reg.needs_postprocess_shape(placed) {
+            target.mark_shape(p);
+        }' \
+  '        if false && reg.needs_postprocess_shape(placed) {
+            target.mark_shape(p);
+        }' \
+  jigsaw_piece_marks_shape_check_block_and_promotion_disconnects_it
 
 check "a jungle temple dispenser is staged as a dispenser, not a chest" \
   src/single_piece_structures.rs '                kind: ContainerKind::BlockContainer(9),' '                kind: ContainerKind::Chest,' \
@@ -2858,19 +2863,19 @@ check "breaking a chest minecart removes its runtime container entry" \
   mineshaft_runtime_tests::cart_deferred_loot_window_click_persistence_and_break_over_packets
 
 check "cave-spider spawner light check rejects lit blocks" \
-  src/main.rs '        let bl = nibble_at(bl_secs, bx, by, bz);' \
-  '        let bl = 0;' \
+  src/main.rs '        let block = nibble_at_dim(bl_secs, dim, x, y, z);' \
+  '        let block = 0;' \
   mineshaft_runtime_tests::spawner_runtime_tick_light_cap_break_and_persistence
 
 check "cave-spider spawner counts living nearby spiders for MaxNearbyEntities" \
   src/main.rs '            .filter(|m| {
-                m.dim == DimId::Overworld
-                    && m.etype == cave_spider
+                m.dim == dim
+                    && m.etype == etype
                     && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             })' \
   '            .filter(|m| {
-                m.dim == DimId::Overworld
-                    && m.etype == cave_spider
+                m.dim == dim
+                    && m.etype == etype
                     && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) < 0.0
             })' \
   mineshaft_runtime_tests::spawner_runtime_tick_light_cap_break_and_persistence
@@ -2889,8 +2894,8 @@ check "breaking a spawner block removes its owned NBT entry" \
   mineshaft_runtime_tests::spawner_runtime_tick_light_cap_break_and_persistence
 
 check "unpacked chest minecarts use comparator fill signal in drag calculation" \
-  src/main.rs '            .filter(|(_, _, _, loot_pending)| !*loot_pending)' \
-  '            .filter(|(_, _, _, loot_pending)| *loot_pending)' \
+  src/main.rs '            .filter(|(_, _, _, loot_pending, _)| !*loot_pending)' \
+  '            .filter(|(_, _, _, loot_pending, _)| *loot_pending)' \
   mineshaft_runtime_tests::cart_runtime_tick_motion_collision_comparator_tracker_and_persistence
 
 check "moving chest minecarts broadcast entity teleport packets to trackers" \
@@ -3914,10 +3919,10 @@ check "travel_contract_4d_mob_tick_applies_the_vertical_travel_delta" \
 # `mob_snap_y` must defer a mob in lava to the travel branch: `surface_y` would otherwise lift it
 # to the first non-air column above the lava pocket.
 check "travel_contract_4d_mob_snap_y_defers_lava_to_travel" \
-  src/main.rs '        || mob_in_water(m.etype, mp.0, mp.1, mp.2)
-        || mob_in_lava(m.etype, mp.0, mp.1, mp.2)' \
-  '        || mob_in_water(m.etype, mp.0, mp.1, mp.2)
-        || (false && mob_in_lava(m.etype, mp.0, mp.1, mp.2))' \
+  src/main.rs '        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)' \
+  '        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || (false && mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2))' \
   tick_tests::travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage
 
 # P2-3-S2a: the block overlay's key carries a dimension. With the key cut back to the chunk, one
