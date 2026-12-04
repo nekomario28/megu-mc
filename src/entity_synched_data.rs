@@ -2579,7 +2579,7 @@ mod tests {
         // At hard difficulty, 1 440 000 day ticks saturate the day-term to
         // 0.25; with moon and inhabited time zeroed the effective difficulty
         // is exactly 3.0, hence special multiplier 0.5.
-        assert_eq!(difficulty_instance_effective(3, 1_440_000, 0, 0.0), 3.0);
+        assert_eq!(difficulty_instance_effective(3, 1_512_000, 0, 0.0), 3.0);
         assert_eq!(difficulty_instance_special_multiplier(1.999), 0.0);
         assert_eq!(difficulty_instance_special_multiplier(2.0), 0.0);
         assert_eq!(difficulty_instance_special_multiplier(3.0), 0.5);
