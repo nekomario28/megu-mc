@@ -51,6 +51,24 @@ class PerfAntipatternTests(unittest.TestCase):
             ('client-gpu/src/live_session.rs',
              'fn render_voxel_probe() { std::thread::sleep(std::time::Duration::from_millis(1)); }',
              'frame_blocking'),
+            # unbounded_wait scans every client-gpu/src file, frame-named or
+            # not — this is the class the HDR histogram readback hid in.
+            ('client-gpu/src/hdr_tonemap.rs',
+             'fn histogram_probe(device: &Device) { '
+             'let _ = device.poll(wgpu::PollType::wait_indefinitely()); }',
+             'unbounded_wait'),
+            ('client-gpu/src/hdr_tonemap.rs',
+             'fn histogram_probe(device: &Device) { let _ = device.poll('
+             'wgpu::PollType::Wait { submission_index: None, timeout: None }); }',
+             'unbounded_wait'),
+            ('client-gpu/src/post_chain.rs',
+             'fn readback_probe(rx: &Receiver<()>) { let _ = rx.recv(); }',
+             'unbounded_wait'),
+            # Nonzero baselines still ratchet: one more recv in renderer.rs
+            # must fail even though worker/sync-readback sites are baselined.
+            ('client-gpu/src/renderer.rs',
+             'fn sync_probe(rx: &Receiver<()>) { let _ = rx.recv(); }',
+             'unbounded_wait'),
             ('client-gpu/src/renderer.rs',
              'fn draw_audit_probe(device: &Device) { let _ = device.create_buffer(&d()); }',
              'frame_gpu_create'),
@@ -144,7 +162,8 @@ class PerfAntipatternTests(unittest.TestCase):
             '#[cfg(test)]\n'
             'mod audit_tests {\n'
             '    fn t() { std::thread::sleep(std::time::Duration::from_millis(1));\n'
-            '             let mut v = Vec::new(); v.remove(0); }\n'
+            '             let mut v = Vec::new(); v.remove(0);\n'
+            '             let _ = device.poll(wgpu::PollType::wait_indefinitely()); }\n'
             '}\n'
             '#[cfg(all(test, feature = "extra"))]\n'
             'fn cfg_all_test_probe() { std::thread::sleep(std::time::Duration::from_millis(1)); }\n')
@@ -160,6 +179,30 @@ class PerfAntipatternTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0,
                                      f'masked code tripped the gate: {result.stdout + result.stderr}')
                     path.write_text(original, encoding='utf-8')
+
+    def test_bounded_waits_pass_unbounded_wait_gate(self):
+        # The sanctioned shapes — bounded Wait, non-blocking Poll,
+        # recv_timeout, try_recv — must not trip unbounded_wait even in a
+        # file whose baseline ceiling is zero.
+        snippet = (
+            'fn audit_probe(device: &Device, rx: &Receiver<()>) {\n'
+            '    let _ = device.poll(wgpu::PollType::Wait {\n'
+            '        submission_index: None,\n'
+            '        timeout: Some(std::time::Duration::from_secs(30)),\n'
+            '    });\n'
+            '    let _ = device.poll(wgpu::PollType::Poll);\n'
+            '    let _ = rx.recv_timeout(std::time::Duration::from_secs(1));\n'
+            '    let _ = rx.try_recv();\n'
+            '}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.copy_audit_inputs(root)
+            path = root / 'client-gpu/src/hdr_tonemap.rs'
+            original = path.read_text(encoding='utf-8')
+            path.write_text(snippet + original, encoding='utf-8')
+            result = run('--root', root)
+            self.assertEqual(result.returncode, 0,
+                             f'bounded waits tripped the gate: {result.stdout + result.stderr}')
 
     def test_unwired_optimizer_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,7 +265,7 @@ class PerfAntipatternTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertTrue(report['ok'])
             self.assertFalse(report['findings'])
-            self.assertEqual(report['files_scanned'], 12)
+            self.assertEqual(report['files_scanned'], 51)
             self.assertIn('vec_remove_zero', report['counts'])
             # A ceiling above the current count is a stale-baseline tip only —
             # pass normally, fail under --fail-on-stale.

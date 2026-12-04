@@ -41,10 +41,26 @@ BASELINE = Path('audit/perf_antipattern_baseline.json')
 
 CLIENT_FILES = (
     'client-gpu/src/atmosphere.rs',
+    'client-gpu/src/hdr_tonemap.rs',
     'client-gpu/src/live_session.rs',
     'client-gpu/src/renderer.rs',
     'client-gpu/src/window.rs',
 )
+# Every client-gpu source file. `frame_blocking` only sees frame-named fns
+# in CLIENT_FILES, so a synchronous GPU/chan wait parked inside a helper
+# with any other name — the MeguNatural HDR histogram's double
+# `wait_indefinitely` + `recv` inside `read_histogram` was invisible to it
+# — slips straight through. This rule scans the whole crate for UNBOUNDED
+# waits only: `PollType::wait_indefinitely`, an explicit
+# `PollType::Wait { timeout: None }`, or a bare `.recv()`. The bounded
+# forms (`Wait { timeout: Some }`, `recv_timeout`, `try_recv`,
+# `PollType::Poll`) are the sanctioned shape. Existing sites are
+# baselined debt — worker-thread channel parks and synchronous readback
+# APIs whose contract IS to wait — and the file-set baseline check makes
+# a newly added module fail loudly until it is counted.
+CLIENT_GPU_FILES = tuple(
+    f'client-gpu/src/{path.name}'
+    for path in sorted((ROOT / 'client-gpu/src').glob('*.rs')))
 CUBE_SCAN_FILES = (
     'client-gpu/src/live_session.rs',
     'client-gpu/src/window.rs',
@@ -94,6 +110,14 @@ BLOCKING = re.compile(
     rb'|\.poll\s*\(\s*wgpu::PollType'
     rb'|\.recv\s*\(\s*\)'
     rb'|\.recv_timeout\s*\(')
+# Unbounded waits only — the bounded forms are the fix, not the defect.
+# `Wait { timeout: None }` is wait_indefinitely by another spelling, so the
+# construction itself is flagged wherever it appears; `\b` keeps
+# `FooPollType` from matching.
+UNBOUNDED_WAIT = re.compile(
+    rb'\b(?:wgpu::)?PollType::wait_indefinitely'
+    rb'|\b(?:wgpu::)?PollType::Wait\s*\{[^}]*timeout\s*:\s*None'
+    rb'|\.recv\s*\(\s*\)')
 GPU_CREATE = re.compile(
     rb'\.create_(?:buffer_init|buffer|texture|render_pipeline|compute_pipeline)\s*\(')
 REMOVE_ZERO = re.compile(rb'\.remove\(\s*0\s*\)')
@@ -126,6 +150,9 @@ RULES = (
      'heavy NBT/block-map .clone() inside a hot loop'),
     ('hot_loop_systemtime', SERVER_FILES,
      'SystemTime::now() inside a hot loop (wall clock can jump; use Instant)'),
+    ('unbounded_wait', CLIENT_GPU_FILES,
+     'unbounded wgpu poll or channel recv in client-gpu — bound it '
+     '(PollType::Wait timeout / recv_timeout) or move it off the frame path'),
 )
 
 # Required-wired optimizers: (label, symbol regex, candidate paths/globs, mode).
@@ -527,6 +554,9 @@ def rule_counts(ctx, rule, path):
         return len(hits), hits
     if rule == 'vec_remove_zero':
         hits = [at(m.start()) for m in REMOVE_ZERO.finditer(arr)]
+        return len(hits), hits
+    if rule == 'unbounded_wait':
+        hits = [at(m.start()) for m in UNBOUNDED_WAIT.finditer(arr)]
         return len(hits), hits
     if rule == 'server_thread_sleep':
         hits = [at(m.start()) for m in THREAD_SLEEP.finditer(arr)]
