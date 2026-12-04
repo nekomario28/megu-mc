@@ -11554,7 +11554,7 @@ fn sign_edit_distance_uses_eight_block_squared_limit() {
 /// run of the same fixture.
 type MobObs = (i32, i64, [f64; 5], f32, i32, i32, i32, i32, Option<u64>, [f64; 3]);
 fn mob_tick_observables() -> Vec<MobObs> {
-    mobs()
+    let mut out: Vec<MobObs> = mobs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -11573,7 +11573,9 @@ fn mob_tick_observables() -> Vec<MobObs> {
                 *m.vel.lock().unwrap_or_else(|e| e.into_inner()),
             )
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|m| m.0);
+    out
 }
 
 fn world_overlay_observables() -> Vec<(DimChunkKey, u32, u32)> {
