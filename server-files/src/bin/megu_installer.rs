@@ -91,7 +91,8 @@ OPTIONS:\n\
     --client-bin <path>    Pin a native client binary (SHA-256 is computed\n\
                            automatically and written into the profile)\n\
     --client-sha256 <hex>  Expected SHA-256 of --client-bin (64 hex digits)\n\
-    --server-bin <path>    Stage a native server binary as megu/megu.exe\n\
+    --server-bin <path>    Stage a native server binary as megu/megu.exe
+                           (server/portable modes only)\n\
     --vanilla-server-jar <path>\n\
                            Use your official 1.21.1 server jar to generate\n\
                            integrated-singleplayer runtime data\n\
@@ -890,10 +891,13 @@ const STRUCTURE_TRANSFORM_ORACLE_JAVA: &str =
 const FEATURE_ORDER_ORACLE_JAVA: &str =
     include_str!("../../../tools/structure-oracle/FeatureOrderOracle.java");
 
-const RUNTIME_REQUIRED: [&str; 25] = [
+const RUNTIME_REQUIRED: [&str; 28] = [
     "config_packets.bin",
     "assets/block_states_1211.json",
     "assets/blocks_1211.json",
+    "assets/item_facts_1211.json",
+    "assets/potion_facts_1211.json",
+    "assets/sound_facts_1211.json",
     "assets/block_predicates_1211.bin",
     "assets/block_state_facts_1211.bin",
     "assets/block_behaviour_facts_1211.json",
@@ -948,6 +952,20 @@ const VILLAGER_PROFESSION_COUNT: usize = 15;
 const VILLAGER_TYPE_BIOME_COUNT: usize = 29;
 /// The only producer the villager artifact's header may name.
 const VILLAGER_TYPE_FACTS_GENERATOR: &str = "tools/villager_type_facts.py";
+/// The `INSTRUMENT` registry size, the `MOB_EFFECT` / `POTION` registry sizes,
+/// the `SOUND_EVENT` registry size and the number of game events
+/// `VibrationSystem` gives a non-zero frequency in the pinned 1.21.1 build.
+/// `src/item_registry.rs`, `src/potions` and the sound lookups read the same
+/// tables; a truncated one installs and silently degrades every lookup past
+/// the cut, which is the defect class the artifacts exist to remove.
+const INSTRUMENT_COUNT: usize = 8;
+const MOB_EFFECT_COUNT: usize = 39;
+const POTION_COUNT: usize = 46;
+const SOUND_EVENT_COUNT: usize = 1_611;
+const GAME_EVENT_FREQUENCY_COUNT: usize = 55;
+/// The extractor and driver the item/potion/sound artifacts' headers name.
+const EXTRACT_JAVA_GENERATOR: &str = "tools/vanilla_data/Extract.java";
+const GEN_VANILLA_DATA_SH: &str = "tools/vanilla_data/gen_vanilla_data.sh";
 /// `NbtIo.writeTag`'s compound type byte: the first byte of every deduplicated
 /// `getUpdateTag` payload (an empty compound is that byte followed by `TAG_End`).
 const NBT_TAG_COMPOUND: u8 = 10;
@@ -1292,7 +1310,7 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
         return false;
     };
     if asset.get("format").and_then(Json::as_f64) != Some(1.0)
-        || asset.get("extractor_version").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor_version").and_then(Json::as_f64) != Some(2.0)
         || asset.get("generated_by").and_then(Json::as_str) != Some(BEHAVIOUR_FACTS_GENERATOR)
         || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
         || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
@@ -1320,9 +1338,11 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
                 .is_some_and(|value| !value.is_empty())
         };
         let slots = block.get("containerSlots").and_then(Json::as_f64);
+        let friction = block.get("friction").and_then(Json::as_f64);
         if !column("pushReaction")
             || !column("instrument")
             || slots.is_none_or(|slots| !(0.0..=64.0).contains(&slots) || slots.fract() != 0.0)
+            || friction.is_none_or(|friction| !(0.0..=1.0).contains(&friction))
         {
             return false;
         }
@@ -1362,6 +1382,231 @@ fn behaviour_facts_asset_valid(path: &Path) -> bool {
                     return false;
                 }
             }
+        }
+    }
+    true
+}
+
+/// `assets/item_facts_1211.json`: the pinned item registry table the server
+/// reads for max stack size, max damage, enchantability and the instrument
+/// registry order. The rows are `[raw_id, name, max_count, max_damage,
+/// enchantability]` in registry raw-id order; a foreign or truncated table
+/// installs and silently degrades every item lookup, so the header, the row
+/// count and the raw-id ordering are all part of the install contract.
+fn item_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 2_000_000,
+        max_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("format").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor").and_then(Json::as_str) != Some(EXTRACT_JAVA_GENERATOR)
+        || asset.get("generated_by").and_then(Json::as_str) != Some(GEN_VANILLA_DATA_SH)
+        || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+    {
+        return false;
+    }
+    let Some(items) = asset.get("items").and_then(Json::as_array) else {
+        return false;
+    };
+    if items.len() != ITEM_COUNT {
+        return false;
+    }
+    let mut names = std::collections::HashSet::new();
+    for (index, row) in items.iter().enumerate() {
+        let Some(cols) = row.as_array() else {
+            return false;
+        };
+        if cols.len() != 5 {
+            return false;
+        }
+        let raw_id = cols[0].as_f64();
+        let name = cols[1].as_str();
+        let max_count = cols[2].as_f64();
+        let max_damage = cols[3].as_f64();
+        let enchantability = cols[4].as_f64();
+        if raw_id != Some(index as f64)
+            || !name.is_some_and(valid_namespaced_name)
+            || !names.insert(name.unwrap_or_default())
+            || max_count.is_none_or(|n| n.fract() != 0.0 || !(1.0..=64.0).contains(&n))
+            || max_damage.is_none_or(|n| n.fract() != 0.0 || !(0.0..=65535.0).contains(&n))
+            || enchantability.is_none_or(|n| n.fract() != 0.0 || !(0.0..=255.0).contains(&n))
+        {
+            return false;
+        }
+    }
+    let Some(instruments) = asset.get("instruments").and_then(Json::as_array) else {
+        return false;
+    };
+    if instruments.len() != INSTRUMENT_COUNT {
+        return false;
+    }
+    for (index, row) in instruments.iter().enumerate() {
+        let Some(cols) = row.as_array() else {
+            return false;
+        };
+        if cols.len() != 2
+            || cols[0].as_f64() != Some(index as f64)
+            || !cols[1].as_str().is_some_and(valid_namespaced_name)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `assets/potion_facts_1211.json`: the pinned potion and mob-effect registry
+/// table the server reads for effect ids, colours, categories and instantness.
+/// Both tables are in registry raw-id order; a foreign or truncated one
+/// installs and silently degrades every effect lookup, so the schema, the
+/// provenance, the row counts and the raw-id ordering are all part of the
+/// install contract.
+fn potion_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 1_000_000,
+        max_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("schema").and_then(Json::as_str) != Some("megu.potion_facts.v1")
+        || asset.get("format").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("minecraft_version").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("protocol_version").and_then(Json::as_f64) != Some(767.0)
+    {
+        return false;
+    }
+    let Some(provenance) = asset.get("provenance") else {
+        return false;
+    };
+    if provenance.get("extractor").and_then(Json::as_str) != Some(EXTRACT_JAVA_GENERATOR)
+        || provenance.get("generated_by").and_then(Json::as_str) != Some(GEN_VANILLA_DATA_SH)
+        || provenance.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+        || provenance.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+    {
+        return false;
+    }
+    let Some(mob_effects) = asset.get("mob_effects").and_then(Json::as_array) else {
+        return false;
+    };
+    if mob_effects.len() != MOB_EFFECT_COUNT {
+        return false;
+    }
+    for (index, effect) in mob_effects.iter().enumerate() {
+        let category = effect.get("category").and_then(Json::as_str);
+        if effect.get("registry_id").and_then(Json::as_f64) != Some(index as f64)
+            || !effect.get("id").and_then(Json::as_str).is_some_and(valid_namespaced_name)
+            || effect
+                .get("color")
+                .and_then(Json::as_f64)
+                .is_none_or(|n| n.fract() != 0.0 || !(0.0..=16_777_215.0).contains(&n))
+            || effect.get("is_instantenous").and_then(Json::as_bool).is_none()
+            || !matches!(category, Some("beneficial" | "harmful" | "neutral"))
+        {
+            return false;
+        }
+    }
+    let Some(potions) = asset.get("potions").and_then(Json::as_array) else {
+        return false;
+    };
+    if potions.len() != POTION_COUNT {
+        return false;
+    }
+    for (index, potion) in potions.iter().enumerate() {
+        if potion.get("registry_id").and_then(Json::as_f64) != Some(index as f64)
+            || !potion.get("id").and_then(Json::as_str).is_some_and(valid_namespaced_name)
+        {
+            return false;
+        }
+        let Some(effects) = potion.get("effects").and_then(Json::as_array) else {
+            return false;
+        };
+        for effect in effects {
+            if !effect
+                .get("effect_id")
+                .and_then(Json::as_str)
+                .is_some_and(valid_namespaced_name)
+                || effect
+                    .get("effect_registry_id")
+                    .and_then(Json::as_f64)
+                    .is_none_or(|n| n.fract() != 0.0 || !(0.0..MOB_EFFECT_COUNT as f64).contains(&n))
+                || effect
+                    .get("duration_ticks")
+                    .and_then(Json::as_f64)
+                    .is_none_or(|n| n.fract() != 0.0 || n < 0.0)
+                || effect
+                    .get("amplifier")
+                    .and_then(Json::as_f64)
+                    .is_none_or(|n| n.fract() != 0.0 || !(0.0..=255.0).contains(&n))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `assets/sound_facts_1211.json`: the pinned sound-event registry order and
+/// the sculk vibration frequency table. `sound_events` is the registry in
+/// raw-id order as bare paths; a foreign or truncated one installs and shifts
+/// every sound id a client decodes, so the header, the row count and the
+/// frequency table are all part of the install contract.
+fn sound_facts_asset_valid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let limits = megu_core::json::JsonLimits {
+        max_nodes: 1_000_000,
+        max_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    };
+    let Ok(asset) = megu_core::json::parse_json_with_limits(&text, limits, false) else {
+        return false;
+    };
+    if asset.get("format").and_then(Json::as_f64) != Some(1.0)
+        || asset.get("extractor").and_then(Json::as_str) != Some(EXTRACT_JAVA_GENERATOR)
+        || asset.get("generated_by").and_then(Json::as_str) != Some(GEN_VANILLA_DATA_SH)
+        || asset.get("minecraft").and_then(Json::as_str) != Some("1.21.1")
+        || asset.get("jar_sha1").and_then(Json::as_str) != Some(VANILLA_SERVER_SHA1)
+    {
+        return false;
+    }
+    let Some(events) = asset.get("sound_events").and_then(Json::as_array) else {
+        return false;
+    };
+    if events.len() != SOUND_EVENT_COUNT
+        || !events.iter().all(|event| {
+            event
+                .as_str()
+                .is_some_and(|name| valid_minecraft_name(name) && !name.contains(':'))
+        })
+    {
+        return false;
+    }
+    let Some(frequencies) = asset.get("game_event_frequencies").and_then(Json::as_object) else {
+        return false;
+    };
+    if frequencies.len() != GAME_EVENT_FREQUENCY_COUNT {
+        return false;
+    }
+    for (event, frequency) in frequencies {
+        if !valid_minecraft_name(event)
+            || frequency
+                .as_f64()
+                .is_none_or(|n| n.fract() != 0.0 || !(1.0..=15.0).contains(&n))
+        {
+            return false;
         }
     }
     true
@@ -1650,6 +1895,9 @@ fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
         "assets/block_behaviour_facts_1211.json" => behaviour_facts_asset_valid(path),
         "assets/block_entity_facts_1211.json" => block_entity_facts_asset_valid(path),
         "assets/villager_type_facts_1211.json" => villager_type_facts_asset_valid(path),
+        "assets/item_facts_1211.json" => item_facts_asset_valid(path),
+        "assets/potion_facts_1211.json" => potion_facts_asset_valid(path),
+        "assets/sound_facts_1211.json" => sound_facts_asset_valid(path),
         _ => binary_runtime_asset_valid(path, rel),
     }
 }
@@ -1960,7 +2208,7 @@ fn run_python_script(script: &Path, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 15] = [
+const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 18] = [
     ("datapacks/vanilla", "datapacks/vanilla"),
     (
         "assets/block_states_1211.json",
@@ -1968,6 +2216,9 @@ const RUNTIME_OUTPUT_MAPPINGS: [(&str, &str); 15] = [
     ),
     ("config_packets.bin", "config_packets.bin"),
     ("assets/blocks_1211.json", "assets/blocks_1211.json"),
+    ("assets/item_facts_1211.json", "assets/item_facts_1211.json"),
+    ("assets/potion_facts_1211.json", "assets/potion_facts_1211.json"),
+    ("assets/sound_facts_1211.json", "assets/sound_facts_1211.json"),
     ("assets/block_predicates_1211.bin", "assets/block_predicates_1211.bin"),
     ("assets/block_state_facts_1211.bin", "assets/block_state_facts_1211.bin"),
     (
@@ -2928,7 +3179,7 @@ fn run(cli: &Cli) -> std::io::Result<()> {
                     }
                 }
             }
-            if cli.minecraft_dir.is_none() && !cli.no_profile {
+            if !cli.no_profile {
                 if let Some(ref src_client) = client_bin {
                     if let Some(staged) = stage_into_mc_bin_dir(&mc_dir, src_client) {
                         client_bin = Some(staged);
@@ -3870,9 +4121,104 @@ mod tests {
 
     /// A structurally valid behaviour-facts artifact: the header pins the
     /// generator and jar, and both sections carry the registry row counts.
+    /// A structurally valid item-facts artifact: the header pins the
+    /// extractor and jar, the item table carries the registry size in raw-id
+    /// order and the instrument table does the same.
+    fn item_facts_json() -> String {
+        let mut out = String::from(
+            "{\"format\":1,\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str(
+            "\",\"extractor\":\"tools/vanilla_data/Extract.java\",\
+             \"generated_by\":\"tools/vanilla_data/gen_vanilla_data.sh\",\"items\":[",
+        );
+        for index in 0..ITEM_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("[{index},\"minecraft:item{index}\",64,0,0]"));
+        }
+        out.push_str("],\"instruments\":[");
+        for index in 0..INSTRUMENT_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("[{index},\"minecraft:instrument{index}\"]"));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// A structurally valid potion-facts artifact: the schema and provenance
+    /// pin the extractor and jar, both registry tables carry their sizes in
+    /// raw-id order and every effect row indexes inside the effect table.
+    fn potion_facts_json() -> String {
+        let mut out = String::from(
+            "{\"schema\":\"megu.potion_facts.v1\",\"format\":1,\
+             \"minecraft_version\":\"1.21.1\",\"protocol_version\":767,\
+             \"provenance\":{\"extractor\":\"tools/vanilla_data/Extract.java\",\
+             \"generated_by\":\"tools/vanilla_data/gen_vanilla_data.sh\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str(
+            "\",\"minecraft\":\"1.21.1\"},\"mob_effects\":[",
+        );
+        for index in 0..MOB_EFFECT_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"registry_id\":{index},\"id\":\"minecraft:effect{index}\",\
+                 \"color\":1,\"is_instantenous\":false,\"category\":\"beneficial\"}}"
+            ));
+        }
+        out.push_str("],\"potions\":[");
+        for index in 0..POTION_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"registry_id\":{index},\"id\":\"minecraft:potion{index}\",\
+                 \"effects\":[]}}"
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// A structurally valid sound-facts artifact: the header pins the
+    /// extractor and jar, the event table carries the registry size as bare
+    /// paths and every frequency is inside the vanilla 1..=15 range.
+    fn sound_facts_json() -> String {
+        let mut out = String::from(
+            "{\"format\":1,\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
+        );
+        out.push_str(VANILLA_SERVER_SHA1);
+        out.push_str(
+            "\",\"extractor\":\"tools/vanilla_data/Extract.java\",\
+             \"generated_by\":\"tools/vanilla_data/gen_vanilla_data.sh\",\"sound_events\":[",
+        );
+        for index in 0..SOUND_EVENT_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"sound{index}\""));
+        }
+        out.push_str("],\"game_event_frequencies\":{");
+        for index in 0..GAME_EVENT_FREQUENCY_COUNT {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"event{index}\":10"));
+        }
+        out.push_str("}}");
+        out
+    }
+
     fn behaviour_facts_json() -> String {
         let mut out = String::from(
-            "{\"format\":1,\"extractor_version\":1,\"generated_by\":\
+            "{\"format\":1,\"extractor_version\":2,\"generated_by\":\
              \"tools/block_behaviour_facts.py\",\"minecraft\":\"1.21.1\",\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_SERVER_SHA1);
@@ -3883,7 +4229,8 @@ mod tests {
             }
             out.push_str(&format!(
                 "{{\"name\":\"block{index}\",\"pushReaction\":\"normal\",\
-                 \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0}}"
+                 \"instrument\":\"harp\",\"blockEntityType\":null,\"containerSlots\":0,\
+                 \"friction\":0.6}}"
             ));
         }
         out.push_str("],\"items\":[");
@@ -4057,6 +4404,21 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            root.join("assets/item_facts_1211.json"),
+            item_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("assets/potion_facts_1211.json"),
+            potion_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("assets/sound_facts_1211.json"),
+            sound_facts_json(),
+        )
+        .unwrap();
+        std::fs::write(
             root.join("datapacks/vanilla/pack.mcmeta"),
             br#"{"pack":{"pack_format":48,"description":"test"}}"#,
         )
@@ -4156,6 +4518,77 @@ mod tests {
         assert_eq!(
             missing_runtime_data(&root),
             vec!["assets/block_behaviour_facts_1211.json"]
+        );
+    }
+
+    #[test]
+    fn runtime_data_detection_rejects_foreign_item_potion_sound_facts() {
+        let root = scratch_dir("item-potion-sound-facts");
+        write_minimal_runtime_tree(&root);
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        // Hand-written provenance is not data: the headers name the only
+        // producer whose artifact the server reads.
+        let item_path = root.join("assets/item_facts_1211.json");
+        std::fs::write(
+            &item_path,
+            item_facts_json().replacen("tools/vanilla_data/Extract.java", "a hand-written table", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/item_facts_1211.json"]
+        );
+
+        // A truncated item table shifts every raw id past the cut.
+        std::fs::write(
+            &item_path,
+            item_facts_json().replace(",[1332,\"minecraft:item1332\",64,0,0]", ""),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/item_facts_1211.json"]
+        );
+
+        std::fs::write(&item_path, item_facts_json()).unwrap();
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        let potion_path = root.join("assets/potion_facts_1211.json");
+        std::fs::write(
+            &potion_path,
+            potion_facts_json().replacen("megu.potion_facts.v1", "megu.potion_facts.v0", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/potion_facts_1211.json"]
+        );
+
+        std::fs::write(&potion_path, potion_facts_json()).unwrap();
+        assert!(
+            missing_runtime_data(&root).is_empty(),
+            "missing {:?}",
+            missing_runtime_data(&root)
+        );
+
+        let sound_path = root.join("assets/sound_facts_1211.json");
+        std::fs::write(
+            &sound_path,
+            sound_facts_json().replace("\"sound1610\"", "\"minecraft:prefixed\""),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_runtime_data(&root),
+            vec!["assets/sound_facts_1211.json"]
         );
     }
 

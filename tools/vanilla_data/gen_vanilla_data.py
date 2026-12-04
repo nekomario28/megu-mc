@@ -682,6 +682,15 @@ def complete_runtime_pack(jar_path, out_dir):
         timeout=120,
         label="canonical vanilla datapack verification",
     )
+    provenance_path = pack / "structure-provenance.json"
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read canonical datapack provenance: {error}")
+    members = provenance.get("members_sha256")
+    if not isinstance(members, dict) or not members:
+        fail("canonical datapack provenance has no member hashes")
+    return dict(sorted(members.items()))
 
 
 def generate_physical_block_states(jar_path, work_dir, reports_dir, out_dir, mappings_dir, fetch_mappings):
@@ -757,7 +766,7 @@ def generate(jar_path, out_dir, full_runtime=False, mappings_dir=None, fetch_map
         if full_runtime:
             if mappings_dir is None:
                 fail("--full-runtime requires --mappings-dir")
-            complete_runtime_pack(jar_path, out_dir)
+            runtime_members = complete_runtime_pack(jar_path, out_dir)
             reports_installed = out_dir / "reports"
             asset_info = generate_physical_block_states(
                 jar_path, work_dir, reports_installed, out_dir, mappings_dir, fetch_mappings
@@ -765,7 +774,7 @@ def generate(jar_path, out_dir, full_runtime=False, mappings_dir=None, fetch_map
             manifest = write_manifest(
                 out_dir,
                 dict(extraction["jar"], pack_mcmeta_sha256=extraction["pack_mcmeta_sha256"]),
-                extraction["members"],
+                runtime_members,
                 result["manifest"]["reports"],
                 asset_info,
             )
