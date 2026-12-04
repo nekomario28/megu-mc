@@ -30,6 +30,8 @@ GATES = (
     "tools/opt_wiring_audit.py",
     "tests/wiring_connectivity_audit_test.py",
     "tools/wiring_connectivity_audit.py",  # no --fail-on-stale, as before
+    "tests/play_wire_roundtrip_audit_test.py",
+    "tools/play_wire_roundtrip_audit.py",
     "tools/vanilla_mechanics_coverage_audit.py",
     "tools/docs_link_audit.py",
     # The hardcode guard's vanilla-identifier rule reads a gitignored local

@@ -31088,6 +31088,8 @@ mod mineshaft;
 mod mineshaft_layout;
 mod mineshaft_piece;
 mod nbt;
+#[cfg(test)]
+mod play_wire_roundtrip_tests;
 #[cfg(all(test, megu_vanilla_data))]
 mod persistence_tests;
 #[cfg(all(test, megu_vanilla_data))]

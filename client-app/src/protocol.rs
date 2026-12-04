@@ -6720,6 +6720,110 @@ pub fn encode_move_player_status_only(on_ground: bool) -> (&'static str, Vec<u8>
     ("move_player_status_only", vec![u8::from(on_ground)])
 }
 
+/// `move_player_pos` — position only. 767 ends with a bare on-ground boolean,
+/// 26.x with a flag byte whose `0x01` bit is on-ground — the encoding is
+/// identical for a client that never reports horizontal collision.
+pub fn encode_move_player_pos(x: f64, y: f64, z: f64, on_ground: bool) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(25);
+    p.extend_from_slice(&x.to_be_bytes());
+    p.extend_from_slice(&y.to_be_bytes());
+    p.extend_from_slice(&z.to_be_bytes());
+    p.push(u8::from(on_ground));
+    ("move_player_pos", p)
+}
+
+/// `move_player_pos_rot` — position plus look plus the on-ground flag.
+pub fn encode_move_player_pos_rot(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(33);
+    p.extend_from_slice(&x.to_be_bytes());
+    p.extend_from_slice(&y.to_be_bytes());
+    p.extend_from_slice(&z.to_be_bytes());
+    p.extend_from_slice(&yaw.to_be_bytes());
+    p.extend_from_slice(&pitch.to_be_bytes());
+    p.push(u8::from(on_ground));
+    ("move_player_pos_rot", p)
+}
+
+/// `move_player_rot` — rotation only, the packet vanilla's `LocalPlayer.tick`
+/// sends while `isPassenger()`: a seated player's position belongs to
+/// `Entity.positionRider`, so the client reports just its look and on-ground
+/// flag.
+pub fn encode_move_player_rot(yaw: f32, pitch: f32, on_ground: bool) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(9);
+    p.extend_from_slice(&yaw.to_be_bytes());
+    p.extend_from_slice(&pitch.to_be_bytes());
+    p.push(u8::from(on_ground));
+    ("move_player_rot", p)
+}
+
+/// `player_input` — steering axes plus jump/unmount. `packed_flags` selects the
+/// wire shape the codec's `player_input_flags` capability names: `false` is the
+/// 767 body (f32 sideways, f32 forward, one flags byte); `true` is the 26.x
+/// body (one packed flags byte, bit 0x01 forward, 0x02 back, 0x04 left,
+/// 0x08 right, 0x10 jump, 0x20 unmount).
+pub fn encode_player_input(
+    sideways: f32,
+    forward: f32,
+    jump: bool,
+    unmount: bool,
+    packed_flags: bool,
+) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(9);
+    if packed_flags {
+        let mut bits = 0u8;
+        if forward > 0.0 {
+            bits |= 0x01;
+        }
+        if forward < 0.0 {
+            bits |= 0x02;
+        }
+        if sideways < 0.0 {
+            bits |= 0x04;
+        }
+        if sideways > 0.0 {
+            bits |= 0x08;
+        }
+        if jump {
+            bits |= 0x10;
+        }
+        if unmount {
+            bits |= 0x20;
+        }
+        p.push(bits);
+    } else {
+        p.extend_from_slice(&sideways.to_be_bytes());
+        p.extend_from_slice(&forward.to_be_bytes());
+        p.push(u8::from(jump) | (u8::from(unmount) << 1));
+    }
+    ("player_input", p)
+}
+
+/// `chunk_batch_received` — the client's desired chunks-per-tick as one
+/// big-endian f32 (Java 1.21.1 `ChunkBatchReceivedPacket`).
+pub fn encode_chunk_batch_received(chunks_per_tick: f32) -> (&'static str, Vec<u8>) {
+    ("chunk_batch_received", chunks_per_tick.to_be_bytes().to_vec())
+}
+
+/// `keep_alive` — echoes the server's i64 challenge as eight big-endian bytes.
+pub fn encode_keep_alive(id: i64) -> (&'static str, Vec<u8>) {
+    ("keep_alive", id.to_be_bytes().to_vec())
+}
+
+/// `accept_teleportation` — the 767 body is the bare teleport id VarInt; the
+/// 26.x pose echo lives in [`ProtocolClient::send_accept_teleportation`].
+pub fn encode_confirm_teleport(teleport_id: i32) -> (&'static str, Vec<u8>) {
+    let mut p = Vec::with_capacity(5);
+    write_varint(&mut p, teleport_id);
+    ("accept_teleportation", p)
+}
+
 /// One `set_jigsaw_block` save action, in the field order
 /// `ServerboundSetJigsawBlockPacket` writes (`ahz`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7076,6 +7180,23 @@ impl ProtocolClient {
             s2c_ledger: S2cLedger::default(),
             warned_wire_26x_play: false,
         }
+    }
+
+    /// A `ProtocolClient` with codec pinned to `version` and no live peer —
+    /// the transport is a loopback pair nothing ever writes to. Packet-table
+    /// queries and [`Self::decode_play_event_by_name`] run the production
+    /// decode path, so tests and replay tooling can exercise real wire shapes
+    /// without a server.
+    pub fn decode_client(version: megu_proto::ProtocolVersion) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("loopback listener for decode-only client");
+        let addr = listener.local_addr().expect("loopback address");
+        let stream = TcpStream::connect(addr).expect("loopback connect");
+        let _accepted = listener.accept().expect("loopback accept");
+        let codec = megu_proto::VersionRouter::with_v767_and_v777()
+            .select(version.number())
+            .expect("codec for decode-only client");
+        Self::on_stream(stream, codec, version, OnlineAuthOptions::default())
     }
 
     /// True when the selected table carries the 26.x wire profile
@@ -7677,9 +7798,8 @@ impl ProtocolClient {
     /// 26.x requires the echoed resulting pose, so version-aware callers use
     /// `send_accept_teleportation` instead.
     pub fn send_confirm_teleport(&mut self, teleport_id: i32) -> Result<(), String> {
-        let mut p = Vec::with_capacity(5);
-        write_varint(&mut p, teleport_id);
-        self.send_named(PacketPhase::Play, "accept_teleportation", &p)
+        let (name, body) = encode_confirm_teleport(teleport_id);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     /// Confirm a teleport in the active version's wire shape: 767 sends the
@@ -7693,8 +7813,8 @@ impl ProtocolClient {
         pitch: f32,
         on_ground: bool,
     ) -> Result<(), String> {
-        let mut p = Vec::with_capacity(33);
-        write_varint(&mut p, teleport_id);
+        let (_, body) = encode_confirm_teleport(teleport_id);
+        let mut p = body;
         self.audio_listener(pos[0], pos[1], pos[2], Some(yaw), Some(pitch));
         if !self.wire_26x() {
             return self.send_named(PacketPhase::Play, "accept_teleportation", &p);
@@ -7709,15 +7829,13 @@ impl ProtocolClient {
     }
 
     pub fn send_chunk_batch_received(&mut self, chunks_per_tick: f32) -> Result<(), String> {
-        self.send_named(
-            PacketPhase::Play,
-            "chunk_batch_received",
-            &chunks_per_tick.to_be_bytes(),
-        )
+        let (name, body) = encode_chunk_batch_received(chunks_per_tick);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     pub fn send_keep_alive(&mut self, id: i64) -> Result<(), String> {
-        self.send_named(PacketPhase::Play, "keep_alive", &id.to_be_bytes())
+        let (name, body) = encode_keep_alive(id);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     /// Reply to a `cookie_request` in `phase` with the stored value when present
@@ -7837,34 +7955,14 @@ impl ProtocolClient {
         jump: bool,
         unmount: bool,
     ) -> Result<(), String> {
-        let mut p = Vec::with_capacity(9);
-        if self.codec.capabilities().player_input_flags {
-            let mut bits = 0u8;
-            if forward > 0.0 {
-                bits |= 0x01;
-            }
-            if forward < 0.0 {
-                bits |= 0x02;
-            }
-            if sideways < 0.0 {
-                bits |= 0x04;
-            }
-            if sideways > 0.0 {
-                bits |= 0x08;
-            }
-            if jump {
-                bits |= 0x10;
-            }
-            if unmount {
-                bits |= 0x20;
-            }
-            p.push(bits);
-        } else {
-            p.extend_from_slice(&sideways.to_be_bytes());
-            p.extend_from_slice(&forward.to_be_bytes());
-            p.push(u8::from(jump) | (u8::from(unmount) << 1));
-        }
-        self.send_named(PacketPhase::Play, "player_input", &p)
+        let (name, body) = encode_player_input(
+            sideways,
+            forward,
+            jump,
+            unmount,
+            self.codec.capabilities().player_input_flags,
+        );
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     pub fn send_player_position(
@@ -7874,16 +7972,9 @@ impl ProtocolClient {
         z: f64,
         on_ground: bool,
     ) -> Result<(), String> {
-        // 767 ends with a bare on-ground boolean, 26.x with a flag byte whose
-        // 0x01 bit is on-ground — the encoding is identical for a client that
-        // never reports horizontal collision.
         self.audio_listener(x, y, z, None, None);
-        let mut p = Vec::with_capacity(25);
-        p.extend_from_slice(&x.to_be_bytes());
-        p.extend_from_slice(&y.to_be_bytes());
-        p.extend_from_slice(&z.to_be_bytes());
-        p.push(u8::from(on_ground));
-        self.send_named(PacketPhase::Play, "move_player_pos", &p)
+        let (name, body) = encode_move_player_pos(x, y, z, on_ground);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     pub fn send_player_position_rotation(
@@ -7896,14 +7987,8 @@ impl ProtocolClient {
         on_ground: bool,
     ) -> Result<(), String> {
         self.audio_listener(x, y, z, Some(yaw), Some(pitch));
-        let mut p = Vec::with_capacity(33);
-        p.extend_from_slice(&x.to_be_bytes());
-        p.extend_from_slice(&y.to_be_bytes());
-        p.extend_from_slice(&z.to_be_bytes());
-        p.extend_from_slice(&yaw.to_be_bytes());
-        p.extend_from_slice(&pitch.to_be_bytes());
-        p.push(u8::from(on_ground));
-        self.send_named(PacketPhase::Play, "move_player_pos_rot", &p)
+        let (name, body) = encode_move_player_pos_rot(x, y, z, yaw, pitch, on_ground);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     /// `move_player_rot` — rotation only, the packet vanilla's
@@ -7916,11 +8001,8 @@ impl ProtocolClient {
         pitch: f32,
         on_ground: bool,
     ) -> Result<(), String> {
-        let mut p = Vec::with_capacity(9);
-        p.extend_from_slice(&yaw.to_be_bytes());
-        p.extend_from_slice(&pitch.to_be_bytes());
-        p.push(u8::from(on_ground));
-        self.send_named(PacketPhase::Play, "move_player_rot", &p)
+        let (name, body) = encode_move_player_rot(yaw, pitch, on_ground);
+        self.send_named(PacketPhase::Play, name, &body)
     }
 
     /// `chat`/`chat_command`: vanilla splits slash-commands onto the
@@ -9084,6 +9166,25 @@ impl ProtocolClient {
         }
     }
 
+    /// Decode one clientbound play body by protocol-table `name` — resolves
+    /// the name through the active version's table and runs the same dispatch
+    /// the receive loop uses, including the extended-family fallback. Returns
+    /// `Err` when the name is not in the play clientbound table or the body
+    /// fails its shape owner; packets the active wire profile does not model
+    /// surface as `PlayEvent::Other(pid)`.
+    pub fn decode_play_event_by_name(
+        &mut self,
+        name: &str,
+        body: &[u8],
+    ) -> Result<PlayEvent, String> {
+        let pid = self
+            .codec
+            .table()
+            .packet_id(PacketPhase::Play, PacketDir::Clientbound, name)
+            .ok_or_else(|| format!("no play clientbound packet named {name}"))?;
+        self.decode_play_event(i32::try_from(pid).map_err(|_| "packet id overflow")?, body)
+    }
+
     /// Record one accounted-but-unmodeled clientbound play frame and print the
     /// once-per-session diagnostic for its `(packet, cause)` pair.
     fn note_s2c(
@@ -9232,7 +9333,11 @@ impl Default for ClientInformationOptions {
     }
 }
 
-fn build_client_information(
+/// The `client_information` body builder, shared by the configuration-phase
+/// announce and the play-phase `client_information` packet. `caps` selects the
+/// version's tail fields (`split_particle_status` appends the 1.21.2+ particle
+/// status VarInt).
+pub fn build_client_information(
     view_distance: i8,
     caps: &megu_proto::VersionCapabilities,
     options: &ClientInformationOptions,

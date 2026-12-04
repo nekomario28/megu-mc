@@ -89,3 +89,9 @@ rand = "=0.8.8"
 # console loop instead, so the crate must not enter a Windows build graph.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.4"
+
+[dev-dependencies]
+# Wire round-trip guards (`src/play_wire_roundtrip_tests.rs`) drive the
+# client's production `encode_*`/decode surface against the server's own
+# codecs. `client-app` does not depend on `megu`, so the edge stays acyclic.
+megu-client = { path = "client-app" }

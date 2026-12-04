@@ -240,6 +240,12 @@ python3 tools/opt_wiring_audit.py
 # it is waived with a reason in audit/wiring_connectivity_waivers.json.
 python3 tests/wiring_connectivity_audit_test.py
 python3 tools/wiring_connectivity_audit.py
+# The play wire round-trip audit is a real gate, not a report: any 1.21.1 play
+# packet that gains production codecs on both wire directions must register a
+# round-trip test in src/play_wire_roundtrip_tests.rs or sit in the frozen
+# baseline; stale registrations and covered baseline entries fail here.
+python3 tests/play_wire_roundtrip_audit_test.py
+python3 tools/play_wire_roundtrip_audit.py
 # The hardcode and security-invariant audits are real gates, not reports: both
 # fail closed on a weakened guard or a new violation class. The hardcode guard
 # reads its vanilla-identifier vocabulary from a gitignored local artifact, so

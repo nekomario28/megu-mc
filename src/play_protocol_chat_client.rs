@@ -412,12 +412,21 @@ fn play_c2s_command_suggestion(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
     PlayPacketControl::Handled
 }
 
+/// `chat_command`/`chat_command_signed` body head: a VarInt length-prefixed
+/// command string with no leading `/`. Lossy UTF-8 like the rest of the chat
+/// surface; `None` when the length prefix itself is missing or truncated.
+fn decode_chat_command_text(b: &[u8]) -> Option<String> {
+    let mut sl = b;
+    let mlen = read_varint(&mut sl)?;
+    Some(
+        String::from_utf8_lossy(&sl[..(mlen as usize).min(sl.len())]).to_string(),
+    )
+}
+
 fn play_c2s_chat_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     // chat_command(+signed): command string (no leading /)
-    let mut sl = b;
-    if let Some(mlen) = read_varint(&mut sl) {
-        let m = String::from_utf8_lossy(&sl[..(mlen as usize).min(sl.len())]).to_string();
+    if let Some(m) = decode_chat_command_text(b) {
         if !connection_limits::chat_text_valid(&m) {
             eprintln!("[spine] {} disconnected: illegal chat command", me.name);
             play_disconnect(

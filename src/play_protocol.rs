@@ -9791,11 +9791,17 @@ fn stream_chunks(
             return;
         }
     }
-    let mut bf = Vec::new();
-    write_varint(&mut bf, batch as i64);
-    if sock.with(|s| send_packet(s, 0x0c, bf)).is_ok() {
+    if sock.with(|s| send_packet(s, 0x0c, encode_chunk_batch_finished(batch))).is_ok() {
         ack.sent_batch(Instant::now(), batch);
     }
+}
+
+/// S2C `0x0c` Chunk Batch Finished body: the number of chunk columns the batch
+/// carried, one VarInt — the count `ChunkBatchReceived`'s ack flow pairs with.
+fn encode_chunk_batch_finished(batch: usize) -> Vec<u8> {
+    let mut bf = Vec::new();
+    write_varint(&mut bf, batch as i64);
+    bf
 }
 
 // ---------- PARITY-58-C2S: remaining protocol-767 C2S play packets ----------
@@ -9828,7 +9834,10 @@ impl<'a> C2sReader<'a> {
     fn varint(&mut self) -> Option<i64> {
         let (v, used) = megu_core::varint::read_varint_i32(&self.data[self.p..]).ok()?;
         self.p += used;
-        Some(i64::from(v as u32))
+        // Vanilla `readVarInt` yields a signed int; sign-extending keeps
+        // negative priorities/offsets negative instead of decoding them as
+        // their u32 image.
+        Some(i64::from(v))
     }
     /// Java `readVarLong`: same LEB128 body, up to ten payload bytes.
     fn varlong(&mut self) -> Option<i64> {
@@ -11968,9 +11977,7 @@ fn chunk_send_pass_locked(
                 return true;
             }
         }
-        let mut bf = Vec::new();
-        write_varint(&mut bf, delivered as i64);
-        if sock.with(|s| send_packet(s, 0x0c, bf)).is_ok() {
+        if sock.with(|s| send_packet(s, 0x0c, encode_chunk_batch_finished(delivered))).is_ok() {
             ack.sent_batch(Instant::now(), delivered);
         }
     }
