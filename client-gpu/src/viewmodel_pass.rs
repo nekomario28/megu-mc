@@ -88,11 +88,24 @@ const MINECRAFT_LIGHT_POWER: f32 = 0.6;
 const MINECRAFT_AMBIENT_LIGHT: f32 = 0.4;
 
 
-/// Skin sheet column and row where vanilla's arm unwrap starts
+/// Skin sheet column and row where vanilla's right-arm unwrap starts
 /// (`CubeListBuilder.texOffs(40, 16)` for both the `player` and `player_slim`
 /// models).
 const ARM_SKIN_U: u32 = 40;
 const ARM_SKIN_V: u32 = 16;
+
+/// `left_arm`'s `texOffs(32, 48)` in `PlayerModel.createMesh` (`fwp.a`): the
+/// left arm unwraps from its own sheet region — vanilla does not mirror the
+/// right arm's UVs onto it.
+const LEFT_ARM_SKIN_U: u32 = 32;
+const LEFT_ARM_SKIN_V: u32 = 48;
+
+/// `right_sleeve`/`left_sleeve` `texOffs` for the `PlayerModelPart` overlay
+/// pass in `PlayerModel.createMesh` (`fwp.a`): `(40, 32)` and `(48, 48)`.
+const RIGHT_SLEEVE_SKIN_U: u32 = 40;
+const RIGHT_SLEEVE_SKIN_V: u32 = 32;
+const LEFT_SLEEVE_SKIN_U: u32 = 48;
+const LEFT_SLEEVE_SKIN_V: u32 = 48;
 
 /// Vanilla `HumanoidArm`.
 ///
@@ -187,33 +200,74 @@ impl ArmModel {
         }
     }
 
-    /// Per-face skin rects in `append_box` order, normalised to the sheet.
+    /// Per-face skin rects in `append_box` order for the right arm, normalised
+    /// to the sheet.
     pub const fn face_uvs(self) -> [[f32; 4]; 6] {
-        arm_face_uvs(self.dimensions())
+        arm_face_uvs_at(ARM_SKIN_U, ARM_SKIN_V, self.dimensions())
+    }
+
+    /// [`Self::face_uvs`] for the physical left arm.
+    ///
+    /// Vanilla does not mirror the left arm's UVs: `PlayerModel.createMesh`
+    /// (`fwp.a`) bakes `left_arm` at its own `texOffs(32, 48)` with an
+    /// unmirrored cuboid, so the left arm unwraps from a different sheet
+    /// region than the right arm's `(40, 16)`.
+    pub const fn face_uvs_left(self) -> [[f32; 4]; 6] {
+        arm_face_uvs_at(LEFT_ARM_SKIN_U, LEFT_ARM_SKIN_V, self.dimensions())
+    }
+
+    /// [`Self::face_uvs`] for whichever physical arm the chain draws.
+    pub const fn face_uvs_for(self, left_arm: bool) -> [[f32; 4]; 6] {
+        if left_arm {
+            self.face_uvs_left()
+        } else {
+            self.face_uvs()
+        }
+    }
+
+    /// Per-face skin rects for the `PlayerModelPart` sleeve overlay pass.
+    ///
+    /// `right_sleeve`/`left_sleeve` unwrap from their own `texOffs` —
+    /// `(40, 32)` and `(48, 48)` — not a fixed offset of the base layer, so
+    /// each hand resolves its own origin.
+    pub const fn overlay_face_uvs(self, left_arm: bool) -> [[f32; 4]; 6] {
+        if left_arm {
+            arm_face_uvs_at(LEFT_SLEEVE_SKIN_U, LEFT_SLEEVE_SKIN_V, self.dimensions())
+        } else {
+            arm_face_uvs_at(RIGHT_SLEEVE_SKIN_U, RIGHT_SLEEVE_SKIN_V, self.dimensions())
+        }
     }
 }
 
-/// Vanilla box unwrap for an arm cuboid.
+/// Vanilla box unwrap for an arm cuboid at one `texOffs` origin.
 ///
-/// The top strip holds the two caps (`+Y` then `-Y`) and the strip below holds
-/// the four sides. The caps keep `U` reversed so the skin seams line up with
-/// the front face along the hand and shoulder edges.
-const fn arm_face_uvs(
+/// `ModelPart.Cube` (`fyk$a`) lays the unwrap out as it does for every
+/// cuboid: the `y`-max cap sits at `u + depth + width .. u + depth + 2 *
+/// width` on the first `depth` rows, the `y`-min cap at `u + depth .. u +
+/// depth + width`, and the four side faces fill the `depth + height` rows
+/// below in `west, north, east, south` column order. Each `Polygon`
+/// (`fyk$b`) assigns its corner UVs to the vertices, which fixes the `U`/`V`
+/// orientation stored in each `[u0, v0, u1, v1]` — the caps keep `U`
+/// reversed so the skin seams line up with the front face along the hand
+/// and shoulder edges.
+const fn arm_face_uvs_at(
+    origin_u: u32,
+    origin_v: u32,
     ArmDimensions {
         width: w,
         height: h,
         depth: d,
     }: ArmDimensions,
 ) -> [[f32; 4]; 6] {
-    let u = ARM_SKIN_U;
-    let v = ARM_SKIN_V;
+    let u = origin_u;
+    let v = origin_v;
     [
-        skin_uv([u + d + w, v + d, u + d, v]),                 // +Y
-        skin_uv([u + 2 * d + w, v, u + d + w, v + d]),         // -Y
-        skin_uv([u, v + d, u + d, v + d + h]),                 // +X
-        skin_uv([u + d + w, v + d, u + 2 * d + w, v + d + h]), // -X
-        skin_uv([u + d, v + d, u + d + w, v + d + h]),         // +Z
-        skin_uv([u + 2 * d + w, v + d, u + 2 * d + 2 * w, v + d + h]), // -Z
+        skin_uv([u + d + w, v, u + d + 2 * w, v + d]), // +Y
+        skin_uv([u + d, v + d, u + d + w, v]),         // -Y
+        skin_uv([u + d + w, v + d + h, u + 2 * d + w, v + d]), // +X
+        skin_uv([u, v + d + h, u + d, v + d]),         // -X
+        skin_uv([u + 2 * d + w, v + d + h, u + 2 * d + 2 * w, v + d]), // +Z
+        skin_uv([u + d, v + d + h, u + d + w, v + d]), // -Z
     ]
 }
 
@@ -1441,13 +1495,10 @@ fn sleeve_part_shown(skin_parts: u8, left_arm: bool) -> bool {
     skin_parts & bit != 0
 }
 
-/// [`arm_face_uvs`] shifted onto the skin's second (overlay) layer: every
-/// `V` texel row moves down one 32-row layer, where the `PlayerModelPart`
-/// overlays live. UVs are normalised, so the shift is `0.5`.
-fn arm_overlay_face_uvs(model: ArmModel) -> [[f32; 4]; 6] {
-    model
-        .face_uvs()
-        .map(|[u0, v0, u1, v1]| [u0, (v0 + 0.5).min(1.0), u1, (v1 + 0.5).min(1.0)])
+/// [`ArmModel::overlay_face_uvs`] for the sleeve pass: the physical arm's
+/// own `PlayerModelPart` overlay region.
+fn arm_overlay_face_uvs(model: ArmModel, left_arm: bool) -> [[f32; 4]; 6] {
+    model.overlay_face_uvs(left_arm)
 }
 
 /// Geometry kind for the held item, preferring the resolved model.
@@ -1524,6 +1575,7 @@ fn write_hand_model_geometry(
     writer: &mut GeometryWriter<'_>,
     kind: ViewmodelGeometryKind,
     arm_model: ArmModel,
+    left_arm: bool,
     vm: &FirstPersonViewmodel,
     model: Option<&HeldItemModel>,
     face_uvs: Option<&HeldFaceUvs>,
@@ -1540,7 +1592,7 @@ fn write_hand_model_geometry(
             arm_model.half_extents(),
             [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
             [1.0; 4],
-            arm_model.face_uvs(),
+            arm_model.face_uvs_for(left_arm),
         ),
         ViewmodelGeometryKind::HeldBlock => {
             // The model's real geometry when the chain carried `elements`: one
@@ -2333,7 +2385,16 @@ fn build_hand_geometry(
         vertex_count: 0,
         index_count: 0,
     };
-    if !write_hand_model_geometry(&mut writer, kind, arm_model, vm, model, face_uvs, &shade) {
+    if !write_hand_model_geometry(
+        &mut writer,
+        kind,
+        arm_model,
+        left_arm,
+        vm,
+        model,
+        face_uvs,
+        &shade,
+    ) {
         return None;
     }
     // Vanilla `ItemInHandRenderer.renderPlayerArm` re-renders the arm cuboid
@@ -2349,7 +2410,7 @@ fn build_hand_geometry(
             arm_model.half_extents(),
             [1.0, 0.55, 0.82, 0.90, 0.68, 0.78],
             [1.0; 4],
-            arm_overlay_face_uvs(arm_model),
+            arm_overlay_face_uvs(arm_model, left_arm),
         );
     }
     for vertex in &mut writer.vertices[..writer.vertex_count] {
@@ -3020,25 +3081,50 @@ mod tests {
         }
     }
 
-    /// The 1.21.1 `player` arm unwrap: the wide arm fills all 16 columns the
-    /// skin reserves for it.
+    /// The 1.21.1 `player` right-arm unwrap at `texOffs(40, 16)`: the wide arm
+    /// fills all 16 columns the skin reserves for it. Rect order is
+    /// `append_box`'s `+Y, -Y, +X, -X, +Z, -Z`, decoded from `ModelPart.Cube`'s
+    /// (`fyk$a`) polygon UVs.
     const WIDE_ARM_UVS: [[u32; 4]; 6] = [
-        [48, 20, 44, 16], // +Y
-        [52, 16, 48, 20], // -Y
-        [40, 20, 44, 32], // +X
-        [48, 20, 52, 32], // -X
-        [44, 20, 48, 32], // +Z
-        [52, 20, 56, 32], // -Z
+        [48, 16, 52, 20], // +Y
+        [44, 20, 48, 16], // -Y
+        [48, 32, 52, 20], // +X
+        [40, 32, 44, 20], // -X
+        [52, 32, 56, 20], // +Z
+        [44, 32, 48, 20], // -Z
     ];
 
-    /// The `player_slim` unwrap: a 3-wide arm wraps over 14 of the 16 columns.
+    /// The `player_slim` right-arm unwrap at the same `texOffs`: a 3-wide arm
+    /// wraps over 14 of the 16 columns.
     const SLIM_ARM_UVS: [[u32; 4]; 6] = [
-        [47, 20, 44, 16], // +Y
-        [51, 16, 47, 20], // -Y
-        [40, 20, 44, 32], // +X
-        [47, 20, 51, 32], // -X
-        [44, 20, 47, 32], // +Z
-        [51, 20, 54, 32], // -Z
+        [47, 16, 50, 20], // +Y
+        [44, 20, 47, 16], // -Y
+        [47, 32, 51, 20], // +X
+        [40, 32, 44, 20], // -X
+        [51, 32, 54, 20], // +Z
+        [44, 32, 47, 20], // -Z
+    ];
+
+    /// The `player` left-arm unwrap at `texOffs(32, 48)`: `PlayerModel`'s
+    /// `left_arm` is an unmirrored cuboid with its own sheet region, so the
+    /// rects share the right arm's layout but not its texels.
+    const LEFT_ARM_UVS: [[u32; 4]; 6] = [
+        [40, 48, 44, 52], // +Y
+        [36, 52, 40, 48], // -Y
+        [40, 64, 44, 52], // +X
+        [32, 64, 36, 52], // -X
+        [44, 64, 48, 52], // +Z
+        [36, 64, 40, 52], // -Z
+    ];
+
+    /// The `player_slim` left-arm unwrap at `texOffs(32, 48)`.
+    const LEFT_SLIM_ARM_UVS: [[u32; 4]; 6] = [
+        [39, 48, 42, 52], // +Y
+        [36, 52, 39, 48], // -Y
+        [39, 64, 43, 52], // +X
+        [32, 64, 36, 52], // -X
+        [43, 64, 46, 52], // +Z
+        [36, 64, 39, 52], // -Z
     ];
 
     const fn texel_uv([u0, v0, u1, v1]: [u32; 4]) -> [f32; 4] {
@@ -3104,19 +3190,84 @@ mod tests {
 
     #[test]
     fn arm_skin_rects_follow_the_vanilla_box_unwrap() {
-        for (model, texels) in [
-            (ArmModel::Wide, WIDE_ARM_UVS),
-            (ArmModel::Slim, SLIM_ARM_UVS),
+        for (model, texels, left_texels) in [
+            (ArmModel::Wide, WIDE_ARM_UVS, LEFT_ARM_UVS),
+            (ArmModel::Slim, SLIM_ARM_UVS, LEFT_SLIM_ARM_UVS),
         ] {
             assert_eq!(model.face_uvs(), texels.map(texel_uv));
-            // The unwrap spans `2 * depth + 2 * width` columns from the skin
-            // origin: all 16 for the wide arm, 14 for the slim one.
-            let columns = ARM_SKIN_U + 2 * model.dimensions().depth + 2 * model.dimensions().width;
-            for [u0, v0, u1, v1] in texels {
-                assert!(u0 >= ARM_SKIN_U && u1 >= ARM_SKIN_U);
-                assert!(u0 <= columns && u1 <= columns);
-                assert!(matches!(v0, 16 | 20));
-                assert!(matches!(v1, 16 | 20 | 32));
+            assert_eq!(model.face_uvs_left(), left_texels.map(texel_uv));
+            // The unwrap spans `2 * depth + 2 * width` columns from each
+            // `texOffs` origin: all 16 for the wide arm, 14 for the slim one.
+            // Right-arm rects live in `v 16..32`, left-arm rects in `v 48..64`.
+            for (origin_u, origin_v, texels) in [
+                (ARM_SKIN_U, ARM_SKIN_V, texels),
+                (LEFT_ARM_SKIN_U, LEFT_ARM_SKIN_V, left_texels),
+            ] {
+                let columns =
+                    origin_u + 2 * model.dimensions().depth + 2 * model.dimensions().width;
+                let rows = origin_v + model.dimensions().depth + model.dimensions().height;
+                for [u0, v0, u1, v1] in texels {
+                    assert!(u0 >= origin_u && u1 >= origin_u);
+                    assert!(u0 <= columns && u1 <= columns);
+                    assert!(v0 >= origin_v && v0 <= rows);
+                    assert!(v1 >= origin_v && v1 <= rows);
+                }
+            }
+        }
+    }
+
+    /// Handedness guard: each physical arm must read its own vanilla sheet
+    /// region — `texOffs(40, 16)` for the right arm, `texOffs(32, 48)` for the
+    /// left — and the sleeve overlays their own `(40, 32)`/`(48, 48)`. The
+    /// regions are disjoint, so a mirrored, swapped, or shifted table cannot
+    /// pass; the per-face oracle rects above pin the within-region orientation.
+    #[test]
+    fn arm_skin_regions_are_per_hand_and_not_mirrored() {
+        let in_region = |uvs: [[f32; 4]; 6], u: (f32, f32), v: (f32, f32)| {
+            uvs.iter().all(|[u0, v0, u1, v1]| {
+                [*u0, *u1].iter().all(|x| (u.0..=u.1).contains(x))
+                    && [*v0, *v1].iter().all(|y| (v.0..=v.1).contains(y))
+            })
+        };
+        for model in [ArmModel::Wide, ArmModel::Slim] {
+            // Base layers: right `u 40..56, v 16..32`; left `u 32..48, v 48..64`.
+            assert!(in_region(
+                model.face_uvs(),
+                (40.0 / 64.0, 56.0 / 64.0),
+                (16.0 / 64.0, 32.0 / 64.0)
+            ));
+            assert!(in_region(
+                model.face_uvs_left(),
+                (32.0 / 64.0, 48.0 / 64.0),
+                (48.0 / 64.0, 64.0 / 64.0)
+            ));
+            // Sleeve overlays: `right_sleeve` `u 40..56, v 32..48`;
+            // `left_sleeve` `u 48..64, v 48..64`.
+            assert!(in_region(
+                model.overlay_face_uvs(false),
+                (40.0 / 64.0, 56.0 / 64.0),
+                (32.0 / 64.0, 48.0 / 64.0)
+            ));
+            assert!(in_region(
+                model.overlay_face_uvs(true),
+                (48.0 / 64.0, 64.0 / 64.0),
+                (48.0 / 64.0, 64.0 / 64.0)
+            ));
+        }
+
+        // End-to-end: a left-handed player's off hand is the right arm, so the
+        // off-hand pass must emit the `(40, 16)` unwrap, not the left one.
+        let mut vm = bare_arm();
+        vm.main_hand_left = true;
+        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0; VIEWMODEL_MAX_INDICES];
+        let info =
+            build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
+                .unwrap();
+        assert_eq!(info.vertex_count, 48);
+        for (face, texels) in vertices[..24].as_chunks::<4>().0.iter().zip(WIDE_ARM_UVS) {
+            for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
+                assert_eq!(vertex.uv, uv);
             }
         }
     }
@@ -3358,17 +3509,20 @@ mod tests {
             build_offhand_viewmodel_geometry(&vm, 16.0 / 9.0, 0.0, &mut vertices, &mut indices)
                 .unwrap();
         assert_eq!(info.kind, ViewmodelGeometryKind::BareArm);
-        // Vanilla `renderPlayerArm` emits the arm twice when the left
-        // sleeve part is shown: the base layer plus the skin's overlay
-        // layer (v + 32 texels), so 48 vertices / 72 indices here.
+        // Vanilla `renderPlayerArm` emits the arm twice when the physical
+        // arm's sleeve `PlayerModelPart` is shown: the base layer plus the
+        // `left_sleeve` overlay cuboid, so 48 vertices / 72 indices here.
         assert_eq!((info.vertex_count, info.index_count), (48, 72));
+        // The off-hand pass of a right-handed player draws the physical left
+        // arm, whose cuboid unwraps from `texOffs(32, 48)` — not the right
+        // arm's `(40, 16)` region.
         let faces = [
-            (WIDE_ARM_UVS[0], 1.0),
-            (WIDE_ARM_UVS[1], 0.55),
-            (WIDE_ARM_UVS[2], 0.82),
-            (WIDE_ARM_UVS[3], 0.90),
-            (WIDE_ARM_UVS[4], 0.68),
-            (WIDE_ARM_UVS[5], 0.78),
+            (LEFT_ARM_UVS[0], 1.0),
+            (LEFT_ARM_UVS[1], 0.55),
+            (LEFT_ARM_UVS[2], 0.82),
+            (LEFT_ARM_UVS[3], 0.90),
+            (LEFT_ARM_UVS[4], 0.68),
+            (LEFT_ARM_UVS[5], 0.78),
         ];
         for (face, (texels, shade)) in vertices[..24].as_chunks::<4>().0.iter().zip(faces) {
             for (vertex, uv) in face.iter().zip(quad_uvs(texels)) {
