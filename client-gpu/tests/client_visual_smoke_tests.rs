@@ -193,7 +193,7 @@ fn session_with_stone_chunks_at(chunks: &[(i32, i32)], feet: [f64; 3]) -> LiveSe
             break;
         }
         live.world
-            .rebuild_dirty_bounded(256, feet)
+            .rebuild_dirty_bounded(256, [feet[0] as f32, feet[1] as f32, feet[2] as f32])
             .expect("mesh rebuild");
     }
     assert_eq!(live.world.pending_mesh_sections(), 0);
