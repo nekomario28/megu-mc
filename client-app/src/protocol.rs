@@ -6927,7 +6927,7 @@ pub fn encode_set_structure_block(
     write_varint(&mut p, update.rotation);
     write_string(&mut p, &update.metadata);
     p.extend_from_slice(&update.integrity.to_be_bytes());
-    p.extend_from_slice(&update.seed.to_be_bytes());
+    write_varlong(&mut p, update.seed);
     let mut flags = 0u8;
     if update.ignore_entities {
         flags |= 0x01;

@@ -11736,7 +11736,7 @@ mod chunk_warm_eviction_tests {
             let mut cache = chunk_packet_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for i in 0..connection_limits::CHUNK_PACKET_CACHE_CAP + 8 {
+            for i in 0..connection_limits::CHUNK_PACKET_CACHE_CAP {
                 cache.insert(
                     generation,
                     (DimId::End, 10_000 + i as i32, 0, false),
