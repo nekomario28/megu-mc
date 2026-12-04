@@ -78,7 +78,7 @@ class RegistryCellGuardTests(unittest.TestCase):
 
     def test_ffi_allowlist_entries_still_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = self.make_root(Path(tmp))
+            self.make_root(Path(tmp))
             for crate in ('client-kernel', 'mod-offload'):
                 ffi = Path(tmp) / crate / 'src'
                 ffi.mkdir(parents=True)

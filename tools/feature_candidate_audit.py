@@ -405,7 +405,7 @@ def main():
 
     vanilla, status = replay_candidates(args.seed, cx, cz, step, index, bx, bz, pf)
 
-    megu_bin = getattr(args, "megu")
+    megu_bin = args.megu
     megu_pts, log = megu_candidates(megu_bin, dp_root, args.vanilla_jar,
                                     args.dim, cx, cz, args.seed, args.feature)
 
