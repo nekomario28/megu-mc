@@ -73,6 +73,10 @@ const BREWING_SLOTS: &[(&str, u32, u32)] = &[("brewing_stand", 56, 51), ("brewin
 pub struct VanillaAtlasExtras {
     images: BTreeMap<String, RgbaImage>,
     loaded_paths: BTreeMap<String, ()>,
+    /// Per-layer and per-batch load diagnostics: unreadable archives,
+    /// rejected textures, and the procedural-placeholder census. The
+    /// observable record AGENTS.md requires for the fallback path.
+    pub notes: Vec<String>,
 }
 
 impl VanillaAtlasExtras {
@@ -84,8 +88,28 @@ impl VanillaAtlasExtras {
         for pack in prioritized_packs(resource_packs).iter().rev() {
             out.fold_layer(pack, true, &mut remaining);
         }
-        if let Some(path) = jar_path {
-            out.fold_layer(path, false, &mut remaining);
+        match jar_path {
+            Some(path) => out.fold_layer(path, false, &mut remaining),
+            None => out.notes.push(
+                "no client JAR supplied; atlas-extra textures come from resource \
+                 packs or procedural placeholders"
+                    .to_owned(),
+            ),
+        }
+        if out.loaded_paths.is_empty() {
+            out.notes.push(format!(
+                "no archive supplied atlas-extra textures; all {} catalogued \
+                 entries are procedural placeholders",
+                out.images.len()
+            ));
+        } else if out.fallback_count() > 0 {
+            out.notes.push(format!(
+                "{} of {} atlas-extra textures unresolved; procedural \
+                 placeholders shown (map decorations, banners, trims, \
+                 mob-effect icons, paintings)",
+                out.fallback_count(),
+                out.images.len()
+            ));
         }
         out
     }
@@ -262,25 +286,45 @@ impl VanillaAtlasExtras {
                 asset_key(name).map(str::to_owned)
             }
         };
-        let Ok(mut layer) = AssetLayer::open(path, pack, |name| key(name).is_some()) else {
-            return;
+        let mut layer = match AssetLayer::open(path, pack, |name| key(name).is_some()) {
+            Ok(layer) => layer,
+            Err(error) => {
+                self.notes.push(format!(
+                    "{}: atlas-extra layer unreadable: {error}",
+                    path.display()
+                ));
+                return;
+            }
         };
+        let mut rejected = 0usize;
         for name in layer.names().to_vec() {
             let Some(key) = key(&name) else { continue };
             if self.loaded_paths.len() >= MAX_TEXTURES || self.loaded_paths.contains_key(&key) {
                 continue;
             }
             let Ok(bytes) = layer.read(&name, MAX_TEXTURE_BYTES) else {
+                rejected += 1;
                 continue;
             };
-            if let Ok(image) = decode(&bytes, *remaining) {
-                *remaining -= image.rgba.len();
-                if key == BREWING_SHEET && !self.insert_brewing_slots(&image, remaining) {
-                    continue;
+            match decode(&bytes, *remaining) {
+                Ok(image) => {
+                    *remaining -= image.rgba.len();
+                    if key == BREWING_SHEET && !self.insert_brewing_slots(&image, remaining) {
+                        rejected += 1;
+                        continue;
+                    }
+                    self.images.insert(key.clone(), image);
+                    self.loaded_paths.insert(key, ());
                 }
-                self.images.insert(key.clone(), image);
-                self.loaded_paths.insert(key, ());
+                Err(_) => rejected += 1,
             }
+        }
+        if rejected > 0 {
+            self.notes.push(format!(
+                "{}: {rejected} atlas-extra textures unreadable or rejected; \
+                 procedural placeholders remain",
+                path.display()
+            ));
         }
     }
     fn insert_brewing_slots(&mut self, image: &RgbaImage, remaining: &mut usize) -> bool {

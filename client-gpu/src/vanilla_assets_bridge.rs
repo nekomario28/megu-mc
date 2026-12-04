@@ -56,6 +56,15 @@ pub struct VanillaRuntimeAssets {
     pub mob_effect_uvs: BTreeMap<String, [f32; 4]>,
     /// Baked Vanilla 1.21.1 + resource-pack blockstate/block model catalog.
     pub block_models: VanillaBlockModelCatalog,
+    /// Whether a client JAR path was supplied to the loader — the health
+    /// report's top-line degraded signal when every texture subsystem is
+    /// procedural.
+    pub jar_supplied: bool,
+    /// Typed GUI sprites the loader served from `procedural_fallbacks`
+    /// instead of the client JAR or a pack.
+    pub gui_sprites_procedural: usize,
+    /// Whether all six title-panorama faces decoded.
+    pub gui_panorama: bool,
 }
 
 /// Language, credits, recipe, and tag data from the requested local assets.
@@ -169,9 +178,15 @@ impl VanillaRuntimeAssets {
         // `entity_shadow_radii`, biome visuals, mob variants) ships beside the
         // graphics one. Install it at the same seam, before the atlas build
         // below: `load_entity_atlas` reads the entity texture rows, so the first
-        // `active()` must already see the game-dir assets.
+        // `active()` must already see the game-dir assets. The client-app
+        // readers keep their own process-wide slots for the same artifact
+        // plus the map palette — install them here too so the health probe
+        // below (and every later consumer) sees this directory's artifacts,
+        // not a defaults-only miss cached before the game dir was known.
         if let Some(dir) = assets_dir {
             crate::world_facts::install_from_assets_dir(dir);
+            megu_client::visual_facts::install_world_facts_from_assets_dir(dir);
+            megu_client::world::ensure_map_colors_from_assets_dir(dir);
         }
         let (admitted_packs, pack_notes) = admit_resource_packs_with_notes(resource_packs);
         let resource_packs = admitted_packs.as_slice();
@@ -180,9 +195,16 @@ impl VanillaRuntimeAssets {
 
         let world_assets = VanillaWorldAssets::load_from_jar_and_packs(jar_path, resource_packs);
         let atlas_extras = VanillaAtlasExtras::load(jar_path, resource_packs);
-        let (mut gui_textures, gui_notes) = {
+        let (mut gui_textures, gui_notes, gui_sprites_procedural, gui_panorama) = {
             let assets = load_gui_stack(jar_path, resource_packs);
-            (assets.build_full_atlas(), assets.notes)
+            let procedural = assets.procedural_sprite_count();
+            let panorama = assets.has_panorama();
+            (
+                assets.build_full_atlas(),
+                assets.notes,
+                procedural,
+                panorama,
+            )
         };
         let mob_effect_uvs = append_mob_effect_icons(&mut gui_textures, &atlas_extras);
         let gui_atlas = gui_textures.to_gui_sprite_atlas();
@@ -218,9 +240,10 @@ impl VanillaRuntimeAssets {
         i18n.notes.extend(pack_notes);
         i18n.notes.extend(gui_notes);
         i18n.notes.extend(facts_note);
+        i18n.notes.extend(atlas_extras.notes.iter().cloned());
         let block_models = load_block_model_catalog(jar_path, resource_packs);
 
-        Self {
+        let assets = Self {
             entity_atlas,
             particle_atlas,
             world_assets,
@@ -230,7 +253,17 @@ impl VanillaRuntimeAssets {
             gui_textures,
             mob_effect_uvs,
             block_models,
+            jar_supplied: jar_path.is_some(),
+            gui_sprites_procedural,
+            gui_panorama,
+        };
+        // The load-time health summary: one consolidated report of which
+        // facts/assets are present, degraded or missing, so a degraded
+        // zero-setup install can never pass as a clean vanilla load.
+        for line in assets.health().report_lines() {
+            eprintln!("megu-client asset health: {line}");
         }
+        assets
     }
 
     /// Summarize loaded data without copying its image or translation data.
@@ -248,6 +281,302 @@ impl VanillaRuntimeAssets {
             notes: self.i18n.notes.len() + self.world_assets.notes.len(),
             locale: self.i18n.locale.clone(),
         }
+    }
+
+    /// Consolidated load-time health of every vanilla asset/facts input —
+    /// which artifacts are present, degraded or missing, with the visual
+    /// consequence of each gap. Reads the process-wide facts slots installed
+    /// earlier in this load; the two client-app slots that install later at
+    /// world join are peeked, not probed, so this report can never cache a
+    /// defaults-only miss ahead of that install.
+    pub fn health(&self) -> VanillaAssetHealth {
+        VanillaAssetHealth {
+            client_jar_supplied: self.jar_supplied,
+            graphics_facts: facts_state(visual_facts::active().is_some()),
+            world_facts: facts_state(crate::world_facts::active().is_some()),
+            // The two client-app slots install at world join when no
+            // `assets_dir` was known at load — peek instead of probing so
+            // this report can never cache a defaults-only miss ahead of
+            // that install.
+            world_facts_app: peek_state(megu_client::visual_facts::world_facts_peek()),
+            map_decoration_facts: facts_state(crate::renderer::map_decoration_facts().is_some()),
+            map_colors: peek_state(megu_client::world::map_colors_peek()),
+            graphics_facts_reason: visual_facts::unavailable_reason().map(str::to_owned),
+            world_facts_reason: crate::world_facts::unavailable_reason().map(str::to_owned),
+            world_facts_app_reason: visual_facts::world_facts_unavailable_reason()
+                .map(str::to_owned),
+            map_decoration_facts_reason: crate::renderer::map_decoration_facts_unavailable_reason()
+                .map(str::to_owned),
+            map_colors_reason: megu_client::world::map_colors_unavailable_reason()
+                .map(str::to_owned),
+            entity_atlas_procedural: self.entity_atlas.procedural_paths().len(),
+            particle_atlas_procedural: self.particle_atlas.procedural_paths().len(),
+            world_textures_procedural: self.world_assets.procedural_assets,
+            gui_sprites_procedural: self.gui_sprites_procedural,
+            gui_panorama: self.gui_panorama,
+            atlas_extras_from_archives: self.atlas_extras.from_jar_count(),
+            atlas_extras_procedural: self.atlas_extras.fallback_count(),
+            blockstates_loaded: self.block_models.loaded_blockstates(),
+            block_models_loaded: self.block_models.loaded_models(),
+            unifont_fallbacks: crate::vanilla_font::unifont_fallback_count(),
+            skin_fallbacks: crate::player_skins::skin_fallback_count(),
+            notes: self
+                .i18n
+                .notes
+                .iter()
+                .chain(self.world_assets.notes.iter())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// Verdict for one facts artifact in [`VanillaAssetHealth`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetHealthState {
+    /// The artifact loaded and passed provenance.
+    Ok,
+    /// The artifact is absent or failed validation; every consumer takes its
+    /// documented no-fact path.
+    Missing,
+    /// The slot has not been probed yet — it may still install from the
+    /// game assets dir at world join. Not a degradation by itself.
+    Unprobed,
+}
+
+fn facts_state(loaded: bool) -> AssetHealthState {
+    if loaded {
+        AssetHealthState::Ok
+    } else {
+        AssetHealthState::Missing
+    }
+}
+
+/// Map a non-probing slot peek onto the report state: `None` means the
+/// artifact has not been probed yet — it may still load from the game
+/// assets dir at world join, so it is neither `Ok` nor `Missing`.
+fn peek_state(peeked: Option<bool>) -> AssetHealthState {
+    match peeked {
+        Some(true) => AssetHealthState::Ok,
+        Some(false) => AssetHealthState::Missing,
+        None => AssetHealthState::Unprobed,
+    }
+}
+
+/// Consolidated load-time health of the vanilla asset/facts inputs — the
+/// "which artifacts are present, degraded or missing" report
+/// [`VanillaRuntimeAssets::load_runtime_assets`] prints once per load and
+/// [`VanillaRuntimeAssets::health`] exposes for diagnostics surfaces.
+///
+/// Every non-`Ok` state and every nonzero procedural count names the missing
+/// artifact and the visual consequence, so a degraded zero-setup install —
+/// for example one whose installer never generated the `*_1211` facts —
+/// cannot pass as a clean vanilla load.
+#[derive(Clone, Debug)]
+pub struct VanillaAssetHealth {
+    /// Whether a client JAR path was supplied to the loader.
+    pub client_jar_supplied: bool,
+    /// `vanilla_graphics_facts_1211.json` — block/entity tint providers,
+    /// dye colours, mob-effect icons, item-use animations, atlas sources.
+    pub graphics_facts: AssetHealthState,
+    /// `vanilla_world_facts_1211.json` via `crate::world_facts` — biome
+    /// sky/fog colours, mob-variant names, entity default textures,
+    /// entity shadow radii.
+    pub world_facts: AssetHealthState,
+    /// The same world artifact via `megu_client::visual_facts` — the
+    /// client-app readers (entity-type and biome facts).
+    pub world_facts_app: AssetHealthState,
+    /// `map_decorations` via `crate::renderer` — held-map/item-frame icons.
+    pub map_decoration_facts: AssetHealthState,
+    /// `map_colors_1211.json` via `megu_client::world` — map pixel colours.
+    pub map_colors: AssetHealthState,
+    /// Why each missing facts artifact is unavailable (provenance/search
+    /// detail), when it has been probed.
+    pub graphics_facts_reason: Option<String>,
+    pub world_facts_reason: Option<String>,
+    pub world_facts_app_reason: Option<String>,
+    pub map_decoration_facts_reason: Option<String>,
+    pub map_colors_reason: Option<String>,
+    /// Entity/BER atlas sprite paths on procedural placeholder pixels.
+    pub entity_atlas_procedural: usize,
+    /// Particle atlas sprite paths on procedural placeholder pixels.
+    pub particle_atlas_procedural: usize,
+    /// World textures (environment, colormaps, overlays, destroy stages)
+    /// still procedural.
+    pub world_textures_procedural: usize,
+    /// Typed GUI sprites served by procedural fallbacks.
+    pub gui_sprites_procedural: usize,
+    /// Whether the six-face title panorama decoded.
+    pub gui_panorama: bool,
+    /// Atlas-extra entries decoded from the JAR or a pack.
+    pub atlas_extras_from_archives: usize,
+    /// Atlas-extra entries still procedural.
+    pub atlas_extras_procedural: usize,
+    /// Blockstate and model documents the block-model catalog accepted.
+    pub blockstates_loaded: usize,
+    pub block_models_loaded: usize,
+    /// Legacy-index Unifont glyph scans — a path vanilla never takes.
+    pub unifont_fallbacks: u64,
+    /// Skin lookups that landed on the UUID-hash default skin.
+    pub skin_fallbacks: u64,
+    /// Loader notes carried from the i18n/world-assets/atlas-extras
+    /// collectors — the per-file reasons behind the states above.
+    pub notes: Vec<String>,
+}
+
+impl VanillaAssetHealth {
+    /// `true` when any subsystem is missing, degraded or on a fallback —
+    /// the signal a diagnostics surface badges as "not a clean vanilla
+    /// load".
+    pub fn degraded(&self) -> bool {
+        self.graphics_facts == AssetHealthState::Missing
+            || self.world_facts == AssetHealthState::Missing
+            || self.world_facts_app == AssetHealthState::Missing
+            || self.map_decoration_facts == AssetHealthState::Missing
+            || self.map_colors == AssetHealthState::Missing
+            || !self.client_jar_supplied
+            || self.entity_atlas_procedural > 0
+            || self.particle_atlas_procedural > 0
+            || self.world_textures_procedural > 0
+            || self.gui_sprites_procedural > 0
+            || !self.gui_panorama
+            || self.atlas_extras_procedural > 0
+            || self.blockstates_loaded == 0
+            || self.block_models_loaded == 0
+            || self.unifont_fallbacks > 0
+            || self.skin_fallbacks > 0
+            || !self.notes.is_empty()
+    }
+
+    /// Human-readable report lines, one per subsystem — the consolidated
+    /// startup summary. Missing artifacts name the file and the visual
+    /// consequence; degraded subsystems name the placeholder count.
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(if self.client_jar_supplied {
+            "client JAR: supplied".to_owned()
+        } else {
+            "client JAR: MISSING — every vanilla texture is a procedural \
+             placeholder"
+                .to_owned()
+        });
+        let facts_line =
+            |name: &str, state: AssetHealthState, reason: &Option<String>, consequence: &str| {
+                match state {
+                    AssetHealthState::Ok => format!("{name}: loaded"),
+                    AssetHealthState::Missing => format!(
+                        "{name}: MISSING ({}) — {consequence}",
+                        reason.as_deref().unwrap_or("unavailable")
+                    ),
+                    AssetHealthState::Unprobed => format!(
+                        "{name}: not probed during asset load — resolves from \
+                         the game assets dir at world join"
+                    ),
+                }
+            };
+        lines.push(facts_line(
+            "graphics facts vanilla_graphics_facts_1211.json",
+            self.graphics_facts,
+            &self.graphics_facts_reason,
+            "block/entity tints, dye colours, mob-effect icons, item-use \
+             animations and atlas sources off",
+        ));
+        lines.push(facts_line(
+            "world facts vanilla_world_facts_1211.json",
+            self.world_facts,
+            &self.world_facts_reason,
+            "biome sky/fog colours, mob-variant names, entity default \
+             textures and entity shadows off",
+        ));
+        lines.push(facts_line(
+            "world facts (app reader)",
+            self.world_facts_app,
+            &self.world_facts_app_reason,
+            "entity-type facts off",
+        ));
+        lines.push(facts_line(
+            "map decoration facts",
+            self.map_decoration_facts,
+            &self.map_decoration_facts_reason,
+            "held maps, item frames and explorer maps show procedural \
+             marker icons",
+        ));
+        lines.push(facts_line(
+            "map colours map_colors_1211.json",
+            self.map_colors,
+            &self.map_colors_reason,
+            "map pixels stay transparent",
+        ));
+        if self.entity_atlas_procedural > 0 {
+            lines.push(format!(
+                "entity/BER atlas: {} sprite paths procedural — entities and \
+                 block-entity-renderer textures show placeholder pixels",
+                self.entity_atlas_procedural
+            ));
+        }
+        if self.particle_atlas_procedural > 0 {
+            lines.push(format!(
+                "particle atlas: {} sprite paths procedural — particles show \
+                 placeholder pixels",
+                self.particle_atlas_procedural
+            ));
+        }
+        if self.world_textures_procedural > 0 {
+            lines.push(format!(
+                "world textures: {} of the environment/colormap/overlay/\
+                 destroy-stage catalogue procedural — sky, weather, biome \
+                 tints and block-break stages approximated",
+                self.world_textures_procedural
+            ));
+        }
+        if self.gui_sprites_procedural > 0 {
+            lines.push(format!(
+                "GUI sprites: {} catalogued sprites procedural — widgets, \
+                 HUD icons and containers approximated",
+                self.gui_sprites_procedural
+            ));
+        }
+        if !self.gui_panorama {
+            lines.push("title panorama: MISSING — procedural title backdrop shown".to_owned());
+        }
+        if self.atlas_extras_procedural > 0 {
+            lines.push(format!(
+                "atlas extras: {} of {} entries procedural ({} decoded from \
+                 archives) — map decorations, banners, trims, mob-effect \
+                 icons and paintings approximated",
+                self.atlas_extras_procedural,
+                self.atlas_extras_procedural + self.atlas_extras_from_archives,
+                self.atlas_extras_from_archives
+            ));
+        }
+        if self.blockstates_loaded == 0 || self.block_models_loaded == 0 {
+            lines.push(format!(
+                "block models: {} blockstates, {} models loaded — held-item \
+                 and block-entity models approximated or absent",
+                self.blockstates_loaded, self.block_models_loaded
+            ));
+        }
+        if self.unifont_fallbacks > 0 {
+            lines.push(format!(
+                "fonts: {} legacy-index Unifont glyph scans (a path vanilla \
+                 never takes) — glyph coverage may be wrong",
+                self.unifont_fallbacks
+            ));
+        }
+        if self.skin_fallbacks > 0 {
+            lines.push(format!(
+                "player skins: {} lookups fell back to the UUID-hash default \
+                 skin — Mojang textures unreachable or undecodable",
+                self.skin_fallbacks
+            ));
+        }
+        for note in self.notes.iter().take(64) {
+            lines.push(format!("note: {note}"));
+        }
+        if self.notes.len() > 64 {
+            lines.push(format!("note: … and {} more", self.notes.len() - 64));
+        }
+        lines
     }
 }
 

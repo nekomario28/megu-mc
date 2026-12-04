@@ -296,6 +296,10 @@ pub struct RuntimeEntityAppearanceAtlas {
     /// whose datapack path order is the registry order the synced
     /// `minecraft:painting_variant` registry assigns ids by.
     painting_variants: Vec<String>,
+    /// Composite-catalog entries `official_composite_catalog` could not
+    /// resolve from the official extras or atlas extras and filled with
+    /// `procedural_texture` — the observable count of the placeholder path.
+    procedural_composites: usize,
 }
 
 impl RuntimeEntityAppearanceAtlas {
@@ -323,7 +327,15 @@ impl RuntimeEntityAppearanceAtlas {
                     .map(|png| (path.clone(), png))
             })
             .collect();
-        let composite_sources = official_composite_catalog(extras, atlas_extras);
+        let (composite_sources, procedural_composites) =
+            official_composite_catalog(extras, atlas_extras);
+        if procedural_composites > 0 {
+            eprintln!(
+                "megu-client: entity appearance: {procedural_composites} composite \
+                 textures unresolved; player skins, armor layers, entity \
+                 variants, paintings and glints render procedural placeholders"
+            );
+        }
         let mut out = Self {
             atlas: base_atlas.clone(),
             revision: 0,
@@ -333,6 +345,7 @@ impl RuntimeEntityAppearanceAtlas {
             dynamic_players: BTreeMap::new(),
             texture_uvs: BTreeMap::new(),
             painting_variants: painting_variant_assets(extras),
+            procedural_composites,
         };
         out.rebuild_atlas();
         out
@@ -343,6 +356,13 @@ impl RuntimeEntityAppearanceAtlas {
     /// [`Self::resolve_ber`].
     pub fn atlas(&self) -> &VanillaEntityTextureAtlas {
         &self.atlas
+    }
+
+    /// Composite textures still on `procedural_texture` placeholders —
+    /// nonzero means the official extras or atlas extras could not supply
+    /// every skin/armor/entity/painting sheet (reported once at build).
+    pub fn procedural_composite_count(&self) -> usize {
+        self.procedural_composites
     }
 
     pub fn revision(&self) -> u64 {
@@ -1331,11 +1351,15 @@ fn extract_rect(atlas: &VanillaEntityTextureAtlas, uv: [f32; 4]) -> Option<Textu
     TexturePixels::new(w as u32, h as u32, rgba)
 }
 
+/// The composite texture catalog plus the count of entries that fell back
+/// to `procedural_texture` — the caller reports that count once so a missing
+/// official-extras/atlas-extras load can never pass as a clean catalog.
 fn official_composite_catalog(
     extras: &VanillaOfficialExtras,
     atlas_extras: Option<&VanillaAtlasExtras>,
-) -> BTreeMap<String, TexturePixels> {
+) -> (BTreeMap<String, TexturePixels>, usize) {
     let mut out = BTreeMap::new();
+    let mut procedural = 0usize;
     for name in SKIN_NAMES {
         for slim in [false, true] {
             let key = format!(
@@ -1345,7 +1369,10 @@ fn official_composite_catalog(
             let image = extras
                 .skin_rgba(name, slim)
                 .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
-                .unwrap_or_else(|| procedural_texture(&key));
+                .unwrap_or_else(|| {
+                    procedural += 1;
+                    procedural_texture(&key)
+                });
             out.insert(key, image);
         }
     }
@@ -1361,7 +1388,10 @@ fn official_composite_catalog(
         let image = extras
             .armor_layer_rgba(material, layer, overlay)
             .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
-            .unwrap_or_else(|| procedural_texture(&key));
+            .unwrap_or_else(|| {
+                procedural += 1;
+                procedural_texture(&key)
+            });
         out.insert(key, image);
     }
     for key in entity_catalog_keys() {
@@ -1369,7 +1399,10 @@ fn official_composite_catalog(
         let image = extras
             .entity_variant_rgba(&key)
             .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
-            .unwrap_or_else(|| procedural_texture(&canonical));
+            .unwrap_or_else(|| {
+                procedural += 1;
+                procedural_texture(&canonical)
+            });
         out.insert(canonical, image);
     }
     // Painting variant sheets live under `textures/painting/`, outside the
@@ -1402,17 +1435,22 @@ fn official_composite_catalog(
         let image = atlas_extras
             .and_then(|extras| extras.texture(&tex_key))
             .and_then(|image| TexturePixels::new(image.width, image.height, image.rgba.clone()))
-            .unwrap_or_else(|| procedural_texture(&tex_key));
+            .unwrap_or_else(|| {
+                procedural += 1;
+                procedural_texture(&tex_key)
+            });
         out.insert(tex_key, image);
     }
     for key in [
         "misc/enchanted_glint_entity.png",
         "misc/enchanted_glint_item.png",
     ] {
-        out.entry(key.to_owned())
-            .or_insert_with(|| procedural_texture(key));
+        out.entry(key.to_owned()).or_insert_with(|| {
+            procedural += 1;
+            procedural_texture(key)
+        });
     }
-    out
+    (out, procedural)
 }
 
 /// `horse/horse_<coat>.png` catalogue keys for every registered `Variant`

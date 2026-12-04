@@ -463,11 +463,12 @@ fn parse_entity_shadow_radii(doc: &JsonValue) -> Result<BTreeMap<String, f32>, S
 }
 
 /// A process-wide cache slot: either the validated facts or the
-/// already-reported reason the artifact is absent (the reason is
-/// surfaced once through [`report`], so the slot itself stays a marker).
+/// already-reported reason the artifact is absent. The reason is kept so
+/// [`unavailable_reason`] can name the missing artifact in the load-time
+/// health summary, not only in the one-shot [`report`] line.
 enum Slot {
     Loaded(&'static WorldFacts),
-    Missing,
+    Missing(String),
 }
 
 static ACTIVE: OnceLock<Slot> = OnceLock::new();
@@ -478,7 +479,20 @@ static ACTIVE: OnceLock<Slot> = OnceLock::new();
 pub fn install_from_assets_dir(assets_dir: &Path) -> Option<&'static WorldFacts> {
     match install(&[assets_dir.join(ARTIFACT)]) {
         Slot::Loaded(facts) => Some(facts),
-        Slot::Missing => None,
+        Slot::Missing(_) => None,
+    }
+}
+
+/// Why the world-facts artifact is unavailable, once it has been probed —
+/// the same diagnostic contract `visual_facts::unavailable_reason` keeps
+/// for the graphics artifact. `Some` means the artifact is absent or failed
+/// validation; biome sky/fog, mob variants, entity default textures and
+/// entity shadow radii all render their documented no-fact path for that
+/// reason.
+pub fn unavailable_reason() -> Option<&'static str> {
+    match install(&[]) {
+        Slot::Missing(reason) => Some(reason.as_str()),
+        Slot::Loaded(_) => None,
     }
 }
 
@@ -531,7 +545,7 @@ pub fn atlases() -> impl Iterator<Item = (&'static str, &'static [String])> {
 pub fn active() -> Option<&'static WorldFacts> {
     match install(&[]) {
         Slot::Loaded(facts) => Some(facts),
-        Slot::Missing => None,
+        Slot::Missing(_) => None,
     }
 }
 
@@ -559,7 +573,7 @@ fn install(extra: &[PathBuf]) -> &'static Slot {
                 Err(error) => {
                     let reason = format!("{}: {error}", candidate.display());
                     report(&reason);
-                    Slot::Missing
+                    Slot::Missing(reason)
                 }
             };
         }
@@ -569,7 +583,7 @@ fn install(extra: &[PathBuf]) -> &'static Slot {
             searched.join(", ")
         );
         report(&reason);
-        Slot::Missing
+        Slot::Missing(reason)
     })
 }
 

@@ -204,6 +204,10 @@ pub struct VanillaWorldAssets {
     pub misc_overlays: BTreeMap<VanillaMiscOverlay, DecodedRgbaTexture>,
     pub destroy_stages: [DecodedRgbaTexture; DESTROY_STAGE_COUNT],
     pub notes: Vec<String>,
+    /// Catalog assets no layer decoded — still procedural placeholders.
+    /// `0` means every sun/moon/cloud/rain/snow/end-sky texture, colormap,
+    /// overlay and destroy stage came from the client JAR or a pack.
+    pub procedural_assets: usize,
 }
 
 impl Default for VanillaWorldAssets {
@@ -223,6 +227,7 @@ impl VanillaWorldAssets {
                 procedural_texture(AssetKey::DestroyStage(stage as u8))
             }),
             notes: Vec::new(),
+            procedural_assets: ALL_ASSETS.len(),
         };
         for key in ALL_ASSETS {
             let texture = procedural_texture(key);
@@ -254,11 +259,34 @@ impl VanillaWorldAssets {
         }
         if let Some(path) = jar_path {
             load_layer(path, true, &mut assets, &mut remaining, &mut loaded);
+        } else {
+            assets.notes.push(
+                "no client JAR supplied; world textures come from resource packs \
+                 or procedural placeholders"
+                    .to_owned(),
+            );
         }
         if resource_packs.len() > MAX_PACK_LAYERS {
             assets.notes.push(format!(
                 "{} resource packs ignored (limit {MAX_PACK_LAYERS})",
                 resource_packs.len() - MAX_PACK_LAYERS
+            ));
+        }
+        // Every catalog asset no layer decoded is still the deterministic
+        // placeholder `Self::fallback` seeded — name them so a degraded
+        // install can never pass as a clean load (the catalog is bounded at
+        // 27 entries, so the note stays small).
+        let unresolved: Vec<&str> = ALL_ASSETS
+            .iter()
+            .map(|key| key.path())
+            .filter(|path| !loaded.contains(path))
+            .collect();
+        assets.procedural_assets = unresolved.len();
+        if !unresolved.is_empty() {
+            assets.notes.push(format!(
+                "{} world textures unresolved; procedural placeholders shown: {}",
+                unresolved.len(),
+                unresolved.join(", ")
             ));
         }
         assets

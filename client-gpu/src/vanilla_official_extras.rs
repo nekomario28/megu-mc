@@ -275,6 +275,10 @@ pub struct VanillaOfficialExtras {
     pub credits: Vec<CreditSection>,
     pub item_models: ItemModelCatalog,
     pub registries: VanillaRegistryCatalog,
+    /// Source-load diagnostics: unreadable JAR/assets store, rejected
+    /// entries, and the decoded census. The observable record AGENTS.md
+    /// requires for the procedural-placeholder path downstream.
+    pub notes: Vec<String>,
 }
 
 impl VanillaOfficialExtras {
@@ -284,9 +288,27 @@ impl VanillaOfficialExtras {
         let mut remaining = MAX_DECODED_RGBA_BYTES;
         if let Some(jar) = jar_path {
             out.load_jar(jar, &mut remaining);
+        } else {
+            out.notes.push(
+                "no client JAR supplied; official extras (skins, armor, entity \
+                 variants, GUI sprites, registries) stay empty"
+                    .to_owned(),
+            );
         }
         if let Some(root) = assets_root {
             out.load_indexed_assets(root, asset_index, &mut remaining);
+        }
+        let decoded = out.skins.len() + out.armor.len() + out.entities.len() + out.gui.len();
+        if decoded == 0 && (jar_path.is_some() || assets_root.is_some()) {
+            out.notes.push(
+                "no official-extra textures decoded; player skins, armor \
+                 layers, entity variants, paintings and glints render \
+                 procedural placeholders"
+                    .to_owned(),
+            );
+        }
+        for note in &out.notes {
+            eprintln!("megu-client official extras: {note}");
         }
         out
     }
@@ -359,10 +381,18 @@ impl VanillaOfficialExtras {
     }
 
     fn load_jar(&mut self, jar: &Path, remaining: &mut usize) {
-        let Ok(mut layer) = AssetLayer::open(jar, false, wanted_jar_path) else {
-            return;
+        let mut layer = match AssetLayer::open(jar, false, wanted_jar_path) {
+            Ok(layer) => layer,
+            Err(error) => {
+                self.notes.push(format!(
+                    "{}: official-extras JAR unreadable: {error}",
+                    jar.display()
+                ));
+                return;
+            }
         };
         let mut input_left = MAX_TOTAL;
+        let mut rejected = 0usize;
         for name in layer.names().to_vec() {
             let cap = if name.ends_with(".png") {
                 MAX_OBJECT
@@ -370,12 +400,17 @@ impl VanillaOfficialExtras {
                 MAX_JSON
             };
             let Ok(bytes) = layer.read(&name, cap.min(input_left)) else {
+                rejected += 1;
                 continue;
             };
             input_left -= bytes.len();
             let name = name.as_str();
             if name.ends_with(".png") {
-                if let Some(image) = decode(&bytes, remaining) {
+                let image = decode(&bytes, remaining);
+                if image.is_none() {
+                    rejected += 1;
+                }
+                if let Some(image) = image {
                     if let Some(key) = name.strip_prefix("assets/minecraft/textures/entity/player/")
                     {
                         if let Some((skin, slim)) = skin_key(key) {
@@ -426,21 +461,44 @@ impl VanillaOfficialExtras {
                 }
             }
         }
+        if rejected > 0 {
+            self.notes.push(format!(
+                "{}: {rejected} official-extra entries unreadable or undecodable",
+                jar.display()
+            ));
+        }
     }
 
     fn load_indexed_assets(&mut self, root: &Path, index_id: &str, remaining: &mut usize) {
         if !safe_relative(index_id) || index_id.contains('/') || index_id == "." || index_id == ".."
         {
+            self.notes.push(format!(
+                "{}: unsafe asset index id {index_id:?} ignored",
+                root.display()
+            ));
             return;
         }
         let index_path = root.join("indexes").join(format!("{index_id}.json"));
         let Some(bytes) = read_bounded_file(&index_path, MAX_INDEX).ok() else {
+            self.notes.push(format!(
+                "{}: asset index unreadable or missing; window icons and \
+                 builtin resource packs stay absent",
+                index_path.display()
+            ));
             return;
         };
         let Some(index) = json(&bytes, MAX_INDEX) else {
+            self.notes.push(format!(
+                "{}: asset index is not valid JSON",
+                index_path.display()
+            ));
             return;
         };
         let Some(objects) = index.get("objects").and_then(JsonValue::as_object) else {
+            self.notes.push(format!(
+                "{}: asset index has no objects table",
+                index_path.display()
+            ));
             return;
         };
         let wanted = [

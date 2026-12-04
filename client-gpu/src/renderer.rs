@@ -7235,9 +7235,10 @@ const WORLD_FACTS_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::Js
 
 enum WorldFactsSlot {
     Loaded(&'static MapDecorationFacts),
-    // The reason is logged at install time; the slot only needs to mark
-    // "absent" for `map_decoration_facts`.
-    Missing,
+    // The reason is logged at install time and kept so
+    // `map_decoration_facts_unavailable_reason` can name the missing
+    // artifact in the load-time health summary.
+    Missing(String),
 }
 
 static WORLD_FACTS_ACTIVE: OnceLock<WorldFactsSlot> = OnceLock::new();
@@ -7278,7 +7279,7 @@ fn install_world_facts() -> &'static WorldFactsSlot {
                 Err(error) => {
                     let reason = format!("{}: {error}", candidate.display());
                     eprintln!("megu-client-gpu: map decorations: {reason}");
-                    WorldFactsSlot::Missing
+                    WorldFactsSlot::Missing(reason)
                 }
             };
         }
@@ -7288,7 +7289,7 @@ fn install_world_facts() -> &'static WorldFactsSlot {
             searched.join(", ")
         );
         eprintln!("megu-client-gpu: map decorations: {reason}");
-        WorldFactsSlot::Missing
+        WorldFactsSlot::Missing(reason)
     })
 }
 
@@ -7298,7 +7299,19 @@ fn install_world_facts() -> &'static WorldFactsSlot {
 pub fn map_decoration_facts() -> Option<&'static MapDecorationFacts> {
     match install_world_facts() {
         WorldFactsSlot::Loaded(facts) => Some(facts),
-        WorldFactsSlot::Missing => None,
+        WorldFactsSlot::Missing(_) => None,
+    }
+}
+
+/// Why the map-decoration facts are unavailable, once the artifact has been
+/// probed — the diagnostic contract `world_facts::unavailable_reason` keeps
+/// for the world-facts artifact. `Some` means held maps, item frames and
+/// explorer maps render procedural marker icons instead of the jar's
+/// `map/decorations` sprites.
+pub fn map_decoration_facts_unavailable_reason() -> Option<&'static str> {
+    match install_world_facts() {
+        WorldFactsSlot::Missing(reason) => Some(reason.as_str()),
+        WorldFactsSlot::Loaded(_) => None,
     }
 }
 

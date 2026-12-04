@@ -2438,6 +2438,18 @@ pub fn world_facts_unavailable_reason() -> Option<&'static str> {
     }
 }
 
+/// Peek at the world-facts slot without installing — `Some(true)` loaded,
+/// `Some(false)` missing, `None` not yet probed. The load-time health
+/// report reads this so an early probe can never mask an artifact a later
+/// [`install_world_facts_from_assets_dir`] would have found.
+pub fn world_facts_peek() -> Option<bool> {
+    match ACTIVE_WORLD.get() {
+        Some(WorldSlot::Loaded(_)) => Some(true),
+        Some(WorldSlot::Missing(_)) => Some(false),
+        None => None,
+    }
+}
+
 fn install_world(extra: &[PathBuf]) -> &'static WorldSlot {
     ACTIVE_WORLD.get_or_init(|| {
         let mut candidates: Vec<PathBuf> = extra.to_vec();

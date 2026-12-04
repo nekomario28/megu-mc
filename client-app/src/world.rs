@@ -804,8 +804,11 @@ impl BlockTable {
 impl BlockTable {
     pub fn load(explicit_path: Option<&Path>) -> Self {
         if let Some(path) = explicit_path {
-            if let Ok(table) = Self::from_json_file(path) {
-                return table;
+            match Self::from_json_file(path) {
+                Ok(table) => return table,
+                Err(error) => {
+                    eprintln!("megu-client: block states: {}: {error}", path.display());
+                }
             }
         }
         let candidates = [
@@ -829,6 +832,11 @@ impl BlockTable {
                 }
             }
         }
+        eprintln!(
+            "megu-client: block states: assets/block_states_1211.json missing or \
+             unusable; collision shapes, fluid cells, biome tints and acoustic \
+             materials use the builtin approximation"
+        );
         Self::builtin()
     }
 
@@ -844,10 +852,21 @@ impl BlockTable {
         if table.loaded_from_json {
             return table;
         }
-        blocks_json
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|raw| Self::from_blocks_json(&raw).ok())
-            .unwrap_or(table)
+        match blocks_json.map(|path| {
+            std::fs::read(path)
+                .map_err(|error| format!("{}: {error}", path.display()))
+                .and_then(|raw| Self::from_blocks_json(&raw))
+        }) {
+            Some(Ok(coarse)) => coarse,
+            Some(Err(error)) => {
+                eprintln!(
+                    "megu-client: block states: coarse registry fallback failed \
+                     ({error}); builtin approximation remains"
+                );
+                table
+            }
+            None => table,
+        }
     }
 
     fn from_blocks_json(raw: &[u8]) -> Result<Self, String> {
@@ -2801,6 +2820,13 @@ pub(crate) fn install_map_colors_from_assets_dir(
     }
 }
 
+/// Install the map-color facts from one host assets directory for the
+/// GPU-side asset-load seam — `true` when the artifact loaded. The loaded
+/// facts stay crate-internal; [`map_colors_peek`] reports the slot state.
+pub fn ensure_map_colors_from_assets_dir(assets_dir: &Path) -> bool {
+    install_map_colors_from_assets_dir(assets_dir).is_some()
+}
+
 fn install_map_colors(extra: &[PathBuf]) -> &'static MapColorSlot {
     MAP_COLOR_ACTIVE.get_or_init(|| {
         let mut candidates: Vec<PathBuf> = extra.to_vec();
@@ -2845,6 +2871,18 @@ pub fn map_colors_unavailable_reason() -> Option<&'static str> {
     match MAP_COLOR_ACTIVE.get() {
         Some(MapColorSlot::Missing(reason)) => Some(reason.as_str()),
         _ => None,
+    }
+}
+
+/// Peek at the map-color slot without installing — `Some(true)` loaded,
+/// `Some(false)` missing, `None` not yet probed. The load-time health
+/// report reads this so an early probe can never mask an artifact a later
+/// [`install_map_colors_from_assets_dir`] would have found.
+pub fn map_colors_peek() -> Option<bool> {
+    match MAP_COLOR_ACTIVE.get() {
+        Some(MapColorSlot::Loaded(_)) => Some(true),
+        Some(MapColorSlot::Missing(_)) => Some(false),
+        None => None,
     }
 }
 

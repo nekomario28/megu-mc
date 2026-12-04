@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +29,19 @@ const JSON_LIMITS: JsonLimits = JsonLimits {
     max_nodes: 4096,
     max_bytes: MAX_JSON,
 };
+
+/// Player-skin lookups that resolved to the UUID-hash default because the
+/// Mojang/cache path failed — the observable count of the degraded-skin
+/// path. The default itself is vanilla-correct for players without an
+/// uploaded skin; a nonzero count next to real players means their skins
+/// could not be fetched.
+static SKIN_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// How many skin resolutions fell back to [`SkinSource::VanillaDefault`]
+/// after a failed lookup.
+pub fn skin_fallback_count() -> u64 {
+    SKIN_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
 
 /// Where the resolved texture data came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -469,6 +483,7 @@ impl PlayerSkinCache {
     fn insert_with_result(&mut self, key: SkinCacheKey, skin: ResolvedPlayerSkin, succeeded: bool) {
         let uuid = skin.uuid;
         if !succeeded {
+            SKIN_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
             let failures = self.failure_backoff.get(&key).map_or(1, |(n, _)| n + 1);
             let delay =
                 Duration::from_secs((1u64 << failures.min(8)).min(MAX_FAILURE_BACKOFF_SECS));

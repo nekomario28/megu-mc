@@ -2643,6 +2643,10 @@ pub struct VanillaEntityTextureAtlas {
     pub rgba: Vec<u8>,
     entity_uvs: Vec<Option<[f32; 4]>>,
     ber_uvs: BTreeMap<String, [f32; 4]>,
+    /// Jar paths no layer decoded, filled with `procedural_pixels` instead —
+    /// the observable record of the placeholder path (empty when the client
+    /// JAR or a pack supplied every catalogued sprite).
+    procedural_paths: Vec<String>,
 }
 
 impl VanillaEntityTextureAtlas {
@@ -2655,6 +2659,10 @@ impl VanillaEntityTextureAtlas {
     pub fn ber_uv(&self, name: &str) -> Option<[f32; 4]> {
         let path = ber_texture_path_for_name(name)?;
         self.ber_uvs.get(path).copied()
+    }
+    /// Sprite paths rendering procedural placeholder pixels.
+    pub fn procedural_paths(&self) -> &[String] {
+        &self.procedural_paths
     }
 }
 
@@ -2675,9 +2683,16 @@ pub struct VanillaParticleTextureAtlas {
     /// Per particle id, per authored variant: the variant PNG's `.mcmeta`
     /// table. `None` for the usual single-frame sprite.
     frame_animations: Vec<Vec<Option<SpriteAnimation>>>,
+    /// Sprite paths no layer decoded, filled with `procedural_pixels`.
+    procedural_paths: Vec<String>,
 }
 
 impl VanillaParticleTextureAtlas {
+    /// Sprite paths rendering procedural placeholder pixels.
+    pub fn procedural_paths(&self) -> &[String] {
+        &self.procedural_paths
+    }
+
     /// The sprite rect for `particle_id` at `normalized_age`, narrowed to the
     /// frame the `.mcmeta` clock `anim_tick` selects when the variant
     /// animates. Without a table this is the whole PNG's rect.
@@ -2843,12 +2858,17 @@ impl<'a> AssetInput<'a> {
     }
 }
 
+/// Decode every requested sprite path from the pack stack, falling back to
+/// [`procedural_pixels`] for paths no layer supplies. Returns the sprite map
+/// plus the sorted list of paths that took the procedural fallback — the
+/// observable record of the placeholder path AGENTS.md requires, so a missing
+/// or unreadable client JAR can never pass as a clean negative result.
 fn textures_from_stack(
     base: Option<AssetInput<'_>>,
     packs: &[AssetInput<'_>],
     paths: BTreeSet<String>,
     particle: bool,
-) -> BTreeMap<String, DecodedSprite> {
+) -> (BTreeMap<String, DecodedSprite>, Vec<String>) {
     let mut sprites = BTreeMap::new();
     let mut remaining = MAX_TEXTURE_ATLAS_BYTES;
     for (input, pack) in packs
@@ -2887,12 +2907,14 @@ fn textures_from_stack(
             }
         }
     }
+    let mut procedural_paths = Vec::new();
     for path in paths {
-        sprites
-            .entry(path.clone())
-            .or_insert_with(|| procedural_pixels(&path, particle));
+        if !sprites.contains_key(&path) {
+            sprites.insert(path.clone(), procedural_pixels(&path, particle));
+            procedural_paths.push(path);
+        }
     }
-    sprites
+    (sprites, procedural_paths)
 }
 
 /// Decode fixed entity and BER textures, then apply packs in priority order.
@@ -2961,7 +2983,7 @@ fn load_entity_atlas(
         }
     }
     report_entity_texture_coverage(fact_members, &state_driven);
-    let sprites = textures_from_stack(base, packs, sprite_paths, false);
+    let (sprites, procedural_paths) = textures_from_stack(base, packs, sprite_paths, false);
     let (width, height, rgba, rects) = pack_texture_map(sprites);
     let entity_uvs = sprite_members
         .iter()
@@ -2980,6 +3002,7 @@ fn load_entity_atlas(
         rgba,
         entity_uvs,
         ber_uvs,
+        procedural_paths,
     }
 }
 
@@ -3170,7 +3193,7 @@ fn load_particle_atlas(
         }
     }
     let paths = frames.iter().flatten().cloned().collect();
-    let sprites = textures_from_stack(base, packs, paths, true);
+    let (sprites, procedural_paths) = textures_from_stack(base, packs, paths, true);
     // Whole-PNG packing means an animated variant has to keep its `.mcmeta`
     // table so the consumer can cut the frame window itself
     // (`particle/vibration` is 18x126, seven 18x18 frames).
@@ -3196,6 +3219,7 @@ fn load_particle_atlas(
         rgba,
         frames: frame_rects,
         frame_animations,
+        procedural_paths,
     }
 }
 

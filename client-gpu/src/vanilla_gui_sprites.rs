@@ -686,6 +686,18 @@ impl VanillaGuiAssets {
         self.panorama_face_size().is_some()
     }
 
+    /// Catalog sprites still served by `procedural_fallbacks` — the count of
+    /// the no-JAR placeholder path. `0` means every typed widget/HUD sprite
+    /// decoded from the client JAR or a pack. Panorama faces carry no
+    /// procedural image; their absence is reported through
+    /// [`Self::has_panorama`] instead.
+    pub fn procedural_sprite_count(&self) -> usize {
+        ALL_GUI_SPRITES
+            .iter()
+            .filter(|id| !id.is_panorama_face() && !self.sprites.contains_key(*id))
+            .count()
+    }
+
     /// Shared face dimension when all six panorama faces are present,
     /// square and equal-size; `None` otherwise.
     fn panorama_face_size(&self) -> Option<u32> {
@@ -941,6 +953,13 @@ pub fn load_vanilla_gui_from_jar_bytes(
         &mut out,
         &mut remaining,
     );
+    if out.sprites.is_empty() {
+        out.notes.push(
+            "client.jar supplied no GUI sprites; every typed widget/HUD sprite \
+             is a procedural placeholder"
+                .to_owned(),
+        );
+    }
     out
 }
 
@@ -964,12 +983,29 @@ pub(crate) fn load_gui_stack(jar: Option<&Path>, packs: &[PathBuf]) -> VanillaGu
             &mut remaining,
         );
     }
-    if let Some(path) = jar {
-        let layer = AssetLayer::open(path, false, wanted);
-        if layer.is_ok() {
-            out.source_jar = Some(path.to_owned());
+    match jar {
+        Some(path) => {
+            let layer = AssetLayer::open(path, false, wanted);
+            if layer.is_ok() {
+                out.source_jar = Some(path.to_owned());
+            }
+            fold_layer(layer, &path.display().to_string(), &mut out, &mut remaining);
         }
-        fold_layer(layer, &path.display().to_string(), &mut out, &mut remaining);
+        None => out.notes.push(
+            "no client JAR supplied; GUI sprites, widgets and panorama stay \
+             procedural or absent"
+                .to_owned(),
+        ),
+    }
+    // A JAR that opened but contributed no catalog sprite is just as
+    // degraded as no JAR at all — say so instead of letting the
+    // `procedural_fallbacks` images pass as loaded assets.
+    if jar.is_some() && out.sprites.is_empty() {
+        out.notes.push(
+            "client JAR supplied no GUI sprites; widgets, HUD icons and the \
+             title panorama are procedural or absent"
+                .to_owned(),
+        );
     }
     out
 }
