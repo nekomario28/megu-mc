@@ -1256,24 +1256,38 @@ def capture_live_ticks(argv, seconds, log_path, *, env=None, cwd=None, listen_de
     lines = []
 
     def pump(handle, sink):
-        for line in handle:
-            sink(line.rstrip("\r\n"))
+        try:
+            for line in handle:
+                sink(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            # The pipe was closed under a still-draining reader; EOF ends the
+            # pump the same way.
+            pass
 
     process = None
     pump_thread = None
     run_cwd = str(Path(cwd).resolve()) if cwd is not None else str(ROOT)
-    try:
-        process = subprocess.Popen(argv, cwd=run_cwd, env=child_env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE, text=True, errors="replace",
-                                   bufsize=1)
-        with log_path.open("w", encoding="utf-8") as log:
-            def keep(line):
-                lines.append(line)
+    # The log owns `keep()`'s write end, so it must outlive the pump thread that
+    # calls it: closing at the end of the collect window let shutdown lines hit
+    # `log.write` on a closed file (ValueError) instead of reaching the evidence.
+    with log_path.open("w", encoding="utf-8") as log:
+        def keep(line):
+            lines.append(line)
+            try:
                 log.write(line + "\n")
                 log.flush()
+            except ValueError:
+                # Only reachable when the join below timed out with the pipe still
+                # open; `lines` still carries the line for the tick metrics.
+                pass
 
-            pump_thread = threading.Thread(target=pump, args=(process.stderr, keep), daemon=True)
+        try:
+            process = subprocess.Popen(argv, cwd=run_cwd, env=child_env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, text=True, errors="replace",
+                                       bufsize=1)
+            pump_thread = threading.Thread(target=pump, args=(process.stderr, keep),
+                                           daemon=True)
             pump_thread.start()
             deadline = time.monotonic() + float(listen_deadline)
             while not any(" listening " in line for line in lines):
@@ -1293,23 +1307,23 @@ def capture_live_ticks(argv, seconds, log_path, *, env=None, cwd=None, listen_de
                 if process.poll() is not None:
                     break
                 time.sleep(TICK_POLL_S)
-    finally:
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
-        if pump_thread is not None:
-            pump_thread.join(timeout=10)
-        if process is not None and process.stderr is not None:
-            try:
-                process.stderr.close()
-            except (OSError, ValueError):
-                pass
-        if owned is not None:
-            owned.cleanup()
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+            if pump_thread is not None:
+                pump_thread.join(timeout=10)
+            if process is not None and process.stderr is not None:
+                try:
+                    process.stderr.close()
+                except (OSError, ValueError):
+                    pass
+            if owned is not None:
+                owned.cleanup()
     metrics = tick_metrics(lines)
     if metrics.get("samples", 0) < min_windows:
         raise PerfError(

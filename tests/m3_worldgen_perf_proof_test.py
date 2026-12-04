@@ -26,6 +26,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -75,6 +76,29 @@ import sys
 import time
 
 print("megu v1.21.1 starting", file=sys.stderr, flush=True)
+time.sleep(30)
+'''
+
+# A server that says one last thing while shutting down. The capture's log must
+# still be open when the pump drains that line — closing it at the end of the
+# collect window is what let `keep()` write to a closed file (ValueError).
+TERMINATION_SPEAKER = '''#!/usr/bin/env python3
+"""Stand-in server whose shutdown writes a final stderr line."""
+import signal
+import sys
+import time
+
+
+def on_term(signum, frame):
+    print("shutdown-marker", file=sys.stderr, flush=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, on_term)
+print("megu v1.21.1 listening 127.0.0.1:0 (offline identities)", file=sys.stderr, flush=True)
+for index in range(4):
+    print(f"[tick] observed_tps=20.00 avg_work_ms=9.00 max_work_ms=18.{index}00 "
+          f"over_budget=0/100", file=sys.stderr, flush=True)
 time.sleep(30)
 '''
 
@@ -795,6 +819,30 @@ class LiveTickCaptureContracts(unittest.TestCase):
             m3.capture_live_ticks([str(speaker)], 0.3, self.tmp / "none.log",
                                   listen_deadline=1.0)
         self.assertIn("no 'listening' banner", str(raised.exception))
+
+    def test_shutdown_lines_reach_the_log_not_a_closed_file(self):
+        """The log must outlive the pump that writes it.
+
+        A child that emits during shutdown used to hit `keep()` after the `with`
+        closed the log — `ValueError: I/O operation on closed file` on the pump
+        thread and a lost line of evidence. The marker below is emitted strictly
+        after the collect window ends, so it lands in exactly that gap.
+        """
+        speaker = self.script(TERMINATION_SPEAKER, "terminating")
+        log = self.tmp / "live.log"
+        errors = []
+        hook = threading.excepthook
+        threading.excepthook = lambda args: errors.append(args)
+        try:
+            capture = m3.capture_live_ticks([str(speaker)], 0.4, log,
+                                            listen_deadline=10.0)
+        finally:
+            threading.excepthook = hook
+        self.assertEqual(errors, [], "the pump thread faulted on a closed log")
+        self.assertGreaterEqual(capture["samples"], m3.LIVE_TICK_MIN_WINDOWS)
+        text = log.read_text()
+        self.assertIn("shutdown-marker", text,
+                      "a line emitted while the server shuts down is evidence too")
 
 
 class CanonAirContracts(unittest.TestCase):

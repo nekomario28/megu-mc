@@ -698,6 +698,54 @@ class ParityProofContracts(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("does not exist", err)
 
+    # ------------------------------------------------- inventory path canonicalization
+
+    def test_pack_roots_are_canonical_across_spellings(self):
+        """`datapacks` and `/abs/.../datapacks` name one input; the digest must agree.
+
+        The inventory digest binds the receipt to the pack that produced it, so the
+        roots stay in it — but only in canonical form, or a respelled path reads as
+        changed content and a good receipt demands a re-capture it does not need.
+        """
+        pack = write_pack(self.tmp)
+        absolute = m2.build_inventory([pack])
+        self.assertEqual(absolute["pack_roots"], [str(pack.resolve())])
+        relative = Path(os.path.relpath(pack, Path.cwd()))
+        spelled = m2.build_inventory([relative])
+        self.assertEqual(spelled["pack_roots"], absolute["pack_roots"])
+        self.assertEqual(spelled["digest"], absolute["digest"])
+        link = self.tmp / "pack-link"
+        link.symlink_to(pack, target_is_directory=True)
+        self.assertEqual(m2.build_inventory([link])["digest"], absolute["digest"],
+                         "a symlinked spelling of the same directory is the same input")
+
+    def test_verify_receipt_survives_a_datapack_respelled(self):
+        """Captured with an absolute --datapack, verified with a relative one: PASS."""
+        pack, native, megu = self.build_pass_fixtures()
+        code, out, log = self.compare(pack, native, megu)
+        self.assertEqual(code, 0, log)
+        relative = Path(os.path.relpath(pack, Path.cwd()))
+        code, stdout, _err = run_cli(["--verify-receipt", str(out),
+                                      "--datapack", str(relative)])
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("PASS", stdout)
+
+    def test_verify_receipt_still_binds_the_pack_directory(self):
+        """Identical content under a *different* root is a different input.
+
+        Canonicalization must not weaken the binding: a copied pack at another
+        path still invalidates the receipt, because the recorded roots name a
+        directory the capture did not read.
+        """
+        pack, native, megu = self.build_pass_fixtures()
+        code, out, log = self.compare(pack, native, megu)
+        self.assertEqual(code, 0, log)
+        other = write_pack(self.tmp / "other")
+        code, stdout, _err = run_cli(["--verify-receipt", str(out),
+                                      "--datapack", str(other)])
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("re-capture", stdout)
+
     # ------------------------------------------------------- targeted locate discovery
 
     def test_locate_lines_parse_found_and_miss(self):

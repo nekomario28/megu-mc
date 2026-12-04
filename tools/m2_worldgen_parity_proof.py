@@ -449,7 +449,10 @@ def build_inventory(packs):
 
     inventory = {
         "schema": INVENTORY_SCHEMA,
-        "pack_roots": [str(pack) for pack in packs],
+        # Resolved roots, not the spelling the caller happened to pass: `datapacks`
+        # and `/home/.../datapacks` are the same input and must digest identically,
+        # while a genuinely different directory still binds a different digest.
+        "pack_roots": [str(Path(pack).resolve()) for pack in packs],
         "dimensions": dimensions,
         "biomes": biome_records,
         "structures": structure_records,
@@ -901,12 +904,25 @@ class ConsoleProcess:
         self._thread.start()
 
     def _pump(self):
-        for line in self._process.stdout:
-            stripped = line.rstrip("\r\n")
-            self.lines.append(stripped)
-            if self._log is not None:
-                self._log.write(stripped + "\n")
-                self._log.flush()
+        try:
+            for line in self._process.stdout:
+                stripped = line.rstrip("\r\n")
+                self.lines.append(stripped)
+                log = self._log
+                if log is None:
+                    continue
+                try:
+                    log.write(stripped + "\n")
+                    log.flush()
+                except ValueError:
+                    # `close()` ran while this thread was still draining (a join
+                    # timeout, or a pipe a grandchild kept open); `lines` keeps
+                    # the line either way, so only the echo is lost.
+                    pass
+        except (OSError, ValueError):
+            # The stream was closed under a still-draining reader; EOF and a
+            # dead pipe end the pump the same way.
+            pass
 
     def mark(self):
         """The current line count: the boundary of the answers still to come."""
