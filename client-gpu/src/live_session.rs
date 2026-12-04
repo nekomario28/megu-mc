@@ -3857,6 +3857,11 @@ pub struct LiveSession {
     /// Entries whose `clip_keep` was assigned by the portal pass and therefore
     /// needs explicit reset when the straddle ends.
     portal_clipped_keys: BTreeSet<PortalSubworldKey>,
+    /// Raw `DimId` slot of the dimension the last accepted SW6D record
+    /// stream belongs to. Vanilla dimensions resolve from the dimension
+    /// name directly; this covers custom dimensions, whose names hash into
+    /// the legacy high-bit id space rather than a small registry slot.
+    last_sw6d_record_dim: Option<u32>,
     /// Bodies in the latest refresh whose extents came from mesh bounds
     /// because no SW6D voxel/pivot facts exist. Network hulls should keep this
     /// at zero; nonzero is the observable sign of the fallback path.
@@ -5030,6 +5035,7 @@ impl LiveSession {
             subworld_portal_bodies: BTreeMap::new(),
             portal_mirror_keys: BTreeSet::new(),
             portal_clipped_keys: BTreeSet::new(),
+            last_sw6d_record_dim: None,
             portal_body_geometry_fallbacks: 0,
             seamless_portal_frames: VecDeque::new(),
             mod_menu_frames: VecDeque::new(),
@@ -7086,6 +7092,7 @@ impl LiveSession {
                 let _ = self.live_contraption_interpolated_transform(first_id, alpha);
             }
         }
+        self.subworlds.set_view_dim(self.subworld_view_dim_raw());
         self.refresh_portal_straddling_entries();
         // Synchronous pump only when no dedicated mix thread owns the
         // sink — `pump` would write to the null sink otherwise.
@@ -11774,12 +11781,29 @@ impl LiveSession {
             .retain(|&(id, dim), _| subworlds.get_network(id, dim).is_some());
     }
 
+    /// The raw `DimId` slot the viewer currently renders, in the same
+    /// numeric space SW6D records and PLK1 gate dimensions use. Vanilla
+    /// dimension names map to slots 0/1/2 directly; custom dimensions take
+    /// theirs from the accepted record stream because `legacy_dimension_id`
+    /// parks them in the `0x8000_0000` hash namespace — a different
+    /// numbering that never matches a gate or record dimension.
+    fn subworld_view_dim_raw(&self) -> Option<u32> {
+        let legacy = legacy_dimension_id(&self.world.dimension.name);
+        if legacy <= 2 {
+            Some(legacy)
+        } else {
+            self.last_sw6d_record_dim
+        }
+    }
+
     /// Snapshot the currently renderable sub-worlds in rigid-body form.
     /// Network hulls use their SW6D center-of-mass pivot and voxel-derived
     /// extents; client-local entries fall back to mesh bounds, and that use is
     /// counted instead of being silent.
     fn portal_body_snapshots(&self) -> (Vec<PortalBodySnapshot>, usize) {
-        let viewer_dim = i32::try_from(legacy_dimension_id(&self.world.dimension.name)).ok();
+        let viewer_dim = self
+            .subworld_view_dim_raw()
+            .and_then(|dim| i32::try_from(dim).ok());
         let mut fallback_count = 0usize;
         let mut snapshots = Vec::new();
         for entry in self.subworlds.entries() {
@@ -11931,20 +11955,25 @@ impl LiveSession {
                     if let Ok(mirror_dim_u32) = u32::try_from(mirror_dim) {
                         if let Some(transform) = snapshot.mirror_transform(&pose, &mirror_pose) {
                             let mirror_key = (snapshot.id, mirror_dim_u32);
-                            let mirror_clip_keep = portal_clip_keep(mirror_clip);
                             mirror_specs.insert(
                                 mirror_key,
                                 PortalMirrorSpec {
                                     source_key: snapshot.key,
                                     transform,
-                                    clip_keep: mirror_clip_keep,
+                                    clip_keep: portal_clip_keep(mirror_clip),
                                     revision: snapshot.revision,
                                 },
                             );
-                            clip_assignments.insert(
-                                (snapshot.id, Some(mirror_dim_u32)),
-                                mirror_clip_keep,
-                            );
+                            // The mirror clip is deliberately NOT written to
+                            // `clip_assignments`: that map applies to every
+                            // entry at the key, and an authoritative network
+                            // hull may already occupy `(id, mirror_dim)`. A
+                            // non-straddling hull there would be clipped out
+                            // of existence. Synthetic mirrors receive the same
+                            // clip through `spec.clip_keep` on both the update
+                            // and creation paths below; an authoritative hull
+                            // straddling the arrival gate produces its own
+                            // identical primary clip through its own snapshot.
                         }
                     }
                 }
@@ -11966,7 +11995,8 @@ impl LiveSession {
 
         // Apply clips and refresh already-resident synthetic mirrors. An
         // entry that exists but is not tracked as synthetic is authoritative
-        // network state: it receives the mirror clip, never a pose overwrite.
+        // network state: it keeps its own pose and its own clip evaluation
+        // and is never touched by a mirror spec.
         let mut next_mirror_keys = BTreeSet::new();
         let mut next_clipped_keys = BTreeSet::new();
         for (key, entry) in self.subworlds.keyed_entries_mut() {
@@ -15401,6 +15431,10 @@ impl LiveSession {
         }
         self.kinetic_pos_to_id.clear();
         self.kinetic_telemetry.clear();
+        // The record-stream dimension hint belongs to the old dimension —
+        // drop it so a custom-dimension viewer does not keep filtering
+        // sub-world passes against a stale slot until new records arrive.
+        self.last_sw6d_record_dim = None;
         // The resolved template kinds stay resident (the batches live in
         // `subworlds` and are shared across dimensions), so a return trip reuses
         // the same `mesh_kind` instead of re-baking the block model.
@@ -15506,6 +15540,18 @@ impl LiveSession {
                         }
                     }
                     self.note_subworld_portal_body_facts(&frame);
+                    // The routed record stream reveals which raw dimension
+                    // slot this viewer renders. Only a single-dimension
+                    // frame is unambiguous; a mixed frame leaves the hint
+                    // untouched rather than guessing from record order.
+                    if let [first, rest @ ..] = frame.records.as_slice() {
+                        if rest
+                            .iter()
+                            .all(|record| record.dimension_id == first.dimension_id)
+                        {
+                            self.last_sw6d_record_dim = Some(first.dimension_id);
+                        }
+                    }
                     self.subworlds.apply_sync_frame_detailed(&frame);
                     self.prune_subworld_portal_body_facts();
                     // Legacy v1 snapshots have no dimension field; their rows
@@ -20771,6 +20817,281 @@ mod tests {
         assert_eq!(
             live.subworlds.get_network(77,0).map(|entry| entry.clip_keep),
             Some(PORTAL_CLIP_DISABLED)
+        );
+    }
+
+    /// SW6D spawn frame carrying an arbitrary pose, pivot and voxel hull in
+    /// an arbitrary dimension — the generalized form of
+    /// `sw6d_portal_ship_frame` for rotated, scaled and offset-origin cases.
+    fn sw6d_portal_record_frame(
+        subworld_id: u64,
+        dimension_id: u32,
+        pos: [f64; 3],
+        quat: [f32; 4],
+        vel: [f32; 3],
+        pivot: [f32; 3],
+        voxels: Vec<([i16; 3], u32)>,
+        revision: u64,
+    ) -> Vec<u8> {
+        use megu_proto::subworld_wire::{
+            encode_sw6d_frame, SubworldFrameMode, SubworldPoseRecord,
+            SubworldSyncFrame as WireSubworldSyncFrame,
+        };
+
+        encode_sw6d_frame(&WireSubworldSyncFrame {
+            mode: SubworldFrameMode::Spawn,
+            records: vec![SubworldPoseRecord {
+                subworld_id,
+                dimension_id,
+                revision,
+                pos,
+                quat,
+                vel,
+                ang_vel: [0.0; 3],
+                pivot,
+                flags: 0,
+                voxels,
+            }],
+        })
+        .expect("portal SW6D record frame encodes")
+    }
+
+    /// The mirror half must recover the gate's size ratio, rotate the
+    /// mesh-space pivot with the transferred orientation, and cancel a
+    /// nonzero voxel origin exactly — all at once. Expectations are rebuilt
+    /// from the owning kernel contract (`RigidBodyPose::transfer` +
+    /// `quaternion_apply`), not from the client's own mirror math.
+    #[test]
+    fn straddling_mirror_recovers_gate_scale_with_rotated_pose_and_offset_voxels() {
+        let (mut live, _tx) = session();
+        // 90° about +Y: the hull's long local axis lands on world -Z, so the
+        // aperture straddle and the pivot rotation are both exercised.
+        let quat = [
+            0.0f32,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        // Voxel cells start at x=5 — `voxel_origin` is [5,0,0], far from the
+        // mesh-space origin a naive implementation would assume.
+        let voxels = vec![([5, 0, 0], 1), ([5, 1, 0], 1), ([6, 1, 0], 1)];
+        let pivot = [5.5f32, 0.5, 0.5];
+        live.apply_event(framed(
+            SUBWORLD_SYNC_CHANNEL,
+            &sw6d_portal_record_frame(
+                77,
+                0,
+                [0.5, 0.5, 0.3],
+                quat,
+                [0.0, 0.0, -0.1],
+                pivot,
+                voxels.clone(),
+                1,
+            ),
+        ))
+        .unwrap();
+
+        use mod_offload::portal_link::{PortalGateLink, PortalPlaneFrame};
+        let frame_at = |origin| {
+            PortalPlaneFrame::new(origin, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 2.0, 3.0)
+                .expect("valid portal test frame")
+        };
+        let gate = PortalGateLink::new(
+            7,
+            0,
+            1,
+            frame_at([0.5, 0.5, 0.0]),
+            frame_at([0.5, 0.5, 100.0]),
+        )
+        .expect("valid portal test gate")
+        .with_scale(2.0)
+        .expect("a positive scale re-validates");
+        let mut table = PortalLinkTable::new();
+        table.upsert_gate(gate).expect("valid portal test link");
+        assert_eq!(live.apply_portal_links_payload(&table.encode()), Ok(1));
+
+        let mirror = live
+            .subworlds
+            .get_network(77, 1)
+            .expect("synthesized target-dimension mirror");
+        assert!(
+            (f64::from(mirror.transform.scale) - 2.0).abs() < 1.0e-6,
+            "the mirror model scale must recover the gate ratio: {:?}",
+            mirror.transform
+        );
+
+        // Independent expectation: source COM -> kernel transfer -> render
+        // origin = mirror COM - R_mirror * (mesh pivot * recovered scale).
+        let gate_ref = live
+            .portal_link_table()
+            .gate(7)
+            .expect("installed portal test gate");
+        let source_pose = RigidBodyPose {
+            dim: 0,
+            pos: [0.5, 0.5, 0.3],
+            vel: [0.0, 0.0, -0.1],
+            omega: [0.0; 3],
+            quat: quat.map(f64::from),
+            half_extents: sw6d_portal_half_extents(&voxels, pivot.map(f64::from)),
+        };
+        let mirror_pose = source_pose
+            .transfer(gate_ref, false)
+            .expect("forward portal transfer");
+        let center_local = std::array::from_fn(|axis| {
+            f64::from(pivot[axis]) - f64::from([5.0f32, 0.0, 0.0][axis])
+        });
+        let rotated = portal_quaternion_apply(
+            mirror_pose.quat,
+            center_local.map(|component| component * 2.0),
+        )
+        .expect("unit mirror orientation rotates the pivot");
+        let expected_origin = std::array::from_fn(|axis| mirror_pose.pos[axis] - rotated[axis]);
+        for axis in 0..3 {
+            assert!(
+                (f64::from(mirror.transform.position[axis]) - expected_origin[axis]).abs()
+                    < 1.0e-4,
+                "mirror render origin must be mirror COM minus the scaled, rotated, origin-shifted pivot: {:?} vs {expected_origin:?}",
+                mirror.transform.position
+            );
+            assert!(
+                (f64::from(mirror.transform.quaternion[axis]) - mirror_pose.quat[axis]).abs()
+                    < 1.0e-6,
+                "mirror orientation must be the kernel-transferred quaternion"
+            );
+        }
+    }
+
+    /// A real SW6D entry already occupying the mirror's `(id, mirror_dim)`
+    /// key is authoritative: it receives the mirror clip but never the
+    /// synthesized pose, is not tracked as synthetic, and survives the
+    /// straddle's end unclipped — while the same-id source hull in the
+    /// other dimension is untouched throughout.
+    #[test]
+    fn portal_mirror_yields_pose_to_authoritative_same_id_target_entry() {
+        let (mut live, _tx) = session();
+        // Source hull straddling the dim-0 aperture.
+        live.apply_event(framed(
+            SUBWORLD_SYNC_CHANNEL,
+            &sw6d_portal_ship_frame(true, 0.3, 1),
+        ))
+        .unwrap();
+        // A real network hull reusing the same id in the destination dim —
+        // e.g. a hull that crossed earlier or a same-id spawn in dim 1.
+        live.apply_event(framed(
+            SUBWORLD_SYNC_CHANNEL,
+            &sw6d_portal_record_frame(
+                77,
+                1,
+                [0.5, 0.5, 50.5],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 3],
+                [0.5, 0.5, 0.5],
+                vec![([0, 0, 0], 1)],
+                1,
+            ),
+        ))
+        .unwrap();
+        let authoritative_transform = live
+            .subworlds
+            .get_network(77, 1)
+            .expect("real dim-1 hull")
+            .transform;
+
+        let table = portal_test_link_table();
+        assert_eq!(live.apply_portal_links_payload(&table.encode()), Ok(1));
+
+        let authoritative = live
+            .subworlds
+            .get_network(77, 1)
+            .expect("authoritative dim-1 hull survives mirror synthesis");
+        for axis in 0..3 {
+            assert!(
+                (authoritative.transform.position[axis] - authoritative_transform.position[axis])
+                    .abs()
+                    < 1.0e-5,
+                "an authoritative entry must never receive the mirror pose: {:?} vs {:?}",
+                authoritative.transform.position,
+                authoritative_transform.position
+            );
+        }
+        // The mirror clip belongs to the synthetic half only: a real hull
+        // parked away from the aperture must render unclipped, not clipped
+        // out of existence by a plane it never straddles.
+        assert_eq!(
+            authoritative.clip_keep, PORTAL_CLIP_DISABLED,
+            "an authoritative non-straddling hull receives no mirror clip"
+        );
+        assert!(
+            !live.portal_mirror_keys.contains(&(77, 1)),
+            "an authoritative entry is not tracked as a synthetic mirror"
+        );
+        assert!(
+            live.subworlds.get_network(77, 0).is_some(),
+            "the same-id source hull is untouched"
+        );
+
+        // The straddle ends: the authoritative entry keeps its pose, loses
+        // only the portal clip, and is never mistaken for a stale mirror.
+        live.apply_event(framed(
+            SUBWORLD_SYNC_CHANNEL,
+            &sw6d_portal_ship_frame(false, 5.0, 2),
+        ))
+        .unwrap();
+        let after = live
+            .subworlds
+            .get_network(77, 1)
+            .expect("authoritative entry survives straddle cleanup");
+        assert_eq!(after.clip_keep, PORTAL_CLIP_DISABLED);
+        for axis in 0..3 {
+            assert!(
+                (after.transform.position[axis] - authoritative_transform.position[axis]).abs()
+                    < 1.0e-5
+            );
+        }
+    }
+
+    /// The bank's `view_dim` is the raw `DimId` slot space SW6D records and
+    /// PLK1 gates share: vanilla dimension names resolve to 0/1/2 directly,
+    /// while a custom dimension name — which `legacy_dimension_id` parks in
+    /// the `0x8000_0000` hash namespace — takes the slot the record stream
+    /// actually routed under.
+    #[test]
+    fn subworld_view_dim_uses_raw_record_dim_for_custom_dimensions() {
+        let (mut live, _tx) = session();
+        live.poll([0.0; 3], &[]);
+        assert_eq!(
+            live.subworlds.view_dim(),
+            Some(0),
+            "the session's vanilla overworld name maps to slot 0"
+        );
+
+        live.world.dimension.name = "megu:custom_dimension".to_string();
+        live.poll([0.0; 3], &[]);
+        assert_eq!(
+            live.subworlds.view_dim(),
+            None,
+            "a custom dimension with no record stream has no known slot"
+        );
+
+        live.apply_event(framed(
+            SUBWORLD_SYNC_CHANNEL,
+            &sw6d_portal_record_frame(
+                77,
+                9,
+                [0.5, 0.5, 0.5],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 3],
+                [0.5, 0.5, 0.5],
+                vec![([0, 0, 0], 1)],
+                1,
+            ),
+        ))
+        .unwrap();
+        live.poll([0.0; 3], &[]);
+        assert_eq!(
+            live.subworlds.view_dim(),
+            Some(9),
+            "the accepted record stream reveals the custom dimension's raw slot"
         );
     }
 

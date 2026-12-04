@@ -1134,12 +1134,30 @@ pub struct SubWorldRenderBank {
     entries: BTreeMap<SubworldBankKey, SubWorldRenderEntry>,
     batches: BTreeMap<u32, InstancedPartBatch>,
     pose_interpolator: SubWorldPoseInterpolator,
+    /// Raw `DimId` slot of the dimension the local viewer currently renders,
+    /// when known. Network entries carry their own `dim_id`; local entries
+    /// have no wire dimension, so the GPU cache stamps them with this value
+    /// to keep composed portal-destination passes from drawing viewer-side
+    /// geometry into a foreign dimension's view.
+    view_dim: Option<u32>,
 }
 
 impl SubWorldRenderBank {
     /// Empty bank.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The raw dimension slot the viewer is currently rendering, if known.
+    pub fn view_dim(&self) -> Option<u32> {
+        self.view_dim
+    }
+
+    /// Record which raw dimension slot the viewer renders. `live_session`
+    /// refreshes this every poll from the dimension name (vanilla dims) and
+    /// the accepted SW6D record stream (custom dims).
+    pub fn set_view_dim(&mut self, dim: Option<u32>) {
+        self.view_dim = dim;
     }
 
     /// Ingest the canonical SW6D v2 contract, preserving ownership,
@@ -1227,6 +1245,7 @@ impl SubWorldRenderBank {
             };
             accepted_poses.push(SubWorldPose {
                 subworld_id: record.subworld_id,
+                dimension_id: record.dimension_id,
                 pos: render_pos,
                 quat: record.quat,
                 vel: record.vel,
@@ -1280,15 +1299,16 @@ impl SubWorldRenderBank {
 
     /// Apply an interpolated point between the previous and current SW6D
     /// snapshots. `alpha` is clamped to `[0, 1]`; callers can run this once
-    /// per render frame while server snapshots arrive at 20 Hz.
+    /// per render frame while server snapshots arrive at 20 Hz. The lookup
+    /// is the exact `(id, dim)` bank key — the unscoped `find_key` preference
+    /// order would let a same-id entry in another dimension (a stale ghost
+    /// or a synthetic portal mirror) receive this dimension's motion.
     pub fn interpolate_poses(&mut self, alpha: f32) {
-        for (id, _) in self.pose_interpolator.poses() {
-            if let Some(pose) = self.pose_interpolator.interpolate(id, alpha) {
-                if let Some(key) = self.find_key(id) {
-                    if let Some(entry) = self.entries.get_mut(&key) {
-                        entry.transform.position = pose.pos.map(|value| value as f32);
-                        entry.transform.quaternion = pose.quat;
-                    }
+        for (key, _) in self.pose_interpolator.poses() {
+            if let Some(pose) = self.pose_interpolator.interpolate(key, alpha) {
+                if let Some(entry) = self.entries.get_mut(&(key.0, Some(key.1))) {
+                    entry.transform.position = pose.pos.map(|value| value as f32);
+                    entry.transform.quaternion = pose.quat;
                 }
             }
         }
@@ -1550,7 +1570,7 @@ mod subworld_sync_tests {
                 .iter()
                 .map(|pose| SubworldPoseRecord {
                     subworld_id: pose.subworld_id,
-                    dimension_id: 0,
+                    dimension_id: pose.dimension_id,
                     revision: 0,
                     pos: pose.pos,
                     quat: pose.quat,
@@ -1571,6 +1591,7 @@ mod subworld_sync_tests {
     fn pose(id: u64, x: f64, quat: [f32; 4]) -> SubWorldPose {
         SubWorldPose {
             subworld_id: id,
+            dimension_id: 0,
             pos: [x, 0.0, 0.0],
             quat,
             vel: [0.0; 3],
@@ -1598,6 +1619,62 @@ mod subworld_sync_tests {
         let transform = bank.get(1).unwrap().transform;
         assert!((transform.position[0] - 5.0).abs() < 1e-5);
         assert!((transform.quaternion.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    /// Same sub-world id live in two dimensions at once (a stale ghost plus
+    /// the authoritative hull): a pose delta routed under one dimension must
+    /// move only that dimension's entry. The interpolator is keyed
+    /// `(id, dim)` and `interpolate_poses` applies the exact bank key — an
+    /// id-only lookup would prefer `(id, Some(0))` and drag the ghost with
+    /// the other dimension's motion while the real hull stays tick-snapped.
+    #[test]
+    fn interpolate_poses_scopes_same_id_entries_by_dimension() {
+        fn wire_record(
+            id: u64,
+            dim: u32,
+            x: f64,
+            mode: SubworldFrameMode,
+        ) -> WireSubworldSyncFrame {
+            WireSubworldSyncFrame {
+                mode,
+                records: vec![SubworldPoseRecord {
+                    subworld_id: id,
+                    dimension_id: dim,
+                    revision: 1,
+                    pos: [x, 0.0, 0.0],
+                    quat: [0.0, 0.0, 0.0, 1.0],
+                    vel: [0.0; 3],
+                    ang_vel: [0.0; 3],
+                    pivot: [0.0; 3],
+                    flags: 0,
+                    voxels: Vec::new(),
+                }],
+            }
+        }
+
+        let mut bank = SubWorldRenderBank::new();
+        bank.apply_sync_frame_detailed(&wire_record(5, 0, 10.0, SubworldFrameMode::Spawn));
+        bank.apply_sync_frame_detailed(&wire_record(5, 1, 110.0, SubworldFrameMode::Spawn));
+        assert!(bank.get_network(5, 0).is_some());
+        assert!(bank.get_network(5, 1).is_some());
+
+        // A 10-block delta stays under the 32-block snap threshold, so the
+        // interpolated pose lands halfway between the spawn and pose poses.
+        bank.apply_sync_frame_detailed(&wire_record(5, 1, 120.0, SubworldFrameMode::Pose));
+        bank.interpolate_poses(0.5);
+
+        let ghost = bank.get_network(5, 0).expect("dim-0 entry survives");
+        let real = bank.get_network(5, 1).expect("dim-1 entry updated");
+        assert!(
+            (ghost.transform.position[0] - 10.0).abs() < 1e-4,
+            "the dim-0 entry must not inherit the dim-1 pose stream: {:?}",
+            ghost.transform.position
+        );
+        assert!(
+            (real.transform.position[0] - 115.0).abs() < 1e-4,
+            "the dim-1 entry interpolates its own record: {:?}",
+            real.transform.position
+        );
     }
 
     #[test]
@@ -1734,6 +1811,12 @@ pub struct GpuSubWorldEntry {
     /// Sub-world id mirrored from the bank (cloud decks and shadow
     /// filters key on it).
     pub id: u64,
+    /// Raw `DimId` slot this entry renders in: the network owner's
+    /// `dim_id`, or the bank's `view_dim` for local entries. Composed
+    /// passes compare it against the pass's dimension so foreign-dimension
+    /// geometry (including synthetic portal mirrors and stale ghosts) never
+    /// draws into the wrong view.
+    pub dim: Option<u32>,
     /// Transform mirrored from the bank.
     pub transform: SubWorldTransform,
     /// Global alpha multiplier.
@@ -1756,6 +1839,10 @@ pub struct GpuSubWorldEntry {
 pub struct GpuInstancedBatch {
     /// Shared template id.
     pub mesh_kind: u32,
+    /// Raw `DimId` slot the batch renders in (the bank's `view_dim` —
+    /// instanced parts are always viewer-side geometry). Composed passes
+    /// compare it against the pass's dimension like [`GpuSubWorldEntry::dim`].
+    pub dim: Option<u32>,
     /// Batch model transform.
     pub transform: SubWorldTransform,
     /// Portal half-space clip mirrored from the bank batch.
@@ -1896,12 +1983,20 @@ fn instance_upload_buffer(
 pub struct SubWorldGpuCache {
     entries: BTreeMap<SubworldBankKey, GpuSubWorldEntry>,
     batches: BTreeMap<u32, GpuInstancedBatch>,
+    /// The bank's `view_dim` at the last `sync`, mirrored so composed passes
+    /// can tag the main view without reaching back into the bank.
+    view_dim: Option<u32>,
 }
 
 impl SubWorldGpuCache {
     /// Empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The raw dimension slot the main composed pass renders, if known.
+    pub fn view_dim(&self) -> Option<u32> {
+        self.view_dim
     }
 
     /// Uploaded sub-world count.
@@ -1933,6 +2028,8 @@ impl SubWorldGpuCache {
         queue: &wgpu::Queue,
         bank: &mut SubWorldRenderBank,
     ) {
+        let view_dim = bank.view_dim();
+        self.view_dim = view_dim;
         // Drop GPU entries whose sub-world was removed (both sides are
         // sorted, so binary search keeps this O(n log n)).
         let live: Vec<SubworldBankKey> = bank.keyed_entries().map(|(key, _)| key).collect();
@@ -1942,6 +2039,10 @@ impl SubWorldGpuCache {
             .retain(|kind, _| live_batches.binary_search(kind).is_ok());
 
         for (key, entry) in bank.keyed_entries_mut() {
+            let entry_dim = match entry.owner {
+                SubworldOwner::Network { dim_id, .. } => Some(dim_id),
+                SubworldOwner::Local => view_dim,
+            };
             let gpu = match self.entries.remove(&key) {
                 Some(mut gpu) => {
                     if entry.dirty {
@@ -1983,6 +2084,7 @@ impl SubWorldGpuCache {
                     );
                     GpuSubWorldEntry {
                         id: entry.id,
+                        dim: entry_dim,
                         transform: entry.transform,
                         alpha: entry.alpha,
                         world_light: entry.world_light,
@@ -1997,6 +2099,7 @@ impl SubWorldGpuCache {
                 }
             };
             let mut gpu = gpu;
+            gpu.dim = entry_dim;
             gpu.transform = entry.transform;
             gpu.alpha = entry.alpha;
             gpu.world_light = entry.world_light;
@@ -2067,6 +2170,7 @@ impl SubWorldGpuCache {
                     );
                     GpuInstancedBatch {
                         mesh_kind: batch.mesh_kind,
+                        dim: view_dim,
                         transform: batch.transform,
                         clip_keep: batch.clip_keep,
                         index_count: batch.template_indices.len() as u32,
@@ -2081,6 +2185,7 @@ impl SubWorldGpuCache {
                 }
             };
             let mut gpu = gpu;
+            gpu.dim = view_dim;
             gpu.transform = batch.transform;
             gpu.clip_keep = batch.clip_keep;
             gpu.index_count = batch.template_indices.len() as u32;

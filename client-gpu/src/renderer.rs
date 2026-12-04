@@ -110,7 +110,8 @@ use crate::post_chain::{
 use crate::subworld_render::{
     lit_wgsl, pack_particle_billboard, CompositeDrawUniforms, CompositeEnvUniforms,
     DebugLineVertex, ParticleBillboardPack, ParticleInstance, SubWorldGpuCache, SubWorldRenderBank,
-    SubWorldRenderEntry, SubWorldTransform, TerrainVertex, VfxLightsGpu, COMPOSITE_TERRAIN_WGSL,
+    SubWorldRenderEntry, SubWorldTransform, SubworldOwner, TerrainVertex, VfxLightsGpu,
+    COMPOSITE_TERRAIN_WGSL,
     DEBUG_LINE_VERTEX_LAYOUT, DEBUG_LINE_WGSL, DRAW_UNIFORM_STRIDE, LIT_VERTEX_LAYOUT,
     PARTICLE_BILLBOARD_CORNERS, PARTICLE_BILLBOARD_INDICES, PARTICLE_INSTANCE_LAYOUT,
     PARTICLE_QUAD_LAYOUT, PART_INSTANCE_LAYOUT, PORTAL_CLIP_DISABLED,
@@ -6118,6 +6119,12 @@ pub struct SeamlessPortalPassConfig {
     /// gate whose rectangle is degenerate or fully behind the eye
     /// collapses to an off-screen point and rasterizes nothing.
     pub aperture_ndc: [[f32; 2]; 4],
+    /// Raw `DimId` slot of the dimension this destination view renders —
+    /// stamped by the window from the PLK1 gate table (`gate.target_dim`),
+    /// `None` when the gate has no aeronautics link. Feeds
+    /// [`ComposedWorldTarget::subworld_dim`] so sub-world geometry outside
+    /// the destination dimension is skipped.
+    pub subworld_dim: Option<u32>,
 }
 
 /// Rebuild a [`Camera`] from a [`PortalVirtualCamera`]: yaw/pitch come
@@ -6466,6 +6473,9 @@ fn build_portal_view_config(
         recursion_depth: gate.max_recursion.min(2),
         camera: camera_from_portal_virtual(&vcam, &observer_clip),
         aperture_ndc,
+        // Stamped by the caller that owns the portal link table; the bare
+        // camera-uniform builder has no dimension authority of its own.
+        subworld_dim: None,
     })
 }
 
@@ -11373,6 +11383,7 @@ const EMPTY_CASTER_DIGEST: u64 = FNV1A_OFFSET;
 /// synchronization clears those flags.
 pub fn subworld_caster_digest(bank: &SubWorldRenderBank) -> u64 {
     let mut hash = FNV1A_OFFSET;
+    let view_dim = bank.view_dim();
     for entry in bank.entries() {
         // Translucent sheets (voxel clouds, water planes) never draw into
         // the depth map — excluding them keeps their transform-only drift
@@ -11380,6 +11391,16 @@ pub fn subworld_caster_digest(bank: &SubWorldRenderBank) -> u64 {
         // filtered explicitly too so a future opaque-alpha deck can
         // never cast a bogus shadow.
         if entry.alpha < 0.999 || is_cloud_subworld_id(entry.id) {
+            continue;
+        }
+        // Only viewer-dimension casters draw into the main view's shadow
+        // map: foreign-dim entries (stale ghosts, portal mirrors) never
+        // render there, so their motion must not churn the cache key.
+        let entry_dim = match entry.owner {
+            SubworldOwner::Network { dim_id, .. } => Some(dim_id),
+            SubworldOwner::Local => view_dim,
+        };
+        if entry_dim != view_dim {
             continue;
         }
         fnv1a_u64(&mut hash, entry.id);
@@ -11424,11 +11445,18 @@ pub fn subworld_caster_digest(bank: &SubWorldRenderBank) -> u64 {
 }
 
 fn subworld_casters_dirty(bank: &SubWorldRenderBank) -> bool {
-    bank.entries()
-        .any(|entry| entry.dirty && entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id))
-        || bank
-            .batches()
-            .any(|batch| batch.geometry_dirty || batch.instances_dirty)
+    let view_dim = bank.view_dim();
+    bank.entries().any(|entry| {
+        entry.dirty
+            && entry.alpha >= 0.999
+            && !is_cloud_subworld_id(entry.id)
+            && match entry.owner {
+                SubworldOwner::Network { dim_id, .. } => Some(dim_id),
+                SubworldOwner::Local => view_dim,
+            } == view_dim
+    }) || bank
+        .batches()
+        .any(|batch| batch.geometry_dirty || batch.instances_dirty)
 }
 
 // ---------------------------------------------------------------------------
@@ -12211,10 +12239,16 @@ fn record_shadow_cascade<'a>(
     }
     pass.set_pipeline(&shadow.lit_depth);
     pass.set_bind_group(1, Some(frame_bind_group), &[]);
+    // Same dimension scope as the offset list this zips with: only
+    // viewer-dimension casters may enter the main view's shadow map.
+    let caster_dim = subworld_gpu.view_dim();
     for (entry, offset) in subworld_gpu
         .entries()
         .filter(|entry| {
-            entry.index_count > 0 && entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id)
+            entry.dim == caster_dim
+                && entry.index_count > 0
+                && entry.alpha >= 0.999
+                && !is_cloud_subworld_id(entry.id)
         })
         .zip(entry_offsets)
     {
@@ -12233,7 +12267,9 @@ fn record_shadow_cascade<'a>(
     pass.set_pipeline(&shadow.instanced_depth);
     for (batch, offset) in subworld_gpu
         .batches()
-        .filter(|batch| batch.index_count > 0 && batch.instance_count > 0)
+        .filter(|batch| {
+            batch.dim == caster_dim && batch.index_count > 0 && batch.instance_count > 0
+        })
         .zip(batch_offsets)
     {
         pass.set_bind_group(2, Some(&shadow.draw_bg), &[*offset]);
@@ -13254,6 +13290,13 @@ struct ComposedWorldTarget<'a> {
     /// staged live maps (they render before the main pass and would
     /// steal them).
     record_live_maps: bool,
+    /// Raw `DimId` slot this pass renders. Sub-world entries and batches
+    /// carry their own `dim` (network owner's `dim_id`, or the bank's
+    /// `view_dim` for local/viewer-side geometry) and are skipped when it
+    /// differs — without this, a synthetic portal mirror (destination-dim
+    /// coordinates) draws into the source view and the clipped source hull
+    /// draws inside every foreign-dimension destination pass.
+    subworld_dim: Option<u32>,
 }
 
 /// Everything [`GpuRenderer::render_offscreen_composed_frame`] needs beyond
@@ -20259,6 +20302,7 @@ impl GpuRenderer {
                         focal_y_px: camera_focal_y_px(&config.camera, size.1),
                         world_time_ticks,
                         record_live_maps: false,
+                        subworld_dim: config.subworld_dim,
                     },
                 );
             }
@@ -22702,6 +22746,7 @@ impl GpuRenderer {
                     focal_y_px: camera_focal_y_px(&camera, world_h),
                     world_time_ticks,
                     record_live_maps: true,
+                    subworld_dim: self.subworld_gpu.view_dim(),
                 },
             );
             self.encode_seamless_portal_masked_passes(encoder, &target_view, (world_w, world_h));
@@ -22721,6 +22766,7 @@ impl GpuRenderer {
                     focal_y_px: camera_focal_y_px(&camera, height),
                     world_time_ticks,
                     record_live_maps: true,
+                    subworld_dim: self.subworld_gpu.view_dim(),
                 },
             );
             self.encode_seamless_portal_masked_passes(encoder, view, (world_w, world_h));
@@ -23288,11 +23334,18 @@ impl GpuRenderer {
                 .map(|(origin, _)| (*origin, 0u32)),
         );
         entry_offsets.clear();
+        // The offset list and the bundle recorder's draw filter must select
+        // the same entries — they zip by position, so any divergence binds
+        // the wrong model matrix to a caster.
+        let caster_dim = self.subworld_gpu.view_dim();
         entry_offsets.extend(
             self.subworld_gpu
                 .entries()
                 .filter(|entry| {
-                    entry.index_count > 0 && entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id)
+                    entry.dim == caster_dim
+                        && entry.index_count > 0
+                        && entry.alpha >= 0.999
+                        && !is_cloud_subworld_id(entry.id)
                 })
                 .map(|entry| push_shadow_model(&mut draws, entry.transform.model_matrix())),
         );
@@ -23300,7 +23353,9 @@ impl GpuRenderer {
         batch_offsets.extend(
             self.subworld_gpu
                 .batches()
-                .filter(|batch| batch.index_count > 0 && batch.instance_count > 0)
+                .filter(|batch| {
+                    batch.dim == caster_dim && batch.index_count > 0 && batch.instance_count > 0
+                })
                 .map(|batch| push_shadow_model(&mut draws, batch.transform.model_matrix())),
         );
         let entity_ber_offset = self
@@ -23358,8 +23413,12 @@ impl GpuRenderer {
             fnv1a_u64(&mut casters, u64::from(arena.index_extent()));
             fnv1a_u64(&mut casters, arena.vertex_capacity as u64);
         }
+        let view_dim = self.subworld_gpu.view_dim();
         for entry in self.subworld_gpu.entries().filter(|entry| {
-            entry.index_count > 0 && entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id)
+            entry.dim == view_dim
+                && entry.index_count > 0
+                && entry.alpha >= 0.999
+                && !is_cloud_subworld_id(entry.id)
         }) {
             fnv1a_u64(&mut casters, u64::from(entry.index_count));
             fnv1a_u32(&mut casters, entry.alpha.to_bits());
@@ -23371,11 +23430,9 @@ impl GpuRenderer {
             }
             fnv1a_u32(&mut casters, entry.transform.scale.to_bits());
         }
-        for batch in self
-            .subworld_gpu
-            .batches()
-            .filter(|batch| batch.index_count > 0 && batch.instance_count > 0)
-        {
+        for batch in self.subworld_gpu.batches().filter(|batch| {
+            batch.dim == view_dim && batch.index_count > 0 && batch.instance_count > 0
+        }) {
             fnv1a_u64(&mut casters, u64::from(batch.mesh_kind));
             fnv1a_u64(&mut casters, u64::from(batch.index_count));
             fnv1a_u64(&mut casters, u64::from(batch.instance_count));
@@ -25076,7 +25133,10 @@ impl GpuRenderer {
         let gpu = &self.composite;
         let subworld_gpu = &self.subworld_gpu;
         let entries = subworld_gpu.entries().filter(|entry| {
-            !(entry.index_count == 0 || entry.alpha < 0.999 || is_cloud_subworld_id(entry.id))
+            entry.dim == target.subworld_dim
+                && !(entry.index_count == 0
+                    || entry.alpha < 0.999
+                    || is_cloud_subworld_id(entry.id))
         });
         let mut entries = entries.peekable();
         if entries.peek().is_some() {
@@ -25100,7 +25160,10 @@ impl GpuRenderer {
         // wheels, cogwheels, shafts, presses).
         let mut drew_instanced = false;
         for batch in subworld_gpu.batches() {
-            if batch.index_count == 0 || batch.instance_count == 0 {
+            if batch.index_count == 0
+                || batch.instance_count == 0
+                || batch.dim != target.subworld_dim
+            {
                 continue;
             }
             if !drew_instanced {
@@ -25464,7 +25527,9 @@ impl GpuRenderer {
             .subworld_gpu
             .entries()
             .filter(|entry| {
-                entry.index_count > 0 && !(entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id))
+                entry.dim == target.subworld_dim
+                    && entry.index_count > 0
+                    && !(entry.alpha >= 0.999 && !is_cloud_subworld_id(entry.id))
             })
             .peekable();
         if entries.peek().is_none() {
@@ -25880,6 +25945,7 @@ impl GpuRenderer {
                         focal_y_px: camera_focal_y_px(camera, world_h),
                         world_time_ticks: frame.world_time_ticks,
                         record_live_maps: true,
+                        subworld_dim: self.subworld_gpu.view_dim(),
                     },
                 );
                 // Upscale the reduced-res world to native before the UI pass.
@@ -25899,6 +25965,7 @@ impl GpuRenderer {
                         focal_y_px: camera_focal_y_px(camera, height),
                         world_time_ticks: frame.world_time_ticks,
                         record_live_maps: true,
+                        subworld_dim: self.subworld_gpu.view_dim(),
                     },
                 );
             }

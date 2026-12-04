@@ -3237,6 +3237,7 @@ fn seamless_portal_pass_configs(
     dim: &str,
     camera: &Camera,
     aspect: f32,
+    gate_target_dim: &dyn Fn(u64) -> Option<u32>,
 ) -> Vec<SeamlessPortalPassConfig> {
     if !seamless_portals_active(settings) {
         return Vec::new();
@@ -3286,9 +3287,20 @@ fn seamless_portal_pass_configs(
             }
             None => build_portal_camera_uniforms(camera, gate, aspect),
         };
-        let Some(config) = config else {
+        let Some(mut config) = config else {
             continue;
         };
+        // The destination view renders the gate's target dimension: tag it
+        // so the composed pass can skip sub-world geometry owned by any
+        // other dimension (mirrors included — they only draw in their own).
+        // The PLK1 link is the authority for aeronautics dims; without one,
+        // vanilla dimension names still resolve to their raw slots, while a
+        // custom name has no numeric authority and stays `None` — the pass
+        // then draws no network sub-worlds rather than guessing a slot.
+        config.subworld_dim = gate_target_dim(config.gate_id).or_else(|| {
+            let legacy = megu_proto::subworld_wire::legacy_dimension_id(&gate.target_dim);
+            (legacy <= 2).then_some(legacy)
+        });
         plan_slot[plan_index] = Some(configs.len());
         configs.push(config);
     }
@@ -14646,6 +14658,11 @@ impl GpuApp {
                     dim,
                     render_camera,
                     aspect,
+                    &|gate_id| {
+                        live.portal_link_table()
+                            .gate(gate_id)
+                            .and_then(|gate| u32::try_from(gate.target_dim).ok())
+                    },
                 );
                 active
                     .renderer
@@ -28621,6 +28638,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &camera,
             aspect,
+            &|_| None,
         )
         .is_empty());
         assert!(!app.seamless_loading_suppressed());
@@ -28635,6 +28653,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &camera,
             aspect,
+            &|_| None,
         );
         assert_eq!(configs.len(), 1, "one staged pass for the overworld gate");
         assert_eq!(configs[0].gate_id, 11);
@@ -28645,6 +28664,7 @@ mod entity_flame_staging_tests {
             "minecraft:the_nether",
             &camera,
             aspect,
+            &|_| None,
         )
         .is_empty());
 
@@ -28657,6 +28677,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &camera,
             aspect,
+            &|_| None,
         )
         .is_empty());
         assert!(app.portal_world.contains_gate(11));
@@ -28727,6 +28748,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &camera,
             aspect,
+            &|_| None,
         )
         .is_empty());
 
@@ -28803,6 +28825,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &camera,
             aspect,
+            &|_| None,
         );
         assert_eq!(configs.len(), 2, "one view per planned portal level");
         // Parent first: the plan is deepest-first, the staging set is not.
@@ -28833,6 +28856,7 @@ mod entity_flame_staging_tests {
             "minecraft:overworld",
             &turned,
             aspect,
+            &|_| None,
         )
         .is_empty());
     }

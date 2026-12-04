@@ -25,6 +25,12 @@ pub const SUBWORLD_HELM_MAGIC: [u8; 4] = CANONICAL_SHLM_MAGIC;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubWorldPose {
     pub subworld_id: u64,
+    /// Raw `DimId` slot the record was routed under. Sub-world ids are only
+    /// unique per dimension, so interpolation and bank lookups must key on
+    /// `(subworld_id, dimension_id)` — an id-only key lets one dimension's
+    /// pose stream move a same-id hull (or a synthetic portal mirror) living
+    /// in another dimension.
+    pub dimension_id: u32,
     /// Render-origin position (`center of mass - rotated pivot`). This is the
     /// translation the voxel-grid model matrix needs; the center-of-mass
     /// position itself remains available through [`decode_sync_frame_detailed`].
@@ -63,6 +69,7 @@ pub fn decode_sync_frame_detailed(
 fn render_pose(record: &megu_proto::subworld_wire::SubworldPoseRecord) -> SubWorldPose {
     SubWorldPose {
         subworld_id: record.subworld_id,
+        dimension_id: record.dimension_id,
         pos: pivot_adjusted_position(record.pos, record.quat, record.pivot),
         quat: record.quat,
         vel: record.vel,
@@ -127,21 +134,24 @@ struct PosePair {
 }
 
 /// Snapshot-driven pose history for render-rate interpolation of server ticks.
+/// Keyed by `(subworld_id, dimension_id)`: the same sub-world id may legally
+/// exist in several dimensions at once (a hull that crossed a portal leaves a
+/// stale copy behind until its despawn arrives, and a synthetic portal mirror
+/// reuses the id in the destination dimension), so an id-only history would
+/// interpolate one dimension's motion onto another dimension's entry.
 #[derive(Clone, Debug, Default)]
 pub struct SubWorldPoseInterpolator {
-    poses: BTreeMap<u64, PosePair>,
+    poses: BTreeMap<(u64, u32), PosePair>,
 }
 
 impl SubWorldPoseInterpolator {
     pub fn ingest(&mut self, frame: &SubWorldSyncFrame) {
         let mut next = BTreeMap::new();
         for pose in &frame.poses {
-            let previous = self
-                .poses
-                .get(&pose.subworld_id)
-                .map_or(*pose, |old| old.current);
+            let key = (pose.subworld_id, pose.dimension_id);
+            let previous = self.poses.get(&key).map_or(*pose, |old| old.current);
             next.insert(
-                pose.subworld_id,
+                key,
                 PosePair {
                     previous,
                     current: *pose,
@@ -151,12 +161,12 @@ impl SubWorldPoseInterpolator {
         self.poses = next;
     }
 
-    pub fn poses(&self) -> impl Iterator<Item = (u64, SubWorldPose)> + '_ {
-        self.poses.iter().map(|(id, pair)| (*id, pair.current))
+    pub fn poses(&self) -> impl Iterator<Item = ((u64, u32), SubWorldPose)> + '_ {
+        self.poses.iter().map(|(key, pair)| (*key, pair.current))
     }
 
-    pub fn interpolate(&self, id: u64, alpha: f32) -> Option<SubWorldPose> {
-        let pair = self.poses.get(&id)?;
+    pub fn interpolate(&self, key: (u64, u32), alpha: f32) -> Option<SubWorldPose> {
+        let pair = self.poses.get(&key)?;
         let t = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
         } else {
@@ -220,7 +230,7 @@ mod tests {
             .iter()
             .map(|pose| SubworldPoseRecord {
                 subworld_id: pose.subworld_id,
-                dimension_id: 0,
+                dimension_id: pose.dimension_id,
                 revision: 1,
                 pos: pose.pos,
                 quat: pose.quat,
@@ -265,6 +275,7 @@ mod tests {
     fn pose(id: u64, x: f64, quat: [f32; 4]) -> SubWorldPose {
         SubWorldPose {
             subworld_id: id,
+            dimension_id: 0,
             pos: [x, 2.0, 3.0],
             quat,
             vel: [1.0; 3],
@@ -331,8 +342,35 @@ mod tests {
         history.ingest(&SubWorldSyncFrame {
             poses: vec![pose(1, 10.0, [0.0, 0.0, 1.0, 0.0])],
         });
-        let middle = history.interpolate(1, 0.5).unwrap();
+        let middle = history.interpolate((1, 0), 0.5).unwrap();
         assert!((middle.pos[0] - 5.0).abs() < 1e-9);
         assert!((middle.quat.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn interpolator_scopes_history_by_dimension() {
+        // The same sub-world id in two dimensions must keep independent pose
+        // histories: an id-only key would let the dim-1 stream overwrite the
+        // dim-0 pair (or vice versa) and interpolate the wrong motion.
+        let mut history = SubWorldPoseInterpolator::default();
+        let mut dim0 = pose(5, 0.0, [0.0, 0.0, 0.0, 1.0]);
+        let mut dim1 = pose(5, 100.0, [0.0, 0.0, 0.0, 1.0]);
+        dim1.dimension_id = 1;
+        history.ingest(&SubWorldSyncFrame {
+            poses: vec![dim0, dim1],
+        });
+        dim0.pos[0] = 10.0;
+        dim1.pos[0] = 200.0;
+        history.ingest(&SubWorldSyncFrame {
+            poses: vec![dim0, dim1],
+        });
+        let mid0 = history.interpolate((5, 0), 0.5).unwrap();
+        let mid1 = history.interpolate((5, 1), 0.5).unwrap();
+        assert!((mid0.pos[0] - 5.0).abs() < 1e-9, "dim-0 history: {mid0:?}");
+        assert!(
+            (mid1.pos[0] - 150.0).abs() < 1e-9,
+            "dim-1 history: {mid1:?}"
+        );
+        assert!(history.interpolate((5, 2), 0.5).is_none());
     }
 }
