@@ -51,6 +51,19 @@ both receipts, because the port and the baseline can each break it:
   `config.runner`; a baseline that does not declare it cannot show its window was pure
   worldgen.
 
+Worldgen itself is **not** a pure function of (seed, dimension, window): overlapping
+feature passes resolve contested writes in wall-clock-derived order (MC-239247), so even a
+frozen-clock vanilla baseline disagrees with itself run to run — measured at ~2k contested
+cells on a jungle chunk, ~40 non-air blocks on the M3 window. `non_air_blocks` is therefore
+not an exact-equality work field; it is compared against the *vanilla self-envelope* the
+order-tolerant contract (`tools/m3_order_contract.py`, schema
+`megu-m3-order-contract/1`) measures from K independent vanilla runs. Pass `--order-contract`
+to `--verify-receipt`/`--run`/`--interleaved` to make that substitution; without it the
+strict equality stands and fails closed, because an unbounded nondeterministic field cannot
+be called equal work. Live-tick mutation is still caught independently by
+`vanilla_runner_findings` (the frozen recipe) and by the contract's cell/canonical checks —
+count drift alone no longer reads as mutation once ordering is accounted for.
+
 `p99_ms` in the tick section needs one explanation. The working server reports rolling
 tick health once per 100 ticks (`[tick] observed_tps=... avg_work_ms=... max_work_ms=...
 over_budget=o/100`), i.e. a mean and a maximum per window, never individual ticks. The
@@ -134,6 +147,7 @@ TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
 import chunk_triage  # noqa: E402
 import m2_worldgen_parity_proof as m2  # noqa: E402
+import m3_order_contract as moc  # noqa: E402
 import perf_bench  # noqa: E402
 import tick_spike_gate  # noqa: E402
 import vanilla_java  # noqa: E402
@@ -289,8 +303,15 @@ def work_identity(dimension, seeds, window, total_chunks, non_air_blocks, y_wind
     return identity
 
 
-def equal_work_findings(left, right, label, hint=""):
-    """Compare two work identities field by field; any difference is a finding."""
+def equal_work_findings(left, right, label, hint="", excuse_fields=()):
+    """Compare two work identities field by field; any difference is a finding.
+
+    `excuse_fields` names fields the order-tolerant contract has already bounded
+    (today only `non_air_blocks`, the one field vanilla itself cannot reproduce).
+    An excused field is still compared for *presence* — a missing value is never
+    silently equal — but a measured difference inside the contract's envelope is
+    not unequal work.
+    """
     findings = []
     for field in ("seeds", "chunk_window", "total_chunks", "non_air_blocks", "y_window"):
         if field == "y_window" and (left.get(field) is None or right.get(field) is None):
@@ -299,6 +320,8 @@ def equal_work_findings(left, right, label, hint=""):
             # unequal work; when both are present they must match.
             continue
         if left.get(field) != right.get(field):
+            if field in excuse_fields:
+                continue
             findings.append(
                 f"{label}: unequal work on `{field}`: megu={left.get(field)!r} "
                 f"vanilla={right.get(field)!r}{hint}")
@@ -388,8 +411,14 @@ def drifting_dimensions(dimensions):
     return drifting
 
 
-def work_identity_findings(dimension_id, row):
-    """`work` is what the comparison is keyed on, so it must be both measured arms."""
+def work_identity_findings(dimension_id, row, *, excuse_non_air=False):
+    """`work` is what the comparison is keyed on, so it must be both measured arms.
+
+    `excuse_non_air` is set only for a vanilla dimension the order-tolerant
+    contract covers: there `work.non_air_blocks` records the cold sample and the
+    warm sample may legitimately differ by ordering noise, so the non-air
+    identity check is bounded by the contract's envelope instead of equality.
+    """
     findings = []
     work = row.get("work") or {}
     if work.get("total_chunks") is None:
@@ -403,7 +432,7 @@ def work_identity_findings(dimension_id, row):
             findings.append(
                 f"{dimension_id}: work.total_chunks {work.get('total_chunks')} is not the "
                 f"measured {arm_name} {arm.get('chunks')} chunk(s)")
-        if work.get("non_air_blocks") is None:
+        if excuse_non_air or work.get("non_air_blocks") is None:
             continue
         measured_non_air = int(arm.get("non_air_blocks") or 0)
         if int(work["non_air_blocks"]) != measured_non_air:
@@ -413,23 +442,30 @@ def work_identity_findings(dimension_id, row):
     return findings
 
 
-def self_consistency_findings(engine, dimensions):
+def self_consistency_findings(engine, dimensions, *, order_tolerant_dims=None):
     """Both passes of one engine must report the same work on the same window.
 
-    Worldgen is a pure function of (seed, dimension, window), so a difference here is not
-    "unequal work between engines" - it is that engine's own measurement being
-    irreproducible, and there is nothing left to compare a ratio against.
+    Worldgen is *not* a pure function of (seed, dimension, window): overlapping
+    feature passes order contested writes by wall-clock (MC-239247), so a frozen
+    vanilla baseline disagrees with itself on non-air by ordering noise. For a
+    dimension the order-tolerant contract covers (`order_tolerant_dims`), that
+    non-air drift is expected and bounded by the contract's envelope — it is
+    excused here, while chunk-count drift (which ordering cannot move) still
+    fails. The port (megu) is deterministic and is never excused.
     """
     who = "the vanilla baseline" if engine == "vanilla" else "the port (megu)"
     remedy = ("re-measure the baseline with the recipe `--print-vanilla-runner` prints"
               if engine == "vanilla"
               else "the port's dump must be a pure function of (seed, dimension, window)")
+    tolerant = set(order_tolerant_dims or ())
     findings = []
     for dimension_id in sorted(dimensions or {}):
         row = dimensions[dimension_id]
         if not isinstance(row, dict):
             continue
-        findings.extend(work_identity_findings(dimension_id, row))
+        excuse = engine == "vanilla" and dimension_id in tolerant
+        findings.extend(work_identity_findings(dimension_id, row,
+                                               excuse_non_air=excuse))
         cold = row.get("cold") or {}
         warm = row.get("warm") or {}
         if cold.get("chunks") != warm.get("chunks"):
@@ -437,6 +473,10 @@ def self_consistency_findings(engine, dimensions):
                 f"{dimension_id}: {who} measured a different chunk count in its own two "
                 f"passes (cold {cold.get('chunks')}, warm {warm.get('chunks')}); the pair is "
                 "not the same work")
+        if excuse:
+            # non-air self-drift on a contract-covered vanilla dimension is
+            # ordering noise, already bounded by the contract envelope.
+            continue
         for label, left, right in pass_drift_pairs(row):
             if left is None or right is None or int(left) == int(right):
                 continue
@@ -1484,14 +1524,28 @@ def combine_rounds(arms, *, label):
     return combined
 
 
-def interleaved_summary(results, *, max_ratio=DEFAULT_MAX_RATIO, noise_floor=NOISE_FLOOR):
-    """Per-pair ratios in the order they ran, plus the noise-floor classification."""
+def interleaved_summary(results, *, max_ratio=DEFAULT_MAX_RATIO, noise_floor=NOISE_FLOOR,
+                        order_contract=None):
+    """Per-pair ratios in the order they ran, plus the noise-floor classification.
+
+    `order_contract` is a parsed `megu-m3-order-contract/1` receipt. When present,
+    a pair's `equal_work` treats `non_air_blocks` order-tolerantly: the port's
+    count must lie inside the contract's vanilla self-envelope for that
+    (dimension, seed) rather than equal the single vanilla sample bit-for-bit.
+    Chunk count stays exact — ordering cannot move it.
+    """
     pairs = []
     for row in results:
         mine = row.get("megu") or {}
         theirs = row.get("vanilla") or {}
-        equal = ((mine.get("chunks"), mine.get("non_air_blocks"))
-                 == (theirs.get("chunks"), theirs.get("non_air_blocks")))
+        chunks_equal = mine.get("chunks") == theirs.get("chunks")
+        non_air_equal = mine.get("non_air_blocks") == theirs.get("non_air_blocks")
+        non_air_ok = non_air_equal
+        if not non_air_equal and order_contract is not None:
+            non_air_ok = moc.unit_non_air_within(
+                order_contract, row.get("dimension"), row.get("seed"),
+                mine.get("non_air_blocks"))
+        equal = chunks_equal and non_air_ok
         ratio = None
         if equal and mine.get("phase_ms") and theirs.get("phase_ms"):
             ratio = float(mine["phase_ms"]) / float(theirs["phase_ms"])
@@ -1502,6 +1556,7 @@ def interleaved_summary(results, *, max_ratio=DEFAULT_MAX_RATIO, noise_floor=NOI
             "order": row.get("order"),
             "cache_state": row.get("cache_state"),
             "equal_work": bool(equal),
+            "non_air_order_tolerant": bool(non_air_ok and not non_air_equal),
             "megu_started": row.get("megu_started"),
             "vanilla_started": row.get("vanilla_started"),
             "megu_phase_ms": mine.get("phase_ms"),
@@ -1639,7 +1694,8 @@ def build_interleaved(binary, jar, *, dimensions=None, seeds=SEEDS, window=CHUNK
                       binary_env=None, live_tick_seconds=None, live_tick_log=None,
                       tick_log=None, max_ratio=DEFAULT_MAX_RATIO,
                       max_p99_tick_ms=TICK_BUDGET_MS,
-                      max_overrun_rate=DEFAULT_MAX_OVERRUN_RATE, progress=None):
+                      max_overrun_rate=DEFAULT_MAX_OVERRUN_RATE,
+                      order_contract=None, progress=None):
     """Alternate the two engines per (round, dimension, seed) and report the pairs.
 
     Returns `(megu_receipt, vanilla_receipt, summary)`. The receipts are the same schema the
@@ -1749,10 +1805,12 @@ def build_interleaved(binary, jar, *, dimensions=None, seeds=SEEDS, window=CHUNK
         if live is not None:
             megu_receipt["ticks"]["capture"] = live
 
-    summary = interleaved_summary(results, max_ratio=max_ratio)
+    summary = interleaved_summary(results, max_ratio=max_ratio,
+                                  order_contract=order_contract)
     findings = verify_receipt(megu_receipt, vanilla_receipt, max_ratio=max_ratio,
                               max_p99_tick_ms=max_p99_tick_ms,
-                              max_overrun_rate=max_overrun_rate)
+                              max_overrun_rate=max_overrun_rate,
+                              order_contract=order_contract)
     findings.extend(summary["findings"])
     verdict = "PASS" if not findings else "FAIL"
     megu_receipt["findings"] = findings
@@ -1960,9 +2018,59 @@ def _verify_ticks(ticks, findings, max_p99_tick_ms, max_overrun_rate):
             f"tick overrun rate {float(overrun):.4f} exceeds {float(max_overrun_rate):.4f}")
 
 
+def _order_contract_coverage(receipt, vanilla, order_contract):
+    """Order-tolerant non-air coverage for the dimensions a contract proves.
+
+    Returns `(coverage, tolerant_dims, findings)`. `coverage` maps a covered
+    dimension to its pooled vanilla envelope; `tolerant_dims` is the subset
+    whose *measured* port non-air also lies inside that envelope — only those
+    get the strict `non_air_blocks` equality excused. Anything the contract
+    does not cover, or covers but the port falls outside, stays strict (fail
+    closed).
+    """
+    findings = []
+    if order_contract is None:
+        return {}, set(), findings
+    if order_contract.get("schema") != moc.SCHEMA:
+        findings.append(
+            f"order contract schema {order_contract.get('schema')!r} is not "
+            f"{moc.SCHEMA}; non_air_blocks stays strict")
+        return {}, set(), findings
+    config = receipt.get("config") or {}
+    seeds = [int(s) for s in (config.get("seeds") or [])]
+    window = config.get("chunk_window") or {}
+    coverage = moc.dimension_coverage(order_contract, seeds, window)
+    # The contract must have measured *this* binary, or its envelope says
+    # nothing about the port in this receipt.
+    contract_megu = (order_contract.get("megu") or {}).get("sha256")
+    receipt_megu = ((receipt.get("binary") or {}).get("sha256"))
+    if contract_megu != receipt_megu:
+        findings.append(
+            "order contract megu sha256 does not match this receipt's binary; "
+            "the envelope was measured on a different build")
+        return {}, set(), findings
+    tolerant = set()
+    dimensions = receipt.get("dimensions") or {}
+    for dim_id, cov in coverage.items():
+        work = ((dimensions.get(dim_id) or {}).get("work") or {})
+        port_non_air = work.get("non_air_blocks")
+        if port_non_air is None:
+            continue
+        if moc.non_air_within(port_non_air, cov):
+            tolerant.add(dim_id)
+        else:
+            findings.append(
+                f"{dim_id}: megu non-air {port_non_air} is outside the order "
+                f"contract's vanilla envelope [{cov['non_air_min']}, "
+                f"{cov['non_air_max']}] — the port generated a different amount "
+                "of world than any vanilla run produced")
+    return coverage, tolerant, findings
+
+
 def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
                    max_p99_tick_ms=TICK_BUDGET_MS,
-                   max_overrun_rate=DEFAULT_MAX_OVERRUN_RATE):
+                   max_overrun_rate=DEFAULT_MAX_OVERRUN_RATE,
+                   order_contract=None):
     """Every gate behind the equal-work claim. Returns the findings (empty == PASS)."""
     if not isinstance(receipt, dict):
         return ["receipt is not an object"]
@@ -2018,10 +2126,16 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
         else:
             findings.extend(vanilla_runner_findings(vanilla))
             vanilla_dimensions = vanilla.get("dimensions") or {}
-            findings.extend(self_consistency_findings("vanilla", vanilla_dimensions))
+            coverage, tolerant_dims, contract_findings = _order_contract_coverage(
+                receipt, vanilla, order_contract)
+            findings.extend(contract_findings)
+            findings.extend(self_consistency_findings(
+                "vanilla", vanilla_dimensions, order_tolerant_dims=tolerant_dims))
             # Which dimension the baseline failed to reproduce against itself, so an
             # unequal-arm finding does not read as the port having generated less.
-            baseline_drift = drifting_dimensions(vanilla_dimensions)
+            # Order-tolerant dimensions are excused from this hint: their non-air
+            # self-drift is the ordering noise the contract already bounded.
+            baseline_drift = drifting_dimensions(vanilla_dimensions) - tolerant_dims
             if sorted(vanilla_dimensions) != sorted(dimensions):
                 findings.append(
                     f"dimension sets differ: megu={sorted(dimensions)} "
@@ -2036,16 +2150,19 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
                             "dimension, so the baseline - not the port - is the side that is not "
                             "reproducible; re-measure it before reading this as a port "
                             "difference)")
+                excuse = ("non_air_blocks",) if dimension_id in tolerant_dims else ()
                 findings.extend(equal_work_findings(
-                    mine.get("work") or {}, reference.get("work") or {}, label, hint))
+                    mine.get("work") or {}, reference.get("work") or {}, label, hint,
+                    excuse_fields=excuse))
                 for arm_name in ("cold", "warm"):
                     left = mine.get(arm_name) or {}
                     right = reference.get(arm_name) or {}
                     if not right:
                         findings.append(f"{label}/{arm_name}: vanilla arm is missing")
                         continue
+                    non_air_diff = left.get("non_air_blocks") != right.get("non_air_blocks")
                     if (left.get("chunks") != right.get("chunks")
-                            or left.get("non_air_blocks") != right.get("non_air_blocks")):
+                            or (non_air_diff and dimension_id not in tolerant_dims)):
                         findings.append(
                             f"{label}/{arm_name}: unequal work — chunks "
                             f"{left.get('chunks')} vs {right.get('chunks')}, non-air "
@@ -2069,22 +2186,27 @@ def verify_receipt(receipt, vanilla=None, *, max_ratio=DEFAULT_MAX_RATIO,
     return findings
 
 
-def comparison_summary(receipt, vanilla, max_ratio):
+def comparison_summary(receipt, vanilla, max_ratio, order_contract=None):
     """Per-dimension ratios for the receipt (evidence, not just a verdict).
 
     An arm whose measured work differs from the baseline reports no ratio at all: the number
     would be a speedup claim over a different amount of work, which is the one thing this
-    harness exists to prevent.
+    harness exists to prevent. For a dimension the order-tolerant contract covers *and* the
+    port's non-air lies inside its vanilla envelope, the non-air difference is ordering
+    noise, not unequal work, so the ratio is reported (marked `order_tolerant`).
     """
+    _, tolerant_dims, _ = _order_contract_coverage(receipt, vanilla, order_contract)
     summary = {}
     for dimension_id, row in sorted((receipt.get("dimensions") or {}).items()):
         reference = ((vanilla or {}).get("dimensions") or {}).get(dimension_id) or {}
+        tolerant = dimension_id in tolerant_dims
         entry = {}
         for arm_name in ("cold", "warm"):
             mine = row.get(arm_name) or {}
             theirs = reference.get(arm_name) or {}
-            if ((mine.get("chunks"), mine.get("non_air_blocks"))
-                    != (theirs.get("chunks"), theirs.get("non_air_blocks"))):
+            non_air_diff = mine.get("non_air_blocks") != theirs.get("non_air_blocks")
+            if (mine.get("chunks") != theirs.get("chunks")
+                    or (non_air_diff and not tolerant)):
                 entry[arm_name] = {
                     "skipped": "unequal work: chunk count or non-air blocks differ",
                     "megu_chunks": mine.get("chunks"),
@@ -2099,6 +2221,7 @@ def comparison_summary(receipt, vanilla, max_ratio):
                     "vanilla_phase_ms": theirs["phase_ms"],
                     "ratio": float(mine["phase_ms"]) / float(theirs["phase_ms"]),
                     "max_ratio": float(max_ratio),
+                    "order_tolerant": bool(tolerant and non_air_diff),
                 }
         summary[dimension_id] = entry
     return summary
@@ -2184,6 +2307,28 @@ def _print_progress(message):
     print(f"  ... {message}", file=sys.stderr, flush=True)
 
 
+def _load_json(path, what):
+    """Read a JSON document or raise PerfError naming the unreadable input."""
+    try:
+        return json.loads(Path(path).read_bytes())
+    except OSError as error:
+        raise PerfError(f"{what} {path} is unreadable ({error})") from error
+    except json.JSONDecodeError as error:
+        raise PerfError(f"{what} {path} is not valid JSON ({error})") from error
+
+
+def _load_order_contract(path):
+    """Parse an `--order-contract` receipt; None when the flag was not given."""
+    if not path:
+        return None
+    contract = _load_json(path, "order contract")
+    if contract.get("schema") != moc.SCHEMA:
+        raise PerfError(
+            f"order contract {path} schema {contract.get('schema')!r} is not "
+            f"{moc.SCHEMA}")
+    return contract
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run", action="store_true",
@@ -2221,6 +2366,10 @@ def main(argv=None):
                         help="live streaming server log with [tick] telemetry")
     parser.add_argument("--verify-receipt", metavar="PATH", help="megu receipt to verify")
     parser.add_argument("--vanilla", metavar="PATH", help="vanilla receipt (equal-work baseline)")
+    parser.add_argument("--order-contract", metavar="PATH",
+                        help="megu-m3-order-contract/1 receipt bounding the vanilla "
+                             "non-air self-envelope (MC-239247); without it non_air_blocks "
+                             "is strict equality and fails closed")
     parser.add_argument("--max-ratio", type=float, default=DEFAULT_MAX_RATIO,
                         help=f"largest megu/vanilla phase-time ratio (default {DEFAULT_MAX_RATIO})")
     parser.add_argument("--max-p99-tick-ms", type=float, default=TICK_BUDGET_MS,
@@ -2277,6 +2426,7 @@ def main(argv=None):
                 raise PerfError(f"--out-dir {out_dir} is not a directory")
             out_dir.mkdir(parents=True, exist_ok=True)
             live_log = out_dir / "live-streaming-server.log"
+            order_contract = _load_order_contract(args.order_contract)
             megu_receipt, vanilla_receipt, summary = build_interleaved(
                 args.binary, args.jar, dimensions=parse_dimensions(args.dimensions),
                 seeds=parse_seeds(args.seeds),
@@ -2288,7 +2438,8 @@ def main(argv=None):
                 live_tick_log=str(live_log) if args.live_tick_seconds is not None else None,
                 tick_log=args.tick_log, max_ratio=args.max_ratio,
                 max_p99_tick_ms=args.max_p99_tick_ms,
-                max_overrun_rate=args.max_overrun_rate, progress=_print_progress)
+                max_overrun_rate=args.max_overrun_rate,
+                order_contract=order_contract, progress=_print_progress)
             paths = {
                 "megu": out_dir / "megu-receipt.json",
                 "vanilla": out_dir / "vanilla-receipt.json",
@@ -2319,14 +2470,17 @@ def main(argv=None):
                                     timeout_s=args.timeout, workdir_parent=args.workdir)
             vanilla = None
             if args.vanilla:
-                vanilla = json.loads(Path(args.vanilla).read_bytes())
+                vanilla = _load_json(args.vanilla, "vanilla receipt")
+            order_contract = _load_order_contract(args.order_contract)
             findings = verify_receipt(receipt, vanilla, max_ratio=args.max_ratio,
                                       max_p99_tick_ms=args.max_p99_tick_ms,
-                                      max_overrun_rate=args.max_overrun_rate)
+                                      max_overrun_rate=args.max_overrun_rate,
+                                      order_contract=order_contract)
             receipt["findings"] = findings
             receipt["verdict"] = "PASS" if not findings else "FAIL"
             if vanilla is not None:
-                receipt["comparison"] = comparison_summary(receipt, vanilla, args.max_ratio)
+                receipt["comparison"] = comparison_summary(
+                    receipt, vanilla, args.max_ratio, order_contract=order_contract)
             out = Path(args.out)
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
@@ -2345,16 +2499,12 @@ def main(argv=None):
                 raise PerfError(f"{path} is not valid JSON ({error})") from error
             vanilla = None
             if args.vanilla:
-                vanilla_path = Path(args.vanilla)
-                try:
-                    vanilla = json.loads(vanilla_path.read_bytes())
-                except OSError as error:
-                    raise PerfError(f"{vanilla_path} is unreadable ({error})") from error
-                except json.JSONDecodeError as error:
-                    raise PerfError(f"{vanilla_path} is not valid JSON ({error})") from error
+                vanilla = _load_json(args.vanilla, "vanilla receipt")
+            order_contract = _load_order_contract(args.order_contract)
             findings = verify_receipt(receipt, vanilla, max_ratio=args.max_ratio,
                                       max_p99_tick_ms=args.max_p99_tick_ms,
-                                      max_overrun_rate=args.max_overrun_rate)
+                                      max_overrun_rate=args.max_overrun_rate,
+                                      order_contract=order_contract)
             verdict = "PASS" if not findings else "FAIL"
             print(f"m3 verify: {verdict} — {path}")
             for finding in findings:

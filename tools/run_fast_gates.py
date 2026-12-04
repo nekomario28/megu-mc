@@ -114,6 +114,7 @@ GATES = (
     "tests/cf5_vanilla_capture_test.py",
     "tests/m2_chunk_diff_inspector_test.py",
     "tests/m3_worldgen_perf_proof_test.py",
+    "tests/m3_order_contract_test.py",
     "tests/vanilla_bytecode_lookup_test.py",
     "tests/vanilla_block_hook_completeness_audit_test.py",
     "tools/vanilla_block_hook_completeness_audit.py",

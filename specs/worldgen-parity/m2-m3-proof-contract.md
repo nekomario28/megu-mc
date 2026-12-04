@@ -197,6 +197,18 @@ Any difference is a finding and the timings are not compared at all — no
 apples-to-oranges speedup. `work.total_chunks` and `work.non_air_blocks` must also equal
 the measured arms, so the identity cannot be asserted independently of the measurement.
 
+`non_air_blocks` is the one field vanilla cannot reproduce against itself:
+overlapping-feature write ordering (MC-239247) makes two frozen-clock vanilla
+runs of the same window differ in their non-air totals. When `--order-contract`
+names a `megu-m3-order-contract/1` receipt whose units cover the dimension's
+seed set and window **and** whose measured `megu.sha256` equals this receipt's
+binary, `non_air_blocks` alone may be excused — and only after the port's pooled
+count is confirmed inside the contract's vanilla self-envelope. Every other
+field stays strict. The contract's own semantics, evidence tiers, and limits are
+authoritative in
+[m3-order-tolerant-contract.md](m3-order-tolerant-contract.md); without a covering
+contract the invariant above is unchanged and fail-closed.
+
 ### M3 acceptance gates
 
 | Gate | Rule |
@@ -211,7 +223,7 @@ the measured arms, so the identity cannot be asserted independently of the measu
 | work identity | `work.total_chunks`/`work.non_air_blocks` equal **both** measured arms (cold and warm) |
 | self-consistency | both the port receipt and the vanilla baseline must report identical `chunks` and `non_air_blocks` across their own cold and warm passes (pooled and per seed); a baseline that mutates its own chunks between passes cannot prove equal work |
 | vanilla runner contract | a `vanilla` baseline must declare `config.runner` matching `tools/m3_worldgen_perf_proof.py --print-vanilla-runner` (`world_policy == "fresh-per-arm"`, `players == 0`, `post_generation_ticks == 0`, `tick_freeze == true`, `randomTickSpeed == 0`, and mutation gamerules disabled so cold and warm measure pure worldgen only) |
-| equal work | every field of the invariant matches the vanilla receipt |
+| equal work | every field of the invariant matches the vanilla receipt; `non_air_blocks` alone may be order-tolerant for a contract-covered dimension whose port count sits inside the contract's vanilla envelope (see [m3-order-tolerant-contract.md](m3-order-tolerant-contract.md)) |
 | throughput | per dimension and per arm, `megu phase_ms / vanilla phase_ms <= --max-ratio` (default `1.0`) |
 | tick telemetry | measured, non-empty, `mean_ms <= 50`, `p99_ms <= --max-p99-tick-ms` (default `50.0`), `overrun_rate <= --max-overrun-rate` (default `0.01`) |
 | baseline presence | without `--vanilla` the equal-work comparison is unmeasured and the run cannot pass |
@@ -304,6 +316,14 @@ directories on `/data`.
     --verify-receipt /data/m3/megu-receipt.json \
     --vanilla /data/m3/vanilla-receipt.json \
     --max-ratio 1.0 --max-p99-tick-ms 50.0
+
+# 7. (when vanilla's ordering noise makes non_air_blocks unequal) the
+#    order-tolerant contract — collect from a manifest of port + vanilla run
+#    worlds, then pass --order-contract to --run/--verify-receipt/--interleaved.
+#    Semantics and limits: m3-order-tolerant-contract.md
+/usr/bin/python3 tools/m3_order_contract.py collect \
+    --manifest /data/m3-order/manifest.json --out /data/m3-order/contract.json
+/usr/bin/python3 tools/m3_order_contract.py verify-receipt /data/m3-order/contract.json
 ```
 
 The `--tick-log` has to come from a live session that actually streams chunks (players
@@ -320,6 +340,9 @@ such a log for a bounded run.
   windows is a finding, never an exemption.
 * M3 measures the offline generation path the binary's dump contract exposes plus the
   live tick budget. It does not claim throughput under arbitrary player load, and the
-  ratio gate is meaningful only on the declared equal work.
+  ratio gate is meaningful only on the declared equal work. Where the order-tolerant
+  contract excuses `non_air_blocks`, the port's count is bounded by the vanilla
+  self-envelope the contract measured — not by bit equality, which vanilla itself
+  cannot reproduce.
 * Neither harness asserts that a *future* change is still parity: a receipt is evidence
   for the artifact sha and revision it records.

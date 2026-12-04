@@ -278,6 +278,7 @@ python3 tools/payload_wiring_audit.py --strict
 python3 tests/cf5_vanilla_capture_test.py
 python3 tests/m2_chunk_diff_inspector_test.py
 python3 tests/m3_worldgen_perf_proof_test.py
+python3 tests/m3_order_contract_test.py
 python3 tests/vanilla_bytecode_lookup_test.py
 python3 tests/vanilla_block_hook_completeness_audit_test.py
 python3 tools/vanilla_block_hook_completeness_audit.py
