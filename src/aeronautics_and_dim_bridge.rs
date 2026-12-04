@@ -37,8 +37,7 @@ use create_adapter::addon_profile::{
 };
 use create_adapter::aeronautics::{
     decode_aeronautics_snapshot, encode_aeronautics_snapshot, BuiltinContactSolver,
-    RigidBodySubWorld, SubWorldHelmInput, SubWorldSyncFrame, SubWorldSyncKind,
-    DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY,
+    RigidBodySubWorld, SubWorldHelmInput, DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY,
 };
 use create_adapter::orbital::{OrbitalDimension, OrbitalTransitionRouter};
 use create_adapter::subworld_physics_data::{
@@ -1000,6 +999,7 @@ impl AeronauticsRuntimeBridge {
         let Some(ship) = self.airships.get_mut(&ship_id) else {
             return;
         };
+        let old_dim = ship.parent_dim;
         // `transfer_to_dimension` moves `parent_dim` + `pos` and re-keys the
         // embedded kinetic network onto the new dimension; the momentum and
         // orientation the kernel mapped ride on top of it so the crossing is
@@ -1030,6 +1030,47 @@ impl AeronauticsRuntimeBridge {
                 self.straddling_ships.remove(&ship_id);
             }
         }
+        self.emit_ship_dimension_transfer_frames(ship_id, old_dim, new_dim);
+    }
+
+    /// A committed crossing is a dimension transfer for every viewer: the
+    /// source dimension's clients must drop the hull (its pose stream moves
+    /// to the destination), and the destination's clients must mint it —
+    /// SW6D pose deltas cannot create a render entry, so the crossing ships
+    /// one voxel-carrying spawn record exactly once. Both records reuse the
+    /// committed post-crossing pose; only `dimension_id` and the voxel
+    /// payload differ.
+    #[cfg(feature = "mod-suite")]
+    fn emit_ship_dimension_transfer_frames(&mut self, ship_id: u64, old_dim: u32, new_dim: u32) {
+        let Some(ship) = self.airships.get(&ship_id) else {
+            return;
+        };
+        let revision = u64::from(self.revisions.get(&ship_id).copied().unwrap_or(0));
+        let mut staged = Vec::with_capacity(2);
+        // The despawn is built directly rather than derived from the spawn
+        // record so a voxel-range failure on the destination side can never
+        // strand the source dimension's copy of the hull.
+        let despawn = AdbSw6dRecord {
+            subworld_id: ship.id,
+            dimension_id: old_dim,
+            revision,
+            pos: ship.pos,
+            quat: ship.quat.map(|v| v as f32),
+            vel: ship.vel.map(|v| v as f32),
+            ang_vel: ship.omega.map(|v| v as f32),
+            pivot: ship.center_of_mass.map(|v| v as f32),
+            flags: 0,
+            voxels: Vec::new(),
+        };
+        if let Ok(bytes) = adb_encode_sw6d_frame(ADB_SW6D_MODE_DESPAWN, &[despawn]) {
+            staged.push((old_dim, bytes));
+        }
+        if let Ok(record) = adb_ship_sw6d_record(ship, revision, true, self.registry.as_ref()) {
+            if let Ok(bytes) = adb_encode_sw6d_frame(ADB_SW6D_MODE_SPAWN, &[record]) {
+                staged.push((new_dim, bytes));
+            }
+        }
+        self.sync_frames.extend(staged);
     }
 
     /// Rider cameras: a mounted player's eye is not part of the hull's rigid
@@ -1455,18 +1496,24 @@ impl AeronauticsRuntimeBridge {
         self.revisions.remove(&plan.ship_id);
         self.committed_poses.remove(&plan.ship_id);
         self.ship_block_entities.remove(&plan.ship_id);
-        let frame = SubWorldSyncFrame {
-            kind: SubWorldSyncKind::Despawn,
+        // The despawn rides the same raw `DimId` slot space as every other
+        // SW6D record: routing, bank keys and portal mirror cleanup all key
+        // on `ship.parent_dim` directly, so resolving the dimension through
+        // the legacy string codec here would strand the entry for any dim
+        // whose wire id is not one of the three vanilla names.
+        let record = AdbSw6dRecord {
             subworld_id: plan.ship_id,
-            dim_id: DimId::from_raw(ship.parent_dim).dimension_id().to_owned(),
+            dimension_id: ship.parent_dim,
+            revision: 0,
             pos: ship.pos,
             quat: ship.quat.map(|v| v as f32),
             vel: [0.0; 3],
             ang_vel: [0.0; 3],
-            revision: 0,
+            pivot: ship.center_of_mass.map(|v| v as f32),
+            flags: 0,
             voxels: Vec::new(),
-        }
-        .encode()?;
+        };
+        let frame = adb_encode_sw6d_frame(ADB_SW6D_MODE_DESPAWN, &[record])?;
         self.sync_frames.push((ship.parent_dim, frame));
         Ok(())
     }
@@ -2192,6 +2239,7 @@ const ADB_SW6D_VERSION: u8 = 2;
 const ADB_SW6D_MODE_BASELINE: u8 = 0;
 const ADB_SW6D_MODE_SPAWN: u8 = 1;
 const ADB_SW6D_MODE_POSE: u8 = 2;
+const ADB_SW6D_MODE_DESPAWN: u8 = 3;
 
 #[derive(Clone, Debug)]
 struct AdbSw6dRecord {
@@ -3383,7 +3431,9 @@ fn dim_supports_underground_occlusion(dim: DimId) -> bool {
 #[cfg(all(test, feature = "create-offload"))]
 mod aeronautics_and_dim_bridge_tests {
     use super::*;
-    use create_adapter::aeronautics::{DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY};
+    use create_adapter::aeronautics::{
+        SubWorldSyncFrame, SubWorldSyncKind, DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY,
+    };
     use create_adapter::factory::DimBlockPos;
     use create_adapter::orbital::{OrbitalTransitionRule, OrbitalTrigger};
 
@@ -4816,6 +4866,92 @@ mod aeronautics_and_dim_bridge_tests {
         assert!(
             bridge.straddling_ship(1).is_none(),
             "a hull fully through the arrival aperture is Clear again"
+        );
+    }
+
+    /// A committed crossing is a dimension transfer for every viewer: the
+    /// source dimension's clients must receive a despawn (its pose stream
+    /// moved away) and the destination's clients a voxel-carrying spawn —
+    /// SW6D pose deltas cannot mint a render entry, so without these frames
+    /// the hull freezes as an unclipped ghost at home and stays invisible
+    /// at the destination.
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn portal_crossing_commit_emits_source_despawn_and_destination_spawn() {
+        let _guard = crate::world_guard();
+
+        *adb_lock() = AeronauticsRuntimeBridge::new();
+        let source = [100.0, 70.0, 0.0];
+        let target = [500.0, 70.0, 0.0];
+        let mut bridge = adb_lock();
+        portal_test_ship(&mut *bridge, 1, DimId::Overworld);
+        bridge
+            .upsert_portal_gate(portal_gate(
+                41,
+                DimId::Overworld.raw() as i32,
+                DimId::Nether.raw() as i32,
+                source,
+                target,
+            ))
+            .expect("gate accepted");
+
+        // Same Clear -> Straddling -> Crossed walk as the parity test.
+        bridge.airships.get_mut(&1).expect("hull").pos = [source[0] - 0.3, source[1], source[2]];
+        bridge.step_portal_crossings(&stepped(1));
+        {
+            let ship = bridge.airships.get_mut(&1).expect("hull");
+            ship.pos = [source[0] + 0.06, source[1], source[2]];
+            ship.vel = [0.5, 0.0, 0.0];
+        }
+        bridge.step_portal_crossings(&stepped(1));
+        assert_eq!(
+            bridge.airships.get(&1).expect("hull").parent_dim,
+            DimId::Nether.raw(),
+            "the crossing committed before frame emission is asserted"
+        );
+
+        let old_dim = DimId::Overworld.raw();
+        let new_dim = DimId::Nether.raw();
+        // SW6D layout: magic(4) version(1) mode(1) — despawn is mode 3,
+        // spawn is mode 1, each routed under its own dimension slot.
+        let despawn = bridge
+            .sync_frames
+            .iter()
+            .find(|(dim, bytes)| *dim == old_dim && bytes.get(5) == Some(&ADB_SW6D_MODE_DESPAWN))
+            .expect("the crossing despawns the hull for source-dimension viewers");
+        let spawn = bridge
+            .sync_frames
+            .iter()
+            .find(|(dim, bytes)| *dim == new_dim && bytes.get(5) == Some(&ADB_SW6D_MODE_SPAWN))
+            .expect("the crossing spawns the hull for destination-dimension viewers");
+
+        let despawn_frame = megu_proto::subworld_wire::decode_sw6d_frame(&despawn.1)
+            .expect("despawn frame decodes");
+        assert_eq!(despawn_frame.records.len(), 1);
+        assert_eq!(despawn_frame.records[0].subworld_id, 1);
+        assert_eq!(despawn_frame.records[0].dimension_id, old_dim);
+        assert!(
+            despawn_frame.records[0].voxels.is_empty(),
+            "a despawn never carries a voxel payload"
+        );
+
+        let spawn_frame =
+            megu_proto::subworld_wire::decode_sw6d_frame(&spawn.1).expect("spawn frame decodes");
+        assert_eq!(spawn_frame.records.len(), 1);
+        assert_eq!(spawn_frame.records[0].subworld_id, 1);
+        assert_eq!(spawn_frame.records[0].dimension_id, new_dim);
+        assert_eq!(
+            spawn_frame.records[0].voxels.len(),
+            2,
+            "the destination spawn must carry the hull's voxel payload"
+        );
+        let ship = bridge.airships.get(&1).expect("hull");
+        for value in ship.pos {
+            assert!(value.is_finite());
+        }
+        assert!(
+            (spawn_frame.records[0].pos[0] - ship.pos[0]).abs() < 1.0e-6,
+            "the spawn pose is the committed post-crossing pose"
         );
     }
 
