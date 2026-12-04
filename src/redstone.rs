@@ -911,7 +911,7 @@ fn rs_tripwire_line(facing: RsDir, cells: &[RsTripwireCell]) -> RsTripwireResult
 /// `None` means the artifact is unloaded or the event vibrates at the
 /// map's default frequency 0 ("no vibration").
 fn rs_sculk_frequency(event: &str) -> Option<u8> {
-    crate::item_registry::game_event_vibration_frequency(event)
+    crate::game_event_vibration_frequency(event)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5093,7 +5093,7 @@ mod redstone_tests {
         // extracted `VIBRATION_FREQUENCY_FOR_EVENT` map. Skip rather than
         // fail when the pinned artifact is not reachable from this test's
         // working directory (headless/CI checkouts without `assets/`).
-        if crate::item_registry::game_event_vibration_frequency("step") != Some(1) {
+        if crate::game_event_vibration_frequency("step") != Some(1) {
             eprintln!(
                 "sculk_sensor_frequency: sound_facts_1211.json not loaded; \
                  skipping artifact-pinned frequency assertions"

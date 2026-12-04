@@ -35,7 +35,6 @@ use crate::sound_assets::{
 use crate::spatial_audio::{
     vanilla_spatial_gains, AcousticEnvironment, ListenerPose, SharedListenerFdnBus,
     SoundAcousticClass, SoundSource, SpatialAudioEngine, SpatialAudioPreset, SpatialSubtitleCue,
-    SubtitleDirection,
 };
 
 /// PCM format every sink consumes: signed 16-bit stereo interleaved at
@@ -1786,7 +1785,7 @@ type SharedPcmPayload = (Arc<Vec<f32>>, Option<Arc<Vec<[f32; 2]>>>);
 
 fn pcm_payload(pcm: &DecodedPcm) -> SharedPcmPayload {
     let stereo = match pcm {
-        DecodedPcm::Stereo(v) => Some(Arc::new(v.clone())),
+        DecodedPcm::Stereo(v) => Some(v.clone()),
         DecodedPcm::Mono(_) => None,
     };
     (Arc::new(pcm.to_mono()), stereo)
@@ -2838,7 +2837,7 @@ impl AudioRuntime {
         if self.mix_thread.is_some() {
             return self.submit_cmd_nonblocking(AudioCmd::PlayDecoded {
                 voice_id: FOLEY_VOICE_ID_BASE + seed,
-                pcm: Arc::new(DecodedPcm::Mono(pcm)),
+                pcm: Arc::new(DecodedPcm::Mono(Arc::new(pcm))),
                 pos: [0.0; 3],
                 entity_id: None,
                 volume: 1.0,

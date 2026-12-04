@@ -648,7 +648,7 @@ fn c2s_container_close_clears_open_window() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
     *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((DimId::Overworld, 5, 64, 5));
+        Some((ContainerKey::at(DimId::Overworld, (5, 64, 5)), None));
     let (_, body) = cwire::encode_container_close(1);
     let mut st = rt_state();
     let mut cx = st.context(&me);
