@@ -4264,7 +4264,6 @@ impl AudioMixCore {
         let matches = |cat: i32, label: &str| {
             category.is_none_or(|c| c == cat)
                 && name
-                    .as_deref()
                     .is_none_or(|n| n == normalize_sound_name(label))
         };
         self.pending.retain(|v| !matches(v.category, &v.label));

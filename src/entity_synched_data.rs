@@ -117,7 +117,7 @@ fn mob_can_pick_up_loot_was_assigned(eid: i32) -> bool {
 /// Test-fixture reset for the per-eid pickup assignment: without it a
 /// serial-then-parallel comparison reuses the first run's assignment and the
 /// second run silently skips the finalizeSpawn draw.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn reset_mob_can_pick_up_loot_for_tests() {
     mob_can_pick_up_loot_rolls()
         .lock()

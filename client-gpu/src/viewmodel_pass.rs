@@ -1571,16 +1571,27 @@ fn held_model_fallback_box(kind: ViewmodelGeometryKind) -> HeldModelBox {
 /// Model space is the centred `0..16` model box vanilla's
 /// `ItemRenderer.renderStatic` draws after its `translate(-0.5, -0.5, -0.5)`,
 /// so the transform chain stays the only thing that poses the hand.
-fn write_hand_model_geometry(
-    writer: &mut GeometryWriter<'_>,
+struct HandModelGeometry<'a> {
     kind: ViewmodelGeometryKind,
     arm_model: ArmModel,
     left_arm: bool,
-    vm: &FirstPersonViewmodel,
-    model: Option<&HeldItemModel>,
-    face_uvs: Option<&HeldFaceUvs>,
-    shade: &FaceShade,
+    vm: &'a FirstPersonViewmodel,
+    model: Option<&'a HeldItemModel>,
+    face_uvs: Option<&'a HeldFaceUvs>,
+    shade: &'a FaceShade,
+}
+
+fn write_hand_model_geometry(
+    writer: &mut GeometryWriter<'_>,
+    params: &HandModelGeometry<'_>,
 ) -> bool {
+    let kind = params.kind;
+    let arm_model = params.arm_model;
+    let left_arm = params.left_arm;
+    let vm = params.vm;
+    let model = params.model;
+    let face_uvs = params.face_uvs;
+    let shade = params.shade;
     let model_box = model
         .map(|model| model.model_box)
         .unwrap_or_else(|| held_model_fallback_box(kind));
@@ -2387,13 +2398,15 @@ fn build_hand_geometry(
     };
     if !write_hand_model_geometry(
         &mut writer,
-        kind,
-        arm_model,
-        left_arm,
-        vm,
-        model,
-        face_uvs,
-        &shade,
+        &HandModelGeometry {
+            kind,
+            arm_model,
+            left_arm,
+            vm,
+            model,
+            face_uvs,
+            shade: &shade,
+        },
     ) {
         return None;
     }

@@ -23641,7 +23641,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod bogged_shear_interact_tests {
     use super::*;
     use crate::animal_interaction_tests::{drop_eids, held_client, test_mob};

@@ -376,10 +376,7 @@ pub fn recipe_matches(state: &ProcessorState, recipe: &RecipeSpec) -> bool {
             return false;
         }
     }
-    if recipe.requires_power && !state.powered {
-        return false;
-    }
-    true
+    !(recipe.requires_power && !state.powered)
 }
 
 /// Find the first recipe (declaration order) that fully matches.

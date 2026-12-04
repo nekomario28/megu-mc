@@ -1224,9 +1224,9 @@ mod tests {
         assert!(tall.quad_count() >= 6);
         assert_eq!(tall.quads[4].uv[0][0], first[0]);
         assert_eq!(tall.quads[5].uv[0][0], second[0]);
-        for sheet in 0..mesh.quad_count() {
-            assert_eq!(mesh.quads[sheet].uv[0][1], 0.3125);
-            assert!(mesh.quads[sheet].uv[2][1] < mesh.quads[sheet].uv[0][1]);
+        for quad in mesh.quads.iter().take(mesh.quad_count()) {
+            assert_eq!(quad.uv[0][1], 0.3125);
+            assert!(quad.uv[2][1] < quad.uv[0][1]);
         }
     }
 

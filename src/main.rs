@@ -39510,6 +39510,7 @@ mod thunder_hit_live_tests {
 
     /// The single mob `thunder_hit_apply` added after the strike: conversions
     /// replace the struck mob in place, so the newborn is the only unseen eid.
+    #[cfg(megu_vanilla_data)]
     fn added_mob(before: &HashSet<i32>) -> Arc<Mob> {
         let added: Vec<Arc<Mob>> = mobs()
             .lock()

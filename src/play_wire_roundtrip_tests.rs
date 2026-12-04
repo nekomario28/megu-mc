@@ -433,7 +433,7 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
                 ack.mark_pending((cx, cz));
             }
         }
-        let picked = ack.select_batch((0, 0), 0, |c| Some(c));
+        let picked = ack.select_batch((0, 0), 0, Some);
         assert_eq!(picked.len(), 9);
         assert!(ack.in_flight());
         assert!(ack.awaiting());

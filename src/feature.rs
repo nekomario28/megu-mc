@@ -12923,7 +12923,7 @@ pub(crate) fn feat_prof_record(name: &str, ns: u128) {
     e.1 += 1;
 }
 /// Test-only access to the feature-profile counters the diagnostic probes fill.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 pub(crate) mod feature_test_support {
     use super::FEAT_PROF;
 
