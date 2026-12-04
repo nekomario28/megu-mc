@@ -18391,7 +18391,16 @@ fn live_entity_on_fire(live: &LiveSession, eid: i32) -> bool {
 /// to `15` while `isOnFire()`, which is why a burning mob stays fully lit
 /// inside unlit terrain.
 fn entity_packed_light(live: &LiveSession, eid: i32, feet: [f32; 3], on_fire: bool) -> (u8, u8) {
-    let eye = feet[1] + live.world.entity_eye_height(eid).unwrap_or(1.62);
+    // `Entity.getLightProbePosition` is `getEyePosition`; for the local
+    // player `WorldState::entity_eye_height` has no row (the render
+    // mirror is session-side), so the session's pose-dependent eye
+    // height owns the probe — sneaking samples at 1.27, not 1.62.
+    let eye_height = if Some(eid) == live.world.local_player_entity_id {
+        live.local_eye_height()
+    } else {
+        live.world.entity_eye_height(eid).unwrap_or(1.62)
+    };
+    let eye = feet[1] + eye_height;
     let (block, sky) = sample_live_entity_light(live, feet[0], eye, feet[2]);
     (if on_fire { 15 } else { block }, sky)
 }
@@ -18509,6 +18518,19 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
         pose.player_parts_mask = options.skin_parts;
         pose.main_hand_left = options.main_hand == 0;
     }
+    // `PlayerModel.createMesh` (`fwp` 268-380) builds the six
+    // second-layer boxes for every player unconditionally —
+    // `PlayerRenderer.setModelProperties` (`gpo` 79-100) hides each one
+    // per `PlayerModelPart`, which `player_parts_mask` already carries.
+    // `EntityRigSpec::is_player` owns the fact: remote rows resolve
+    // through `entity_rigs`, and the local mirror is a player by
+    // construction (`local_player_render_entry` classifies
+    // `PLAYER_ENTITY_TYPE_ID`). Non-player rigs keep the flag off —
+    // their inflated shell is the stylized overlay, not a vanilla layer.
+    pose.base.enable_skin_3d_layers = match live.entity_rig(eid) {
+        Some(spec) => spec.is_player,
+        None => Some(eid) == live.world.local_player_entity_id,
+    };
     // `LivingEntity.fallFlyTicks` / `Entity.getSwimAmount` are client-ticked
     // reconstruction in the session's 20 Hz accumulator.
     pose.base.fall_fly_ticks = live.entity_fall_fly_ticks(eid);
@@ -22964,6 +22986,47 @@ mod tests {
             !entity_rig_pose(&live, wide_eid, wide_tracked)
                 .base
                 .slim_arms
+        );
+    }
+
+    /// `PlayerModel.createMesh` (`fwp` 268-380) builds the six
+    /// second-layer boxes for every player unconditionally —
+    /// `PlayerRenderer.setModelProperties` (`gpo` 79-100) hides each one
+    /// per `PlayerModelPart` — so the staged pose must carry
+    /// `enable_skin_3d_layers` for player rigs (remote rows resolve
+    /// through `entity_rigs`; the local mirror is a player by
+    /// construction). Non-player rigs keep it off: their inflated shell
+    /// is the stylized overlay, not a vanilla layer.
+    #[test]
+    fn rig_pose_enables_skin_3d_layers_for_players_only() {
+        let mut live = LiveSession::offline_with_null_audio();
+        window_test_add_entity(&mut live, 41, 128, [0.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, 42, 114, [8.0, 64.0, 0.0]); // zombie
+        let player_tracked = live.world.entities.get(&41);
+        let mob_tracked = live.world.entities.get(&42);
+        assert!(
+            entity_rig_pose(&live, 41, player_tracked)
+                .base
+                .enable_skin_3d_layers,
+            "remote player rigs emit the PlayerModel second layer"
+        );
+        assert!(
+            !entity_rig_pose(&live, 42, mob_tracked)
+                .base
+                .enable_skin_3d_layers,
+            "non-player rigs keep the stylized overlay gated off"
+        );
+        // The local mirror has no `entity_rigs` row — the session's
+        // player id is the `is_player` owner there.
+        live.world.local_player_entity_id = Some(43);
+        assert!(
+            entity_rig_pose(&live, 43, None).base.enable_skin_3d_layers,
+            "the local player mirror emits the PlayerModel second layer"
+        );
+        live.world.local_player_entity_id = None;
+        assert!(
+            !entity_rig_pose(&live, 43, None).base.enable_skin_3d_layers,
+            "an untracked non-local id stays off"
         );
     }
 

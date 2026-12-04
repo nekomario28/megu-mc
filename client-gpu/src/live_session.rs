@@ -3365,7 +3365,21 @@ pub struct LiveSession {
     /// once per targeted block and shared by `Arc` with the render pass.
     crack_decals: CrackDecalCache,
     item_use: ItemUseState,
-    swing_progress: f32,
+    /// `LivingEntity.swinging` (`aJ`): a swing stays in flight until
+    /// `swing_time` reaches `getCurrentSwingDuration` (`C()`).
+    swinging: bool,
+    /// `LivingEntity.swingTime` (`aL`): `swing()` installs `-1` and each
+    /// entity tick advances it toward the duration before wrapping to
+    /// `0`; `updateSwingTime` (`eR`) divides it into `attack_anim`.
+    swing_time: i32,
+    /// `LivingEntity.attackAnim` (`aS`): the `swing_time / duration`
+    /// sawtooth — it never stores `1.0`; the negative-delta wrap in
+    /// [`Self::local_swing_progress`] renders the final `5/6 → 1.0` climb.
+    attack_anim: f32,
+    /// `LivingEntity.oAttackAnim` (`aR`): `baseTick`'s copy of the
+    /// previous tick's `attackAnim`; `getAttackAnim(partial)` lerps
+    /// `o_attack_anim → attack_anim` across the tick.
+    o_attack_anim: f32,
     attack_cooldown: f32,
     attack_speed: f32,
     hurt_flash_alpha: f32,
@@ -4922,7 +4936,10 @@ impl LiveSession {
             mining: MiningState::default(),
             crack_decals: BTreeMap::new(),
             item_use: ItemUseState::default(),
-            swing_progress: 0.0,
+            swinging: false,
+            swing_time: 0,
+            attack_anim: 0.0,
+            o_attack_anim: 0.0,
             attack_cooldown: 1.0,
             attack_speed: 4.0,
             hurt_flash_alpha: 0.0,
@@ -8718,7 +8735,19 @@ impl LiveSession {
     /// Arm-swing for the hand that actually acted; both the animation clock
     /// and the `swing` packet must carry the same hand.
     pub fn trigger_arm_swing_for(&mut self, hand: i32) {
-        self.swing_progress = 0.0;
+        // `LivingEntity.swing` (`a(bqq,boolean)`): a new swing only starts
+        // once the in-flight one passes half its duration —
+        // `swingTime >= duration / 2` — or while `swingTime < 0`, the
+        // one-tick window between `swing()` and the first
+        // `updateSwingTime`. A mid-swing click keeps the running clock
+        // instead of restarting the pose.
+        if !self.swinging
+            || self.swing_time >= i32::from(megu_client::world::ARM_SWING_TICKS) / 2
+            || self.swing_time < 0
+        {
+            self.swing_time = -1;
+            self.swinging = true;
+        }
         self.attack_cooldown = 0.0;
         self.swing(hand);
     }
@@ -8872,7 +8901,7 @@ impl LiveSession {
                 .iter()
                 .any(|kind| n.contains(kind))
             }),
-            swing_progress: self.swing_progress,
+            swing_progress: self.local_swing_progress(),
             use_ticks: self.item_use_ticks(),
             use_duration_ticks: self.item_use_duration_ticks(),
             using_kind: self.item_use.kind,
@@ -9012,6 +9041,22 @@ impl LiveSession {
 
     pub fn set_sleeping(&mut self, sleeping: bool) {
         self.sleeping = sleeping;
+    }
+
+    /// `Entity.getEyeHeight` for the local player. `WorldState` has no
+    /// tracked row for it — the render mirror is session-side — so
+    /// `entity_eye_height` cannot answer and pose-blind readers fell back
+    /// to the standing `1.62` while sneaking, swimming or crawling. The
+    /// per-tick `eye_height` already resolves `Player.updatePlayerPose`
+    /// (creative flight suppresses crouch; swimming/elytra collapse to
+    /// `0.4`, sneak to `1.27`); vanilla's cascade puts `SLEEPING` ahead
+    /// of every movement pose, so it wins here as well.
+    pub fn local_eye_height(&self) -> f32 {
+        if self.is_sleeping() {
+            PlayerPoseKind::Sleeping.dimensions().eye_height
+        } else {
+            self.eye_height
+        }
     }
 
     /// `player_command` — entity action id (0 start-sneak, 1 stop-sneak,
@@ -10382,15 +10427,42 @@ impl LiveSession {
         self.item_use.active
     }
 
-    /// The viewmodel swing clock as `LivingEntity.getAttackAnim(partial)` —
-    /// `0` at rest, ramping to `1` across the swing and back to `0` once it
-    /// completes (the field idles at `1.0` after the first swing).
-    pub fn local_swing_progress(&self) -> f32 {
-        if self.swing_progress < 1.0 {
-            self.swing_progress
-        } else {
-            0.0
+    /// `LivingEntity.baseTick`'s `oAttackAnim = attackAnim` copy (`aw`
+    /// 260) followed by `aiStep`'s `updateSwingTime` (`eR` 1703-1716),
+    /// stepped once per entity tick on the same 20 Hz clock the motion
+    /// facts use. `getCurrentSwingDuration` (`C()` 1572) resolves to
+    /// `ARM_SWING_TICKS` — the value the remote-entity swing countdown
+    /// already decodes; the spyglass/attribute variants stay unmodelled.
+    fn tick_local_swing(&mut self, ticks: u32) {
+        const DURATION: i32 = megu_client::world::ARM_SWING_TICKS as i32;
+        for _ in 0..ticks {
+            self.o_attack_anim = self.attack_anim;
+            if self.swinging {
+                self.swing_time += 1;
+                if self.swing_time >= DURATION {
+                    self.swing_time = 0;
+                    self.swinging = false;
+                }
+            } else {
+                self.swing_time = 0;
+            }
+            self.attack_anim = self.swing_time as f32 / DURATION as f32;
         }
+    }
+
+    /// `LivingEntity.getAttackAnim(partialTick)` (`B(float)` 2709-2716)
+    /// for the local player: `attack_anim` is the `swing_time / duration`
+    /// sawtooth, so a negative delta wraps through `+1` and the
+    /// `5/6 → 0` tick reset renders as the final climb to `1.0` — the
+    /// ease-back the raw sawtooth alone would snap through. `partial` is
+    /// [`Self::tick_partial`], the fraction through the current 20 Hz
+    /// entity tick the swing advances on.
+    pub fn local_swing_progress(&self) -> f32 {
+        let mut delta = self.attack_anim - self.o_attack_anim;
+        if delta < 0.0 {
+            delta += 1.0;
+        }
+        self.o_attack_anim + delta * self.tick_partial()
     }
 
     /// Vanilla `Entity.noPhysics` for the local player.
@@ -13242,7 +13314,7 @@ impl LiveSession {
             target = base;
         }
         let eye_y = if anchor == 1 {
-            pose.feet[1] + f64::from(self.eye_height)
+            pose.feet[1] + f64::from(self.local_eye_height())
         } else {
             pose.feet[1]
         };
@@ -15167,7 +15239,6 @@ impl LiveSession {
             return;
         }
         let dt = dt_secs.min(0.25);
-        self.swing_progress = (self.swing_progress + dt / 0.3).min(1.0);
         // The local player's render mirror decays hurt/swing state the
         // packet path never delivers — refresh it on the frame clock.
         self.sync_local_player_render();
@@ -15189,6 +15260,7 @@ impl LiveSession {
         if motion_ticks > 0 {
             self.entity_motion_accumulator -= motion_ticks as f32 * 0.05;
             self.tick_entity_motion_facts(motion_ticks as u32);
+            self.tick_local_swing(motion_ticks as u32);
         }
         if effect_ticks > 0 {
             self.status_effect_accumulator -= effect_ticks as f32 * 0.05;
@@ -23915,6 +23987,79 @@ mod tests {
             1,
             "the server-spawned row is the only draw for the shared id"
         );
+    }
+
+    /// `LivingEntity.getAttackAnim(partial)` for the local player: the
+    /// stored `attackAnim` is a `swingTime / duration` sawtooth — it
+    /// never holds `1.0`; the negative-delta wrap renders the
+    /// `5/6 → 0` tick reset as the final climb to `1.0` and the pose is
+    /// back at `0` the tick after. The retired frame-clock ramp reached
+    /// `1.0` in 6 ticks and snapped; vanilla spends a first tick at `0`
+    /// and completes on tick 7 of the swing.
+    #[test]
+    fn local_swing_progress_follows_vanilla_attack_anim_wrap() {
+        let (mut live, _tx) = session();
+        live.trigger_arm_swing_for(LiveSession::MAIN_HAND);
+        // `swing()` installs `swingTime = -1`; each `tick_gameplay_frame`
+        // at dt 0.05 fires exactly one 20 Hz entity tick.
+        for _ in 0..6 {
+            live.tick_gameplay_frame(0.05);
+        }
+        // Ticks 1-6: swingTime 0→5, attackAnim 0→5/6, oAttackAnim trails
+        // one tick behind; at alpha≈0 the render value is oAttackAnim.
+        assert!((live.local_swing_progress() - 4.0 / 6.0).abs() < 1e-6);
+        live.tick_gameplay_frame(0.05);
+        // Tick 7 wraps swingTime 6→0: attackAnim 0 with oAttackAnim 5/6 —
+        // the wrap delta (+1/6) climbs through the tick to exactly 1.0.
+        live.entity_motion_accumulator = 0.0;
+        assert!((live.local_swing_progress() - 5.0 / 6.0).abs() < 1e-6);
+        live.entity_motion_accumulator = 0.03;
+        let mid = live.local_swing_progress();
+        assert!((mid - (5.0 / 6.0 + (1.0 / 6.0) * 0.6)).abs() < 1e-6);
+        live.tick_gameplay_frame(0.05);
+        assert_eq!(live.local_swing_progress(), 0.0);
+    }
+
+    /// `LivingEntity.swing` (`a(bqq,boolean)`): a mid-swing click before
+    /// `swingTime` reaches half the duration is ignored — vanilla keeps
+    /// the in-flight clock rather than restarting the pose.
+    #[test]
+    fn arm_swing_retrigger_waits_for_half_duration() {
+        let (mut live, _tx) = session();
+        live.trigger_arm_swing_for(LiveSession::MAIN_HAND);
+        live.tick_gameplay_frame(0.05); // swingTime 0
+        live.tick_gameplay_frame(0.05); // swingTime 1
+        live.trigger_arm_swing_for(LiveSession::MAIN_HAND);
+        assert!(live.swinging);
+        assert_eq!(live.swing_time, 1, "mid-swing click must not restart");
+        live.tick_gameplay_frame(0.05); // swingTime 2
+        live.tick_gameplay_frame(0.05); // swingTime 3 = duration / 2
+        live.trigger_arm_swing_for(LiveSession::MAIN_HAND);
+        assert_eq!(live.swing_time, -1, "past midpoint the click restarts");
+        assert!(live.swinging);
+    }
+
+    /// `Entity.getEyeHeight` for the local player: the session's
+    /// per-tick `eye_height` resolves `Player.updatePlayerPose`, and
+    /// `SLEEPING` outranks every movement pose in vanilla's cascade —
+    /// the pose-blind `entity_eye_height` fallback (standing 1.62) is
+    /// what the light probe used to sample while sneaking or swimming.
+    #[test]
+    fn local_eye_height_follows_pose_and_sleeping() {
+        let (mut live, _tx) = session();
+        assert_eq!(live.local_eye_height(), 1.62);
+        live.eye_height = 1.27;
+        assert_eq!(live.local_eye_height(), 1.27, "sneak tick value");
+        live.eye_height = 0.4;
+        assert_eq!(live.local_eye_height(), 0.4, "swim/elytra tick value");
+        live.set_sleeping(true);
+        assert_eq!(
+            live.local_eye_height(),
+            PlayerPoseKind::Sleeping.dimensions().eye_height,
+            "sleeping outranks the movement pose"
+        );
+        live.set_sleeping(false);
+        assert_eq!(live.local_eye_height(), 0.4);
     }
 
     #[test]
