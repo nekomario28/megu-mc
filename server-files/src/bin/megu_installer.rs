@@ -6971,7 +6971,11 @@ mod tests {
         let version = mc.join("versions/megu-1.21.1/megu-1.21.1.json");
         let json = std::fs::read_to_string(version).unwrap();
         assert!(json.contains("-Dmegu.clientBin="), "{json}");
-        assert!(json.contains(&staged.display().to_string()), "{json}");
+        // Compare the JSON-encoded form: a Windows path's backslashes are
+        // escaped in valid JSON, so the raw `display()` string can never
+        // appear verbatim in the file even when the paths are identical.
+        let encoded = staged.display().to_string().replace('\\', "\\\\");
+        assert!(json.contains(&encoded), "{json}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
