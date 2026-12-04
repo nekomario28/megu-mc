@@ -547,7 +547,7 @@ pub(crate) struct ChunkPacketCache {
 
 /// Entries retained; each holds one wire form of a full chunk frame — the
 /// plain frame, or only its compressed form once a compressed client asks.
-const CHUNK_PACKET_CACHE_CAP: usize = 2048;
+pub(crate) const CHUNK_PACKET_CACHE_CAP: usize = 2048;
 
 impl ChunkPacketCache {
     pub(crate) fn new() -> Self {

@@ -2353,17 +2353,22 @@ struct Client {
     chunk_warm: Mutex<HashMap<(i32, i32), ChunkWarmEntry>>,
 }
 
-/// One column's warm-pass record: the delivery-pool ticket when a frame
-/// build is queued, and the tick the last cache probe ran (a declined or
-/// failed build is retried after `WARM_RETRY_TICKS`, not every tick).
+/// One column's warm-pass record: the delivery-pool ticket while a frame
+/// build is queued, and the tick the last cache probe ran. `ticket: None`
+/// means no build is in flight and the column re-probes once
+/// `WARM_RETRY_TICKS` have passed — the cadence a declined build, an
+/// `Uncached` resolution, and a verified cache `Hit` all share, so a
+/// `ChunkPacketCache` eviction can never outlive the re-validation that
+/// would notice it.
 struct ChunkWarmEntry {
     attempted: u64,
     ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
 }
 
-/// Ticks between warm-pass retries for a column whose build could not be
-/// queued (pool full) or resolved without caching — 10 ticks = 0.5 s at the
-/// vanilla 20 TPS cadence.
+/// Ticks between warm-pass cache re-validations for a column with no build
+/// in flight — a declined or `Uncached` build retries on this cadence, and a
+/// verified cache `Hit` re-probes on it too so an eviction before first send
+/// is always noticed. 10 ticks = 0.5 s at the vanilla 20 TPS cadence.
 const WARM_RETRY_TICKS: u64 = 10;
 
 // Per-player bed occupancy: the bed position, game ticks slept so far and the
@@ -11337,7 +11342,12 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
 /// sends, done here for chunks still waiting on their light. A build that
 /// resolves `Uncached` stored no frame, so its column re-arms on the retry
 /// cadence: emitters alone never retire a warm entry, or `select_batch`'s
-/// cache-only resolve would pend the chunk forever.
+/// cache-only resolve would pend the chunk forever. A cache `Hit` leaves the
+/// same recheck tombstone: the hit proves the frame is stored *now*, not
+/// that it survives the `ChunkPacketCache` LRU until `select_batch` resolves
+/// it, so every warm column keeps a scheduled re-validation until it leaves
+/// the warm set — an eviction before first send re-arms a build instead of
+/// stranding the chunk pending.
 fn warm_chunk_frames(
     client: &Client,
     dim: DimId,
@@ -11397,12 +11407,12 @@ fn warm_chunk_frames(
     }
     let compression = with_sock(&client.sock, |s| socket_compression(s));
     for (cx, cz) in warm {
-        if !warm_probe_due(warm_state.get(&(cx, cz)), gen.contains_key(&(cx, cz)), tick) {
+        if !warm_probe_due(warm_state.get(&(cx, cz)), tick) {
             continue;
         }
         match chunk_frame_lookup(compression, &mut gen, dim, cx, cz, occluded) {
             ChunkFrameLookup::Hit(_) => {
-                warm_state.remove(&(cx, cz));
+                rearm_warm_recheck(&mut warm_state, (cx, cz), tick);
             }
             ChunkFrameLookup::Miss(plan) => {
                 let gen_ticket = allow_generate
@@ -11430,26 +11440,50 @@ fn warm_chunk_frames(
 }
 
 /// Whether the warm pass owes column `(cx, cz)` a frame-cache probe this
-/// tick. An in-flight build always defers; a declined or uncached one waits
-/// out `WARM_RETRY_TICKS`; emitters already in `gen` with no warm entry mean
-/// the lookup hit — the shared cache holds the frame, resolved. Emitters
-/// alone must NOT retire a column: an `Uncached` build records them without
-/// storing a frame, and skipping the probe would leave the chunk pending in
-/// `select_batch` forever — its resolve only accepts cache hits.
-fn warm_probe_due(entry: Option<&ChunkWarmEntry>, emitters_known: bool, tick: u64) -> bool {
+/// tick. An in-flight build always defers; anything else waits out
+/// `WARM_RETRY_TICKS` since the last probe. A column with NO warm record is
+/// always due: `gen` emitters are recorded on hits and builds and outlive
+/// the cache entry they were read from, so their presence can never prove
+/// the shared cache still holds the frame — "covered" must not stand in for
+/// "resolved". Every warm column therefore keeps either a live ticket or a
+/// scheduled re-validation until it leaves the warm set, which is what makes
+/// a `ChunkPacketCache` eviction before first send re-arm a build instead of
+/// stranding the chunk pending in `select_batch` forever.
+fn warm_probe_due(entry: Option<&ChunkWarmEntry>, tick: u64) -> bool {
     match entry {
         Some(entry) => {
             entry.ticket.is_none() && tick.saturating_sub(entry.attempted) >= WARM_RETRY_TICKS
         }
-        None => !emitters_known,
+        None => true,
     }
 }
 
+/// Re-arm column `c`'s frame probe on the `WARM_RETRY_TICKS` cadence without
+/// a build in flight — the shape a cache `Hit` leaves (the frame verified
+/// cached *now*) and the shape an `Uncached` harvest or a declined pool
+/// request leaves (resolved without caching). `attempted` is the tick the
+/// next re-validation falls due; `ticket: None` is what lets
+/// `warm_probe_due` reopen the probe.
+fn rearm_warm_recheck(
+    warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
+    c: (i32, i32),
+    tick: u64,
+) {
+    warm_state.insert(
+        c,
+        ChunkWarmEntry {
+            attempted: tick,
+            ticket: None,
+        },
+    );
+}
+
 /// Record one resolved warm build. `Cached` needs nothing — the shared cache
-/// already holds the frame the sender's own lookup will hit. `Uncached`
-/// carries emitters but stored no frame: `gen` learns them (neighbour light
-/// reads them) AND the column re-arms on the retry cadence, so the request
-/// loop probes the cache again instead of stranding the chunk pending.
+/// already holds the frame the sender's own lookup will hit, and the column
+/// re-probes on the next pass to re-verify it. `Uncached` carries emitters
+/// but stored no frame: `gen` learns them (neighbour light reads them) AND
+/// the column re-arms on the retry cadence, so the request loop probes the
+/// cache again instead of stranding the chunk pending.
 fn harvest_warm_outcome(
     warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
     gen: &mut GenSources,
@@ -11459,13 +11493,7 @@ fn harvest_warm_outcome(
 ) {
     if let FrameOutcome::Uncached { own_emitters, .. } = outcome {
         gen.insert(c, own_emitters.clone());
-        warm_state.insert(
-            c,
-            ChunkWarmEntry {
-                attempted: tick,
-                ticket: None,
-            },
-        );
+        rearm_warm_recheck(warm_state, c, tick);
     }
 }
 
@@ -11496,12 +11524,8 @@ mod chunk_warm_delivery_tests {
         // Emitters alone must not satisfy the probe gate: inside the retry
         // cadence the column defers, past it the cache is probed again —
         // the arm the old `gen`-skip defeated.
-        assert!(!warm_probe_due(warm_state.get(&c), true, 109));
-        assert!(warm_probe_due(
-            warm_state.get(&c),
-            true,
-            100 + WARM_RETRY_TICKS
-        ));
+        assert!(!warm_probe_due(warm_state.get(&c), 109));
+        assert!(warm_probe_due(warm_state.get(&c), 100 + WARM_RETRY_TICKS));
     }
 
     #[test]
@@ -11511,28 +11535,52 @@ mod chunk_warm_delivery_tests {
         harvest_warm_outcome(&mut warm_state, &mut gen, (1, 2), &FrameOutcome::Cached, 7);
         assert!(warm_state.is_empty() && gen.is_empty());
         // A declined or failed build resolves `None` and is filtered by the
-        // caller before this helper; with no entry and no emitters the next
-        // pass probes fresh.
-        assert!(warm_probe_due(None, false, 8));
+        // caller before this helper; with no entry the next pass probes
+        // fresh — the column is owed a verification, never assumed resolved.
+        assert!(warm_probe_due(None, 8));
     }
 
+    /// The eviction-before-first-send guard, at the state-machine level: a
+    /// warm column must ALWAYS have a scheduled re-validation — a live ticket
+    /// or a `WARM_RETRY_TICKS` recheck — unless it has left the warm set.
+    /// `gen` emitters are recorded on hits and builds and outlive the cache
+    /// entry, so they are never consulted: the old gate read
+    /// `emitters_known == true` as "the lookup hit, resolved" and skipped the
+    /// probe forever, which is exactly how a `ChunkPacketCache` eviction
+    /// stranded a gen-covered column in `pendingChunks`.
     #[test]
-    fn warm_probe_due_only_skips_resolved_or_in_flight_columns() {
-        // Emitters recorded and no warm entry: the lookup hit, resolved.
-        assert!(!warm_probe_due(None, true, 0));
-        // No emitters and no entry: a build is owed.
-        assert!(warm_probe_due(None, false, 0));
-        // An entry inside the retry cadence defers whether or not emitters
-        // are recorded.
-        let fresh = ChunkWarmEntry {
-            attempted: 50,
-            ticket: None,
-        };
-        assert!(!warm_probe_due(Some(&fresh), false, 55));
-        assert!(!warm_probe_due(Some(&fresh), true, 55));
-        // Past the cadence the same entry probes again — including the
-        // post-`Uncached` state (`emitters_known == true`).
-        assert!(warm_probe_due(Some(&fresh), true, 50 + WARM_RETRY_TICKS));
+    fn every_warm_state_keeps_a_scheduled_revalidation() {
+        // A verified cache Hit leaves the recheck tombstone: deferred inside
+        // the cadence, due past it — the probe that would notice an
+        // eviction.
+        let mut warm_state = HashMap::new();
+        let c = (3, -9);
+        rearm_warm_recheck(&mut warm_state, c, 100);
+        let entry = warm_state.get(&c).expect("a hit still owes re-validation");
+        assert!(entry.ticket.is_none());
+        assert!(!warm_probe_due(Some(entry), 100 + WARM_RETRY_TICKS - 1));
+        assert!(warm_probe_due(Some(entry), 100 + WARM_RETRY_TICKS));
+
+        // The re-probe misses (the frame was evicted): the Miss arm queues a
+        // build, and a declined pool leaves the same recheck tombstone — the
+        // debt persists until a frame actually lands.
+        warm_state.insert(
+            c,
+            ChunkWarmEntry {
+                attempted: 110,
+                ticket: None,
+            },
+        );
+        assert!(!warm_probe_due(warm_state.get(&c), 119));
+        assert!(warm_probe_due(warm_state.get(&c), 110 + WARM_RETRY_TICKS));
+
+        // No record at all — first sight, post-retain re-entry, or the tick
+        // after a `Cached`/failed harvest — is always due, emitters or not.
+        // Under the old gate `warm_probe_due(None, true, _)` returned false
+        // and the column never probed again.
+        assert!(warm_probe_due(None, 0));
+        assert!(warm_probe_due(None, u64::MAX));
+
         // An in-flight ticket always defers. The job's generation tag is
         // deliberately stale so the worker declines before touching the
         // world — the ticket only has to exist, not produce a frame.
@@ -11556,7 +11604,206 @@ mod chunk_warm_delivery_tests {
             attempted: 0,
             ticket: Some(ticket),
         };
-        assert!(!warm_probe_due(Some(&inflight), false, u64::MAX));
+        assert!(!warm_probe_due(Some(&inflight), u64::MAX));
+    }
+}
+
+/// The eviction guard end to end: a warm `Hit` leaves the recheck tombstone,
+/// a real `ChunkPacketCache` LRU eviction then re-arms a pool build on the
+/// retry cadence, and the rebuilt frame resolves the way `select_batch`'s
+/// cache-only lookup needs it — the column is never left gen-covered but
+/// uncached. Runs the production `warm_chunk_frames` against a client
+/// fixture and the shared cache, not a helper simulation.
+#[cfg(all(test, megu_vanilla_data))]
+mod chunk_warm_eviction_tests {
+    use super::*;
+
+    #[test]
+    fn evicted_unsent_frame_rearms_and_rebuilds_instead_of_stranding() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        crate::test_support::require_vanilla_data();
+        let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gen_guard = crate::worldgen::lock_gen_for_tests();
+        assert!(worldgen::init(0, crate::name_to_state), "overworld");
+        let dim = DimId::Overworld;
+        clear_chunk_caches_for_tests();
+        chunk_packet_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        // The warm halo of the window's only unsent column: `(0, 0)` unsent,
+        // its eight neighbours already delivered.
+        let columns = [
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 0),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ];
+        let target = (0i32, 0i32);
+
+        // Reach the state the warm pass converges to — every halo column's
+        // frame cached under the revision the client's fully-covered `gen`
+        // implies — by driving the same inline build `run_frame_job`
+        // performs, synchronously. Unsettled live light makes `map_chunk_sig`
+        // read neighbour emitters, so revisions move while coverage grows;
+        // looping until a probe pass sees all Hits is the convergence the
+        // async warm loop reaches over several ticks.
+        let mut seed_gen = GenSources::new();
+        for _ in 0..20 {
+            let mut probe = seed_gen.clone();
+            let mut all_hit = true;
+            for &(cx, cz) in &columns {
+                all_hit &= matches!(
+                    chunk_frame_lookup(None, &mut probe, dim, cx, cz, false),
+                    ChunkFrameLookup::Hit(_)
+                );
+            }
+            if all_hit {
+                break;
+            }
+            for &(cx, cz) in &columns {
+                let _ = cached_chunk_frame(None, &mut seed_gen, dim, cx, cz, false);
+            }
+        }
+        {
+            let mut probe = seed_gen.clone();
+            for &(cx, cz) in &columns {
+                assert!(
+                    matches!(
+                        chunk_frame_lookup(None, &mut probe, dim, cx, cz, false),
+                        ChunkFrameLookup::Hit(_)
+                    ),
+                    "warm column ({cx}, {cz}) must be cached at the covered revision"
+                );
+            }
+        }
+
+        let (client, _peer) = crate::effect_tests::client_pair();
+        *client.gen_sources.lock().unwrap_or_else(|e| e.into_inner()) = seed_gen;
+        {
+            let mut sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            for &(cx, cz) in &columns {
+                if (cx, cz) != target {
+                    sent.insert((cx, cz));
+                }
+            }
+        }
+        let window = ChunkWindow::at(0.0, 0.0, 0);
+
+        // Pass one: every warm column Hits — and each Hit must leave a
+        // recheck tombstone, not retire the column. Emitters stay recorded:
+        // the column is gen-covered while its frame is only *currently*
+        // cached, which is exactly what the old gate mistook for resolved.
+        warm_chunk_frames(&client, dim, window, false, true);
+        {
+            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = warm
+                .get(&target)
+                .expect("a verified hit still owes re-validation");
+            assert!(entry.ticket.is_none(), "a hit arms no build");
+        }
+        assert!(
+            client
+                .gen_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&target),
+            "the hit keeps the emitters the eviction will outlive"
+        );
+
+        // Evict for real: fill the shared cache past capacity with
+        // foreign-dimension filler so the LRU drops every warm frame — the
+        // same pressure other clients' builds exert in production.
+        let generation = current_gen_seq();
+        {
+            let mut cache = chunk_packet_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..connection_limits::CHUNK_PACKET_CACHE_CAP + 8 {
+                cache.insert(
+                    generation,
+                    (DimId::End, 10_000 + i as i32, 0, false),
+                    0,
+                    Vec::new(),
+                    vec![0u8; 8],
+                );
+            }
+            // The fillers landed under the live generation — a generation
+            // bump would have cleared the map wholesale instead, which is a
+            // different mechanism than the LRU eviction under test.
+            assert!(
+                cache
+                    .frame(generation, (DimId::End, 10_000, 0, false), 0, None)
+                    .is_some(),
+                "filler frames must share the live generation"
+            );
+        }
+        // The stranded precondition, asserted: `gen` still records the
+        // column's emitters while the shared cache no longer holds the
+        // frame — `select_batch`'s Hit-only resolve would Miss forever
+        // without the re-arm.
+        {
+            let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(gen.contains_key(&target), "the column stays gen-covered");
+            assert!(
+                matches!(
+                    chunk_frame_lookup(None, &mut gen, dim, target.0, target.1, false),
+                    ChunkFrameLookup::Miss(_)
+                ),
+                "the eviction must actually drop the frame"
+            );
+        }
+
+        // Past the recheck cadence the warm pass must notice the eviction:
+        // the probe misses and a rebuild is queued — the arm the old
+        // gen-skip defeated. The neighbours re-arm alongside; only the
+        // target's resolution is asserted.
+        TICK_IDX.fetch_add(WARM_RETRY_TICKS + 1, Ordering::Relaxed);
+        warm_chunk_frames(&client, dim, window, false, true);
+        let ticket = {
+            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            warm.get(&target)
+                .and_then(|e| e.ticket.clone())
+                .expect("an evicted frame re-arms a build on the retry cadence")
+        };
+        let outcome = ticket
+            .wait_timeout(Duration::from_secs(60))
+            .expect("the rebuild resolves")
+            .expect("the rebuild succeeds");
+        assert!(
+            matches!(&*outcome, FrameOutcome::Cached),
+            "a static world rebuilds cacheable"
+        );
+
+        // The next pass harvests the ticket and re-verifies: the frame is
+        // back in the shared cache, so the sender's cache-only resolve hits
+        // — the column is no longer pending forever.
+        warm_chunk_frames(&client, dim, window, false, true);
+        {
+            let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                matches!(
+                    chunk_frame_lookup(None, &mut gen, dim, target.0, target.1, false),
+                    ChunkFrameLookup::Hit(_)
+                ),
+                "the rebuilt frame resolves — the column is not stranded pending"
+            );
+        }
+        {
+            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = warm
+                .get(&target)
+                .expect("the re-verified column keeps its recheck");
+            assert!(entry.ticket.is_none());
+        }
     }
 }
 
