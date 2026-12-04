@@ -429,6 +429,7 @@ cargo check --offline --locked -j 2 --features neoforge-events
 cargo check --offline --locked -j 2 --features create-offload
 python3 tools/cargo_test_contract.py --min-executed 1 --label "create-offload aeronautics bridge" -- cargo test --offline --locked -j 2 --features create-offload -- --test-threads=1 aeronautics_and_dim_bridge_tests
 cargo check --offline --locked -j 2 --features mod-suite
+cargo check --offline --locked -j 2 --features mod-suite,create-offload
 python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite wire" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 wire_mods_
 python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite live bridge" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 live_mod_bridge
 
