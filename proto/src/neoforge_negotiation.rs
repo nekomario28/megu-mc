@@ -3323,7 +3323,9 @@ mod tests {
         // A repeated registry would make the client's `toSynchronize` set
         // shrink twice for one snapshot, hiding a missing payload.
         assert_eq!(
-            FrozenRegistrySyncStartPayload::decode(&[2, 1, b'a', 1, b'a']),
+            FrozenRegistrySyncStartPayload::decode(
+                &[vec![2], utf("minecraft:item"), utf("minecraft:item")].concat()
+            ),
             Err(LoaderCodecError::DuplicateEntry("sync registry"))
         );
         // A truncated name is a forged length, not an empty registry name.
