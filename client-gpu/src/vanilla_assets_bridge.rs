@@ -376,8 +376,9 @@ fn peek_state(peeked: Option<bool>) -> AssetHealthState {
 pub struct VanillaAssetHealth {
     /// Whether a client JAR path was supplied to the loader.
     pub client_jar_supplied: bool,
-    /// `vanilla_graphics_facts_1211.json` — block/entity tint providers,
-    /// dye colours, mob-effect icons, item-use animations, atlas sources.
+    /// The graphics facts artifact (`visual_facts::ARTIFACT`) — block/entity
+    /// tint providers, dye colours, mob-effect icons, item-use animations,
+    /// atlas sources.
     pub graphics_facts: AssetHealthState,
     /// `vanilla_world_facts_1211.json` via `crate::world_facts` — biome
     /// sky/fog colours, mob-variant names, entity default textures,
@@ -475,7 +476,7 @@ impl VanillaAssetHealth {
                 }
             };
         lines.push(facts_line(
-            "graphics facts vanilla_graphics_facts_1211.json",
+            &format!("graphics facts {}", visual_facts::ARTIFACT),
             self.graphics_facts,
             &self.graphics_facts_reason,
             "block/entity tints, dye colours, mob-effect icons, item-use \
