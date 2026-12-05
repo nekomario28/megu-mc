@@ -1011,6 +1011,13 @@ pub fn send_play_resource_pack_pop(
 /// entity's position as it moves instead of a fixed point. `source` is the
 /// `SoundSource` varint (`neutral` = 6, `players` = 7).
 fn broadcast_entity_sound(eid: i32, identifier: &str, source: u32) {
+    broadcast_entity_sound_at(eid, identifier, source, 1.0, 1.0);
+}
+
+/// Same as [`broadcast_entity_sound`] but carrying the vanilla
+/// `playSound(sound, volume, pitch)` arguments — `TurtleLayEggGoal`'s
+/// `0.3 / 0.9+random*0.2` needs them.
+fn broadcast_entity_sound_at(eid: i32, identifier: &str, source: u32, vol: f32, pitch: f32) {
     let Some((_, payload)) = encode_play_sound_entity(
         PlaySound::Custom {
             identifier,
@@ -1018,8 +1025,8 @@ fn broadcast_entity_sound(eid: i32, identifier: &str, source: u32) {
         },
         source,
         eid,
-        1.0,
-        1.0,
+        vol,
+        pitch,
         world_rng::next_u64() as i64,
     ) else {
         return;

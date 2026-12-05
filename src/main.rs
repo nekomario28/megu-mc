@@ -4703,6 +4703,11 @@ fn insert_live_mob_entity(
         return None;
     }
     let mob = new_live_mob(etype, dim, pos, hp, slime_size);
+    // `Turtle.finalizeSpawn` anchors `homePos` at the spawn site — the later
+    // `TurtleLayEggGoal` range test reads it.
+    if etype_is(etype, "turtle") {
+        note_turtle_spawn(mob.eid, (pos.0, pos.1, pos.2));
+    }
     // `command_block_minecart` (entity type 21) carries a live command block:
     // register the record at spawn so the minecart pass can tick it.
     if etype == 21 {
@@ -8974,6 +8979,15 @@ fn commit_live_mob_dimension(
                 continue;
             }
         }
+        let on_ground = mob_has_support_dim(dim, m.etype, pos[0], pos[1], pos[2]);
+        // `IS_PREGNANT`/`hasEgg` lay-goal ticks — `TryLaySpawnOnWaterNearLand`
+        // (`byh`) and `TurtleLayEggGoal` (`cgf$d`) both gate on out-of-water +
+        // on-ground before their substrate scans, which the step fns do.
+        match my_kind {
+            Some("frog") => live_frog_lay_step(m, dim, on_ground, in_water),
+            Some("turtle") => live_turtle_lay_step(m, dim, on_ground, in_water),
+            _ => {}
+        }
 
         let goal_ctx = GoalContext {
             position,
@@ -8984,7 +8998,7 @@ fn commit_live_mob_dimension(
             in_water,
             in_lava,
             on_fire: reg.name_of(feet_state) == "minecraft:fire",
-            on_ground: mob_has_support_dim(dim, m.etype, pos[0], pos[1], pos[2]),
+            on_ground,
             recently_hurt: m
                 .hurt_at
                 .lock()
@@ -9099,27 +9113,43 @@ fn commit_live_mob_dimension(
     }
 }
 
-/// `Horse.getBreedOffspring`/`Donkey.getBreedOffspring`: a horse and a donkey
-/// answer a mule, and every other legal pair answers the mother's own type the
-/// way `Animal.getBreedOffspring` does. `None` when the pair cannot breed at
-/// all. Both arguments and the answer are registry names, so the caller
-/// resolves the newborn's id through `entity_spec_by_name` rather than carrying
-/// an entity-type number.
+/// The `EntityType` each concrete `getBreedOffspring` creates, one arm per
+/// vanilla class — `AgeableMob.getBreedOffspring` (`bsl.a`) is abstract, so
+/// the match below *is* the full set of implementations; a class with no arm
+/// cannot produce offspring in vanilla either. `None` when the pair cannot
+/// breed at all. Both arguments and the answer are registry names, so the
+/// caller resolves the newborn's id through `entity_spec_by_name` rather than
+/// carrying an entity-type number.
 fn breed_offspring_kind(mother: &'static str, mate: &'static str) -> Option<&'static str> {
     let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
     if !mobs_can_breed(Some(short(mother)), Some(short(mate))) {
         return None;
     }
-    Some(
-        if matches!(
-            (short(mother), short(mate)),
-            ("horse", "donkey") | ("donkey", "horse")
-        ) {
-            "minecraft:mule"
-        } else {
-            mother
-        },
-    )
+    Some(match short(mother) {
+        // `Parrot.getBreedOffspring` (`ces.b`) and `AbstractVillager`'s
+        // `getBreedOffspring` (which `WanderingTrader` inherits) both answer
+        // `aconst_null`, so `Animal.spawnChildFromBreeding` skips its whole
+        // body — no baby, no love reset, no cooldown.
+        "parrot" | "wandering_trader" => return None,
+        // `Horse.getBreedOffspring`/`Donkey.getBreedOffspring` (`chk.a`):
+        // the cross pair creates `EntityType.MULE`.
+        "horse" if short(mate) == "donkey" => "minecraft:mule",
+        "donkey" if short(mate) == "horse" => "minecraft:mule",
+        // `TraderLlama` inherits `Llama.getBreedOffspring` (`chl.b`), which
+        // creates a plain `EntityType.LLAMA` — the trader subclass does not
+        // survive breeding.
+        "trader_llama" => "minecraft:llama",
+        // `X.getBreedOffspring` is `EntityType.X.create` for every remaining
+        // breedable class — the offspring is its own type. (frog, sniffer and
+        // turtle reach this in bytecode too; their `spawnChildFromBreeding`/
+        // `TurtleBreedGoal.breed` overrides consume the child in
+        // `live_mob_breed`, so the kind only decides spec resolution there.)
+        "armadillo" | "axolotl" | "bee" | "camel" | "cat" | "chicken" | "cow" | "donkey"
+        | "fox" | "frog" | "goat" | "hoglin" | "horse" | "llama" | "mooshroom" | "ocelot"
+        | "panda" | "pig" | "polar_bear" | "rabbit" | "sheep" | "skeleton_horse" | "sniffer"
+        | "strider" | "turtle" | "villager" | "wolf" | "zombie_horse" => mother,
+        _ => return None,
+    })
 }
 
 /// `Animal.canMateWith` for every pair this engine breeds: `Horse.canMateWith`
@@ -9473,14 +9503,83 @@ mod finalize_spawn_and_breeding_tests {
             breed_offspring_kind("minecraft:sheep", "minecraft:sheep"),
             Some("minecraft:sheep")
         );
-        assert_eq!(breed_offspring_kind("minecraft:mule", "minecraft:horse"), None);
-        assert_eq!(breed_offspring_kind("minecraft:mule", "minecraft:mule"), None);
+        assert_eq!(
+            breed_offspring_kind("minecraft:mule", "minecraft:horse"),
+            None
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:mule", "minecraft:mule"),
+            None
+        );
         assert_eq!(
             breed_offspring_kind("minecraft:sheep", "minecraft:wolf"),
             None
         );
         // ...and the name the helper answers really is a registered type.
         assert!(entity_spec_by_name("minecraft:mule").is_some());
+    }
+
+    /// `AgeableMob.getBreedOffspring` is abstract — the concrete classes are
+    /// exactly the set `breed_offspring_kind` enumerates, so every one of
+    /// them answers its own type (or the trader's `EntityType.LLAMA`).
+    #[test]
+    fn every_breedable_class_answers_its_own_offspring_type() {
+        for mother in [
+            "minecraft:armadillo",
+            "minecraft:axolotl",
+            "minecraft:bee",
+            "minecraft:camel",
+            "minecraft:cat",
+            "minecraft:chicken",
+            "minecraft:cow",
+            "minecraft:donkey",
+            "minecraft:fox",
+            "minecraft:frog",
+            "minecraft:goat",
+            "minecraft:hoglin",
+            "minecraft:horse",
+            "minecraft:llama",
+            "minecraft:mooshroom",
+            "minecraft:ocelot",
+            "minecraft:panda",
+            "minecraft:pig",
+            "minecraft:polar_bear",
+            "minecraft:rabbit",
+            "minecraft:sheep",
+            "minecraft:skeleton_horse",
+            "minecraft:sniffer",
+            "minecraft:strider",
+            "minecraft:turtle",
+            "minecraft:villager",
+            "minecraft:wolf",
+            "minecraft:zombie_horse",
+        ] {
+            assert_eq!(
+                breed_offspring_kind(mother, mother),
+                Some(mother),
+                "{mother} answers its own type"
+            );
+        }
+        // `Parrot`/`AbstractVillager.getBreedOffspring` answer `aconst_null`
+        // — `spawnChildFromBreeding` skips its whole body for them.
+        assert_eq!(
+            breed_offspring_kind("minecraft:parrot", "minecraft:parrot"),
+            None
+        );
+        assert_eq!(
+            breed_offspring_kind("minecraft:wandering_trader", "minecraft:wandering_trader"),
+            None
+        );
+        // `TraderLlama` inherits `Llama.getBreedOffspring`'s `LLAMA` create.
+        assert_eq!(
+            breed_offspring_kind("minecraft:trader_llama", "minecraft:trader_llama"),
+            Some("minecraft:llama")
+        );
+        // A concrete type outside the breedable set has no implementation.
+        assert_eq!(
+            breed_offspring_kind("minecraft:zombie", "minecraft:zombie"),
+            None
+        );
     }
 
     /// `Horse.getBreedOffspring`: the coat `nextInt(9)` is 4/9 the mother's,
@@ -9623,10 +9722,15 @@ mod finalize_spawn_and_breeding_tests {
     #[test]
     fn a_turtle_that_grows_up_drops_one_scute() {
         let pos = (12.5, 64.0, -3.5);
-        let scute = age_boundary_drop(Some("turtle"), pos, true).expect("doMobLoot on drops a scute");
+        let scute =
+            age_boundary_drop(Some("turtle"), pos, true).expect("doMobLoot on drops a scute");
         assert_eq!(scute.item, name_to_item("minecraft:turtle_scute").unwrap());
         assert_eq!(scute.cnt, 1);
-        assert_eq!((scute.x, scute.y, scute.z), pos, "spawnAtLocation offsets nothing");
+        assert_eq!(
+            (scute.x, scute.y, scute.z),
+            pos,
+            "spawnAtLocation offsets nothing"
+        );
         assert!(
             !scute.pickup_delay_elapsed(),
             "a fresh scute carries the default pickup delay"
@@ -9635,6 +9739,66 @@ mod finalize_spawn_and_breeding_tests {
         assert!(age_boundary_drop(Some("axolotl"), pos, true).is_none());
         assert!(age_boundary_drop(None, pos, true).is_none());
     }
+}
+
+/// `Animal.finalizeSpawnChildFromBreeding` (`cfe.a(aqu,cfe,bsl)`): both
+/// parents' love resets, entity event 18 (hearts) fires on both, and
+/// `doMobLoot` gates `1 + nextInt(7)` xp at the newborn's midpoint. The
+/// 6000-tick `setAge` reaches the parents through
+/// [`live_animal_breed_cooldown_tick`] (same-species newborn beside them) or
+/// [`note_bred_parent_cooldown`] (egg layers and the mule cross, whose newborn
+/// the edge detector cannot match to a parent's etype).
+fn finish_live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, x: f64, y: f64, z: f64) {
+    *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    for parent in [mob, mate] {
+        broadcast_seen(parent.eid, move |_| {
+            (0x1f, entity_event_pkt(parent.eid, 18))
+        });
+    }
+    if GR_MOB_LOOT.load(Ordering::Relaxed) != 0 {
+        xp_spawn_dim(dim, x, y, z, (1 + world_rng::next_u64() % 7) as i16);
+    }
+}
+
+/// `AbstractHorse.setOffspringAttributes` (`chi.a(bsl,chi)`) for the
+/// horse×donkey pair: the newborn `EntityType.MULE` gets the clamped
+/// parent-average roll on health, jump and speed. The pending-foal lane in
+/// `live_equine_breed_roll` only matches same-etype pairs, so the cross pair
+/// plants the rolled record directly on the newborn's `EquineState`.
+fn plant_bred_mule_stats(mob: &Mob, mate: &Mob, baby: &Mob) {
+    let rand_unit = f64::from(world_rng::next_below(10_000)) / 10_000.0;
+    let mut states = live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for parent in [mob, mate] {
+        let Some(kind) = equine_kind_of(parent.etype) else {
+            continue;
+        };
+        states.entry(parent.eid).or_insert_with(|| {
+            let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
+            NativeUtilityState::Equine(EquineState::spawned(
+                kind,
+                [roll(), roll(), roll()],
+                [roll(), roll(), roll()],
+                [roll(), roll()],
+            ))
+        });
+    }
+    let (Some(NativeUtilityState::Equine(a)), Some(NativeUtilityState::Equine(b))) =
+        (states.get(&mob.eid), states.get(&mate.eid))
+    else {
+        return;
+    };
+    let stats = breed_equine_stats(a, b, rand_unit);
+    let mut foal = EquineState::new(EquineKind::Mule);
+    foal.max_health = stats.max_health as f32;
+    foal.health = stats.max_health as f32;
+    foal.jump_strength = stats.jump_strength;
+    foal.move_speed = stats.move_speed;
+    foal.age_ticks = MOB_BABY_START_AGE;
+    foal.bred_foal = true;
+    states.insert(baby.eid, NativeUtilityState::Equine(foal));
 }
 
 fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64, f64, f64)) {
@@ -9651,12 +9815,73 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
     let Some(mate_spec) = entity_spec_by_id(mate.etype) else {
         return;
     };
-    let mate_kind = mate_spec.name.strip_prefix("minecraft:").unwrap_or(mate_spec.name);
+    let mate_kind = mate_spec
+        .name
+        .strip_prefix("minecraft:")
+        .unwrap_or(mate_spec.name);
     // A mule never reaches this point: `Mule` inherits `AbstractHorse
     // .canMateWith`, which answers `false`, so the mate search never pairs one.
     let Some(offspring_kind) = breed_offspring_kind(spec.name, mate_spec.name) else {
         return;
     };
+    // `Frog.spawnChildFromBreeding` (`cgy.a(aqu,cfe)`): the finalize runs with
+    // a null child — cooldown, love reset, hearts and xp — then the breeder's
+    // `IS_PREGNANT` memory is set; `TryLaySpawnOnWaterNearLand` (`byh`) turns
+    // it into a `frogspawn` block later, so no newborn lands here.
+    if short == "frog" {
+        live_frog_pregnancies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid);
+        finish_live_mob_breed(mob, mate, dim, x, y, z);
+        note_bred_parent_cooldown(mob, mate);
+        return;
+    }
+    // `Sniffer.spawnChildFromBreeding` (`chv.a`): `spawnAtLocation(new
+    // ItemStack(Items.SNIFFER_EGG))` — a plain ItemEntity at this parent's
+    // feet — plus the `SNIFFER_EGG_PLOP` sound, and the same null-child
+    // finalize. The placed block hatches through `egg_random_tick`.
+    if short == "sniffer" {
+        if let Some(item) = name_to_item("minecraft:sniffer_egg") {
+            spawn_drop_in_dim(
+                Drop {
+                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                    x: a.0,
+                    y: a.1,
+                    z: a.2,
+                    item,
+                    cnt: 1,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                },
+                dim,
+            );
+        }
+        broadcast_entity_sound(
+            mob.eid,
+            "minecraft:block.sniffer_egg.plop",
+            SOUND_SOURCE_NEUTRAL,
+        );
+        finish_live_mob_breed(mob, mate, dim, x, y, z);
+        note_bred_parent_cooldown(mob, mate);
+        return;
+    }
+    // `TurtleBreedGoal.breed` (`cgf$a.g`) bypasses `spawnChildFromBreeding`
+    // entirely: `setHasEgg(true)` on the goal owner, the trigger, the
+    // 6000-tick cooldown, the love reset and the xp — but vanilla's own body
+    // has no `broadcastEntityEvent(18)` on this path, so no hearts.
+    if short == "turtle" {
+        note_turtle_bred(mob.eid);
+        *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        if GR_MOB_LOOT.load(Ordering::Relaxed) != 0 {
+            xp_spawn_dim(dim, x, y, z, (1 + world_rng::next_u64() % 7) as i16);
+        }
+        note_bred_parent_cooldown(mob, mate);
+        return;
+    }
     let Some(offspring) = entity_spec_by_name(offspring_kind) else {
         return;
     };
@@ -9681,67 +9906,179 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
     // `mob_spawn_meta_packet` at track time — so the newborn's first
     // `set_entity_data` already carries the bred colour/variant and no second
     // broadcast is needed.
-    // `Sheep.getBreedOffspring` (`cga.b(aqu,bsl)`): `setColor(getOffspringColor(
-    // this, mate))` — the datapack dye mix, else one parent's colour.
-    if short == "sheep" {
-        let color =
-            sheep_breed_offspring_color(sheep_wool_color(mob.eid), sheep_wool_color(mate.eid));
-        w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(baby.eid, color);
-    }
-    // `MushroomCow.getBreedOffspring` (`cfr.c(aqu,bsl)`): `setVariant(
-    // getOffspringType(mate))` — same-variant parents flip on a 1/1024 roll,
-    // otherwise the baby takes one parent's `DATA_TYPE`.
-    if short == "mooshroom" {
-        let baby_brown = roll_mooshroom_offspring_brown(
-            is_mooshroom_brown(mob.eid),
-            is_mooshroom_brown(mate.eid),
-        );
-        if baby_brown {
-            mooshroom_brown()
+    match short {
+        // `Sheep.getBreedOffspring` (`cga.b(aqu,bsl)`): `setColor(getOffspringColor(
+        // this, mate))` — the datapack dye mix, else one parent's colour.
+        "sheep" => {
+            let color =
+                sheep_breed_offspring_color(sheep_wool_color(mob.eid), sheep_wool_color(mate.eid));
+            w1_wool_colors()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(baby.eid);
+                .insert(baby.eid, color);
         }
+        // `MushroomCow.getBreedOffspring` (`cfr.c(aqu,bsl)`): `setVariant(
+        // getOffspringType(mate))` — same-variant parents flip on a 1/1024
+        // roll, otherwise the baby takes one parent's `DATA_TYPE`.
+        "mooshroom" => {
+            let baby_brown = roll_mooshroom_offspring_brown(
+                is_mooshroom_brown(mob.eid),
+                is_mooshroom_brown(mate.eid),
+            );
+            if baby_brown {
+                mooshroom_brown()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(baby.eid);
+            }
+        }
+        // `Horse.getBreedOffspring` (`chk.a(aqu,bsl)`): `nextInt(9)` picks the
+        // coat (below 4 the mother's, below 8 the mate's, else
+        // `Util.getRandom(Variant.values())`), then an independent
+        // `nextInt(5)` picks the markings (below 2 hers, below 4 his, else
+        // `Util.getRandom(Markings.values())`). The stats roll already lands
+        // through the pending-foal lane.
+        "horse" if mate_kind == "horse" => {
+            set_horse_variant(
+                baby.eid,
+                roll_horse_offspring(horse_variant_for(mob), horse_variant_for(mate)),
+            );
+        }
+        // `Llama.getBreedOffspring` (`chl.b(aqu,bsl)`): `setOffspringAttributes`,
+        // then `setStrength(1 + nextInt(max(strength_a, strength_b)))` with one
+        // more on `nextFloat() < 0.03F`, then `setVariant(first nextBoolean()
+        // parent)`.
+        // `mobs_can_breed` already pinned the mate to the same class, and
+        // `TraderLlama` inherits this method verbatim.
+        "llama" | "trader_llama" => {
+            let (strength, take_self) =
+                roll_llama_offspring(llama_strength_for(mob), llama_strength_for(mate));
+            let variant = if take_self {
+                llama_variant_for(mob)
+            } else {
+                llama_variant_for(mate)
+            };
+            set_llama_genetics(baby.eid, strength, variant);
+        }
+        // `Axolotl.getBreedOffspring` (`cgq.a`): the 1/1200 blue roll or a
+        // `nextBoolean` parent pick, then `setPersistenceRequired()`.
+        "axolotl" => {
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.axolotl_variant = Some(roll_axolotl_offspring(
+                    axolotl_variant_for(mob),
+                    axolotl_variant_for(mate),
+                ));
+            });
+            update_mob_persistence_flags(baby.eid, |flags| {
+                flags.persistence_required = true;
+            });
+        }
+        // `Cat.getBreedOffspring` (`cfh.b`): `nextBoolean` variant pick; when
+        // `this` is tamed the kitten is `tame(owner, true)` with a
+        // `nextBoolean` collar pick.
+        "cat" => {
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.cat_variant = Some(pick_bred_parent_variant(
+                    cat_variant_for(mob),
+                    cat_variant_for(mate),
+                ));
+            });
+            note_bred_pet_fields(mob, mate, &baby);
+        }
+        // `Wolf.getBreedOffspring` (`cgh.b`): same shape as the cat.
+        "wolf" => {
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.wolf_variant = Some(pick_bred_parent_variant(
+                    wolf_variant_for(mob),
+                    wolf_variant_for(mate),
+                ));
+            });
+            note_bred_pet_fields(mob, mate, &baby);
+        }
+        // `Fox.getBreedOffspring` (`cfo.b`): `nextBoolean` `Type` pick.
+        "fox" => {
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.fox_type = Some(pick_bred_parent_variant(
+                    fox_type_for(mob),
+                    fox_type_for(mate),
+                ));
+            });
+        }
+        // `Goat.getBreedOffspring` (`che.b`): `nextBoolean` picks the parent
+        // whose `isScreamingGoat` is tested; `nextDouble() < 0.02` is the
+        // mutation fallback. `defineSynchedData` gives a newborn both horns —
+        // `Goat.finalizeSpawn`'s 10% single-horn roll never runs for one.
+        "goat" => {
+            let screaming = goat_offspring_screaming(
+                if world_rng::next_below(2) == 0 {
+                    goat_is_screaming(mob)
+                } else {
+                    goat_is_screaming(mate)
+                },
+                world_rng::next_f64(),
+            );
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.goat_screaming = screaming;
+                rolls.goat_left_horn = true;
+                rolls.goat_right_horn = true;
+            });
+        }
+        // `Hoglin.getBreedOffspring` (`clh.a`): `EntityType.HOGLIN.create` +
+        // `setPersistenceRequired()` — bred hoglins never despawn.
+        "hoglin" => {
+            update_mob_persistence_flags(baby.eid, |flags| {
+                flags.persistence_required = true;
+            });
+        }
+        // `Panda.getBreedOffspring` (`cft.a`): `puffUp` gene composition plus
+        // two `nextInt(32)` mutations, then `updateAttributes` — a weak
+        // combined gene (5) sets max health to 10.
+        "panda" => {
+            let genes = roll_panda_offspring(panda_genes_for(mob), panda_genes_for(mate));
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.panda_genes = Some(genes);
+            });
+            if panda_gene_resolve(genes.0, genes.1) == 5 {
+                *baby.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+            }
+        }
+        // `Rabbit.getBreedOffspring` (`cfy.b`): `getRandomRabbitType` at the
+        // parent's biome, kept on `nextInt(20) == 0`, else a `nextBoolean`
+        // parent pick.
+        "rabbit" => {
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.rabbit_type = Some(roll_rabbit_offspring(mob, mate));
+            });
+        }
+        // `Villager.getBreedOffspring` (`cmk.b`): `nextDouble() < 0.5` the
+        // biome answer at this parent's spot, `< 0.75` its own type, else the
+        // mate's — baked into the newborn's `VillagerData` and memoized so the
+        // triple below never re-derives it.
+        "villager" => {
+            let roll = world_rng::next_f64();
+            let kind = villager_offspring_kind(
+                villager_kind_at(dim, a.0, a.1, a.2),
+                villager_kind_for(mob),
+                villager_kind_for(mate),
+                roll,
+            );
+            set_bred_offspring_rolls(baby.eid, |rolls| {
+                rolls.villager_kind = Some(kind);
+            });
+        }
+        _ => {}
     }
-    // `Horse.getBreedOffspring` (`chk.a(aqu,bsl)`): `nextInt(9)` picks the coat
-    // (below 4 the mother's, below 8 the mate's, else `Util.getRandom(
-    // Variant.values())`), then an independent `nextInt(5)` picks the markings
-    // (below 2 hers, below 4 his, else `Util.getRandom(Markings.values())`).
-    if short == "horse" && mate_kind == "horse" {
-        set_horse_variant(
-            baby.eid,
-            roll_horse_offspring(horse_variant_for(mob), horse_variant_for(mate)),
-        );
+    // `Horse.getBreedOffspring`/`Donkey.getBreedOffspring` answer
+    // `EntityType.MULE` for the cross pair, and `AbstractHorse
+    // .setOffspringAttributes` gives it the rolled stats — the pending-foal
+    // lane only matches same-etype pairs. The parents' 6000-tick cooldown
+    // likewise never fires off a newborn whose etype matches neither, so both
+    // write through here.
+    if offspring_kind == "minecraft:mule" {
+        plant_bred_mule_stats(mob, mate, &baby);
+        note_bred_parent_cooldown(mob, mate);
     }
-    // `Llama.getBreedOffspring` (`chl.b(aqu,bsl)`): `setOffspringAttributes`,
-    // then `setStrength(1 + nextInt(max(strength_a, strength_b)))` with one
-    // more on `nextFloat() < 0.03F`, then `setVariant(first nextBoolean()
-    // parent)`.
-    if short == "llama" && mate_kind == "llama" {
-        let (strength, take_self) = roll_llama_offspring(
-            llama_strength_for(mob),
-            llama_strength_for(mate),
-        );
-        let variant = if take_self {
-            llama_variant_for(mob)
-        } else {
-            llama_variant_for(mate)
-        };
-        set_llama_genetics(baby.eid, strength, variant);
-    }
-    *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    for parent in [mob, mate] {
-        broadcast_seen(parent.eid, move |_| {
-            (0x1f, entity_event_pkt(parent.eid, 18))
-        });
-    }
-    if GR_MOB_LOOT.load(Ordering::Relaxed) != 0 {
-        xp_spawn_dim(dim, x, y, z, (1 + world_rng::next_u64() % 7) as i16);
-    }
+    finish_live_mob_breed(mob, mate, dim, x, y, z);
 }
 
 // ---------- world ----------

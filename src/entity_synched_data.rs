@@ -72,6 +72,10 @@ struct MobMetaRolls {
     llama_strength: Option<i32>,
     horse_variant: Option<i32>,
     fox_type: Option<i32>,
+    /// `Villager.getBreedOffspring` (`cmk.b`) bakes the rolled kind into
+    /// `new Villager(type)` — the one writer of the kind field that is *not*
+    /// `VillagerType.byBiome` at spawn. `None` keeps the biome answer.
+    villager_kind: Option<i32>,
 }
 
 /// Ceiling on the two spawn-roll memos below. Live mobs are already bounded by
@@ -161,7 +165,11 @@ pub(crate) fn clear_mob_can_pick_up_loot(eid: i32) {
 /// `spawn_roll` is a per-mob finalizeSpawn boolean, and `never`/`self_copy` do
 /// not enter the `Mob` dropped-item path.
 pub(crate) fn entity_can_pick_up_loot_site(name: &str) -> Option<&'static str> {
-    Some(entity_type_fact_row(name)?.get("can_pick_up_loot_site")?.str())
+    Some(
+        entity_type_fact_row(name)?
+            .get("can_pick_up_loot_site")?
+            .str(),
+    )
 }
 
 /// Record the painting-variant registry id for a freshly placed painting.
@@ -194,6 +202,16 @@ fn forget_mob_meta(eid: i32) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     bogged_sheared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    // `IS_PREGNANT`/`hasEgg`/`homePos` leave with the mob — eids are not
+    // reused, so a leftover would just be an unreachable row.
+    live_frog_pregnancies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    live_turtle_nests()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
@@ -577,7 +595,9 @@ fn villager_type_id(name: &str) -> Option<i32> {
 /// `VillagerLevel` discriminants are 1..=5.
 fn villager_meta_triple(mob: &Mob) -> (i32, i32, i32) {
     let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let kind = villager_kind_at(mob.dim, x, y, z);
+    let kind = mob_meta_rolls_for(mob)
+        .villager_kind
+        .unwrap_or_else(|| villager_kind_at(mob.dim, x, y, z));
     let (profession, level) = live_villagers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1245,8 +1265,8 @@ fn difficulty_instance_effective(
     let mut effective = 0.75_f32;
     let day_bonus = (((day_time as f32) - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
     effective += day_bonus;
-    let mut chunk_bonus = ((inhabited_time as f32) / 3_600_000.0).clamp(0.0, 1.0)
-        * if hard { 1.0 } else { 0.75 };
+    let mut chunk_bonus =
+        ((inhabited_time as f32) / 3_600_000.0).clamp(0.0, 1.0) * if hard { 1.0 } else { 0.75 };
     chunk_bonus += (moon_brightness * 0.25).clamp(0.0, day_bonus);
     if difficulty == 1 {
         chunk_bonus *= 0.5;
@@ -1426,6 +1446,204 @@ fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
     let row = rolls.entry(eid).or_default();
     row.llama_strength = Some(strength);
     row.llama_variant = Some(variant);
+}
+
+/// Every `getBreedOffspring` `setVariant`-style write on a bred newborn lands
+/// here before the tracker materializes its first `set_entity_data`. A bred
+/// baby never runs `finalizeSpawn`, so the write itself creates the memo row —
+/// `roll_mob_meta` must not fire for it (`set_horse_variant`/`set_llama_genetics`
+/// above predate this generic seam).
+fn set_bred_offspring_rolls(eid: i32, update: impl FnOnce(&mut MobMetaRolls)) {
+    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    update(rolls.entry(eid).or_default());
+}
+
+/// `Axolotl.getVariant` (`cgq.gk`) — the memo's spawn or breed roll.
+fn axolotl_variant_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob).axolotl_variant.unwrap_or(0)
+}
+
+/// `Cat.getVariant` (`cfh.gv`) — the raw `cat_variant` registry position.
+fn cat_variant_for(mob: &Mob) -> u32 {
+    mob_meta_rolls_for(mob).cat_variant.unwrap_or(0)
+}
+
+/// `Wolf.getVariant` (`cgh.gv`) — the raw `wolf_variant` registry position,
+/// `WolfVariants.DEFAULT` (`pale`) as the define-time fallback.
+fn wolf_variant_for(mob: &Mob) -> u32 {
+    mob_meta_rolls_for(mob)
+        .wolf_variant
+        .or_else(wolf_pale_variant_id)
+        .unwrap_or(0)
+}
+
+/// `Fox.getType` (`cfo.t`) — `Fox.Type.RED` (0) is the define default.
+fn fox_type_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob).fox_type.unwrap_or(0)
+}
+
+/// `Rabbit.getRabbitType` (`cfy.gk`) — `Variant.BROWN` (0) is the define
+/// default.
+fn rabbit_type_for(mob: &Mob) -> i32 {
+    mob_meta_rolls_for(mob).rabbit_type.unwrap_or(0)
+}
+
+/// `(mainGene, hiddenGene)` a panda answers `getMainGene`/`getHiddenGene`
+/// with — `Gene.NORMAL`/`NORMAL` is the define default.
+fn panda_genes_for(mob: &Mob) -> (u8, u8) {
+    mob_meta_rolls_for(mob).panda_genes.unwrap_or((0, 0))
+}
+
+/// `Goat.isScreamingGoat` (`che.gu`) through the spawn/breed roll memo.
+fn goat_is_screaming(mob: &Mob) -> bool {
+    mob_meta_rolls_for(mob).goat_screaming
+}
+
+/// The kind id a villager's `VillagerData.type` carries — what
+/// `Villager.getBreedOffspring` reads on each parent for its 50/25/25 pick.
+fn villager_kind_for(mob: &Mob) -> i32 {
+    villager_meta_triple(mob).0
+}
+
+/// `Axolotl.getBreedOffspring` (`cgq.a(aqu,bsl)`): `shouldUseRareVariant` is
+/// `nextInt(1200) == 0`; `getRareVariant` then draws `nextInt` over the
+/// one-entry `{BLUE}` list — variant 4 (`Axolotl.Variant.BLUE`). Otherwise
+/// `nextBoolean` picks a parent's `getVariant` answer.
+fn axolotl_offspring_variant(self_v: i32, mate_v: i32, rare_roll: u32, pick_self: bool) -> i32 {
+    if rare_roll == 0 {
+        4
+    } else if pick_self {
+        self_v
+    } else {
+        mate_v
+    }
+}
+
+/// One `Axolotl.getBreedOffspring` roll in jar order: the `nextInt(1200)`
+/// rare gate, `getRareVariant`'s `nextInt(1)` only on the rare branch, else
+/// the `nextBoolean` parent pick.
+fn roll_axolotl_offspring(self_v: i32, mate_v: i32) -> i32 {
+    let rare_roll = world_rng::next_below(1200);
+    if rare_roll == 0 {
+        // `Util.getRandom` over `{BLUE}` still consumes the `nextInt` draw.
+        let _ = world_rng::next_below(1);
+        axolotl_offspring_variant(self_v, mate_v, rare_roll, false)
+    } else {
+        let pick_self = world_rng::next_below(2) == 0;
+        axolotl_offspring_variant(self_v, mate_v, rare_roll, pick_self)
+    }
+}
+
+/// `Goat.getBreedOffspring` (`che.b`) after `GoatAi.initMemories` (brain
+/// cooldowns with no live home in Megu): `nextBoolean` picks which parent's
+/// `isScreamingGoat` to test; a screaming parent or `nextDouble() < 0.02`
+/// produces a screaming kid.
+fn goat_offspring_screaming(parent_screaming: bool, mutation: f64) -> bool {
+    parent_screaming || mutation < 0.02
+}
+
+/// `Panda$Gene.resolve` (`cft$a.a(cft$a,cft$a)`): a recessive main gene —
+/// `brown` (4) or `weak` (5) — expresses only when the hidden gene matches;
+/// otherwise the combined gene is `normal` (0).
+fn panda_gene_resolve(main: u8, hidden: u8) -> u8 {
+    match main {
+        4 | 5 if main == hidden => main,
+        4 | 5 => 0,
+        _ => main,
+    }
+}
+
+/// `Panda.puffUp`/`inherit` (`cft.a(cft,cft)`): `nextBoolean` decides which
+/// parent's `pickGene` fills `main` — `pickGene` itself is `nextBoolean`
+/// choosing that parent's main over hidden.
+fn panda_offspring_genes(
+    self_g: (u8, u8),
+    mate_g: (u8, u8),
+    self_main: bool,
+    first_main: bool,
+    second_main: bool,
+) -> (u8, u8) {
+    let pick = |g: (u8, u8), main: bool| if main { g.0 } else { g.1 };
+    if self_main {
+        (pick(self_g, first_main), pick(mate_g, second_main))
+    } else {
+        (pick(mate_g, first_main), pick(self_g, second_main))
+    }
+}
+
+/// One `Panda.getBreedOffspring` roll in jar order: the swap `nextBoolean`,
+/// both `pickGene` draws, then each slot's `nextInt(32) == 0` mutation into a
+/// `Gene.getRandom` (`nextInt(16)` weighted) re-roll.
+fn roll_panda_offspring(self_g: (u8, u8), mate_g: (u8, u8)) -> (u8, u8) {
+    let mut genes = panda_offspring_genes(
+        self_g,
+        mate_g,
+        world_rng::next_below(2) == 0,
+        world_rng::next_below(2) == 0,
+        world_rng::next_below(2) == 0,
+    );
+    if world_rng::next_below(32) == 0 {
+        genes.0 = panda_gene_roll();
+    }
+    if world_rng::next_below(32) == 0 {
+        genes.1 = panda_gene_roll();
+    }
+    genes
+}
+
+/// `Rabbit.getBreedOffspring` (`cfy.b`): the `getRandomRabbitType` biome roll
+/// is drawn unconditionally first; `nextInt(20) == 0` keeps it, else
+/// `nextBoolean` picks a parent's `getRabbitType`.
+fn rabbit_offspring_type(
+    biome_type: i32,
+    keep_roll: u32,
+    pick_mate: bool,
+    self_t: i32,
+    mate_t: i32,
+) -> i32 {
+    if keep_roll == 0 {
+        biome_type
+    } else if pick_mate {
+        mate_t
+    } else {
+        self_t
+    }
+}
+
+/// One `Rabbit.getBreedOffspring` roll in jar order.
+fn roll_rabbit_offspring(mob: &Mob, mate: &Mob) -> i32 {
+    let biome_type = roll_rabbit_type_in(rabbit_biome_class(mob_biome_name(mob).as_deref()));
+    rabbit_offspring_type(
+        biome_type,
+        world_rng::next_below(20),
+        world_rng::next_below(2) == 0,
+        rabbit_type_for(mob),
+        rabbit_type_for(mate),
+    )
+}
+
+/// `Villager.getBreedOffspring` (`cmk.b`): one `nextDouble()` — below 0.5 the
+/// `VillagerType.byBiome` answer at this parent's spot, below 0.75 this
+/// parent's `VillagerData.type`, else the mate's.
+fn villager_offspring_kind(biome_kind: i32, self_kind: i32, mate_kind: i32, roll: f64) -> i32 {
+    if roll < 0.5 {
+        biome_kind
+    } else if roll < 0.75 {
+        self_kind
+    } else {
+        mate_kind
+    }
+}
+
+/// The `nextBoolean` parent pick `Cat.getBreedOffspring` (`cfh.b`),
+/// `Wolf.getBreedOffspring` (`cgh.b`) and `Fox.getBreedOffspring` (`cfo.b`)
+/// share for their variant field.
+fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
+    if world_rng::next_below(2) == 0 {
+        self_v
+    } else {
+        mate_v
+    }
 }
 
 /// `PetBehavior` fields this module reads, copied out while the state lock
@@ -1641,7 +1859,12 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         "bogged" => {
             // `Bogged.DATA_SHEARED` (16, boolean), false at define time.
             if is_bogged_sheared(mob.eid) {
-                push_nondefault(&mut out, META_INDEX_BOGGED_SHEARED, MetaValue::Boolean(true), false);
+                push_nondefault(
+                    &mut out,
+                    META_INDEX_BOGGED_SHEARED,
+                    MetaValue::Boolean(true),
+                    false,
+                );
             }
         }
         "snow_golem" => {
@@ -1973,7 +2196,10 @@ mod tests {
                  `python3 tools/vanilla_world_facts.py --write`"
             )
         });
-        assert_eq!(row.get("id").map(|value| value.str()), Some("minecraft:cow"));
+        assert_eq!(
+            row.get("id").map(|value| value.str()),
+            Some("minecraft:cow")
+        );
         assert_eq!(
             entity_type_fact_row("minecraft:cow").map(|found| found.get("id").map(|v| v.str())),
             Some(Some("minecraft:cow"))
@@ -2590,7 +2816,10 @@ mod tests {
     /// or a constant multiplier.
     #[test]
     fn can_pick_up_loot_special_multiplier_matches_difficulty_instance() {
-        assert_eq!(difficulty_instance_effective(0, 1_440_000, 3_600_000, 1.0), 0.0);
+        assert_eq!(
+            difficulty_instance_effective(0, 1_440_000, 3_600_000, 1.0),
+            0.0
+        );
         // At hard difficulty, 1 440 000 day ticks saturate the day-term to
         // 0.25; with moon and inhabited time zeroed the effective difficulty
         // is exactly 3.0, hence special multiplier 0.5.
@@ -2603,7 +2832,10 @@ mod tests {
         // Easy difficulty halves the chunk contribution. One saturated
         // inhabited-time hour contributes 0.375, not 0.75, before moonlight.
         let easy = difficulty_instance_effective(1, 72_000, 3_600_000, 0.0);
-        assert!((easy - 1.125).abs() < 0.0001, "easy effective difficulty {easy}");
+        assert!(
+            (easy - 1.125).abs() < 0.0001,
+            "easy effective difficulty {easy}"
+        );
     }
 
     /// W5 regression: a zombie-line `spawn_roll` is written per eid by the
@@ -2655,7 +2887,11 @@ mod tests {
         let before = world_rng::saved_state();
         let _ = roll_mob_meta(&mob, None);
         assert!(mob_spawn_pick_up_loot(mob.eid));
-        assert_eq!(world_rng::saved_state(), before, "no second spawn roll is drawn");
+        assert_eq!(
+            world_rng::saved_state(),
+            before,
+            "no second spawn roll is drawn"
+        );
         forget_mob_meta(mob.eid);
         DIFFICULTY.store(old_difficulty, Ordering::Relaxed);
         WORLD_TIME.store(old_time, Ordering::Relaxed);
@@ -2730,5 +2966,51 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&snow.eid);
         forget_mob_meta(snow.eid);
+    }
+    #[test]
+    fn axolotl_breed_rare_roll_and_parent_pick() {
+        // `nextInt(1200) == 0` is the blue gate; anything else keeps a parent.
+        assert_eq!(axolotl_offspring_variant(1, 2, 0, false), 4);
+        assert_eq!(axolotl_offspring_variant(1, 2, 1199, true), 1);
+        assert_eq!(axolotl_offspring_variant(1, 2, 1199, false), 2);
+    }
+
+    #[test]
+    fn goat_breed_screaming_parent_or_mutation() {
+        // `che.b`: screaming parent short-circuits; else `nextDouble() < 0.02`.
+        assert!(goat_offspring_screaming(true, 0.5));
+        assert!(goat_offspring_screaming(false, 0.019));
+        assert!(!goat_offspring_screaming(false, 0.02));
+    }
+
+    #[test]
+    fn panda_breed_genes_swap_pick_and_recessive() {
+        // `cft.a(cft,cft)`: `self_main` writes this parent's pick into `main`.
+        let genes = panda_offspring_genes((1, 2), (3, 4), true, true, false);
+        assert_eq!(genes, (1, 4));
+        let genes = panda_offspring_genes((1, 2), (3, 4), false, false, true);
+        assert_eq!(genes, (4, 1));
+        // `cft$a.a`: recessive main only expresses when hidden matches.
+        assert_eq!(panda_gene_resolve(5, 5), 5);
+        assert_eq!(panda_gene_resolve(5, 0), 0);
+        assert_eq!(panda_gene_resolve(4, 4), 4);
+        assert_eq!(panda_gene_resolve(2, 5), 2);
+    }
+
+    #[test]
+    fn rabbit_breed_biome_kept_one_in_twenty() {
+        // `cfy.b`: `nextInt(20) == 0` keeps the `getRandomRabbitType` answer.
+        assert_eq!(rabbit_offspring_type(4, 0, false, 1, 2), 4);
+        assert_eq!(rabbit_offspring_type(4, 1, true, 1, 2), 2);
+        assert_eq!(rabbit_offspring_type(4, 19, false, 1, 2), 1);
+    }
+
+    #[test]
+    fn villager_breed_kind_fifty_twentyfive_twentyfive() {
+        // `cmk.b`: <0.5 biome, <0.75 self, else mate.
+        assert_eq!(villager_offspring_kind(0, 1, 2, 0.49), 0);
+        assert_eq!(villager_offspring_kind(0, 1, 2, 0.5), 1);
+        assert_eq!(villager_offspring_kind(0, 1, 2, 0.74), 1);
+        assert_eq!(villager_offspring_kind(0, 1, 2, 0.75), 2);
     }
 }

@@ -778,7 +778,10 @@ fn play_c2s_use_entity_interact(
                 // timer) passes the interaction before the item
                 // is consumed. This also makes the client's
                 // INTERACT_AT + INTERACT pair idempotent.
-                if *love == 0 {
+                // `Turtle.canFallInLove` adds `&& !hasEgg()` on top.
+                if *love == 0
+                    && (!etype_is(mob.etype, "turtle") || turtle_can_fall_in_love(mob.eid))
+                {
                     *love = ANIMAL_LOVE_TICKS;
                     consumed = true;
                 }

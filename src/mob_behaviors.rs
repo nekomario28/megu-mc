@@ -5265,6 +5265,241 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
     }
 }
 
+/// `Animal.setAge(6000)` on both parents when the newborn edge detector in
+/// [`live_animal_breed_cooldown_tick`] cannot see the offspring: the egg
+/// layers (`Frog.spawnChildFromBreeding`/`Sniffer.spawnChildFromBreeding`
+/// pass `null`; `TurtleBreedGoal.breed` creates nothing) and the horse×donkey
+/// pair, whose `EntityType.MULE` newborn never matches either parent's etype.
+fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
+    let mut states = live_animal_breed_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for eid in [mob.eid, mate.eid] {
+        states.entry(eid).or_default().cooldown = ANIMAL_BREED_COOLDOWN_TICKS;
+    }
+}
+
+/// `Wolf.getBreedOffspring` (`cgh.b`)/`Cat.getBreedOffspring` (`cfh.b`) tamed
+/// half: when the goal-owner parent is tamed, the newborn is
+/// `tame(getOwner(), true)` — owner copied, a `nextBoolean` collar pick, and
+/// the taming side-effect health. An untamed breeding parent (wild cats can
+/// still enter love) leaves the newborn's `PetBehavior` at its own defaults.
+fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
+    let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+    let pet_of = |eid: i32| -> Option<(Option<[u8; 16]>, u8)> {
+        states.get(&eid).and_then(|state| match &state.behavior {
+            Some(MobBehaviorState::Wolf(p) | MobBehaviorState::Cat(p)) => {
+                Some((p.owner, p.collar_color))
+            }
+            _ => None,
+        })
+    };
+    let (Some((owner, self_collar)), Some((_, mate_collar))) = (pet_of(mob.eid), pet_of(mate.eid))
+    else {
+        return;
+    };
+    let Some(owner) = owner else {
+        return;
+    };
+    let Some(state) = states.get_mut(&baby.eid) else {
+        return;
+    };
+    let Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) = &mut state.behavior else {
+        return;
+    };
+    pet.owner = Some(owner);
+    pet.collar_color = if world_rng::next_below(2) == 0 {
+        self_collar
+    } else {
+        mate_collar
+    };
+    pet.sitting = false;
+    // `setTame(true, applyTamingSideEffects)` — the wolf's tamed max health.
+    pet.hp = pet.max_hp();
+    *baby.hp.lock().unwrap_or_else(|e| e.into_inner()) = pet.max_hp();
+}
+
+/// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
+/// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
+fn live_frog_pregnancies() -> &'static Mutex<HashSet<i32>> {
+    static PREGNANT: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    PREGNANT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `TryLaySpawnOnWaterNearLand` (`byh`): a pregnant frog out of water and on
+/// the ground scans the horizontal neighbours of `blockPosition().below()`
+/// for a water cell whose top face is empty, writes `FROGSPAWN` into the air
+/// cell above it, plays `FROG_LAY_SPAWN` and erases `IS_PREGNANT`. The egg
+/// block then hatches through `egg_random_tick`.
+fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
+    if in_water || !on_ground {
+        return;
+    }
+    if !live_frog_pregnancies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&mob.eid)
+    {
+        return;
+    }
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let (wx, wy, wz) = (bx + dx, by - 1, bz + dz);
+        // `getCollisionShape.getFaceShape(UP).isEmpty()` +
+        // `getFluidState.is(WATER)`: the water state carries both facts — a
+        // waterlogged partial block with an open top has no fluid probe in
+        // the registry, so the check names the state.
+        if reg.name_of(block_at_cached_dim(dim, wx, wy, wz)) != "minecraft:water" {
+            continue;
+        }
+        let (sx, sy, sz) = (wx, wy + 1, wz);
+        if !reg.is_air(block_at_cached_dim(dim, sx, sy, sz)) {
+            continue;
+        }
+        let st = reg.state_of("minecraft:frogspawn", None);
+        set_block_dim(dim, sx, sy, sz, st);
+        note_block_update_dim(dim, sx, sy, sz, st);
+        broadcast_entity_sound(
+            mob.eid,
+            "minecraft:entity.frog.lay_spawn",
+            SOUND_SOURCE_NEUTRAL,
+        );
+        live_frog_pregnancies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mob.eid);
+        return;
+    }
+}
+
+/// `Turtle`'s `hasEgg`/`homePos`/`layEggCounter` trio, one record per eid.
+#[derive(Default)]
+struct TurtleEggState {
+    /// `setHasEgg` (`cgf.x(Z)`), written by `TurtleBreedGoal.breed`.
+    has_egg: bool,
+    /// `setHomePos` — `Turtle.finalizeSpawn` anchors it at the spawn site.
+    home: Option<(i32, i32, i32)>,
+    /// `layEggCounter` (`cgf.cm`): digging ticks at the sand target.
+    dig_ticks: u16,
+}
+
+fn live_turtle_nests() -> &'static Mutex<HashMap<i32, TurtleEggState>> {
+    static NESTS: OnceLock<Mutex<HashMap<i32, TurtleEggState>>> = OnceLock::new();
+    NESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `Turtle.finalizeSpawn`'s `setHomePos(blockPosition())` — recorded when the
+/// entity materializes so the `TurtleLayEggGoal` range test has its anchor.
+fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
+    live_turtle_nests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(eid)
+        .or_default()
+        .home = Some((
+        pos.0.floor() as i32,
+        pos.1.floor() as i32,
+        pos.2.floor() as i32,
+    ));
+}
+
+/// `Turtle.canFallInLove` (`cgf`): `super.canFallInLove() && !hasEgg()` — an
+/// egg-carrying turtle refuses a new love window until it lays.
+fn turtle_can_fall_in_love(eid: i32) -> bool {
+    !live_turtle_nests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|nest| nest.has_egg)
+}
+
+/// `Turtle.setHasEgg` on the `TurtleBreedGoal.breed` goal owner.
+fn note_turtle_bred(eid: i32) {
+    live_turtle_nests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(eid)
+        .or_default()
+        .has_egg = true;
+}
+
+/// `TurtleLayEggGoal.canUse`/`tick` (`cgf$d`): while `hasEgg` holds and the
+/// turtle stands on a `minecraft:sand`-tagged block within 9 blocks of
+/// `homePos`, `layEggCounter` climbs one per tick out of the water;
+/// `adjustedTickDelay(200)` then places `TURTLE_EGG` with `eggs =
+/// 1 + nextInt(4)`, plays `TURTLE_LAY_EGG`, clears `hasEgg` and re-arms
+/// `inLoveTime` at 600. The block hatches through `egg_random_tick`.
+fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    let digging = {
+        let mut nests = live_turtle_nests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(nest) = nests.get_mut(&mob.eid) else {
+            return;
+        };
+        if !nest.has_egg {
+            return;
+        }
+        // `jd.a(Ljw;D)` — `homePos.closerToCenterThan(position, 9.0)`.
+        let near_home = nest.home.is_some_and(|(hx, hy, hz)| {
+            let (dx, dy, dz) = (
+                hx as f64 + 0.5 - x,
+                hy as f64 + 0.5 - y,
+                hz as f64 + 0.5 - z,
+            );
+            dx * dx + dy * dy + dz * dz <= 9.0 * 9.0
+        });
+        // `TurtleEggBlock.onSand` (`dor.b`): `isEmptyBlock(pos.above())` plus a
+        // `BlockTags.SAND` substrate — the egg lands in the feet cell above it.
+        let on_sand = reg.in_tag(block_at_cached_dim(dim, bx, by - 1, bz), "minecraft:sand")
+            && reg.is_air(block_at_cached_dim(dim, bx, by, bz));
+        if !in_water && on_ground && on_sand && near_home {
+            nest.dig_ticks = nest.dig_ticks.saturating_add(1);
+        } else {
+            nest.dig_ticks = 0;
+        }
+        nest.dig_ticks > 200
+    };
+    if !digging {
+        return;
+    }
+    let eggs = 1 + world_rng::next_below(4);
+    let st = reg.with_prop(
+        reg.state_of("minecraft:turtle_egg", None),
+        "eggs",
+        &eggs.to_string(),
+    );
+    set_block_dim(dim, bx, by, bz, st);
+    note_block_update_dim(dim, bx, by, bz, st);
+    // `cgf$d`: `playSound(TURTLE_LAY_EGG, 0.3F, 0.9F + random.nextFloat()*0.2F)`.
+    broadcast_entity_sound_at(
+        mob.eid,
+        "minecraft:entity.turtle.lay_egg",
+        SOUND_SOURCE_NEUTRAL,
+        0.3,
+        0.9 + world_rng::next_f64() as f32 * 0.2,
+    );
+    if let Some(nest) = live_turtle_nests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&mob.eid)
+    {
+        nest.has_egg = false;
+        nest.dig_ticks = 0;
+    }
+    // `cgf.s(600)`: `setInLoveTime(600)` re-arms the love clock after laying.
+    *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 600;
+}
+
 /// Vanilla `Zombie.aiStep` drowning conversion: eyes in water for 600 ticks
 /// (30 s) starts `startUnderWaterConversion`, a 300-tick (15 s) shake window,
 /// then `doUnderWaterConversion` swaps the zombie for a Drowned. Husk shares
