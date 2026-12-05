@@ -20786,6 +20786,58 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
+        if used_item == name_to_item("wind_charge").unwrap_or(-9) {
+            // `WindChargeItem.use`: spawn the charge at eye height and
+            // `shootFromRotation` it along the look vector (speed 1.5,
+            // inaccuracy 1.0), then `entity.wind_charge.throw`.
+            drop(inv);
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(etype) = name_to_etype("wind_charge") {
+                let yr = (yaw as f64).to_radians();
+                let pr = (pitch as f64).to_radians();
+                let eye_y = y + 1.62;
+                let cell = (x.floor() as i32, eye_y.floor() as i32, z.floor() as i32);
+                if let Some(mob) = spawn_item_entity(dim, cell, etype, &used_stack) {
+                    *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, eye_y, z, yaw, pitch);
+                    // `Entity.shoot` inaccuracy: `random.triangle(0,
+                    // 0.0172275)` per axis on the normalized 1.5-speed vector.
+                    let jitter = || {
+                        let unit = |shift: u32| {
+                            ((world_rng::next_u64() >> shift) & 0xffffff) as f64 / 16777216.0
+                        };
+                        (unit(0) + unit(24) - 1.0) * 0.0172275
+                    };
+                    *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = [
+                        -yr.sin() * pr.cos() * 1.5 + jitter(),
+                        -pr.sin() * 1.5 + jitter(),
+                        yr.cos() * pr.cos() * 1.5 + jitter(),
+                    ];
+                }
+            }
+            let snd_pitch =
+                0.4f32 / (0.8f32 + ((world_rng::next_u64() % 1000) as f32 / 1000.0) * 0.4);
+            play_world_sound(
+                dim,
+                "entity.wind_charge.throw",
+                SOUND_SOURCE_NEUTRAL,
+                x,
+                y,
+                z,
+                0.5,
+                snd_pitch,
+            );
+            consume_exact_hand_stack(me, use_slot, used_item);
+            inventory_slot_resync(me, use_slot);
+            return;
+        }
+        if used_item == name_to_item("writable_book").unwrap_or(-9) {
+            // `WritableBookItem.use`: `Player.openItemGui` is a server-side
+            // no-op — the book editor opens on the client's own successful
+            // prediction, so the server only notes the use.
+            ac_v2_note_use_item(me);
+            return;
+        }
         // `PotionItem.finishUsingItem` and `ThrownPotion` both read the whole
         // `PotionContents`: 1.21.1 allows a potion with no base holder (a
         // datapack `custom_effects`-only potion), so the arm must not require

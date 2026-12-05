@@ -18472,15 +18472,15 @@ fn live_end_dragon_fight_controller(
     slot
 }
 
-fn spawn_end_crystal_entity(position: [f64; 3]) -> bool {
+fn spawn_end_crystal_entity(dim: DimId, position: [f64; 3]) -> bool {
     let exists = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-        if mob.dim != DimId::End || mob.etype != 30 {
+        if mob.dim != dim || mob.etype != 30 {
             return false;
         }
         let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         (x - position[0]).powi(2) + (y - position[1]).powi(2) + (z - position[2]).powi(2) < 1.0
     });
-    !exists && insert_live_mob(30, DimId::End, (position[0], position[1], position[2], 0.0, 0.0), 1.0, None)
+    !exists && insert_live_mob(30, dim, (position[0], position[1], position[2], 0.0, 0.0), 1.0, None)
 }
 
 fn apply_end_dragon_fight_events(events: Vec<EndDragonFightEvent>) {
@@ -18496,7 +18496,7 @@ fn apply_end_dragon_fight_events(events: Vec<EndDragonFightEvent>) {
                 }
             }
             EndDragonFightEvent::MaterializeCrystal { position } => {
-                spawn_end_crystal_entity(position);
+                spawn_end_crystal_entity(DimId::End, position);
             }
             EndDragonFightEvent::CloseExitPortal => {
                 // The live exit portal owner already rebuilds the portal on
@@ -19363,6 +19363,133 @@ impl std::ops::Drop for ConnectionCleanupGuard {
         }
         client.close_play_writer();
     }
+}
+
+/// `AxeItem`/`HoeItem`/`ShovelItem`/`HoneycombItem.useOn`: strip, scrape,
+/// wax-off, till, flatten, campfire extinguish and copper waxing all reduce
+/// to the jar-extracted [`megu_core::dye_and_items::tool_block_transform`]
+/// table plus the shared block-write/sound/damage mechanics — no per-pair
+/// literals live here. `WaxSign` is owned earlier by `use_sign_item`, and the
+/// shears/flint rows belong to their own arms, so only the swap and
+/// extinguish results are applied. `place` is the handler's gated write
+/// (mod veto, claim check, adventure predicate, block audit).
+fn try_tool_block_use(
+    me: &Arc<Client>,
+    dim: DimId,
+    pos: BlockPos,
+    held_slot: i16,
+    seq: i64,
+    place: &dyn Fn(BlockPos, u32) -> bool,
+) -> bool {
+    use megu_core::dye_and_items::{tool_block_transform, ToolAction};
+    let menu_slot = held_player_menu_slot(held_slot);
+    let stack = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&menu_slot)
+        .cloned();
+    let Some((item, _, _)) = stack else {
+        return false;
+    };
+    let Some(item_name) = item_to_name(item) else {
+        return false;
+    };
+    let Some(reg) = block_registry::breg() else {
+        return false;
+    };
+    let clicked = block_at_dim(dim, pos.0, pos.1, pos.2);
+    let Some(result) = tool_block_transform(item_name, reg.name_of(clicked)) else {
+        return false;
+    };
+    let sound = match result.action {
+        ToolAction::Strip => "item.axe.strip",
+        ToolAction::ScrapeCopper => "item.axe.scrape",
+        ToolAction::UnwaxCopper => "item.axe.wax_off",
+        ToolAction::Till => "item.hoe.till",
+        ToolAction::Flatten => "item.shovel.flatten",
+        ToolAction::ExtinguishCampfire => "block.fire.extinguish",
+        ToolAction::WaxCopper => "item.honeycomb.wax_on",
+        _ => return false,
+    };
+    // Vanilla's `onlyIfAirAbove` gate (till/flatten): the transform applies
+    // only with air in the cell above the clicked block. A denied transform
+    // still consumes the click, as `useOn` PASS -> `use` PASS does.
+    if result.requires_air_above {
+        let above = block_at_dim(dim, pos.0, pos.1 + 1, pos.2);
+        if !reg.is_air(above) {
+            let _ = send_packet(
+                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                0x05,
+                ack(seq),
+            );
+            return true;
+        }
+    }
+    let new_state = if result.action == ToolAction::ExtinguishCampfire {
+        reg.with_prop(clicked, "lit", "false")
+    } else {
+        let Some(name) = result.result_block else {
+            return false;
+        };
+        let Some(mut st) = name_to_state(name) else {
+            return false;
+        };
+        // Carry the properties both states share: `axis` on stripped
+        // logs/stems/hyphae and `waterlogged` on copper and the path family.
+        if let (Some(old_props), Some(new_props)) =
+            (reg.properties_of(clicked), reg.properties_of(st))
+        {
+            let kept: std::collections::HashSet<&str> =
+                new_props.iter().map(|(key, _)| key.as_str()).collect();
+            for (key, value) in old_props {
+                if kept.contains(key.as_str()) {
+                    st = reg.with_prop(st, &key, &value);
+                }
+            }
+        }
+        st
+    };
+    if !place(pos, new_state) {
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x05,
+            ack(seq),
+        );
+        return true;
+    }
+    if let Some(drop) = result.bonus_drop {
+        drop_live_stack_dim(
+            dim,
+            (
+                pos.0 as f64 + 0.5,
+                pos.1 as f64 + 1.0,
+                pos.2 as f64 + 0.5,
+            ),
+            (name_to_item(drop).unwrap_or(0), 1, Vec::new()),
+        );
+    }
+    play_world_sound(
+        dim,
+        sound,
+        SOUND_SOURCE_BLOCKS,
+        pos.0 as f64 + 0.5,
+        pos.1 as f64 + 0.5,
+        pos.2 as f64 + 0.5,
+        1.0,
+        1.0,
+    );
+    // `hurtAndBreak(1, ...)`: creative takes no durability loss.
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+        damage_inv_slot(me, menu_slot);
+        inventory_slot_resync(me, menu_slot);
+    }
+    let _ = send_packet(
+        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        0x05,
+        ack(seq),
+    );
+    true
 }
 
 fn use_air_item_from_hand(me: &Arc<Client>, hotbar: i16, hand: i64, seq: i64) {
@@ -21018,11 +21145,10 @@ fn play_c2s_world_interaction(
                 true
             };
             let place = |pos: BlockPos, state| place_inner(pos, state, true);
-            // `EndCrystalItem.useOn`: crystals place only on bedrock or
-            // obsidian. In the End they also feed the four-rim respawn
-            // ritual owned by `EndDragonFightController`.
-            if dim == DimId::End
-                && crate::block_registry::breg().is_some_and(|reg| {
+            // `EndCrystalItem.useOn`: crystals place on bedrock or obsidian
+            // in any dimension with air at the cell above — the End-only
+            // respawn-ritual feed stays gated on `DimId::End` below.
+            if crate::block_registry::breg().is_some_and(|reg| {
                     matches!(reg.name_of(clicked), "minecraft:bedrock" | "minecraft:obsidian")
                 })
                 && me.inv.lock().unwrap_or_else(|e| e.into_inner())
@@ -21032,7 +21158,7 @@ fn play_c2s_world_interaction(
                 && crate::block_registry::breg().is_some_and(|reg| reg.is_air(block_at_dim(dim, tx, ty, tz)))
             {
                 let occupied = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-                    if mob.dim != DimId::End || mob.etype != 30 {
+                    if mob.dim != dim || mob.etype != 30 {
                         return false;
                     }
                     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -21040,15 +21166,17 @@ fn play_c2s_world_interaction(
                 });
                 if !occupied {
                     let position = [tx as f64 + 0.5, ty as f64, tz as f64 + 0.5];
-                    if spawn_end_crystal_entity(position) {
-                        let accepted = {
-                            let mut slot = live_end_dragon_fight_controller();
-                            slot.as_mut().is_some_and(|fight| fight.on_end_crystal_placed(tx, ty, tz))
-                        };
-                        if accepted {
-                            let slot = live_end_dragon_fight_controller();
-                            if let Some(fight) = slot.as_ref() {
-                                persist_end_dragon_fight(fight);
+                    if spawn_end_crystal_entity(dim, position) {
+                        if dim == DimId::End {
+                            let accepted = {
+                                let mut slot = live_end_dragon_fight_controller();
+                                slot.as_mut().is_some_and(|fight| fight.on_end_crystal_placed(tx, ty, tz))
+                            };
+                            if accepted {
+                                let slot = live_end_dragon_fight_controller();
+                                if let Some(fight) = slot.as_ref() {
+                                    persist_end_dragon_fight(fight);
+                                }
                             }
                         }
                         consume_one_held_item(&me, held_slot);
@@ -21631,17 +21759,12 @@ fn play_c2s_world_interaction(
                     return PlayPacketControl::Skip;
                 }
             }
-            // hoe: convert dirt-family clicked block to farmland
+            // `AxeItem`/`HoeItem`/`ShovelItem`/`HoneycombItem.useOn`: strip,
+            // scrape, wax-off, till, flatten, extinguish and copper waxing
+            // are the jar-extracted `tool_block_transform` table — the old
+            // numeric-id hoe arm only covered three states.
             if let Some((item, _, _)) = held {
-                let is_hoe = (822..=847).contains(&item) && (item - 822) % 5 == 0;
-                let tillable = matches!(block_at_dim(dim, x, y, z), 9 | 10 | 12513);
-                if is_hoe && tillable && face == 1 {
-                    let fm = name_to_state("farmland").unwrap_or(0);
-                    if !place((x, y, z), fm) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                        return PlayPacketControl::Skip;
-                    }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                if try_tool_block_use(&me, dim, (x, y, z), held_slot, seq, &place) {
                     return PlayPacketControl::Skip;
                 }
                 // wheat seeds on farmland -> wheat age0 + consume seed
@@ -32102,6 +32225,83 @@ mod p5c_live_tests {
                 "1x1 trapdoor crawl eye height"
             );
         }
+    }
+
+    /// `AxeItem`/`HoeItem`/`ShovelItem`/`HoneycombItem.useOn` through the
+    /// production `try_tool_block_use` arm: the jar-extracted
+    /// `tool_block_transform` table decides the pair, shared properties
+    /// (`axis`) survive the swap, and a non-pair falls through untouched.
+    #[test]
+    fn tool_use_on_strip_till_flatten_and_wax_run_the_extracted_table() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let reg = crate::block_registry::breg().unwrap();
+        let (me, _peer) = loopback_client("tooluse", 0x7601);
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        let _clean = LiveCleanup {
+            eid: me.eid,
+            difficulty: DIFFICULTY.load(Ordering::Relaxed),
+        };
+        for (slot, name) in ["iron_axe", "diamond_hoe", "stone_shovel", "honeycomb"]
+            .iter()
+            .enumerate()
+        {
+            let item = name_to_item(name).unwrap();
+            me.inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(held_player_menu_slot(slot as i16), (item, 1, Vec::new()));
+        }
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let mut cells = Cells::new();
+        let dim = DimId::Overworld;
+        let place = |pos: BlockPos, st: u32| {
+            set_block_dim(dim, pos.0, pos.1, pos.2, st);
+            note_block_update_dim(dim, pos.0, pos.1, pos.2, st);
+            true
+        };
+        // Axe: oak_log axis=x -> stripped_oak_log keeps axis=x.
+        let log = reg.with_prop(reg.state_of("minecraft:oak_log", None), "axis", "x");
+        cells.set(500, 90, 500, log);
+        cells.set(500, 91, 500, reg.state_of("minecraft:air", None));
+        assert!(try_tool_block_use(&me, dim, (500, 90, 500), 0, 1, &place));
+        let stripped = block_at_dim(dim, 500, 90, 500);
+        assert_eq!(reg.name_of(stripped), "minecraft:stripped_oak_log");
+        assert_eq!(reg.get_prop(stripped, "axis").as_deref(), Some("x"));
+        // Hoe: grass_block -> farmland with air above.
+        cells.set(501, 90, 500, reg.state_of("minecraft:grass_block", None));
+        cells.set(501, 91, 500, reg.state_of("minecraft:air", None));
+        assert!(try_tool_block_use(&me, dim, (501, 90, 500), 1, 2, &place));
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, 501, 90, 500)),
+            "minecraft:farmland"
+        );
+        // Shovel: grass_block -> dirt_path with air above.
+        cells.set(502, 90, 500, reg.state_of("minecraft:grass_block", None));
+        cells.set(502, 91, 500, reg.state_of("minecraft:air", None));
+        assert!(try_tool_block_use(&me, dim, (502, 90, 500), 2, 3, &place));
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, 502, 90, 500)),
+            "minecraft:dirt_path"
+        );
+        // Honeycomb: copper_block -> waxed_copper_block.
+        cells.set(503, 90, 500, reg.state_of("minecraft:copper_block", None));
+        assert!(try_tool_block_use(&me, dim, (503, 90, 500), 3, 4, &place));
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, 503, 90, 500)),
+            "minecraft:waxed_copper_block"
+        );
+        // Till's `onlyIfAirAbove`: a covered grass block does not transform.
+        cells.set(505, 90, 500, reg.state_of("minecraft:grass_block", None));
+        cells.set(505, 91, 500, reg.state_of("minecraft:stone", None));
+        assert!(try_tool_block_use(&me, dim, (505, 90, 500), 1, 5, &place));
+        assert_eq!(
+            reg.name_of(block_at_dim(dim, 505, 90, 500)),
+            "minecraft:grass_block"
+        );
+        // Non-pair: iron_axe on stone is not a transform and falls through.
+        cells.set(504, 90, 500, reg.state_of("minecraft:stone", None));
+        assert!(!try_tool_block_use(&me, dim, (504, 90, 500), 0, 6, &place));
     }
 }
 
