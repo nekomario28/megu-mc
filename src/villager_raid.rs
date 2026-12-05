@@ -6704,7 +6704,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
         return;
     }
     let (dim, ..) = client_dim_pos(client);
-    if dim != DimId::Overworld {
+    if !worldgen::dimension_spec(dim).is_some_and(|spec| spec.has_raids) {
         return;
     }
     let omen_level = u8::try_from(amplifier + 1)
