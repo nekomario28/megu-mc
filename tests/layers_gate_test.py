@@ -30,6 +30,35 @@ def local_path_deps(manifest):
             if isinstance(spec, dict) and "path" in spec}
 
 
+def local_path_dep_closure(root, manifest):
+    """Repo-relative local path dependencies, including transitive path deps.
+
+    Cargo normalizes `../sibling` path dependencies lexically before following a
+    symlinked package directory. Mounting only the root manifest's direct path
+    dependencies therefore leaves transitive crates such as `client-port`
+    absent when `client-app` is itself a dev-dependency. Close over the path-dep
+    graph so every manifest Cargo may read resolves at the same lexical location
+    inside the fixture as it does in the checkout.
+    """
+    root = Path(root).resolve()
+    mounts = set(local_path_deps(manifest))
+    queue = sorted(mounts)
+    while queue:
+        dep = queue.pop(0)
+        dep_manifest = root / dep / "Cargo.toml"
+        if not dep_manifest.is_file():
+            continue
+        for nested in local_path_deps(dep_manifest):
+            try:
+                relative = (root / dep / nested).resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if relative not in mounts:
+                mounts.add(relative)
+                queue.append(relative)
+    return mounts
+
+
 @contextlib.contextmanager
 def fixture():
     with tempfile.TemporaryDirectory(prefix="spine-layers-") as tmp:
@@ -49,7 +78,7 @@ def fixture():
         # sandbox (their own `../sibling` path deps land on the real checkout
         # through the same symlinks), so a new `path = "..."` dependency can
         # never make the sandbox's `cargo rustc` expansion fail again.
-        mounts = set(local_path_deps(ROOT / "Cargo.toml"))
+        mounts = local_path_dep_closure(ROOT, ROOT / "Cargo.toml")
         # `src/*.rs` may also mount files outside `src/` via `#[path = "../dir/…"]`
         # (e.g. main.rs mounts proto/src/wire.rs); those top-level dirs must
         # resolve too. `#[path]` resolves against the source file's directory.
