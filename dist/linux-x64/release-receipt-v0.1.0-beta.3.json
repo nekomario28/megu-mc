@@ -1,0 +1,162 @@
+{
+  "bundle": {
+    "bytes": 22583281,
+    "manifest": "/home/yuu/mc-spine/dist/linux-x64/release-manifest.json",
+    "manifest_sha256": "27ee8561d5ce57a64d01742c163b2883807c3a9f306ac4d5101bb8116d462fe4",
+    "path": "/home/yuu/mc-spine/dist/linux-x64/megu-v0.1.0-beta.3-linux-x64.tar.gz",
+    "sha256": "215c36b08bbe9136e1c3d8ec786978175bf8c64f1643706800c3c883f1733437",
+    "sha256sums": "/home/yuu/mc-spine/dist/linux-x64/SHA256SUMS",
+    "sha256sums_sha256": "b61c23eda07e3298c1fd643e7b5a07f80b6bbdf3e07265855b2e091cb8ecc453",
+    "smoke": "PASS: extracted megu/megu-client-gpu/megu-installer --help all exit 0",
+    "verify": "PASS: release_bundle.py verify clean - 16 members"
+  },
+  "caveats": [
+    "M2 receipts still contain real block and block-entity mismatches; full worldgen parity is not claimed.",
+    "M3 remains FAIL because equal-work gates detect non-air content differences; measured timing medians are evidence only, not a performance-parity pass.",
+    "dist/ is a local untracked artifact directory and must not be committed or published accidentally."
+  ],
+  "created_at": "2026-12-04T13:27:38+0900",
+  "evidence": {
+    "cf5_pixel": {
+      "path": "/data/cf5-megu-v3/receipt.json",
+      "repeat_parity": true,
+      "vanilla_corpus": "/data/cf5-vanilla-scenes-v2",
+      "verdict": "PASS"
+    },
+    "m2_breadth": {
+      "note": "breadth windows intentionally do not cover every biome/structure; coverage findings are expected, block mismatches are real parity debt",
+      "path": "/data/m2/receipt-v6.json",
+      "totals": {
+        "block_entity_mismatches": 6,
+        "block_mismatches": 3723,
+        "cells": 24772608,
+        "extra_chunks": 0,
+        "extra_seeds": 0,
+        "missing_chunks": 0,
+        "window_mismatches": 0
+      },
+      "verdict": "FAIL"
+    },
+    "m2_targeted": {
+      "note": "targeted block mismatches improved from 84868 to 70413 versus the prior capture",
+      "path": "/data/m2/targeted-receipt-v4.json",
+      "totals": {
+        "block_entity_mismatches": 82,
+        "block_mismatches": 70413,
+        "cells": 60293120,
+        "extra_chunks": 0,
+        "extra_seeds": 0,
+        "missing_chunks": 0,
+        "window_mismatches": 0
+      },
+      "verdict": "FAIL"
+    },
+    "m3_perf": {
+      "findings": [
+        "minecraft:overworld: work.non_air_blocks 823352 is not the measured warm 823353",
+        "minecraft:overworld/pooled: the vanilla baseline disagrees with itself on non-air blocks: cold 823352, warm 823353 (cold is 1 below warm). Worldgen is a pure function of (seed, dimension, window), so two passes over the same window cannot differ: the measured world was mutated after generation (live ticks, weather precipitation, fluid or mob activity) or a pass reused the other's world directory. No ratio is claimed for this work; re-measure the baseline with the recipe `--print-vanilla-runner` prints.",
+        "minecraft:overworld/seed -1: the vanilla baseline disagrees with itself on non-air blocks: cold 270111, warm 270112 (cold is 1 below warm). Worldgen is a pure function of (seed, dimension, window), so two passes over the same window cannot differ: the measured world was mutated after generation (live ticks, weather precipitation, fluid or mob activity) or a pass reused the other's world directory. No ratio is claimed for this work; re-measure the baseline with the recipe `--print-vanilla-runner` prints.",
+        "minecraft:overworld: unequal work on `non_air_blocks`: megu=823179 vanilla=823352 (the vanilla baseline's own cold and warm passes disagree on this dimension, so the baseline - not the port - is the side that is not reproducible; re-measure it before reading this as a port difference)",
+        "minecraft:overworld/cold: unequal work — chunks 27 vs 27, non-air 823179 vs 823352; timings are not comparable (the vanilla baseline's own cold and warm passes disagree on this dimension, so the baseline - not the port - is the side that is not reproducible; re-measure it before reading this as a port difference)",
+        "minecraft:overworld/warm: unequal work — chunks 27 vs 27, non-air 823179 vs 823353; timings are not comparable (the vanilla baseline's own cold and warm passes disagree on this dimension, so the baseline - not the port - is the side that is not reproducible; re-measure it before reading this as a port difference)",
+        "minecraft:the_nether: unequal work on `non_air_blocks`: megu=681929 vanilla=681935",
+        "minecraft:the_nether/cold: unequal work — chunks 27 vs 27, non-air 681929 vs 681935; timings are not comparable",
+        "minecraft:the_nether/warm: unequal work — chunks 27 vs 27, non-air 681929 vs 681935; timings are not comparable",
+        "round 0 minecraft:overworld seed 4242: unequal work — chunks 9 vs 9, non-air 278957 vs 278961; the pair reports no ratio",
+        "round 0 minecraft:overworld seed -1: unequal work — chunks 9 vs 9, non-air 269942 vs 270111; the pair reports no ratio",
+        "round 0 minecraft:the_nether seed 0: unequal work — chunks 9 vs 9, non-air 183983 vs 183989; the pair reports no ratio",
+        "round 1 minecraft:the_nether seed 0: unequal work — chunks 9 vs 9, non-air 183983 vs 183989; the pair reports no ratio",
+        "round 1 minecraft:overworld seed -1: unequal work — chunks 9 vs 9, non-air 269942 vs 270112; the pair reports no ratio",
+        "round 1 minecraft:overworld seed 4242: unequal work — chunks 9 vs 9, non-air 278957 vs 278961; the pair reports no ratio"
+      ],
+      "note": "quiet rerun after the first noisy/contended run; equal-work gate still fails primarily because generated non-air content differs, so performance parity is not claimed",
+      "overall": {
+        "classifications": {
+          "FASTER": 11,
+          "SLOWER": 1
+        },
+        "max": 1.371649730057285,
+        "mean": 0.5764420655747516,
+        "median": 0.6312178779145834,
+        "min": 0.16916735367235666,
+        "n": 12,
+        "noise_floor": 0.04
+      },
+      "path": "/data/m3/interleaved-20261204-quiet/interleaved-summary.json",
+      "per_dimension": {
+        "minecraft:overworld": {
+          "classifications": {
+            "FASTER": 2
+          },
+          "max": 0.5912649067057469,
+          "mean": 0.5692569191204438,
+          "median": 0.5692569191204438,
+          "min": 0.5472489315351408,
+          "n": 2,
+          "noise_floor": 0.04
+        },
+        "minecraft:the_end": {
+          "classifications": {
+            "FASTER": 5,
+            "SLOWER": 1
+          },
+          "max": 1.371649730057285,
+          "mean": 0.809428482366001,
+          "median": 0.7061544654483093,
+          "min": 0.67117084912342,
+          "n": 6,
+          "noise_floor": 0.04
+        },
+        "minecraft:the_nether": {
+          "classifications": {
+            "FASTER": 4
+          },
+          "max": 0.29631377234918166,
+          "mean": 0.23055501361503178,
+          "median": 0.22836946421929438,
+          "min": 0.16916735367235666,
+          "n": 4,
+          "noise_floor": 0.04
+        }
+      },
+      "verdict": "FAIL"
+    }
+  },
+  "local_only": true,
+  "published": false,
+  "schema": "megu-local-release-receipt/1",
+  "source": {
+    "commit": "14f1f3ed2f923b65f28aaf95f6c70beef7876a5a",
+    "commit_message": "Integrate the 1.21.1 parity and portal wave",
+    "repo": "/home/yuu/mc-spine",
+    "target": "linux-x64",
+    "version": "v0.1.0-beta.3"
+  },
+  "verification": {
+    "central_batch": {
+      "log": "/data/tmp/megu-wave10-central-batch-20261204-111433.log",
+      "marker": "=== ALL 7 STEPS PASSED ===",
+      "status": "PASS"
+    },
+    "combined_feature_check": {
+      "features": "mod-suite,create-offload",
+      "log": "/data/tmp/combined-feature-check.log",
+      "status": "PASS"
+    },
+    "plain_release_binary_final_tree": {
+      "path": "/data/targets/megu-release/release/megu",
+      "sha256": "fa98b3f9f2b9866c3c93a4b5f32bae4d1db5f952d2615e772615ab1aee7c8987"
+    },
+    "post_harness_fast_gates": {
+      "log": "/data/tmp/fast-gates-post-harness-fix.log",
+      "passed": 96,
+      "status": "PASS",
+      "total": 96
+    },
+    "release_python_gates": {
+      "log": "/data/tmp/release-python-gates.log",
+      "provenance": "clean",
+      "status": "PASS"
+    }
+  }
+}

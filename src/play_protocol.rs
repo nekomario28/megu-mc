@@ -376,9 +376,11 @@ const META_FIELD_TABLE: &[(u8, u8)] = &[
     (20, META_SERIALIZER_BOOLEAN),
     (21, META_SERIALIZER_BOOLEAN),
     (22, META_SERIALIZER_BOOLEAN),
-    // Panda main/hidden gene bytes are `byte` serializer 0 at 20/21.
+    // Panda main/hidden gene bytes and the `DATA_ID_FLAGS` byte are `byte`
+    // serializer 0 at 20/21/22.
     (20, META_SERIALIZER_BYTE),
     (21, META_SERIALIZER_BYTE),
+    (22, META_SERIALIZER_BYTE),
     // Cat lying/relax, wolf interested, axolotl playing-dead/from-bucket,
     // creeper powered/ignited, shulker? guardian moving, llama chested,
     // zombie-villager converting: boolean serializer 8.
@@ -17061,6 +17063,9 @@ fn vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
         "chest_boat" => VehicleKind::ChestBoat,
         "minecart" => VehicleKind::Minecart,
         "horse" => VehicleKind::Horse,
+        // `SkeletonHorse`/`ZombieHorse.mobInteract` gate the whole arm on
+        // `isTamed()` first (`cho.b`/`chs.b`); `try_mount_vehicle` enforces it.
+        "skeleton_horse" | "zombie_horse" => VehicleKind::Horse,
         "donkey" => VehicleKind::Donkey,
         "mule" => VehicleKind::Mule,
         "pig" => VehicleKind::Pig,
@@ -17086,6 +17091,13 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32) -> bool {
     let Some(kind) = vehicle_kind_of(mob.etype) else {
         return false;
     };
+    // `SkeletonHorse`/`ZombieHorse.mobInteract` (`cho.b`/`chs.b`):
+    // `!isTamed() → InteractionResult.FAIL` before `AbstractHorse`'s mount —
+    // an untamed skeleton or zombie horse refuses the ride outright (regular
+    // horses mount untamed so `RunAroundLikeCrazyGoal` can tame them).
+    if matches!(mob.etype, 92 | 125) && !live_equine_tamed(target) {
+        return false;
+    }
     let at = {
         let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         [p.0, p.1, p.2]
@@ -23533,19 +23545,30 @@ fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot:
     true
 }
 
-/// Push an allay's current main hand to every tracker: the live
+/// Push a mob's current main hand to every tracker: the live
 /// `EntityEquipment` row gets the sample the mob now holds (empty after a
 /// take) and the 0x5b SetEquipment broadcast rebuilds the hand client-side.
-fn sync_allay_equipment(target: i32, stack: Stack) {
+fn sync_mob_main_hand(target: i32, spec_name: &str, stack: Stack) {
     let packet = {
         let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
         let eq = equipment.entry(target).or_insert_with(|| {
-            default_mob_equipment("allay", DIFFICULTY.load(Ordering::Relaxed), 0)
+            default_mob_equipment(spec_name, DIFFICULTY.load(Ordering::Relaxed), 0)
         });
         eq.set(EquipmentSlot::MainHand, stack);
         encode_set_equipment(target, eq)
     };
     broadcast_seen(target, move |_| (0x5b, packet.clone()));
+}
+
+fn sync_allay_equipment(target: i32, stack: Stack) {
+    sync_mob_main_hand(target, "allay", stack);
+}
+
+/// `Panda` `handleEating` completion clears the bamboo the panda was
+/// holding (`cft.gG` → `setItemSlot(MAINHAND, EMPTY)`); the interact arm sets
+/// it when the snack starts.
+fn sync_panda_equipment(target: i32, stack: Stack) {
+    sync_mob_main_hand(target, "panda", stack);
 }
 
 /// `Mob.mobInteract` for the utility mobs: iron golem ingot repair, snow golem

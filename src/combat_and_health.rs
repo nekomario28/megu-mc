@@ -4632,9 +4632,10 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
 }
 
 /// The 1.21.1 mob kinds whose `isSensitiveToWater()` returns `true`: the
-/// enderman, blaze and snow golem classes all answer `iconst_1; ireturn` to
-/// the `LivingEntity` accessor (`fl`) in the pinned jar.
-const WATER_SENSITIVE_ETYPES: [i64; 3] = [8, 33, 96];
+/// enderman, blaze, snow golem and strider classes all answer
+/// `iconst_1; ireturn` to the `LivingEntity` accessor (`fl`) in the pinned
+/// jar (blaze `cjm`, enderman `cjt`, snow golem `cgc`, strider `ckq`).
+const WATER_SENSITIVE_ETYPES: [i64; 4] = [8, 33, 96, 103];
 
 /// The column's sky height for the rain check. A column the generator has
 /// already built is read without waiting (`peek_cols_dim` never blocks); an
@@ -15448,5 +15449,41 @@ mod gp_fix4_item_facts_tests {
             "flying with shift held: {flying}"
         );
         set_flying(false);
+    }
+}
+
+#[cfg(test)]
+mod water_sensitivity_tests {
+    use super::*;
+
+    /// `LivingEntity.isSensitiveToWater` (`fl`) — the pinned 1.21.1 jar answers
+    /// `iconst_1; ireturn` for exactly four mob kinds: `Blaze` (`cjm`),
+    /// `EnderMan` (`cjt`), `SnowGolem` (`cgc`) and `Strider` (`ckq`). The set
+    /// carries entity-type ids because `living_water_sensitivity_tick` filters
+    /// `Mob.etype` on it — every other `fl` body in the jar returns false.
+    #[test]
+    fn water_sensitive_etypes_are_the_four_vanilla_classes() {
+        let by_name = |name: &str| name_to_etype(name).unwrap_or_else(|| panic!("{name} etype"));
+        assert_eq!(
+            WATER_SENSITIVE_ETYPES,
+            [
+                by_name("blaze"),
+                by_name("enderman"),
+                by_name("snow_golem"),
+                by_name("strider")
+            ],
+            "the water-damage set drifts — re-check `fl` in the pinned jar"
+        );
+    }
+
+    /// `ai_enderman_water_hazard_damage` — `isInWaterRainOrBubble` is water OR
+    /// rain (or a bubble-column cell, which reads as water): a dry mob out of
+    /// the rain takes nothing; either wet condition takes the 1.0 `drown` hit.
+    #[test]
+    fn the_water_hazard_amount_is_one_while_wet() {
+        assert_eq!(ai_enderman_water_hazard_damage(false, false), 0.0);
+        assert_eq!(ai_enderman_water_hazard_damage(true, false), 1.0);
+        assert_eq!(ai_enderman_water_hazard_damage(false, true), 1.0);
+        assert_eq!(ai_enderman_water_hazard_damage(true, true), 1.0);
     }
 }

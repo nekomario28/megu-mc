@@ -62,31 +62,49 @@ const MOD_SHEAR_TOOL_TAGS: [&str; 4] = [
 
 /// `true` when `item` is a member of the item tag `tag`, through the datapack
 /// `item` category, the legacy mirror the loader keeps in step with it, the
-/// vanilla smithing-tag fallbacks, or the merged cross-mod index a scanned mod
-/// JAR fills. Each source is asked with its own guard, so no two global locks
-/// are ever held together here.
+/// vanilla smithing-tag fallbacks, the merged cross-mod index a scanned mod
+/// JAR fills, or the pinned vanilla `tags/item` file itself. Each source is
+/// asked with its own guard, so no two global locks are ever held together
+/// here. The pinned file is only consulted when neither loaded store defines
+/// the tag at all — a pack-resolved tag is never widened by it.
 fn item_in_tag(item: i64, tag: &str) -> bool {
     if item <= 0 {
         return false;
     }
     let canonical = canonical_resource_id(tag);
-    let packed = {
+    let (packed, packed_known) = {
         let registry = datapack_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        registry
-            .tags
-            .get("item")
-            .is_some_and(|map| dp_item_tag_match(map, &canonical, item))
+        let map = registry.tags.get("item");
+        (
+            map.is_some_and(|map| dp_item_tag_match(map, &canonical, item)),
+            map.is_some_and(|map| map.contains_key(&canonical)),
+        )
     };
-    let mirrored = {
+    let (mirrored, mirror_known) = {
         let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-        dp_item_tag_match(&legacy, &canonical, item)
+        (
+            dp_item_tag_match(&legacy, &canonical, item),
+            legacy.contains_key(&canonical) || legacy.contains_key(dp_bare_id(&canonical)),
+        )
     };
     packed
         || mirrored
         || vanilla_item_tag_fallback(&canonical, item)
         || live_mod_item_in_tag(item, &canonical)
+        || (!(packed_known || mirror_known) && pinned_item_tag_contains(&canonical, item))
+}
+
+/// The pinned vanilla `data/<ns>/tags/item/<name>.json` file — the same bytes
+/// the enabled vanilla pack would have loaded — for a tag no pack and no
+/// legacy row defines (a boot before `reload_datapacks`, or a headless test).
+/// Vanilla's own `TagManager` likewise always carries the built-in pack.
+fn pinned_item_tag_contains(canonical: &str, item: i64) -> bool {
+    let Some(name) = item_to_name(item) else {
+        return false;
+    };
+    pinned_tag_contains("tags/item", canonical, &dp_norm_id(name))
 }
 
 /// `Sheep.shear`'s and `IShearable`'s tool test: the vanilla shears, or any
@@ -131,6 +149,75 @@ fn milkable_etypes() -> [i64; 3] {
 fn mob_xyz(mob: &Mob) -> (f64, f64, f64) {
     let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     (p.0, p.1, p.2)
+}
+
+/// `Panda.mobInteract`'s food else-branch (`cft.b` offsets 135-235): while
+/// not sitting or lying, `sit()` marks the panda (flags byte 22, bit 0x08),
+/// the eat counter (index 19) starts at 1, the mob's main hand takes one of
+/// the food stack — a previously held item is `spawnAtLocation`ed unless the
+/// player is secondary-using — and `usePlayerItem` consumes one.
+/// `Panda.handleEating` (`live_utility_mob_tick`) finishes the snack. The
+/// `isScared` (thunder) FAIL and `isOnBack` stand-up precedents are states
+/// this live model does not carry.
+fn live_panda_eat_snack(me: &Client, mob: &Mob, held_it: i64, hand_slot: i16) {
+    let flags = {
+        let mut states = live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let panda = match states
+            .entry(mob.eid)
+            .or_insert_with(|| NativeUtilityState::Panda(PandaState::default()))
+        {
+            NativeUtilityState::Panda(panda) => panda,
+            _ => return,
+        };
+        // Server-side FAIL while already sitting (`x()` at `cft.b:146`).
+        if panda.sitting() {
+            return;
+        }
+        panda.flags |= PANDA_FLAG_SITTING;
+        panda.eat_counter = 1;
+        panda.flags
+    };
+    // The main-hand swap (`a(bsy.a)`/`a(bsy.a, cuq)`): a held stack is
+    // `spawnAtLocation`ed first unless the player is sneaking.
+    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let (old, equip_packet) = {
+        let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+        let eq = equipment.entry(mob.eid).or_insert_with(|| {
+            default_mob_equipment("panda", DIFFICULTY.load(Ordering::Relaxed), 0)
+        });
+        let old = eq.get(EquipmentSlot::MainHand).clone();
+        eq.set(EquipmentSlot::MainHand, (held_it, 1, Vec::new()));
+        (old, encode_set_equipment(mob.eid, eq))
+    };
+    broadcast_seen(mob.eid, move |_| (0x5b, equip_packet.clone()));
+    if old.1 > 0 && !sneaking {
+        let (mx, my, mz) = mob_xyz(mob);
+        drop_spawn_scattered(
+            mob.dim,
+            mx,
+            my + 0.5,
+            mz,
+            old.0,
+            old.1,
+            old.2,
+            0,
+            None,
+            None,
+        );
+    }
+    let flags_packet = encode_set_entity_data_checked(
+        mob.eid,
+        &[MetaEntry::new(22, MetaValue::Byte(flags))],
+    );
+    broadcast_seen(mob.eid, move |_| (0x58, flags_packet.clone()));
+    let counter_packet = encode_set_entity_data_checked(
+        mob.eid,
+        &[MetaEntry::new(19, MetaValue::Int(1))],
+    );
+    broadcast_seen(mob.eid, move |_| (0x58, counter_packet.clone()));
+    consume_one_item(me, hand_slot);
 }
 
 /// `Sheep.getColor()`'s wool item: the sheep's dye id selects one of the
@@ -736,81 +823,201 @@ fn play_c2s_use_entity_interact(
             return PlayPacketControl::Skip;
         }
     }
-    if matches!(held_it, 853 | 854 | 1097) && !is_merchant {
-        // Keep the legacy wheat interaction and accept the GP-1 temptation items.
-        // `Animal.mobInteract` reads the age before the love arm, so a baby eats
-        // the item and ages up while only an adult at age 0 enters love; both
-        // consume one item from the hand.
-        let fed = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-            ms.iter()
-                .find(|m| {
-                    m.eid == target
-                        && match m.etype {
-                            19 => matches!(held_it, 853 | 854),
-                            77 => matches!(held_it, 854 | 1097),
-                            22 | 87 => held_it == 854,
-                            _ => false,
-                        }
-                })
-                .cloned()
-        };
-        let mut consumed = false;
-        if let Some(mob) = fed {
-            // `isBaby()` -> `ageUp(getSpeedUpSecondsWhenFeeding(-age), true)`.
-            let mut grew = false;
+    if let Some(mob) = target_mob.as_ref() {
+        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 3 && !is_merchant {
+            // `Ocelot.mobInteract` (`cfs.b`): while the ocelot is untrusted
+            // (`!x()`), a `#minecraft:ocelot_food` stack inside
+            // `distanceToSqr < 9.0` is consumed and `nextInt(3) == 0` earns
+            // trust — entity event 41 then, 40 on the miss. A trusting ocelot
+            // falls through to the `Animal` feed arm exactly like vanilla's
+            // `super.mobInteract` call.
+            if mob.etype == animal_etype("ocelot")
+                && item_in_tag(held_it, "ocelot_food")
+                && !live_ocelot_trusting(target)
             {
-                let mut ages = live_mob_ages().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(age) = ages.get_mut(&mob.eid) {
-                    if *age < 0 {
-                        *age += feeding_age_up_ticks(-*age);
-                        grew = true;
+                let (mx, my, mz) = mob_xyz(mob);
+                let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (dx, dy, dz) = (p.0 - mx, p.1 - my, p.2 - mz);
+                if dx * dx + dy * dy + dz * dz < 9.0 {
+                    consume_one_item(me, hand_slot);
+                    let trusted = world_rng::next_below(3) == 0;
+                    if trusted {
+                        live_ocelot_set_trusting(target);
                     }
+                    let event: i8 = if trusted { 41 } else { 40 };
+                    broadcast_seen(target, move |_| {
+                        (0x1f, entity_event_pkt(target, event))
+                    });
+                    return PlayPacketControl::Skip;
                 }
             }
-            if grew {
-                consumed = true;
-            } else {
-                let mut love = mob.love.lock().unwrap_or_else(|e| e.into_inner());
-                // `AnimalMob.canFallInLove`: an animal already
-                // in love (and vanilla's breed/age cooldowns,
-                // which this live model represents by that same
-                // timer) passes the interaction before the item
-                // is consumed. This also makes the client's
-                // INTERACT_AT + INTERACT pair idempotent.
-                // `Turtle.canFallInLove` adds `&& !hasEgg()` on top.
-                if *love == 0
-                    && (!etype_is(mob.etype, "turtle") || turtle_can_fall_in_love(mob.eid))
-                {
-                    *love = ANIMAL_LOVE_TICKS;
-                    consumed = true;
-                }
-            }
-        }
-        if consumed {
-            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                let k = hand_slot;
-                if let Some((it, c, _kc)) = inv.get(&k).cloned() {
-                    if c > 1 {
-                        inv.insert(k, (it, c - 1, _kc));
-                    } else {
-                        inv.remove(&k);
-                    }
-                }
-                let (it, c, _cc) = inv.get(&k).cloned().unwrap_or((0, 0, Vec::new()));
-                drop(inv);
-                let mut p = vec![0u8];
-                write_varint(&mut p, i64::from(inv_state_next(me)));
-                p.extend_from_slice(&k.to_be_bytes());
-                p.extend_from_slice(&slot_wire(&(it, c, _cc)));
-                let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                    0x15,
-                    p,
+            // `Dolphin.mobInteract` (`cfm.b`): a non-empty `#minecraft:fishes`
+            // stack is consumed for `setGotFish(true)` plus the
+            // `entity.dolphin.eat` sound.
+            if mob.etype == animal_etype("dolphin")
+                && held_it > 0
+                && item_in_tag(held_it, "fishes")
+            {
+                consume_one_item(me, hand_slot);
+                live_dolphin_got_fish(target);
+                broadcast_entity_sound(
+                    target,
+                    "minecraft:entity.dolphin.eat",
+                    SOUND_SOURCE_NEUTRAL,
                 );
+                return PlayPacketControl::Skip;
             }
-            return PlayPacketControl::Skip;
+            // `Armadillo.mobInteract` (`cgn.b`): a brush on an adult is
+            // `brushOffScute` — one `armadillo_scute` spawned at the mob, the
+            // `entity.armadillo.brush` sound, and `hurtAndBreak(16)` on the
+            // brush. A baby refuses (`brushOffScute` answers `isBaby`) and a
+            // scared armadillo PASSes — this model carries no scare timer, so
+            // the fall-through is the `Animal` feed arm below.
+            if mob.etype == animal_etype("armadillo") && held_is(held_it, "brush") {
+                let baby = live_mob_ages()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&target)
+                    .is_some_and(|age| *age < 0);
+                if !baby {
+                    let (mx, my, mz) = mob_xyz(mob);
+                    if let Some(scute) = name_to_item("armadillo_scute") {
+                        drop_spawn_scattered(
+                            mob.dim,
+                            mx,
+                            my + 0.5,
+                            mz,
+                            scute,
+                            1,
+                            Vec::new(),
+                            0,
+                            None,
+                            None,
+                        );
+                    }
+                    broadcast_entity_sound(
+                        target,
+                        "minecraft:entity.armadillo.brush",
+                        SOUND_SOURCE_NEUTRAL,
+                    );
+                    // `ItemStack.hurtAndBreak(16, player, hand)`: sixteen
+                    // durability points through the unbreaking sink —
+                    // `instabuild` (creative) is exempt.
+                    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                        for _ in 0..16 {
+                            if damage_inv_slot(me, hand_slot) {
+                                break;
+                            }
+                        }
+                        inventory_slot_resync(me, hand_slot);
+                    }
+                    return PlayPacketControl::Skip;
+                }
+            }
+            // `Animal.mobInteract` (`cfe.b`) `isFood` arm: the held stack's
+            // membership in the species' `#minecraft:<kind>_food` item tag
+            // gates feeding — the datapack tag files carry the content, never
+            // a transcribed food list. `MushroomCow` keeps `Cow.isFood`
+            // (`cow_food`), a class-inheritance fact from the pinned jar.
+            let kind = entity_spec_by_id(mob.etype).map(|spec| {
+                spec.name.strip_prefix("minecraft:").unwrap_or(spec.name)
+            });
+            // The `AbstractHorse` family feeds through `handleEating`
+            // (`chi.a(Lcmx;Lcuq;)Z`), not `Animal`'s arm: per-item
+            // heal/age-up-seconds/temper constants plus `setInLove` on the
+            // golden foods only. Those values are bytecode constants with no
+            // datapack source yet — the `#[cfg(test)]` `EquineState::feed`
+            // model in `mob_behaviors.rs` carries them — so equines skip this
+            // arm instead of entering love on plain wheat. `SkeletonHorse`/
+            // `ZombieHorse.mobInteract` additionally FAIL while `!isTamed`
+            // (`cho.b`/`chs.b`); the live gate sits in `try_mount_vehicle`.
+            if let Some(kind) = kind {
+                if equine_kind_of(mob.etype).is_none() {
+                    let food_tag = match kind {
+                        "mooshroom" => "cow_food".to_owned(),
+                        other => format!("{other}_food"),
+                    };
+                    if item_in_tag(held_it, &food_tag) {
+                        // `getAge() == 0 && canFallInLove()` enters love;
+                        // `isBaby()` `ageUp`s by
+                        // `getSpeedUpSecondsWhenFeeding(-age)`. `canFallInLove`
+                        // is `inLove <= 0` — an animal already in love passes
+                        // the interaction before the item is consumed, which
+                        // also makes the client's INTERACT_AT + INTERACT pair
+                        // idempotent.
+                        let mut consumed = false;
+                        {
+                            let mut ages = live_mob_ages()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(age) = ages.get_mut(&mob.eid) {
+                                if *age < 0 {
+                                    *age += feeding_age_up_ticks(-*age);
+                                    consumed = true;
+                                }
+                            }
+                        }
+                        if !consumed {
+                            let mut love =
+                                mob.love.lock().unwrap_or_else(|e| e.into_inner());
+                            // `Turtle.canFallInLove` adds `&& !hasEgg()` on top of
+                            // the vanilla `AnimalMob.canFallInLove` zero-love gate.
+                            if *love == 0
+                                && (!etype_is(mob.etype, "turtle")
+                                    || turtle_can_fall_in_love(mob.eid))
+                            {
+                                *love = ANIMAL_LOVE_TICKS;
+                                consumed = true;
+                                // `setInLove` → `broadcastEntityEvent(18)`:
+                                // the heart burst over the fed animal.
+                                broadcast_seen(target, |_| {
+                                    (0x1f, entity_event_pkt(target, 18))
+                                });
+                            }
+                        }
+                        if consumed {
+                            // The species tails `mobInteract` adds on top of
+                            // the `Animal` arm.
+                            match kind {
+                                // `Hoglin.mobInteract` (`clh.b`): a hoglin
+                                // that ate gets `setPersistenceRequired()`
+                                // (`fR`) — fed hoglins never despawn.
+                                "hoglin" => update_mob_persistence_flags(
+                                    target,
+                                    |flags| flags.persistence_required = true,
+                                ),
+                                // `Sniffer.mobInteract` (`chv.b`): on a
+                                // consumed food stack the world plays
+                                // `entity.sniffer.eat` at the mob.
+                                "sniffer" => broadcast_entity_sound(
+                                    target,
+                                    "minecraft:entity.sniffer.eat",
+                                    SOUND_SOURCE_NEUTRAL,
+                                ),
+                                // `Strider.mobInteract` (`ckq.b`): on a
+                                // consumed food stack the world plays
+                                // `entity.strider.eat` at the mob.
+                                "strider" => broadcast_entity_sound(
+                                    target,
+                                    "minecraft:entity.strider.eat",
+                                    SOUND_SOURCE_NEUTRAL,
+                                ),
+                                _ => {}
+                            }
+                            consume_one_item(me, hand_slot);
+                            return PlayPacketControl::Skip;
+                        }
+                        // `Panda.mobInteract`'s eat arm (`cft.b`): a fed panda
+                        // that is not a baby and cannot fall in love still
+                        // takes the bamboo — the panda sits, the eat counter
+                        // starts and the stack moves to its main hand.
+                        if kind == "panda" {
+                            live_panda_eat_snack(me, mob, held_it, hand_slot);
+                            return PlayPacketControl::Skip;
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(merchant) = merchant {
@@ -2515,6 +2722,13 @@ mod animal_interaction_tests {
         assert_eq!(wheat, 854, "the live feed arm names wheat by item id");
         let cow_etype = name_to_etype("cow").unwrap();
         assert_eq!(cow_etype, 22, "and the cow by entity type id");
+        // `#minecraft:cow_food` membership — vanilla's `Cow.isFood` reads the
+        // datapack tag, so the test installs the tag row the pack carries.
+        let previous_food = install_tag(
+            item_tags(),
+            "minecraft:cow_food",
+            &["minecraft:wheat"],
+        );
         let me = held_client(934_001, slot, wheat, 2);
         let cow = test_mob(934_002, cow_etype, DimId::Overworld);
         mobs()
@@ -2539,6 +2753,7 @@ mod animal_interaction_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != cow.eid);
+        restore_tag(item_tags(), "minecraft:cow_food", previous_food);
     }
 
     /// `AgeableMob.getSpeedUpSecondsWhenFeeding(-age)` is
@@ -2549,6 +2764,11 @@ mod animal_interaction_tests {
         let _guard = world_guard();
         let slot = held_player_menu_slot(0);
         let wheat = name_to_item("wheat").unwrap();
+        let previous_food = install_tag(
+            item_tags(),
+            "minecraft:cow_food",
+            &["minecraft:wheat"],
+        );
         let me = held_client(934_003, slot, wheat, 4);
         let calf = test_mob(934_004, name_to_etype("cow").unwrap(), DimId::Overworld);
         mobs()
@@ -2600,5 +2820,371 @@ mod animal_interaction_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != calf.eid);
+        restore_tag(item_tags(), "minecraft:cow_food", previous_food);
+    }
+
+    /// Install a tag row in a legacy tag store, returning the row it replaced
+    /// so the test can restore the process-wide store on the way out.
+    fn install_tag(
+        store: &'static Mutex<HashMap<String, Vec<String>>>,
+        tag: &str,
+        members: &[&str],
+    ) -> Option<Vec<String>> {
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag.to_string(), members.iter().map(|m| (*m).to_string()).collect())
+    }
+
+    fn restore_tag(
+        store: &'static Mutex<HashMap<String, Vec<String>>>,
+        tag: &str,
+        previous: Option<Vec<String>>,
+    ) {
+        let mut tags = store.lock().unwrap_or_else(|e| e.into_inner());
+        match previous {
+            Some(members) => {
+                tags.insert(tag.to_string(), members);
+            }
+            None => {
+                tags.remove(tag);
+            }
+        }
+    }
+
+    /// `Hoglin.mobInteract` (`clh.b`): a `#minecraft:hoglin_food` feed enters
+    /// the `Animal` love arm and then calls `setPersistenceRequired` (`fR`) —
+    /// a fed hoglin never despawns. A stack the tag refuses is not consumed.
+    #[test]
+    fn feeding_a_hoglin_marks_it_persistent() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let fungus = name_to_item("crimson_fungus").unwrap();
+        let wheat = name_to_item("wheat").unwrap();
+        let previous = install_tag(
+            item_tags(),
+            "minecraft:hoglin_food",
+            &["minecraft:crimson_fungus"],
+        );
+        let me = held_client(935_001, slot, wheat, 2);
+        let hoglin = test_mob(935_002, name_to_etype("hoglin").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hoglin.clone());
+        // `#hoglin_food` is crimson fungus only — wheat is refused.
+        let control = play_c2s_use_entity_interact(&me, hoglin.eid, slot);
+        assert!(
+            matches!(control, PlayPacketControl::Handled),
+            "non-food passes through to Mob.mobInteract"
+        );
+        assert_eq!(*lk(&hoglin.love), 0);
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(2));
+        lk(&me.inv).insert(slot, (fungus, 2, Vec::new()));
+        let control = play_c2s_use_entity_interact(&me, hoglin.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(*lk(&hoglin.love), ANIMAL_LOVE_TICKS);
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
+        assert!(
+            mob_persistence_flags()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hoglin.eid)
+                .is_some_and(|flags| flags.persistence_required),
+            "`setPersistenceRequired` after the feed"
+        );
+        update_mob_persistence_flags(hoglin.eid, |flags| flags.persistence_required = false);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != hoglin.eid);
+        restore_tag(item_tags(), "minecraft:hoglin_food", previous);
+    }
+
+    /// `Strider.mobInteract`/`Sniffer.mobInteract`: the generic `Animal` feed
+    /// arm reaches both species through their datapack food tags
+    /// (`strider_food`/`sniffer_food`), and the consumed stack plays the
+    /// species eat sound on top of love.
+    #[test]
+    fn feeding_a_strider_enters_the_animal_love_window() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let fungus = name_to_item("warped_fungus").unwrap();
+        let previous = install_tag(
+            item_tags(),
+            "minecraft:strider_food",
+            &["minecraft:warped_fungus"],
+        );
+        let me = held_client(935_011, slot, fungus, 2);
+        let strider = test_mob(935_012, name_to_etype("strider").unwrap(), DimId::Nether);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(strider.clone());
+        let control = play_c2s_use_entity_interact(&me, strider.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(*lk(&strider.love), ANIMAL_LOVE_TICKS);
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != strider.eid);
+        restore_tag(item_tags(), "minecraft:strider_food", previous);
+    }
+
+    /// `Ocelot.mobInteract` (`cfs.b`): the `distanceToSqr < 9.0` check gates
+    /// only the `nextInt(3)` trust roll — an untrusted ocelot fed from farther
+    /// out still runs `Animal.mobInteract` (event 129's `cfe.b` call) and
+    /// enters love.
+    #[test]
+    fn an_ocelot_only_rolls_for_trust_inside_three_blocks() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let cod = name_to_item("cod").unwrap();
+        let previous = install_tag(
+            item_tags(),
+            "minecraft:ocelot_food",
+            &["minecraft:cod"],
+        );
+        let me = held_client(935_021, slot, cod, 2);
+        let ocelot = test_mob(935_022, name_to_etype("ocelot").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ocelot.clone());
+        // The fixture player stands at (0, 70, 0), the mob at (0.5, 64, 0.5) —
+        // `distanceToSqr` 36.5 > 9.0: no trust roll, but the `Animal` fall-
+        // through still feeds.
+        let control = play_c2s_use_entity_interact(&me, ocelot.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
+        assert!(!live_ocelot_trusting(ocelot.eid), "no trust roll past 9.0");
+        assert_eq!(*lk(&ocelot.love), ANIMAL_LOVE_TICKS);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != ocelot.eid);
+        // Inside three blocks the ocelot arm consumes the stack for the trust
+        // roll instead — it never enters love on that path.
+        let near = test_mob(935_023, name_to_etype("ocelot").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(near.clone());
+        *lk(&me.pos) = (1.0, 65.0, 0.5, 0.0, 0.0, true);
+        let control = play_c2s_use_entity_interact(&me, near.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert!(
+            lk(&me.inv).get(&slot).is_none(),
+            "the second stack slot emptied"
+        );
+        assert_eq!(*lk(&near.love), 0, "the trust roll never enters love");
+        ocelot_trusting_eids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&near.eid);
+        update_mob_persistence_flags(near.eid, |flags| flags.persistence_required = false);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != near.eid);
+        restore_tag(item_tags(), "minecraft:ocelot_food", previous);
+    }
+
+    /// `Dolphin.mobInteract` (`cfm.b`): a `#minecraft:fishes` stack is consumed
+    /// for `setGotFish(true)` plus `entity.dolphin.eat`; a non-fish stack is
+    /// refused.
+    #[test]
+    fn feeding_a_dolphin_fish_sets_got_fish() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let cod = name_to_item("cod").unwrap();
+        let previous = install_tag(item_tags(), "minecraft:fishes", &["minecraft:cod"]);
+        let me = held_client(935_031, slot, cod, 2);
+        let dolphin = test_mob(935_032, name_to_etype("dolphin").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dolphin.clone());
+        let control = play_c2s_use_entity_interact(&me, dolphin.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
+        assert!(
+            live_dolphin_has_fish(dolphin.eid),
+            "`setGotFish(true)` after the feed"
+        );
+        // A dolphin never enters love — `Animal.mobInteract` is not inherited.
+        assert_eq!(*lk(&dolphin.love), 0);
+        dolphin_got_fish_eids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dolphin.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != dolphin.eid);
+        restore_tag(item_tags(), "minecraft:fishes", previous);
+    }
+
+    /// `Armadillo.mobInteract` (`cgn.b`): a brush on an adult runs
+    /// `brushOffScute` — one `armadillo_scute` drop plus sixteen durability
+    /// points on the brush. A baby refuses (`brushOffScute` checks `isBaby`)
+    /// and the click falls through to `Mob.mobInteract`.
+    #[test]
+    fn brushing_an_adult_armadillo_drops_a_scute() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let brush = name_to_item("brush").unwrap();
+        let scute = name_to_item("armadillo_scute").unwrap();
+        let me = held_client(935_041, slot, brush, 1);
+        let armadillo = test_mob(935_042, name_to_etype("armadillo").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(armadillo.clone());
+        let before = drop_eids();
+        let control = play_c2s_use_entity_interact(&me, armadillo.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        let scutes = new_drops_of_item(&before, scute);
+        assert_eq!(scutes.len(), 1, "`brushOffScute` spawns exactly one scute");
+        // `hurtAndBreak(16)`: a plain brush takes the full sixteen points.
+        let damage = lk(&me.inv)
+            .get(&slot)
+            .and_then(|stack| comp_varint(&stack.2, COMP_DAMAGE))
+            .unwrap_or(0);
+        assert_eq!(damage, 16, "the brush wears sixteen points");
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| !scutes.contains(&d.eid));
+        // A baby armadillo refuses the brush — nothing drops, nothing wears.
+        let baby = test_mob(935_043, name_to_etype("armadillo").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(baby.clone());
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(baby.eid, MOB_BABY_START_AGE);
+        let before = drop_eids();
+        let control = play_c2s_use_entity_interact(&me, baby.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Handled));
+        assert!(new_drops_of_item(&before, scute).is_empty());
+        live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&baby.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != armadillo.eid && m.eid != baby.eid);
+    }
+
+    /// `Panda.mobInteract` (`cft.b`): fed while the `Animal` arm cannot consume
+    /// (already in love), the panda sits, the eat counter starts at 1 and one
+    /// item moves to its main hand — `Panda.handleEating` (`live_utility_mob_tick`)
+    /// ticks it down.
+    #[test]
+    fn a_panda_in_love_still_takes_the_bamboo() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let bamboo = name_to_item("bamboo").unwrap();
+        let previous = install_tag(item_tags(), "minecraft:panda_food", &["minecraft:bamboo"]);
+        let me = held_client(935_051, slot, bamboo, 3);
+        let panda = test_mob(935_052, name_to_etype("panda").unwrap(), DimId::Overworld);
+        *lk(&panda.love) = ANIMAL_LOVE_TICKS;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(panda.clone());
+        let control = play_c2s_use_entity_interact(&me, panda.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(2));
+        let (sitting, eating) = {
+            let states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match states.get(&panda.eid) {
+                Some(NativeUtilityState::Panda(panda)) => (panda.sitting(), panda.eat_counter),
+                other => panic!("expected a Panda utility state, got {other:?}"),
+            }
+        };
+        assert!(sitting, "the panda sits to eat");
+        assert_eq!(eating, 1, "the eat counter starts at 1");
+        let hand = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&panda.eid)
+            .map(|eq| eq.get(EquipmentSlot::MainHand).clone());
+        assert_eq!(
+            hand,
+            Some((bamboo, 1, Vec::new())),
+            "one bamboo moves to the panda's main hand"
+        );
+        mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&panda.eid);
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&panda.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != panda.eid);
+        restore_tag(item_tags(), "minecraft:panda_food", previous);
+    }
+
+    /// `SkeletonHorse`/`ZombieHorse.mobInteract` (`cho.b`/`chs.b`): while
+    /// `!isTamed` the interaction is a vanilla `FAIL` — the player neither
+    /// mounts nor feeds. The live gate sits in `try_mount_vehicle`.
+    #[test]
+    fn an_untamed_skeleton_horse_refuses_the_ride() {
+        let _guard = world_guard();
+        let me = held_client(935_061, held_player_menu_slot(0), 0, 0);
+        let horse = test_mob(
+            935_062,
+            name_to_etype("skeleton_horse").unwrap(),
+            DimId::Overworld,
+        );
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(horse.clone());
+        assert!(
+            !try_mount_vehicle(&me, horse.eid),
+            "an untamed skeleton horse refuses the mount"
+        );
+        // `isTamed` — a tamed skeleton horse mounts like a plain horse.
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                horse.eid,
+                NativeUtilityState::Equine(EquineState {
+                    tamed: true,
+                    ..EquineState::new(EquineKind::Horse)
+                }),
+            );
+        assert!(
+            try_mount_vehicle(&me, horse.eid),
+            "a tamed skeleton horse carries the rider"
+        );
+        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        live.registry.dismount(me.eid);
+        live.registry.kinds.remove(&horse.eid);
+        live.registry.positions.remove(&horse.eid);
+        live.registry.positions.remove(&me.eid);
+        drop(live);
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&horse.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != horse.eid);
     }
 }

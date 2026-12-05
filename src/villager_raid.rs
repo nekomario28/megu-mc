@@ -2810,8 +2810,8 @@ impl SnowGolemState {
 
     /// Called once every 20 game ticks. Snow may form beneath the mob only
     /// where the cold-biome and block-survival checks both succeed.
-    fn environment_tick(hp: &mut f32, too_hot: bool, rain_exposed: bool, cold_and_supported: bool) -> bool {
-        if too_hot || rain_exposed {
+    fn environment_tick(hp: &mut f32, too_hot: bool, cold_and_supported: bool) -> bool {
+        if too_hot {
             *hp = (*hp - 1.0).max(0.0);
         }
         cold_and_supported && *hp > 0.0
@@ -2993,6 +2993,92 @@ enum NativeUtilityState {
     Camel(CamelState),
     Equine(EquineState),
     Parrot(ParrotState),
+    Panda(PandaState),
+}
+
+/// `Panda`'s `DATA_ID_FLAGS` byte (synched index 22): `getPandaFlag(8)` is
+/// `isSitting` (`cft.w(8)`); `getPandaFlag(16)` is `isOnBack`, a state this
+/// live model does not carry.
+const PANDA_FLAG_SITTING: u8 = 0x08;
+
+/// `Panda`'s state for `handleEating` (`cft.gG`): the flags byte plus the
+/// `DATA_EAT_COUNTER` int (synched index 19 — `eat(true)` writes 1, `eat(false)`
+/// writes 0, `isEating` is `> 0`).
+#[derive(Clone, Copy, Debug, Default)]
+struct PandaState {
+    flags: u8,
+    eat_counter: i32,
+}
+
+impl PandaState {
+    fn sitting(&self) -> bool {
+        self.flags & PANDA_FLAG_SITTING != 0
+    }
+
+    fn eating(&self) -> bool {
+        self.eat_counter > 0
+    }
+}
+
+/// `Ocelot.isTrusting` — the flag `Ocelot.mobInteract`'s
+/// `nextInt(3) == 0` roll earns (`cfs.b` → `cfs.x(Z)`). A trusting ocelot is
+/// `requiresCustomPersistence` in vanilla, so the set also marks the despawn
+/// exemption flags.
+fn ocelot_trusting_eids() -> &'static Mutex<HashSet<i32>> {
+    static SET: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    SET.get_or_init(Mutex::default)
+}
+
+fn live_ocelot_trusting(eid: i32) -> bool {
+    ocelot_trusting_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+fn live_ocelot_set_trusting(eid: i32) {
+    ocelot_trusting_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid);
+    update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
+}
+
+/// `Dolphin.gotFish` — `Dolphin.mobInteract` sets it on a `#minecraft:fishes`
+/// feed (`cfm.b` → `cfm.x(Z)`). The swim-to-treasure goal that reads it is not
+/// ported in this live model yet; the flag is carried so the interaction is
+/// honest.
+fn dolphin_got_fish_eids() -> &'static Mutex<HashSet<i32>> {
+    static SET: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    SET.get_or_init(Mutex::default)
+}
+
+fn live_dolphin_got_fish(eid: i32) {
+    dolphin_got_fish_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(eid);
+}
+
+#[cfg(test)]
+fn live_dolphin_has_fish(eid: i32) -> bool {
+    dolphin_got_fish_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&eid)
+}
+
+/// `AbstractHorse.isTamed` for a live equine — the `SkeletonHorse`/`ZombieHorse`
+/// `mobInteract` gate (`cho.b`/`chs.b` answer `InteractionResult.FAIL` when the
+/// tamed bit is clear).
+fn live_equine_tamed(eid: i32) -> bool {
+    live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|state| {
+            matches!(state, NativeUtilityState::Equine(equine) if equine.tamed)
+        })
 }
 
 /// 1.21.1 entity ids for the `AbstractHorse` family — skeleton and zombie
@@ -4471,6 +4557,7 @@ fn live_utility_mob_tick(tick: u64) {
     let camel_type = name_to_etype("camel");
     let golem_type = name_to_etype("iron_golem");
     let parrot_type = name_to_etype("parrot");
+    let panda_type = name_to_etype("panda");
     let relevant: Vec<Arc<Mob>> = mobs()
         .lock().unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -4483,6 +4570,7 @@ fn live_utility_mob_tick(tick: u64) {
                 camel_type,
                 golem_type,
                 parrot_type,
+                panda_type,
             ]
             .contains(&Some(mob.etype))
                 || equine_kind_of(mob.etype).is_some()
@@ -4519,16 +4607,18 @@ fn live_utility_mob_tick(tick: u64) {
                 axolotl.tick(hydrated, &mut hp, 14.0);
             }
         } else if Some(mob.etype) == snow_type && tick.is_multiple_of(20) {
-            let rain_exposed = mob.dim == DimId::Overworld
-                && RAINING.load(Ordering::Relaxed) > 0
-                && random_tick_sky_exposed(mob.dim, bx, by, bz);
-            let hot = mob.dim == DimId::Nether || (mob.dim == DimId::Overworld
-                && worldgen::with_gen_dim(mob.dim, |g| {
-                    g.biome_name_at(bx, by, bz).is_some_and(|name| matches!(name.as_str(),
-                        "minecraft:desert" | "minecraft:savanna" | "minecraft:savanna_plateau"
-                        | "minecraft:windswept_savanna" | "minecraft:badlands"
-                        | "minecraft:wooded_badlands" | "minecraft:eroded_badlands"))
-                }).unwrap_or(false));
+            // `SnowGolem.aiStep`: `level().getBiome(blockPosition()).is(
+            // BiomeTags.SNOW_GOLEM_MELTS)` → `hurt(damageSources().onFire(),
+            // 1.0F)`. Membership is read from the loaded datapacks (pinned
+            // `tags/worldgen/biome` fallback) via `biome_tag_contains` — the
+            // tag carries the nether biomes, so no dimension shortcut is
+            // needed. Rain/water damage is the `LivingEntity` water-
+            // sensitivity tail (`isSensitiveToWater` →
+            // `living_water_sensitivity_tick`), not this arm.
+            let hot = worldgen::with_gen_dim(mob.dim, |g| {
+                g.biome_name_at(bx, by, bz)
+                    .is_some_and(|name| biome_tag_contains("snow_golem_melts", &name))
+            }).unwrap_or(false);
             let snow_here = mob.dim == DimId::Overworld
                 && reg.is_air(block_at_dim(mob.dim, bx, by, bz))
                 && reg.is_solid(block_at_dim(mob.dim, bx, by - 1, bz))
@@ -4538,7 +4628,7 @@ fn live_utility_mob_tick(tick: u64) {
             let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
             let place = if let NativeUtilityState::Snow(_) = state {
                 let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                SnowGolemState::environment_tick(&mut hp, hot, rain_exposed, snow_here)
+                SnowGolemState::environment_tick(&mut hp, hot, snow_here)
             } else { false };
             drop(states);
             if place {
@@ -4586,6 +4676,78 @@ fn live_utility_mob_tick(tick: u64) {
             }
         } else if let Some(kind) = equine_kind_of(mob.etype) {
             live_equine_utility_step(&mob, kind, [x, y, z], tick);
+        } else if Some(mob.etype) == panda_type {
+            // `Panda.handleEating` (`cft.gG`): an eating panda ticks its eat
+            // counter (index 19) up; past 80 every `nextInt(20) == 1` draw
+            // ends the snack — past 100 with food still in the main hand the
+            // stack empties (`GameEvent.EAT`) and the panda stands — the
+            // counter resets either way. A sitting panda still holding
+            // anything re-rolls `nextInt(80) == 1` to start eating again.
+            // `performEatingAnimation` (`cft.gH`) only emits mouth particles
+            // and the eat sound — nothing a tracker needs — and is skipped.
+            let hand_is_food = {
+                let equipment = mob_equipment()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                equipment.get(&mob.eid).is_some_and(|eq| {
+                    let (item, count, _) = eq.get(EquipmentSlot::MainHand);
+                    *count > 0 && item_in_tag(*item, "panda_food")
+                })
+            };
+            // `!isEating && isSitting && !scared` restarts eating on
+            // `nextInt(80) == 1` whenever the main hand holds anything —
+            // food or not — and `!sitting` with a held item clears the flag.
+            let hand_nonempty = {
+                let equipment = mob_equipment()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                equipment
+                    .get(&mob.eid)
+                    .is_some_and(|eq| eq.get(EquipmentSlot::MainHand).1 > 0)
+            };
+            let mut eat_counter_out = None;
+            let mut flags_out = None;
+            let mut clear_hand = false;
+            {
+                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(NativeUtilityState::Panda(panda)) = states.get_mut(&mob.eid) {
+                    if !panda.eating() && panda.sitting() && hand_nonempty
+                        && world_rng::next_below(80) == 1
+                    {
+                        panda.eat_counter = 1;
+                    }
+                    if panda.eating() {
+                        if panda.eat_counter > 80 && world_rng::next_below(20) == 1 {
+                            if panda.eat_counter > 100 && hand_is_food {
+                                clear_hand = true;
+                                panda.flags &= !PANDA_FLAG_SITTING;
+                                flags_out = Some(panda.flags);
+                            }
+                            panda.eat_counter = 0;
+                        } else {
+                            panda.eat_counter += 1;
+                        }
+                        eat_counter_out = Some(panda.eat_counter);
+                    }
+                }
+            }
+            if clear_hand {
+                sync_panda_equipment(mob.eid, (0, 0, Vec::new()));
+            }
+            if let Some(flags) = flags_out {
+                let packet = encode_set_entity_data_checked(
+                    mob.eid,
+                    &[MetaEntry::new(22, MetaValue::Byte(flags))],
+                );
+                broadcast_seen(mob.eid, move |_| (0x58, packet.clone()));
+            }
+            if let Some(counter) = eat_counter_out {
+                let packet = encode_set_entity_data_checked(
+                    mob.eid,
+                    &[MetaEntry::new(19, MetaValue::Int(counter))],
+                );
+                broadcast_seen(mob.eid, move |_| (0x58, packet.clone()));
+            }
         } else if Some(mob.etype) == parrot_type {
             live_parrot_utility_step(&mob, [x, y, z], tick);
         } else if Some(mob.etype) == golem_type && tick.is_multiple_of(20) {
@@ -8762,17 +8924,48 @@ mod villager_raid_tests {
         assert!(!snow.shear());
 
         let mut hp = 4.0;
-        assert!(SnowGolemState::environment_tick(&mut hp, false, false, true));
+        assert!(SnowGolemState::environment_tick(&mut hp, false, true));
         assert_eq!(hp, 4.0);
-        assert!(!SnowGolemState::environment_tick(&mut hp, false, false, false));
-        assert!(!SnowGolemState::environment_tick(&mut hp, true, false, false));
+        assert!(!SnowGolemState::environment_tick(&mut hp, false, false));
+        assert!(!SnowGolemState::environment_tick(&mut hp, true, false));
         assert_eq!(hp, 3.0);
-        assert!(!SnowGolemState::environment_tick(&mut hp, false, true, false));
-        assert_eq!(hp, 2.0);
-        assert!(!SnowGolemState::environment_tick(&mut hp, true, true, false));
-        assert_eq!(hp, 1.0, "warmth and rain apply one tick of damage, not two");
-        assert!(!SnowGolemState::environment_tick(&mut hp, true, false, true));
+        // Rain and water damage are `living_water_sensitivity_tick`'s arm
+        // (`isSensitiveToWater`), not this one — only the melt-biome check
+        // drives this hit.
+        for _ in 0..3 {
+            assert!(!SnowGolemState::environment_tick(&mut hp, true, false));
+        }
         assert_eq!(hp, 0.0);
+        assert!(
+            !SnowGolemState::environment_tick(&mut hp, true, true),
+            "a dead golem leaves no snow trail"
+        );
+    }
+
+    /// `SnowGolem.aiStep`'s melt check is `getBiome(pos).is(BiomeTags.
+    /// SNOW_GOLEM_MELTS)`; the tag data — hot overworld biomes and every
+    /// vanilla nether biome — comes from the loaded packs, not a list.
+    #[test]
+    fn snow_golem_melts_tag_carries_hot_and_nether_biomes() {
+        crate::test_support::require_vanilla_data();
+        for biome in [
+            "minecraft:desert",
+            "minecraft:badlands",
+            "minecraft:nether_wastes",
+            "minecraft:basalt_deltas",
+            "minecraft:crimson_forest",
+        ] {
+            assert!(
+                biome_tag_contains("snow_golem_melts", biome),
+                "{biome} melts snow golems in 1.21.1"
+            );
+        }
+        for biome in ["minecraft:plains", "minecraft:snowy_plains", "minecraft:jungle"] {
+            assert!(
+                !biome_tag_contains("snow_golem_melts", biome),
+                "{biome} is not a melt biome in 1.21.1"
+            );
+        }
     }
 
     #[test]

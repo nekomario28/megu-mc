@@ -1,0 +1,116 @@
+{
+  "bundle": {
+    "bytes": 22583281,
+    "name": "megu-v0.1.0-beta.3-linux-x64.tar.gz",
+    "sha256": "215c36b08bbe9136e1c3d8ec786978175bf8c64f1643706800c3c883f1733437"
+  },
+  "files": [
+    {
+      "bytes": 7652,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/LICENSE",
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"
+    },
+    {
+      "bytes": 13472,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/LICENSING.md",
+      "sha256": "7b5d37cc331b755e88993e4d2b23b2e54aafd47924ab8d5c00d912b67685ca00"
+    },
+    {
+      "bytes": 8794,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/NOTICE",
+      "sha256": "83231d634b9f01a13df2126d1f43b5e6606fc6c8ffaf07edba4b0ba29c27cd57"
+    },
+    {
+      "bytes": 14759,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/README.md",
+      "sha256": "435509eb58ef63253bdc0462ef8c81f1b025c87a261d39b8660cb1b0fcbce28c"
+    },
+    {
+      "bytes": 44448,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/THIRD_PARTY.md",
+      "sha256": "fc842429b97ee6be139478cfeccec22d819591d0c538c865173313b57ec45d1a"
+    },
+    {
+      "bytes": 35147,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/docs/COPYING.GPL",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+    },
+    {
+      "bytes": 24676,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/docs/mod-author-guide.md",
+      "sha256": "21ba6b4bd9853fb3275877e308bd9a7677772acbbe5bf7431b8dc147dced6ca5"
+    },
+    {
+      "bytes": 26548288,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/megu",
+      "sha256": "988da62a6879557990a1e58e36fbb6e72efd9a091eac1156db2dbc2b65d54186"
+    },
+    {
+      "bytes": 25265128,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/megu-client-gpu",
+      "sha256": "dfc54113ffbd877ddd7c9a5eb7b127fc4d7b3db740808f967620f8a44409530a"
+    },
+    {
+      "bytes": 1310088,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/megu-installer",
+      "sha256": "ea23c9434e094459fa50920426a04f1132baf21b942177f8ae78fad6f6b69846"
+    },
+    {
+      "bytes": 61269,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/megu_mods.py",
+      "sha256": "61c9038f669eab1e27b679c32e34c05f5da67fd2d413570b58f7f0d90741ad98"
+    },
+    {
+      "bytes": 36365,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/megu_start.py",
+      "sha256": "c335f3969ef57dd56a46a2896c2b08fe974ac67ca3eed8c0c39af14b9fed7ec5"
+    },
+    {
+      "bytes": 19223,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/megu_translate.py",
+      "sha256": "a2384a5c87aa2d64ff0cd70c8c094c5df1d405666986f4df33818128ce8c1769"
+    },
+    {
+      "bytes": 104125,
+      "mode": "0644",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/mod_launcher.py",
+      "sha256": "ce7c842bc7dca1b417793213436606c3dd3a5eb2ded891e6a37daab0c23ead4a"
+    },
+    {
+      "bytes": 9985,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/vanilla_data/gen_vanilla_data.sh",
+      "sha256": "47d7e87008547903476fff097890173c4360161788e71a378122bda88ea72f23"
+    },
+    {
+      "bytes": 61704,
+      "mode": "0755",
+      "path": "megu-v0.1.0-beta.3-linux-x64/tools/vanilla_data/version_pack.py",
+      "sha256": "750e63ffa9abf22261db4ec27bd81cdb7e98c458987a27a9554ea1a626cc4fb9"
+    }
+  ],
+  "format": 1,
+  "git_sha": "14f1f3ed2f923b65f28aaf95f6c70beef7876a5a",
+  "license": "LGPL-3.0-or-later",
+  "mc_targets": [
+    "1.21.1",
+    "26.3"
+  ],
+  "product": "megu",
+  "subcrate_license": "LGPL-3.0-or-later",
+  "target_triple": "linux-x64",
+  "version": "v0.1.0-beta.3"
+}

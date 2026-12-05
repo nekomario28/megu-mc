@@ -139,17 +139,20 @@ impl BlazeBehavior {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum BlazeHazard {
     Water,
-    #[cfg(test)]
     Snowball,
 }
 
+/// The hazard amounts a blaze takes: `1.0` drown per water-sensitivity tick
+/// (`living_water_sensitivity_tick` owns the production arm) and `3.0` from a
+/// snowball (`snowball_hit_effect` owns the production arm).
+#[cfg(test)]
 fn blaze_hazard_damage(hazard: BlazeHazard) -> f32 {
     match hazard {
         BlazeHazard::Water => 1.0,
-        #[cfg(test)]
         BlazeHazard::Snowball => 3.0,
     }
 }

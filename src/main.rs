@@ -8740,9 +8740,9 @@ fn commit_live_mob_dimension(
                 damage += 1.0;
             }
         }
-        if etype_is(m.etype, "blaze") && in_water && tick.is_multiple_of(server_ticks(20)) {
-            damage += blaze_hazard_damage(BlazeHazard::Water);
-        }
+        // Blaze water damage is the `LivingEntity` water-sensitivity tail
+        // (`isSensitiveToWater` → `living_water_sensitivity_tick`), not an
+        // env-tick arm — blazes are in `WATER_SENSITIVE_ETYPES`.
         // Powder snow freeze damage for mobs; the vanilla
         // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
         // wither) is exempt.
