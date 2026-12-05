@@ -5333,6 +5333,12 @@ fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
     *baby.hp.lock().unwrap_or_else(|e| e.into_inner()) = pet.max_hp();
 }
 
+/// Ceiling on the `IS_PREGNANT` eid set. Live mobs are bounded by `MOB_CAP`
+/// and [`forget_mob_meta`] drops the row when the frog leaves the world, so
+/// this is the defensive backstop for an eid one removal path missed; an
+/// evicted pregnancy simply never lays its `frogspawn`.
+const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
+
 /// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
 /// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
 fn live_frog_pregnancies() -> &'static Mutex<HashSet<i32>> {
@@ -5400,6 +5406,12 @@ struct TurtleEggState {
     /// `layEggCounter` (`cgf.cm`): digging ticks at the sand target.
     dig_ticks: u16,
 }
+
+/// Ceiling on the per-turtle nest records — the same lifecycle as
+/// [`MAX_FROG_PREGNANCY_ROWS`]: `forget_mob_meta` drops the row when the
+/// turtle leaves the world and this bound only catches an eid a removal path
+/// missed.
+const MAX_TURTLE_NEST_ROWS: usize = 65_536;
 
 fn live_turtle_nests() -> &'static Mutex<HashMap<i32, TurtleEggState>> {
     static NESTS: OnceLock<Mutex<HashMap<i32, TurtleEggState>>> = OnceLock::new();

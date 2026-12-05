@@ -222,6 +222,16 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    // `Ocelot.isTrusting`/`Dolphin.gotFish` are entity fields in vanilla — the
+    // flag leaves with the mob like the utility-state row above.
+    ocelot_trusting_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    dolphin_got_fish_eids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     creeper_ignited()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -245,10 +255,13 @@ fn forget_mob_meta(eid: i32) {
     evict_excess_synched_entity_rows();
 }
 
-/// Enforce every per-eid ceiling in this file. A mob leaving the world is the
-/// point the stores are already pruned, so it is also the point the defensive
-/// ceilings are applied: each store is locked on its own, never nested, and the
-/// loops run zero times unless a removal path was missed.
+/// Enforce every per-eid ceiling these entity-state stores carry — the ones
+/// declared in this file plus the breeding-lane (`mob_behaviors.rs`) and
+/// utility-mob (`villager_raid.rs`) eid stores whose rows share the same
+/// `forget_mob_meta` lifecycle. A mob leaving the world is the point the
+/// stores are already pruned, so it is also the point the defensive ceilings
+/// are applied: each store is locked on its own, never nested, and the loops
+/// run zero times unless a removal path was missed.
 fn evict_excess_synched_entity_rows() {
     {
         let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
@@ -307,6 +320,30 @@ fn evict_excess_synched_entity_rows() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
+    }
+    {
+        let mut pregnant = live_frog_pregnancies()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut pregnant, MAX_FROG_PREGNANCY_ROWS);
+    }
+    {
+        let mut nests = live_turtle_nests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut nests, MAX_TURTLE_NEST_ROWS);
+    }
+    {
+        let mut trusting = ocelot_trusting_eids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut trusting, MAX_OCELOT_TRUSTING_ROWS);
+    }
+    {
+        let mut fish = dolphin_got_fish_eids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_ids(&mut fish, MAX_DOLPHIN_GOT_FISH_ROWS);
     }
 }
 

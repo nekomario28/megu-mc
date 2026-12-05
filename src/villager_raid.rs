@@ -3004,6 +3004,11 @@ impl PandaState {
     }
 }
 
+/// Ceiling on the trusting-ocelot eid set. `forget_mob_meta` drops the row
+/// when the ocelot leaves the world; this bound only catches an eid a removal
+/// path missed.
+const MAX_OCELOT_TRUSTING_ROWS: usize = 65_536;
+
 /// `Ocelot.isTrusting` — the flag `Ocelot.mobInteract`'s
 /// `nextInt(3) == 0` roll earns (`cfs.b` → `cfs.x(Z)`). A trusting ocelot is
 /// `requiresCustomPersistence` in vanilla, so the set also marks the despawn
@@ -3027,6 +3032,10 @@ fn live_ocelot_set_trusting(eid: i32) {
         .insert(eid);
     update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
 }
+
+/// Ceiling on the `Dolphin.gotFish` eid set — the same lifecycle as
+/// [`MAX_OCELOT_TRUSTING_ROWS`].
+const MAX_DOLPHIN_GOT_FISH_ROWS: usize = 65_536;
 
 /// `Dolphin.gotFish` — `Dolphin.mobInteract` sets it on a `#minecraft:fishes`
 /// feed (`cfm.b` → `cfm.x(Z)`). The swim-to-treasure goal that reads it is not

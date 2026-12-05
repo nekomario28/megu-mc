@@ -1,11 +1,11 @@
 {
   "bundle": {
     "bytes": 22583281,
-    "manifest": "/home/yuu/mc-spine/dist/linux-x64/release-manifest.json",
+    "manifest": "dist/linux-x64/release-manifest.json",
     "manifest_sha256": "27ee8561d5ce57a64d01742c163b2883807c3a9f306ac4d5101bb8116d462fe4",
-    "path": "/home/yuu/mc-spine/dist/linux-x64/megu-v0.1.0-beta.3-linux-x64.tar.gz",
+    "path": "dist/linux-x64/megu-v0.1.0-beta.3-linux-x64.tar.gz",
     "sha256": "215c36b08bbe9136e1c3d8ec786978175bf8c64f1643706800c3c883f1733437",
-    "sha256sums": "/home/yuu/mc-spine/dist/linux-x64/SHA256SUMS",
+    "sha256sums": "dist/linux-x64/SHA256SUMS",
     "sha256sums_sha256": "b61c23eda07e3298c1fd643e7b5a07f80b6bbdf3e07265855b2e091cb8ecc453",
     "smoke": "PASS: extracted megu/megu-client-gpu/megu-installer --help all exit 0",
     "verify": "PASS: release_bundle.py verify clean - 16 members"
@@ -128,7 +128,7 @@
   "source": {
     "commit": "14f1f3ed2f923b65f28aaf95f6c70beef7876a5a",
     "commit_message": "Integrate the 1.21.1 parity and portal wave",
-    "repo": "/home/yuu/mc-spine",
+    "repo": "mc-spine",
     "target": "linux-x64",
     "version": "v0.1.0-beta.3"
   },

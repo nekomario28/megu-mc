@@ -1,13 +1,13 @@
 # mc-spine orchestrator handoff — 2026-11-29
 
-Minecraft Java 1.21.1 vanilla-parity reimplementation. Repo `/home/yuu/mc-spine`, branch `main`. **NEVER PUSH** (user rule). This document is the complete operating state for the incoming orchestrator (Gemini).
+Minecraft Java 1.21.1 vanilla-parity reimplementation. Repo `~/mc-spine`, branch `main`. **NEVER PUSH** (user rule). This document is the complete operating state for the incoming orchestrator (Gemini).
 
 ## Operating rules (user directives, also in AGENTS.md)
 
 1. **Delegated lanes NEVER invoke cargo/rustc** — no build/test/check/clippy/run, not even via `tools/cargo_memsafe.sh`. Lanes write code, rustfmt-parse only, hand off commits. All lanes execute on this one 30 GiB host; concurrent rustc caused repeated OOM kills.
 2. **Central build timing**: central does NOT build per lane either. While any lane runs, central integrates STATICALLY only (cherry-pick/merge, conflict resolution, rustfmt parse, static cross-review). The batch build+test runs ONCE when no lanes are left running and known problems are fixed at code level. Failures are fixed structurally at the root before any rebuild — verification is one consolidated pass per wave.
 3. Central builds: `bash tools/cargo_memsafe.sh` (flock host-wide semaphore, max 2 concurrent), `TMPDIR=/data/tmp`, cargo target on `/data` (`/tmp` is a small/full tmpfs). Some environments need `env -u APPIMAGE` (and `-u LD_LIBRARY_PATH` for GPU/python).
-4. Vanilla reference: jar `/home/yuu/.minecraft/versions/megu-1.21.1/megu-1.21.1.jar` sha1 `30c73b1c5da787909b2f73340419fdf13b9def88`; mappings `/home/yuu/mcaudit/client.txt` (`MEGU_VANILLA_MAPPINGS`); javap for bytecode.
+4. Vanilla reference: jar `~/.minecraft/versions/megu-1.21.1/megu-1.21.1.jar` sha1 `30c73b1c5da787909b2f73340419fdf13b9def88`; mappings `~/mcaudit/client.txt` (`MEGU_VANILLA_MAPPINGS`); javap for bytecode.
 5. Data-driven parity: no hand-maintained content tables; facts come from extractors/datapacks/jar JSON into `assets/`. Structural parity: fix the smallest incorrect link, name vanilla+Megu owners, no downstream cosmetic compensation. Tests must fail on the old architecture.
 6. `audit/*.md` intentionally untracked (NOTE: audit/ was rotated 72→11 files at 17:37 on 2026-11-29; some referenced audits may be gone). No AI attribution trailers in commits. Host has AMD RX 7800 XT — the ONLY place GPU tests really run (delegate sandboxes skip device probes).
 

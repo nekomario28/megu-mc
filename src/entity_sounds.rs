@@ -31,6 +31,13 @@ fn entity_sound_facts() -> Option<&'static J> {
         .as_ref()
 }
 
+/// Ceiling on the `entity_sounds.types` index. The pinned artifact carries one
+/// row per sound-emitting entity type (~130); a table past this is a malformed
+/// or swapped artifact, so the index stops at the first rows in artifact order
+/// (deterministic, never `HashMap` order) and every type after the ceiling
+/// answers `None` like an unregistered one.
+const MAX_ENTITY_SOUND_ROWS: usize = 65_536;
+
 /// `entity_sounds.types` rows indexed by canonical `minecraft:<name>` id —
 /// the same fail-closed contract `entity_type_fact_index` uses: an absent or
 /// malformed artefact answers `None` for every lookup, never a guess.
@@ -42,8 +49,8 @@ fn entity_sound_rows() -> Option<&'static HashMap<&'static str, &'static J>> {
             J::Obj(pairs) => pairs,
             _ => return None,
         };
-        let mut rows = HashMap::with_capacity(pairs.len());
-        for (id, entry) in pairs {
+        let mut rows = HashMap::with_capacity(pairs.len().min(MAX_ENTITY_SOUND_ROWS));
+        for (id, entry) in pairs.iter().take(MAX_ENTITY_SOUND_ROWS) {
             // Key by the short name `EntitySpec.name` carries ("zombie"), not
             // the artifact's "minecraft:zombie" id — the strip borrows from
             // the 'static row so no allocation is needed.
@@ -369,6 +376,16 @@ fn mob_sound_state() -> &'static Mutex<HashMap<i32, MobSoundState>> {
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Prune the per-eid sound state to mobs still live — dead, despawned and
+/// converted-away mobs must not leak accumulator entries over a long-running
+/// server. Runs once per entity-tick pass next to `mob_vocalize_tick`.
+pub(crate) fn mob_sound_state_prune() {
+    let Ok(guard) = mobs().try_lock() else { return };
+    let live: HashSet<i32> = guard.iter().map(|m| m.eid).collect();
+    drop(guard);
+    lk(mob_sound_state()).retain(|eid, _| live.contains(eid));
+}
+
 /// `entity.<event>` -> the `J::Str` payload, `None` for null/missing.
 fn event_name<'a>(j: Option<&'a J>) -> Option<&'a str> {
     match j {
@@ -524,15 +541,6 @@ fn step_args(rule: &J) -> Option<(f32, f32)> {
         return None;
     }
     Some((vol as f32, pitch as f32))
-}
-
-/// Prune `MOB_SOUND_STATE` to eids still in `MOBS` — dead and despawned mobs
-/// must not leak accumulator entries over a long-running server.
-pub(crate) fn mob_sound_state_prune() {
-    let Ok(guard) = mobs().try_lock() else { return };
-    let live: HashSet<i32> = guard.iter().map(|m| m.eid).collect();
-    drop(guard);
-    lk(mob_sound_state()).retain(|eid, _| live.contains(eid));
 }
 
 #[cfg(test)]
