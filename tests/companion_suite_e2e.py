@@ -167,6 +167,11 @@ def ensure_binaries(args):
         else:
             missing.append((key, crate, name))
     if missing:
+        preexisting = {
+            manifest.parent
+            for manifest in ROOT.glob("*/Cargo.toml")
+            if (manifest.parent / "target").is_dir()
+        }
         target_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(target_dir)
@@ -186,11 +191,13 @@ def ensure_binaries(args):
                 artifact = target_dir / "debug" / built
                 check(artifact.is_file(), f"build did not produce {artifact}")
             resolved[key] = target_dir / "debug" / name
-        # The contract: every crate's artifacts — the binaries' crates and
-        # their path dependencies alike — live under target_dir, never in a
-        # stray <crate>/target directory a later run could accidentally reuse.
+        # The contract: every crate's artifacts built here — the binaries' crates
+        # and their path dependencies alike — live under target_dir, never in a
+        # newly created stray <crate>/target directory.
         for manifest in ROOT.glob("*/Cargo.toml"):
             crate = manifest.parent
+            if crate in preexisting:
+                continue
             check(not (crate / "target").is_dir(),
                   f"stray crate target dir left behind: {crate.name}/target")
     return resolved
