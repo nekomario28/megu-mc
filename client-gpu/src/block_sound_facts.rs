@@ -109,7 +109,7 @@ impl BlockSoundFacts {
             .get("blocks")
             .and_then(JsonValue::as_array)
             .ok_or("blocks is not an array")?;
-        let mut by_name = BTreeMap::with_capacity(block_list.len());
+        let mut by_name = BTreeMap::new();
         for row in block_list {
             let name = row
                 .get_str("name")
