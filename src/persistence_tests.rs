@@ -3223,6 +3223,149 @@ fn mega_w3_save_v2_roundtrips_mof1_and_aer1_while_empty_vanilla_stays_identical(
     reset_bridges();
 }
 
+// ---------- modded block states: save / restart / restore ----------
+//
+// The modded block table is only a table until one of its state ids reaches the
+// world: the edit overlay stores that numeric id, exactly like a vanilla one, so
+// a restart has to hand the same id back to the same `namespace:path[props]`.
+// Nothing proved that end to end — the MOF1/AER1 fixture above covers the
+// bridge's own sidecar records, not world content. This fixture publishes a
+// synthetic mod table through the one production publication point
+// (`live_mod_publish_block_registry`), places states of it, saves, drops every
+// in-memory world cache, republishes an equivalent table as the next boot's scan
+// would, rebuilds the dense registry from it, and loads the payload.
+
+/// Publish the table a synthetic `zzzmod` JAR declares (`roundtrip_casing`
+/// property-less, `roundtrip_pillar` on `axis`), then rebuild the dense registry
+/// so the next `breg()` read projects it. Called twice: once for this boot, once
+/// for the simulated restart, because the ids must come from the builder under
+/// test rather than from a table that is still live from the previous one.
+#[cfg(feature = "mod-suite")]
+fn publish_modded_roundtrip_registry() {
+    use create_adapter::blockstates::{
+        create_jar_first_registry, PropertyDef, DEFAULT_BASE_STATE_ID,
+    };
+    use std::collections::BTreeMap;
+    let mut declared: BTreeMap<String, Vec<PropertyDef>> = BTreeMap::new();
+    declared.insert("zzzmod:roundtrip_casing".to_string(), Vec::new());
+    declared.insert(
+        "zzzmod:roundtrip_pillar".to_string(),
+        vec![PropertyDef::new("axis", &["x", "y", "z"])],
+    );
+    let built = create_jar_first_registry(DEFAULT_BASE_STATE_ID, &[], &declared)
+        .expect("synthetic mod block table must build");
+    crate::block_registry::live_mod_publish_block_registry(Some(built));
+    crate::block_registry::block_registry_test_support::reset_dense_registry();
+    crate::block_registry::mod_registry_test_support::reset_item_registry();
+}
+
+/// Every modded state this fixture placed, in placement order. The pillar's two
+/// `axis` values share one block but not one id, so the round trip has to carry
+/// the state, not merely the block.
+#[cfg(feature = "mod-suite")]
+fn modded_roundtrip_states(reg: &crate::block_registry::BReg) -> Vec<((i32, i32, i32), u32)> {
+    use create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
+    let casing = reg.state_of("zzzmod:roundtrip_casing", None);
+    let pillar = reg.state_of("zzzmod:roundtrip_pillar", None);
+    let pillar_x = reg.with_prop(pillar, "axis", "x");
+    let pillar_y = reg.with_prop(pillar, "axis", "y");
+    assert!(
+        casing >= DEFAULT_BASE_STATE_ID
+            && pillar_x >= DEFAULT_BASE_STATE_ID
+            && pillar_y >= DEFAULT_BASE_STATE_ID,
+        "the synthetic table must own the modded id range: \
+         casing={casing} pillar_x={pillar_x} pillar_y={pillar_y}"
+    );
+    assert_ne!(pillar_x, pillar_y, "axis=x and axis=y are distinct states");
+    vec![
+        ((1, 200, 1), casing),
+        ((2, 200, 1), pillar_x),
+        ((2, 200, 2), pillar_y),
+    ]
+}
+
+#[cfg(feature = "mod-suite")]
+#[test]
+fn modded_block_states_round_trip_through_save_and_restart() {
+    use create_adapter::blockstates::DEFAULT_BASE_STATE_ID;
+    if test_support::isolated_world_test() {
+        return;
+    }
+    let _guard = world_guard();
+    let old_world = world().snapshot();
+
+    // ---- 1. The boot that places the blocks. ----
+    publish_modded_roundtrip_registry();
+    let placed = modded_roundtrip_states(breg().expect("the 1.21.1 pack must load for this proof"));
+    for &((x, y, z), state) in &placed {
+        set_block(x, y, z, state);
+        assert_eq!(block_at(x, y, z), state, "the placement itself must take");
+    }
+
+    let mut payload = Vec::new();
+    save_world_into(&mut payload);
+
+    // ---- 2. Simulated restart: no live world, no chunk caches, and a dense
+    // registry rebuilt from a table an independent second publish produced.
+    world().clear();
+    clear_chunk_caches_for_tests();
+    publish_modded_roundtrip_registry();
+    let rebooted = breg().expect("the dense registry rebuilds over the restarted table");
+    for &((x, y, z), state) in &placed {
+        assert_ne!(
+            block_at(x, y, z),
+            state,
+            "the pre-restart world must be gone, or the reload proves nothing"
+        );
+    }
+    assert_eq!(
+        modded_roundtrip_states(rebooted),
+        placed,
+        "the same modded table must assign the same ids on the next boot"
+    );
+
+    // ---- 3. The save restores every modded state id. ----
+    load_world_from(&payload).unwrap();
+    for &((x, y, z), state) in &placed {
+        assert_eq!(
+            block_at_dim(DimId::Overworld, x, y, z),
+            state,
+            "modded state id must survive the save/load round trip"
+        );
+        assert!(
+            state >= DEFAULT_BASE_STATE_ID,
+            "a restored id must still sit in the modded range"
+        );
+    }
+
+    // The restored ids resolve back to the block and state the registry named
+    // before the restart - the half a raw-id comparison would miss.
+    let casing = placed[0].1;
+    let pillar_x = placed[1].1;
+    let pillar_y = placed[2].1;
+    assert_eq!(rebooted.name_of(casing), "zzzmod:roundtrip_casing");
+    assert_eq!(rebooted.name_of(pillar_y), "zzzmod:roundtrip_pillar");
+    assert_eq!(
+        rebooted.canonical_state(pillar_x),
+        "zzzmod:roundtrip_pillar[axis=x]"
+    );
+    assert_eq!(
+        rebooted.canonical_state(pillar_y),
+        "zzzmod:roundtrip_pillar[axis=y]"
+    );
+    assert_eq!(
+        rebooted.properties_of(pillar_y),
+        Some(vec![("axis".to_string(), "y".to_string())]),
+        "the restored state keeps its property, not just its block"
+    );
+
+    // ---- 4. Leave no modded world or table behind for a later fixture. ----
+    world().restore_all(old_world);
+    crate::block_registry::live_mod_publish_block_registry(None);
+    crate::block_registry::block_registry_test_support::reset_dense_registry();
+    crate::block_registry::mod_registry_test_support::reset_item_registry();
+}
+
 // ---------- RCP1 / STA1 per-player gameplay state ----------
 
 fn player_section_frame(body: &[u8], magic: &[u8; 4]) -> Vec<u8> {
