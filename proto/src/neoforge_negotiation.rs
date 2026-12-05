@@ -1154,6 +1154,124 @@ impl RegistrySnapshot {
     }
 }
 
+/// `neoforge:frozen_registry_sync_start` — `VarInt(count)` then one
+/// `ResourceLocation` per registry, the ordered list `SyncRegistries` builds
+/// from `RegistryManager.getRegistryNamesForSyncToClient()`.
+///
+/// The client stores the list as `toSynchronize`, removes each name whose
+/// `neoforge:frozen_registry` snapshot arrives, and disconnects with
+/// `neoforge.network.registries.sync.missing` when the completion payload
+/// arrives with a name still pending. The server must therefore name exactly
+/// the registries it then sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrozenRegistrySyncStartPayload {
+    pub registries: Vec<String>,
+}
+
+impl FrozenRegistrySyncStartPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, LoaderCodecError> {
+        let mut writer = WireWriter::new();
+        self.write(&mut writer)?;
+        Ok(writer.into_vec())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoaderCodecError> {
+        let mut reader = WireReader::new(bytes);
+        let payload = Self::read(&mut reader)?;
+        reader
+            .finish()
+            .map_err(|_| LoaderCodecError::TrailingBytes)?;
+        Ok(payload)
+    }
+
+    pub fn write(&self, writer: &mut WireWriter) -> Result<(), LoaderCodecError> {
+        if self.registries.len() > MAX_REGISTRY_SNAPSHOT_ENTRIES {
+            return Err(LoaderCodecError::TooManyEntries("sync registries"));
+        }
+        writer.write_varint(self.registries.len() as i32);
+        let mut seen = BTreeSet::new();
+        for registry in &self.registries {
+            write_rl(writer, registry)?;
+            if !seen.insert(registry.as_str()) {
+                return Err(LoaderCodecError::DuplicateEntry("sync registry"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
+        let count = reader.read_count(MAX_REGISTRY_SNAPSHOT_ENTRIES)?;
+        let mut registries = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let registry = read_rl(reader)?;
+            if !seen.insert(registry.clone()) {
+                return Err(LoaderCodecError::DuplicateEntry("sync registry"));
+            }
+            registries.push(registry);
+        }
+        Ok(Self { registries })
+    }
+}
+
+/// The `minecraft:item` snapshot a server that publishes the protocol-767 item
+/// id space can state exactly: `VarInt id -> ResourceLocation` over
+/// [`crate::data_v767`]'s dense item table.
+///
+/// `RegistryManager.applySnapshot` disconnects a client that does not know an
+/// entry, so the snapshot may only name entries every vanilla client has. This
+/// table is the same one this crate encodes item stacks with, which makes the
+/// declared ids and the ids on the wire the same numbers by construction.
+pub fn vanilla_item_registry_snapshot() -> RegistrySnapshot {
+    let mut ids = BTreeMap::new();
+    for id in 0..MAX_REGISTRY_SNAPSHOT_ENTRIES {
+        let Ok(id) = i32::try_from(id) else {
+            break;
+        };
+        let Some(name) = crate::data_v767::item_name_by_id(id as u32) else {
+            break;
+        };
+        ids.insert(id, name.to_owned());
+    }
+    RegistrySnapshot {
+        ids,
+        aliases: BTreeMap::new(),
+    }
+}
+
+/// The `neoforge:frozen_registry*` payload registrations NeoForge's
+/// `NetworkInitialization` installs with `event.registrar("1").optional()`:
+/// the sync start and each snapshot are `configurationToClient`
+/// (`PacketFlow::CLIENTBOUND`), the completion is `configurationBidirectional`
+/// and so carries no flow.
+///
+/// A server that runs the frozen registry task declares exactly this set in its
+/// local payload table, which is what puts the three channels into the
+/// negotiated setup — without them the client's
+/// `NetworkRegistry.handleModdedPayload` refuses the payloads as an
+/// unaccepted channel.
+pub fn frozen_registry_sync_registrations() -> Vec<LocalPayloadRegistration> {
+    vec![
+        LocalPayloadRegistration::optional(
+            NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+            "1",
+            ConnectionProtocol::Configuration,
+        ),
+    ]
+}
+
 /// `neoforge:frozen_registry` — `registryName:RL` immediately followed by the
 /// raw `RegistrySnapshot` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3181,5 +3299,125 @@ mod tests {
         assert!(!is_loader_protocol_channel("megu:season_v1"));
         assert_eq!(NEOFORGE_VERSION, "21.1.248");
         assert_eq!(FABRIC_API_VERSION, "0.116.15");
+    }
+
+    /// `FrozenRegistrySyncStartPayload` is `ResourceLocation.list()` — a count
+    /// then plain resource locations, no trailing field.
+    #[test]
+    fn frozen_registry_sync_start_golden_and_bounds() {
+        let payload = FrozenRegistrySyncStartPayload {
+            registries: vec!["minecraft:item".to_owned()],
+        };
+        assert_eq!(
+            payload.encode().unwrap(),
+            [vec![1], utf("minecraft:item")].concat()
+        );
+        assert_eq!(
+            FrozenRegistrySyncStartPayload::decode(&payload.encode().unwrap()).unwrap(),
+            payload
+        );
+        assert_eq!(
+            FrozenRegistrySyncStartPayload::decode(&[0]).unwrap(),
+            FrozenRegistrySyncStartPayload::default()
+        );
+        // A repeated registry would make the client's `toSynchronize` set
+        // shrink twice for one snapshot, hiding a missing payload.
+        assert_eq!(
+            FrozenRegistrySyncStartPayload::decode(&[2, 1, b'a', 1, b'a']),
+            Err(LoaderCodecError::DuplicateEntry("sync registry"))
+        );
+        // A truncated name is a forged length, not an empty registry name.
+        assert!(FrozenRegistrySyncStartPayload::decode(&[1, 4, b'a']).is_err());
+    }
+
+    /// The published item snapshot is the dense protocol-767 table: ids from
+    /// zero without gaps, every value an entry a vanilla client knows.
+    #[test]
+    fn vanilla_item_snapshot_states_the_protocol_table() {
+        let snapshot = vanilla_item_registry_snapshot();
+        assert!(snapshot.aliases.is_empty());
+        assert!(snapshot.ids.len() > 1_000, "{}", snapshot.ids.len());
+        for (index, (id, name)) in snapshot.ids.iter().enumerate() {
+            assert_eq!(*id, index as i32);
+            assert_eq!(
+                crate::data_v767::item_name_by_id(*id as u32),
+                Some(name.as_str())
+            );
+            assert!(name.starts_with("minecraft:"), "{name}");
+        }
+        assert_eq!(
+            crate::data_v767::item_name_by_id(snapshot.ids.len() as u32),
+            None,
+            "the snapshot ends where the table ends"
+        );
+    }
+
+    /// The three `neoforge:frozen_registry*` registrations are the ones
+    /// `NetworkInitialization` declares with `registrar("1").optional()`, so a
+    /// peer that speaks NeoForge negotiates all three into the setup.
+    #[test]
+    fn frozen_registry_registrations_negotiate_into_the_setup() {
+        let local = frozen_registry_sync_registrations();
+        assert_eq!(local.len(), 3);
+        for registration in &local {
+            assert_eq!(registration.protocol, ConnectionProtocol::Configuration);
+            assert_eq!(registration.version, "1");
+            assert!(registration.optional, "NeoForge registers these optional");
+        }
+        assert_eq!(
+            local
+                .iter()
+                .map(|registration| (registration.id.as_str(), registration.flow))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+                    Some(PacketFlow::Clientbound)
+                ),
+                (
+                    NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                    Some(PacketFlow::Clientbound)
+                ),
+                (NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, None),
+            ]
+        );
+
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Configuration,
+                components: local
+                    .iter()
+                    .map(|registration| {
+                        let mut component = ModdedNetworkQueryComponent::new(&registration.id, "1");
+                        if let Some(flow) = registration.flow {
+                            component = component.with_flow(flow);
+                        }
+                        component.optional(true)
+                    })
+                    .collect(),
+            }],
+        };
+        let negotiation = NeoForgeNegotiation::new(local).unwrap();
+        let result = negotiation.negotiate(&query);
+        assert!(result.is_accepted(), "{:?}", result.failure_reasons());
+        assert!(result.dropped_optional.is_empty());
+        assert_eq!(
+            result.setup.groups.len(),
+            1,
+            "one protocol carried a channel"
+        );
+        assert_eq!(
+            result.setup.groups[0]
+                .channels
+                .iter()
+                .map(|channel| channel.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+            ],
+            "the setup lists the matched channels in id order"
+        );
     }
 }

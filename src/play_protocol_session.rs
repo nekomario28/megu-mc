@@ -121,24 +121,49 @@ pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// NeoForge loader negotiation over the configuration phase
+// NeoForge loader handshake over the configuration phase
 //
 // Vanilla 1.21.1 has no loader handshake: the configuration phase is a fixed
 // packet sequence and the play phase assumes both sides agree on the payload
-// table. NeoForge 20.5+ (and Forge 20.5+, and the Forgified-Fabric connector)
-// inserts a `c:version` exchange before the phase's own tasks, and a client
-// that offers modded channels expects the server's answer before it builds its
-// play-side table. Until now those configuration `custom_payload` (`0x02`)
-// frames were consumed and dropped by `run_config_exchange`, so a NeoForge
-// client silently lost every mod channel it had negotiated.
+// table. NeoForge 21.1 inserts one, and a modded client that is not admitted
+// through it *disconnects itself*: `NetworkRegistry.initializeOtherConnection`
+// (client) runs when the server's `minecraft:brand` arrives without a prior
+// `neoforge:register` query, negotiates the client's own payload table against
+// an empty server one, and aborts with
+// `neoforge.network.negotiation.failure.vanilla.server.not_supported` as soon
+// as a single installed mod registered a required channel.
 //
-// The handshake below runs *ahead* of the exchange, and only for a peer that
-// identified itself as a common-networking loader from its own
-// `minecraft:brand` announce — which every vanilla, Fabric and NeoForge client
-// sends as the first two configuration frames. A vanilla peer therefore pays
-// one decode of a frame the phase would have dropped anyway and receives no
-// extra packet, so `--features mod-suite` builds keep a vanilla join
-// byte-identical to a default build's.
+// The order below is the NeoForge patch to
+// `ServerConfigurationPacketListenerImpl.startConfiguration` (NeoForge
+// 21.1.219 userdev `patches/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java.patch`;
+// 21.1.172 carries the same patch):
+//
+// 1. `minecraft:unregister` with `getInitialServerUnregisterChannels()`,
+// 2. `minecraft:register` with `getInitialListeningChannels()` — the
+//    `BUILTIN_PAYLOADS` key set,
+// 3. the `neoforge:register` query with an **empty** map,
+// 4. `ping` id 0.
+//
+// All four go out before vanilla's `brand`, so the client has already moved to
+// `ConnectionType.NEOFORGE` (and answered the query) by the time it sees the
+// brand or `update_enabled_features` and would otherwise fall back to the
+// "other" path. Upstream additionally waits for pong 0 before running the
+// vanilla prologue; this server gates on the client's `select_known_packs`
+// answer instead, which the client cannot send before it has answered the
+// query (its answer is written on receipt, ahead of the brand it also answers),
+// so the same ordering holds without making every vanilla login wait for a
+// pong.
+//
+// A peer that never answers the query keeps the plain vanilla sequence: it
+// receives four frames vanilla clients already handle — `minecraft:register` /
+// `minecraft:unregister` are `DinnerboneProtocolUtils` NUL-terminated channel
+// names, and `neoforge:register` is an unknown channel it discards as a
+// `DiscardedPayload`.
+//
+// The codecs and the negotiation algorithm are `megu_proto::neoforge_negotiation`
+// (verified against `NetworkRegistry`, `NetworkComponentNegotiator` and the
+// payload records of the pinned 21.1.172 sources); this file owns only the
+// configuration-phase order and the socket writes.
 // ---------------------------------------------------------------------------
 
 /// Configuration clientbound `custom_payload` id in protocol 767: the
@@ -147,22 +172,77 @@ pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
 const CONFIG_S2C_CUSTOM_PAYLOAD_ID: i64 = 0x01;
 /// Configuration serverbound `custom_payload` id (`0x02`).
 const CONFIG_C2S_CUSTOM_PAYLOAD_ID: i64 = 0x02;
-/// The channel a client identifies itself on when the phase opens.
-const CONFIG_BRAND_CHANNEL: &str = "minecraft:brand";
-/// How long the phase waits for the peer's brand announce. Vanilla, Fabric and
-/// NeoForge clients all send it immediately behind their client information, so
-/// this window is only spent by a proxied or scripted peer — which then keeps
-/// the plain vanilla sequence.
-const CONFIG_BRAND_WAIT_MS: u64 = 250;
-/// Whole-handshake budget once the peer is known to be a common-networking
-/// loader. `c:version` → `c:register` → query → setup is one round trip each,
-/// so the budget bounds a peer that stops answering instead of hanging the
-/// login thread.
-const CONFIG_NEGOTIATION_MS: u64 = 1000;
+/// Configuration clientbound `ping` (`0x05`), whose id the prologue sets to 0.
+const CONFIG_S2C_PING_ID: i64 = 0x05;
+/// The ping id `startConfiguration` sends.
+const CONFIG_NEO_PING_ID: i32 = 0;
+/// How long the phase waits for the peer's `frozen_registry_sync_completed`
+/// before continuing without it. A real NeoForge client answers immediately;
+/// the budget bounds one that stops mid-task, and losing the answer costs only
+/// the registry remap, never the connection.
+const CONFIG_NEO_FROZEN_SYNC_WAIT_MS: u64 = 5_000;
+
+/// `NetworkRegistry.getInitialServerUnregisterChannels()`: the channels the
+/// phase forgets before re-registering. Upstream adds every optional
+/// serverbound *play* registration; this server registers no mod play payload
+/// in the configuration phase, so the vanilla pair is the whole list.
+const CONFIG_NEO_INITIAL_UNREGISTER: &[&str] = &["minecraft:register", "minecraft:unregister"];
+
+/// Where one connection's loader handshake stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigNeoState {
+    /// The prologue went out; the peer's `neoforge:register` answer has not
+    /// arrived, so the peer may still be vanilla.
+    Querying,
+    /// Negotiated: `neoforge:network` carried the accepted setup.
+    Accepted,
+    /// The frozen-registry task ran and the peer confirmed it.
+    Synced,
+}
+
+/// One connection's loader handshake: the local payload table the server
+/// declares, plus how far the exchange got.
+struct ConfigNeoHandshake {
+    negotiation: megu_proto::neoforge_negotiation::NeoForgeNegotiation,
+    state: ConfigNeoState,
+    /// The setup that went out. `NetworkRegistry.hasChannel` reads the same
+    /// table back before it runs a configuration task, which is how upstream
+    /// decides whether a peer can accept the frozen-registry payloads at all.
+    setup: megu_proto::neoforge_negotiation::ModdedNetworkPayload,
+}
+
+/// The local payload table: every channel a `mod-suite` JVM registered, plus
+/// the `neoforge:frozen_registry*` trio this server always implements. A
+/// default build registers no mod channels at all, so the trio is the table.
+fn config_neo_local_table() -> Vec<megu_proto::neoforge_negotiation::LocalPayloadRegistration> {
+    let mut local = live_mod_loader_payload_registrations();
+    local.extend(megu_proto::neoforge_negotiation::frozen_registry_sync_registrations());
+    local
+}
+
+/// `Some` when the table validates; `None` means the phase keeps the plain
+/// vanilla sequence (an invalid local table is a build defect, and inventing
+/// channels for it would be worse than not negotiating).
+fn config_neo_begin() -> Option<ConfigNeoHandshake> {
+    let table = config_neo_local_table();
+    match megu_proto::neoforge_negotiation::NeoForgeNegotiation::new(table) {
+        Ok(negotiation) => Some(ConfigNeoHandshake {
+            negotiation,
+            state: ConfigNeoState::Querying,
+            setup: megu_proto::neoforge_negotiation::ModdedNetworkPayload::default(),
+        }),
+        Err(error) => {
+            eprintln!(
+                "[spine] loader payload table rejected ({error}); configuration stays vanilla"
+            );
+            None
+        }
+    }
+}
 
 /// Write one configuration `custom_payload` (`0x01`): `VarInt(len) + channel`
 /// then the raw payload, the body shape every `custom_payload` in this crate
-/// uses. `send_packet` owns the length prefix and compression state, so this
+/// uses. `write_frame` owns the length prefix and compression state, so this
 /// rides the same synchronous writer the rest of the phase does.
 fn send_config_custom_payload(
     s: &mut TcpStream,
@@ -193,156 +273,306 @@ fn decode_config_custom_payload(body: &[u8]) -> Option<(String, Vec<u8>)> {
     ))
 }
 
-/// One `minecraft:brand` body: `VarInt(len) + UTF-8`, read lossily because the
-/// answer only selects a handshake, never a privilege.
-fn decode_config_brand(payload: &[u8]) -> String {
-    let mut rest = payload;
-    let Some(len) = read_protocol_i32(&mut rest).and_then(|n| usize::try_from(n).ok()) else {
-        return String::new();
+/// The prologue's `custom_payload` frames, in order: the two channel
+/// announcements and the `neoforge:register` query. Split from the writer so the
+/// bodies are testable without a socket.
+fn config_neo_prologue_frames() -> Result<Vec<(&'static str, Vec<u8>)>, &'static str> {
+    use megu_proto::channel_router::encode_register_payload;
+    use megu_proto::neoforge_negotiation::{
+        ModdedNetworkQueryPayload, BUILTIN_PRE_NEGOTIATION_CHANNELS, NEOFORGE_REGISTER_CHANNEL,
     };
-    String::from_utf8_lossy(&rest[..len.min(rest.len())]).into_owned()
+
+    let forgot =
+        encode_register_payload(CONFIG_NEO_INITIAL_UNREGISTER).map_err(|_| "unregister body")?;
+    let listening =
+        encode_register_payload(BUILTIN_PRE_NEGOTIATION_CHANNELS).map_err(|_| "register body")?;
+    let query = ModdedNetworkQueryPayload::default()
+        .encode()
+        .map_err(|_| "query body")?;
+    Ok(vec![
+        ("minecraft:unregister", forgot),
+        ("minecraft:register", listening),
+        (NEOFORGE_REGISTER_CHANNEL, query),
+    ])
 }
 
-/// One configuration read for the handshake ahead of the exchange.
-enum ConfigNegotiationRead {
-    /// A `custom_payload` the loader handshake may consume.
-    Custom(String, Vec<u8>),
-    /// A frame the phase serviced inline, or one it cannot act on before its own
-    /// solicitations go out — the caller keeps reading either way.
-    Serviced,
-    /// The poll window elapsed with nothing to read.
-    Idle,
-    /// The connection is over: EOF, an malformed client record or a flood.
-    Abort,
+/// The prologue `run_config_exchange` sends before the vanilla stream: the two
+/// channel announcements, the `neoforge:register` query and ping id 0.
+fn send_config_neo_prologue(s: &mut TcpStream, compression: Option<usize>) -> std::io::Result<()> {
+    let frames = config_neo_prologue_frames()
+        .map_err(|what| std::io::Error::new(std::io::ErrorKind::InvalidData, what))?;
+    for (channel, body) in frames {
+        send_config_custom_payload(s, compression, channel, &body)?;
+    }
+    let mut ping = Vec::new();
+    write_varint(&mut ping, CONFIG_S2C_PING_ID);
+    ping.extend_from_slice(&CONFIG_NEO_PING_ID.to_be_bytes());
+    write_frame(s, &ping, compression)
 }
 
-/// Poll one configuration frame for the handshake.
-///
-/// Nothing has been written in this phase when this runs, so the only frames a
-/// conforming client can have in flight are its `0x00` client information and
-/// its `0x02` custom payloads: `select_known_packs` (`0x07`) answers our own
-/// `0x0e`, finish (`0x03`) answers our finish, and keep-alive (`0x04`), pong
-/// (`0x05`) and pack status (`0x06`) all answer packets the exchange has not
-/// sent yet. Those, and anything else, are dropped here rather than trusted;
-/// the exchange re-asks for everything it actually needs.
-fn config_negotiation_read(
+/// `NetworkPayloadSetup.from(results)` keys one group per `ConnectionProtocol`
+/// the server has a payload table for, so both phases are named even when no
+/// channel survived negotiation. A peer reads the map the same way whether or
+/// not the empty groups are present; keeping them matches the reference bytes.
+fn config_neo_seed_setup_protocols(
+    setup: &mut megu_proto::neoforge_negotiation::ModdedNetworkPayload,
+) {
+    use megu_proto::neoforge_negotiation::{ConnectionProtocol, ModdedNetworkSetupGroup};
+    for protocol in [ConnectionProtocol::Configuration, ConnectionProtocol::Play] {
+        if !setup.groups.iter().any(|group| group.protocol == protocol) {
+            setup.groups.push(ModdedNetworkSetupGroup {
+                protocol,
+                channels: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Answer one serverbound `custom_payload` (`0x02`) inside the configuration
+/// phase. Returns `false` when the connection is over (the disconnect was
+/// written here), `true` when the phase may continue.
+fn config_neo_handle_payload(
     s: &mut TcpStream,
-    rx: &mut RxBuf,
     compression: Option<usize>,
-    rate: &mut connection_limits::PacketRateLimit,
     link: &mut ConfigLink,
-) -> ConfigNegotiationRead {
-    let (pid, body) = match rx.next(s) {
-        RxOut::Closed => return ConfigNegotiationRead::Abort,
-        RxOut::Idle => return ConfigNegotiationRead::Idle,
-        RxOut::Frame(pid, body) => (pid, body),
+    channel: &str,
+    payload: &[u8],
+) -> bool {
+    use megu_proto::neoforge_negotiation::{
+        ConnectionProtocol, ModdedNetworkQueryPayload,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, NEOFORGE_NETWORK_CHANNEL,
+        NEOFORGE_REGISTER_CHANNEL, NEOFORGE_SETUP_FAILED_CHANNEL,
     };
-    // Counted exactly like `config_next_frame` does: the handshake must not be a
-    // way around the phase's packet budget.
-    let received_at = Instant::now();
-    if !rate.allow(received_at) {
-        if rate.should_disconnect(received_at) {
-            send_config_disconnect(s, compression, "Packet rate limit exceeded");
-            return ConfigNegotiationRead::Abort;
-        }
-        return ConfigNegotiationRead::Serviced;
-    }
-    match pid {
-        0x00 => {
-            if record_config_client_information(link, &body).is_some() {
-                ConfigNegotiationRead::Serviced
-            } else {
-                send_config_disconnect(s, compression, "Invalid client information");
-                ConfigNegotiationRead::Abort
+
+    let Some(neo) = link.neo.as_mut() else {
+        // The prologue never went out (a local table that failed validation),
+        // so no answer is owed and nothing here may be trusted.
+        return true;
+    };
+    match channel {
+        NEOFORGE_REGISTER_CHANNEL => {
+            if neo.state != ConfigNeoState::Querying {
+                return true;
             }
-        }
-        0x01 => {
-            if let Some((key, payload)) = decode_cookie_response(&body) {
-                link.cookies.insert(key, payload);
+            let Ok(query) = ModdedNetworkQueryPayload::decode(payload) else {
+                send_config_disconnect(s, compression, "Invalid modded network query");
+                return false;
+            };
+            let result = neo.negotiation.negotiate(&query);
+            if !result.is_accepted() {
+                // Upstream order: the reason payload, then the disconnect, so a
+                // NeoForge client can render `ModMismatchDisconnectedScreen`.
+                let failures = result.failures.clone().unwrap_or_default();
+                if let Ok(body) = failures.encode() {
+                    let _ = send_config_custom_payload(
+                        s,
+                        compression,
+                        NEOFORGE_SETUP_FAILED_CHANNEL,
+                        &body,
+                    );
+                }
+                let rejected = result.failure_reasons();
+                let names: Vec<&str> = rejected.iter().map(|(id, _)| id.as_str()).collect();
+                eprintln!(
+                    "[spine] loader negotiation rejected this client: it requires {} channel(s) this server does not provide ({})",
+                    names.len(),
+                    names.join(", ")
+                );
+                send_config_disconnect(
+                    s,
+                    compression,
+                    "Incompatible client! This server does not provide the mod channels your client requires.",
+                );
+                return false;
             }
-            ConfigNegotiationRead::Serviced
+            let mut setup = result.setup.clone();
+            config_neo_seed_setup_protocols(&mut setup);
+            let Ok(body) = setup.encode() else {
+                send_config_disconnect(s, compression, "Invalid modded network setup");
+                return false;
+            };
+            if send_config_custom_payload(s, compression, NEOFORGE_NETWORK_CHANNEL, &body).is_err()
+            {
+                return false;
+            }
+            // `initializeNeoForgeConnection` follows the setup with the initial
+            // listening channels plus every negotiated configuration channel.
+            let mut listening: Vec<String> =
+                megu_proto::neoforge_negotiation::BUILTIN_PRE_NEGOTIATION_CHANNELS
+                    .iter()
+                    .map(|channel| (*channel).to_owned())
+                    .collect();
+            listening.extend(
+                setup
+                    .groups
+                    .iter()
+                    .filter(|group| group.protocol == ConnectionProtocol::Configuration)
+                    .flat_map(|group| group.channels.iter().map(|entry| entry.id.clone())),
+            );
+            let Ok(body) = megu_proto::channel_router::encode_register_payload(&listening) else {
+                send_config_disconnect(s, compression, "Invalid modded network setup");
+                return false;
+            };
+            if send_config_custom_payload(s, compression, "minecraft:register", &body).is_err() {
+                return false;
+            }
+            neo.setup = setup;
+            neo.state = ConfigNeoState::Accepted;
+            true
         }
-        CONFIG_C2S_CUSTOM_PAYLOAD_ID => match decode_config_custom_payload(&body) {
-            Some((channel, payload)) => ConfigNegotiationRead::Custom(channel, payload),
-            None => ConfigNegotiationRead::Serviced,
-        },
-        _ => ConfigNegotiationRead::Serviced,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL => {
+            if neo.state == ConfigNeoState::Accepted {
+                neo.state = ConfigNeoState::Synced;
+            }
+            true
+        }
+        _ => {
+            // `NetworkRegistry.isModdedPayload` is "not in the `minecraft`
+            // namespace": vanilla traffic on this id (the client's own
+            // `minecraft:brand`, the register/unregister pair the prologue
+            // announces) is not a channel violation and is ignored here.
+            if channel.starts_with("minecraft:") {
+                return true;
+            }
+            // `handleModdedPayload`: a modded channel that is not in the setup
+            // is a protocol violation, not a payload to drop silently.
+            eprintln!(
+                "[spine] configuration payload on unnegotiated channel {channel}; disconnecting"
+            );
+            send_config_disconnect(
+                s,
+                compression,
+                "Received a modded payload on an unknown or unaccepted channel.",
+            );
+            false
+        }
     }
 }
 
-/// Drive the NeoForge loader handshake for this connection, or return `true`
-/// immediately when the peer is not a common-networking loader.
+/// The `SyncRegistries` task bodies, in upstream order: the sync start naming
+/// exactly the registries that follow, one `neoforge:frozen_registry` per
+/// registry, then the completion marker.
 ///
-/// Returns `false` only when the connection must abort; every non-loader peer —
-/// vanilla, Fabric without the connector, a proxy that strips the brand — keeps
-/// the untouched configuration sequence.
-fn config_neoforge_negotiation(
+/// Only `minecraft:item` is published. Its ids are the protocol-767 item table
+/// this server already encodes item stacks with, so the snapshot states the
+/// server's own id space and every value is an entry a vanilla client has
+/// (`RegistryManager.applySnapshot` disconnects on an entry the client does not
+/// know, so a registry this server cannot state exactly is left out rather than
+/// guessed). `minecraft:block` is deliberately absent: this server owns
+/// blockstate ids, not block ids, and `RegistrySnapshot` carries registry entry
+/// ids (see `FrozenRegistryPayload`'s codec note).
+fn config_neo_frozen_sync_frames() -> Vec<(&'static str, Vec<u8>)> {
+    use megu_proto::neoforge_negotiation::{
+        vanilla_item_registry_snapshot, FrozenRegistryPayload, FrozenRegistrySyncStartPayload,
+        NEOFORGE_FROZEN_REGISTRY_CHANNEL, NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+    };
+
+    let registry = "minecraft:item".to_owned();
+    let start = FrozenRegistrySyncStartPayload {
+        registries: vec![registry.clone()],
+    };
+    let snapshot = FrozenRegistryPayload {
+        registry,
+        snapshot: vanilla_item_registry_snapshot(),
+    };
+    let mut frames = Vec::with_capacity(3);
+    if let Ok(body) = start.encode() {
+        frames.push((NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL, body));
+    }
+    if let Ok(body) = snapshot.encode() {
+        frames.push((NEOFORGE_FROZEN_REGISTRY_CHANNEL, body));
+    }
+    // `FrozenRegistrySyncCompletedPayload` is `StreamCodec.unit`: an empty body.
+    frames.push((NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, Vec::new()));
+    frames
+}
+
+/// `NetworkRegistry.hasChannel` over a negotiated setup: `true` when every
+/// `neoforge:frozen_registry*` payload was matched for the configuration phase.
+fn config_neo_setup_speaks_frozen_sync(
+    setup: &megu_proto::neoforge_negotiation::ModdedNetworkPayload,
+) -> bool {
+    use megu_proto::neoforge_negotiation::{
+        ConnectionProtocol, NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+    };
+
+    let Some(group) = setup
+        .groups
+        .iter()
+        .find(|group| group.protocol == ConnectionProtocol::Configuration)
+    else {
+        return false;
+    };
+    [
+        NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+    ]
+    .iter()
+    .all(|channel| group.channels.iter().any(|entry| entry.id == *channel))
+}
+
+/// Run the early frozen-registry task for a negotiated NeoForge peer: send the
+/// three payloads, then wait for the peer's own completion answer.
+///
+/// A peer that does not answer loses only the registry remap, so the wait is
+/// bounded and its expiry is logged rather than fatal; a peer that disconnects
+/// mid-task ends the phase as any other disconnect does.
+///
+/// The task runs where upstream's early task runs — before the known-packs
+/// offer — so a loader peer cannot have answered `select_known_packs` yet and
+/// this loop never consumes a frame the exchange is still waiting for.
+fn config_neo_run_frozen_sync(
     s: &mut TcpStream,
     rx: &mut RxBuf,
     compression: Option<usize>,
     rate: &mut connection_limits::PacketRateLimit,
     link: &mut ConfigLink,
 ) -> bool {
-    // The exchange's own poll cadence; without it a peer that stays silent would
-    // hold the login thread on the preplay read timeout instead.
-    s.set_read_timeout(Some(Duration::from_millis(CONFIG_BRAND_WAIT_MS)))
-        .ok();
-    let brand_deadline = Instant::now() + Duration::from_millis(CONFIG_BRAND_WAIT_MS);
-    let mut brand: Option<String> = None;
-    while brand.is_none() {
-        if Instant::now() >= brand_deadline {
+    let Some(neo) = link.neo.as_ref() else {
+        return true;
+    };
+    if neo.state != ConfigNeoState::Accepted {
+        return true;
+    }
+    if !config_neo_setup_speaks_frozen_sync(&neo.setup) {
+        // `ConfigurationInitialization.configureEarlyTasks` runs the task only
+        // when the negotiated table carries all three channels. A peer that
+        // never advertised them would refuse the payloads as an unaccepted
+        // channel, so the remap is skipped rather than forced.
+        eprintln!(
+            "[spine] loader peer did not negotiate the frozen registry channels; skipping the registry remap"
+        );
+        return true;
+    }
+    for (channel, body) in config_neo_frozen_sync_frames() {
+        if send_config_custom_payload(s, compression, channel, &body).is_err() {
+            return false;
+        }
+    }
+    // The exchange sets this cadence only after the prefix is written, and this
+    // task runs inside it, so the wait loop needs its own.
+    s.set_read_timeout(Some(Duration::from_millis(250))).ok();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(CONFIG_NEO_FROZEN_SYNC_WAIT_MS) {
+        if link
+            .neo
+            .as_ref()
+            .is_some_and(|neo| neo.state == ConfigNeoState::Synced)
+        {
             return true;
         }
-        match config_negotiation_read(s, rx, compression, rate, link) {
-            ConfigNegotiationRead::Abort => return false,
-            ConfigNegotiationRead::Idle | ConfigNegotiationRead::Serviced => {}
-            ConfigNegotiationRead::Custom(channel, payload) => {
-                if channel == CONFIG_BRAND_CHANNEL {
-                    brand = Some(decode_config_brand(&payload));
-                }
-            }
+        match config_next_frame(s, rx, compression, rate, link) {
+            ConfigPoll::Abort => return false,
+            ConfigPoll::Frame(..) | ConfigPoll::Serviced => continue,
         }
     }
-    let Some(brand) = brand else {
-        return true;
-    };
-    if !live_mod_brand_speaks_common_networking(&brand) {
-        return true;
-    }
-    // `None` on a default build (no loader payload table exists) and on a
-    // `mod-suite` build whose table failed validation: no packet is sent.
-    let Some(mut negotiation) = live_mod_config_negotiation_begin() else {
-        return true;
-    };
-    let Some((channel, body)) = negotiation.opening() else {
-        return true;
-    };
-    if send_config_custom_payload(s, compression, channel, &body).is_err() {
-        return false;
-    }
-    let handshake_deadline = Instant::now() + Duration::from_millis(CONFIG_NEGOTIATION_MS);
-    while !negotiation.is_done() {
-        if Instant::now() >= handshake_deadline {
-            // The peer stopped answering mid-handshake. What it already agreed
-            // to is armed; the play phase simply advertises the subset.
-            eprintln!(
-                "[spine] NeoForge configuration handshake incomplete; continuing with the negotiated subset"
-            );
-            break;
-        }
-        match config_negotiation_read(s, rx, compression, rate, link) {
-            ConfigNegotiationRead::Abort => return false,
-            ConfigNegotiationRead::Idle | ConfigNegotiationRead::Serviced => {}
-            ConfigNegotiationRead::Custom(channel, payload) => {
-                if let Some((answer_channel, answer)) = negotiation.step(&channel, &payload) {
-                    if send_config_custom_payload(s, compression, answer_channel, &answer).is_err()
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
+    eprintln!(
+        "[spine] configured loader peer did not confirm the frozen registry sync; continuing without the remap"
+    );
     true
 }
 
@@ -582,14 +812,8 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // bare replay. `rx` buffers partial frames across the poll timeouts.
     let mut rx = RxBuf::new(compression);
     let mut link = ConfigLink::new(client_view);
-    // Loader negotiation runs before the exchange, while nothing has been
-    // written in this phase yet: the only frames in flight are the peer's client
-    // information and its `0x02` custom payloads, which is exactly the window
-    // `config_negotiation_read` documents. A vanilla peer keeps the plain
-    // sequence, so this is one frame decode for it and zero extra packets.
-    if !config_neoforge_negotiation(&mut s, &mut rx, compression, &mut preplay_rate, &mut link) {
-        return None;
-    }
+    // The loader prologue and its answers are `run_config_exchange`'s: it owns
+    // the phase's order, including where the frozen-registry task runs.
     if !run_config_exchange(
         &mut s,
         &mut rx,
@@ -1777,12 +2001,17 @@ mod set_clientinfo_1_session_tests {
     }
 }
 
-/// The configuration-phase loader relay on real sockets: a vanilla brand never
-/// earns a packet, a NeoForge brand walks `c:version` → `c:register` →
-/// `neoforge:network`, and the play-session leases drop exactly what they own.
+/// The configuration-phase loader handshake on real sockets: the prologue the
+/// phase opens with, the answer pair the query earns, the frozen-registry round
+/// trip, and the rejection disconnect a required channel causes.
 #[cfg(test)]
 mod config_negotiation_session_tests {
     use super::*;
+    use megu_proto::channel_router::decode_register_payload;
+    use megu_proto::neoforge_negotiation::{
+        ConnectionProtocol, ModdedNetworkQueryComponent, ModdedNetworkQueryGroup,
+        ModdedNetworkQueryPayload, NEOFORGE_REGISTER_CHANNEL,
+    };
 
     /// One uncompressed configuration frame: `VarInt(len)` + `VarInt(id)` +
     /// body, the shape `RxBuf` decodes.
@@ -1805,30 +2034,7 @@ mod config_negotiation_session_tests {
         body
     }
 
-    /// The `0x00` body this file's other tests already use: `en_us`, view
-    /// distance 8, full chat, main hand 1, no filtering, listing on.
-    fn client_information_body() -> Vec<u8> {
-        let mut body = Vec::new();
-        write_str(&mut body, "en_us");
-        body.push(8);
-        write_varint(&mut body, 0);
-        body.push(1);
-        body.push(0x7f);
-        write_varint(&mut body, 1);
-        body.push(0);
-        body.push(0);
-        body
-    }
-
-    /// `minecraft:brand`'s body: one `VarInt(len) + UTF-8` string.
-    fn brand_body(brand: &str) -> Vec<u8> {
-        let mut body = Vec::new();
-        write_str(&mut body, brand);
-        body
-    }
-
     /// Read one uncompressed frame from `stream` as `(id, body)`.
-    #[cfg(feature = "mod-suite")]
     fn read_frame(stream: &mut TcpStream) -> Option<(i64, Vec<u8>)> {
         let mut length = 0i64;
         let mut shift = 0;
@@ -1851,6 +2057,13 @@ mod config_negotiation_session_tests {
         Some((id, rest.to_vec()))
     }
 
+    /// Read one clientbound `custom_payload` and split it.
+    fn read_custom_payload(peer: &mut TcpStream) -> (String, Vec<u8>) {
+        let (id, body) = read_frame(peer).expect("a configuration frame");
+        assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
+        decode_config_custom_payload(&body).expect("a payload body")
+    }
+
     /// A connected loopback pair: `(server-side, peer-side)`.
     fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1859,174 +2072,216 @@ mod config_negotiation_session_tests {
         let (server, _) = listener.accept().expect("accept");
         server.set_nodelay(true).ok();
         peer.set_nodelay(true).ok();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
         (server, peer)
     }
 
-    /// A vanilla peer keeps the untouched configuration sequence: its record is
-    /// serviced and not one byte goes back on the socket.
-    #[test]
-    fn vanilla_brand_never_opens_a_loader_handshake() {
-        let (mut server, mut peer) = loopback_pair();
-        peer.write_all(&config_frame(0x00, &client_information_body()))
-            .expect("client information");
-        peer.write_all(&config_frame(
-            0x02,
-            &custom_payload_body(CONFIG_BRAND_CHANNEL, &brand_body("vanilla")),
-        ))
-        .expect("brand announce");
-        peer.set_read_timeout(Some(Duration::from_millis(200))).ok();
-
-        let mut rx = RxBuf::new(None);
-        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
-        let mut link = ConfigLink::new(8);
-        assert!(config_neoforge_negotiation(
-            &mut server,
-            &mut rx,
-            None,
-            &mut rate,
-            &mut link
-        ));
-        assert!(
-            link.client_information.is_some(),
-            "the peer's client information is serviced by the relay"
-        );
-        let mut buf = [0u8; 64];
-        match peer.read(&mut buf) {
-            Err(error) => assert!(
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ),
-                "unexpected read error: {error}"
-            ),
-            Ok(read) => {
-                panic!("a vanilla peer must get no configuration payload, got {read} bytes")
-            }
-        }
+    /// The peer's `neoforge:register` answer for `components`.
+    fn query_answer(components: Vec<ModdedNetworkQueryComponent>) -> Vec<u8> {
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Configuration,
+                components,
+            }],
+        };
+        custom_payload_body(
+            NEOFORGE_REGISTER_CHANNEL,
+            &query.encode().expect("a query body"),
+        )
     }
 
-    /// A peer that never announces a brand — a proxy or a scripted client — also
-    /// keeps the vanilla sequence; the relay only spends its bounded window.
-    #[test]
-    fn a_peer_without_a_brand_keeps_the_vanilla_sequence() {
-        let (mut server, mut peer) = loopback_pair();
-        peer.write_all(&config_frame(0x00, &client_information_body()))
-            .expect("client information");
-        peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
-
-        let mut rx = RxBuf::new(None);
-        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
+    /// A `ConfigLink` whose prologue went out, plus its poll state.
+    fn linked(server: &mut TcpStream) -> (ConfigLink, RxBuf, connection_limits::PacketRateLimit) {
+        server
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .ok();
         let mut link = ConfigLink::new(8);
-        let started = Instant::now();
-        assert!(config_neoforge_negotiation(
+        link.neo = config_neo_begin();
+        (
+            link,
+            RxBuf::new(None),
+            connection_limits::PacketRateLimit::new(Instant::now()),
+        )
+    }
+
+    /// `startConfiguration`'s prologue, frame for frame, before any vanilla
+    /// packet: two channel announcements, an empty query and ping 0.
+    #[test]
+    fn prologue_writes_the_four_upstream_frames() {
+        let (mut server, mut peer) = loopback_pair();
+        send_config_neo_prologue(&mut server, None).expect("the prologue writes");
+
+        let (channel, body) = read_custom_payload(&mut peer);
+        assert_eq!(channel, "minecraft:unregister");
+        assert_eq!(
+            decode_register_payload(&body).expect("a channel body"),
+            CONFIG_NEO_INITIAL_UNREGISTER
+                .iter()
+                .map(|channel| (*channel).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        let (channel, body) = read_custom_payload(&mut peer);
+        assert_eq!(channel, "minecraft:register");
+        assert_eq!(
+            decode_register_payload(&body).expect("a channel body"),
+            megu_proto::neoforge_negotiation::BUILTIN_PRE_NEGOTIATION_CHANNELS
+                .iter()
+                .map(|channel| (*channel).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        let (channel, body) = read_custom_payload(&mut peer);
+        assert_eq!(channel, NEOFORGE_REGISTER_CHANNEL);
+        assert_eq!(
+            body,
+            vec![0],
+            "startConfiguration sends the query with an empty map"
+        );
+
+        let (id, body) = read_frame(&mut peer).expect("the prologue ping");
+        assert_eq!(id, CONFIG_S2C_PING_ID);
+        assert_eq!(body, CONFIG_NEO_PING_ID.to_be_bytes());
+    }
+
+    /// The answer pair: the peer's query earns `neoforge:network` plus the
+    /// re-registered channel list, and the frozen-registry task then runs and
+    /// waits for the peer's own completion.
+    #[test]
+    fn query_answer_earns_the_setup_and_then_the_frozen_registry_task() {
+        let (mut server, mut peer) = loopback_pair();
+        let (mut link, mut rx, mut rate) = linked(&mut server);
+        let components = super::config_neo_handshake_tests::neo_peer_components();
+        peer.write_all(&config_frame(
+            CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+            &query_answer(components),
+        ))
+        .expect("the peer's query answer");
+        assert!(matches!(
+            config_next_frame(&mut server, &mut rx, None, &mut rate, &mut link),
+            ConfigPoll::Serviced
+        ));
+
+        let (channel, body) = read_custom_payload(&mut peer);
+        assert_eq!(
+            channel,
+            megu_proto::neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL
+        );
+        let setup = megu_proto::neoforge_negotiation::ModdedNetworkPayload::decode(&body)
+            .expect("a setup body");
+        assert!(config_neo_setup_speaks_frozen_sync(&setup));
+        let (channel, body) = read_custom_payload(&mut peer);
+        assert_eq!(channel, "minecraft:register");
+        assert!(decode_register_payload(&body)
+            .expect("a channel body")
+            .iter()
+            .any(|channel| {
+                channel
+                == megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL
+            }));
+        assert_eq!(
+            link.neo.as_ref().expect("the handshake ran").state,
+            ConfigNeoState::Accepted
+        );
+
+        // The frozen-registry task: three frames, then the peer's completion.
+        let peer_lane = std::thread::spawn(move || {
+            let (channel, _) = read_custom_payload(&mut peer);
+            assert_eq!(
+                channel,
+                megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL
+            );
+            let (channel, _) = read_custom_payload(&mut peer);
+            assert_eq!(
+                channel,
+                megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_CHANNEL
+            );
+            let (channel, body) = read_custom_payload(&mut peer);
+            assert_eq!(
+                channel,
+                megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL
+            );
+            assert!(body.is_empty(), "the completion payload is a unit codec");
+            peer.write_all(&config_frame(
+                CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+                &custom_payload_body(
+                    megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+                    &[],
+                ),
+            ))
+            .expect("the peer's completion");
+        });
+        assert!(config_neo_run_frozen_sync(
             &mut server,
             &mut rx,
             None,
             &mut rate,
             &mut link
         ));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the relay must give up inside its own window, not the preplay timeout"
+        peer_lane.join().expect("the peer lane finishes");
+        assert_eq!(
+            link.neo.expect("the handshake ran").state,
+            ConfigNeoState::Synced
         );
+    }
+
+    /// Graceful degradation for a peer that keeps the vanilla sequence: no query
+    /// answer, no frozen-registry task, not one extra byte on the socket.
+    #[test]
+    fn a_peer_that_never_answered_the_query_gets_no_frozen_sync() {
+        let (mut server, mut peer) = loopback_pair();
+        let (mut link, mut rx, mut rate) = linked(&mut server);
+        assert_eq!(
+            link.neo.as_ref().expect("the handshake armed").state,
+            ConfigNeoState::Querying
+        );
+        assert!(config_neo_run_frozen_sync(
+            &mut server,
+            &mut rx,
+            None,
+            &mut rate,
+            &mut link
+        ));
         let mut buf = [0u8; 64];
         assert!(
             peer.read(&mut buf).is_err(),
-            "no configuration payload may be written to a peer without a brand"
+            "an unnegotiated peer must receive no loader payload"
         );
     }
 
-    /// The wired handshake, end to end over a socket: the peer sees exactly
-    /// `c:version`, `c:register` and the `neoforge:network` setup, and its own
-    /// `c:version` / `neoforge:register` replies drive the state machine.
-    #[cfg(feature = "mod-suite")]
+    /// A peer that requires a channel this server does not implement gets the
+    /// failure payload and the configuration disconnect, and its channel is
+    /// named so the client's mismatch screen can.
     #[test]
-    fn neoforge_brand_walks_the_configuration_handshake() {
-        use neoforge_negotiation::{
-            CommonVersionPayload, ConnectionProtocol, ModdedNetworkQueryGroup,
-            ModdedNetworkQueryPayload,
-        };
-
-        let _guard = crate::world_guard();
+    fn a_required_channel_is_refused_with_the_disconnect() {
         let (mut server, mut peer) = loopback_pair();
-        peer.write_all(&config_frame(0x00, &client_information_body()))
-            .expect("client information");
+        let (mut link, mut rx, mut rate) = linked(&mut server);
+        let required = ModdedNetworkQueryComponent::new("create:contraptions", "1");
         peer.write_all(&config_frame(
-            0x02,
-            &custom_payload_body(CONFIG_BRAND_CHANNEL, &brand_body("neoforge")),
+            CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+            &query_answer(vec![required]),
         ))
-        .expect("brand announce");
-        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
-
-        let peer_lane = std::thread::spawn(move || {
-            let mut seen: Vec<String> = Vec::new();
-            let (id, body) = read_frame(&mut peer).expect("the c:version opening");
-            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
-            let (channel, payload) = decode_config_custom_payload(&body).expect("a payload body");
-            assert_eq!(channel, neoforge_negotiation::COMMON_VERSION_CHANNEL);
-            assert_eq!(
-                CommonVersionPayload::decode(&payload).expect("a valid c:version"),
-                CommonVersionPayload::supported()
-            );
-            seen.push(channel);
-            peer.write_all(&config_frame(
-                0x02,
-                &custom_payload_body(
-                    neoforge_negotiation::COMMON_VERSION_CHANNEL,
-                    &CommonVersionPayload::supported().encode().unwrap(),
-                ),
-            ))
-            .expect("client c:version");
-
-            let (id, body) = read_frame(&mut peer).expect("the c:register answer");
-            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
-            let (channel, _) = decode_config_custom_payload(&body).expect("a payload body");
-            assert_eq!(channel, neoforge_negotiation::COMMON_REGISTER_CHANNEL);
-            seen.push(channel);
-
-            let query = ModdedNetworkQueryPayload {
-                groups: vec![ModdedNetworkQueryGroup {
-                    protocol: ConnectionProtocol::Configuration,
-                    components: Vec::new(),
-                }],
-            };
-            peer.write_all(&config_frame(
-                0x02,
-                &custom_payload_body(
-                    neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL,
-                    &query.encode().unwrap(),
-                ),
-            ))
-            .expect("client query");
-
-            let (id, body) = read_frame(&mut peer).expect("the setup answer");
-            assert_eq!(id, CONFIG_S2C_CUSTOM_PAYLOAD_ID);
-            let (channel, payload) = decode_config_custom_payload(&body).expect("a payload body");
-            assert_eq!(channel, neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL);
-            neoforge_negotiation::ModdedNetworkPayload::decode(&payload)
-                .expect("a valid setup body");
-            seen.push(channel);
-            seen
-        });
-
-        let mut rx = RxBuf::new(None);
-        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
-        let mut link = ConfigLink::new(8);
-        assert!(config_neoforge_negotiation(
-            &mut server,
-            &mut rx,
-            None,
-            &mut rate,
-            &mut link
+        .expect("the peer's query answer");
+        assert!(matches!(
+            config_next_frame(&mut server, &mut rx, None, &mut rate, &mut link),
+            ConfigPoll::Abort
         ));
+
+        let (channel, body) = read_custom_payload(&mut peer);
         assert_eq!(
-            peer_lane.join().expect("the peer lane finishes"),
-            vec![
-                neoforge_negotiation::COMMON_VERSION_CHANNEL.to_owned(),
-                neoforge_negotiation::COMMON_REGISTER_CHANNEL.to_owned(),
-                neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL.to_owned(),
-            ]
+            channel,
+            megu_proto::neoforge_negotiation::NEOFORGE_SETUP_FAILED_CHANNEL
         );
+        let failures =
+            megu_proto::neoforge_negotiation::ModdedNetworkSetupFailedPayload::decode(&body)
+                .expect("a failure body");
+        assert!(failures
+            .failures
+            .iter()
+            .any(|failure| failure.id == "create:contraptions"));
+        let (id, body) = read_frame(&mut peer).expect("the configuration disconnect");
+        assert_eq!(id, 0x02, "configuration `disconnect`");
+        assert!(!body.is_empty(), "the disconnect carries a component");
     }
 
     /// Both leases are one code path in both builds; the magic one drops the
@@ -2051,5 +2306,327 @@ mod config_negotiation_session_tests {
             !has_player(uuid),
             "the lease owns the disconnected session's magic state"
         );
+    }
+}
+
+/// The configuration-phase loader handshake, pinned at the layer that decides
+/// the order: the prologue bodies, the frozen-registry frames and the two
+/// negotiation outcomes. The codecs themselves are
+/// `megu_proto::neoforge_negotiation`'s tests' subject.
+#[cfg(test)]
+mod config_neo_handshake_tests {
+    use super::*;
+    use megu_proto::channel_router::decode_register_payload;
+    use megu_proto::neoforge_negotiation::{
+        frozen_registry_sync_registrations, ConnectionProtocol, FrozenRegistryPayload,
+        FrozenRegistrySyncStartPayload, ModdedNetworkPayload, ModdedNetworkQueryComponent,
+        ModdedNetworkQueryGroup, ModdedNetworkQueryPayload, NeoForgeNegotiation, PacketFlow,
+        BUILTIN_PRE_NEGOTIATION_CHANNELS, NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+        NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL, NEOFORGE_REGISTER_CHANNEL,
+    };
+
+    /// One query component mirroring a registration's flow and optionality.
+    fn component(
+        id: &str,
+        flow: Option<PacketFlow>,
+        optional: bool,
+    ) -> ModdedNetworkQueryComponent {
+        let component = ModdedNetworkQueryComponent::new(id, "1");
+        let component = match flow {
+            Some(flow) => component.with_flow(flow),
+            None => component,
+        };
+        component.optional(optional)
+    }
+
+    /// The trio a real NeoForge client advertises in its query answer.
+    pub(super) fn neo_peer_components() -> Vec<ModdedNetworkQueryComponent> {
+        frozen_registry_sync_registrations()
+            .iter()
+            .map(|registration| component(&registration.id, registration.flow, true))
+            .collect()
+    }
+
+    /// `startConfiguration`'s four frames in order, with the two channel bodies
+    /// decoding back to the exact upstream channel sets. Vanilla's
+    /// `DinnerboneProtocolUtils` writer ends every name with a NUL; its reader
+    /// accepts a list with no trailing NUL, which is the form this server writes.
+    #[test]
+    fn loader_prologue_announces_exactly_the_builtin_channels() {
+        let frames = config_neo_prologue_frames().expect("the builtin bodies encode");
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(channel, _)| *channel)
+                .collect::<Vec<_>>(),
+            vec![
+                "minecraft:unregister",
+                "minecraft:register",
+                NEOFORGE_REGISTER_CHANNEL
+            ]
+        );
+        assert_eq!(
+            decode_register_payload(&frames[0].1).expect("a register-payload body"),
+            CONFIG_NEO_INITIAL_UNREGISTER
+                .iter()
+                .map(|channel| (*channel).to_owned())
+                .collect::<Vec<_>>(),
+            "the prologue forgets the vanilla pair"
+        );
+        assert_eq!(
+            decode_register_payload(&frames[1].1).expect("a register-payload body"),
+            BUILTIN_PRE_NEGOTIATION_CHANNELS
+                .iter()
+                .map(|channel| (*channel).to_owned())
+                .collect::<Vec<_>>(),
+            "the prologue advertises NetworkRegistry.BUILTIN_PAYLOADS"
+        );
+        assert_eq!(
+            ModdedNetworkQueryPayload::decode(&frames[2].1).expect("a query body"),
+            ModdedNetworkQueryPayload::default(),
+            "startConfiguration sends the query with an empty map"
+        );
+    }
+
+    /// `SyncRegistries` order, and the snapshot states the protocol-767 item id
+    /// space this server already encodes item stacks with — ids ascending from
+    /// 0 with no gaps, every value a vanilla entry the client is guaranteed to
+    /// know.
+    #[test]
+    fn frozen_sync_frames_publish_the_item_table_in_id_order() {
+        let frames = config_neo_frozen_sync_frames();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(channel, _)| *channel)
+                .collect::<Vec<_>>(),
+            vec![
+                NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL
+            ]
+        );
+        let start =
+            FrozenRegistrySyncStartPayload::decode(&frames[0].1).expect("a sync-start body");
+        assert_eq!(start.registries, vec!["minecraft:item".to_owned()]);
+        let snapshot = FrozenRegistryPayload::decode(&frames[1].1).expect("a snapshot body");
+        assert_eq!(snapshot.registry, start.registries[0]);
+        assert!(snapshot.snapshot.aliases.is_empty());
+        assert!(
+            snapshot.snapshot.ids.len() > 1_000,
+            "the item table is the whole vanilla space"
+        );
+        for (index, (id, name)) in snapshot.snapshot.ids.iter().enumerate() {
+            assert_eq!(*id, index as i32, "ids ascend from zero without gaps");
+            assert!(
+                name.starts_with("minecraft:"),
+                "a snapshot may only name entries a vanilla client has, not {name}"
+            );
+        }
+        assert!(
+            frames[2].1.is_empty(),
+            "FrozenRegistrySyncCompletedPayload is a unit codec"
+        );
+    }
+
+    /// A modded peer whose own mods register nothing mandatory is admitted: the
+    /// optional channels this server does not implement drop out, the
+    /// frozen-registry trio survives, and no channel becomes a failure.
+    #[test]
+    fn negotiation_admits_a_peer_whose_channels_are_all_optional() {
+        let negotiation =
+            NeoForgeNegotiation::new(frozen_registry_sync_registrations()).expect("valid table");
+        let mut components = neo_peer_components();
+        components.push(component("somemod:client_side_only", None, true));
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![
+                ModdedNetworkQueryGroup {
+                    protocol: ConnectionProtocol::Configuration,
+                    components,
+                },
+                ModdedNetworkQueryGroup {
+                    protocol: ConnectionProtocol::Play,
+                    components: vec![component(
+                        "somemod:cosmetic",
+                        Some(PacketFlow::Clientbound),
+                        true,
+                    )],
+                },
+            ],
+        };
+        let result = negotiation.negotiate(&query);
+        assert!(result.is_accepted(), "{:?}", result.failure_reasons());
+        assert_eq!(
+            result.dropped_optional,
+            vec![
+                "somemod:client_side_only".to_owned(),
+                "somemod:cosmetic".to_owned()
+            ]
+        );
+        let configuration = result
+            .setup
+            .groups
+            .iter()
+            .find(|group| group.protocol == ConnectionProtocol::Configuration)
+            .expect("the configuration group carries the trio");
+        assert_eq!(
+            configuration
+                .channels
+                .iter()
+                .map(|channel| channel.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL
+            ]
+        );
+        assert!(
+            result
+                .setup
+                .groups
+                .iter()
+                .all(|group| group.protocol != ConnectionProtocol::Play),
+            "an empty protocol group is added by the seam, not by negotiation"
+        );
+    }
+
+    /// The graceful-degradation half: a peer that requires a channel this server
+    /// does not implement is refused, and the failure names the channel so the
+    /// client's mismatch screen can.
+    #[test]
+    fn negotiation_rejects_a_peer_that_requires_a_missing_channel() {
+        let negotiation =
+            NeoForgeNegotiation::new(frozen_registry_sync_registrations()).expect("valid table");
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Play,
+                components: vec![component(
+                    "create:contraptions",
+                    Some(PacketFlow::Serverbound),
+                    false,
+                )],
+            }],
+        };
+        let result = negotiation.negotiate(&query);
+        assert!(!result.is_accepted());
+        let reasons = result.failure_reasons();
+        assert_eq!(
+            reasons
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["create:contraptions"],
+            "the failure names the required channel"
+        );
+        assert!(result.setup.groups.is_empty());
+        let failures = result
+            .failures
+            .expect("the failure payload is what goes back");
+        assert_eq!(failures.failures.len(), 1);
+        assert!(
+            !failures.failures[0].reason_nbt.is_empty(),
+            "each reason carries a component"
+        );
+    }
+
+    /// `NetworkPayloadSetup.from(results)` names one group per protocol, so the
+    /// seam adds the two empty groups a `neoforge:network` body carries, and the
+    /// result re-decodes as the reference shape.
+    #[test]
+    fn setup_seeding_names_both_protocols() {
+        let negotiation =
+            NeoForgeNegotiation::new(frozen_registry_sync_registrations()).expect("valid table");
+        let query = ModdedNetworkQueryPayload {
+            groups: vec![ModdedNetworkQueryGroup {
+                protocol: ConnectionProtocol::Configuration,
+                components: neo_peer_components(),
+            }],
+        };
+        let mut setup = negotiation.negotiate(&query).setup;
+        config_neo_seed_setup_protocols(&mut setup);
+        assert_eq!(
+            setup
+                .groups
+                .iter()
+                .map(|group| group.protocol)
+                .collect::<Vec<_>>(),
+            vec![ConnectionProtocol::Configuration, ConnectionProtocol::Play]
+        );
+        let body = setup.encode().expect("a setup body");
+        // `NetworkPayloadSetup.STREAM_CODEC` writes groups by ascending protocol
+        // id, so the decoded map is ordered PLAY then CONFIGURATION while the
+        // seam appends the empty play group last.
+        let decoded = ModdedNetworkPayload::decode(&body).expect("a setup body");
+        assert_eq!(
+            decoded
+                .groups
+                .iter()
+                .map(|group| (group.protocol, group.channels.len()))
+                .collect::<Vec<_>>(),
+            vec![
+                (ConnectionProtocol::Play, 0),
+                (ConnectionProtocol::Configuration, 3)
+            ],
+            "both protocols are named and the play group is empty"
+        );
+        assert_eq!(
+            decoded.groups[1]
+                .channels
+                .iter()
+                .map(|channel| (channel.id.as_str(), channel.chosen_version.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (NEOFORGE_FROZEN_REGISTRY_CHANNEL, "1"),
+                (NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, "1"),
+                (NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL, "1"),
+            ]
+        );
+    }
+
+    /// The frozen-registry task is gated on the *negotiated* table, exactly as
+    /// `NetworkRegistry.hasChannel` gates `configureEarlyTasks`: a peer that
+    /// never advertised the trio must not be sent payloads it would refuse.
+    #[test]
+    fn frozen_sync_requires_the_negotiated_trio() {
+        assert!(!config_neo_setup_speaks_frozen_sync(
+            &ModdedNetworkPayload::default()
+        ));
+        let mut setup = ModdedNetworkPayload {
+            groups: vec![megu_proto::neoforge_negotiation::ModdedNetworkSetupGroup {
+                protocol: ConnectionProtocol::Configuration,
+                channels: vec![megu_proto::neoforge_negotiation::NetworkChannelEntry {
+                    id: NEOFORGE_FROZEN_REGISTRY_CHANNEL.to_owned(),
+                    chosen_version: "1".to_owned(),
+                }],
+            }],
+        };
+        assert!(
+            !config_neo_setup_speaks_frozen_sync(&setup),
+            "two of three channels is not the gate"
+        );
+        let negotiation =
+            NeoForgeNegotiation::new(frozen_registry_sync_registrations()).expect("valid table");
+        setup = negotiation
+            .negotiate(&ModdedNetworkQueryPayload {
+                groups: vec![ModdedNetworkQueryGroup {
+                    protocol: ConnectionProtocol::Configuration,
+                    components: neo_peer_components(),
+                }],
+            })
+            .setup;
+        assert!(config_neo_setup_speaks_frozen_sync(&setup));
+    }
+
+    /// A build with no JVM declares exactly the trio, so the handshake runs on a
+    /// plain server too.
+    #[cfg(not(feature = "mod-suite"))]
+    #[test]
+    fn local_table_is_the_frozen_registry_trio_without_a_jvm() {
+        let mut table = config_neo_local_table();
+        assert_eq!(table.len(), 3);
+        let expected = frozen_registry_sync_registrations();
+        assert_eq!(std::mem::take(&mut table), expected);
     }
 }

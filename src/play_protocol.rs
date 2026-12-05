@@ -8219,6 +8219,11 @@ struct ConfigLink {
     rp_status: Option<i64>,
     last_pong: Option<i32>,
     cookies: HashMap<String, Option<Vec<u8>>>,
+    /// The NeoForge loader handshake for this connection: the local payload
+    /// table plus how far the exchange got. `None` when the prologue was never
+    /// written (a local table that failed validation), which keeps the phase on
+    /// the plain vanilla sequence.
+    neo: Option<ConfigNeoHandshake>,
 }
 
 impl ConfigLink {
@@ -8231,6 +8236,7 @@ impl ConfigLink {
             rp_status: None,
             last_pong: None,
             cookies: HashMap::new(),
+            neo: None,
         }
     }
 
@@ -8413,6 +8419,21 @@ fn config_next_frame(
             }
             ConfigPoll::Serviced
         }
+        CONFIG_C2S_CUSTOM_PAYLOAD_ID => {
+            // The loader handshake's answers: the `neoforge:register` query
+            // reply, and the frozen-registry completion. `config_neo_handle_payload`
+            // owns the reply bodies and the rejection disconnect.
+            match decode_config_custom_payload(&b) {
+                Some((channel, payload)) => {
+                    if config_neo_handle_payload(s, compression, link, &channel, &payload) {
+                        ConfigPoll::Serviced
+                    } else {
+                        ConfigPoll::Abort
+                    }
+                }
+                None => ConfigPoll::Serviced,
+            }
+        }
         _ => ConfigPoll::Frame(id),
     }
 }
@@ -8536,7 +8557,25 @@ fn run_config_exchange(
     link: &mut ConfigLink,
     reset_chat_chain: bool,
 ) -> bool {
+    // The NeoForge loader prologue goes out before vanilla's first frame, which
+    // is what makes a modded client answer the query (and become NEOFORGE)
+    // before it sees the brand it would otherwise treat as a vanilla server.
+    // Vanilla peers receive four frames they already parse or discard.
+    link.neo = config_neo_begin();
+    if link.neo.is_some() && send_config_neo_prologue(s, compression).is_err() {
+        return false;
+    }
     for (pid, pkt) in cfg {
+        if *pid == CONFIG_S2C_SELECT_KNOWN_PACKS_767 {
+            // `ConfigurationInitialization.configureEarlyTasks` queues
+            // `SyncRegistries` *before* vanilla's `SynchronizeRegistriesTask`, so
+            // the frozen registry snapshots reach a negotiated loader peer ahead
+            // of the known-packs offer and of every Registry Data frame. A
+            // vanilla peer never answered the query, so this returns at once.
+            if !config_neo_run_frozen_sync(s, rx, compression, rate, link) {
+                return false;
+            }
+        }
         if write_frame(s, pkt, compression).is_err() {
             return false;
         }
