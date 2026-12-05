@@ -324,8 +324,8 @@ fn an_empty_body_is_the_entity_id_and_one_terminator() {
     let mut reader = WireReader::new(&framed);
     assert_eq!(
         reader.read_varint().expect("frame length"),
-        2,
-        "payload len"
+        3,
+        "packet id + entity id + terminator"
     );
     assert_eq!(
         reader.read_varint().expect("packet id"),
