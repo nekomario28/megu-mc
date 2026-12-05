@@ -35,6 +35,7 @@
   },
   "unbounded_wait": {
     "client-gpu/src/atmosphere.rs": 0,
+    "client-gpu/src/block_sound_facts.rs": 0,
     "client-gpu/src/clipboard.rs": 0,
     "client-gpu/src/crack_overlay_pass.rs": 0,
     "client-gpu/src/entity_appearance.rs": 0,

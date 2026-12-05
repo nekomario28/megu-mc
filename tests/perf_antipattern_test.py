@@ -265,7 +265,7 @@ class PerfAntipatternTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertTrue(report['ok'])
             self.assertFalse(report['findings'])
-            self.assertEqual(report['files_scanned'], 51)
+            self.assertEqual(report['files_scanned'], 52)
             self.assertIn('vec_remove_zero', report['counts'])
             # A ceiling above the current count is a stale-baseline tip only —
             # pass normally, fail under --fail-on-stale.
