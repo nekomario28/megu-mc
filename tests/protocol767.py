@@ -475,6 +475,9 @@ class Client:
         pid = response.varint()
         body = response.take(len(response.data) - response.pos)
         if self.phase != "play":
+            if self.phase == "configuration" and pid == 5:
+                # Echo configuration ping (`0x05`) as pong (`0x05`) like a vanilla client.
+                self.send(5, body)
             if self.phase == "configuration" and pid == 7:
                 reader = Reader(body)
                 name, length = reader.string(), reader.varint()
@@ -571,8 +574,20 @@ class Client:
             self.chunk_batches.append(Reader(body).varint())
             self.send(0x08, struct.pack(">f", 30.0))
         elif pid == 0x6c:
-            text = Reader(body).nbt()
-            self.messages.append(text if isinstance(text, str) else text.get("text", ""))
+            def _nbt_text(node):
+                if isinstance(node, str):
+                    return node
+                if isinstance(node, dict):
+                    if node.get("text"):
+                        return node["text"]
+                    if "with" in node and isinstance(node["with"], list):
+                        parts = [_nbt_text(item) for item in node["with"]]
+                        joined = " ".join(p for p in parts if p)
+                        if joined:
+                            return joined
+                    return node.get("translate", "")
+                return ""
+            self.messages.append(_nbt_text(Reader(body).nbt()))
         elif pid == 0x1e:
             # disguised chat: content component + type index + sender component.
             reader = Reader(body)
