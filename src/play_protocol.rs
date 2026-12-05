@@ -22530,6 +22530,19 @@ fn play_c2s_world_interaction(
 mod gamemode_interaction_tests {
     use super::*;
 
+    fn read_frame(peer: &mut std::net::TcpStream) -> Option<(i64, Vec<u8>)> {
+        peer.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
+        let mut buf = [0u8; 8192];
+        let n = peer.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut body = &buf[..n];
+        let _len = read_varint(&mut body)?;
+        let id = read_varint(&mut body)?;
+        Some((id, body.to_vec()))
+    }
+
     /// `Item.canAttackBlock` in creative: a creative player holding a sword,
     /// trident, mace or the debug stick starts no destroy at all, while a
     /// pickaxe or the bare hand still breaks. The held stack's answer is
