@@ -1863,7 +1863,7 @@ pub const WORLD_GENERATOR: &str = "tools/vanilla_world_facts.py";
 /// Generator epoch this reader understands for the world-facts artifact. The
 /// extractor bumps it on a section shape change, so an artifact from another
 /// epoch fails closed instead of being misread.
-pub const SUPPORTED_WORLD_EXTRACTOR_VERSION: u64 = 3;
+pub const SUPPORTED_WORLD_EXTRACTOR_VERSION: u64 = 4;
 
 /// The four world sections this reader needs. Each must name its derivation in
 /// the artifact, exactly like the graphics sections do: the whole point of the
