@@ -19771,6 +19771,405 @@ fn try_eat_cake(me: &Arc<Client>, dim: DimId, pos: BlockPos, state: u32) -> bool
     true
 }
 
+/// Deterministic per-position randomness for use-path drops and the dragon
+/// egg teleport scan. Vanilla draws from `Level.random`; the use path has no
+/// RNG stream, so a mix of the cell and the game tick stands in — the values
+/// only pick *which* valid offset/size, never whether the interaction lands.
+fn use_random(dim: DimId, x: i32, y: i32, z: i32, salt: u64) -> u64 {
+    let seed = (x as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (z as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ salt
+        ^ u64::from(dim as u8) << 56
+        ^ (TICK.load(Ordering::Relaxed)) << 17;
+    crate::generation_math::fastutil_mix64(seed)
+}
+
+/// `Player.getDirection()` horizontal facing as a block-state direction name,
+/// from the yaw carried in `Client.pos`. `Direction.fromYRot` maps
+/// `floor(yaw * 4 / 360 + 0.5) & 3` onto south/west/north/east.
+fn player_facing_name(me: &Client) -> &'static str {
+    let yaw = me
+        .pos
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .3;
+    ["south", "west", "north", "east"]
+        [(yaw.rem_euclid(360.0) * 4.0 / 360.0 + 0.5).floor() as usize & 3]
+}
+
+/// `useItemOn`/`useWithoutItem` handlers for the block families whose vanilla
+/// click is a state flip, a harvest, a prime, or a teleport — dispatched by
+/// the registry block name so no numeric state-id range is ever consulted.
+/// Each arm mirrors the pinned 1.21.1 `Block.use*` bytecode (jar sha1
+/// a8ae1f986e20…, mappings `server.txt`); returns true when the click was
+/// consumed (SUCCESS/CONSUME/sidedSuccess), false when vanilla answers PASS
+/// or SKIP_DEFAULT_BLOCK_INTERACTION and the placement/item path must run.
+fn try_use_block_family(
+    me: &Arc<Client>,
+    dim: DimId,
+    (x, y, z): BlockPos,
+    clicked: u32,
+    held_slot: i16,
+    face: usize,
+) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let name = reg.name_of(clicked);
+    let held_item = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&held_player_menu_slot(held_slot))
+        .map(|stack| stack.0)
+        .unwrap_or(0);
+    let held_name = item_to_name(held_item);
+    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let cx = f64::from(x) + 0.5;
+    let cy = f64::from(y) + 0.5;
+    let cz = f64::from(z) + 0.5;
+    let powered = |st: u32| reg.get_prop(st, "powered").as_deref() == Some("true");
+    // `LeverBlock.useWithoutItem`: flip `powered` and click; the signal update
+    // itself belongs to the redstone lane.
+    if name == "minecraft:lever" {
+        let next = reg.with_prop(clicked, "powered", if powered(clicked) { "false" } else { "true" });
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        play_world_sound(dim, "block.lever.click", SOUND_SOURCE_BLOCKS, cx, cy, cz, 0.5, 0.5);
+        return true;
+    }
+    // `ButtonBlock.useWithoutItem`: an already-powered button CONSUMEs; a free
+    // one presses (`powered=true`), clicks its `BlockSetType` sound, and
+    // schedules the `ticksToStayPressed` release through the block-tick queue.
+    // `Blocks` builds wood-type buttons with 30 ticks (`dga.a(dtr)`) and the
+    // stone button with 20 (`dga.b()`); every other `*_button` shares the 30.
+    if name.ends_with("_button") {
+        if powered(clicked) {
+            return true;
+        }
+        let next = reg.with_prop(clicked, "powered", "true");
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        let click = if name == "minecraft:stone_button" {
+            "block.stone_button.click_on"
+        } else if name == "minecraft:polished_blackstone_button" {
+            "block.polished_blackstone_button.click_on"
+        } else {
+            "block.wooden_button.click_on"
+        };
+        play_world_sound(dim, click, SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        schedule_button_release(dim, x, y, z, next, if name == "minecraft:stone_button" { 20 } else { 30 });
+        return true;
+    }
+    // `DaylightDetectorBlock.useWithoutItem`: `mayBuild` gate, then cycle
+    // `inverted` (client answers SUCCESS before touching the state).
+    if name == "minecraft:daylight_detector" {
+        if me.is_spectator() {
+            return false;
+        }
+        let inverted = reg.get_prop(clicked, "inverted").as_deref() == Some("true");
+        let next = reg.with_prop(clicked, "inverted", if inverted { "false" } else { "true" });
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        play_world_sound(dim, "block.daylight_detector.toggle", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        return true;
+    }
+    // `ComparatorBlock.useWithoutItem`: creative-only `mode` cycle
+    // (compare <-> subtract) with the click pitch flipped on subtract.
+    if name == "minecraft:comparator" {
+        if !creative {
+            return false;
+        }
+        let mode = reg.get_prop(clicked, "mode").unwrap_or_default();
+        let next_mode = if mode == "subtract" { "compare" } else { "subtract" };
+        let next = reg.with_prop(clicked, "mode", next_mode);
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        play_world_sound(
+            dim,
+            "block.comparator.click",
+            SOUND_SOURCE_BLOCKS,
+            cx,
+            cy,
+            cz,
+            0.3,
+            if next_mode == "subtract" { 0.55 } else { 0.5 },
+        );
+        return true;
+    }
+    // `RepeaterBlock.useWithoutItem`: creative-only `delay` cycle 1->4->1.
+    if name == "minecraft:repeater" {
+        if !creative {
+            return false;
+        }
+        let delay = reg.get_prop(clicked, "delay").unwrap_or_default();
+        let delay: u8 = delay.parse().unwrap_or(1);
+        let next = reg.with_prop(clicked, "delay", &((delay % 4) + 1).to_string());
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `LightBlock.useWithoutItem`: `canUseGameMasterBlocks` cycles `level`
+    // 0->15->0.
+    if name == "minecraft:light" {
+        if client_permission_level(me) < 2 {
+            return false;
+        }
+        let level = reg.get_prop(clicked, "level").unwrap_or_default();
+        let level: u8 = level.parse().unwrap_or(0);
+        let next = reg.with_prop(clicked, "level", &((level + 1) % 16).to_string());
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `FenceGateBlock.useWithoutItem`: a powered gate force-closes; a free one
+    // opens and, when clicked from behind, swings its `facing` to the player —
+    // never a plain toggle.
+    if name.ends_with("_fence_gate") {
+        let facing = reg.get_prop(clicked, "facing").unwrap_or_default();
+        let mut next = clicked;
+        if powered(clicked) {
+            next = reg.with_prop(next, "open", "false");
+        } else {
+            let player_dir = player_facing_name(me);
+            let opposite = match facing.as_str() {
+                "north" => "south",
+                "south" => "north",
+                "east" => "west",
+                "west" => "east",
+                _ => "",
+            };
+            if facing == opposite {
+                next = reg.with_prop(next, "facing", player_dir);
+            }
+            next = reg.with_prop(next, "open", "true");
+        }
+        let now_open = reg.get_prop(next, "open").as_deref() == Some("true");
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        play_world_sound(
+            dim,
+            if now_open { "block.fence_gate.open" } else { "block.fence_gate.close" },
+            SOUND_SOURCE_BLOCKS,
+            cx,
+            cy,
+            cz,
+            1.0,
+            0.9 + use_random(dim, x, y, z, 0xF3_11) as f32 / u64::MAX as f32 * 0.1,
+        );
+        return true;
+    }
+    // `SweetBerryBushBlock`: `useItemOn` lets bone meal through on immature
+    // bushes (SKIP_DEFAULT -> the bonemeal path owns growth); `useWithoutItem`
+    // picks 1+nextInt(2) berries (+1 at age 3) and drops the bush to age 1.
+    if name == "minecraft:sweet_berry_bush" {
+        let age = reg
+            .get_prop(clicked, "age")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
+        if held_name == Some("bone_meal") && age != 3 {
+            return false;
+        }
+        if age <= 1 {
+            return false;
+        }
+        if let Some(berries) = name_to_item("sweet_berries") {
+            let count = (1 + (use_random(dim, x, y, z, 0x5EED) % 2) + u64::from(age == 3)) as u8;
+            drop_live_stack_dim(dim, (cx, cy, cz), (berries, count, Vec::new()));
+        }
+        play_world_sound(
+            dim,
+            "block.sweet_berry_bush.pick_berries",
+            SOUND_SOURCE_BLOCKS,
+            cx,
+            cy,
+            cz,
+            1.0,
+            0.8 + (use_random(dim, x, y, z, 0xBEE7) % 1000) as f32 / 1000.0 * 0.4,
+        );
+        let next = reg.with_prop(clicked, "age", "1");
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `PumpkinBlock.useItemOn`: shears carve the pumpkin into
+    // `carved_pumpkin[facing]` and kick out 4 pumpkin seeds. A top/bottom hit
+    // faces the player instead of the clicked face.
+    if name == "minecraft:pumpkin" && held_name == Some("shears") {
+        let facing_name = match face {
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => {
+                let dir = player_facing_name(me);
+                match dir {
+                    "north" => "south",
+                    "south" => "north",
+                    "east" => "west",
+                    "west" => "east",
+                    _ => dir,
+                }
+            }
+        };
+        let carved_base = reg.state_of("minecraft:carved_pumpkin", None);
+        let carved = if carved_base != 0 {
+            reg.with_prop(carved_base, "facing", facing_name)
+        } else {
+            0
+        };
+        play_world_sound(dim, "block.pumpkin.carve", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        if carved != 0 && set_block_if_dim(dim, x, y, z, carved, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, carved);
+        }
+        if let Some(seeds) = name_to_item("pumpkin_seeds") {
+            let (sx, sy, sz) = match facing_name {
+                "north" => (cx - 0.65, cy + 0.1, cz),
+                "south" => (cx + 0.65, cy + 0.1, cz),
+                "west" => (cx, cy + 0.1, cz - 0.65),
+                "east" => (cx, cy + 0.1, cz + 0.65),
+                _ => (cx, cy + 0.1, cz),
+            };
+            drop_live_stack_dim(dim, (sx, sy, sz), (seeds, 4, Vec::new()));
+        }
+        // `ItemStack.hurtAndBreak(1, ...)`: durability, not consumption —
+        // creative's instabuild skips the damage entirely.
+        if !creative {
+            damage_inv_slot(me, held_player_menu_slot(held_slot));
+        }
+        return true;
+    }
+    // `TntBlock.useItemOn`: flint and steel or a fire charge primes the block —
+    // `TntBlock.prime` spawns the `PrimedTnt` entity server-side, the block
+    // becomes air, and the held item is damaged (steel) or consumed (charge).
+    if name == "minecraft:tnt" && matches!(held_name, Some("flint_and_steel") | Some("fire_charge")) {
+        if !can_player_modify_block(dim, x, z, &me.name, client_permission_level(me)) {
+            return true;
+        }
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+            eid,
+            x: cx,
+            y: f64::from(y) + 0.5,
+            z: cz,
+            left: server_ticks(TNT_FUSE_GT) as i32,
+        });
+        play_world_sound(dim, "entity.tnt.primed", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        if held_name == Some("fire_charge") {
+            consume_one_held_item(me, held_slot);
+        } else if !creative {
+            damage_inv_slot(me, held_player_menu_slot(held_slot));
+        }
+        return true;
+    }
+    // `RedStoneOreBlock.useItemOn`: any non-BlockItem activates the ore (lit
+    // state + particles); a held BlockItem that can place returns
+    // SKIP_DEFAULT so the placement path claims the click.
+    if name == "minecraft:redstone_ore" || name == "minecraft:lit_redstone_ore" {
+        let block_item = held_item != 0
+            && held_name.is_some_and(|item| name_to_state(item).is_some());
+        if block_item {
+            return false;
+        }
+        if name == "minecraft:redstone_ore" {
+            if let Some(lit) = reg.state_of("minecraft:lit_redstone_ore", None) {
+                if lit != 0 && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
+                    note_block_update_dim(dim, x, y, z, lit);
+                }
+            }
+        }
+        return true;
+    }
+    // `CandleBlock.useItemOn` / `CandleCakeBlock.useItemOn`: creative + empty
+    // hand + lit extinguishes the candle. The cake variant additionally wants
+    // the hit on its top face (`CandleCakeBlock.a(BlockHitResult)`), and both
+    // answer flint-and-steel/fire-charge with SKIP_DEFAULT so the item path
+    // claims the click — neither reaches this arm with those items held.
+    let candle_like = name.ends_with("candle") || name.ends_with("candle_cake");
+    if candle_like
+        && creative
+        && held_item == 0
+        && (!name.ends_with("candle_cake") || face == 1)
+        && reg.get_prop(clicked, "lit").as_deref() == Some("true")
+    {
+        let next = reg.with_prop(clicked, "lit", "false");
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `CaveVinesBlock`/`CaveVinesPlantBlock.useWithoutItem` ->
+    // `CaveVines.use`: a vine carrying `berries` drops glow berries and clears
+    // the prop.
+    if name == "minecraft:cave_vines" || name == "minecraft:cave_vines_plant" {
+        if reg.get_prop(clicked, "berries").as_deref() != Some("true") {
+            return false;
+        }
+        if let Some(berries) = name_to_item("glow_berries") {
+            drop_live_stack_dim(dim, (cx, cy, cz), (berries, 1, Vec::new()));
+        }
+        play_world_sound(dim, "block.cave_vines.pick_berries", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+        let next = reg.with_prop(clicked, "berries", "false");
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `MovingPistonBlock.useWithoutItem`: a leftover moving-piston cell with no
+    // block entity is removed outright (server side only).
+    if name == "minecraft:moving_piston" {
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        return true;
+    }
+    // `DragonEggBlock.useWithoutItem`: teleport the egg to a random air cell
+    // within ±15 x/z and ±7 y of the click, inside the world border; the scan
+    // gives up after 1000 tries exactly like `DragonEggBlock.teleport`.
+    if name == "minecraft:dragon_egg" {
+        for _ in 0..1000 {
+            let rx = (use_random(dim, x, y, z, 0xD161) % 31) as i32 - 15;
+            let ry = (use_random(dim, x, y, z, 0xE66) % 15) as i32 - 7;
+            let rz = (use_random(dim, x, y, z, 0x691) % 31) as i32 - 15;
+            let (tx, ty, tz) = (x + rx, y + ry, z + rz);
+            if ty < MIN_Y || ty >= MIN_Y + 384 || block_at_dim(dim, tx, ty, tz) != 0 {
+                continue;
+            }
+            set_block_dim(dim, tx, ty, tz, clicked);
+            note_block_update_dim(dim, tx, ty, tz, clicked);
+            set_block_dim(dim, x, y, z, 0);
+            note_block_update_dim(dim, x, y, z, 0);
+            play_world_sound(dim, "block.dragon_egg.teleport", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
+            break;
+        }
+        return true;
+    }
+    // `BeehiveBlock.useItemOn`: shears or a glass bottle at honey level 5 run
+    // the harvest inside `interact_world_block_entity_for` (honeycomb drops,
+    // honey-level reset, and the non-sedated bee anger `CampfireBlock.
+    // isSmokeyPos` gates).
+    if name == "minecraft:beehive" || name == "minecraft:bee_nest" {
+        let actor = (held_item != 0)
+            .then(|| held_name.map(|item| format!("minecraft:{item}")))
+            .flatten();
+        if interact_world_block_entity(dim, (x, y, z), actor.as_deref(), None).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// `FlowerPotBlock.POTTED_BY_CONTENT` read through the registry. Vanilla builds
 /// that map from `Blocks.registerFlowerPotPlant(content, potted, ...)`, where
 /// `potted` is spelled `potted_<content stem>` — with the two azalea bushes the
@@ -21385,6 +21784,22 @@ fn play_c2s_world_interaction(
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
+            // `useItemOn`/`useWithoutItem` block families whose vanilla click is
+            // a state flip, harvest, prime, or teleport — name-keyed through
+            // the block registry inside `try_use_block_family`.
+            if block_use
+                && try_use_block_family(
+                    &me,
+                    dim,
+                    (x, y, z),
+                    clicked,
+                    held_slot,
+                    face.clamp(0, 5) as usize,
+                )
+            {
+                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                return PlayPacketControl::Skip;
+            }
             // Sign applicators run before the editor path, as in
             // SignBlock.useItemOn followed by useWithoutItem.
             if block_use && is_sign_block_state(clicked) {
@@ -21427,41 +21842,8 @@ fn play_c2s_world_interaction(
                     }
                 }
             }
-            // flint & steel on TNT -> ignite
-            if (2094..=2095).contains(&block_at_dim(dim, x, y, z))
-                && me
-                    .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&held_player_menu_slot(held_slot))
-                    .map(|v| v.0)
-                    .unwrap_or(0)
-                    == 798
-            {
-                // Persistent claims: priming TNT modifies the cell.
-                if !can_player_modify_block(
-                    dim,
-                    x,
-                    z,
-                    &me.name,
-                    client_permission_level(&me),
-                ) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
-                }
-                set_block_dim(dim, x, y, z, 0);
-                note_block_update_dim(dim, x, y, z, 0);
-                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
-                    eid,
-                    x: x as f64 + 0.5,
-                    y: y as f64 + 0.5,
-                    z: z as f64 + 0.5,
-                    left: server_ticks(TNT_FUSE_GT) as i32,
-                });
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                return PlayPacketControl::Skip;
-            }
+            // `TntBlock.useItemOn` priming lives in `try_use_block_family`
+            // above — name-keyed, fire-charge aware, and damage-aware.
             if default_block_use && clicked == name_to_state("crafting_table").unwrap_or(u32::MAX) {
                 close_live_menu(&me, false, true);
                 *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -21723,22 +22105,8 @@ fn play_c2s_world_interaction(
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
-            // fence gate toggle: `FenceGateBlock.useWithoutItem` cycles the
-            // `open` property only — `in_wall`/`facing`/`powered` are left
-            // untouched (a stride-XOR here lands on facing/in_wall bits).
-            if default_block_use && gate_base(clicked).is_some() {
-                let st = block_at_dim(dim, x, y, z);
-                if let Some(reg) = block_registry::breg() {
-                    if let Some(open) = reg.get_prop(st, "open").map(|v| v == "true") {
-                        let nst =
-                            reg.with_prop(st, "open", if open { "false" } else { "true" });
-                        set_block_dim(dim, x, y, z, nst);
-                        note_block_update_dim(dim, x, y, z, nst);
-                    }
-                }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                return PlayPacketControl::Skip;
-            }
+            // `FenceGateBlock.useWithoutItem` (powered->close, else open and
+            // face the player) lives in `try_use_block_family` above.
             if default_block_use && trapdoor_state(clicked) {
                 try_toggle_trapdoor(dim, x, y, z);
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
@@ -36811,6 +37179,112 @@ mod entity_metadata_parity_tests {
 #[cfg(all(test, megu_vanilla_data))]
 mod block_use_parity_tests {
     use super::*;
+
+    /// `LeverBlock.useWithoutItem` flips `powered`; `ButtonBlock.useWithoutItem`
+    /// presses once and CONSUMEs while already powered. Both run through the
+    /// production `try_use_block_family` dispatch arm.
+    #[test]
+    fn lever_and_button_press_flip_powered_through_use_path() {
+        let _guard = world_guard();
+        let (client, _peer) = effect_tests::client_pair();
+        let me = Arc::new(client);
+        let reg = breg().unwrap();
+        let dim = DimId::Overworld;
+        let pos = (32_100, 250, 32_100);
+
+        let lever = reg.state_of("minecraft:lever", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, lever);
+        assert!(try_use_block_family(&me, dim, pos, lever, 0, 1));
+        let pressed = block_at_dim(dim, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(pressed, "powered").as_deref(), Some("true"));
+        assert!(try_use_block_family(&me, dim, pos, pressed, 0, 1));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            Some("false")
+        );
+
+        let button = reg.state_of("minecraft:stone_button", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, button);
+        assert!(try_use_block_family(&me, dim, pos, button, 0, 1));
+        let held_down = block_at_dim(dim, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(held_down, "powered").as_deref(), Some("true"));
+        // Vanilla CONSUMEs a second press while powered — no state change.
+        assert!(try_use_block_family(&me, dim, pos, held_down, 0, 1));
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), held_down);
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
+    }
+
+    /// `ComparatorBlock`/`RepeaterBlock`/`LightBlock` `useWithoutItem` are
+    /// creative-or-permission gated state cycles; survival answers PASS.
+    #[test]
+    fn creative_gated_cycles_pass_in_survival_and_cycle_in_creative() {
+        let _guard = world_guard();
+        let (client, _peer) = effect_tests::client_pair();
+        let me = Arc::new(client);
+        let reg = breg().unwrap();
+        let dim = DimId::Overworld;
+        let pos = (32_200, 250, 32_200);
+
+        for name in ["minecraft:comparator", "minecraft:repeater", "minecraft:light"] {
+            let state = reg.state_of(name, None);
+            set_block_dim(dim, pos.0, pos.1, pos.2, state);
+            assert!(
+                !try_use_block_family(&me, dim, pos, state, 0, 1),
+                "{name} must PASS for a survival player"
+            );
+            assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), state);
+        }
+
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        let comparator = reg.state_of("minecraft:comparator", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, comparator);
+        assert!(try_use_block_family(&me, dim, pos, comparator, 0, 1));
+        let cycled = block_at_dim(dim, pos.0, pos.1, pos.2);
+        assert_ne!(cycled, comparator);
+        assert_eq!(reg.get_prop(cycled, "mode").as_deref(), Some("subtract"));
+
+        let repeater = reg.state_of("minecraft:repeater", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, repeater);
+        assert!(try_use_block_family(&me, dim, pos, repeater, 0, 1));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "delay").as_deref(),
+            Some("2")
+        );
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
+    }
+
+    /// `FenceGateBlock.useWithoutItem`: a free gate opens (never toggles shut
+    /// on a second click semantics-wise — powered force-close is the redstone
+    /// lane's write), and `SweetBerryBushBlock.useWithoutItem` picks berries
+    /// only above age 1.
+    #[test]
+    fn fence_gate_opens_and_berry_bush_harvests_through_use_path() {
+        let _guard = world_guard();
+        let (client, _peer) = effect_tests::client_pair();
+        let me = Arc::new(client);
+        let reg = breg().unwrap();
+        let dim = DimId::Overworld;
+        let pos = (32_300, 250, 32_300);
+
+        let gate = reg.state_of("minecraft:oak_fence_gate", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, gate);
+        assert!(try_use_block_family(&me, dim, pos, gate, 0, 1));
+        let opened = block_at_dim(dim, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(opened, "open").as_deref(), Some("true"));
+
+        let bush = reg.with_prop(
+            reg.state_of("minecraft:sweet_berry_bush", None),
+            "age",
+            "3",
+        );
+        set_block_dim(dim, pos.0, pos.1, pos.2, bush);
+        assert!(try_use_block_family(&me, dim, pos, bush, 0, 1));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "age").as_deref(),
+            Some("1")
+        );
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
+    }
 
     /// `Shulker.getProgressDeltaAabb(1.0F, facing, 0.0F, 0.5F)`: the box the lid
     /// swings through is the half-cell slab on the box's facing side, so `up`

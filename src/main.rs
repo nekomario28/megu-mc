@@ -1556,6 +1556,29 @@ fn power_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) {
         });
 }
 
+/// `ButtonBlock.press` schedules `tick` `ticksToStayPressed` game ticks out;
+/// the scheduled callback is what `scheduled_block_tick_inner`'s `*_button`
+/// arm turns back into `powered=false`. Like the lightning-rod reservation
+/// above, the queue is Overworld-only — a button in another dimension keeps
+/// `powered` until its cell is rewritten.
+fn schedule_button_release(dim: DimId, x: i32, y: i32, z: i32, block: u32, press_ticks: u64) {
+    if dim != DimId::Overworld {
+        return;
+    }
+    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(press_ticks) as i64;
+    let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+    block_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule(scheduled_ticks::ScheduledTick {
+            pos: (x, y, z),
+            block,
+            due,
+            priority: 0,
+            sub_order,
+        });
+}
+
 /// One `ServerLevel.tickChunk` natural strike in a ticking Overworld chunk:
 /// the bolt goes through the same entity/sound/block-effect path a channeling
 /// trident uses, plus the fire block effect, the entity damage and the
@@ -13666,6 +13689,21 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
                 let reset = reg.with_prop(st, "powered", "false");
                 if reset != st && set_block_if(x, y, z, reset, Some(st)) {
                     note_block_update(x, y, z, reset);
+                }
+            }
+            continue;
+        }
+        // `ButtonBlock.tick`: the press callback `press` scheduled clears
+        // `powered` once `ticksToStayPressed` game ticks have elapsed. Like
+        // the rod arm, the scheduled block identity and the live cell must
+        // still be the same button — replacing it cancels the callback.
+        if reg.name_of(tick.block).ends_with("_button") {
+            if reg.name_of(st) == reg.name_of(tick.block)
+                && reg.get_prop(st, "powered").as_deref() == Some("true")
+            {
+                let released = reg.with_prop(st, "powered", "false");
+                if released != st && set_block_if(x, y, z, released, Some(st)) {
+                    note_block_update(x, y, z, released);
                 }
             }
             continue;
