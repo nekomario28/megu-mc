@@ -491,7 +491,7 @@ def parse_spawn_runtime(root=ROOT, sources=None):
                     r"self\.charges\.push\(", "PotentialCalculator accumulates charges")
     nightly = rust_function(natural, "spawn_nightly_hostile_scratch")
     nether = rust_function(natural, "spawn_nether_natural_dim_scratch")
-    require_runtime(nightly, r"nightly_monster_spawners\(pos\)", "Overworld biome monster lookup")
+    require_runtime(nightly, r"nightly_monster_spawners\(dim,\s*pos\)", "Overworld biome monster lookup")
     require_runtime(nightly, r"choose_nightly_spawner\(entries\)", "Overworld weighted monster selection")
     require_runtime(nightly, r"!\s*matches!\(\s*entry\.kind\.as_str\(\)", "Overworld monster exclusion guard")
     require_runtime(nether, r"rules\.spawners_at\(", "Nether biome spawner lookup")
@@ -526,10 +526,13 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     require_runtime(nightly, r"entry\.kind\.as_str\(\)", "Overworld monster kind guard")
 
     main = sources["main"]
-    tick = rust_function(main, "environment_time_tick")
+    environment_tick = rust_function(main, "environment_time_tick")
+    require_runtime(environment_tick, r"tick_environment_spawns\(t\)",
+                    "environment tick delegates spawn dispatch")
+    tick = rust_function(main, "tick_environment_spawns")
     require_runtime(tick, r"GR_MOB_SPAWNING\.load\(Ordering::Relaxed\)\s*==\s*1", "gamerule tick gate")
     live_calls = ("spawn_nightly_hostile", "spawn_nether_natural", "spawn_passive_natural",
-                  "spawn_aquatic_natural", "spawn_end_natural", "spawn_chunkgen_creatures")
+                  "spawn_aquatic_natural", "spawn_end_natural")
     for fn in live_calls:
         require_runtime(tick, rf"\b{fn}\(t\)\s*;", f"main tick -> {fn}(t)")
         body = rust_function(main if fn not in ("spawn_nightly_hostile", "spawn_nether_natural") else natural, fn)
@@ -542,10 +545,11 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     # biome-table selector whose selected mob reaches the live insertion path.
     scratch = rust_function(natural, "spawn_natural_category_scratch")
     for pattern, label in (
-        (r"feature::spawners_for\(&biome,\s*mob_category_key\(category\)\)", "weighted category biome table"),
+        (r"spawn_source_at\(dim,\s*pos,\s*category_key\)", "weighted category biome table"),
+        (r"mob_category_key\(category\)", "category key derivation"),
         (r"choose_nightly_spawner\(entries\)", "weighted category selection"),
         (r"OverworldSpawnMob::from_id\(&entry.kind\)", "category entity dispatch"),
-        (r"category\.global_cap\(", "category mob cap"),
+        (r"caps\.can_spawn_for_category\(category", "category mob cap"),
         (r"natural_spawn_placement_allows\(", "category fluid and placement guard"),
         (r"rules\.allows\(", "category species predicate"),
         (r"live_natural_spawn\(", "category live insertion"),
@@ -606,14 +610,17 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     chunkgen = rust_function(main, "live_chunkgen_run")
     require_runtime(chunkgen, r"spawner::spawn_mobs_for_chunk_generation\(", "chunkgen -> spawner")
     require_runtime(chunkgen, r"feature::spawners_for\(b,\s*category\)", "chunkgen biome entry lookup")
-    require_runtime(rust_function(main, "spawn_chunkgen_creatures"), r"live_chunkgen_visit\(", "tick -> chunkgen visit")
+    require_runtime(rust_function(main, "chunkgen_spawn_committed"), r"live_chunkgen_visit\(", "chunkgen commit -> visit")
     require_runtime(rust_function(main, "live_chunkgen_visit"), r"live_chunkgen_run\(", "chunkgen visit -> run")
     require_runtime(rust_function(sources["spawner"], "spawn_mobs_for_chunk_generation"),
                     r'spawners_for\(center_biome,\s*"creature"\)', "chunkgen creature weighted entries")
     for anchor in ("choose_creature(&entries", "entry.min_count", "entry.max_count", "world.add_creature"):
         require_runtime(sources["spawner"], re.escape(anchor), f"chunkgen {anchor}")
-    require_runtime(rust_function(main, "add_creature"), r"live_natural_spawn\(", "live chunkgen insertion")
-    require_runtime(rust_function(main, "live_natural_spawn"), r"entity_spec_by_name\(kind\)", "live entity registry dispatch")
+    require_runtime(rust_function(main, "add_creature"), r"live_natural_spawn", "live chunkgen insertion")
+    require_runtime(rust_function(main, "live_natural_spawn"), r"live_natural_spawn_in_pack\(",
+                    "live spawn wrapper -> pack")
+    require_runtime(rust_function(main, "live_natural_spawn_in_pack"), r"entity_spec_by_name\(kind\)",
+                    "live entity registry dispatch")
     require_runtime(rust_function(main, "spawn_passive_natural"),
                     r'feature::spawners_for\(&biome,\s*"creature"\)', "passive biome spawners")
 
