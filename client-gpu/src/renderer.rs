@@ -7252,7 +7252,7 @@ const WORLD_FACTS_MINECRAFT: &str = "1.21.1";
 const WORLD_FACTS_DECORATIONS: usize = 35;
 
 const WORLD_FACTS_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
-    max_depth: 8,
+    max_depth: 16,
     max_nodes: 100_000,
     max_bytes: 1024 * 1024,
 };
