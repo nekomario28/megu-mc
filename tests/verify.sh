@@ -198,6 +198,10 @@ python3 tools/provenance_check.py --self-test
 python3 tests/mod_fallback_test.py
 python3 tests/culling_perf_gate.py --self-test
 python3 tests/client_fork_e2e.py --self-test
+# Live-protocol harnesses whose full runs need a built server and pinned
+# vanilla fixtures still keep their offline contract/schema self-tests here.
+python3 tests/block_shape_redstone_oracle.py --self-test
+python3 tests/survival_creative_oracle_matrix.py --self-test
 python3 tests/perf_bench_test.py
 python3 tests/m3_worldgen_perf_test.py
 python3 tests/pgo_build_test.py
@@ -266,6 +270,10 @@ python3 tools/play_wire_roundtrip_audit.py
 python3 tools/vanilla_graphics_facts_gate.py
 python3 tools/hardcode_guard_audit.py
 python3 tests/hardcode_guard_test.py
+python3 tests/cfg_fork_audit_test.py
+python3 tests/lock_order_audit_test.py
+python3 tests/registry_cell_guard_test.py
+python3 tests/trademark_hygiene_audit_test.py
 python3 tools/playblocker_guard_audit.py
 python3 tests/playblocker_guard_test.py
 # The performance anti-pattern audit is a real gate, not a report: blocking
@@ -427,6 +435,7 @@ timeout 180 python3 tests/live_parity_e2e_wire.py "$binary"
 timeout 180 python3 tests/network_limits_wire.py "$binary"
 timeout 180 python3 tests/protocol_fuzz_wire.py "$binary"
 timeout 180 python3 tests/creative_parity_wire.py "$binary"
+timeout 180 python3 tests/neoforge_config_handshake_wire.py "$binary"
 # Ratchet: tolerate list is empty (LD3 fixed); drop tolerated ids as fixes land.
 timeout 180 python3 tests/wire_minimality_test.py "$binary" --tolerate ''
 timeout 180 python3 tools/vanilla_live_diff.py --megu-bin "$binary" --format text --strict

@@ -50,39 +50,11 @@ UNGATED_FEATURES = frozenset({"native-oracle", "java-compat"})
 # provide. Keep reasons specific so exceptions remain auditable.
 EXEMPT_TEST_FILES = {
     "lighting_parity_test.py": (
-        "Requires the pinned vanilla 1.21.1 server JAR at a machine-local absolute "
-        "path plus Java 21, which the portable verify.sh runner cannot provide."
-    ),
-    "block_shape_redstone_oracle.py": (
-        "Live Protocol 767 oracle: requires a built megu binary and the pinned "
-        "vanilla server.jar fixtures, which the portable verify.sh runner cannot provide."
-    ),
-    "survival_creative_oracle_matrix.py": (
-        "Live differential matrix: requires a built megu binary and the pinned "
-        "vanilla server.jar fixtures, which the portable verify.sh runner cannot provide."
-    ),
-    "trademark_hygiene_audit_test.py": (
-        "Hermetic fixture tests for tools/trademark_hygiene_audit.py; invoked by "
-        "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
-        "shell script outside the Python-gate-test edit scope that added this test."
-    ),
-    "cfg_fork_audit_test.py": (
-        "Hermetic fixture tests for tools/cfg_fork_audit.py; invoked by "
-        "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
-        "shell script outside the Python-gate-test edit scope that added this test."
-    ),
-    "lock_order_audit_test.py": (
-        "Hermetic fixture tests for tools/lock_order_audit.py; invoked by "
-        "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
-        "shell script outside the Python-gate-test edit scope that added this test."
-    ),
-    "registry_cell_guard_test.py": (
-        "Hermetic fixture tests for tools/registry_cell_guard.py; invoked by "
-        "tools/run_fast_gates.py in the CI fast-gate lane. tests/verify.sh is a "
-        "shell script outside the Python-gate-test edit scope that added this test."
+        "Starts the pinned vanilla 1.21.1 server JAR with Java 21 and compiles "
+        "a rustc reference runner outside the serialized cargo build, so the "
+        "portable verify.sh runner cannot provide its environment safely."
     ),
 }
-
 _FEATURES_TABLE = re.compile(r"(?ms)^\[features\]\s*\n(.*?)(?=^\[|\Z)")
 _FEATURE_KEY = re.compile(r"(?m)^([A-Za-z0-9_-]+)\s*=")
 # Any python3 invocation of a script directly under tests/. Matching only
