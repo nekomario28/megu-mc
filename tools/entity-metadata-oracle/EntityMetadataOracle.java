@@ -87,14 +87,15 @@ public final class EntityMetadataOracle {
     }
 
     public static void main(String[] args) throws Exception {
-        require(args.length == 3, "usage: EntityMetadataOracle <names.properties> <vectors.tsv> "
-                + "<rows.tsv>");
+        require(args.length == 4, "usage: EntityMetadataOracle <names.properties> <vectors.tsv> "
+                + "<entity-classes.tsv> <rows.tsv>");
         names = new Properties();
         try (InputStream in = Files.newInputStream(Path.of(args[0]))) {
             names.load(in);
         }
         Path vectors = Path.of(args[1]);
-        Path rows = Path.of(args[2]);
+        Path entityClasses = Path.of(args[2]);
+        Path rows = Path.of(args[3]);
 
         cls("shared_constants").getMethod(member("try_detect_version")).invoke(null);
         cls("bootstrap").getMethod(member("boot_strap")).invoke(null);
@@ -228,8 +229,94 @@ public final class EntityMetadataOracle {
             }
         }
 
+        inspectFieldTables(entityClasses, out);
+
         Files.write(rows, out);
         System.out.println(out.size() + " entity metadata wire rows, " + count + " serializers");
+    }
+
+    /**
+     * The `ClassTreeIdRegistry` index of every entity-data field each class
+     * declares, read off the class's own static `EntityDataAccessor` fields.
+     *
+     * <p>This is the other half of `set_entity_data`: the index is what the
+     * client's per-class table resolves a payload against, and it is a number
+     * nothing on the wire carries. Vanilla allocates the ids in `defineId` order,
+     * starting after the parent's last index, so loading the classes is enough to
+     * reproduce them. A class that cannot initialise is a failure, not a gap:
+     * a silently skipped class is an index nothing checks.
+     */
+    static void inspectFieldTables(Path entityClasses, List<String> out) throws Exception {
+        Class<?> accessorType = cls("entity_data_accessor");
+        Method accessorId = null;
+        Method accessorSerializer = null;
+        for (Method method : accessorType.getMethods()) {
+            if (method.getParameterCount() != 0) continue;
+            if (method.getReturnType() == int.class) accessorId = method;
+            if (method.getReturnType().equals(cls("serializer"))) accessorSerializer = method;
+        }
+        require(accessorId != null && accessorSerializer != null,
+                "an EntityDataAccessor exposes no (id, serializer) pair");
+        Method serializedId = cls("serializers")
+                .getMethod(member("get_serialized_id"), cls("serializer"));
+
+        List<String[]> entries = new ArrayList<>();
+        List<String> failures = new ArrayList<>();
+        int classes = 0;
+        int fields = 0;
+        for (String line : Files.readAllLines(entityClasses)) {
+            if (line.isBlank() || line.startsWith("#")) continue;
+            String[] entry = line.split("\t", -1);
+            require(entry.length == 2, "entity class row needs <obf> <official>: " + line);
+            entries.add(entry);
+        }
+        // The superclass of every requested class must itself be requested: the
+        // chain is how the artifact reconstructs a kind's whole index range, and
+        // a link outside the set would make the flattening silently stop short.
+        java.util.Set<String> requested = new java.util.HashSet<>();
+        for (String[] entry : entries) requested.add(entry[0]);
+        for (String[] entry : entries) {
+            String obfClass = entry[0];
+            classes += 1;
+            try {
+                Class<?> type = Class.forName(obfClass);
+                List<String> chain = new ArrayList<>();
+                Class<?> parent = type.getSuperclass();
+                while (parent != null && !parent.equals(Object.class)) {
+                    require(requested.contains(parent.getName()),
+                            entry[1] + " extends " + parent.getName()
+                                    + ", which is not an inspected class");
+                    chain.add(0, parent.getName());
+                    parent = parent.getSuperclass();
+                }
+                out.add(String.join("\t", "#CHAIN", obfClass, String.join(",", chain)));
+                int declared = 0;
+                for (Field field : type.getDeclaredFields()) {
+                    if (!field.getType().equals(accessorType)) continue;
+                    declared += 1;
+                    field.setAccessible(true);
+                    Object accessor = field.get(null);
+                    if (accessor == null) continue;
+                    fields += 1;
+                    out.add(String.join("\t", "#FIELD", obfClass, field.getName(),
+                            String.valueOf(accessorId.invoke(accessor)),
+                            String.valueOf(serializedId.invoke(null,
+                                    accessorSerializer.invoke(accessor)))));
+                }
+                // A class tree with no fields of its own is a fact, not a gap:
+                // `Breeze` declares none in 1.21.1. Recording the count lets the
+                // artifact say the class was inspected either way.
+                out.add(String.join("\t", "#CLASS", obfClass, String.valueOf(declared)));
+            } catch (Exception failure) {
+                failures.add(entry[1] + ": " + oneLine(rootCause(failure)));
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new IllegalStateException(failures.size() + " entity classes failed to load:\n  "
+                    + String.join("\n  ", failures));
+        }
+        require(classes > 0, "no entity classes were inspected");
+        require(fields > 0, "no entity-data fields were found");
     }
 
     static Object serializerAt(int id) throws Exception {

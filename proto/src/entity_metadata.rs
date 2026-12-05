@@ -929,16 +929,19 @@ pub mod meta_index {
 
     /// `net.minecraft.world.entity.Display.TextDisplay`.
     pub mod text_display {
-        /// `DATA_BACKGROUND_COLOR_ID` — `Int`.
-        pub const BACKGROUND: u8 = 23;
-        /// `DATA_TEXT_ID` — `Component`.
-        pub const TEXT: u8 = 24;
-        /// `DATA_STYLE_FLAGS_ID` — `Byte`.
-        pub const STYLE_FLAGS: u8 = 25;
-        /// `DATA_TEXT_LINE_WIDTH_ID` — `Int`.
-        pub const LINE_WIDTH: u8 = 26;
-        /// `DATA_SEE_THROUGH_ID` — `Boolean`.
-        pub const SEE_THROUGH: u8 = 27;
+        /// `DATA_TEXT_ID` — `Component`, the line the display renders.
+        pub const TEXT: u8 = 23;
+        /// `DATA_LINE_WIDTH_ID` — `Int`, the wrap width.
+        pub const LINE_WIDTH: u8 = 24;
+        /// `DATA_BACKGROUND_COLOR_ID` — `Int`, the ARGB background.
+        pub const BACKGROUND: u8 = 25;
+        /// `DATA_TEXT_OPACITY_ID` — `Byte`, `-1` for the default opacity. Not a
+        /// boolean: a see-through display is a `STYLE_FLAGS` bit in 1.21.1, and
+        /// the opacity is its own byte-wide field.
+        pub const TEXT_OPACITY: u8 = 26;
+        /// `DATA_STYLE_FLAGS_ID` — `Byte`, the shadow/see-through/background and
+        /// alignment bits ([`super::super::flags::TEXT_SHADOW`]).
+        pub const STYLE_FLAGS: u8 = 27;
     }
 
     /// `net.minecraft.world.entity.Display.BlockDisplay`.
@@ -970,6 +973,18 @@ pub mod flags {
     pub const LIVING_USE_OFF_HAND: u8 = 0x02;
     /// [`super::meta_index::living_entity::LIVING_FLAGS`] spinning (riptide).
     pub const LIVING_SPIN_ATTACK: u8 = 0x04;
+    /// [`super::meta_index::text_display::STYLE_FLAGS`] drawn shadowed.
+    pub const TEXT_SHADOW: u8 = 0x01;
+    /// [`super::meta_index::text_display::STYLE_FLAGS`] visible through blocks.
+    pub const TEXT_SEE_THROUGH: u8 = 0x02;
+    /// [`super::meta_index::text_display::STYLE_FLAGS`] use the default
+    /// background instead of
+    /// [`super::meta_index::text_display::BACKGROUND`].
+    pub const TEXT_DEFAULT_BACKGROUND: u8 = 0x04;
+    /// [`super::meta_index::text_display::STYLE_FLAGS`] left-aligned.
+    pub const TEXT_ALIGN_LEFT: u8 = 0x08;
+    /// [`super::meta_index::text_display::STYLE_FLAGS`] right-aligned.
+    pub const TEXT_ALIGN_RIGHT: u8 = 0x10;
 }
 
 /// `Entity` shared flags.
@@ -1168,6 +1183,55 @@ pub enum MetaEntityKind {
     TextDisplay,
     /// `BlockDisplay`.
     BlockDisplay,
+}
+
+impl MetaEntityKind {
+    /// Every kind, in the order the variants are declared. The list exists so a
+    /// check can name the whole set once instead of restating it: a new variant
+    /// that is not added here is caught by the wire oracle, which requires each
+    /// artifact class tree to have a kind and each kind an artifact class tree.
+    pub const ALL: &'static [Self] = &[
+        Self::Entity,
+        Self::LivingEntity,
+        Self::Mob,
+        Self::Player,
+        Self::AgeableMob,
+        Self::Villager,
+        Self::Sheep,
+        Self::TamableAnimal,
+        Self::Wolf,
+        Self::Cat,
+        Self::AbstractHorse,
+        Self::AbstractChestedHorse,
+        Self::Horse,
+        Self::Creeper,
+        Self::EnderMan,
+        Self::Slime,
+        Self::Zombie,
+        Self::ArmorStand,
+        Self::ItemEntity,
+        Self::ItemFrame,
+        Self::Arrow,
+        Self::VehicleEntity,
+        Self::Boat,
+        Self::AbstractMinecart,
+        Self::WitherBoss,
+        Self::Warden,
+        Self::Breeze,
+        Self::Armadillo,
+        Self::EndCrystal,
+        Self::EnderDragon,
+        Self::Llama,
+        Self::Sniffer,
+        Self::SnowGolem,
+        Self::Allay,
+        Self::Blaze,
+        Self::IronGolem,
+        Self::FireworkRocket,
+        Self::Display,
+        Self::TextDisplay,
+        Self::BlockDisplay,
+    ];
 }
 
 mod schema {
@@ -1491,14 +1555,14 @@ mod schema {
     ];
 
     pub(super) const TEXT_DISPLAY: &[Row] = &[
-        (meta_index::text_display::BACKGROUND, MetaSerializer::Int),
         (meta_index::text_display::TEXT, MetaSerializer::Component),
-        (meta_index::text_display::STYLE_FLAGS, MetaSerializer::Byte),
         (meta_index::text_display::LINE_WIDTH, MetaSerializer::Int),
+        (meta_index::text_display::BACKGROUND, MetaSerializer::Int),
         (
-            meta_index::text_display::SEE_THROUGH,
-            MetaSerializer::Boolean,
+            meta_index::text_display::TEXT_OPACITY,
+            MetaSerializer::Byte,
         ),
+        (meta_index::text_display::STYLE_FLAGS, MetaSerializer::Byte),
     ];
 
     pub(super) const BLOCK_DISPLAY: &[Row] = &[(
@@ -2900,33 +2964,33 @@ mod tests {
 
         pinned(
             MetaEntityKind::TextDisplay,
-            text_display::BACKGROUND,
-            23,
-            S::Int,
-        );
-        pinned(
-            MetaEntityKind::TextDisplay,
             text_display::TEXT,
-            24,
+            23,
             S::Component,
         );
         pinned(
             MetaEntityKind::TextDisplay,
-            text_display::STYLE_FLAGS,
-            25,
-            S::Byte,
-        );
-        pinned(
-            MetaEntityKind::TextDisplay,
             text_display::LINE_WIDTH,
-            26,
+            24,
             S::Int,
         );
         pinned(
             MetaEntityKind::TextDisplay,
-            text_display::SEE_THROUGH,
+            text_display::BACKGROUND,
+            25,
+            S::Int,
+        );
+        pinned(
+            MetaEntityKind::TextDisplay,
+            text_display::TEXT_OPACITY,
+            26,
+            S::Byte,
+        );
+        pinned(
+            MetaEntityKind::TextDisplay,
+            text_display::STYLE_FLAGS,
             27,
-            S::Boolean,
+            S::Byte,
         );
 
         pinned(

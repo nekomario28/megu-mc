@@ -29,8 +29,9 @@
 
 use megu_core::json::{parse_json, JsonValue};
 use megu_proto::entity_metadata::{
-    encode_set_entity_data, encode_set_entity_data_payload, set_entity_data_packet_id,
-    validate_entry, MetaEntityKind, MetaEntry, MetaSerializer, MetaValue, METADATA_TERMINATOR,
+    encode_set_entity_data, encode_set_entity_data_payload, expected_serializer,
+    set_entity_data_packet_id, validate_entry, MetaEntityKind, MetaEntry, MetaSerializer, MetaValue,
+    METADATA_TERMINATOR,
 };
 use megu_proto::wire::WireReader;
 use std::collections::BTreeSet;
@@ -416,4 +417,83 @@ fn the_schema_guard_refuses_a_foreign_field() {
         validate_entry(MetaEntityKind::Zombie, 15, wrong.serializer()).is_err(),
         "a float at the mob-flags index is a body vanilla cannot read"
     );
+}
+
+/// The `(index, serializer)` range each class's `defineId` block allocates, read
+/// from the jar's own fields and flattened along the inheritance chain.
+///
+/// This is the half of `set_entity_data` no payload vector can observe. The
+/// frame says `index` and `serializer`, nothing says which field either names,
+/// and a body written one index off — `Mob`'s `15` for `Player`'s absorption,
+/// `Sheep`'s `16` for `BABY` — decodes cleanly as a different field. The
+/// artifact records what every inspected class declares, plus its superclass
+/// chain, so a kind's whole range can be reconstructed rather than restated.
+#[test]
+fn every_kinds_index_table_is_the_jars_class_tree() {
+    let doc = doc();
+    let mut inspected = BTreeSet::new();
+    for row in section(&doc, "classes") {
+        inspected.insert(field_str(row, "class"));
+    }
+    let mut declared: std::collections::BTreeMap<&str, Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for row in section(&doc, "fields") {
+        declared
+            .entry(field_str(row, "class"))
+            .or_default()
+            .push((field_usize(row, "index"), field_usize(row, "serializer")));
+    }
+    let mut chains: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for row in section(&doc, "chains") {
+        let chain = row
+            .get("chain")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("chain row has no `chain` array: {row:?}"));
+        chains.insert(
+            field_str(row, "class"),
+            chain
+                .iter()
+                .map(|name| name.as_str().expect("a chain names classes as strings"))
+                .collect(),
+        );
+    }
+    for &kind in MetaEntityKind::ALL {
+        let name = format!("{kind:?}");
+        let chain = chains
+            .get(name.as_str())
+            .unwrap_or_else(|| panic!("the artifact has no class tree for {name}"));
+        let mut table: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        for class in chain.iter().copied().chain(std::iter::once(name.as_str())) {
+            assert!(
+                inspected.contains(class),
+                "{name} inherits {class}, which the artifact did not inspect"
+            );
+            for &(index, serializer) in declared.get(class).map(Vec::as_slice).unwrap_or(&[]) {
+                assert_eq!(
+                    table.insert(index, serializer),
+                    None,
+                    "{name}: index {index} is declared twice in its class tree"
+                );
+            }
+        }
+        // `ClassTreeIdRegistry` hands each class one contiguous range directly
+        // after its parent's, from zero at `Entity`. A gap means this crate's
+        // chain skipped a class that owns indices; an overlap means it claimed
+        // one that belongs to a sibling.
+        let indices: Vec<usize> = table.keys().copied().collect();
+        assert_eq!(
+            indices,
+            (0..table.len()).collect::<Vec<_>>(),
+            "{name}'s class tree is not one parent-first range"
+        );
+        for index in 0..=u8::MAX {
+            let ours = expected_serializer(kind, index).map(|serializer| usize::from(serializer.id()));
+            assert_eq!(
+                ours,
+                table.get(&usize::from(index)).copied(),
+                "{name} index {index} carries a different serializer here than in the jar"
+            );
+        }
+    }
 }

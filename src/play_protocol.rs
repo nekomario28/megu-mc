@@ -367,15 +367,17 @@ const META_FIELD_TABLE: &[(u8, u8)] = &[
     (19, META_SERIALIZER_INT),
     (20, META_SERIALIZER_INT),
     (21, META_SERIALIZER_INT),
-    // Sheep wool byte, fox flags byte, panda gene/flag bytes, goat horn and
-    // screaming booleans-as-bytes? — booleans use serializer 8; plain `byte`
-    // fields (sheep wool, fox flags, shulker peek/colour) use serializer 0.
+    // Booleans at 17..=21 (`Creeper` powered/ignited 17/18, `Wolf` interested
+    // 19, `Cat` lying/relax 20/21) against the plain `byte` fields the same
+    // indices carry on other classes (`Sheep` wool 17, `Fox` flags 18,
+    // `Shulker` peek/colour 17/18, `Panda` genes/flags 20/21/22), so the flat
+    // pair set keeps both rows. `22` is byte-only: the jar declares no
+    // `Boolean` there, and a body naming one names a field no client resolves.
     (17, META_SERIALIZER_BOOLEAN),
     (18, META_SERIALIZER_BOOLEAN),
     (19, META_SERIALIZER_BOOLEAN),
     (20, META_SERIALIZER_BOOLEAN),
     (21, META_SERIALIZER_BOOLEAN),
-    (22, META_SERIALIZER_BOOLEAN),
     // Panda main/hidden gene bytes and the `DATA_ID_FLAGS` byte are `byte`
     // serializer 0 at 20/21/22.
     (20, META_SERIALIZER_BYTE),
@@ -40116,5 +40118,30 @@ mod entity_metadata_wire_oracle_tests {
         // The guard itself: a float at `Mob`'s flags index is refused.
         assert!(MetaEntry::new(15, MetaValue::Byte(0x04)).is_known_field());
         assert!(!MetaEntry::new(15, MetaValue::Float(20.0)).is_known_field());
+    }
+
+    /// Every pair the flat guard accepts is a pair some class tree in the jar
+    /// declares.
+    ///
+    /// [`META_FIELD_TABLE`] is flat because a call site in this binary knows an
+    /// index and a payload, not which class tree the entity belongs to. That
+    /// costs it the per-kind half of the check, so what it can still be held to
+    /// is that no row is invented: the table carried `(22, Boolean)` until the
+    /// jar was asked, and `22` is a byte on every class that declares it.
+    #[test]
+    fn every_pair_the_flat_guard_accepts_is_one_the_jar_declares() {
+        let doc = doc();
+        let mut declared = std::collections::BTreeSet::new();
+        for row in section(&doc, "fields") {
+            declared.insert((field_usize(row, "index"), field_usize(row, "serializer")));
+        }
+        assert!(!declared.is_empty(), "the artifact carries no class fields");
+        for &(index, serializer) in META_FIELD_TABLE {
+            assert!(
+                declared.contains(&(usize::from(index), usize::from(serializer))),
+                "META_FIELD_TABLE accepts ({index}, {serializer}), which no inspected \
+                 class tree declares"
+            );
+        }
     }
 }

@@ -80,6 +80,7 @@ CLASS_KEYS = {
     "friendly_buf": "net.minecraft.network.RegistryFriendlyByteBuf",
     "stream_codec": "net.minecraft.network.codec.StreamCodec",
     "resource_location": "net.minecraft.resources.ResourceLocation",
+    "entity_data_accessor": "net.minecraft.network.syncher.EntityDataAccessor",
 }
 
 # key -> (owner class, member name, parameter list as the mappings spell it)
@@ -104,6 +105,76 @@ MEMBER_KEYS = {
                               "net.minecraft.resources.ResourceLocation"),
     "get_id": ("net.minecraft.core.Registry", "getId", "java.lang.Object"),
     "key_set": ("net.minecraft.core.Registry", "keySet", ""),
+    "get_serialized_id": ("net.minecraft.network.syncher.EntityDataSerializers",
+                          "getSerializedId",
+                          "net.minecraft.network.syncher.EntityDataSerializer"),
+}
+
+# The class trees below all root at `Entity`; every chain must reach it.
+ROOT_CLASS = "net.minecraft.world.entity.Entity"
+
+# The entity classes whose class trees this repository models. The list is the
+# scope of the check, not a content table: every index and serializer below comes
+# from the jar at run time. A class that is listed here and cannot be inspected
+# fails the generator instead of shrinking the coverage quietly.
+ENTITY_CLASSES = {
+    "net.minecraft.world.entity.Entity": "Entity",
+    "net.minecraft.world.entity.LivingEntity": "LivingEntity",
+    "net.minecraft.world.entity.Mob": "Mob",
+    "net.minecraft.world.entity.PathfinderMob": "PathfinderMob",
+    "net.minecraft.world.entity.player.Player": "Player",
+    "net.minecraft.world.entity.AgeableMob": "AgeableMob",
+    "net.minecraft.world.entity.npc.AbstractVillager": "AbstractVillager",
+    "net.minecraft.world.entity.npc.Villager": "Villager",
+    "net.minecraft.world.entity.animal.Animal": "Animal",
+    "net.minecraft.world.entity.animal.Sheep": "Sheep",
+    "net.minecraft.world.entity.animal.Cow": "Cow",
+    "net.minecraft.world.entity.animal.MushroomCow": "MushroomCow",
+    "net.minecraft.world.entity.animal.Fox": "Fox",
+    "net.minecraft.world.entity.animal.Panda": "Panda",
+    "net.minecraft.world.entity.animal.frog.Frog": "Frog",
+    "net.minecraft.world.entity.TamableAnimal": "TamableAnimal",
+    "net.minecraft.world.entity.animal.Wolf": "Wolf",
+    "net.minecraft.world.entity.animal.Cat": "Cat",
+    "net.minecraft.world.entity.animal.horse.AbstractHorse": "AbstractHorse",
+    "net.minecraft.world.entity.animal.horse.AbstractChestedHorse": "AbstractChestedHorse",
+    "net.minecraft.world.entity.animal.horse.Horse": "Horse",
+    "net.minecraft.world.entity.animal.AbstractGolem": "AbstractGolem",
+    "net.minecraft.world.entity.monster.Monster": "Monster",
+    "net.minecraft.world.entity.monster.Creeper": "Creeper",
+    "net.minecraft.world.entity.monster.EnderMan": "EnderMan",
+    "net.minecraft.world.entity.monster.Slime": "Slime",
+    "net.minecraft.world.entity.monster.Zombie": "Zombie",
+    "net.minecraft.world.entity.monster.ZombieVillager": "ZombieVillager",
+    "net.minecraft.world.entity.monster.Shulker": "Shulker",
+    "net.minecraft.world.entity.projectile.Projectile": "Projectile",
+    "net.minecraft.world.entity.projectile.AbstractArrow": "AbstractArrow",
+    "net.minecraft.world.entity.decoration.BlockAttachedEntity": "BlockAttachedEntity",
+    "net.minecraft.world.entity.decoration.HangingEntity": "HangingEntity",
+    "net.minecraft.world.entity.decoration.Painting": "Painting",
+    "net.minecraft.world.entity.decoration.ArmorStand": "ArmorStand",
+    "net.minecraft.world.entity.item.ItemEntity": "ItemEntity",
+    "net.minecraft.world.entity.decoration.ItemFrame": "ItemFrame",
+    "net.minecraft.world.entity.projectile.Arrow": "Arrow",
+    "net.minecraft.world.entity.vehicle.VehicleEntity": "VehicleEntity",
+    "net.minecraft.world.entity.vehicle.Boat": "Boat",
+    "net.minecraft.world.entity.vehicle.AbstractMinecart": "AbstractMinecart",
+    "net.minecraft.world.entity.boss.wither.WitherBoss": "WitherBoss",
+    "net.minecraft.world.entity.monster.warden.Warden": "Warden",
+    "net.minecraft.world.entity.monster.breeze.Breeze": "Breeze",
+    "net.minecraft.world.entity.animal.armadillo.Armadillo": "Armadillo",
+    "net.minecraft.world.entity.boss.enderdragon.EndCrystal": "EndCrystal",
+    "net.minecraft.world.entity.boss.enderdragon.EnderDragon": "EnderDragon",
+    "net.minecraft.world.entity.animal.horse.Llama": "Llama",
+    "net.minecraft.world.entity.animal.sniffer.Sniffer": "Sniffer",
+    "net.minecraft.world.entity.animal.SnowGolem": "SnowGolem",
+    "net.minecraft.world.entity.animal.allay.Allay": "Allay",
+    "net.minecraft.world.entity.monster.Blaze": "Blaze",
+    "net.minecraft.world.entity.animal.IronGolem": "IronGolem",
+    "net.minecraft.world.entity.projectile.FireworkRocketEntity": "FireworkRocket",
+    "net.minecraft.world.entity.Display": "Display",
+    "net.minecraft.world.entity.Display$TextDisplay": "TextDisplay",
+    "net.minecraft.world.entity.Display$BlockDisplay": "BlockDisplay",
 }
 
 
@@ -232,6 +303,9 @@ def resolve_names(mappings_text):
         name = left.split("(")[0].rsplit(" ", 1)[-1].strip()
         params = left.partition("(")[2].rpartition(")")[0]
         members[(current, name, params)] = right.strip()
+    missing = [name for name in ENTITY_CLASSES if name not in classes]
+    if missing:
+        raise SystemExit(f"mappings lack entity classes: {missing}")
     resolved = {}
     for key, official in CLASS_KEYS.items():
         if official not in classes:
@@ -308,6 +382,32 @@ def write_names(work, names):
     return target
 
 
+def entity_class_names(mappings_text):
+    """`official entity class -> obfuscated name`, from the official mappings."""
+    classes = {}
+    for line in mappings_text.splitlines():
+        if not line.strip() or line.startswith("#") or line.startswith(" "):
+            continue
+        if " -> " not in line:
+            continue
+        official, _, obf = line.partition(" -> ")
+        classes[official.strip()] = obf.rstrip(":").strip()
+    missing = [name for name in ENTITY_CLASSES if name not in classes]
+    if missing:
+        raise SystemExit(f"mappings lack entity classes: {missing}")
+    return {official: classes[official] for official in ENTITY_CLASSES}
+
+
+def write_entity_classes(work, classes):
+    """`<obf class>\t<official class>`, so the probe reports a name it was given."""
+    target = work / "entity-classes.tsv"
+    rows = []
+    for official, obf in classes.items():
+        rows.append(f"{obf}\t{official}\n")
+    target.write_text("".join(rows))
+    return target
+
+
 def write_vectors(work):
     vectors = work / "vectors.tsv"
     rows = list(cases()) + list(refusals())
@@ -322,6 +422,9 @@ def parse_rows(rows_text):
     refused = []
     holders = {}
     shape = []
+    field_rows = []
+    inspected = []
+    chains = []
     header = None
     count = None
     for line in rows_text.splitlines():
@@ -350,11 +453,24 @@ def parse_rows(rows_text):
         elif kind == "#HOLDER":
             holders.setdefault(fields[1], []).append(
                 {"id": int(fields[2]), "hex": fields[3], "name": fields[4]})
+        elif kind == "#CLASS":
+            inspected.append({"class": fields[1], "fields": int(fields[2])})
+        elif kind == "#CHAIN":
+            chains.append({"class": fields[1],
+                           "chain": [name for name in fields[2].split(",") if name]})
+        elif kind == "#FIELD":
+            field_rows.append({
+                "class": fields[1],
+                "name": fields[2],
+                "index": int(fields[3]),
+                "serializer": int(fields[4]),
+            })
         elif kind == "#SHAPE":
             shape.append({"id": int(fields[1]), "probe": fields[2], "outcome": fields[3]})
         else:
             raise SystemExit("unknown oracle row kind: " + kind)
-    return header, serializers, count, vectors, refused, holders, shape
+    return (header, serializers, count, vectors, refused, holders, shape, field_rows,
+            inspected, chains)
 
 
 def validate(doc):
@@ -409,6 +525,53 @@ def validate(doc):
             if row["hex"] != varint(row["id"]).hex():
                 raise SystemExit(f"{registry} id {row['id']} encodes as {row['hex']}, so the "
                                  "codec is not the bare registry id")
+    fields = doc.get("fields") or []
+    if not fields:
+        raise SystemExit("artifact carries no entity-data field rows")
+    by_class = {}
+    for row in fields:
+        by_class.setdefault(row["class"], []).append(row)
+    inspected = {row["class"]: row["fields"] for row in doc.get("classes") or []}
+    if set(inspected) != set(ENTITY_CLASSES.values()):
+        raise SystemExit("the artifact does not report every inspected class")
+    for kind in ENTITY_CLASSES.values():
+        rows = by_class.get(kind) or []
+        if len(rows) != inspected[kind]:
+            raise SystemExit(f"{kind} reports {inspected[kind]} fields but carries {len(rows)}")
+        if not rows:
+            # A class tree with no fields of its own (`Breeze` in 1.21.1) is a
+            # fact the schema has to match, not a missing row.
+            continue
+        # Vanilla allocates one contiguous range per class, starting after the
+        # parent's last index: `Entity` owns 0..7 and `LivingEntity` 8..14, so a
+        # class range is contiguous but does not begin at zero.
+        indices = [row["index"] for row in rows]
+        if indices != list(range(indices[0], indices[0] + len(indices))):
+            raise SystemExit(f"{kind} field indices {indices} are not one contiguous range")
+        names = [row["name"] for row in rows]
+        if len(set(names)) != len(names):
+            raise SystemExit(f"{kind} has duplicated field names")
+        for row in rows:
+            if not 0 <= row["serializer"] < SERIALIZER_COUNT:
+                raise SystemExit(f"{kind}.{row['name']} names serializer "
+                                 f"{row['serializer']}")
+    chains = {row["class"]: row["chain"] for row in doc.get("chains") or []}
+    if set(chains) != set(inspected):
+        raise SystemExit("the artifact does not report a chain for every inspected class")
+    # `ClassTreeIdRegistry` allocates each class one contiguous range directly
+    # after its parent's, so flattening a class's chain must reproduce `0..n-1`
+    # with no gap and no overlap. That is the invariant a mis-read index breaks,
+    # and it is checked here rather than trusted from the registration order.
+    for kind in ENTITY_CLASSES.values():
+        chain = chains[kind]
+        if bool(chain) != (kind != ENTITY_CLASSES[ROOT_CLASS]):
+            raise SystemExit(f"{kind} chain {chain} does not start at {ROOT_CLASS}")
+        flattened = []
+        for ancestor in chain + [kind]:
+            flattened.extend(row["index"] for row in by_class.get(ancestor) or [])
+        if flattened != list(range(len(flattened))):
+            raise SystemExit(f"{kind} chain flattens to {flattened}, not one parent-first "
+                             "range from zero")
     for entry in doc["shape"]:
         if entry["id"] not in (22, 23, 24, 26):
             raise SystemExit(f"shape witness names serializer {entry['id']}")
@@ -428,16 +591,52 @@ def generate(jar):
     with pinned_runtime(Path(jar)) as (work, classpath, _inner):
         names_file = write_names(work, names)
         vectors = write_vectors(work)
+        classes_file = write_entity_classes(work, entity_class_names(mappings_text))
         rows = work / "entity-metadata-rows.tsv"
-        run_probe(work, classpath, ORACLE, ORACLE_MAIN, names_file, vectors, rows)
-        header, serializers, count, vector_rows, refused, holders, shape = parse_rows(
-            rows.read_text())
+        run_probe(work, classpath, ORACLE, ORACLE_MAIN, names_file, vectors, classes_file, rows)
+        (header, serializers, count, vector_rows, refused, holders, shape,
+         field_rows, inspected, chain_rows) = parse_rows(rows.read_text())
     # Vanilla's own renderings name obfuscated classes; translate them so the
     # artifact reads as the types it is about.
     for row in vector_rows:
         row["decoded"] = official_rendering(row["decoded"], official_by_obf)
     for entry in shape:
         entry["outcome"] = official_rendering(entry["outcome"], official_by_obf)
+    obf_to_official_class = {obf: official
+                             for official, obf in entity_class_names(mappings_text).items()}
+    fields = []
+    for row in field_rows:
+        official_class = obf_to_official_class.get(row["class"])
+        if official_class is None:
+            raise SystemExit(f"probe reported an unrequested class {row['class']}")
+        name = member_by_obf.get((official_class, row["name"]))
+        if name is None:
+            raise SystemExit(f"{official_class}.{row['name']} has no official name")
+        fields.append({
+            "class": ENTITY_CLASSES[official_class],
+            "name": name,
+            "index": row["index"],
+            "serializer": row["serializer"],
+        })
+    fields.sort(key=lambda row: (row["class"], row["index"]))
+    classes = [{"class": ENTITY_CLASSES[obf_to_official_class[row["class"]]],
+                "fields": row["fields"]} for row in inspected]
+    # The parent chain is what turns per-class ranges into one kind's table: a
+    # client walks the same chain, so an index is only meaningful with it.
+    chains = []
+    for row in chain_rows:
+        official_class = obf_to_official_class.get(row["class"])
+        if official_class is None:
+            raise SystemExit(f"probe reported a chain for an unrequested class {row['class']}")
+        chain = []
+        for ancestor in row["chain"]:
+            official = obf_to_official_class.get(ancestor)
+            if official is None:
+                raise SystemExit(f"{official_class} has an uninspected ancestor {ancestor}")
+            chain.append(ENTITY_CLASSES[official])
+        chains.append({"class": ENTITY_CLASSES[official_class], "chain": chain})
+    chains.sort(key=lambda row: row["class"])
+
     serializers_class = CLASS_KEYS["serializers"]
     for row in serializers:
         official = member_by_obf.get((serializers_class, row["name"]))
@@ -460,6 +659,9 @@ def generate(jar):
         "refused": refused,
         "holders": holders,
         "shape": shape,
+        "fields": fields,
+        "classes": classes,
+        "chains": chains,
     }
     validate(doc)
     return artifact_bytes(doc), digests

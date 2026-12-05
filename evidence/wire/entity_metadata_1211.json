@@ -1,6 +1,1552 @@
 {
+  "chains": [
+    {
+      "chain": [
+        "Entity",
+        "Projectile"
+      ],
+      "class": "AbstractArrow"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "AbstractHorse"
+      ],
+      "class": "AbstractChestedHorse"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob"
+      ],
+      "class": "AbstractGolem"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "AbstractHorse"
+    },
+    {
+      "chain": [
+        "Entity",
+        "VehicleEntity"
+      ],
+      "class": "AbstractMinecart"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob"
+      ],
+      "class": "AbstractVillager"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob"
+      ],
+      "class": "AgeableMob"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob"
+      ],
+      "class": "Allay"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob"
+      ],
+      "class": "Animal"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Armadillo"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity"
+      ],
+      "class": "ArmorStand"
+    },
+    {
+      "chain": [
+        "Entity",
+        "Projectile",
+        "AbstractArrow"
+      ],
+      "class": "Arrow"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "Blaze"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "BlockAttachedEntity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "Display"
+      ],
+      "class": "BlockDisplay"
+    },
+    {
+      "chain": [
+        "Entity",
+        "VehicleEntity"
+      ],
+      "class": "Boat"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "Breeze"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "TamableAnimal"
+      ],
+      "class": "Cat"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Cow"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "Creeper"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "Display"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "EndCrystal"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob"
+      ],
+      "class": "EnderDragon"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "EnderMan"
+    },
+    {
+      "chain": [],
+      "class": "Entity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "Projectile"
+      ],
+      "class": "FireworkRocket"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Fox"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Frog"
+    },
+    {
+      "chain": [
+        "Entity",
+        "BlockAttachedEntity"
+      ],
+      "class": "HangingEntity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "AbstractHorse"
+      ],
+      "class": "Horse"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AbstractGolem"
+      ],
+      "class": "IronGolem"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "ItemEntity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "BlockAttachedEntity",
+        "HangingEntity"
+      ],
+      "class": "ItemFrame"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "LivingEntity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "AbstractHorse",
+        "AbstractChestedHorse"
+      ],
+      "class": "Llama"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity"
+      ],
+      "class": "Mob"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob"
+      ],
+      "class": "Monster"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "Cow"
+      ],
+      "class": "MushroomCow"
+    },
+    {
+      "chain": [
+        "Entity",
+        "BlockAttachedEntity",
+        "HangingEntity"
+      ],
+      "class": "Painting"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Panda"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob"
+      ],
+      "class": "PathfinderMob"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity"
+      ],
+      "class": "Player"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "Projectile"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Sheep"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AbstractGolem"
+      ],
+      "class": "Shulker"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob"
+      ],
+      "class": "Slime"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "Sniffer"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AbstractGolem"
+      ],
+      "class": "SnowGolem"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal"
+      ],
+      "class": "TamableAnimal"
+    },
+    {
+      "chain": [
+        "Entity",
+        "Display"
+      ],
+      "class": "TextDisplay"
+    },
+    {
+      "chain": [
+        "Entity"
+      ],
+      "class": "VehicleEntity"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "AbstractVillager"
+      ],
+      "class": "Villager"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "Warden"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "WitherBoss"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "AgeableMob",
+        "Animal",
+        "TamableAnimal"
+      ],
+      "class": "Wolf"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster"
+      ],
+      "class": "Zombie"
+    },
+    {
+      "chain": [
+        "Entity",
+        "LivingEntity",
+        "Mob",
+        "PathfinderMob",
+        "Monster",
+        "Zombie"
+      ],
+      "class": "ZombieVillager"
+    }
+  ],
+  "classes": [
+    {
+      "class": "Entity",
+      "fields": 8
+    },
+    {
+      "class": "LivingEntity",
+      "fields": 7
+    },
+    {
+      "class": "Mob",
+      "fields": 1
+    },
+    {
+      "class": "PathfinderMob",
+      "fields": 0
+    },
+    {
+      "class": "Player",
+      "fields": 6
+    },
+    {
+      "class": "AgeableMob",
+      "fields": 1
+    },
+    {
+      "class": "AbstractVillager",
+      "fields": 1
+    },
+    {
+      "class": "Villager",
+      "fields": 1
+    },
+    {
+      "class": "Animal",
+      "fields": 0
+    },
+    {
+      "class": "Sheep",
+      "fields": 1
+    },
+    {
+      "class": "Cow",
+      "fields": 0
+    },
+    {
+      "class": "MushroomCow",
+      "fields": 1
+    },
+    {
+      "class": "Fox",
+      "fields": 4
+    },
+    {
+      "class": "Panda",
+      "fields": 6
+    },
+    {
+      "class": "Frog",
+      "fields": 2
+    },
+    {
+      "class": "TamableAnimal",
+      "fields": 2
+    },
+    {
+      "class": "Wolf",
+      "fields": 4
+    },
+    {
+      "class": "Cat",
+      "fields": 4
+    },
+    {
+      "class": "AbstractHorse",
+      "fields": 1
+    },
+    {
+      "class": "AbstractChestedHorse",
+      "fields": 1
+    },
+    {
+      "class": "Horse",
+      "fields": 1
+    },
+    {
+      "class": "AbstractGolem",
+      "fields": 0
+    },
+    {
+      "class": "Monster",
+      "fields": 0
+    },
+    {
+      "class": "Creeper",
+      "fields": 3
+    },
+    {
+      "class": "EnderMan",
+      "fields": 3
+    },
+    {
+      "class": "Slime",
+      "fields": 1
+    },
+    {
+      "class": "Zombie",
+      "fields": 3
+    },
+    {
+      "class": "ZombieVillager",
+      "fields": 2
+    },
+    {
+      "class": "Shulker",
+      "fields": 3
+    },
+    {
+      "class": "Projectile",
+      "fields": 0
+    },
+    {
+      "class": "AbstractArrow",
+      "fields": 2
+    },
+    {
+      "class": "BlockAttachedEntity",
+      "fields": 0
+    },
+    {
+      "class": "HangingEntity",
+      "fields": 0
+    },
+    {
+      "class": "Painting",
+      "fields": 1
+    },
+    {
+      "class": "ArmorStand",
+      "fields": 7
+    },
+    {
+      "class": "ItemEntity",
+      "fields": 1
+    },
+    {
+      "class": "ItemFrame",
+      "fields": 2
+    },
+    {
+      "class": "Arrow",
+      "fields": 1
+    },
+    {
+      "class": "VehicleEntity",
+      "fields": 3
+    },
+    {
+      "class": "Boat",
+      "fields": 4
+    },
+    {
+      "class": "AbstractMinecart",
+      "fields": 3
+    },
+    {
+      "class": "WitherBoss",
+      "fields": 4
+    },
+    {
+      "class": "Warden",
+      "fields": 1
+    },
+    {
+      "class": "Breeze",
+      "fields": 0
+    },
+    {
+      "class": "Armadillo",
+      "fields": 1
+    },
+    {
+      "class": "EndCrystal",
+      "fields": 2
+    },
+    {
+      "class": "EnderDragon",
+      "fields": 1
+    },
+    {
+      "class": "Llama",
+      "fields": 2
+    },
+    {
+      "class": "Sniffer",
+      "fields": 2
+    },
+    {
+      "class": "SnowGolem",
+      "fields": 1
+    },
+    {
+      "class": "Allay",
+      "fields": 2
+    },
+    {
+      "class": "Blaze",
+      "fields": 1
+    },
+    {
+      "class": "IronGolem",
+      "fields": 1
+    },
+    {
+      "class": "FireworkRocket",
+      "fields": 3
+    },
+    {
+      "class": "Display",
+      "fields": 15
+    },
+    {
+      "class": "TextDisplay",
+      "fields": 5
+    },
+    {
+      "class": "BlockDisplay",
+      "fields": 1
+    }
+  ],
   "extractor": "tools/entity_metadata_oracle.py",
   "extractor_version": 1,
+  "fields": [
+    {
+      "class": "AbstractArrow",
+      "index": 8,
+      "name": "ID_FLAGS",
+      "serializer": 0
+    },
+    {
+      "class": "AbstractArrow",
+      "index": 9,
+      "name": "PIERCE_LEVEL",
+      "serializer": 0
+    },
+    {
+      "class": "AbstractChestedHorse",
+      "index": 18,
+      "name": "DATA_ID_CHEST",
+      "serializer": 8
+    },
+    {
+      "class": "AbstractHorse",
+      "index": 17,
+      "name": "DATA_ID_FLAGS",
+      "serializer": 0
+    },
+    {
+      "class": "AbstractMinecart",
+      "index": 11,
+      "name": "DATA_ID_DISPLAY_BLOCK",
+      "serializer": 1
+    },
+    {
+      "class": "AbstractMinecart",
+      "index": 12,
+      "name": "DATA_ID_DISPLAY_OFFSET",
+      "serializer": 1
+    },
+    {
+      "class": "AbstractMinecart",
+      "index": 13,
+      "name": "DATA_ID_CUSTOM_DISPLAY",
+      "serializer": 8
+    },
+    {
+      "class": "AbstractVillager",
+      "index": 17,
+      "name": "DATA_UNHAPPY_COUNTER",
+      "serializer": 1
+    },
+    {
+      "class": "AgeableMob",
+      "index": 16,
+      "name": "DATA_BABY_ID",
+      "serializer": 8
+    },
+    {
+      "class": "Allay",
+      "index": 16,
+      "name": "DATA_DANCING",
+      "serializer": 8
+    },
+    {
+      "class": "Allay",
+      "index": 17,
+      "name": "DATA_CAN_DUPLICATE",
+      "serializer": 8
+    },
+    {
+      "class": "Armadillo",
+      "index": 17,
+      "name": "ARMADILLO_STATE",
+      "serializer": 28
+    },
+    {
+      "class": "ArmorStand",
+      "index": 15,
+      "name": "DATA_CLIENT_FLAGS",
+      "serializer": 0
+    },
+    {
+      "class": "ArmorStand",
+      "index": 16,
+      "name": "DATA_HEAD_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "ArmorStand",
+      "index": 17,
+      "name": "DATA_BODY_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "ArmorStand",
+      "index": 18,
+      "name": "DATA_LEFT_ARM_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "ArmorStand",
+      "index": 19,
+      "name": "DATA_RIGHT_ARM_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "ArmorStand",
+      "index": 20,
+      "name": "DATA_LEFT_LEG_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "ArmorStand",
+      "index": 21,
+      "name": "DATA_RIGHT_LEG_POSE",
+      "serializer": 9
+    },
+    {
+      "class": "Arrow",
+      "index": 10,
+      "name": "ID_EFFECT_COLOR",
+      "serializer": 1
+    },
+    {
+      "class": "Blaze",
+      "index": 16,
+      "name": "DATA_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "BlockDisplay",
+      "index": 23,
+      "name": "DATA_BLOCK_STATE_ID",
+      "serializer": 14
+    },
+    {
+      "class": "Boat",
+      "index": 11,
+      "name": "DATA_ID_TYPE",
+      "serializer": 1
+    },
+    {
+      "class": "Boat",
+      "index": 12,
+      "name": "DATA_ID_PADDLE_LEFT",
+      "serializer": 8
+    },
+    {
+      "class": "Boat",
+      "index": 13,
+      "name": "DATA_ID_PADDLE_RIGHT",
+      "serializer": 8
+    },
+    {
+      "class": "Boat",
+      "index": 14,
+      "name": "DATA_ID_BUBBLE_TIME",
+      "serializer": 1
+    },
+    {
+      "class": "Cat",
+      "index": 19,
+      "name": "DATA_VARIANT_ID",
+      "serializer": 22
+    },
+    {
+      "class": "Cat",
+      "index": 20,
+      "name": "IS_LYING",
+      "serializer": 8
+    },
+    {
+      "class": "Cat",
+      "index": 21,
+      "name": "RELAX_STATE_ONE",
+      "serializer": 8
+    },
+    {
+      "class": "Cat",
+      "index": 22,
+      "name": "DATA_COLLAR_COLOR",
+      "serializer": 1
+    },
+    {
+      "class": "Creeper",
+      "index": 16,
+      "name": "DATA_SWELL_DIR",
+      "serializer": 1
+    },
+    {
+      "class": "Creeper",
+      "index": 17,
+      "name": "DATA_IS_POWERED",
+      "serializer": 8
+    },
+    {
+      "class": "Creeper",
+      "index": 18,
+      "name": "DATA_IS_IGNITED",
+      "serializer": 8
+    },
+    {
+      "class": "Display",
+      "index": 8,
+      "name": "DATA_TRANSFORMATION_INTERPOLATION_START_DELTA_TICKS_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Display",
+      "index": 9,
+      "name": "DATA_TRANSFORMATION_INTERPOLATION_DURATION_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Display",
+      "index": 10,
+      "name": "DATA_POS_ROT_INTERPOLATION_DURATION_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Display",
+      "index": 11,
+      "name": "DATA_TRANSLATION_ID",
+      "serializer": 29
+    },
+    {
+      "class": "Display",
+      "index": 12,
+      "name": "DATA_SCALE_ID",
+      "serializer": 29
+    },
+    {
+      "class": "Display",
+      "index": 13,
+      "name": "DATA_LEFT_ROTATION_ID",
+      "serializer": 30
+    },
+    {
+      "class": "Display",
+      "index": 14,
+      "name": "DATA_RIGHT_ROTATION_ID",
+      "serializer": 30
+    },
+    {
+      "class": "Display",
+      "index": 15,
+      "name": "DATA_BILLBOARD_RENDER_CONSTRAINTS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Display",
+      "index": 16,
+      "name": "DATA_BRIGHTNESS_OVERRIDE_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Display",
+      "index": 17,
+      "name": "DATA_VIEW_RANGE_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Display",
+      "index": 18,
+      "name": "DATA_SHADOW_RADIUS_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Display",
+      "index": 19,
+      "name": "DATA_SHADOW_STRENGTH_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Display",
+      "index": 20,
+      "name": "DATA_WIDTH_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Display",
+      "index": 21,
+      "name": "DATA_HEIGHT_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Display",
+      "index": 22,
+      "name": "DATA_GLOW_COLOR_OVERRIDE_ID",
+      "serializer": 1
+    },
+    {
+      "class": "EndCrystal",
+      "index": 8,
+      "name": "DATA_BEAM_TARGET",
+      "serializer": 11
+    },
+    {
+      "class": "EndCrystal",
+      "index": 9,
+      "name": "DATA_SHOW_BOTTOM",
+      "serializer": 8
+    },
+    {
+      "class": "EnderDragon",
+      "index": 16,
+      "name": "DATA_PHASE",
+      "serializer": 1
+    },
+    {
+      "class": "EnderMan",
+      "index": 16,
+      "name": "DATA_CARRY_STATE",
+      "serializer": 15
+    },
+    {
+      "class": "EnderMan",
+      "index": 17,
+      "name": "DATA_CREEPY",
+      "serializer": 8
+    },
+    {
+      "class": "EnderMan",
+      "index": 18,
+      "name": "DATA_STARED_AT",
+      "serializer": 8
+    },
+    {
+      "class": "Entity",
+      "index": 0,
+      "name": "DATA_SHARED_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Entity",
+      "index": 1,
+      "name": "DATA_AIR_SUPPLY_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Entity",
+      "index": 2,
+      "name": "DATA_CUSTOM_NAME",
+      "serializer": 6
+    },
+    {
+      "class": "Entity",
+      "index": 3,
+      "name": "DATA_CUSTOM_NAME_VISIBLE",
+      "serializer": 8
+    },
+    {
+      "class": "Entity",
+      "index": 4,
+      "name": "DATA_SILENT",
+      "serializer": 8
+    },
+    {
+      "class": "Entity",
+      "index": 5,
+      "name": "DATA_NO_GRAVITY",
+      "serializer": 8
+    },
+    {
+      "class": "Entity",
+      "index": 6,
+      "name": "DATA_POSE",
+      "serializer": 21
+    },
+    {
+      "class": "Entity",
+      "index": 7,
+      "name": "DATA_TICKS_FROZEN",
+      "serializer": 1
+    },
+    {
+      "class": "FireworkRocket",
+      "index": 8,
+      "name": "DATA_ID_FIREWORKS_ITEM",
+      "serializer": 7
+    },
+    {
+      "class": "FireworkRocket",
+      "index": 9,
+      "name": "DATA_ATTACHED_TO_TARGET",
+      "serializer": 20
+    },
+    {
+      "class": "FireworkRocket",
+      "index": 10,
+      "name": "DATA_SHOT_AT_ANGLE",
+      "serializer": 8
+    },
+    {
+      "class": "Fox",
+      "index": 17,
+      "name": "DATA_TYPE_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Fox",
+      "index": 18,
+      "name": "DATA_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Fox",
+      "index": 19,
+      "name": "DATA_TRUSTED_ID_0",
+      "serializer": 13
+    },
+    {
+      "class": "Fox",
+      "index": 20,
+      "name": "DATA_TRUSTED_ID_1",
+      "serializer": 13
+    },
+    {
+      "class": "Frog",
+      "index": 17,
+      "name": "DATA_VARIANT_ID",
+      "serializer": 24
+    },
+    {
+      "class": "Frog",
+      "index": 18,
+      "name": "DATA_TONGUE_TARGET_ID",
+      "serializer": 20
+    },
+    {
+      "class": "Horse",
+      "index": 18,
+      "name": "DATA_ID_TYPE_VARIANT",
+      "serializer": 1
+    },
+    {
+      "class": "IronGolem",
+      "index": 16,
+      "name": "DATA_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "ItemEntity",
+      "index": 8,
+      "name": "DATA_ITEM",
+      "serializer": 7
+    },
+    {
+      "class": "ItemFrame",
+      "index": 8,
+      "name": "DATA_ITEM",
+      "serializer": 7
+    },
+    {
+      "class": "ItemFrame",
+      "index": 9,
+      "name": "DATA_ROTATION",
+      "serializer": 1
+    },
+    {
+      "class": "LivingEntity",
+      "index": 8,
+      "name": "DATA_LIVING_ENTITY_FLAGS",
+      "serializer": 0
+    },
+    {
+      "class": "LivingEntity",
+      "index": 9,
+      "name": "DATA_HEALTH_ID",
+      "serializer": 3
+    },
+    {
+      "class": "LivingEntity",
+      "index": 10,
+      "name": "DATA_EFFECT_PARTICLES",
+      "serializer": 18
+    },
+    {
+      "class": "LivingEntity",
+      "index": 11,
+      "name": "DATA_EFFECT_AMBIENCE_ID",
+      "serializer": 8
+    },
+    {
+      "class": "LivingEntity",
+      "index": 12,
+      "name": "DATA_ARROW_COUNT_ID",
+      "serializer": 1
+    },
+    {
+      "class": "LivingEntity",
+      "index": 13,
+      "name": "DATA_STINGER_COUNT_ID",
+      "serializer": 1
+    },
+    {
+      "class": "LivingEntity",
+      "index": 14,
+      "name": "SLEEPING_POS_ID",
+      "serializer": 11
+    },
+    {
+      "class": "Llama",
+      "index": 19,
+      "name": "DATA_STRENGTH_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Llama",
+      "index": 20,
+      "name": "DATA_VARIANT_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Mob",
+      "index": 15,
+      "name": "DATA_MOB_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "MushroomCow",
+      "index": 17,
+      "name": "DATA_TYPE",
+      "serializer": 4
+    },
+    {
+      "class": "Painting",
+      "index": 8,
+      "name": "DATA_PAINTING_VARIANT_ID",
+      "serializer": 26
+    },
+    {
+      "class": "Panda",
+      "index": 17,
+      "name": "UNHAPPY_COUNTER",
+      "serializer": 1
+    },
+    {
+      "class": "Panda",
+      "index": 18,
+      "name": "SNEEZE_COUNTER",
+      "serializer": 1
+    },
+    {
+      "class": "Panda",
+      "index": 19,
+      "name": "EAT_COUNTER",
+      "serializer": 1
+    },
+    {
+      "class": "Panda",
+      "index": 20,
+      "name": "MAIN_GENE_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Panda",
+      "index": 21,
+      "name": "HIDDEN_GENE_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Panda",
+      "index": 22,
+      "name": "DATA_ID_FLAGS",
+      "serializer": 0
+    },
+    {
+      "class": "Player",
+      "index": 15,
+      "name": "DATA_PLAYER_ABSORPTION_ID",
+      "serializer": 3
+    },
+    {
+      "class": "Player",
+      "index": 16,
+      "name": "DATA_SCORE_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Player",
+      "index": 17,
+      "name": "DATA_PLAYER_MODE_CUSTOMISATION",
+      "serializer": 0
+    },
+    {
+      "class": "Player",
+      "index": 18,
+      "name": "DATA_PLAYER_MAIN_HAND",
+      "serializer": 0
+    },
+    {
+      "class": "Player",
+      "index": 19,
+      "name": "DATA_SHOULDER_LEFT",
+      "serializer": 16
+    },
+    {
+      "class": "Player",
+      "index": 20,
+      "name": "DATA_SHOULDER_RIGHT",
+      "serializer": 16
+    },
+    {
+      "class": "Sheep",
+      "index": 17,
+      "name": "DATA_WOOL_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Shulker",
+      "index": 16,
+      "name": "DATA_ATTACH_FACE_ID",
+      "serializer": 12
+    },
+    {
+      "class": "Shulker",
+      "index": 17,
+      "name": "DATA_PEEK_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Shulker",
+      "index": 18,
+      "name": "DATA_COLOR_ID",
+      "serializer": 0
+    },
+    {
+      "class": "Slime",
+      "index": 16,
+      "name": "ID_SIZE",
+      "serializer": 1
+    },
+    {
+      "class": "Sniffer",
+      "index": 17,
+      "name": "DATA_STATE",
+      "serializer": 27
+    },
+    {
+      "class": "Sniffer",
+      "index": 18,
+      "name": "DATA_DROP_SEED_AT_TICK",
+      "serializer": 1
+    },
+    {
+      "class": "SnowGolem",
+      "index": 16,
+      "name": "DATA_PUMPKIN_ID",
+      "serializer": 0
+    },
+    {
+      "class": "TamableAnimal",
+      "index": 17,
+      "name": "DATA_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "TamableAnimal",
+      "index": 18,
+      "name": "DATA_OWNERUUID_ID",
+      "serializer": 13
+    },
+    {
+      "class": "TextDisplay",
+      "index": 23,
+      "name": "DATA_TEXT_ID",
+      "serializer": 5
+    },
+    {
+      "class": "TextDisplay",
+      "index": 24,
+      "name": "DATA_LINE_WIDTH_ID",
+      "serializer": 1
+    },
+    {
+      "class": "TextDisplay",
+      "index": 25,
+      "name": "DATA_BACKGROUND_COLOR_ID",
+      "serializer": 1
+    },
+    {
+      "class": "TextDisplay",
+      "index": 26,
+      "name": "DATA_TEXT_OPACITY_ID",
+      "serializer": 0
+    },
+    {
+      "class": "TextDisplay",
+      "index": 27,
+      "name": "DATA_STYLE_FLAGS_ID",
+      "serializer": 0
+    },
+    {
+      "class": "VehicleEntity",
+      "index": 8,
+      "name": "DATA_ID_HURT",
+      "serializer": 1
+    },
+    {
+      "class": "VehicleEntity",
+      "index": 9,
+      "name": "DATA_ID_HURTDIR",
+      "serializer": 1
+    },
+    {
+      "class": "VehicleEntity",
+      "index": 10,
+      "name": "DATA_ID_DAMAGE",
+      "serializer": 3
+    },
+    {
+      "class": "Villager",
+      "index": 18,
+      "name": "DATA_VILLAGER_DATA",
+      "serializer": 19
+    },
+    {
+      "class": "Warden",
+      "index": 16,
+      "name": "CLIENT_ANGER_LEVEL",
+      "serializer": 1
+    },
+    {
+      "class": "WitherBoss",
+      "index": 16,
+      "name": "DATA_TARGET_A",
+      "serializer": 1
+    },
+    {
+      "class": "WitherBoss",
+      "index": 17,
+      "name": "DATA_TARGET_B",
+      "serializer": 1
+    },
+    {
+      "class": "WitherBoss",
+      "index": 18,
+      "name": "DATA_TARGET_C",
+      "serializer": 1
+    },
+    {
+      "class": "WitherBoss",
+      "index": 19,
+      "name": "DATA_ID_INV",
+      "serializer": 1
+    },
+    {
+      "class": "Wolf",
+      "index": 19,
+      "name": "DATA_INTERESTED_ID",
+      "serializer": 8
+    },
+    {
+      "class": "Wolf",
+      "index": 20,
+      "name": "DATA_COLLAR_COLOR",
+      "serializer": 1
+    },
+    {
+      "class": "Wolf",
+      "index": 21,
+      "name": "DATA_REMAINING_ANGER_TIME",
+      "serializer": 1
+    },
+    {
+      "class": "Wolf",
+      "index": 22,
+      "name": "DATA_VARIANT_ID",
+      "serializer": 23
+    },
+    {
+      "class": "Zombie",
+      "index": 16,
+      "name": "DATA_BABY_ID",
+      "serializer": 8
+    },
+    {
+      "class": "Zombie",
+      "index": 17,
+      "name": "DATA_SPECIAL_TYPE_ID",
+      "serializer": 1
+    },
+    {
+      "class": "Zombie",
+      "index": 18,
+      "name": "DATA_DROWNED_CONVERSION_ID",
+      "serializer": 8
+    },
+    {
+      "class": "ZombieVillager",
+      "index": 19,
+      "name": "DATA_CONVERTING_ID",
+      "serializer": 8
+    },
+    {
+      "class": "ZombieVillager",
+      "index": 20,
+      "name": "DATA_VILLAGER_DATA",
+      "serializer": 19
+    }
+  ],
   "format": 1,
   "holders": {
     "cat_variant": [
@@ -82,7 +1628,7 @@
   "jar_sha256": "e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb",
   "mappings_sha1": "03f8985492bda0afc0898465341eb0acef35f570",
   "minecraft": "1.21.1",
-  "oracle_sha256": "25f0f71c00fd0b4b0b5d280dd28320dcbf85d34095c2c41a8acc99cc4916df7e",
+  "oracle_sha256": "145dca4cc5755f223573a3b85a4834884dc7a3900e54f6a05d3849fca95bb626",
   "protocol": 767,
   "refused": [
     {

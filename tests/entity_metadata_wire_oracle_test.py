@@ -142,6 +142,32 @@ class ArtifactFacts(unittest.TestCase):
             Path(JAR).read_bytes()).hexdigest() if JAR.is_file() else doc["jar_sha256"])
         oracle.validate(doc)
 
+    def test_the_class_trees_carry_every_kind_index_the_client_resolves(self):
+        """The index half of `set_entity_data`: no payload byte names it."""
+        doc = self.doc
+        inspected = {row["class"]: row["fields"] for row in doc["classes"]}
+        declared = {}
+        for row in doc["fields"]:
+            declared.setdefault(row["class"], []).append(row)
+        self.assertEqual(set(inspected), set(oracle.ENTITY_CLASSES.values()))
+        root = oracle.ENTITY_CLASSES[oracle.ROOT_CLASS]
+        for kind, chain in ((row["class"], row["chain"]) for row in doc["chains"]):
+            if kind == root:
+                self.assertEqual(chain, [], "the root has no ancestors")
+            else:
+                self.assertEqual(chain[0], root, kind)
+                self.assertNotIn(kind, chain, f"{kind} is its own ancestor")
+            # One contiguous range per class, allocated after the parent's:
+            # flattening the chain must reproduce `0..n-1` exactly.
+            flattened = []
+            for ancestor in chain + [kind]:
+                flattened.extend(row["index"] for row in declared.get(ancestor) or [])
+            self.assertEqual(flattened, list(range(len(flattened))), kind)
+            for row in declared.get(kind) or []:
+                self.assertTrue(row["name"], f"{kind} field has no name")
+                self.assertLess(row["serializer"], oracle.SERIALIZER_COUNT)
+            self.assertEqual(len(declared.get(kind) or []), inspected[kind], kind)
+
 
 class FailClosed(unittest.TestCase):
     """A tampered artifact must be rejected, not absorbed."""
@@ -196,6 +222,28 @@ class FailClosed(unittest.TestCase):
         doc = copy.deepcopy(self.doc)
         doc["serializers"][7]["id"] = 6
         self.expect_failure(doc, "0..=30")
+
+    def test_a_shuffled_class_range_fails_closed(self):
+        # Two fields of one class swapped is the defect this oracle exists for:
+        # the range stays contiguous, the indices stay in bounds, and a client
+        # still reads a component where the server wrote an int.
+        doc = copy.deepcopy(self.doc)
+        rows = [row for row in doc["fields"] if row["class"] == "TextDisplay"]
+        self.assertEqual(len(rows), 5, "TextDisplay declares five fields")
+        rows[0]["index"], rows[1]["index"] = rows[1]["index"], rows[0]["index"]
+        self.expect_failure(doc, "contiguous range")
+
+    def test_a_broken_chain_fails_closed(self):
+        doc = copy.deepcopy(self.doc)
+        for row in doc["chains"]:
+            if row["class"] == "Arrow":
+                row["chain"] = row["chain"][:2]
+        self.expect_failure(doc, "parent-first")
+
+    def test_a_missing_class_tree_fails_closed(self):
+        doc = copy.deepcopy(self.doc)
+        doc["chains"] = [row for row in doc["chains"] if row["class"] != "Zombie"]
+        self.expect_failure(doc, "chain")
 
     def test_a_foreign_jar_fails_closed(self):
         doc = copy.deepcopy(self.doc)
