@@ -7651,11 +7651,17 @@ fn w1_hostile_mob_tick(
                 target,
                 &aura_players,
             );
+            // `ElderGuardian.customServerAiStep`: the same 1200-tick stagger
+            // also raises the one-shot elder-effect flag; every player the
+            // aura actually (re)applied Mining Fatigue to gets the
+            // `GUARDIAN_ELDER_EFFECT` game event — the ghostly apparition.
+            let elder_effect = guardian.take_elder_effect_event();
             // `Guardian.DATA_ID_MOVING`/`DATA_ID_ATTACK_TARGET` dirty edges —
             // the client beam keys off the synced target id.
             let (g_moving, g_target) = (guardian.moving, guardian.attack_target);
             drop(states);
             sync_guardian_meta(m.eid, g_moving, g_target);
+            let mut curse_victims: Vec<i32> = Vec::new();
             for event in events {
                 let (victim, damage) = match event {
                     GuardianEvent::Laser { target, damage } => (target, Some(damage)),
@@ -7678,15 +7684,47 @@ fn w1_hostile_mob_tick(
                         );
                     }
                     None => {
-                        let pkt = entity_effect_pkt(
-                            victim,
-                            name_to_effect("mining_fatigue").unwrap_or(3),
+                        // `MobEffectUtil.addEffectToPlayersAround(..., 1200)`
+                        // only (re)applies to a player whose Mining Fatigue is
+                        // absent or under 1200 ticks from ending — and only
+                        // those players take the elder curse packet.
+                        let fatigue = name_to_effect("mining_fatigue").unwrap_or(3);
+                        let covered = player
+                            .client
+                            .effs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|eff| eff.id == fatigue && eff.left >= 1200);
+                        if covered {
+                            continue;
+                        }
+                        live_grant_effect(
+                            player.client,
+                            fatigue,
                             i32::from(ELDER_FATIGUE_AMPLIFIER),
                             ELDER_FATIGUE_DURATION,
                         );
-                        if let Ok(mut sock) = player.client.sock.lock() {
-                            let _ = send_packet(&mut sock, 0x76, pkt);
-                        }
+                        curse_victims.push(victim);
+                    }
+                }
+            }
+            if elder_effect {
+                for victim in curse_victims {
+                    let Some(player) = players
+                        .iter()
+                        .find(|p| p.dim == dim && p.client.eid == victim)
+                    else {
+                        continue;
+                    };
+                    // `ClientboundGameEventPacket` type 10
+                    // (`GUARDIAN_ELDER_EFFECT`); the float parameter is 0 for
+                    // a silent guardian and 1 otherwise — mobs carry no
+                    // silent flag in this build, so it stays 1.
+                    let mut pkt = vec![10u8];
+                    pkt.extend_from_slice(&1.0f32.to_be_bytes());
+                    if let Ok(mut sock) = player.client.sock.lock() {
+                        let _ = send_packet(&mut sock, 0x22, pkt);
                     }
                 }
             }

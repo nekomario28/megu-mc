@@ -1665,6 +1665,17 @@ impl WitherBehavior {
         self.cage_clear_ticks == 0
     }
 
+    /// `WitherBoss.customServerAiStep` boss-bar progress: while the 220-tick
+    /// invulnerable build-up runs the bar fills `1 - (ticks-1)/220`, then it
+    /// tracks `getHealth()/getMaxHealth`.
+    pub(crate) fn boss_bar_progress(&self, hp: f32) -> f32 {
+        if self.spawn_ticks > 0 {
+            (1.0 - (f32::from(self.spawn_ticks) - 1.0) / 220.0).clamp(0.0, 1.0)
+        } else {
+            (hp / Self::MAX_HP).clamp(0.0, 1.0)
+        }
+    }
+
     fn has_wither_armor(&self) -> bool {
         self.hp > 0.0 && self.hp <= Self::MAX_HP / 2.0
     }

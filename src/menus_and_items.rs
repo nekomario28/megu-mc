@@ -20885,10 +20885,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 return;
             }
             drop(inv);
-            live_raid_omens()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&me.uuid);
+            // The Raid Omen countdown is the effect instance itself —
+            // clearing `effs` below cancels it, matching vanilla milk.
             let gone: Vec<i32> = {
                 let mut ef = me.effs.lock().unwrap_or_else(|e| e.into_inner());
                 let g: Vec<i32> = ef.iter().map(|e| e.id).collect();
@@ -29493,19 +29491,25 @@ mod surv2_trials_furnaces_potions_tests {
         assert!(*client.blocking.lock().unwrap_or_else(|e| e.into_inner()));
         *client.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
 
-        live_raid_omens().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            client.uuid,
-            BadOmen { level: 1, duration_ticks: BAD_OMEN_TICKS }.enter_village(),
-        );
+        // Milk clears the Raid Omen effect, so its last tick never runs and
+        // `Raids.createOrExtendRaid` cannot fire.
+        let raid_omen = live_effect_id("raid_omen").unwrap();
+        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+            id: raid_omen,
+            amp: 0,
+            left: server_ticks(u64::from(RAID_OMEN_TICKS)) as i32,
+        });
         client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
             45,
             (name_to_item("milk_bucket").unwrap(), 1, Vec::new()),
         );
         air_use_item(&client, 0, 0, Some(1), true);
-        assert!(!live_raid_omens()
+        assert!(!client
+            .effs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&client.uuid));
+            .iter()
+            .any(|eff| eff.id == raid_omen));
 
         let rocket = name_to_item("firework_rocket").unwrap();
         client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(45, (rocket, 1, Vec::new()));

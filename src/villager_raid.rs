@@ -2294,44 +2294,17 @@ const RAID_WAVE_COUNTDOWN: u16 = 300;
 const RAID_OMEN_TICKS: u16 = 600;
 const RAID_CELEBRATION_TICKS: u16 = 600;
 const RAID_TIMEOUT_TICKS: u32 = 48_000;
-const BAD_OMEN_TICKS: u32 = 120_000;
+/// `Raid.getMaxRaidOmenLevel()` answers 5: the omen level a raid can absorb
+/// and the ceiling `BadOmenMobEffect` checks before converting again.
+const MAX_RAID_OMEN_LEVEL: u8 = 5;
+/// The radius `Raids.getNearbyRaid`/`getRaidAt` searches around a position —
+/// the same 96-block span the raid bossbar audience uses.
+const RAID_TRACKING_RADIUS: u16 = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RaidOmen {
     bad_omen_level: u8,
     countdown: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BadOmen {
-    level: u8,
-    duration_ticks: u32,
-}
-
-impl BadOmen {
-    /// Vanilla `OminousBottleItem.finishUsingItem`: drinking an Ominous Bottle
-    /// of level `amplifier` grants Bad Omen for 120 000 ticks; `level` is the
-    /// raid tier (`amplifier + 1`, clamped to 1..=5).
-    fn from_ominous_bottle(amplifier: u8) -> Self {
-        Self {
-            level: amplifier.saturating_add(1).clamp(1, 5),
-            duration_ticks: BAD_OMEN_TICKS,
-        }
-    }
-
-    fn enter_village(self) -> RaidOmen {
-        RaidOmen {
-            bad_omen_level: self.level.clamp(1, 5),
-            countdown: RAID_OMEN_TICKS,
-        }
-    }
-}
-
-impl RaidOmen {
-    fn tick(&mut self) -> bool {
-        self.countdown = self.countdown.saturating_sub(1);
-        self.countdown == 0
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2451,6 +2424,17 @@ impl Raid {
         }
         self.roster.remove(&raider);
         self.participants.extend(killer);
+        true
+    }
+
+    /// `Raid.removeFromRaid(raider, true)` for a member that left without
+    /// dying — wrong dimension, outside the raid bounds, or gone from the
+    /// live list. It leaves the wave roster but earns no participant credit.
+    fn record_removal(&mut self, raider: RaidRaiderId) -> bool {
+        if self.state != RaidState::InProgress || !self.remaining.remove(&raider) {
+            return false;
+        }
+        self.roster.remove(&raider);
         true
     }
 
@@ -4804,12 +4788,9 @@ const LIVE_POI_RESCAN_GT: u64 = 400;
 /// Live raid tracking, one field per concern. Each field keeps its own
 /// `Mutex`, so lock granularity is unchanged from the standalone statics.
 struct RaidStores {
-    /// Raid-omen countdowns for players who stepped into a village, keyed by
-    /// UUID.
-    omens: Registry<VillageUuid, RaidOmen>,
-    /// The village position where each active Raid Omen countdown was
-    /// triggered. Vanilla keeps that original trigger as the raid candidate
-    /// even if the player walks away before the countdown expires.
+    /// The village position where each active Raid Omen was triggered.
+    /// Vanilla keeps that original trigger as the raid candidate even if the
+    /// player walks away before the countdown expires.
     omen_origins: Registry<VillageUuid, (DimId, BlockPos)>,
     /// Live raider entity id -> (dimension, raid center, wave slot). A raider
     /// death is translated into `Raid::record_defeat` through this map.
@@ -4826,17 +4807,12 @@ struct RaidStores {
 fn raid_stores() -> &'static RaidStores {
     static STORES: OnceLock<RaidStores> = OnceLock::new();
     STORES.get_or_init(|| RaidStores {
-        omens: OnceLock::new(),
         omen_origins: OnceLock::new(),
         raiders: OnceLock::new(),
         wave_totals: OnceLock::new(),
         captains: OnceLock::new(),
         glowing: OnceLock::new(),
     })
-}
-
-fn live_raid_omens() -> &'static LockedMap<VillageUuid, RaidOmen> {
-    raid_stores().omens.get_or_init(Mutex::default)
 }
 
 /// Raid-omen origins share the player-count scale of the omen map. The cap is
@@ -4849,6 +4825,26 @@ fn live_raid_omen_origins() -> &'static LockedMap<VillageUuid, (DimId, BlockPos)
 
 fn live_raid_mobs() -> &'static LockedMap<i32, (DimId, BlockPos, RaidRaiderId)> {
     raid_stores().raiders.get_or_init(Mutex::default)
+}
+
+/// Death notices the kill lanes file through `live_raid_note_death`: a
+/// raider that died is a defeat, but `remove_live_mob` has already dropped
+/// it from `mobs()` by the time `live_raid_step` scans, so the death has to
+/// be recorded at the funnel instead of inferred from absence.
+fn live_raid_pending_deaths() -> &'static Mutex<Vec<(i32, DimId, [f64; 3])>> {
+    static PENDING: OnceLock<Mutex<Vec<(i32, DimId, [f64; 3])>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn live_raid_note_death(eid: i32, dim: DimId, pos: [f64; 3]) {
+    if !village_lock(live_raid_mobs()).contains_key(&eid) {
+        return;
+    }
+    let mut pending = village_lock(live_raid_pending_deaths());
+    if pending.len() >= 4096 {
+        pending.clear();
+    }
+    pending.push((eid, dim, pos));
 }
 
 fn live_raid_wave_totals() -> &'static LockedMap<(DimId, BlockPos), i32> {
@@ -6636,96 +6632,238 @@ fn live_remove_effect(client: &Client, id: i32) {
     broadcast_seen_ex(client.eid, client.eid, |_| (0x43, packet.clone()));
 }
 
-/// Bad Omen converts to a raid omen when the carrier steps into a claimed
-/// village (a bed or bell with claimants). The omen counts down in game ticks;
-/// when it expires `Raid::try_start` either takes the village or drops it.
-fn live_raid_omen_tick() {
+/// `BadOmenMobEffect.applyEffectTick` (`brs.a(Lbtn;I)Z`, 1.21.1): every tick a
+/// non-spectator carrier inside a claimed village on a non-Peaceful world —
+/// with no live raid already at max omen level — converts. The caller grants
+/// `raid_omen` for 600 ticks and expires Bad Omen; this records the
+/// `ServerPlayer.raidOmenPosition` the expiry consumes and answers whether
+/// the conversion happened.
+fn bad_omen_village_entry(client: &Client) -> bool {
+    if client.is_spectator() {
+        return false;
+    }
+    // `Level.getDifficulty() != Difficulty.PEACEFUL`: Bad Omen never converts
+    // on Peaceful even though the world still runs the effect tick.
+    if raid_difficulty() == RaidDifficulty::Peaceful {
+        return false;
+    }
+    let (dim, x, y, z, ..) = client_dim_pos(client);
+    let position = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+    let in_village = {
+        let registries = village_lock(live_pois());
+        registries.get(&dim).is_some_and(|pois| {
+            pois.claimed_near(position)
+                .any(|(_, kind)| matches!(kind, PoiKind::Bed | PoiKind::Bell))
+        })
+    };
+    if !in_village {
+        return false;
+    }
+    // `level.getRaidAt(pos)`: a live raid whose center sits inside the raid
+    // tracking radius and already carries `getMaxRaidOmenLevel()` (5) keeps
+    // Bad Omen from converting.
+    let raid_maxed = village_lock(saved_raids()).iter().any(|(raid_dim, raid)| {
+        *raid_dim == dim
+            && raid.omen_level >= MAX_RAID_OMEN_LEVEL
+            && villager_within(position, raid.center, RAID_TRACKING_RADIUS)
+    });
+    if raid_maxed {
+        return false;
+    }
+    // `ServerPlayer.setRaidOmenPosition(blockPosition)`.
+    let mut origins = village_lock(live_raid_omen_origins());
+    if origins.len() >= MAX_RAID_OMEN_ORIGINS && !origins.contains_key(&client.uuid) {
+        if let Some(stale) = origins.keys().next().copied() {
+            origins.remove(&stale);
+        }
+    }
+    origins.insert(client.uuid, (dim, position));
+    true
+}
+
+/// `RaidOmenMobEffect.applyEffectTick` (`bse.a(Lbtn;I)Z`) plus
+/// `Raids.createOrExtendRaid`/`Raid.absorbRaidOmen`: on the effect's last
+/// tick the stored village position either extends the live raid there or
+/// starts a new one, then `clearRaidOmenPosition` consumes the position.
+/// `amplifier` is the expiring instance's amplifier; `absorbRaidOmen` adds
+/// `amplifier + 1` to the raid's omen level, clamped to 5.
+fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
     let clients = client_snapshot();
-    if clients.is_empty() {
+    // `player.getRaidOmenPosition()`/`clearRaidOmenPosition()`: the stored
+    // position is consumed whether or not a raid can start — vanilla clears
+    // it unconditionally once it was set.
+    let Some((origin_dim, origin_pos)) =
+        village_lock(live_raid_omen_origins()).remove(&client.uuid)
+    else {
+        return;
+    };
+    // `Raids.createOrExtendRaid` gates: spectator, `RULE_DISABLE_RAIDS`, and
+    // `DimensionType.hasRaids` (only the Overworld type answers true here).
+    if client.is_spectator() || gr_disable_raids() {
         return;
     }
-    let bad_omen = live_effect_id("bad_omen");
-    let raid_omen = live_effect_id("raid_omen");
-    let difficulty = raid_difficulty();
-    let mut omens = village_lock(live_raid_omens());
-    for client in clients.iter().filter(|client| !client.is_spectator()) {
-        let (dim, x, y, z, ..) = client_dim_pos(client);
-        let position = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-        if let Some(omen) = omens.get_mut(&client.uuid) {
-            // Milk (or any other effect-clearing path) cancels the pending
-            // raid countdown together with the visible Raid Omen effect.
-            let effect_active = raid_omen.is_some_and(|raid_omen| {
-                client.effs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|eff| eff.id == raid_omen)
+    let (dim, ..) = client_dim_pos(client);
+    if dim != DimId::Overworld {
+        return;
+    }
+    let omen_level = u8::try_from(amplifier + 1)
+        .unwrap_or(u8::MAX)
+        .clamp(1, MAX_RAID_OMEN_LEVEL);
+    // `getOrCreateRaid` + `absorbRaidOmen`: a live raid at the village absorbs
+    // the omen level instead of a second raid stacking on the same center.
+    let extended = {
+        let mut raids = village_lock(saved_raids());
+        let found = raids.iter_mut().find(|(raid_dim, raid)| {
+            *raid_dim == origin_dim && villager_within(origin_pos, raid.center, RAID_TRACKING_RADIUS)
+        });
+        match found {
+            Some((_, raid)) => {
+                // `!raid.isStarted() || raid.getRaidOmenLevel() < max`.
+                if raid.waves_spawned == 0 || raid.omen_level < MAX_RAID_OMEN_LEVEL {
+                    raid.omen_level = raid
+                        .omen_level
+                        .saturating_add(omen_level)
+                        .min(MAX_RAID_OMEN_LEVEL);
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    if extended {
+        return;
+    }
+    let raid = {
+        let registries = village_lock(live_pois());
+        registries.get(&origin_dim).and_then(|pois| {
+            let mut omen = Some(RaidOmen {
+                bad_omen_level: omen_level,
+                countdown: 0,
             });
-            if !effect_active {
-                omens.remove(&client.uuid);
-                village_lock(live_raid_omen_origins()).remove(&client.uuid);
+            Raid::try_start(pois, origin_pos, client.uuid, &mut omen, raid_difficulty())
+        })
+    };
+    if let Some(raid) = raid {
+        live_raid_bossbar_write(origin_dim, raid.center, 0, 0, &clients);
+        village_lock(saved_raids()).push((origin_dim, raid));
+    }
+}
+
+/// `WitherBoss`'s `ServerBossEvent` (`ciu.<init>`/`customServerAiStep`/
+/// `startSeenByPlayer`): a PURPLE/PROGRESS bar named for the wither, shown to
+/// the players its entity tracking range reaches and removed when the wither
+/// leaves the live list. Progress fills 0→1 across the 220-tick invulnerable
+/// build-up, then tracks `getHealth()/getMaxHealth`.
+fn live_wither_bossbar_tick() {
+    let wither_etype = name_to_etype("wither");
+    let clients = client_snapshot();
+    let mut live: Vec<(i32, i64, DimId, BlockPos, f32)> = Vec::new();
+    {
+        let mob_list = village_lock(mobs());
+        let states = village_lock(live_mob_states());
+        for mob in mob_list.iter() {
+            if Some(mob.etype) != wither_etype {
                 continue;
             }
-            if !omen.tick() {
+            let Some(MobBehaviorState::Wither(wither)) = states
+                .get(&mob.eid)
+                .and_then(|state| state.behavior.as_ref())
+            else {
                 continue;
-            }
-            let mut omen = Some(*omen);
-            let (origin_dim, origin_pos) = village_lock(live_raid_omen_origins())
-                .get(&client.uuid)
-                .copied()
-                .unwrap_or((dim, position));
-            let raid = {
-                let registries = village_lock(live_pois());
-                registries.get(&origin_dim).and_then(|pois| {
-                    Raid::try_start(pois, origin_pos, client.uuid, &mut omen, difficulty)
-                })
             };
-            omens.remove(&client.uuid);
-            village_lock(live_raid_omen_origins()).remove(&client.uuid);
-            if let Some(raid_omen) = raid_omen {
-                live_remove_effect(client, raid_omen);
+            let hp = *village_lock(&mob.hp);
+            if hp <= 0.0 {
+                continue;
             }
-            if let Some(raid) = raid {
-                live_raid_bossbar_write(origin_dim, raid.center, 0, 0, &clients);
-                village_lock(saved_raids()).push((origin_dim, raid));
-            }
-            continue;
+            live.push((
+                mob.eid,
+                mob.etype,
+                mob.dim,
+                village_mob_block_pos(mob),
+                wither.boss_bar_progress(hp),
+            ));
         }
-        let amplifier = {
-            let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
-            effs.iter()
-                .find(|eff| Some(eff.id) == bad_omen)
-                .map(|eff| eff.amp)
-        };
-        let Some(amplifier) = amplifier else {
-            continue;
-        };
-        let in_village = {
-            let registries = village_lock(live_pois());
-            registries.get(&dim).is_some_and(|pois| {
-                pois.claimed_near(position)
-                    .any(|(_, kind)| matches!(kind, PoiKind::Bed | PoiKind::Bell))
+    }
+    let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = "megu:wither-";
+    let live_ids: HashSet<String> =
+        live.iter().map(|(eid, ..)| format!("{prefix}{eid}")).collect();
+    let stale: Vec<String> = bars
+        .keys()
+        .filter(|id| id.starts_with(prefix) && !live_ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in stale {
+        if let Some(bar) = bars.remove(&id) {
+            let pkt = bossbar_pkt(&id, 1, Some(&bar));
+            for client in clients
+                .iter()
+                .filter(|client| bar.players.contains(&client.uuid))
+            {
+                if let Ok(mut sock) = client.sock.lock() {
+                    let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+                }
+            }
+        }
+    }
+    for (eid, etype, dim, center, progress) in live {
+        let id = format!("{prefix}{eid}");
+        // `EntityType.clientTrackingRange` (chunks) is the distance at which
+        // `startSeenByPlayer` adds the boss event's player.
+        let range_blocks = entity_spec_by_id(etype)
+            .map(|spec| i64::from(spec.client_tracking_range) * 16)
+            .unwrap_or(64);
+        let range_sq = (range_blocks * range_blocks) as f64;
+        let audience: Vec<Arc<Client>> = clients
+            .iter()
+            .filter(|client| {
+                let (cdim, x, y, z, ..) = client_dim_pos(client);
+                cdim == dim
+                    && (x - f64::from(center.0)).powi(2)
+                        + (y - f64::from(center.1)).powi(2)
+                        + (z - f64::from(center.2)).powi(2)
+                        <= range_sq
             })
-        };
-        if !in_village {
-            continue;
-        }
-        omens.insert(
-            client.uuid,
-            BadOmen::from_ominous_bottle(amplifier.clamp(0, i32::from(u8::MAX)) as u8)
-                .enter_village(),
-        );
-        let mut origins = village_lock(live_raid_omen_origins());
-        if origins.len() >= MAX_RAID_OMEN_ORIGINS && !origins.contains_key(&client.uuid) {
-            if let Some(stale) = origins.keys().next().copied() {
-                origins.remove(&stale);
+            .cloned()
+            .collect();
+        let bar = bars.entry(id.clone()).or_insert_with(|| Bossbar {
+            name: "Wither".into(),
+            // `BossBarColor.PURPLE` + `BossBarOverlay.PROGRESS`; the vanilla
+            // constructor also calls `setDarkenScreen(true)`.
+            color: 5,
+            style: 0,
+            value: 1,
+            max: 1,
+            visible: true,
+            darken_screen: true,
+            play_boss_music: true,
+            create_world_fog: true,
+            players: HashSet::new(),
+        });
+        let previous_players = bar.players.clone();
+        let audience_uuids: HashSet<_> = audience.iter().map(|client| client.uuid).collect();
+        let entered: HashSet<_> = audience_uuids.difference(&previous_players).copied().collect();
+        let left: HashSet<_> = previous_players.difference(&audience_uuids).copied().collect();
+        bar.players = audience_uuids;
+        // `Bossbar` carries integer value/max; 1000 steps encode the float
+        // progress `setProgress` broadcasts.
+        bar.max = 1000;
+        bar.value = ((progress * 1000.0).round() as i32).clamp(0, 1000);
+        let add = bossbar_pkt(&id, 0, Some(bar));
+        let update = bossbar_pkt(&id, 2, Some(bar));
+        let remove = bossbar_pkt(&id, 1, Some(bar));
+        for client in &audience {
+            if let Ok(mut sock) = client.sock.lock() {
+                if entered.contains(&client.uuid) {
+                    let _ = send_packet(&mut sock, 0x0a, add.clone());
+                }
+                let _ = send_packet(&mut sock, 0x0a, update.clone());
             }
         }
-        origins.insert(client.uuid, (dim, position));
-        if let (Some(bad_omen), Some(raid_omen)) = (bad_omen, raid_omen) {
-            live_remove_effect(client, bad_omen);
-            live_grant_effect(
-                client,
-                raid_omen,
-                amplifier,
-                server_ticks(u64::from(RAID_OMEN_TICKS)) as i32,
-            );
+        for client in clients.iter().filter(|client| left.contains(&client.uuid)) {
+            if let Ok(mut sock) = client.sock.lock() {
+                let _ = send_packet(&mut sock, 0x0a, remove.clone());
+            }
         }
     }
 }
@@ -7105,22 +7243,60 @@ fn live_raid_step() {
             live_apply_bell_glowing(dim, bell, now);
         }
     }
-    // A tracked raider that died (or left the live list) counts as defeated;
-    // the closest player inside 64 blocks is recorded as the killer.
+    // Vanilla `Raid.updateRaiders`: a member that actually died
+    // (`Raider.die` → `removeFromRaid(_, false)`) counts as defeated; one
+    // that only left the raid — wrong dimension, 112+ blocks from the raid
+    // center, or gone from the live list without a recorded death
+    // (`removeFromRaid(_, true)`) — leaves the wave with no kill credit.
+    // Deaths are recorded by the kill lanes through `live_raid_note_death`
+    // because `remove_live_mob` drops the mob before this scan runs.
     let mut defeated = Vec::new();
+    let mut removed = Vec::new();
     let mut assist_killers = HashSet::new();
     {
         let tracked = village_lock(live_raid_mobs());
         let mob_list = village_lock(mobs());
+        let pending: Vec<(i32, DimId, [f64; 3])> =
+            std::mem::take(&mut *village_lock(live_raid_pending_deaths()));
+        for (eid, dim, pos) in &pending {
+            if let Some(&(_, center, raider)) = tracked.get(eid) {
+                let killer =
+                    live_raid_nearest_player(&clients, *dim, (pos[0], pos[1], pos[2]));
+                defeated.push((*eid, *dim, center, raider, killer));
+            }
+        }
         for (&eid, &(dim, center, raider)) in tracked.iter() {
+            if pending.iter().any(|(pending_eid, ..)| *pending_eid == eid) {
+                continue;
+            }
             let mob = mob_list.iter().find(|mob| mob.eid == eid);
-            let dead = mob.is_none_or(|mob| *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0);
-            if dead {
-                let killer = mob.and_then(|mob| {
+            match mob {
+                Some(mob) if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 => {
+                    // Dead but still in the live list — the death lanes have
+                    // not drained it yet.
                     let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    live_raid_nearest_player(&clients, dim, (x, y, z))
-                });
-                defeated.push((eid, dim, center, raider, killer));
+                    let killer = live_raid_nearest_player(&clients, dim, (x, y, z));
+                    defeated.push((eid, dim, center, raider, killer));
+                }
+                Some(mob) => {
+                    // `updateRaiders` removes a live member immediately on a
+                    // dimension change or once it stands 112+ blocks
+                    // (`12544 = 112^2`) from the raid center.
+                    let mob_dim = mob.dim;
+                    let mob_pos = village_mob_block_pos(mob);
+                    let dist_sq = i64::from(center.0 - mob_pos.0).pow(2)
+                        + i64::from(center.1 - mob_pos.1).pow(2)
+                        + i64::from(center.2 - mob_pos.2).pow(2);
+                    if mob_dim != dim || dist_sq >= 12_544 {
+                        removed.push((eid, dim, center, raider));
+                    }
+                }
+                // Gone from the live list without a recorded death — chunk
+                // unload, conversion or a non-damage removal. Vanilla keeps
+                // unloaded members until the outside-bounds timeout; Megu has
+                // no per-chunk mob persistence, so absence is the only signal
+                // and it must not count as a kill.
+                None => removed.push((eid, dim, center, raider)),
             }
         }
     }
@@ -7129,8 +7305,26 @@ fn live_raid_step() {
     let (events, horns, ended) = with_save_guard(|| {
         let mut raids = village_lock(saved_raids());
         let mut events = Vec::new();
-        if !defeated.is_empty() {
+        if !defeated.is_empty() || !removed.is_empty() {
             let mut tracked = village_lock(live_raid_mobs());
+            for (eid, dim, center, raider) in removed {
+                tracked.remove(&eid);
+                village_lock(live_raid_captains()).remove(&eid);
+                if let Some((_, raid)) = raids
+                    .iter_mut()
+                    .find(|(d, raid)| *d == dim && raid.center == center)
+                {
+                    if raid.record_removal(raider) {
+                        // `Raid.G` shrinks with the member, so the bossbar
+                        // denominator follows the live wave.
+                        if let Some(total) =
+                            village_lock(live_raid_wave_totals()).get_mut(&(dim, center))
+                        {
+                            *total = (*total - 1).max(1);
+                        }
+                    }
+                }
+            }
             for (eid, dim, center, raider, killer) in defeated {
                 tracked.remove(&eid);
                 if village_lock(live_raid_captains()).remove(&eid).is_some() {
@@ -8653,11 +8847,11 @@ fn villager_raid_tick() {
     // Patrols, traders, wardens and phantoms are not raids — their gamerules
     // gate them individually inside the special-spawn tick.
     live_special_spawn_tick(&client_snapshot());
+    live_wither_bossbar_tick();
     // `disableRaids` reads the same atomic `/gamerule` writes.
     if gr_disable_raids() {
         return;
     }
-    live_raid_omen_tick();
     live_raid_step();
 }
 
@@ -10517,34 +10711,34 @@ mod villager_raid_tests {
     }
 
     #[test]
-    fn ominous_bottle_bad_omen_and_village_raid_omen_count_down_for_600_ticks() {
+    fn raid_omen_amplifier_maps_to_omen_level_and_starts_the_raid_on_expiry() {
         let (pois, _) = village();
-        for amplifier in [0, 1, 2, 3, 4, 255] {
-            let bad_omen = BadOmen::from_ominous_bottle(amplifier);
-            assert_eq!(bad_omen.duration_ticks, 120_000);
-            assert_eq!(bad_omen.level, amplifier.saturating_add(1).clamp(1, 5));
-
-            let mut raid_omen = bad_omen.enter_village();
-            assert_eq!(raid_omen.countdown, 600);
-            let mut active_omen = Some(raid_omen);
+        // The Raid Omen instance lives the vanilla 600 ticks; `try_start`
+        // only consumes it once the effect's last tick has run, which the
+        // live path models as `countdown == 0`.
+        assert_eq!(RAID_OMEN_TICKS, 600);
+        for amplifier in [0u8, 1, 2, 3, 4, 255] {
+            // `absorbRaidOmen`: omen level = amplifier + 1, clamped to 1..=5.
+            let level = amplifier.saturating_add(1).clamp(1, 5);
+            let mut pending = Some(RaidOmen {
+                bad_omen_level: level,
+                countdown: RAID_OMEN_TICKS,
+            });
             assert!(
-                Raid::try_start(&pois, BED, PLAYER, &mut active_omen, RaidDifficulty::Normal)
-                    .is_none()
+                Raid::try_start(&pois, BED, PLAYER, &mut pending, RaidDifficulty::Normal)
+                    .is_none(),
+                "a raid must not start while the omen still counts down"
             );
-            assert!(active_omen.is_some());
-            for _ in 0..599 {
-                assert!(!raid_omen.tick());
-            }
-            assert_eq!(raid_omen.countdown, 1);
-            assert!(raid_omen.tick());
-            assert_eq!(raid_omen.countdown, 0);
-
-            active_omen = Some(raid_omen);
+            assert!(pending.is_some());
+            let mut omen = Some(RaidOmen {
+                bad_omen_level: level,
+                countdown: 0,
+            });
             let raid =
-                Raid::try_start(&pois, BED, PLAYER, &mut active_omen, RaidDifficulty::Normal)
+                Raid::try_start(&pois, BED, PLAYER, &mut omen, RaidDifficulty::Normal)
                     .expect("raid begins when Raid Omen expires");
-            assert_eq!(raid.omen_level, bad_omen.level);
-            assert!(active_omen.is_none());
+            assert_eq!(raid.omen_level, level);
+            assert!(omen.is_none());
         }
     }
 
@@ -10689,20 +10883,14 @@ mod villager_raid_tests {
     #[test]
     fn max_omen_amplifier_adds_exactly_one_bonus_wave_and_caps_the_hero_level() {
         let (pois, _) = village();
-        let no_bonus = BadOmen::from_ominous_bottle(0);
-        assert_eq!(no_bonus.level, 1);
-        let raid = start_raid(&pois, RaidDifficulty::Easy, no_bonus.enter_village().bad_omen_level);
+        // `absorbRaidOmen`: amplifier 0 lands on omen level 1 — no bonus wave.
+        let raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         assert_eq!(raid.total_waves, raid.regular_waves);
 
-        for amplifier in [4, 5, u8::MAX] {
-            let bad_omen = BadOmen::from_ominous_bottle(amplifier);
-            assert_eq!(bad_omen.level, 5);
-            assert_eq!(bad_omen.duration_ticks, BAD_OMEN_TICKS);
-            let mut raid = start_raid(
-                &pois,
-                RaidDifficulty::Easy,
-                bad_omen.enter_village().bad_omen_level,
-            );
+        for amplifier in [4u8, 5, u8::MAX] {
+            let level = amplifier.saturating_add(1).clamp(1, 5);
+            assert_eq!(level, 5);
+            let mut raid = start_raid(&pois, RaidDifficulty::Easy, level);
             assert_eq!(raid.omen_level, 5);
             assert_eq!(raid.total_waves, raid.regular_waves + 1);
 
@@ -10858,7 +11046,8 @@ mod villager_raid_tests {
         villagers: HashMap<i32, Villager>,
         panic_states: HashMap<i32, bool>,
         pois: HashMap<DimId, PoiRegistry>,
-        omens: HashMap<VillageUuid, RaidOmen>,
+        omen_origins: HashMap<VillageUuid, (DimId, BlockPos)>,
+        pending_deaths: Vec<(i32, DimId, [f64; 3])>,
         raiders: HashMap<i32, (DimId, BlockPos, RaidRaiderId)>,
         totals: HashMap<(DimId, BlockPos), i32>,
         cells: Vec<(DimBlockPos, u32)>,
@@ -10876,7 +11065,8 @@ mod villager_raid_tests {
                 villagers: std::mem::take(&mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner())),
                 panic_states: std::mem::take(&mut *villager_panic_states().lock().unwrap_or_else(|e| e.into_inner())),
                 pois: std::mem::take(&mut *live_pois().lock().unwrap_or_else(|e| e.into_inner())),
-                omens: std::mem::take(&mut *live_raid_omens().lock().unwrap_or_else(|e| e.into_inner())),
+                omen_origins: std::mem::take(&mut *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner())),
+                pending_deaths: std::mem::take(&mut *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner())),
                 raiders: std::mem::take(&mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner())),
                 totals: std::mem::take(&mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner())),
                 cells: Vec::new(),
@@ -10903,7 +11093,8 @@ mod villager_raid_tests {
             *live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.villagers);
             *villager_panic_states().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.panic_states);
             *live_pois().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pois);
-            *live_raid_omens().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.omens);
+            *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.omen_origins);
+            *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_deaths);
             *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.raiders);
             *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.totals);
         }
@@ -11328,14 +11519,17 @@ mod villager_raid_tests {
         client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
             id: bad_omen,
             amp: 0,
-            left: server_ticks(u64::from(BAD_OMEN_TICKS)) as i32,
+            left: server_ticks(120_000) as i32,
         });
         let client = Arc::new(client);
         clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
 
-        // Bad Omen converts to a raid omen on the first tick, then counts
-        // down the vanilla 600 ticks before `Raid::try_start` takes over.
+        // Bad Omen converts to a raid omen inside `tick_effects` on the first
+        // tick; the Raid Omen instance then counts down the vanilla 600 ticks
+        // and its last tick runs `Raids.createOrExtendRaid`. The raid tick
+        // only advances the raid the effect produced.
         for _ in 0..=u64::from(RAID_OMEN_TICKS) {
+            crate::effects::tick_effects(&client);
             villager_raid_tick();
         }
         assert!(
@@ -11408,6 +11602,104 @@ mod villager_raid_tests {
             !second_wave.is_empty() && second_wave.iter().all(|eid| !first_wave.contains(eid)),
             "wave two should spawn a fresh set of live raider mobs"
         );
+    }
+
+    /// `Raid.updateRaiders`: only a proven death counts as a defeat. A
+    /// raider that leaves the live list without a death notice (chunk
+    /// unload, conversion, non-damage removal) or stands outside the raid
+    /// bounds leaves the wave with no kill credit — and shrinks the wave
+    /// total the way `removeFromRaid(_, true)` shrinks `Raid.G`.
+    #[test]
+    fn live_raid_step_counts_only_real_deaths_as_defeats() {
+        let _guard = crate::world_guard();
+        let _fixture = LiveRaidFixture::new();
+        let (pois, _) = village();
+        let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
+        let center = raid.center;
+        let died = RaidRaiderId { wave: 1, slot: 0 };
+        let vanished = RaidRaiderId { wave: 1, slot: 1 };
+        let far = RaidRaiderId { wave: 1, slot: 2 };
+        for raider in [died, vanished, far] {
+            raid.remaining.insert(raider);
+            raid.roster.insert(raider, ([9; 16], false));
+        }
+        let pillager = name_to_etype("pillager").unwrap();
+        let spec = entity_spec_by_name("pillager").unwrap();
+        let at = |dx: f64| {
+            new_live_mob(
+                pillager,
+                DimId::Overworld,
+                (
+                    center.0 as f64 + dx,
+                    center.1 as f64,
+                    center.2 as f64 + 0.5,
+                    0.0,
+                    0.0,
+                ),
+                spec.max_health,
+                None,
+            )
+        };
+        let dead_mob = at(0.5);
+        let gone_mob = at(1.5);
+        let far_mob = at(200.0);
+        {
+            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            mob_list.push(Arc::clone(&dead_mob));
+            mob_list.push(Arc::clone(&gone_mob));
+            mob_list.push(Arc::clone(&far_mob));
+        }
+        {
+            let mut tracked = live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner());
+            tracked.insert(dead_mob.eid, (DimId::Overworld, center, died));
+            tracked.insert(gone_mob.eid, (DimId::Overworld, center, vanished));
+            tracked.insert(far_mob.eid, (DimId::Overworld, center, far));
+        }
+        village_lock(saved_raids()).push((DimId::Overworld, raid));
+        village_lock(live_raid_wave_totals()).insert((DimId::Overworld, center), 5);
+        // A player beside the raid is the death's killer candidate.
+        let (client, _receiver) = effect_tests::client_pair();
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            center.0 as f64 + 0.5,
+            center.1 as f64,
+            center.2 as f64 + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let client = Arc::new(client);
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
+        // The died raider goes through the kill lane: a death notice, then
+        // removal from the live list. The other two simply vanish — the
+        // far one is still alive but outside the 112-block raid bounds.
+        live_raid_note_death(
+            dead_mob.eid,
+            DimId::Overworld,
+            [center.0 as f64 + 0.5, center.1 as f64, center.2 as f64 + 0.5],
+        );
+        {
+            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            mob_list.retain(|mob| mob.eid != dead_mob.eid && mob.eid != gone_mob.eid);
+        }
+        live_raid_step();
+        {
+            let raids = village_lock(saved_raids());
+            let (_, raid) = raids
+                .iter()
+                .find(|(dim, _)| *dim == DimId::Overworld)
+                .expect("the raid should still be active");
+            assert!(raid.remaining.is_empty());
+            assert!(raid.roster.is_empty());
+            // Only the real death earned participant credit.
+            assert!(raid.participants.contains(&client.uuid));
+            assert_eq!(raid.participants.len(), 2, "seeded PLAYER plus the killer");
+        }
+        // Both removals shrank the wave total; the defeat did not.
+        assert_eq!(
+            village_lock(live_raid_wave_totals()).get(&(DimId::Overworld, center)),
+            Some(&3)
+        );
+        assert!(village_lock(live_raid_mobs()).is_empty());
     }
 }
 

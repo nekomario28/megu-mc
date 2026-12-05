@@ -7888,6 +7888,10 @@ fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
 fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     let state = state.unwrap_or_else(|| LiveMobState::new(mob.etype));
     lk(sitting_cats()).remove(&mob.eid);
+    // `Raider.die` → `Raid.removeFromRaid(_, false)`: the raid step counts a
+    // real death as a defeat, so the kill lanes file the notice here — the
+    // mob is already out of `mobs()` by the time the step scans.
+    live_raid_note_death(mob.eid, mob.dim, pos);
     if let Some(behavior) = state.behavior {
         apply_live_mob_effects(mob, mob.dim, pos, behavior.on_death(), &[]);
     }

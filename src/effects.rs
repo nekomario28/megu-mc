@@ -1260,6 +1260,13 @@ pub(super) fn tick_effects(c: &Client) {
     let mut dirty2 = false;
     let mut expired: Vec<i32> = Vec::new();
     let mut grant_totem = false;
+    // `BadOmenMobEffect`/`RaidOmenMobEffect` hand work to the raid domain, but
+    // the effect lock is held for the whole loop — the grant and the raid
+    // trigger run once it is released, below.
+    let mut raid_omen_grants: Vec<i32> = Vec::new();
+    let mut raid_omen_expiries: Vec<i32> = Vec::new();
+    let bad_omen_internal = live_effect_id("bad_omen");
+    let raid_omen_internal = live_effect_id("raid_omen");
     // `LivingEntity#tickEffects` has no gamemode gate: a creative player's
     // effects still tick, still expire and still pay out. The one thing a
     // creative player cannot take is damage (`Player#isInvulnerableTo`), so
@@ -1394,6 +1401,24 @@ pub(super) fn tick_effects(c: &Client) {
                 *c.air.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(AIR_SUPPLY_GT) as i32;
                 h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
             }
+            // `BadOmenMobEffect.isDurationEffectTick` answers true, so the
+            // village-entry check runs on every tick the instance lives; a
+            // true answer makes `applyEffectTick` return false, which removes
+            // the Bad Omen after `RaidOmenMobEffect` has been granted.
+            id if Some(id) == bad_omen_internal => {
+                if bad_omen_village_entry(c) {
+                    e.left = 0;
+                    raid_omen_grants.push(e.amp);
+                }
+            }
+            // `RaidOmenMobEffect.isDurationEffectTick` answers
+            // `duration == 1`: the raid trigger rides the instance's last
+            // tick, 600 ticks (30 s) after Bad Omen converted.
+            id if Some(id) == raid_omen_internal => {
+                if duration == 1 {
+                    raid_omen_expiries.push(e.amp);
+                }
+            }
             _ => {}
         }
         drop(h);
@@ -1436,6 +1461,22 @@ pub(super) fn tick_effects(c: &Client) {
             .collect::<Vec<_>>(),
     );
     drop(ef);
+    // The deferred raid-omen work: Bad Omen's conversion grants Raid Omen
+    // for the vanilla 600 ticks, and Raid Omen's last tick runs
+    // `Raids.createOrExtendRaid` at the stored village position.
+    for amp in raid_omen_grants {
+        if let Some(raid_omen) = raid_omen_internal {
+            live_grant_effect(
+                c,
+                raid_omen,
+                amp,
+                server_ticks(u64::from(RAID_OMEN_TICKS)) as i32,
+            );
+        }
+    }
+    for amp in raid_omen_expiries {
+        raid_omen_expire_tick(c, amp);
+    }
     apply_effect_runtime(c, &summary);
 }
 
