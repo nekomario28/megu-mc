@@ -25795,16 +25795,16 @@ mod tests {
         assert_eq!(block_event_sound("minecraft:stone", 0, 0), None);
 
         assert_eq!(
-            break_sound_for_block("minecraft:oak_log"),
-            "minecraft:block.wood.break"
+            break_sound_for_block("minecraft:oak_log").as_deref(),
+            Some("minecraft:block.wood.break")
         );
         assert_eq!(
-            break_sound_for_block("minecraft:glass"),
-            "minecraft:block.glass.break"
+            break_sound_for_block("minecraft:glass").as_deref(),
+            Some("minecraft:block.glass.break")
         );
         assert_eq!(
-            break_sound_for_block("minecraft:stone"),
-            "minecraft:block.stone.break"
+            break_sound_for_block("minecraft:stone").as_deref(),
+            Some("minecraft:block.stone.break")
         );
 
         assert!(demo_hint_line(103).is_some());

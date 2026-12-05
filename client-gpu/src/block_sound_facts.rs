@@ -29,7 +29,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// One vanilla `SoundType` row: the five events a block state can trigger
 /// plus the group's volume/pitch scalars. Sound names carry no namespace —
 /// emitters prefix `minecraft:` exactly like the wire identifier form.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockSoundGroup {
     pub volume: f32,
     pub pitch: f32,
