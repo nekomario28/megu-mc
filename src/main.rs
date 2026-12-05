@@ -90,6 +90,7 @@ include!("map_data.rs");
 include!("combat_and_health.rs");
 include!("play_protocol.rs");
 include!("entity_synched_data.rs");
+include!("entity_sounds.rs");
 include!("lod_protocol.rs");
 include!("anvil_io.rs");
 include!("recipes_and_stats.rs");
@@ -482,6 +483,7 @@ fn mob_apply_fall_landing(
         mob_env_die(m.eid, m.etype, x, y, z, *lk(&m.fire_ticks) > 0);
     } else {
         broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+        mob_hurt_sound_eid(m.eid);
     }
 }
 
@@ -1747,6 +1749,7 @@ fn lightning_strike_damage(mob: &Mob, amount: f32, ignite: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(TICK_IDX.load(Ordering::Relaxed));
     broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
+    mob_hurt_sound_eid(mob.eid);
     if ignite {
         *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(160) as i32;
     }
@@ -2853,6 +2856,7 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
             if let Some(meid) = hit {
                 if is_egg || !snowball_hit_mob(dim, meid, pdx, pdz) {
                     broadcast_seen(meid, |_c| (0x24, hurt_anim(meid)));
+                    mob_hurt_sound_eid(meid);
                 }
             }
         }
@@ -8014,6 +8018,16 @@ fn mob_tick() {
         for stage in dims.iter_mut() {
             stage.grid = None;
         }
+        // `Mob.baseTick` ambient countdown + `Entity.move` step accumulator —
+        // after the commit pass so positions are this tick's, before the
+        // fire/persistence sweep.
+        {
+            let vocal_mobs = entity_ticking_mobs(&window);
+            for mob in &vocal_mobs {
+                mob_vocalize_tick(mob);
+            }
+            mob_sound_state_prune();
+        }
         mob_fire_and_persistence_tick(&window);
     });
 }
@@ -8090,6 +8104,7 @@ fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
         *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(TICK_IDX.load(Ordering::Relaxed));
         broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
+        mob_hurt_sound_eid(eid);
         if hp <= 0.0 && remove_live_mob(eid).is_some() {
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
             mob_env_die(eid, mob.etype, x, y, z, true);
@@ -8378,6 +8393,7 @@ fn apply_entity_push_step_dim(
                 let dead = *hp <= 0.0;
                 drop(hp);
                 broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+                mob_hurt_sound_eid(m.eid);
                 if dead {
                     let (mx, my, mz, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
                     mob_env_die(
@@ -8846,6 +8862,7 @@ fn commit_live_mob_dimension(
             };
             *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
+            mob_hurt_sound_eid(m.eid);
             if hp <= 0.0 {
                 let (x, y, z, ..) = *mp;
                 drop(mp);
@@ -15061,6 +15078,7 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
     *target.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(TICK_IDX.load(Ordering::Relaxed));
     broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
+    mob_hurt_sound_eid(eid);
     if knockback {
         let length = (dx * dx + dz * dz).sqrt().max(0.01);
         let (kx, kz) = (dx / length * 0.5, dz / length * 0.5);

@@ -1219,6 +1219,7 @@ fn sweep_mobs_for_melee(
             dead.push((other.eid, other.etype, ox, oy, oz));
         }
         drop(health);
+        mob_hurt_sound(&other);
         swept.push(other.eid);
     }
 }
@@ -1676,6 +1677,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 }
                 *h -= damage;
                 drop(h);
+                mob_hurt_sound(m);
                 queue_mace_smash(me, &held, calc.mace_fall, m.eid, [mx2, my2, mz2]);
                 // Vanilla swords sweep even without Sweeping Edge.
                 if kind == 0 {
@@ -1777,6 +1779,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     }
     for target_eid in swept {
         broadcast_seen(target_eid, |_c| (0x24, hurt_anim(target_eid)));
+        mob_hurt_sound_eid(target_eid);
     }
     for (deid, etype, mx, my, mz) in dead {
         adv_event(&me.name, "player_killed_entity", Some(etype));

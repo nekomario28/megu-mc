@@ -339,6 +339,7 @@ fn apply_entity_push_step(
             let dead = *hp <= 0.0;
             drop(hp);
             broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+            mob_hurt_sound_eid(m.eid);
             if dead {
                 let (mx, my, mz, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
                 mob_env_die(m.eid, m.etype, mx, my, mz, *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0);

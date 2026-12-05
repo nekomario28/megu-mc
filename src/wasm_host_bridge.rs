@@ -640,6 +640,7 @@ fn hurt_live_entity(entity_handle: i32, amount: f32) -> HitOutcome {
     crate::broadcast_seen(eid, |_client| {
         (CLIENTBOUND_HURT_ANIMATION, crate::hurt_anim(eid))
     });
+    crate::mob_hurt_sound_eid(eid);
     if health > 0.0 {
         return HitOutcome::Applied;
     }

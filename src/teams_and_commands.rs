@@ -6520,6 +6520,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             }
             *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             broadcast_seen(eid, |_c| (0x24, hurt_anim(eid)));
+            mob_hurt_sound_eid(eid);
             if dead {
                 let (mx, my, mz) = {
                     let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());

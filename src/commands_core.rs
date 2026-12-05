@@ -2159,6 +2159,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                         *hp <= 0.0
                                     };
                                     broadcast_seen(*eid, |_c| (0x24, hurt_anim(*eid)));
+                                    mob_hurt_sound_eid(*eid);
                                     if dead {
                                         let (x, y, z) = {
                                             let p =

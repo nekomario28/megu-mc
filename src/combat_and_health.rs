@@ -2385,6 +2385,7 @@ fn spin_attack_step() {
             *health -= damage;
             let dead = *health <= 0.0;
             drop(health);
+            mob_hurt_sound_eid(m.eid);
             // `LivingEntity.knockback(0.4, dx, dz)` away from the spinner.
             let (dx, dz) = (mx - px, mz - pz);
             let len = (dx * dx + dz * dz).sqrt().max(1e-9);
@@ -2577,6 +2578,7 @@ fn wind_charge_strike_entity(
                         *h
                     };
                     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+                    mob_hurt_sound_eid(m.eid);
                     if hp <= 0.0 {
                         // `WindCharge.onHitEntity` damages through
                         // `level.damageSources().windCharge(this, thrower)`, so the
@@ -4713,6 +4715,7 @@ fn living_water_sensitivity_tick() {
             *h
         };
         broadcast_seen(eid, |_c| (0x24, hurt_anim(eid)));
+        mob_hurt_sound_eid(eid);
         if hp <= 0.0 {
             mob_env_die(eid, etype, x, y, z, *lk(&mob.fire_ticks) > 0);
         }
@@ -5172,6 +5175,7 @@ fn arrow_channeling_hit(a: &Arrow, mx: f64, my: f64, mz: f64, adim: DimId) -> bo
 /// fuse and the thunder/bolt packets.
 fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
     *lk(&m.hp) -= 5.0;
+    mob_hurt_sound(m);
     *lk(&m.fuse) = server_ticks(CREEPER_FUSE_GT) as i32; // ignite ~5s
     // A channeling trident summons a real `LightningBolt`, whose damage source
     // is `lightning_bolt` (`#minecraft:is_lightning`). The bolt names no
@@ -5230,6 +5234,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         *h
     };
     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+    mob_hurt_sound_eid(m.eid);
     if dh <= 0.0 {
         mob_dead.push((m.eid, m.etype, mx, my, mz));
         let on = lk(clients())
@@ -5393,6 +5398,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
         Some("Skeleton".to_owned())
     };
     broadcast_seen_ex(veid, veid, |_c| (0x24, hurt_anim(veid)));
+    mob_hurt_sound_eid(veid);
     if hh <= 0.0 && GR_SHOW_DEATH_MESSAGES.load(Ordering::Relaxed) != 0 {
         let line = system_chat(&format_vanilla_death_message(
             &vname,
@@ -6981,6 +6987,7 @@ fn explosion_hurt_entities(
                 *h
             };
             broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
+            mob_hurt_sound_eid(mob.eid);
             if hp > 0.0 {
                 // `Explosion.hurtEntities` pushes every entity in range, not just
                 // players: a surviving mob takes the same impulse through
@@ -7781,6 +7788,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         *lk(&mob.hurt_at) = Instant::now();
         *lk(&mob.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
         broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
+        mob_hurt_sound_eid(mob.eid);
     }
     if *lk(&player.hp) <= 0.0
         && GR_SHOW_DEATH_MESSAGES.load(Ordering::Relaxed) != 0
@@ -7892,6 +7900,10 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     // real death as a defeat, so the kill lanes file the notice here — the
     // mob is already out of `mobs()` by the time the step scans.
     live_raid_note_death(mob.eid, mob.dim, pos);
+    // `LivingEntity.die`'s `getDeathSound` — every kill path funnels here
+    // before `broadcast_seen_destroy`, so the `sound_entity` packet still
+    // reaches the mob's trackers.
+    mob_death_sound(mob);
     if let Some(behavior) = state.behavior {
         apply_live_mob_effects(mob, mob.dim, pos, behavior.on_death(), &[]);
     }
