@@ -6684,6 +6684,12 @@ fn bad_omen_village_entry(client: &Client) -> bool {
     true
 }
 
+/// `DimensionType.hasRaids`: reads the registered dimension spec when loaded,
+/// falling back to the vanilla Overworld rule before datapack worldgen boots.
+fn dim_has_raids(dim: DimId) -> bool {
+    worldgen::dimension_spec(dim).map_or(dim == DimId::Overworld, |spec| spec.has_raids)
+}
+
 /// `RaidOmenMobEffect.applyEffectTick` (`bse.a(Lbtn;I)Z`) plus
 /// `Raids.createOrExtendRaid`/`Raid.absorbRaidOmen`: on the effect's last
 /// tick the stored village position either extends the live raid there or
@@ -6706,7 +6712,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
         return;
     }
     let (dim, ..) = client_dim_pos(client);
-    if !worldgen::dimension_spec(dim).is_some_and(|spec| spec.has_raids) {
+    if !dim_has_raids(dim) {
         return;
     }
     let omen_level = u8::try_from(amplifier + 1)

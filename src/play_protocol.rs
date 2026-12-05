@@ -17279,7 +17279,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     // an untamed skeleton or zombie horse refuses the ride outright (regular
     // horses mount untamed so `RunAroundLikeCrazyGoal` can tame them).
     if entity_spec_by_id(mob.etype)
-        .is_some_and(|spec| matches!(spec.name, "skeleton_horse" | "zombie_horse"))
+        .is_some_and(|spec| matches!(spec.name, "minecraft:skeleton_horse" | "minecraft:zombie_horse"))
         && !live_equine_tamed(target)
     {
         return false;
