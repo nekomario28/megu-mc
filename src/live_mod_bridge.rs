@@ -4698,15 +4698,6 @@ pub(crate) fn live_mod_loader_payload_registrations(
     Vec::new()
 }
 
-/// Construct the stateful NeoForge negotiator over the live runtime payload
-/// table. `main` owns socket lifecycle, so the bridge exposes the validated
-/// sans-IO state machine rather than performing network writes itself.
-#[cfg(feature = "mod-suite")]
-pub fn live_mod_neoforge_negotiation(
-) -> Result<neoforge_negotiation::NeoForgeNegotiation, neoforge_negotiation::LoaderCodecError> {
-    neoforge_negotiation::NeoForgeNegotiation::new(live_mod_loader_payload_registrations())
-}
-
 #[cfg(feature = "mod-suite")]
 fn live_mod_send_payload(
     socket: &mut TcpStream,
@@ -18717,7 +18708,10 @@ mod live_create_tests {
             registration.id == neoforge_negotiation::COMMON_VERSION_CHANNEL
                 && !registration.optional
         }));
-        let mut negotiation = live_mod_neoforge_negotiation().expect("valid local payload table");
+        let mut negotiation = neoforge_negotiation::NeoForgeNegotiation::new(
+            live_mod_loader_payload_registrations(),
+        )
+        .expect("valid local payload table");
         assert_eq!(
             negotiation
                 .accept_common_version(&neoforge_negotiation::CommonVersionPayload::supported())
