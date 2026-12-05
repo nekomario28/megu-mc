@@ -431,7 +431,7 @@ const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// `tools/vanilla_world_facts.py`'s extractor revision. The pin records 2 and
 /// the `entity_types` row shape has not moved since 1, which is the window
 /// `client-gpu`'s world-facts reader accepts as well.
-const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 3);
+const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 4);
 const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// One `entity_types` row: the `EntityType.Builder` values that define one

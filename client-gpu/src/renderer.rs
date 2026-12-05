@@ -7358,7 +7358,7 @@ impl MapDecorationFacts {
         if number("format")? != WORLD_FACTS_FORMAT {
             return Err("format is not supported".into());
         }
-        if !(WORLD_FACTS_EXTRACTOR_VERSION..=3).contains(&number("extractor_version")?) {
+        if !(WORLD_FACTS_EXTRACTOR_VERSION..=4).contains(&number("extractor_version")?) {
             return Err("extractor_version is not supported".into());
         }
         let generated_by = root
