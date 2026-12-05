@@ -161,7 +161,12 @@ def main():
 
         # 2. Clean-room synthetic registry JAR satisfies pre-bind validation
         #    so status, malformed handshake, and RCON smoke checks run without
-        #    Mojang assets in the repository.
+        #    Mojang assets in the repository. Mount the repo's generated assets
+        #    when present so `validate_vanilla_content_ready` sees the block
+        #    registry.
+        repo_assets = Path(__file__).resolve().parents[1] / "assets"
+        if repo_assets.is_dir() and not (work / "assets").exists():
+            (work / "assets").symlink_to(repo_assets, target_is_directory=True)
         synthetic_jar = work / "synthetic-vanilla.jar"
         write_synthetic_vanilla_jar(synthetic_jar)
         env = base_env.copy()
