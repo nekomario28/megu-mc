@@ -174,6 +174,14 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 facing: facing()?,
                 triggered: read("triggered")?.as_str() == "true",
             }),
+            "minecraft:tnt" => Some(RsBlock::Tnt {
+                unstable: read("unstable").as_deref() == Some("true"),
+            }),
+            "minecraft:note_block" => Some(RsBlock::NoteBlock {
+                instrument: NoteBlockInstrument::from_state_name(&read("instrument")?)?,
+                note: read("note")?.parse().ok()?,
+                powered: powered(),
+            }),
             _ if reg.in_tag(state, "minecraft:buttons") => Some(RsBlock::Button {
                 block_id: reg.block_id_of(state)? as u32,
                 face: RsMountFace::from_property(&read("face")?)?,
@@ -203,6 +211,34 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
             _ if path == "detector_rail" || path.ends_with("_detector_rail") => {
                 Some(RsBlock::DetectorRail { powered: powered() })
             }
+            // `DoorBlock`/`TrapDoorBlock`/`FenceGateBlock` — tag membership
+            // like `minecraft:buttons`, so the model covers every vanilla
+            // material without a name list. A modded block is never in a
+            // `minecraft:` tag, so it keeps its `RegistryState` — encoding it
+            // needs the tag's membership answer anyway.
+            _ if reg.in_tag(state, "minecraft:doors") => Some(RsBlock::Door {
+                block_id: reg.block_id_of(state)? as u32,
+                facing: facing()?,
+                half: RsDoorHalf::from_property(&read("half")?)?,
+                hinge: RsDoorHinge::from_property(&read("hinge")?)?,
+                open: read("open").as_deref() == Some("true"),
+                powered: powered(),
+            }),
+            _ if reg.in_tag(state, "minecraft:trapdoors") => Some(RsBlock::TrapDoor {
+                block_id: reg.block_id_of(state)? as u32,
+                facing: facing()?,
+                half: RsTrapdoorHalf::from_property(&read("half")?)?,
+                open: read("open").as_deref() == Some("true"),
+                powered: powered(),
+                waterlogged: read("waterlogged").as_deref() == Some("true"),
+            }),
+            _ if reg.in_tag(state, "minecraft:fence_gates") => Some(RsBlock::FenceGate {
+                block_id: reg.block_id_of(state)? as u32,
+                facing: facing()?,
+                in_wall: read("in_wall").as_deref() == Some("true"),
+                open: read("open").as_deref() == Some("true"),
+                powered: powered(),
+            }),
             // `LightningRodBlock` is a single vanilla block with no tag;
             // `FACING`/`POWERED`/`WATERLOGGED` are its registry properties.
             _ if path == "lightning_rod" || path.ends_with("_lightning_rod") => {
@@ -410,6 +446,78 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
             prop("waterlogged", waterlogged.to_string());
             "minecraft:lightning_rod"
         }
+        // The powerable families resolve their material through `block_id`
+        // the way `Button` does: the tag check refuses a view decoded from a
+        // non-member rather than guessing a name.
+        RsBlock::Door {
+            block_id,
+            facing,
+            half,
+            hinge,
+            open,
+            powered,
+        } => {
+            prop("facing", facing.property().into());
+            prop("half", half.property().into());
+            prop("hinge", hinge.property().into());
+            prop("open", open.to_string());
+            prop("powered", powered.to_string());
+            let state = reg.default_state(block_id);
+            if !reg.in_tag(state, "minecraft:doors") {
+                return None;
+            }
+            reg.name_of(state)
+        }
+        RsBlock::TrapDoor {
+            block_id,
+            facing,
+            half,
+            open,
+            powered,
+            waterlogged,
+        } => {
+            prop("facing", facing.property().into());
+            prop("half", half.property().into());
+            prop("open", open.to_string());
+            prop("powered", powered.to_string());
+            prop("waterlogged", waterlogged.to_string());
+            let state = reg.default_state(block_id);
+            if !reg.in_tag(state, "minecraft:trapdoors") {
+                return None;
+            }
+            reg.name_of(state)
+        }
+        RsBlock::FenceGate {
+            block_id,
+            facing,
+            in_wall,
+            open,
+            powered,
+        } => {
+            prop("facing", facing.property().into());
+            prop("in_wall", in_wall.to_string());
+            prop("open", open.to_string());
+            prop("powered", powered.to_string());
+            let state = reg.default_state(block_id);
+            if !reg.in_tag(state, "minecraft:fence_gates") {
+                return None;
+            }
+            reg.name_of(state)
+        }
+        RsBlock::NoteBlock {
+            instrument,
+            note,
+            powered,
+        } => {
+            prop("instrument", instrument.state_name().into());
+            prop("note", note.to_string());
+            prop("powered", powered.to_string());
+            "minecraft:note_block"
+        }
+        RsBlock::Tnt { unstable } => {
+            prop("unstable", unstable.to_string());
+            "minecraft:tnt"
+        }
     };
     reg.checked_state(name, &properties)
 }
@@ -477,6 +585,21 @@ trait RedstoneBlockWorld: RsWorldDim {
     /// scheduler's ordering and remove the request from pending before dispatch.
     fn schedule_redstone_tick(&mut self, tick: RsWorldTick);
     fn dispense_redstone(&mut self, pos: RsPos);
+
+    /// Queue the `Level.playSound` event a `DoorBlock`/`TrapDoorBlock`/
+    /// `FenceGateBlock` open/close flip emits, to be broadcast once the
+    /// pass's staged writes commit. `name` is the bare sound-event id the
+    /// behaviour facts carry for the block.
+    fn queue_world_sound(&mut self, _pos: RsPos, _name: &str) {}
+
+    /// `NoteBlock.playNote` at `pos`: the block event, the
+    /// `above is air || custom_head` gate and the instrument sound, fired
+    /// after the pass commits.
+    fn play_note_block(&mut self, _pos: RsPos) {}
+
+    /// `TntBlock` primed at `pos` — the cell is already staged to air; the
+    /// host spawns the entity and plays `entity.tnt.primed`.
+    fn ignite_tnt_cell(&mut self, _pos: RsPos) {}
 
     /// A `moving_piston` block entity still in flight at `pos`, read by
     /// `rs_piston_retraction_event` for the one-tick-pulse drop rule. `now`
@@ -937,6 +1060,47 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
         self.consumed_piston_events.insert(pos);
     }
 
+    /// `Level.playSound` for the powerable families: the event name comes
+    /// from the behaviour facts' `openSound`/`closeSound` columns (the jar's
+    /// `BlockSetType`/`WoodType` accessors), never a name-shaped table.
+    fn powerable_sound(&mut self, pos: RsPos, opened: bool) {
+        let state = self.world.state_at(pos);
+        let name = self.reg.name_of(state);
+        let path = name.rsplit_once(':').map_or(name, |(_, path)| path);
+        let Some(event) = block_behaviour_facts()
+            .and_then(|facts| facts.block(path))
+            .and_then(|fact| {
+                if opened {
+                    fact.open_sound
+                } else {
+                    fact.close_sound
+                }
+            })
+        else {
+            return;
+        };
+        self.world.queue_world_sound(pos, event);
+    }
+
+    /// `NoteBlock.playNote` — the host owns the block event, the gate and
+    /// the sound broadcast.
+    fn play_note_block(&mut self, pos: RsPos) {
+        self.world.play_note_block(pos);
+    }
+
+    /// `TntBlock.neighborChanged`: `explode` then `removeBlock` — the air
+    /// write stages like every other component write and the entity spawn
+    /// is queued for the host's post-commit drain.
+    fn ignite_tnt(&mut self, pos: RsPos) {
+        if !matches!(self.redstone_block(pos), RsBlock::Tnt { .. }) {
+            return;
+        }
+        let air = state_from_rs_block(self.reg, &RsBlock::Air)
+            .unwrap_or_else(|| self.reg.state_of("air", None));
+        self.world.apply_redstone_change(pos, air, None);
+        self.world.ignite_tnt_cell(pos);
+    }
+
     /// `PistonBaseBlock.triggerEvent` applied to real registry states. Every
     /// moved cell keeps its exact state id (properties included); the head
     /// cell gets air on retract or a `piston_head` state on extend, and each
@@ -1029,7 +1193,7 @@ fn rs_extend_neighborhood(
 pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, pos: (i32, i32, i32)) {
     let Some(reg) = breg() else { return };
     let origin = RsPos(pos.0, pos.1, pos.2);
-    let (writes, dispensers) = {
+    let (writes, dispensers, sounds, tnt, note_blocks) = {
         let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
@@ -1042,21 +1206,24 @@ pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, po
             reads: Default::default(),
             writes: Default::default(),
             dispensers: Vec::new(),
+            sounds: Vec::new(),
+            tnt: Vec::new(),
+            note_blocks: Vec::new(),
         };
         {
             let mut adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
             adapter.update_neighbour_for_output_signal(origin);
         }
         world.state.torches = torches;
-        (world.writes, world.dispensers)
+        (
+            world.writes,
+            world.dispensers,
+            world.sounds,
+            world.tnt,
+            world.note_blocks,
+        )
     };
-    for (RsPos(x, y, z), state) in writes {
-        set_block_if_inner_dim(dim, x, y, z, state, None);
-        note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
-    for RsPos(x, y, z) in dispensers {
-        fire_dispenser_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
+    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
 }
 
 #[cfg(test)]

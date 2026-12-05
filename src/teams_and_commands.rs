@@ -6945,19 +6945,28 @@ struct CommandBlockRecord {
     conditional: bool,
     /// Vanilla `auto` flag ("Always Active"): no redstone power needed.
     automatic: bool,
-    /// Set by the redstone layer; combined with `automatic` for the
-    /// edge/run checks.
+    /// `CommandBlockEntity.powered`: the `hasNeighborSignal` latch
+    /// `neighborChanged` rewrites on every neighbor change. The impulse edge
+    /// is the transition *into* this flag, not a separate record.
     powered: bool,
-    last_powered: bool,
+    /// `powered` as of the previous tick's trigger scan — the poll latches
+    /// `powered` first, then the scan diffs the two to find vanilla's
+    /// `!wasPowered && signal` rising edge.
+    prev_powered: bool,
+    /// Vanilla `lastExecution` (`BaseCommandBlock.d`): the game tick the
+    /// command last ran. `performCommand` refuses a second run in the same
+    /// tick; `update_last_execution` resets it to -1 afterwards instead of
+    /// stamping, which is what lets the run repeat within one tick.
+    last_execution: i64,
     /// Vanilla `successCount`: `1` when the last run did not produce an error
     /// reply, `0` otherwise; drives conditionals and the comparator signal.
     success_count: i32,
-    /// Whether the conditional check passed at the last trigger.
+    /// `CommandBlockEntity.conditionMet`: the `markConditionMet` result —
+    /// whether the conditional check passed at the last trigger.
     condition_met: bool,
-    /// Vanilla `updateLastExecution` record flag. No wall-clock execution
-    /// timestamp is kept; here it instead gates the `last_powered`
-    /// edge-bookkeeping refresh — clearing it freezes the recorded power edge
-    /// (the vanilla side effect of not updating the execution record).
+    /// Vanilla `updateLastExecution` (`BaseCommandBlock.e`): when false,
+    /// `performCommand` writes `lastExecution = -1` after running instead of
+    /// the game tick, so the same-tick re-run guard never engages.
     update_last_execution: bool,
 }
 
@@ -6974,7 +6983,8 @@ impl CommandBlockRecord {
             conditional: false,
             automatic: false,
             powered: false,
-            last_powered: false,
+            prev_powered: false,
+            last_execution: -1,
             success_count: 0,
             condition_met: false,
             update_last_execution: true,
@@ -7125,23 +7135,30 @@ fn command_source_run(
     (success, reply)
 }
 
+/// Per-`command_block_tick` run id — the `gameTime` key vanilla's
+/// `performCommand` dedup compares `lastExecution` against, flattened to the
+/// pass granularity the tick loop gives this engine (one pass per tick).
+static COMMAND_BLOCK_PASS: AtomicU64 = AtomicU64::new(0);
+
 /// Run the record at `cursor` once and propagate the chain trigger along
 /// `facing` — the shared tail of the impulse/repeating tick and of each chain
-/// step. `budget` (`maxCommandChainLength`) is consumed per *chain-block
-/// execution* only, exactly bounding execution cycles. `consecutive_skips`
-/// bounds the walk itself: while no block runs, `success_count` state is
-/// frozen, so skipping more distinct blocks than exist can only repeat
-/// already-skipped nodes forever — a guaranteed non-executing cycle.
+/// step. `budget` (`maxCommandChainLength`) is spent per chain cell the walk
+/// steps onto, powered or not, exactly bounding execution cycles.
+/// `consecutive_skips` bounds the walk itself: while no block runs,
+/// `success_count` state is frozen, so skipping more distinct blocks than
+/// exist can only repeat already-skipped nodes forever — a guaranteed
+/// non-executing cycle. `now` is this pass's [`COMMAND_BLOCK_PASS`] id — the
+/// same-tick identity `lastExecution` dedups on.
 fn command_block_execute_trigger(
     trigger: (DimId, i32, i32, i32),
     budget: &mut u32,
+    now: i64,
 ) {
     let block_total = live_command_blocks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len();
     let mut cursor = trigger;
-    let mut prev_success = 0i32;
     let mut consecutive_skips = 0usize;
     let mut first = true;
     loop {
@@ -7152,6 +7169,20 @@ fn command_block_execute_trigger(
             let mut map = live_command_blocks()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let Some(anchor) = map.get(&cursor) else {
+                break;
+            };
+            let facing = anchor.facing;
+            let (fdx, fdy, fdz) = facing.delta();
+            // `markConditionMet`: the cell `pos.relative(FACING.getOpposite())`
+            // behind the block must be a command block whose entity reports
+            // `successCount > 0`; a non-conditional block always passes. The
+            // record map is the command-block entity store — records exist
+            // exactly for placed command-block cells and are dropped when the
+            // block stops being one, so presence here is vanilla's
+            // `instanceof CommandBlock` + `instanceof CommandBlockEntity` pair.
+            let behind = (cursor.0, cursor.1 - fdx, cursor.2 - fdy, cursor.3 - fdz);
+            let behind_ok = map.get(&behind).is_some_and(|rec| rec.success_count > 0);
             let Some(rec) = map.get_mut(&cursor) else {
                 break;
             };
@@ -7159,36 +7190,75 @@ fn command_block_execute_trigger(
                 if rec.mode != CommandBlockMode::Sequence {
                     break;
                 }
-                let powered = rec.powered || rec.automatic;
-                let cond_ok = !rec.conditional || prev_success > 0;
-                rec.condition_met = powered && cond_ok;
-                // Vanilla propagates the trigger through chain blocks that do
-                // not run (unpowered, or a failed condition) — the next
-                // block then sees this block's *stored* success count.
-                prev_success = rec.success_count;
-                if !powered || !cond_ok {
-                    consecutive_skips += 1;
-                    cursor = (
-                        cursor.0,
-                        cursor.1 + rec.facing.delta().0,
-                        cursor.2 + rec.facing.delta().1,
-                        cursor.3 + rec.facing.delta().2,
-                    );
-                    continue;
-                }
+                // `executeChain` decrements `maxCommandChainLength` for every
+                // chain cell it steps onto — powered or not.
                 if *budget == 0 {
                     // `maxCommandChainLength` exhausted — the chain stops
                     // cleanly, cutting any execution cycle.
                     break;
                 }
                 *budget -= 1;
+                if !(rec.powered || rec.automatic) {
+                    // An unpowered chain block is stepped over without
+                    // `markConditionMet`: `conditionMet`/`successCount` keep
+                    // their stored values and the walk follows facing.
+                    cursor = (
+                        cursor.0,
+                        cursor.1 + fdx,
+                        cursor.2 + fdy,
+                        cursor.3 + fdz,
+                    );
+                    consecutive_skips += 1;
+                    continue;
+                }
+            }
+            // `markConditionMet` gates every execution — the trigger
+            // included: a conditional block only runs when the command block
+            // behind it left a positive `successCount`.
+            let cond_ok = !rec.conditional || behind_ok;
+            rec.condition_met = cond_ok;
+            if !cond_ok {
+                if rec.conditional {
+                    // Vanilla zeroes the stored count so a conditional
+                    // downstream block cannot chain off this failure.
+                    rec.success_count = 0;
+                }
+                if first {
+                    break;
+                }
+                // The walk still follows facing past a failed condition.
+                cursor = (
+                    cursor.0,
+                    cursor.1 + fdx,
+                    cursor.2 + fdy,
+                    cursor.3 + fdz,
+                );
+                consecutive_skips += 1;
+                continue;
+            }
+            // `performCommand`'s same-tick guard (`gameTime == lastExecution`)
+            // refuses a second run: inside `executeChain` that stops the
+            // walk, while the trigger's `execute` ignores the result and
+            // still chains.
+            if !first && now == rec.last_execution {
+                break;
             }
             (
                 rec.command.clone(),
                 rec.track_output,
                 rec.facing,
+                now != rec.last_execution,
+                rec.update_last_execution,
             )
         };
+        if !step.3 {
+            // The dedup-skipped trigger keeps its stored `successCount` and
+            // still propagates the chain.
+            let (dx, dy, dz) = step.2.delta();
+            cursor = (cursor.0 + dx, cursor.1 + dy, cursor.2 + dz);
+            first = false;
+            continue;
+        }
         let (dim, x, y, z) = cursor;
         let (success, reply) = command_source_run(
             dim,
@@ -7204,10 +7274,13 @@ fn command_block_execute_trigger(
             if let Some(rec) = map.get_mut(&cursor) {
                 rec.success_count = success;
                 rec.last_output = if step.1 { reply } else { String::new() };
+                // `updateLastExecution ? gameTime : -1` — clearing the flag
+                // leaves `lastExecution` at -1 so the same-tick guard never
+                // engages for this block.
+                rec.last_execution = if step.4 { now } else { -1 };
             }
         }
         consecutive_skips = 0;
-        prev_success = success;
         let (dx, dy, dz) = step.2.delta();
         cursor = (dim, x + dx, y + dy, z + dz);
         first = false;
@@ -7222,9 +7295,9 @@ fn command_block_tick() {
     if !command_blocks_enabled() {
         return;
     }
-    // `CommandBlock.neighborChanged` latches the redstone input into `powered`
-    // — here the pass polls the live signal once per tick per block so the
-    // edge bookkeeping below sees vanilla's `powered` transitions.
+    // `CommandBlock.neighborChanged` latches `hasNeighborSignal` into `powered`
+    // on every neighbor change; the pass polls the live signal once per tick
+    // per block so the latch below sees vanilla's `powered` transitions.
     if let Some(reg) = breg() {
         let positions: Vec<(DimId, i32, i32, i32)> = live_command_blocks()
             .lock()
@@ -7238,7 +7311,11 @@ fn command_block_tick() {
             if !command_block_name(reg.name_of(block_at_dim(dim, x, y, z))) {
                 continue;
             }
-            let powered = nearby_redstone(reg, dim, RsPos(x, y, z));
+            // `CommandBlock.neighborChanged` reads `level.hasNeighborSignal`:
+            // the real signal at the cell (weak, strong, carried) — not the
+            // presence of a redstone component in a neighborhood. The same
+            // engine reader the crafter and copper-bulb lanes use answers it.
+            let powered = live_crafter_powered(reg, (dim, x, y, z), live_block_entity_time());
             set_command_block_powered(dim, (x, y, z), powered);
         }
     }
@@ -7248,22 +7325,31 @@ fn command_block_tick() {
             .unwrap_or_else(|e| e.into_inner());
         map.iter_mut()
             .filter_map(|(key, rec)| {
-                let active = rec.powered || rec.automatic;
-                let rising = active && !rec.last_powered;
-                if rec.update_last_execution {
-                    rec.last_powered = active;
-                }
+                // `neighborChanged`'s schedule condition, sampled at tick
+                // granularity: the signal is up, the latch was down, and the
+                // block is neither automatic nor a chain block — both of
+                // those early-return before vanilla's `scheduleTick`.
+                let rising = rec.powered
+                    && !rec.prev_powered
+                    && !rec.automatic
+                    && rec.mode != CommandBlockMode::Sequence;
+                rec.prev_powered = rec.powered;
                 match rec.mode {
-                    CommandBlockMode::Auto => active.then_some(*key),
+                    // `Mode.AUTO`'s tick reschedules itself every game tick
+                    // while `powered || automatic` holds.
+                    CommandBlockMode::Auto => (rec.powered || rec.automatic).then_some(*key),
+                    // `Mode.REDSTONE` fires once per rising neighbor signal.
                     CommandBlockMode::Redstone => rising.then_some(*key),
+                    // Chain blocks never self-schedule; `executeChain` owns them.
                     CommandBlockMode::Sequence => None,
                 }
             })
             .collect()
     };
+    let pass = COMMAND_BLOCK_PASS.fetch_add(1, Ordering::Relaxed) as i64;
     for trigger in triggers {
         let mut budget = gr_max_command_chain_length();
-        command_block_execute_trigger(trigger, &mut budget);
+        command_block_execute_trigger(trigger, &mut budget, pass);
     }
 }
 
@@ -7286,7 +7372,8 @@ fn upsert_command_block(rec: CommandBlockRecord) {
         .insert((rec.dim, rec.pos.0, rec.pos.1, rec.pos.2), rec);
 }
 
-/// Set the externally-powered flag the tick's edge detection reads.
+/// Latch the `hasNeighborSignal` read into the record's `powered`; the tick's
+/// trigger scan diffs it against `prev_powered` for vanilla's rising edge.
 fn set_command_block_powered(dim: DimId, pos: (i32, i32, i32), powered: bool) {
     if let Some(rec) = live_command_blocks()
         .lock()
@@ -7311,8 +7398,8 @@ fn remove_command_block(
 /// The `CommandBlockEntity` NBT fields a save round-trips. Mode, facing, and
 /// `conditional` live on the block state in vanilla too, so they are not
 /// carried here — `command_block_record_of` re-derives them from the block at
-/// the position on restore. `powered`/`last_powered` are runtime redstone edge
-/// state and likewise restart unpowered.
+/// the position on restore. `powered`/`last_execution` are runtime redstone
+/// edge state and likewise restart unpowered.
 #[derive(Clone)]
 pub(crate) struct CommandBlockSave {
     pub command: String,
@@ -7648,7 +7735,7 @@ fn command_block_edit_permitted(
 }
 
 /// Apply a decoded `set_command_block` update for `dim`. Runtime state the
-/// packet does not carry (`powered`, `last_powered`, `success_count`,
+/// packet does not carry (`powered`, `last_execution`, `success_count`,
 /// `facing`, `condition_met`, `update_last_execution`) survives an edit;
 /// a fresh position starts a default record.
 fn apply_set_command_block(
@@ -11601,13 +11688,35 @@ mod vanilla_cmdblk_tests {
     }
 
     #[test]
-    fn vanilla_cmdblk_max_chain_length_bounds_execution_cycle() {
+    fn vanilla_cmdblk_chain_cycle_dedups_on_last_execution() {
         let _world = world_guard();
         clear_cmd_state();
         let dim = DimId::End;
         put_block(dim, (0, 64, 40), CommandBlockMode::Redstone, CommandBlockFacing::East, "time add 1", (false, false, true));
         put_block(dim, (1, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::East, "time add 1", (false, true, false));
         put_block(dim, (2, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::West, "time add 1", (false, true, false));
+        {
+            let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            rules.insert("maxCommandChainLength", 65536);
+        }
+        let t0 = world_time();
+        command_block_tick();
+        // Vanilla `performCommand` refuses a second run in the same tick
+        // (`gameTime == lastExecution`), and `executeChain` stops on that
+        // refusal — the A<->B revisit ends the walk after each block ran once,
+        // long before `maxCommandChainLength` could bind.
+        assert_eq!(world_time(), t0 + 3, "trigger + one run per chain block, dedup cuts the cycle");
+    }
+
+    #[test]
+    fn vanilla_cmdblk_max_chain_length_bounds_long_chain() {
+        let _world = world_guard();
+        clear_cmd_state();
+        let dim = DimId::End;
+        put_block(dim, (0, 64, 40), CommandBlockMode::Redstone, CommandBlockFacing::East, "time add 1", (false, false, true));
+        for x in 1..=7 {
+            put_block(dim, (x, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::East, "time add 1", (false, true, false));
+        }
         {
             let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
             rules.insert("maxCommandChainLength", 5);
@@ -11618,9 +11727,15 @@ mod vanilla_cmdblk_tests {
             let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
             rules.insert("maxCommandChainLength", 65536);
         }
-        // Trigger (1) + exactly 5 chained executions — the A<->B cycle is cut
-        // by the gamerule, never allowed to spin.
+        // Trigger (1) + exactly 5 chained executions — the tail of the line is
+        // never reached, so the gamerule bounds even an acyclic chain.
         assert_eq!(world_time(), t0 + 6, "chain executions capped at maxCommandChainLength");
+        for x in 1..=5 {
+            assert_eq!(block_rec(dim, (x, 64, 40)).success_count, 1, "chain block {x} ran");
+        }
+        for x in 6..=7 {
+            assert_eq!(block_rec(dim, (x, 64, 40)).success_count, 0, "chain block {x} unreached");
+        }
     }
 
     #[test]

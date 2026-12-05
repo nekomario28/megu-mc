@@ -1259,7 +1259,6 @@ fn pressure_plate_tick() {
                 set_block_dim(dim, x, y, z, pressed);
                 note_block_update_dim(dim, x, y, z, pressed);
             }
-            redstone_update_dim(dim, x, y - 1, z, true); // plate powers the block below
             if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
                 pw.insert((dim, x, y, z));
             }
@@ -1288,7 +1287,6 @@ fn pressure_plate_tick() {
                 set_block_dim(dim, x, y, z, released);
                 note_block_update_dim(dim, x, y, z, released);
             }
-            redstone_update_dim(dim, x, y - 1, z, false);
         }
         pw.remove(&(dim, x, y, z));
     }
@@ -4212,84 +4210,6 @@ fn grow_crops(t: u64, is_warm: impl Fn(i32, i32) -> bool) {
     }
 }
 
-// minimal redstone: lever powers 6 adjacent cells -> iron door opens/closes, piston pushes one block
-fn redstone_update(x: i32, y: i32, z: i32, powered: bool) {
-    redstone_update_dim(DimId::Overworld, x, y, z, powered);
-}
-
-/// Dimension-scoped redstone propagation: every block read/write inside runs
-/// against `dim`, so a plate or power source in the Nether or End moves its
-/// own dimension's doors and pistons instead of the Overworld cells at the
-/// same coordinates.
-fn redstone_update_dim(dim: DimId, x: i32, y: i32, z: i32, powered: bool) {
-    for (dx, dy, dz) in [
-        (1i32, 0, 0),
-        (-1, 0, 0),
-        (0, 1, 0),
-        (0, -1, 0),
-        (0, 0, 1),
-        (0, 0, -1),
-    ] {
-        let (bx, by, bz) = (x + dx, y + dy, z + dz);
-        let st = block_at_dim(dim, bx, by, bz);
-        if (5652..=5715).contains(&st) {
-            // iron door: open while powered (both halves)
-            for oy in [-1i32, 0, 1] {
-                let hst = block_at_dim(dim, bx, by + oy, bz);
-                if !(5652..=5715).contains(&hst) {
-                    continue;
-                }
-                let open_now = (hst - 5652) & 2 == 0;
-                if open_now != powered {
-                    let nst = if powered { hst & !2 } else { hst | 2 };
-                    set_block_dim(dim, bx, by + oy, bz, nst);
-                    note_block_update_dim(dim, bx, by + oy, bz, nst);
-                }
-            }
-            continue;
-        }
-        if (2011..=2022).contains(&st) {
-            // piston
-            let off = st - 2011; // 0-5=extended, 6-11=retracted
-            let facing = (off % 6) as i32; // 0 n,1 e,2 s,3 w,4 up,5 down
-            let extended = off < 6;
-            let (fx, fy, fz) = match facing {
-                0 => (0, 0, -1),
-                1 => (1, 0, 0),
-                2 => (0, 0, 1),
-                3 => (-1, 0, 0),
-                4 => (0, 1, 0),
-                _ => (0, -1, 0),
-            };
-            let (px, py, pz) = (bx + fx, by + fy, bz + fz);
-            if powered && !extended {
-                let nst = st - 6;
-                set_block_dim(dim, bx, by, bz, nst);
-                note_block_update_dim(dim, bx, by, bz, nst);
-                let front = block_at_dim(dim, px, py, pz);
-                let (qx, qy, qz) = (bx + fx * 2, by + fy * 2, bz + fz * 2);
-                let dest = block_at_dim(dim, qx, qy, qz);
-                let head = 2023 + facing as u32 * 4; // piston_head, normal type
-                if front != 0 && dest == 0 {
-                    place_block_dim(dim, qx, qy, qz, front);
-                    place_block_dim(dim, px, py, pz, head);
-                } else if front == 0 {
-                    set_block_dim(dim, px, py, pz, head);
-                    note_block_update_dim(dim, px, py, pz, head);
-                }
-            } else if !powered && extended {
-                let nst = st + 6;
-                set_block_dim(dim, bx, by, bz, nst);
-                note_block_update_dim(dim, bx, by, bz, nst);
-                if (2023..=2046).contains(&block_at_dim(dim, px, py, pz)) {
-                    set_block_dim(dim, px, py, pz, 0);
-                    note_block_update_dim(dim, px, py, pz, 0);
-                }
-            }
-            continue;
-        }
-    }
-}
 // ---------- fake players (carpet-actor equivalent for parity fixtures) ----------
 struct Actor {
     name: String,
@@ -6989,7 +6909,7 @@ fn w1_live_target_projectile_hit(
     arrow: bool,
 ) {
     let Some(reg) = breg() else { return };
-    let (writes, dispensers) = {
+    let (writes, dispensers, sounds, tnt, note_blocks) = {
         let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
@@ -7002,6 +6922,9 @@ fn w1_live_target_projectile_hit(
             reads: Default::default(),
             writes: Default::default(),
             dispensers: Vec::new(),
+            sounds: Vec::new(),
+            tnt: Vec::new(),
+            note_blocks: Vec::new(),
         };
         {
             let mut adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
@@ -7009,15 +6932,15 @@ fn w1_live_target_projectile_hit(
             adapter.propagate(&[pos]);
         }
         world.state.torches = torches;
-        (world.writes, world.dispensers)
+        (
+            world.writes,
+            world.dispensers,
+            world.sounds,
+            world.tnt,
+            world.note_blocks,
+        )
     };
-    for (RsPos(x, y, z), state) in writes {
-        set_block_if_inner_dim(dim, x, y, z, state, None);
-        note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
-    for RsPos(x, y, z) in dispensers {
-        fire_dispenser_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
+    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
 }
 
 // `arrow_tick` owns the flight; this wrapper diffs the live arrow list for
@@ -18147,6 +18070,13 @@ struct LiveRedstoneWorld<'a> {
     reads: std::cell::RefCell<BTreeMap<RsPos, u32>>,
     writes: BTreeMap<RsPos, u32>,
     dispensers: Vec<RsPos>,
+    /// Queued `Level.playSound` events from powerable open/close flips —
+    /// `(pos, bare sound-event id)` — broadcast after the writes commit.
+    sounds: Vec<(RsPos, String)>,
+    /// `TntBlock` cells primed by a signal this pass.
+    tnt: Vec<RsPos>,
+    /// `NoteBlock.playNote` rising-edge events.
+    note_blocks: Vec<RsPos>,
 }
 
 impl LiveRedstoneWorld<'_> {
@@ -18272,6 +18202,18 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     fn dispense_redstone(&mut self, pos: RsPos) {
         self.dispensers.push(pos);
     }
+
+    fn queue_world_sound(&mut self, pos: RsPos, name: &str) {
+        self.sounds.push((pos, name.to_string()));
+    }
+
+    fn play_note_block(&mut self, pos: RsPos) {
+        self.note_blocks.push(pos);
+    }
+
+    fn ignite_tnt_cell(&mut self, pos: RsPos) {
+        self.tnt.push(pos);
+    }
 }
 
 fn redstone_component(reg: &BReg, state: u32) -> bool {
@@ -18292,8 +18234,13 @@ fn redstone_component(reg: &BReg, state: u32) -> bool {
             | "minecraft:daylight_detector"
             | "minecraft:piston"
             | "minecraft:sticky_piston"
+            | "minecraft:tnt"
+            | "minecraft:note_block"
     ) || is_target_name(reg.name_of(state))
         || reg.in_tag(state, "minecraft:buttons")
+        || reg.in_tag(state, "minecraft:doors")
+        || reg.in_tag(state, "minecraft:trapdoors")
+        || reg.in_tag(state, "minecraft:fence_gates")
 }
 
 fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
@@ -18398,9 +18345,77 @@ fn live_block_changed(dim: DimId, pos @ RsPos(x, y, z): RsPos, old: u32, new: u3
     }
 }
 
+/// The post-commit half of every live redstone pass: stage the world writes,
+/// fire queued dispenser drops, broadcast the powerable open/close sounds,
+/// spawn primed TNT and play the note blocks the pass's rising edges fired.
+/// The parts are extracted while the `live_redstone` lock is still held and
+/// the effects run after it drops.
+#[allow(clippy::too_many_arguments)]
+fn commit_live_redstone_effects(
+    dim: DimId,
+    writes: BTreeMap<RsPos, u32>,
+    dispensers: Vec<RsPos>,
+    sounds: Vec<(RsPos, String)>,
+    tnt: Vec<RsPos>,
+    note_blocks: Vec<RsPos>,
+) {
+    for (RsPos(x, y, z), state) in writes {
+        set_block_if_inner_dim(dim, x, y, z, state, None);
+        note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+    }
+    for RsPos(x, y, z) in dispensers {
+        fire_dispenser_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+    }
+    for (RsPos(x, y, z), name) in sounds {
+        // `Level.playSound(null, pos, event, BLOCKS, 1.0, random*0.1+0.9)` —
+        // `world_rng` stands in for `level.getRandom()`.
+        let pitch = (world_rng::next_f64() * 0.1 + 0.9) as f32;
+        play_world_sound(
+            dim,
+            &name,
+            SOUND_SOURCE_BLOCKS,
+            f64::from(x) + 0.5,
+            f64::from(y) + 0.5,
+            f64::from(z) + 0.5,
+            1.0,
+            pitch,
+        );
+    }
+    for RsPos(x, y, z) in tnt {
+        // `TntBlock.explode`: the cell is already air (the staged write
+        // committed above); spawn `PrimedTnt(level, x+0.5, y, z+0.5, null)`,
+        // play `entity.tnt.primed`, and key the entity to this dimension.
+        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        primed()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Primed {
+                eid,
+                x: f64::from(x) + 0.5,
+                y: f64::from(y),
+                z: f64::from(z) + 0.5,
+                left: server_ticks(TNT_FUSE_GT) as i32,
+            });
+        set_entity_dim(eid, dim);
+        play_world_sound(
+            dim,
+            "entity.tnt.primed",
+            SOUND_SOURCE_BLOCKS,
+            f64::from(x) + 0.5,
+            f64::from(y),
+            f64::from(z) + 0.5,
+            1.0,
+            1.0,
+        );
+    }
+    for RsPos(x, y, z) in note_blocks {
+        note_block_play_effect_dim(dim, (x, y, z));
+    }
+}
+
 fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
     let Some(reg) = breg() else { return };
-    let (writes, dispensers) = {
+    let (writes, dispensers, sounds, tnt, note_blocks) = {
         let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
@@ -18414,6 +18429,9 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
             reads: Default::default(),
             writes: Default::default(),
             dispensers: Vec::new(),
+            sounds: Vec::new(),
+            tnt: Vec::new(),
+            note_blocks: Vec::new(),
         };
         if let Some(block_id) = scheduled {
             // The canonical sim (`rs_run_tick`) owns the observer pulse; the
@@ -18463,15 +18481,15 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
         }
         world.state.torches = torches;
         world.state.netlist = netlist;
-        (world.writes, world.dispensers)
+        (
+            world.writes,
+            world.dispensers,
+            world.sounds,
+            world.tnt,
+            world.note_blocks,
+        )
     };
-    for (RsPos(x, y, z), state) in writes {
-        set_block_if_inner_dim(dim, x, y, z, state, None);
-        note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
-    for RsPos(x, y, z) in dispensers {
-        fire_dispenser_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
+    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
 }
 
 fn live_redstone_tick() {
@@ -18555,17 +18573,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
         // `powered` and plays once; the held item is not consumed by tuning.
         "minecraft:note_block" => {
             if !c.is_spectator() {
-                if let Some((instrument, note, _pitch, played)) = note_block_use_dim(dim, (x, y, z))
-                {
-                    if played {
-                        broadcast_block_event_dim(
-                            &client_snapshot(),
-                            dim,
-                            (x, y, z),
-                            instrument as u8,
-                            note,
-                        );
-                    }
+                if note_block_use_dim(dim, (x, y, z)).is_some_and(|(_, _, _, played)| played) {
+                    // `NoteBlock.playNote`'s `level.blockEvent(pos, this, 0, 0)`:
+                    // the client reads instrument/note/pitch from the blockstate.
+                    broadcast_block_event_dim(&client_snapshot(), dim, (x, y, z), 0, 0);
                 }
             }
             return true;
@@ -18739,9 +18750,6 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
         let updated = reg.with_prop(state, property, value);
         if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
             note_block_update_dim(dim, x, y, z, updated);
-            if dim == DimId::Overworld && reg.name_of(state) == "minecraft:lever" {
-                redstone_update(x, y, z, value == "true");
-            }
         }
     }
     true
@@ -19808,20 +19816,6 @@ fn try_live_block_placement(
 }
 
 // ---------- neighbor-update engine (vanilla-ish: piston QC, tnt ignite, observer, dispenser, gravity) ----------
-fn is_power_source(x: i32, y: i32, z: i32) -> bool {
-    let st = block_at(x, y, z);
-    plate_powered(st)
-        || breg().is_some_and(|reg| {
-            matches!(
-                rs_block_from_state(reg, st),
-                RsBlock::RedstoneBlock
-                    | RsBlock::Lever { powered: true, .. }
-                    | RsBlock::Observer { powered: true, .. }
-                    | RsBlock::Button { powered: true, .. }
-            )
-        })
-}
-
 fn fire_dispenser_dim(dim: DimId, dx: i32, dy: i32, dz: i32, st: u32) {
     let Some(reg) = breg() else { return };
     match rs_block_from_state(reg, st) {
@@ -20455,8 +20449,8 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     // Pistons evaluate through the canonical redstone pass (`rs_update_piston`
     // schedules the block event; `live_block_changed` queues the pass), so the
     // legacy immediate-flip helpers are gone — `redstone_component` lists them.
-    // The remaining per-neighbor checks (copper bulb, TNT) still iterate the
-    // changed cell plus its 6 neighbors.
+    // The remaining per-neighbor check (the copper bulb's POWERED/LIT latch)
+    // still iterates the changed cell plus its 6 neighbors.
     for (dx, dy, dz) in [
         (0, 0, 0),
         (1, 0, 0),
@@ -20491,37 +20485,6 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
                     }
                 }
             }
-        }
-        // tnt ignite: tnt next to a power source (direct adjacency — vanilla TNT has no QC).
-        // The `Primed` entity record is not dimension-keyed yet, so ignition
-        // stays on the Overworld path until it is.
-        if dim == DimId::Overworld
-            && (2094..=2095).contains(&st)
-            && [
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ]
-            .iter()
-            .any(|(ddx, ddy, ddz)| is_power_source(bx + ddx, by + ddy, bz + ddz))
-        {
-            set_block(bx, by, bz, 0);
-            note_block_update(bx, by, bz, 0);
-            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            primed()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Primed {
-                    eid,
-                    x: bx as f64 + 0.5,
-                    y: by as f64,
-                    z: bz as f64 + 0.5,
-                    left: server_ticks(TNT_FUSE_GT) as i32,
-                });
-            // interest_tick delivers the arrow spawn to trackers
         }
     }
 }
@@ -36162,6 +36125,9 @@ mod p8a_parity_tests {
                 reads: std::cell::RefCell::new(BTreeMap::new()),
                 writes: BTreeMap::new(),
                 dispensers: Vec::new(),
+                sounds: Vec::new(),
+                tnt: Vec::new(),
+                note_blocks: Vec::new(),
             };
             world.analog_signal(RsPos(x, y, z))
         };
@@ -36176,6 +36142,9 @@ mod p8a_parity_tests {
                 reads: std::cell::RefCell::new(BTreeMap::new()),
                 writes: BTreeMap::new(),
                 dispensers: Vec::new(),
+                sounds: Vec::new(),
+                tnt: Vec::new(),
+                note_blocks: Vec::new(),
             };
             world.analog_signal(RsPos(x, y, z))
         };
@@ -36402,6 +36371,9 @@ mod w3_live_wire_tests {
             reads: std::cell::RefCell::new(BTreeMap::new()),
             writes: BTreeMap::new(),
             dispensers: Vec::new(),
+            sounds: Vec::new(),
+            tnt: Vec::new(),
+            note_blocks: Vec::new(),
         }
     }
 
@@ -38015,6 +37987,9 @@ mod surv1b_main_tests {
                 reads: std::cell::RefCell::new(BTreeMap::new()),
                 writes: BTreeMap::new(),
                 dispensers: Vec::new(),
+                sounds: Vec::new(),
+                tnt: Vec::new(),
+                note_blocks: Vec::new(),
             };
             world.daylight_env(RsPos(0, 64, 0))
         };
@@ -38027,6 +38002,9 @@ mod surv1b_main_tests {
                 reads: std::cell::RefCell::new(BTreeMap::new()),
                 writes: BTreeMap::new(),
                 dispensers: Vec::new(),
+                sounds: Vec::new(),
+                tnt: Vec::new(),
+                note_blocks: Vec::new(),
             };
             world.daylight_env(RsPos(0, 64, 0))
         };

@@ -5837,7 +5837,7 @@ const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 /// `format` stays 1; `extractor_version` moves to 2 so an artifact written before the
 /// column existed cannot pass as one whose every block carries default friction.
 const BEHAVIOUR_FACTS_FORMAT: u64 = 1;
-const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 2;
+const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 3;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
 const BEHAVIOUR_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
@@ -5871,6 +5871,12 @@ pub(crate) struct BlockBehaviourFact {
     /// horizontal delta by. `None` only when the row predates the column, which
     /// [`BlockBehaviourFacts::friction_of`] answers with the builder default.
     pub(crate) friction: Option<f32>,
+    /// The `BlockSetType`/`WoodType` sound `DoorBlock`/`TrapDoorBlock`/
+    /// `FenceGateBlock.neighborChanged` plays when `OPEN` flips on — bare
+    /// sound-event id, `None` for every other block.
+    pub(crate) open_sound: Option<&'static str>,
+    /// The matching `OPEN -> false` sound.
+    pub(crate) close_sound: Option<&'static str>,
 }
 
 /// The per-item behaviour facts a consumer needs.
@@ -5975,6 +5981,8 @@ impl BlockBehaviourFacts {
                 block_entity_type: behaviour_text(row, "blockEntityType").map(leak_str),
                 container_slots: slots as u16,
                 friction,
+                open_sound: behaviour_text(row, "openSound").map(leak_str),
+                close_sound: behaviour_text(row, "closeSound").map(leak_str),
             };
             if blocks.insert(leak_str(name), fact).is_some() {
                 return Err("artifact repeats a block name".to_string());
@@ -6117,14 +6125,17 @@ mod block_behaviour_facts_tests {
     /// carries `friction`, so the same document pins both the column and the answer for a
     /// row written before it existed.
     fn fixture() -> String {
-        r#"{"format":1,"extractor_version":2,
+        r#"{"format":1,"extractor_version":3,
             "generated_by":"tools/block_behaviour_facts.py","minecraft":"1.21.1",
             "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
             "blocks":[
               {"name":"stone","pushReaction":"normal","instrument":"basedrum",
                "blockEntityType":null,"containerSlots":0,"friction":0.98},
               {"name":"chest","pushReaction":"normal","instrument":"bass",
-               "blockEntityType":"minecraft:chest","containerSlots":27}],
+               "blockEntityType":"minecraft:chest","containerSlots":27},
+              {"name":"oak_door","pushReaction":"normal","instrument":"bass",
+               "blockEntityType":null,"containerSlots":0,
+               "openSound":"block.wooden_door.open","closeSound":"block.wooden_door.close"}],
             "items":[
               {"name":"apple","nutrition":4,"saturation":2.4,"composterChance":0.65,
                "burnTicks":0},
@@ -6142,6 +6153,10 @@ mod block_behaviour_facts_tests {
         assert_eq!(chest.instrument, "bass");
         assert_eq!(facts.block("minecraft:chest").map(|f| f.container_slots), Some(27));
         assert!(facts.block("create:chest").is_none(), "modded ids have no vanilla fact");
+        let door = facts.block("oak_door").expect("oak_door row");
+        assert_eq!(door.open_sound, Some("block.wooden_door.open"));
+        assert_eq!(door.close_sound, Some("block.wooden_door.close"));
+        assert!(facts.block("chest").and_then(|f| f.open_sound).is_none());
         let coal = facts.item("coal").expect("coal row");
         assert_eq!(coal.burn_ticks, 1600);
         assert_eq!(facts.item("apple").map(|f| f.nutrition), Some(4));

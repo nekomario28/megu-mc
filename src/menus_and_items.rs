@@ -13647,6 +13647,9 @@ fn live_crafter_powered(reg: &'static BReg, (dim, x, y, z): DimBlockPos, now: i6
         reads: Default::default(),
         writes: Default::default(),
         dispensers: Vec::new(),
+        sounds: Vec::new(),
+        tnt: Vec::new(),
+        note_blocks: Vec::new(),
     };
     let mut torches = BTreeMap::new();
     let adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);

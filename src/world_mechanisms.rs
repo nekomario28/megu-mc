@@ -14103,6 +14103,49 @@ pub(crate) fn note_block_power_dim(
     Some((next_powered, played))
 }
 
+/// `NoteBlock.playNote`'s world effect at `pos`: refresh the instrument from
+/// the block below, apply the vanilla `above is air || custom_head` gate,
+/// fire the `level.blockEvent(pos, this, 0, 0)` packet the client turns into
+/// the note sound, and refresh every allay inside the 48-block hearing
+/// radius. Both trigger paths — the redstone pass's rising edge and the
+/// wind-charge burst — run through this one effect so the audible half
+/// stays identical.
+///
+/// Returns `true` when a note actually played.
+pub(crate) fn note_block_play_effect_dim(dim: DimId, pos: BlockPos) -> bool {
+    let Some(reg) = breg() else { return false };
+    if reg.name_of(block_at_dim(dim, pos.0, pos.1, pos.2)) != "minecraft:note_block" {
+        return false;
+    }
+    let Some(instrument) = note_block_refresh_instrument_dim(dim, pos) else {
+        return false;
+    };
+    let above_is_air = reg.is_air(block_at_dim(dim, pos.0, pos.1 + 1, pos.2));
+    if !note_block_trigger(instrument, above_is_air) {
+        return false;
+    }
+    // `NoteBlock.playNote` fires `level.blockEvent(pos, this, 0, 0)` — the
+    // client derives instrument, note and pitch (`2^((note-12)/12)`) from the
+    // synced blockstate, including the custom-head `note_block_sound`
+    // override; the server never sends a sound packet for a note block.
+    broadcast_block_event_dim(&client_snapshot(), dim, pos, 0, 0);
+    let tick = TICK.load(Ordering::Relaxed);
+    for mob in lk(mobs()).iter() {
+        if Some(mob.etype) != name_to_etype("allay") {
+            continue;
+        }
+        let (mx, my, mz, ..) = *lk(&mob.pos);
+        let near = (mx - f64::from(pos.0)).powi(2)
+            + (my - f64::from(pos.1)).powi(2)
+            + (mz - f64::from(pos.2)).powi(2)
+            <= 48.0_f64.powi(2);
+        if mob.dim == dim && near {
+            live_allay_note(mob.eid, pos, tick);
+        }
+    }
+    true
+}
+
 /// Vanilla cauldron contents (1.21.1 `dgt`/`dkh`/`dkg`): plain cauldron, and
 /// the layered water / powder-snow cauldrons at level 1..=3, plus full lava.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

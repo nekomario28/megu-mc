@@ -74,6 +74,7 @@ public class BlockBehaviourFactsOracle {
         Class<?> containerClass = Class.forName("bqk");
         Class<?> posClass = Class.forName("jd");
         Class<?> registryClass = Class.forName("jz");
+        Method registryKey = registryClass.getMethod("b", Object.class);
         Class<?> builtin = Class.forName("lt");
         Class<?> itemClass = Class.forName("cul");
 
@@ -110,9 +111,71 @@ public class BlockBehaviourFactsOracle {
         // the accessor is resolved against the block objects and answered per block.
         FRICTION_ACCESSOR = frictionAccessor(blockClass, blocksByName);
 
+        // ---- powerable open/close sounds ----
+        // `DoorBlock.neighborChanged`/`TrapDoorBlock`/`FenceGateBlock` play their family's
+        // `BlockSetType`/`WoodType` sound on an OPEN flip. The sound names live on the jar's
+        // type objects; the accessors are discovered by the event name a reference instance
+        // answers, never by obfuscated member name.
+        Class<?> soundEventClass = Class.forName("avo");
+        Class<?> doorClass = Class.forName("die");
+        Class<?> trapdoorClass = Class.forName("dom");
+        Class<?> gateClass = Class.forName("dix");
+        Class<?> blockSetType = Class.forName("dtr");
+        Class<?> woodType = Class.forName("dup");
+        Object tntPrimed = Class.forName("avp").getField("zy").get(null);
+        Field doorTypeField = uniqueField(doorClass, blockSetType);
+        Field trapdoorTypeField = uniqueField(trapdoorClass, blockSetType);
+        Field gateTypeField = uniqueField(gateClass, woodType);
+        Object soundRegistry = null;
+        for (Field field : builtin.getDeclaredFields()) {
+            if (!registryClass.isAssignableFrom(field.getType()))
+                continue;
+            field.setAccessible(true);
+            Object registry = field.get(null);
+            Object key = registryKey.invoke(registry, tntPrimed);
+            if ("minecraft:entity.tnt.primed".equals(String.valueOf(key))) {
+                soundRegistry = registry;
+                break;
+            }
+        }
+        require(soundRegistry != null, "SOUND_EVENT registry");
+        SOUND_REGISTRY = soundRegistry;
+        SOUND_KEY = registryKey;
+        Object oakSetType = doorTypeField.get(blocksByName.get("oak_door"));
+        Object oakWoodType = gateTypeField.get(blocksByName.get("oak_fence_gate"));
+        Method doorOpen = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_door.open");
+        Method doorClose = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_door.close");
+        Method trapdoorOpen = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_trapdoor.open");
+        Method trapdoorClose = soundAccessor(blockSetType, soundEventClass, oakSetType,
+                "block.wooden_trapdoor.close");
+        Method gateOpen = soundAccessor(woodType, soundEventClass, oakWoodType,
+                "block.fence_gate.open");
+        Method gateClose = soundAccessor(woodType, soundEventClass, oakWoodType,
+                "block.fence_gate.close");
+        Map<String, String[]> powerableSounds = new HashMap<>();
+        for (Map.Entry<String, Object> entry : blocksByName.entrySet()) {
+            String name = entry.getKey();
+            Object block = entry.getValue();
+            if (doorClass.isInstance(block)) {
+                Object type = doorTypeField.get(block);
+                powerableSounds.put(name, new String[]{
+                        soundName(doorOpen.invoke(type)), soundName(doorClose.invoke(type))});
+            } else if (trapdoorClass.isInstance(block)) {
+                Object type = trapdoorTypeField.get(block);
+                powerableSounds.put(name, new String[]{
+                        soundName(trapdoorOpen.invoke(type)), soundName(trapdoorClose.invoke(type))});
+            } else if (gateClass.isInstance(block)) {
+                Object type = gateTypeField.get(block);
+                powerableSounds.put(name, new String[]{
+                        soundName(gateOpen.invoke(type)), soundName(gateClose.invoke(type))});
+            }
+        }
+
         // ---- block entity types: valid-block sets, their registry ids, container size ----
         Object betRegistry = builtin.getField("j").get(null);
-        Method registryKey = registryClass.getMethod("b", Object.class);
         Method create = betClass.getMethod("a", posClass, stateClass);
         Object zero = posClass.getConstructor(int.class, int.class, int.class)
                 .newInstance(0, 0, 0);
@@ -304,6 +367,30 @@ public class BlockBehaviourFactsOracle {
         require(itemFacts.get("oak_planks")[3] == null, "tag members stay out of the singles map");
         require(itemFacts.get("white_wool")[3] == null, "wool is a tag member");
         require(itemFacts.get("crimson_planks")[3] == null, "crimson_planks is never fuel");
+        // Powerable open/close sounds: the family counts pin the `instanceof` split and the
+        // wood/iron/nether/copper anchors pin the per-family accessor resolution.
+        long doors = powerableSounds.keySet().stream().filter(n -> n.endsWith("_door")).count();
+        long trapdoors = powerableSounds.keySet().stream().filter(n -> n.endsWith("_trapdoor")).count();
+        long gates = powerableSounds.keySet().stream().filter(n -> n.endsWith("_fence_gate")).count();
+        require(doors == 20, "door count " + doors);
+        require(trapdoors == 20, "trapdoor count " + trapdoors);
+        require(gates == 11, "fence gate count " + gates);
+        require("block.wooden_door.open".equals(powerableSounds.get("oak_door")[0]), "oak_door open");
+        require("block.wooden_door.close".equals(powerableSounds.get("oak_door")[1]), "oak_door close");
+        require("block.iron_door.open".equals(powerableSounds.get("iron_door")[0]), "iron_door open");
+        require("block.iron_door.close".equals(powerableSounds.get("iron_door")[1]), "iron_door close");
+        require("block.copper_door.open".equals(powerableSounds.get("copper_door")[0]), "copper_door open");
+        require("block.wooden_trapdoor.open".equals(powerableSounds.get("oak_trapdoor")[0]),
+                "oak_trapdoor open");
+        require("block.iron_trapdoor.close".equals(powerableSounds.get("iron_trapdoor")[1]),
+                "iron_trapdoor close");
+        require("block.fence_gate.open".equals(powerableSounds.get("oak_fence_gate")[0]),
+                "oak_fence_gate open");
+        require("block.fence_gate.close".equals(powerableSounds.get("oak_fence_gate")[1]),
+                "oak_fence_gate close");
+        require("block.cherry_wood_fence_gate.open".equals(powerableSounds.get("cherry_fence_gate")[0]),
+                "cherry_fence_gate open " + powerableSounds.get("cherry_fence_gate")[0]);
+        require(!powerableSounds.containsKey("stone"), "stone has no powerable sound");
 
         List<String> rows = new ArrayList<>();
         for (Map.Entry<String, Object> entry : states.entrySet()) {
@@ -311,7 +398,9 @@ public class BlockBehaviourFactsOracle {
             rows.add("B\t" + name + "\t" + push(states, name) + "\t" + instrument(states, name)
                     + "\t" + blockEntityType.getOrDefault(name, "-")
                     + "\t" + containerSlots.getOrDefault(name, 0)
-                    + "\t" + friction(blocksByName, name));
+                    + "\t" + friction(blocksByName, name)
+                    + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[0])
+                    + "\t" + dash(powerableSounds.get(name) == null ? null : powerableSounds.get(name)[1]));
         }
         for (int id = 0; id < ITEM_COUNT; id++) {
             Object[] f = itemFacts.get(items[id]);
@@ -384,6 +473,56 @@ public class BlockBehaviourFactsOracle {
     static Field PUSH_FIELD;
     static Field INSTRUMENT_FIELD;
     static Method FRICTION_ACCESSOR;
+    static Object SOUND_REGISTRY;
+    static Method SOUND_KEY;
+
+    /** The single declared field of {@code owner} assignable to {@code type}. */
+    static Field uniqueField(Class<?> owner, Class<?> type) {
+        Field found = null;
+        for (Class<?> current = owner; current != null && current != Object.class;
+                current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                if (!field.getType().equals(type))
+                    continue;
+                require(found == null, "ambiguous " + owner.getName() + "." + type.getName()
+                        + " field");
+                field.setAccessible(true);
+                found = field;
+            }
+        }
+        require(found != null, owner.getName() + " has no " + type.getName() + " field");
+        return found;
+    }
+
+    /** The bare id (no namespace) of a `SoundEvent` instance, via the live registry. */
+    static String soundName(Object event) throws Exception {
+        Object key = SOUND_KEY.invoke(SOUND_REGISTRY, event);
+        require(key != null, "unregistered sound event");
+        String name = key.toString();
+        require(name.startsWith("minecraft:"), "sound id " + name);
+        return name.substring("minecraft:".length());
+    }
+
+    /**
+     * The zero-arity {@code SoundEvent} method on {@code owner} that answers
+     * {@code expected} on {@code reference} — the `doorOpen`/`trapdoorOpen`/
+     * `fenceGateOpen`-style accessor resolved by what it plays, not by name.
+     * An ambiguous or missing answer fails the run.
+     */
+    static Method soundAccessor(Class<?> owner, Class<?> soundEventClass, Object reference,
+            String expected) throws Exception {
+        Method found = null;
+        for (Method method : owner.getMethods()) {
+            if (method.getParameterCount() != 0 || method.getReturnType() != soundEventClass)
+                continue;
+            if (!expected.equals(soundName(method.invoke(reference))))
+                continue;
+            require(found == null, "ambiguous accessor for " + expected);
+            found = method;
+        }
+        require(found != null, "no SoundEvent accessor answering " + expected);
+        return found;
+    }
 
     static String dash(Object value) {
         return value == null ? "-" : value.toString();

@@ -353,6 +353,79 @@ impl RsMountFace {
     }
 }
 
+/// `DoorBlock.HALF` (`DoubleBlockHalf`) — `lower`/`upper`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsDoorHalf {
+    Lower,
+    Upper,
+}
+
+impl RsDoorHalf {
+    fn from_property(value: &str) -> Option<Self> {
+        Some(match value {
+            "lower" => Self::Lower,
+            "upper" => Self::Upper,
+            _ => return None,
+        })
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::Lower => "lower",
+            Self::Upper => "upper",
+        }
+    }
+}
+
+/// `DoorBlock.HINGE` — `left`/`right`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsDoorHinge {
+    Left,
+    Right,
+}
+
+impl RsDoorHinge {
+    fn from_property(value: &str) -> Option<Self> {
+        Some(match value {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => return None,
+        })
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// `TrapDoorBlock.HALF` — `top`/`bottom`; a different value set from the
+/// door's `lower`/`upper`, so a separate enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsTrapdoorHalf {
+    Top,
+    Bottom,
+}
+
+impl RsTrapdoorHalf {
+    fn from_property(value: &str) -> Option<Self> {
+        Some(match value {
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            _ => return None,
+        })
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum RsBlock {
     #[default]
@@ -451,6 +524,50 @@ enum RsBlock {
         powered: bool,
         facing: RsDir,
         waterlogged: bool,
+    },
+    /// `DoorBlock` (`#minecraft:doors`, wood and iron alike): `POWERED` is the
+    /// latch `neighborChanged` writes; `OPEN` follows it. The signal the latch
+    /// reads covers the paired half, so `block_id` pins the material and
+    /// `half`/`hinge`/`facing` carry the rest of the registry shape.
+    Door {
+        block_id: u32,
+        facing: RsDir,
+        half: RsDoorHalf,
+        hinge: RsDoorHinge,
+        open: bool,
+        powered: bool,
+    },
+    /// `TrapDoorBlock` (`#minecraft:trapdoors`): the same `POWERED`/`OPEN`
+    /// latch shape on one cell; `WATERLOGGED` survives the round-trip.
+    TrapDoor {
+        block_id: u32,
+        facing: RsDir,
+        half: RsTrapdoorHalf,
+        open: bool,
+        powered: bool,
+        waterlogged: bool,
+    },
+    /// `FenceGateBlock` (`#minecraft:fence_gates`): the same latch shape;
+    /// `IN_WALL` is placement state the update never touches.
+    FenceGate {
+        block_id: u32,
+        facing: RsDir,
+        in_wall: bool,
+        open: bool,
+        powered: bool,
+    },
+    /// `NoteBlock`: `POWERED` is the rising-edge latch `neighborChanged`
+    /// flips; the instrument and note are registry properties the host reads
+    /// when it plays.
+    NoteBlock {
+        instrument: NoteBlockInstrument,
+        note: u8,
+        powered: bool,
+    },
+    /// `TntBlock`: no latch — any neighbor signal primes the entity and
+    /// removes the block. `UNSTABLE` survives the round-trip.
+    Tnt {
+        unstable: bool,
     },
 }
 
@@ -1736,6 +1853,11 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
         | RsBlock::Lever { .. }
         | RsBlock::Repeater(_)
         | RsBlock::TripwireHook { .. }
+        // Every `minecraft:doors` member — wood, iron, copper and the
+        // waxed/oxidised variants — reports `pushReaction: destroy` in
+        // `assets/block_behaviour_facts_1211.json`, so the modeled door breaks
+        // like the registry state it stands for instead of moving.
+        | RsBlock::Door { .. }
         // Every pressure plate is `PushReaction.DESTROY` in
         // `assets/block_behaviour_facts_1211.json` (`stone`, `wooden`,
         // `light|heavy_weighted` alike), so the modeled source breaks like the
@@ -2063,6 +2185,23 @@ trait RedstoneUpdates: RedstoneWorld {
     /// re-scheduling until the host's next update pass clears the mark.
     fn consume_piston_event(&mut self, _pos: RsPos) {}
 
+    /// `DoorBlock`/`TrapDoorBlock`/`FenceGateBlock.neighborChanged` emit
+    /// `Level.playSound` (and the `block_open`/`block_close` game event)
+    /// exactly when `OPEN` flips; `opened` is the new flag. Hosts without a
+    /// sound surface keep the no-op.
+    fn powerable_sound(&mut self, _pos: RsPos, _opened: bool) {}
+
+    /// `NoteBlock.neighborChanged`'s rising edge fires `playNote` — the host
+    /// owns the block event, the `above is air || custom_head` gate and the
+    /// instrument sound.
+    fn play_note_block(&mut self, _pos: RsPos) {}
+
+    /// `TntBlock.neighborChanged`: a signal at the cell removes the block
+    /// and primes the entity (`TntBlock.explode` + `removeBlock`). The host
+    /// owns the cell clear and the spawn; hosts that cannot spawn keep the
+    /// no-op.
+    fn ignite_tnt(&mut self, _pos: RsPos) {}
+
     /// `Level.updateNeighbourForOutputSignal`: an analog-output source at `pos`
     /// changed (container contents, cauldron fill, copper bulb toggle, ...).
     /// Vanilla wakes the comparator on each horizontal neighbor, and — when
@@ -2132,6 +2271,12 @@ struct RedstoneSimGrid {
     tripwire_cells: BTreeMap<RsPos, RsTripwireWireResult>,
     vibrations: BTreeMap<RsPos, RsSculkVibration>,
     moving_pistons: BTreeMap<RsPos, RsMovingPiston>,
+    /// The `playSound` effects the powerable families emitted — `(pos, opened)`.
+    powerable_sounds: Vec<(RsPos, bool)>,
+    /// `playNote` rising-edge events.
+    note_block_events: Vec<RsPos>,
+    /// Cells a `TntBlock` signal primed.
+    ignited_tnt: Vec<RsPos>,
 }
 
 /// The world/update traits the redstone fixtures drive the engine through.
@@ -2249,6 +2394,18 @@ mod redstone_sim_test_support {
             std::mem::take(&mut self.dispense_events)
         }
 
+        pub(super) fn take_powerable_sounds(&mut self) -> Vec<(RsPos, bool)> {
+            std::mem::take(&mut self.powerable_sounds)
+        }
+
+        pub(super) fn take_note_block_events(&mut self) -> Vec<RsPos> {
+            std::mem::take(&mut self.note_block_events)
+        }
+
+        pub(super) fn take_ignited_tnt(&mut self) -> Vec<RsPos> {
+            std::mem::take(&mut self.ignited_tnt)
+        }
+
         fn settle(&mut self) {
             let positions: Vec<_> = self.blocks.keys().copied().collect();
             // With no dust stored the relaxation pass cannot change anything.
@@ -2298,6 +2455,20 @@ mod redstone_sim_test_support {
 
         fn consume_piston_event(&mut self, pos: RsPos) {
             self.consumed_piston_events.insert(pos);
+        }
+
+        fn powerable_sound(&mut self, pos: RsPos, opened: bool) {
+            self.powerable_sounds.push((pos, opened));
+        }
+
+        fn play_note_block(&mut self, pos: RsPos) {
+            self.note_block_events.push(pos);
+        }
+
+        fn ignite_tnt(&mut self, pos: RsPos) {
+            self.write_block(pos, RsBlock::Air);
+            rs_notify_block_update(self, pos);
+            self.ignited_tnt.push(pos);
         }
 
         fn apply_piston_plan(
@@ -2571,6 +2742,123 @@ fn rs_update_device(world: &mut impl RedstoneUpdates, pos: RsPos, block: RsBlock
             None => block,
         },
         RsBlock::Piston { .. } => rs_update_piston(world, pos, block),
+        // `DoorBlock.neighborChanged`: the flag is `hasNeighborSignal` at the
+        // own cell OR at the paired half — power wired to either half opens
+        // the whole door. `POWERED` is the latch; `OPEN` follows it, and the
+        // flip plays the door's open/close sound (and game event).
+        RsBlock::Door {
+            block_id,
+            facing,
+            half,
+            hinge,
+            open,
+            powered,
+        } => {
+            let other = match half {
+                RsDoorHalf::Lower => pos.above(),
+                RsDoorHalf::Upper => pos.relative(RsDir::Down),
+            };
+            let flag = rs_neighbor_signal(world, pos, true) != 0
+                || rs_neighbor_signal(world, other, true) != 0;
+            if flag == powered {
+                block
+            } else {
+                if open != flag {
+                    world.powerable_sound(pos, flag);
+                }
+                RsBlock::Door {
+                    block_id,
+                    facing,
+                    half,
+                    hinge,
+                    open: flag,
+                    powered: flag,
+                }
+            }
+        }
+        // `TrapDoorBlock.neighborChanged`: the same `POWERED`/`OPEN` latch
+        // shape on a single cell.
+        RsBlock::TrapDoor {
+            block_id,
+            facing,
+            half,
+            open,
+            powered,
+            waterlogged,
+        } => {
+            let flag = rs_neighbor_signal(world, pos, true) != 0;
+            if flag == powered {
+                block
+            } else {
+                if open != flag {
+                    world.powerable_sound(pos, flag);
+                }
+                RsBlock::TrapDoor {
+                    block_id,
+                    facing,
+                    half,
+                    open: flag,
+                    powered: flag,
+                    waterlogged,
+                }
+            }
+        }
+        // `FenceGateBlock.neighborChanged`: `POWERED` and `OPEN` are written
+        // together under the powered latch.
+        RsBlock::FenceGate {
+            block_id,
+            facing,
+            in_wall,
+            open,
+            powered,
+        } => {
+            let flag = rs_neighbor_signal(world, pos, true) != 0;
+            if flag == powered {
+                block
+            } else {
+                if open != flag {
+                    world.powerable_sound(pos, flag);
+                }
+                RsBlock::FenceGate {
+                    block_id,
+                    facing,
+                    in_wall,
+                    open: flag,
+                    powered: flag,
+                }
+            }
+        }
+        // `NoteBlock.neighborChanged`: `POWERED` is the rising-edge latch;
+        // the rising edge fires `playNote` — the host resolves the gate and
+        // the sound.
+        RsBlock::NoteBlock {
+            instrument,
+            note,
+            powered,
+        } => {
+            let flag = rs_neighbor_signal(world, pos, true) != 0;
+            if flag == powered {
+                block
+            } else {
+                if flag {
+                    world.play_note_block(pos);
+                }
+                RsBlock::NoteBlock {
+                    instrument,
+                    note,
+                    powered: flag,
+                }
+            }
+        }
+        // `TntBlock.neighborChanged`: a signal at the cell primes the entity
+        // and removes the block; the clear and the spawn are host effects.
+        // TNT carries no `powered` property — no latch.
+        RsBlock::Tnt { .. } => {
+            if rs_neighbor_signal(world, pos, true) != 0 {
+                world.ignite_tnt(pos);
+            }
+            block
+        }
         _ => block,
     };
     if updated != block {
@@ -2831,6 +3119,8 @@ mod redstone_tests {
             let row = entry.as_arr().unwrap();
             let name = row[0].str();
             let name = name.strip_prefix("minecraft:").unwrap_or(name);
+            let start = row[1].num() as u32;
+            let len = row[2].num() as u32;
             let modeled = matches!(
                 name,
                 "air"
@@ -2854,17 +3144,20 @@ mod redstone_tests {
                     | "sculk_sensor"
                     | "calibrated_sculk_sensor"
                     | "lightning_rod"
+                    | "tnt"
+                    | "note_block"
             ) || name.ends_with("_button")
                 || name.ends_with("pressure_plate")
-                || name.ends_with("detector_rail");
+                || name.ends_with("detector_rail")
+                || reg.in_tag(start, "minecraft:doors")
+                || reg.in_tag(start, "minecraft:trapdoors")
+                || reg.in_tag(start, "minecraft:fence_gates");
             // Signal-source views whose material (plates) or `SHAPE` (rails) is
             // not part of the modelled signal: `rs_block_from_state` answers
             // them, `state_from_rs_block` refuses to guess the missing
             // property, and the host writes their state directly.
             let read_only =
                 name.ends_with("pressure_plate") || name.ends_with("detector_rail");
-            let start = row[1].num() as u32;
-            let len = row[2].num() as u32;
             if name == "redstone_wire" {
                 assert_eq!(len, 16 * 3u32.pow(4), "wire power and connection states");
             }
@@ -3681,6 +3974,238 @@ mod redstone_tests {
         assert_eq!(grid.redstone_block(ORIGIN), RsBlock::Lamp { lit: true });
     }
 
+    /// `DoorBlock.neighborChanged`: `POWERED` is the latch — the flag the
+    /// engine reads is `hasNeighborSignal` at either half. Weak power carried
+    /// through a conductor opens the door even though nothing touches it
+    /// directly, and both halves flip from the one signal.
+    #[test]
+    fn door_both_halves_open_on_weak_conductor_power_and_close_on_fall() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let lower = RsPos(4, 0, 0);
+        let upper = RsPos(4, 1, 0);
+        let conductor = RsPos(4, 0, -1);
+        let source = RsPos(4, 0, -2);
+        let door = |half, open, powered| RsBlock::Door {
+            block_id: 0,
+            facing: RsDir::North,
+            half,
+            hinge: RsDoorHinge::Left,
+            open,
+            powered,
+        };
+        grid.set_block(lower, door(RsDoorHalf::Lower, false, false));
+        grid.set_block(upper, door(RsDoorHalf::Upper, false, false));
+        grid.set_block(conductor, RsBlock::Solid);
+        assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, false, false));
+
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 0,
+                strong: 15,
+            },
+        );
+        assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, true, true));
+        assert_eq!(grid.redstone_block(upper), door(RsDoorHalf::Upper, true, true));
+        let mut sounds = grid.take_powerable_sounds();
+        sounds.sort();
+        assert_eq!(sounds, [(lower, true), (upper, true)]);
+
+        // A second settle with the signal held replays no sound and rewrites
+        // no state — `POWERED` is the latch, not the open flag.
+        grid.set_block(RsPos(9, 0, 9), RsBlock::Solid);
+        assert!(grid.take_powerable_sounds().is_empty());
+        assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, true, true));
+
+        grid.set_block(source, RsBlock::Air);
+        assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, false, false));
+        assert_eq!(grid.redstone_block(upper), door(RsDoorHalf::Upper, false, false));
+        let mut sounds = grid.take_powerable_sounds();
+        sounds.sort();
+        assert_eq!(sounds, [(lower, false), (upper, false)]);
+    }
+
+    /// Power applied only next to the UPPER half still opens the whole door —
+    /// vanilla reads the signal at both half positions.
+    #[test]
+    fn door_reads_signal_at_the_paired_half() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let lower = RsPos(4, 0, 0);
+        let upper = RsPos(4, 1, 0);
+        let door = |half, open, powered| RsBlock::Door {
+            block_id: 0,
+            facing: RsDir::East,
+            half,
+            hinge: RsDoorHinge::Right,
+            open,
+            powered,
+        };
+        grid.set_block(lower, door(RsDoorHalf::Lower, false, false));
+        grid.set_block(upper, door(RsDoorHalf::Upper, false, false));
+        grid.set_block(
+            upper.relative(RsDir::North),
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, true, true));
+        assert_eq!(grid.redstone_block(upper), door(RsDoorHalf::Upper, true, true));
+    }
+
+    /// `TrapDoorBlock`/`FenceGateBlock.neighborChanged`: the same latch shape
+    /// on one cell — `POWERED` and `OPEN` track the neighbor signal.
+    #[test]
+    fn trapdoor_and_fence_gate_follow_the_powered_latch() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let trapdoor = RsPos(0, 0, 0);
+        let gate = RsPos(2, 0, 0);
+        let source = RsPos(0, 0, 1);
+        let trapdoor_block = |open, powered| RsBlock::TrapDoor {
+            block_id: 0,
+            facing: RsDir::North,
+            half: RsTrapdoorHalf::Bottom,
+            open,
+            powered,
+            waterlogged: false,
+        };
+        let gate_block = |open, powered| RsBlock::FenceGate {
+            block_id: 0,
+            facing: RsDir::South,
+            in_wall: false,
+            open,
+            powered,
+        };
+        grid.set_block(trapdoor, trapdoor_block(false, false));
+        grid.set_block(gate, gate_block(false, false));
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.redstone_block(trapdoor), trapdoor_block(true, true));
+        assert_eq!(
+            grid.take_powerable_sounds(),
+            [(trapdoor, true)],
+            "the gate is not adjacent to the source"
+        );
+        assert_eq!(grid.redstone_block(gate), gate_block(false, false));
+
+        grid.set_block(source, RsBlock::Air);
+        grid.set_block(
+            gate.relative(RsDir::Up),
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.redstone_block(trapdoor), trapdoor_block(false, false));
+        assert_eq!(grid.redstone_block(gate), gate_block(true, true));
+        let mut sounds = grid.take_powerable_sounds();
+        sounds.sort();
+        assert_eq!(sounds, [(trapdoor, false), (gate, true)]);
+    }
+
+    /// `NoteBlock.neighborChanged`: `POWERED` is the rising-edge latch — the
+    /// host's `playNote` fires once per edge, not per evaluation.
+    #[test]
+    fn note_block_fires_play_only_on_the_rising_edge() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let note = RsPos(0, 0, 0);
+        let source = RsPos(0, 0, 1);
+        let note_block = |powered| RsBlock::NoteBlock {
+            instrument: NoteBlockInstrument::Harp,
+            note: 5,
+            powered,
+        };
+        grid.set_block(note, note_block(false));
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.redstone_block(note), note_block(true));
+        assert_eq!(grid.take_note_block_events(), [note]);
+
+        // A held signal produces no further events, however often the cell is
+        // re-evaluated.
+        grid.set_block(RsPos(9, 0, 9), RsBlock::Solid);
+        assert!(grid.take_note_block_events().is_empty());
+
+        grid.set_block(source, RsBlock::Air);
+        assert_eq!(grid.redstone_block(note), note_block(false));
+        assert!(grid.take_note_block_events().is_empty());
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.take_note_block_events(), [note]);
+    }
+
+    /// `TntBlock.neighborChanged`: a signal at the cell primes the entity and
+    /// removes the block — carried (weak) power counts the same as a direct
+    /// adjacent source, in the same pass.
+    #[test]
+    fn tnt_primes_on_carried_power_and_clears_its_cell() {
+        // Touches process-global server state; serialized on the world guard.
+
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let tnt = RsPos(0, 0, 0);
+        let wire = RsPos(0, 0, -1);
+        let source = RsPos(0, 0, -2);
+        grid.set_block(
+            tnt,
+            RsBlock::Tnt { unstable: false },
+        );
+        grid.set_block(
+            wire,
+            RsBlock::Wire(RedStoneWireBlock {
+                power: 0,
+                connections: [
+                    RsWireConnection::None,
+                    RsWireConnection::None,
+                    RsWireConnection::Side,
+                    RsWireConnection::Side,
+                ],
+            }),
+        );
+        assert_eq!(grid.take_ignited_tnt(), []);
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.take_ignited_tnt(), [tnt]);
+        assert_eq!(grid.redstone_block(tnt), RsBlock::Air);
+    }
+
     #[test]
     fn hopper_inverts_neighbor_power_and_dispensers_trigger_on_edges() {
         // Touches process-global server state; serialized on the world guard.
@@ -3817,6 +4342,12 @@ mod redstone_tests {
         updates: VecDeque<RsPos>,
         pending: Vec<(u64, RsWorldTick)>,
         moving_pistons: BTreeMap<RsPos, RsMovingPiston>,
+        /// `playSound` events the powerable families queued — `(pos, name)`.
+        sounds: Vec<(RsPos, String)>,
+        /// Cells a `TntBlock` signal primed this world.
+        tnt: Vec<RsPos>,
+        /// `playNote` rising-edge events.
+        note_blocks: Vec<RsPos>,
         now: u64,
     }
 
@@ -3836,6 +4367,9 @@ mod redstone_tests {
                 updates: VecDeque::new(),
                 pending: Vec::new(),
                 moving_pistons: BTreeMap::new(),
+                sounds: Vec::new(),
+                tnt: Vec::new(),
+                note_blocks: Vec::new(),
                 now: 0,
             }
         }
@@ -3934,6 +4468,18 @@ mod redstone_tests {
 
         fn dispense_redstone(&mut self, pos: RsPos) {
             self.dispensed.push(pos);
+        }
+
+        fn queue_world_sound(&mut self, pos: RsPos, name: &str) {
+            self.sounds.push((pos, name.to_string()));
+        }
+
+        fn play_note_block(&mut self, pos: RsPos) {
+            self.note_blocks.push(pos);
+        }
+
+        fn ignite_tnt_cell(&mut self, pos: RsPos) {
+            self.tnt.push(pos);
         }
 
         fn moving_piston_at(&self, pos: RsPos, now: u64) -> Option<RsMovingPiston> {
@@ -4076,6 +4622,158 @@ mod redstone_tests {
         world.advance(16, &mut torches);
         assert_eq!(world.state_at(lamp), lamp_id("false"));
         assert!(world.pending.is_empty());
+    }
+
+    /// Production-path wiring for the powerable families: a lever powers the
+    /// conductor it mounts on, the conductor's weak emission reaches the door,
+    /// and the engine walks both halves to real `iron_door` state ids with the
+    /// BlockSetType sound from the extracted facts table.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iron_door_opens_on_conductor_weak_power_with_facts_driven_sound() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let lower = RsPos(4, 0, 0);
+        let upper = RsPos(4, 1, 0);
+        let conductor = RsPos(4, 0, -1);
+        let lever = RsPos(4, 1, -1);
+        let door_id = |half, open, powered| {
+            registered(
+                reg,
+                "iron_door",
+                &[
+                    ("facing", "north"),
+                    ("half", half),
+                    ("hinge", "left"),
+                    ("open", open),
+                    ("powered", powered),
+                ],
+            )
+        };
+        world.states.insert(lower, door_id("lower", "false", "false"));
+        world.states.insert(upper, door_id("upper", "false", "false"));
+        world.states.insert(conductor, registered(reg, "stone", &[]));
+        let lever_on = registered(reg, "lever", &[("face", "floor"), ("powered", "true")]);
+        world.states.insert(lever, lever_on);
+
+        // The lever appearing is the block change; draining the queued
+        // neighbour updates is the live `live_block_changed` path.
+        world.apply_redstone_change(lever, lever_on, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(lower), door_id("lower", "true", "true"));
+        assert_eq!(world.state_at(upper), door_id("upper", "true", "true"));
+
+        if crate::block_behaviour_facts_test_ready() {
+            let mut sounds = world.sounds.clone();
+            sounds.sort();
+            assert_eq!(
+                sounds,
+                [
+                    (lower, "block.iron_door.open".to_string()),
+                    (upper, "block.iron_door.open".to_string()),
+                ]
+            );
+        }
+
+        let lever_off = registered(reg, "lever", &[("face", "floor"), ("powered", "false")]);
+        world.apply_redstone_change(lever, lever_off, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(lower), door_id("lower", "false", "false"));
+        assert_eq!(world.state_at(upper), door_id("upper", "false", "false"));
+    }
+
+    /// `TntBlock.neighborChanged` through the real state ids: a powered lever
+    /// next to `tnt` primes the entity queue and leaves the cell as air.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn tnt_primes_from_adjacent_power_and_leaves_air() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let tnt = RsPos(0, 0, 0);
+        let lever = RsPos(0, 0, -1);
+        world.states.insert(tnt, registered(reg, "tnt", &[]));
+        let lever_on = registered(reg, "lever", &[("face", "wall"), ("powered", "true"), ("facing", "north")]);
+        world.states.insert(lever, lever_on);
+        world.apply_redstone_change(lever, lever_on, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.tnt, [tnt]);
+        assert!(reg.is_air(world.state_at(tnt)));
+    }
+
+    /// `NoteBlock.neighborChanged` on real state ids: the rising edge writes
+    /// `powered=true` and queues exactly one play event.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn note_block_latches_powered_and_queues_one_play_per_edge() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let note = RsPos(0, 0, 0);
+        let lever = RsPos(0, 0, -1);
+        let note_id = |powered| {
+            registered(
+                reg,
+                "note_block",
+                &[("instrument", "harp"), ("note", "5"), ("powered", powered)],
+            )
+        };
+        world.states.insert(note, note_id("false"));
+        let lever_on = registered(reg, "lever", &[("face", "wall"), ("powered", "true"), ("facing", "north")]);
+        let lever_off = registered(reg, "lever", &[("face", "wall"), ("powered", "false"), ("facing", "north")]);
+
+        world.states.insert(lever, lever_on.clone());
+        world.apply_redstone_change(lever, lever_on, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(note), note_id("true"));
+        assert_eq!(world.note_blocks, [note]);
+
+        world.apply_redstone_change(lever, lever_off.clone(), None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(note), note_id("false"));
+        assert_eq!(world.note_blocks.len(), 1, "no replay on the falling edge");
+    }
+
+    /// A vanilla wooden trapdoor takes its `BlockSetType` sound names from
+    /// the extracted facts rather than a hand table.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn oak_trapdoor_flips_with_the_facts_driven_sound() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let trapdoor = RsPos(0, 0, 0);
+        let lever = RsPos(0, 0, -1);
+        let trapdoor_id = |open, powered| {
+            registered(
+                reg,
+                "oak_trapdoor",
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("open", open),
+                    ("powered", powered),
+                    ("waterlogged", "false"),
+                ],
+            )
+        };
+        world.states.insert(trapdoor, trapdoor_id("false", "false"));
+        let lever_on = registered(reg, "lever", &[("face", "wall"), ("powered", "true"), ("facing", "north")]);
+        world.states.insert(lever, lever_on);
+        world.apply_redstone_change(lever, lever_on, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(trapdoor), trapdoor_id("true", "true"));
+        if crate::block_behaviour_facts_test_ready() {
+            assert_eq!(
+                world.sounds,
+                [(trapdoor, "block.wooden_trapdoor.open".to_string())]
+            );
+        }
     }
 
     #[test]

@@ -1819,7 +1819,6 @@ fn wind_charge_note_neighbors(dim: DimId, x: i32, y: i32, z: i32) {
         return;
     };
     let now = live_block_entity_time();
-    let tick = TICK.load(Ordering::Relaxed);
     for (dx, dy, dz) in [
         (1, 0, 0),
         (-1, 0, 0),
@@ -1832,48 +1831,15 @@ fn wind_charge_note_neighbors(dim: DimId, x: i32, y: i32, z: i32) {
         if reg.name_of(block_at_dim(dim, pos.0, pos.1, pos.2)) != "minecraft:note_block" {
             continue;
         }
-        let Some(instrument) = note_block_refresh_instrument_dim(dim, pos) else {
+        if note_block_refresh_instrument_dim(dim, pos).is_none() {
             continue;
-        };
+        }
         let has_signal = live_crafter_powered(reg, (dim, pos.0, pos.1, pos.2), now);
         let Some((_, played)) = note_block_power_dim(dim, pos, has_signal) else {
             continue;
         };
-        if !played {
-            continue;
-        }
-        // Custom heads play the skull's `note_block_sound` component instead
-        // of an instrument name (vanilla NoteBlock + skull sound override).
-        let sound = if instrument.state_name() == "custom_head" {
-            live_block_entity_snapshot((dim, pos.0, pos.1 + 1, pos.2))
-                .and_then(|(_, tag)| {
-                    tag.get("note_block_sound")
-                        .and_then(|t| t.string())
-                        .and_then(|s| s.to_utf8().ok())
-                })
-                .unwrap_or_else(|| "block.note_block.imitate.custom_head".to_string())
-        } else {
-            format!("block.note_block.{}", instrument.state_name())
-        };
-        let packet = sound_pkt_named(
-            &sound,
-            f64::from(pos.0) + 0.5,
-            f64::from(pos.1) + 0.5,
-            f64::from(pos.2) + 0.5,
-        );
-        broadcast_chunk_dim(dim, pos.0 >> 4, pos.2 >> 4, |_c| (0x5b, packet.clone()));
-        for mob in lk(mobs()).iter() {
-            if Some(mob.etype) != name_to_etype("allay") {
-                continue;
-            }
-            let (mx, my, mz, ..) = *lk(&mob.pos);
-            let near = (mx - f64::from(pos.0)).powi(2)
-                + (my - f64::from(pos.1)).powi(2)
-                + (mz - f64::from(pos.2)).powi(2)
-                <= 48.0_f64.powi(2);
-            if mob.dim == dim && near {
-                live_allay_note(mob.eid, pos, tick);
-            }
+        if played {
+            note_block_play_effect_dim(dim, pos);
         }
     }
 }
