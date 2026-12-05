@@ -73,10 +73,13 @@ def behaviour_row(**overrides):
         "blockEntityType": "-",
         "slots": "0",
         "friction": "0.6",
+        "openSound": "-",
+        "closeSound": "-",
     }
     fields.update(overrides)
     return "\t".join(["B", fields["name"], fields["push"], fields["instrument"],
-                      fields["blockEntityType"], fields["slots"], fields["friction"]])
+                      fields["blockEntityType"], fields["slots"], fields["friction"],
+                      fields["openSound"], fields["closeSound"]])
 
 
 def parse_rows(*rows, blocks=("stone", "ice"), proto_items=()):
