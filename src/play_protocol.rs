@@ -22543,6 +22543,34 @@ mod gamemode_interaction_tests {
         Some((id, body.to_vec()))
     }
 
+    /// `sync_world_event`'s audience is the live `clients()` list, so a
+    /// `client_pair` fixture only sees the level event once registered.
+    /// Unregisters on drop so a failed assertion cannot leak a phantom
+    /// listener into later tests.
+    #[cfg(megu_vanilla_data)]
+    struct ClientRegistration(std::sync::Arc<Client>);
+
+    #[cfg(megu_vanilla_data)]
+    impl ClientRegistration {
+        fn add(me: &Arc<Client>) -> Self {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(me.clone());
+            Self(me.clone())
+        }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    impl std::ops::Drop for ClientRegistration {
+        fn drop(&mut self) {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|client| !Arc::ptr_eq(client, &self.0));
+        }
+    }
+
     /// `Item.canAttackBlock` in creative: a creative player holding a sword,
     /// trident, mace or the debug stick starts no destroy at all, while a
     /// pickaxe or the bare hand still breaks. The held stack's answer is
@@ -22766,6 +22794,10 @@ mod gamemode_interaction_tests {
             (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
         let stone = name_to_state("stone").unwrap();
         set_block(x, y, z, stone);
+        // Register only for the break: `sync_world_event` fans out over
+        // `clients()`, and the setup write above must not leak frames into
+        // the read loop.
+        let _registered = ClientRegistration::add(&me);
         finish_block_break(&me, DimId::Overworld, x, y, z, stone);
         let mut found = None;
         while let Some((id, body)) = read_frame(&mut peer) {

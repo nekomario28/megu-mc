@@ -51,11 +51,11 @@ fn entity_sound_rows() -> Option<&'static HashMap<&'static str, &'static J>> {
         };
         let mut rows = HashMap::with_capacity(pairs.len().min(MAX_ENTITY_SOUND_ROWS));
         for (id, entry) in pairs.iter().take(MAX_ENTITY_SOUND_ROWS) {
-            // Key by the short name `EntitySpec.name` carries ("zombie"), not
-            // the artifact's "minecraft:zombie" id — the strip borrows from
-            // the 'static row so no allocation is needed.
-            let key: &'static str = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
-            rows.insert(key, entry);
+            // Key by the artifact's registry id verbatim ("minecraft:zombie"):
+            // `EntitySpec.name` carries the same namespaced spelling, so the
+            // `sound_row` probe needs no normalization — the same contract
+            // `entity_type_fact_index` keeps for `entity_types` rows.
+            rows.insert(id.as_str(), entry);
         }
         Some(rows)
     })
