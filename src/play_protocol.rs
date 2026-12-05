@@ -16603,6 +16603,12 @@ fn death_drop_marks() -> &'static Mutex<HashSet<i32>> {
 /// every game mode, so it cannot ride `lastp` (survival-only). Map absence is
 /// vanilla's `an` first-tick suppression: an entity that joins already wet
 /// stays silent. `bo()` plays the splash only on the false→true edge.
+/// [`MAX_WATER_TOUCH_ROWS`]: `forget_per_eid_state` drops the row when the
+/// connection or entity dies; the ceiling in
+/// [`evict_excess_synched_entity_rows`] is the defensive backstop for a
+/// removal path that was missed, not the normal cleanup.
+const MAX_WATER_TOUCH_ROWS: usize = 65_536;
+
 fn water_touch_states() -> &'static Mutex<HashMap<i32, (bool, f64, f64, f64)>> {
     static STATES: OnceLock<Mutex<HashMap<i32, (bool, f64, f64, f64)>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))

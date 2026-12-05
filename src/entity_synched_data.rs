@@ -328,6 +328,12 @@ fn evict_excess_synched_entity_rows() {
         evict_excess_entity_ids(&mut pregnant, MAX_FROG_PREGNANCY_ROWS);
     }
     {
+        let mut touches = water_touch_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evict_excess_entity_map(&mut touches, MAX_WATER_TOUCH_ROWS);
+    }
+    {
         let mut nests = live_turtle_nests()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
