@@ -96,6 +96,20 @@ fn item_in_tag(item: i64, tag: &str) -> bool {
         || (!(packed_known || mirror_known) && pinned_item_tag_contains(&canonical, item))
 }
 
+/// The `#minecraft:<kind>_food` item tag `Animal.mobInteract`'s `isFood` reads
+/// for a species: the entity's own registry path plus `_food`, except
+/// `MushroomCow`, which keeps `Cow.isFood` (`cow_food`) — a class-inheritance
+/// fact from the pinned jar. The feed arm and the mount gate share this one
+/// derivation so a species cannot drift between them.
+fn animal_food_tag(etype: i64) -> Option<String> {
+    let name = entity_spec_by_id(etype)?.name;
+    let kind = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match kind {
+        "mooshroom" => "cow_food".to_owned(),
+        other => format!("{other}_food"),
+    })
+}
+
 /// The pinned vanilla `data/<ns>/tags/item/<name>.json` file — the same bytes
 /// the enabled vanilla pack would have loaded — for a tag no pack and no
 /// legacy row defines (a boot before `reload_datapacks`, or a headless test).
@@ -663,7 +677,7 @@ fn play_c2s_use_entity_interact(
     // Boats, minecarts and the rideable mobs: `interact` on a
     // free seat starts the ride and updates every tracker with
     // the new SetPassengers list.
-    if try_mount_vehicle(me, target) {
+    if try_mount_vehicle(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
     // Interact with merchants, or use the held item on an animal.
@@ -933,11 +947,10 @@ fn play_c2s_use_entity_interact(
             // (`cho.b`/`chs.b`); the live gate sits in `try_mount_vehicle`.
             if let Some(kind) = kind {
                 if equine_kind_of(mob.etype).is_none() {
-                    let food_tag = match kind {
-                        "mooshroom" => "cow_food".to_owned(),
-                        other => format!("{other}_food"),
-                    };
-                    if item_in_tag(held_it, &food_tag) {
+                    // `isFood(stack)`: the species' `#minecraft:<kind>_food`
+                    // tag — the one derivation `try_mount_vehicle`'s mount gate
+                    // reads too.
+                    if animal_food_tag(mob.etype).is_some_and(|tag| item_in_tag(held_it, &tag)) {
                         // `getAge() == 0 && canFallInLove()` enters love;
                         // `isBaby()` `ageUp`s by
                         // `getSpeedUpSecondsWhenFeeding(-age)`. `canFallInLove`
@@ -3234,7 +3247,7 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(horse.clone());
         assert!(
-            !try_mount_vehicle(&me, horse.eid),
+            !try_mount_vehicle(&me, horse.eid, held_player_menu_slot(0)),
             "an untamed skeleton horse refuses the mount"
         );
         // `isTamed` — a tamed skeleton horse mounts like a plain horse.
@@ -3249,7 +3262,7 @@ mod animal_interaction_tests {
                 }),
             );
         assert!(
-            try_mount_vehicle(&me, horse.eid),
+            try_mount_vehicle(&me, horse.eid, held_player_menu_slot(0)),
             "a tamed skeleton horse carries the rider"
         );
         let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());

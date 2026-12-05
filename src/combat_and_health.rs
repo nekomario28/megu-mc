@@ -11020,28 +11020,39 @@ mod vanilla_combat2_tests {
                 "{name} state should have flipped"
             );
         }
-        // Iron variants and redstone-held doors: never move.
-        for (i, (name, prop, val)) in [
-            ("iron_door", "", ""),
-            ("iron_trapdoor", "", ""),
-            ("oak_door", "powered", "true"),
-        ]
-        .iter()
-        .enumerate()
-        {
+        // Iron variants: never move.
+        for (i, name) in ["iron_door", "iron_trapdoor"].iter().enumerate() {
             let Some(st) = name_to_state(name) else { continue };
             let (x, y, z) = (9500 + i as i32 * 4, 200, 0);
-            let st = if prop.is_empty() {
-                st
-            } else {
-                breg().unwrap().with_prop(st, prop, val)
-            };
             g.set_block(d, x, y, z, st);
             assert!(
                 !wind_charge_trigger_at(d, x, y, z),
                 "{name} must not trigger"
             );
             assert_eq!(block_at_dim(d, x, y, z), st);
+        }
+        // A redstone-held oak door never moves either, and the hold comes from
+        // a real signal: `DoorBlock.neighborChanged` owns `POWERED` through the
+        // live pass, and the door's wind-charge arm bails on that latch. A
+        // poked `powered=true` would be reconciled away before the burst.
+        if let (Some(st), Some(power)) = (
+            name_to_state("oak_door"),
+            name_to_state("redstone_block"),
+        ) {
+            let reg = breg().unwrap();
+            g.set_block(d, 9508, 200, 0, reg.with_prop(st, "half", "lower"));
+            g.set_block(d, 9509, 200, 0, power);
+            let latched = block_at_dim(d, 9508, 200, 0);
+            assert_eq!(
+                reg.get_prop(latched, "powered").as_deref(),
+                Some("true"),
+                "the live pass latches POWERED from the adjacent redstone block"
+            );
+            assert!(
+                !wind_charge_trigger_at(d, 9508, 200, 0),
+                "oak_door must not trigger"
+            );
+            assert_eq!(block_at_dim(d, 9508, 200, 0), latched);
         }
         // The lever is itself the power source — a burst still pulls it off.
         if let Some(st) = name_to_state("lever") {

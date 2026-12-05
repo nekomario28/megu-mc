@@ -199,10 +199,11 @@ fn tag_list_reports_every_matched_target() {
     let (mut second, _hold_b) = crate::effect_tests::client_pair();
     first.name = "tag-list-alpha".into();
     second.name = "tag-list-beta".into();
-    // `client_pair` hands out one fixed entity id; the selector resolves
-    // targets by it, so the two must differ.
-    first.eid = 4242;
-    second.eid = 4243;
+    // `client_pair` hands out one fixed entity id and half the binary's
+    // cleanups `retain` it away, so the two must differ — and must not be
+    // 4242/4243, which concurrent fixtures collide on constantly.
+    first.eid = 81_234_601;
+    second.eid = 81_234_602;
     let (ea, eb) = (first.eid, second.eid);
     clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(first));
     clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(second));
@@ -229,15 +230,26 @@ fn tag_list_reports_every_matched_target() {
         tm.retain(|_, st| !st.is_empty());
     }
 
-    assert!(added.contains('2'), "both targets must be tagged: {added}");
+    // The whole test binary shares one client registry, so the aggregate
+    // `tagged N target(s)` count belongs to whoever else is running: pin the
+    // per-target report instead. `list` names every match with its own tag
+    // set, so an `add` loop that stopped at the first target — the defect this
+    // guards — still fails here.
     assert!(
-        listed.contains("tag-list-alpha"),
-        "first target missing from {listed}"
+        added.starts_with("tagged "),
+        "the add reports its matches: {added}"
     );
-    assert!(
-        listed.contains("tag-list-beta"),
-        "second target missing from {listed}"
-    );
+    for name in ["tag-list-alpha", "tag-list-beta"] {
+        let report = listed
+            .split(", ")
+            .find(|line| line.starts_with(name))
+            .unwrap_or_default();
+        assert_eq!(
+            report.split(": ").next().unwrap_or_default(),
+            format!("{name} has 1 tag(s)"),
+            "every matched target must be tagged: {added} / {listed}"
+        );
+    }
 }
 
 fn command_context(me: Option<Arc<Client>>) -> CmdCtx {
@@ -832,7 +844,15 @@ fn command_dispatch_rejects_unclosed_quotes_and_incomplete_title() {
     let ctx = command_context(None);
     assert!(run_command_ctx(&ctx, "/title @a title \"unclosed", &mut None).starts_with("Invalid command:"));
     assert!(run_command_ctx(&ctx, "/title", &mut None).starts_with("usage:"));
-    assert_eq!(run_command_ctx(&ctx, r#"/title @a title {"text": "hello world"}"#, &mut None), "Title title to 0 player(s)");
+    // `@a` resolves against this process's client registry, which the rest of
+    // the test binary shares, so how many players match is not this test's to
+    // pin: the JSON component with an embedded space parsing as ONE argument
+    // is. A tokenizer that split it would answer `Invalid command:` instead.
+    let titled = run_command_ctx(&ctx, r#"/title @a title {"text": "hello world"}"#, &mut None);
+    assert!(
+        titled.starts_with("Title title to ") && titled.ends_with(" player(s)"),
+        "a spaced JSON component is one argument: {titled}"
+    );
     assert!(run_command_ctx(&ctx, "/gamerule randomTickSpeed 1 extra", &mut None).starts_with("usage:"));
 }
 

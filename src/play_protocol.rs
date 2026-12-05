@@ -17240,7 +17240,7 @@ fn vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
 
 /// A right-click (`interact`/`interact_at`) on a free-seated vehicle starts the
 /// ride: vanilla `Entity.startRiding` plus a SetPassengers to every tracker.
-fn try_mount_vehicle(me: &Arc<Client>, target: i32) -> bool {
+fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     if me.is_spectator() {
         return false;
     }
@@ -17253,6 +17253,23 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32) -> bool {
     let Some(kind) = vehicle_kind_of(mob.etype) else {
         return false;
     };
+    // `Pig.mobInteract` (`cfv.b(cmx,bqq)`:10-18) and `Strider.mobInteract`
+    // (`ckq.b(cmx,bqq)`:10-18) open their mount arm with the guard
+    // `!isFood(player.getItemInHand(hand)) && isSaddled() && !isVehicle() &&
+    // !player.isSecondaryUseActive()`: a `#minecraft:<kind>_food` stack never
+    // mounts, it falls through to `Animal.mobInteract`'s feed. The saddle half
+    // of that guard has no live state to read yet — neither species carries a
+    // saddle slot in this runtime, so an unsaddled ride stays reachable. That
+    // is debt for the equipment lane, not a parity fact.
+    if matches!(kind, VehicleKind::Pig | VehicleKind::Strider) {
+        let held = {
+            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            inv.get(&hand_slot).map(|st| st.0).unwrap_or(0)
+        };
+        if animal_food_tag(mob.etype).is_some_and(|tag| item_in_tag(held, &tag)) {
+            return false;
+        }
+    }
     // `SkeletonHorse`/`ZombieHorse.mobInteract` (`cho.b`/`chs.b`):
     // `!isTamed() → InteractionResult.FAIL` before `AbstractHorse`'s mount —
     // an untamed skeleton or zombie horse refuses the ride outright (regular
@@ -30750,7 +30767,7 @@ mod p5c_live_tests {
             None
         ));
         let boat_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
-        assert!(try_mount_vehicle(&me, boat_eid));
+        assert!(try_mount_vehicle(&me, boat_eid, held_player_menu_slot(0)));
         {
             let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
             live.paddling.insert(

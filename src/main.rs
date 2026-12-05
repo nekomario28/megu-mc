@@ -28217,8 +28217,22 @@ mod claims_sync_wire_tests {
     #[test]
     fn a_staked_claim_reaches_the_players_in_its_dimension() {
         let _guard = world_guard();
-        let saved_clients =
-            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        // Cleanup is panic-safe and scoped to this test's own two clients. A
+        // failed assertion here must not strand them in the process-global
+        // registry — a leaked fixture client is a phantom player for every
+        // later test's `@a`, which is how one red test turned a selector count
+        // red somewhere else.
+        struct ClaimsFixture;
+        impl Drop for ClaimsFixture {
+            fn drop(&mut self) {
+                clients()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|c| c.eid != 8_123_457 && c.eid != 8_123_458);
+                reset_claim_store();
+            }
+        }
+        let _fixture = ClaimsFixture;
         reset_claim_store();
 
         let (here, mut here_rx) = effect_tests::client_pair_with_eid(8_123_457);
@@ -28245,7 +28259,22 @@ mod claims_sync_wire_tests {
 
         claims_sync_tick();
 
-        let (id, body) = read_play_frame(&mut here_rx).expect("the claim reaches the player");
+        // Everything else in this binary shares the client registry and can
+        // broadcast on these same sockets (`/title @a`, mob sounds), so the
+        // property under test is the claim channel: the next `megu:claims_v1`
+        // frame, and the packet it rides in.
+        let claim_frame = |rx: &mut TcpStream| -> Option<(i64, Vec<u8>)> {
+            while let Some((id, body)) = read_play_frame(rx) {
+                if decode_custom_payload_frame(&body)
+                    .is_ok_and(|(channel, _)| channel == CHANNEL_MEGU_CLAIMS_V1)
+                {
+                    return Some((id, body));
+                }
+            }
+            None
+        };
+
+        let (id, body) = claim_frame(&mut here_rx).expect("the claim reaches the player");
         assert_eq!(id, 0x19, "a custom payload, not a vanilla menu packet");
         let (channel, batch) = decode_custom_payload_frame(&body).expect("a claims frame");
         assert_eq!(channel, CHANNEL_MEGU_CLAIMS_V1);
@@ -28263,16 +28292,13 @@ mod claims_sync_wire_tests {
 
         // A player in another dimension is not part of the audience.
         assert!(
-            read_play_frame(&mut elsewhere_rx).is_none(),
+            claim_frame(&mut elsewhere_rx).is_none(),
             "only the claimed dimension's players are sent"
         );
 
         // Steady state: nothing changed since the drain, so nothing is sent.
         claims_sync_tick();
-        assert!(read_play_frame(&mut here_rx).is_none());
-
-        reset_claim_store();
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
+        assert!(claim_frame(&mut here_rx).is_none());
     }
 }
 

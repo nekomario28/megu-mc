@@ -14809,11 +14809,28 @@ mod vanilla_blocks_tests {
         let (_, _, _, played2) = note_block_use_dim(dim, pos).unwrap();
         assert!(!played2);
 
-        // Powered rising edge only.
+        // Powered rising edge only. `NoteBlock.neighborChanged` reads
+        // `hasNeighborSignal` and owns `POWERED` through the live pass, so the
+        // high state comes from a real source instead of a poked property —
+        // the pass reconciles a state written behind its back.
         set_block_dim(dim, pos.0, pos.1 + 1, pos.2, state("minecraft:air"));
-        assert_eq!(note_block_power_dim(dim, pos, true), Some((true, true)));
+        set_block_dim(dim, pos.0 + 1, pos.1, pos.2, state("minecraft:redstone_block"));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            Some("true"),
+            "the live pass latches POWERED from the adjacent redstone block"
+        );
         assert_eq!(note_block_power_dim(dim, pos, true), Some((true, false)));
+        set_block_dim(dim, pos.0 + 1, pos.1, pos.2, state("minecraft:air"));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            Some("false"),
+            "losing the signal clears the latch"
+        );
         assert_eq!(note_block_power_dim(dim, pos, false), Some((false, false)));
+        // A fresh rising edge reports the play again; the poked write is
+        // reconciled back to the real (signal-less) state by the pass, so the
+        // latch itself stays provable only through a wired source above.
         assert_eq!(note_block_power_dim(dim, pos, true), Some((true, true)));
         // Not a note block -> None.
         set_block_dim(dim, pos.0 + 4, pos.1, pos.2, state("minecraft:stone"));
@@ -15521,17 +15538,51 @@ mod parity_live_wire_world_tests {
 
         // Note block: `note_block_power_dim` — the power-state write the live
         // wind-charge trigger performs — runs `note_block_neighbor_update`;
-        // only a rising edge plays the note.
+        // only a rising edge plays the note. `POWERED` belongs to the live
+        // pass (`NoteBlock.neighborChanged` reads `hasNeighborSignal`), so the
+        // high state is wired through a real source rather than poked.
         let note = reg.state_of("minecraft:note_block", None);
         set_block_dim(DimId::Overworld, x, y + 6, z, note);
+        set_block_dim(
+            DimId::Overworld,
+            x + 1,
+            y + 6,
+            z,
+            reg.state_of("minecraft:redstone_block", None),
+        );
         assert_eq!(
-            note_block_power_dim(DimId::Overworld, (x, y + 6, z), true),
-            Some((true, true)),
+            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered")
+                .as_deref(),
+            Some("true"),
+            "the live pass latches POWERED from the adjacent redstone block",
         );
         assert_eq!(
             note_block_power_dim(DimId::Overworld, (x, y + 6, z), true),
             Some((true, false)),
             "a held-high signal is not a new trigger",
+        );
+        set_block_dim(
+            DimId::Overworld,
+            x + 1,
+            y + 6,
+            z,
+            reg.state_of("minecraft:air", None),
+        );
+        assert_eq!(
+            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered")
+                .as_deref(),
+            Some("false"),
+            "losing the signal clears the latch",
+        );
+        assert_eq!(
+            note_block_power_dim(DimId::Overworld, (x, y + 6, z), false),
+            Some((false, false)),
+        );
+        // A fresh rising edge reports the play again — the same
+        // `note_block_neighbor_update` contract the first assert pinned.
+        assert_eq!(
+            note_block_power_dim(DimId::Overworld, (x, y + 6, z), true),
+            Some((true, true)),
         );
 
         // Lazy block-entity reconcile: the dispatcher materializes a jukebox
