@@ -39813,3 +39813,308 @@ mod gamemaster_editor_packet_tests {
         );
     }
 }
+
+/// The pinned 1.21.1 entity-metadata vectors against this binary's own
+/// `set_entity_data` writer.
+///
+/// `evidence/wire/entity_metadata_1211.json` is written by
+/// `tools/entity_metadata_oracle.py` from the pinned server jar: for every
+/// `EntityDataSerializers` id (`0..=30`) it records bytes the jar's own
+/// `codec()` decodes and re-encodes identically, the constant each id is
+/// registered from, the built-in variant registries' id -> bytes mapping, and
+/// the payloads vanilla refuses. `proto/tests/entity_metadata_wire_oracle_tests.rs`
+/// checks the canonical crate against it; this module checks the binary, which
+/// cannot link that crate (see the section comment at the top of this file) and
+/// therefore mirrors the table by hand. The mirror is the half that can drift,
+/// so it is compared against the jar rather than against the canonical file.
+#[cfg(test)]
+mod entity_metadata_wire_oracle_tests {
+    use super::*;
+
+    const ARTIFACT: &str = include_str!("../evidence/wire/entity_metadata_1211.json");
+    const JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+    const PROTOCOL: i64 = 767;
+    const SERIALIZER_COUNT: usize = 31;
+
+    /// The serializers this binary has no `MetaValue` variant for, so no call
+    /// site can put one on the wire. Naming them here makes adding a variant a
+    /// deliberate edit to this list rather than a silently wider claim.
+    const NO_WRITER: [u8; 13] =
+        [2, 5, 10, 14, 15, 16, 17, 18, 25, 27, 28, 29, 30];
+
+    /// The serializers whose payload vector needs a datapack registry the jar
+    /// only fills with a pack loaded. Wolf and painting variants are still
+    /// written by this binary; the artifact witnesses their offset from the
+    /// decode branch each wire value takes instead of from an encoded reference.
+    const NO_PINNED_BYTES: [u8; 2] = [23, 26];
+
+    fn doc() -> megu_core::json::JsonValue {
+        megu_core::json::parse_json(ARTIFACT).expect("the entity metadata artifact is JSON")
+    }
+
+    fn section<'a>(
+        doc: &'a megu_core::json::JsonValue,
+        key: &str,
+    ) -> &'a [megu_core::json::JsonValue] {
+        doc.get(key)
+            .and_then(megu_core::json::JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{key} is not an array"))
+    }
+
+    fn field_str<'a>(row: &'a megu_core::json::JsonValue, key: &str) -> &'a str {
+        row.get_str(key)
+            .unwrap_or_else(|| panic!("row has no string `{key}`: {row:?}"))
+    }
+
+    fn field_usize(row: &megu_core::json::JsonValue, key: &str) -> usize {
+        usize::try_from(row.get_i64(key, -1)).unwrap_or_else(|_| panic!("row has no `{key}`"))
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "odd hex length in {hex:?}");
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    /// The payload this binary writes for one entry, and the id its header names.
+    fn framed_payload(index: u8, value: MetaValue) -> (u8, Vec<u8>) {
+        let serializer = value.serializer();
+        let body = encode_set_entity_data(7, &[MetaEntry::new(index, value)]);
+        assert_eq!(body[0], 0x07, "entity id leads the body");
+        assert_eq!(body[1], index, "index follows the entity id");
+        assert_eq!(body[2], serializer, "the serializer id follows the index");
+        assert_eq!(body[body.len() - 1], META_TERMINATOR, "body terminates");
+        (serializer, body[3..body.len() - 1].to_vec())
+    }
+
+    /// The value one artifact row names, or `None` where this binary has no
+    /// writer. Every label must land in one arm: a new generator vector is a
+    /// decision here, not a silent skip.
+    fn value_for(label: &str, payload: &[u8]) -> Option<MetaValue> {
+        Some(match label {
+            "byte_0x8a" => MetaValue::Byte(0x8a),
+            "int_300" => MetaValue::Int(300),
+            "float_1.5" => MetaValue::Float(1.5),
+            "string_megu" => MetaValue::String("megu".into()),
+            "optional_component_absent" => MetaValue::OptionalComponent(None),
+            "optional_component_text_megu" => {
+                MetaValue::OptionalComponent(Some(payload[1..].to_vec()))
+            }
+            "item_stack_empty" => MetaValue::ItemStack(payload.to_vec()),
+            "boolean_true" => MetaValue::Boolean(true),
+            "rotations_1.5_2.5_3" => MetaValue::Rotations([1.5, 2.5, 3.0]),
+            "optional_block_pos_absent" => MetaValue::OptionalBlockPos(None),
+            "optional_block_pos_1_64_-2" => MetaValue::OptionalBlockPos(Some((1, 64, -2))),
+            "direction_3" => MetaValue::Direction(3),
+            "optional_uuid_absent" => MetaValue::OptionalUuid(None),
+            "optional_uuid_1_to_16" => {
+                MetaValue::OptionalUuid(Some(payload[1..17].try_into().expect("sixteen id bytes")))
+            }
+            "villager_data_0_0_1" => MetaValue::VillagerData {
+                kind: 0,
+                profession: 0,
+                level: 1,
+            },
+            "optional_unsigned_int_absent" => MetaValue::OptionalUnsignedInt(None),
+            "optional_unsigned_int_5" => MetaValue::OptionalUnsignedInt(Some(5)),
+            "pose_2" => MetaValue::Pose(2),
+            "cat_variant_5" => MetaValue::CatVariant(5),
+            "frog_variant_2" => MetaValue::FrogVariant(2),
+            // Serializers this binary has no payload writer for.
+            "long_2pow32"
+            | "component_text_megu"
+            | "block_pos_1_64_-2"
+            | "block_state_5"
+            | "optional_block_state_0"
+            | "optional_block_state_5"
+            | "compound_tag_empty"
+            | "particle_angry_villager"
+            | "particles_empty"
+            | "particles_one_angry_villager"
+            | "optional_global_pos_absent"
+            | "sniffer_state_3"
+            | "armadillo_state_2"
+            | "vector3_1_2_3"
+            | "quaternion_1_2_3_4" => return None,
+            other => panic!("artifact row `{other}` names no value this test builds"),
+        })
+    }
+
+    /// `OPTIONAL_COMPONENT` and the binary's `OptionalComponent` are the same name
+    /// spelled for two audiences.
+    fn normalized(name: &str) -> String {
+        name.chars()
+            .filter(|c| *c != '_')
+            .flat_map(char::to_uppercase)
+            .collect()
+    }
+
+    #[test]
+    fn the_artifact_is_the_pinned_jar_table() {
+        let doc = doc();
+        assert_eq!(field_str(&doc, "minecraft"), "1.21.1");
+        assert_eq!(doc.get_i64("protocol", -1), PROTOCOL);
+        assert_eq!(field_str(&doc, "jar_sha1"), JAR_SHA1);
+        assert_eq!(field_usize(&doc, "serializer_count"), SERIALIZER_COUNT);
+    }
+
+    /// The hardcoded registration table is the jar's own, id by id — including
+    /// the ids with no producer: a spawn must neither invent an id past
+    /// `QUATERNION` nor shift one.
+    #[test]
+    fn the_registration_table_is_the_jars_own() {
+        let doc = doc();
+        let rows = section(&doc, "serializers");
+        assert_eq!(rows.len(), SERIALIZER_COUNT);
+        assert_eq!(META_SERIALIZER_REGISTRATION.len(), SERIALIZER_COUNT);
+        for (id, row) in rows.iter().enumerate() {
+            assert_eq!(field_usize(row, "id"), id, "rows are in id order");
+            let (table_id, table_name) = META_SERIALIZER_REGISTRATION[id];
+            assert_eq!(usize::from(table_id), id, "table id {id}");
+            assert_eq!(
+                normalized(field_str(row, "name")),
+                normalized(table_name),
+                "id {id} is `{}` in the jar, `{table_name}` here",
+                field_str(row, "name")
+            );
+        }
+    }
+
+    /// Every payload this binary can write, against the jar's bytes.
+    #[test]
+    fn every_written_payload_matches_the_pinned_bytes() {
+        let doc = doc();
+        let mut covered = std::collections::BTreeSet::new();
+        for row in section(&doc, "vectors") {
+            let id = field_usize(row, "id");
+            let label = field_str(row, "label");
+            let expected = hex_bytes(field_str(row, "payload_hex"));
+            let Some(value) = value_for(label, &expected) else {
+                continue;
+            };
+            let (serializer, payload) = framed_payload(0, value);
+            assert_eq!(
+                usize::from(serializer),
+                id,
+                "`{label}` names serializer {id} but writes {serializer}"
+            );
+            assert_eq!(payload, expected, "`{label}` does not match the jar");
+            covered.insert(u8::try_from(id).expect("a serializer id"));
+        }
+        let expected_coverage: std::collections::BTreeSet<u8> = (0..SERIALIZER_COUNT as u8)
+            .filter(|id| !NO_WRITER.contains(id) && !NO_PINNED_BYTES.contains(id))
+            .collect();
+        assert_eq!(
+            covered, expected_coverage,
+            "every serializer with a writer needs a pinned payload"
+        );
+    }
+
+    /// The registry-reference offsets, the only serializers whose layout is an
+    /// offset rather than a primitive.
+    #[test]
+    fn the_variant_offsets_are_the_vanilla_ones() {
+        // Built-in registries: the bare id, measured in the artifact.
+        let doc = doc();
+        for (registry, build) in [
+            ("cat_variant", MetaValue::CatVariant as fn(u32) -> MetaValue),
+            (
+                "frog_variant",
+                MetaValue::FrogVariant as fn(u32) -> MetaValue,
+            ),
+        ] {
+            let holders = doc
+                .get("holders")
+                .and_then(|holders| holders.get(registry))
+                .and_then(megu_core::json::JsonValue::as_array)
+                .unwrap_or_else(|| panic!("artifact has no `{registry}` holders"));
+            assert!(!holders.is_empty(), "{registry} has no holder rows");
+            for row in holders {
+                let id = field_usize(row, "id");
+                let measured = hex_bytes(field_str(row, "hex"));
+                assert_eq!(
+                    measured,
+                    vec![u8::try_from(id).expect("a one-byte id")],
+                    "{registry} id {id} is not the bare registry id in the jar"
+                );
+                let value = build(u32::try_from(id).expect("id fits"));
+                assert_eq!(
+                    framed_payload(0, value).1,
+                    measured,
+                    "{registry} id {id} is not written as the bare registry id"
+                );
+            }
+        }
+        // Datapack registries: `ByteBufCodecs.holder`, id + 1.
+        assert_eq!(
+            framed_payload(0, MetaValue::WolfVariant(5)).1,
+            vec![0x06],
+            "the wolf variant is the id plus one"
+        );
+        assert_eq!(
+            framed_payload(0, MetaValue::PaintingVariant(5)).1,
+            vec![0x06],
+            "the painting variant is the id plus one"
+        );
+        assert_eq!(
+            framed_payload(0, MetaValue::OptionalUnsignedInt(None)).1,
+            vec![0x00],
+            "an absent optional id is zero"
+        );
+        assert_eq!(
+            framed_payload(0, MetaValue::OptionalUnsignedInt(Some(5))).1,
+            vec![0x06],
+            "a present optional id is the id plus one"
+        );
+    }
+
+    /// `OptionalBlockState` keeps `0` for absent and writes the bare state id
+    /// otherwise, so an explicit air state reads back as absent. This binary has
+    /// no writer for it; the row pins the shape one would have to produce.
+    #[test]
+    fn the_optional_block_state_offset_is_not_an_offset() {
+        let doc = doc();
+        let rows = section(&doc, "vectors");
+        let find = |label: &str| {
+            rows.iter()
+                .find(|row| field_str(row, "label") == label)
+                .map(|row| field_str(row, "payload_hex").to_string())
+                .unwrap_or_else(|| panic!("no `{label}` vector"))
+        };
+        assert_eq!(find("optional_block_state_0"), "00", "air reads as absent");
+        assert_eq!(
+            find("optional_block_state_5"),
+            "05",
+            "a state is its own id"
+        );
+    }
+
+    /// The packet a client resolves field by field: an id this binary writes that
+    /// the jar does not register, or a field pair the class trees do not define,
+    /// is a body a vanilla client cannot read.
+    #[test]
+    fn every_written_field_pair_is_one_the_jar_defines() {
+        let doc = doc();
+        for row in section(&doc, "vectors") {
+            let id = field_usize(row, "id");
+            assert!(
+                meta_serializer_registered(u8::try_from(id).expect("a serializer id")),
+                "serializer {id} is not in the jar's registration order"
+            );
+        }
+        assert!(
+            META_SERIALIZER_REGISTRATION
+                .iter()
+                .all(|&(id, _)| meta_serializer_registered(id)),
+            "the registration table names an id the jar does not register"
+        );
+        // The guard itself: a float at `Mob`'s flags index is refused.
+        assert!(MetaEntry::new(15, MetaValue::Byte(0x04)).is_known_field());
+        assert!(!MetaEntry::new(15, MetaValue::Float(20.0)).is_known_field());
+    }
+}

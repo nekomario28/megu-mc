@@ -82,6 +82,12 @@ python3 tests/item_facts_test.py
 python3 tests/potion_facts_test.py
 python3 tests/sound_facts_test.py
 python3 tests/component_wire_oracle_test.py
+# `set_entity_data` is the packet whose layout nothing on the wire names: the
+# client resolves the index and the serializer against a per-class table, so a
+# payload under the wrong serializer misparses the rest of the body. The vectors
+# come from the pinned jar's own codecs; the Rust byte tests in
+# `proto/tests/` and `src/play_protocol.rs` compare both encoders to them.
+python3 tests/entity_metadata_wire_oracle_test.py
 python3 tests/mod_tier_classifier_test.py
 # The two mesh/lightmap oracles read the pinned client jar's bytecode constants
 # and are hermetic: they parse the extracted oracle dumps, never spawn Java.

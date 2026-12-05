@@ -1,0 +1,619 @@
+{
+  "extractor": "tools/entity_metadata_oracle.py",
+  "extractor_version": 1,
+  "format": 1,
+  "holders": {
+    "cat_variant": [
+      {
+        "hex": "00",
+        "id": 0,
+        "name": "minecraft:tabby"
+      },
+      {
+        "hex": "01",
+        "id": 1,
+        "name": "minecraft:black"
+      },
+      {
+        "hex": "02",
+        "id": 2,
+        "name": "minecraft:red"
+      },
+      {
+        "hex": "03",
+        "id": 3,
+        "name": "minecraft:siamese"
+      },
+      {
+        "hex": "04",
+        "id": 4,
+        "name": "minecraft:british_shorthair"
+      },
+      {
+        "hex": "05",
+        "id": 5,
+        "name": "minecraft:calico"
+      },
+      {
+        "hex": "06",
+        "id": 6,
+        "name": "minecraft:persian"
+      },
+      {
+        "hex": "07",
+        "id": 7,
+        "name": "minecraft:ragdoll"
+      },
+      {
+        "hex": "08",
+        "id": 8,
+        "name": "minecraft:white"
+      },
+      {
+        "hex": "09",
+        "id": 9,
+        "name": "minecraft:jellie"
+      },
+      {
+        "hex": "0a",
+        "id": 10,
+        "name": "minecraft:all_black"
+      }
+    ],
+    "frog_variant": [
+      {
+        "hex": "00",
+        "id": 0,
+        "name": "minecraft:temperate"
+      },
+      {
+        "hex": "01",
+        "id": 1,
+        "name": "minecraft:warm"
+      },
+      {
+        "hex": "02",
+        "id": 2,
+        "name": "minecraft:cold"
+      }
+    ]
+  },
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "jar_sha256": "e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb",
+  "mappings_sha1": "03f8985492bda0afc0898465341eb0acef35f570",
+  "minecraft": "1.21.1",
+  "oracle_sha256": "25f0f71c00fd0b4b0b5d280dd28320dcbf85d34095c2c41a8acc99cc4916df7e",
+  "protocol": 767,
+  "refused": [
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(0) + length(1) exceeds writerIndex(0): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 0, widx: 0, c...",
+      "id": 1,
+      "label": "int_empty",
+      "payload_hex": ""
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(0) + length(1) exceeds writerIndex(0): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 0, widx: 0, c...",
+      "id": 2,
+      "label": "long_empty",
+      "payload_hex": ""
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(0) + length(4) exceeds writerIndex(3): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 0, widx: 3, c...",
+      "id": 3,
+      "label": "float_three_bytes",
+      "payload_hex": "3fc000"
+    },
+    {
+      "error": "EOFException: null",
+      "id": 5,
+      "label": "component_empty",
+      "payload_hex": ""
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(4) + length(4) exceeds writerIndex(4): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 4, widx: 4, c...",
+      "id": 9,
+      "label": "rotations_one_float",
+      "payload_hex": "3fc00000"
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(1) + length(8) exceeds writerIndex(2): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 1, widx: 2, c...",
+      "id": 13,
+      "label": "optional_uuid_two_bytes",
+      "payload_hex": "0102"
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(0) + length(1) exceeds writerIndex(0): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 0, widx: 0, c...",
+      "id": 14,
+      "label": "block_state_empty",
+      "payload_hex": ""
+    },
+    {
+      "error": "IndexOutOfBoundsException: readerIndex(0) + length(1) exceeds writerIndex(0): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 0, widx: 0, c...",
+      "id": 21,
+      "label": "pose_empty",
+      "payload_hex": ""
+    }
+  ],
+  "serializer_count": 31,
+  "serializers": [
+    {
+      "codec": "yv$12",
+      "id": 0,
+      "name": "BYTE"
+    },
+    {
+      "codec": "yv$25",
+      "id": 1,
+      "name": "INT"
+    },
+    {
+      "codec": "yv$26",
+      "id": 2,
+      "name": "LONG"
+    },
+    {
+      "codec": "yv$27",
+      "id": 3,
+      "name": "FLOAT"
+    },
+    {
+      "codec": "yv$4",
+      "id": 4,
+      "name": "STRING"
+    },
+    {
+      "codec": "yv$6",
+      "id": 5,
+      "name": "COMPONENT"
+    },
+    {
+      "codec": "yv$10",
+      "id": 6,
+      "name": "OPTIONAL_COMPONENT"
+    },
+    {
+      "codec": "cuq$1",
+      "id": 7,
+      "name": "ITEM_STACK"
+    },
+    {
+      "codec": "yv$1",
+      "id": 8,
+      "name": "BOOLEAN"
+    },
+    {
+      "codec": "ke$1",
+      "id": 9,
+      "name": "ROTATIONS"
+    },
+    {
+      "codec": "jd$1",
+      "id": 10,
+      "name": "BLOCK_POS"
+    },
+    {
+      "codec": "yv$10",
+      "id": 11,
+      "name": "OPTIONAL_BLOCK_POS"
+    },
+    {
+      "codec": "yv$15",
+      "id": 12,
+      "name": "DIRECTION"
+    },
+    {
+      "codec": "yv$10",
+      "id": 13,
+      "name": "OPTIONAL_UUID"
+    },
+    {
+      "codec": "yv$15",
+      "id": 14,
+      "name": "BLOCK_STATE"
+    },
+    {
+      "codec": "ajy$2",
+      "id": 15,
+      "name": "OPTIONAL_BLOCK_STATE"
+    },
+    {
+      "codec": "yx$8",
+      "id": 16,
+      "name": "COMPOUND_TAG"
+    },
+    {
+      "codec": "yx$10",
+      "id": 17,
+      "name": "PARTICLE"
+    },
+    {
+      "codec": "yv$11",
+      "id": 18,
+      "name": "PARTICLES"
+    },
+    {
+      "codec": "yx$13",
+      "id": 19,
+      "name": "VILLAGER_DATA"
+    },
+    {
+      "codec": "ajy$4",
+      "id": 20,
+      "name": "OPTIONAL_UNSIGNED_INT"
+    },
+    {
+      "codec": "yv$15",
+      "id": 21,
+      "name": "POSE"
+    },
+    {
+      "codec": "yv$16",
+      "id": 22,
+      "name": "CAT_VARIANT"
+    },
+    {
+      "codec": "yv$17",
+      "id": 23,
+      "name": "WOLF_VARIANT"
+    },
+    {
+      "codec": "yv$16",
+      "id": 24,
+      "name": "FROG_VARIANT"
+    },
+    {
+      "codec": "yv$10",
+      "id": 25,
+      "name": "OPTIONAL_GLOBAL_POS"
+    },
+    {
+      "codec": "yv$17",
+      "id": 26,
+      "name": "PAINTING_VARIANT"
+    },
+    {
+      "codec": "yv$15",
+      "id": 27,
+      "name": "SNIFFER_STATE"
+    },
+    {
+      "codec": "yv$15",
+      "id": 28,
+      "name": "ARMADILLO_STATE"
+    },
+    {
+      "codec": "yv$8",
+      "id": 29,
+      "name": "VECTOR3"
+    },
+    {
+      "codec": "yv$9",
+      "id": 30,
+      "name": "QUATERNION"
+    }
+  ],
+  "shape": [
+    {
+      "id": 22,
+      "outcome": "accepted:Reference{ResourceKey[minecraft:cat_variant / minecraft:tabby]=CatVariant[texture=minecraft:textures/entity/LlamaFollowCaravanGoal/tabby.png]}",
+      "probe": "00"
+    },
+    {
+      "id": 22,
+      "outcome": "accepted:Reference{ResourceKey[minecraft:cat_variant / minecraft:black]=CatVariant[texture=minecraft:textures/entity/LlamaFollowCaravanGoal/black.png]}",
+      "probe": "01"
+    },
+    {
+      "id": 23,
+      "outcome": "refused:IndexOutOfBoundsException: readerIndex(1) + length(1) exceeds writerIndex(1): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 1, widx: 1, c...",
+      "probe": "00"
+    },
+    {
+      "id": 23,
+      "outcome": "refused:IllegalStateException: Missing registry: ResourceKey[minecraft:root / minecraft:wolf_variant]",
+      "probe": "01"
+    },
+    {
+      "id": 24,
+      "outcome": "accepted:Reference{ResourceKey[minecraft:frog_variant / minecraft:temperate]=FrogVariant[texture=minecraft:textures/entity/frog/temperate_frog.png]}",
+      "probe": "00"
+    },
+    {
+      "id": 24,
+      "outcome": "accepted:Reference{ResourceKey[minecraft:frog_variant / minecraft:warm]=FrogVariant[texture=minecraft:textures/entity/frog/warm_frog.png]}",
+      "probe": "01"
+    },
+    {
+      "id": 26,
+      "outcome": "refused:IndexOutOfBoundsException: readerIndex(1) + length(1) exceeds writerIndex(1): UnpooledByteBufAllocator$InstrumentedUnpooledUnsafeHeapByteBuf(ridx: 1, widx: 1, c...",
+      "probe": "00"
+    },
+    {
+      "id": 26,
+      "outcome": "refused:IllegalStateException: Missing registry: ResourceKey[minecraft:root / minecraft:painting_variant]",
+      "probe": "01"
+    }
+  ],
+  "vectors": [
+    {
+      "canonical": true,
+      "decoded": "-118",
+      "id": 0,
+      "label": "byte_0x8a",
+      "payload_hex": "8a",
+      "vanilla_hex": "8a"
+    },
+    {
+      "canonical": true,
+      "decoded": "300",
+      "id": 1,
+      "label": "int_300",
+      "payload_hex": "ac02",
+      "vanilla_hex": "ac02"
+    },
+    {
+      "canonical": true,
+      "decoded": "4294967296",
+      "id": 2,
+      "label": "long_2pow32",
+      "payload_hex": "8080808010",
+      "vanilla_hex": "8080808010"
+    },
+    {
+      "canonical": true,
+      "decoded": "1.5",
+      "id": 3,
+      "label": "float_1.5",
+      "payload_hex": "3fc00000",
+      "vanilla_hex": "3fc00000"
+    },
+    {
+      "canonical": true,
+      "decoded": "megu",
+      "id": 4,
+      "label": "string_megu",
+      "payload_hex": "046d656775",
+      "vanilla_hex": "046d656775"
+    },
+    {
+      "canonical": true,
+      "decoded": "literal{megu}",
+      "id": 5,
+      "label": "component_text_megu",
+      "payload_hex": "0800046d656775",
+      "vanilla_hex": "0800046d656775"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional.empty",
+      "id": 6,
+      "label": "optional_component_absent",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional[literal{megu}]",
+      "id": 6,
+      "label": "optional_component_text_megu",
+      "payload_hex": "010800046d656775",
+      "vanilla_hex": "010800046d656775"
+    },
+    {
+      "canonical": true,
+      "decoded": "0 minecraft:air",
+      "id": 7,
+      "label": "item_stack_empty",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "true",
+      "id": 8,
+      "label": "boolean_true",
+      "payload_hex": "01",
+      "vanilla_hex": "01"
+    },
+    {
+      "canonical": true,
+      "decoded": "Rotations",
+      "id": 9,
+      "label": "rotations_1.5_2.5_3",
+      "payload_hex": "3fc000004020000040400000",
+      "vanilla_hex": "3fc000004020000040400000"
+    },
+    {
+      "canonical": true,
+      "decoded": "BlockPos{x=1, y=64, z=-2}",
+      "id": 10,
+      "label": "block_pos_1_64_-2",
+      "payload_hex": "0000007fffffe040",
+      "vanilla_hex": "0000007fffffe040"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional.empty",
+      "id": 11,
+      "label": "optional_block_pos_absent",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional[BlockPos{x=1, y=64, z=-2}]",
+      "id": 11,
+      "label": "optional_block_pos_1_64_-2",
+      "payload_hex": "010000007fffffe040",
+      "vanilla_hex": "010000007fffffe040"
+    },
+    {
+      "canonical": true,
+      "decoded": "south",
+      "id": 12,
+      "label": "direction_3",
+      "payload_hex": "03",
+      "vanilla_hex": "03"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional.empty",
+      "id": 13,
+      "label": "optional_uuid_absent",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional[01020304-0506-0708-090a-0b0c0d0e0f10]",
+      "id": 13,
+      "label": "optional_uuid_1_to_16",
+      "payload_hex": "010102030405060708090a0b0c0d0e0f10",
+      "vanilla_hex": "010102030405060708090a0b0c0d0e0f10"
+    },
+    {
+      "canonical": true,
+      "decoded": "Block{minecraft:polished_diorite}",
+      "id": 14,
+      "label": "block_state_5",
+      "payload_hex": "05",
+      "vanilla_hex": "05"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional.empty",
+      "id": 15,
+      "label": "optional_block_state_0",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional[Block{minecraft:polished_diorite}]",
+      "id": 15,
+      "label": "optional_block_state_5",
+      "payload_hex": "05",
+      "vanilla_hex": "05"
+    },
+    {
+      "canonical": true,
+      "decoded": "{}",
+      "id": 16,
+      "label": "compound_tag_empty",
+      "payload_hex": "0a00",
+      "vanilla_hex": "0a00"
+    },
+    {
+      "canonical": true,
+      "decoded": "SimpleParticleType",
+      "id": 17,
+      "label": "particle_angry_villager",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "[]",
+      "id": 18,
+      "label": "particles_empty",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "[SimpleParticleType]",
+      "id": 18,
+      "label": "particles_one_angry_villager",
+      "payload_hex": "0100",
+      "vanilla_hex": "0100"
+    },
+    {
+      "canonical": true,
+      "decoded": "VillagerData",
+      "id": 19,
+      "label": "villager_data_0_0_1",
+      "payload_hex": "000001",
+      "vanilla_hex": "000001"
+    },
+    {
+      "canonical": true,
+      "decoded": "OptionalInt.empty",
+      "id": 20,
+      "label": "optional_unsigned_int_absent",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "OptionalInt[5]",
+      "id": 20,
+      "label": "optional_unsigned_int_5",
+      "payload_hex": "06",
+      "vanilla_hex": "06"
+    },
+    {
+      "canonical": true,
+      "decoded": "SLEEPING",
+      "id": 21,
+      "label": "pose_2",
+      "payload_hex": "02",
+      "vanilla_hex": "02"
+    },
+    {
+      "canonical": true,
+      "decoded": "Reference{ResourceKey[minecraft:cat_variant / minecraft:calico]=CatVariant[texture=minecraft:textures/entity/LlamaFollowCaravanGoal/calico.png]}",
+      "id": 22,
+      "label": "cat_variant_5",
+      "payload_hex": "05",
+      "vanilla_hex": "05"
+    },
+    {
+      "canonical": true,
+      "decoded": "Reference{ResourceKey[minecraft:frog_variant / minecraft:cold]=FrogVariant[texture=minecraft:textures/entity/frog/cold_frog.png]}",
+      "id": 24,
+      "label": "frog_variant_2",
+      "payload_hex": "02",
+      "vanilla_hex": "02"
+    },
+    {
+      "canonical": true,
+      "decoded": "Optional.empty",
+      "id": 25,
+      "label": "optional_global_pos_absent",
+      "payload_hex": "00",
+      "vanilla_hex": "00"
+    },
+    {
+      "canonical": true,
+      "decoded": "SNIFFING",
+      "id": 27,
+      "label": "sniffer_state_3",
+      "payload_hex": "03",
+      "vanilla_hex": "03"
+    },
+    {
+      "canonical": true,
+      "decoded": "SCARED",
+      "id": 28,
+      "label": "armadillo_state_2",
+      "payload_hex": "02",
+      "vanilla_hex": "02"
+    },
+    {
+      "canonical": true,
+      "decoded": "( 1.000E+0  2.000E+0  3.000E+0)",
+      "id": 29,
+      "label": "vector3_1_2_3",
+      "payload_hex": "3f8000004000000040400000",
+      "vanilla_hex": "3f8000004000000040400000"
+    },
+    {
+      "canonical": true,
+      "decoded": "( 1.000E+0  2.000E+0  3.000E+0  4.000E+0)",
+      "id": 30,
+      "label": "quaternion_1_2_3_4",
+      "payload_hex": "3f800000400000004040000040800000",
+      "vanilla_hex": "3f800000400000004040000040800000"
+    }
+  ]
+}
