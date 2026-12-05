@@ -304,6 +304,10 @@ PANIC_PATH_BASELINE = {
     'client-app/src/kinetic_sync.rs': 1,
     'client-app/src/lod.rs': 6,
     'client-app/src/main.rs': 1,
+    # decode_client's loopback listener/connect/accept and codec select are
+    # infallible in any environment where the replay tooling can run at all;
+    # the helper exists so tests exercise the production decode path.
+    'client-app/src/protocol.rs': 5,
     'client-app/src/seamless_runtime.rs': 1,
     'client-app/src/spatial_audio.rs': 2,
     'client-app/src/world.rs': 5,

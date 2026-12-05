@@ -3000,16 +3000,20 @@ fn world_facts_asset_valid(path: &Path) -> bool {
         };
         let mut positions = Vec::with_capacity(generators.len());
         for marker in generators {
-            let position = integer_number(marker.get("after"));
             if marker
                 .get("generator")
                 .and_then(Json::as_str)
                 .is_none_or(str::is_empty)
-                || position.is_none_or(|value| value < 0.0 || value > items.len() as f64)
             {
                 return false;
             }
-            positions.push(position.unwrap() as u64);
+            let Some(position) = integer_number(marker.get("after")) else {
+                return false;
+            };
+            if position < 0.0 || position > items.len() as f64 {
+                return false;
+            }
+            positions.push(position as u64);
         }
         if positions.windows(2).any(|pair| pair[0] > pair[1]) {
             return false;
