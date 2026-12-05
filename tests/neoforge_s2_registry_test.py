@@ -306,7 +306,7 @@ public interface ItemLike { net.minecraft.world.item.Item asItem(); }
                          f'mod landing_types;\n{CODEC_RUNNER}')
         cls.codec = cls.root / "codec"
         cls.checked("rustc", "--edition=2021", codec, "--extern", f"megu_core={core_rlib}",
-                    "-o", cls.codec)
+                    "--cfg", 'feature="neoforge-events"', "-o", cls.codec)
 
     @classmethod
     def pack(cls, compiled, mod_id, name, *, mixin=False):
