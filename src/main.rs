@@ -6925,7 +6925,7 @@ fn w1_live_target_projectile_hit(
     arrow: bool,
 ) {
     let Some(reg) = breg() else { return };
-    let (writes, dispensers, sounds, tnt, note_blocks) = {
+    let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
         let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
@@ -6941,6 +6941,11 @@ fn w1_live_target_projectile_hit(
             sounds: Vec::new(),
             tnt: Vec::new(),
             note_blocks: Vec::new(),
+            piston_drops: Vec::new(),
+            piston_events: Vec::new(),
+            piston_bes: Vec::new(),
+            flight_writes: Default::default(),
+            piston_sounds: Vec::new(),
         };
         {
             let mut adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
@@ -6954,9 +6959,23 @@ fn w1_live_target_projectile_hit(
             world.sounds,
             world.tnt,
             world.note_blocks,
+            world.piston_drops,
+            world.piston_events,
+            world.piston_bes,
+            world.flight_writes,
+            world.piston_sounds,
         )
     };
-    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
+    commit_redstone_writes(dim, writes, &flight_writes);
+    commit_live_redstone_effects(dim, dispensers, sounds, tnt, note_blocks);
+    drain_piston_pass_outputs(
+        reg,
+        dim,
+        piston_drops,
+        piston_events,
+        piston_bes,
+        piston_sounds,
+    );
 }
 
 // `arrow_tick` owns the flight; this wrapper diffs the live arrow list for
@@ -16511,6 +16530,16 @@ fn container_contents_component(slots: &HashMap<i16, Stack>, limit: i16) -> Vec<
 fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32) {
     let pos = (x, y, z);
     let dbp: DimBlockPos = (dim, x, y, z);
+    // `MovingPistonBlock`'s block entity is bound to the cell's block: a
+    // genuine identity change drops the flight record — `onRemove` only
+    // skips `finalTick` when the new block is still `moving_piston` itself.
+    // `finalTick` landings run through `PistonBaseBlock.triggerEvent`'s
+    // explicit takes, not here.
+    if breg().is_some_and(|r| {
+        r.name_of(old) == "minecraft:moving_piston" && r.name_of(new) != "minecraft:moving_piston"
+    }) {
+        clear_moving_piston_be(dim, RsPos(x, y, z));
+    }
     // This write replaces the cell's block identity, so any payload parked for a
     // previous retire here is void: `unpack_block_loot_if_needed` below re-parks
     // the payload this write removes, and a stale one must never reach a later
@@ -16866,8 +16895,27 @@ fn set_block_if_inner_dim(
     st: u32,
     expected: Option<u32>,
 ) -> bool {
+    set_block_if_inner_dim_opts(dim, x, y, z, st, expected, false)
+}
+
+/// `set_block_if_inner_dim` with vanilla's `Level.setBlock` neighbor flag
+/// split out: `quiet_neighbors` suppresses the `neighborChanged`/mechanics
+/// fan-out (`schedule_leaf_neighbors`, `block_updated_dim`,
+/// `live_block_changed`, the create hooks) while every state-dependent
+/// registry — lights, scheduled ticks, hidden shapes, block-entity retire —
+/// still updates. Piston-flight writes use it for `moveBlocks`' flag-68/20
+/// cells; client block updates are queued separately by the drain.
+fn set_block_if_inner_dim_opts(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    expected: Option<u32>,
+    quiet_neighbors: bool,
+) -> bool {
     if dim != DimId::Overworld {
-        return set_block_if_dim_edit(dim, x, y, z, st, expected);
+        return set_block_if_dim_edit_opts(dim, x, y, z, st, expected, quiet_neighbors);
     }
     if y.checked_sub(MIN_Y).is_none() {
         return false;
@@ -16948,7 +16996,9 @@ fn set_block_if_inner_dim(
     note_light_edit(dim, Position::new(x, y, z), old, st);
     let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
     if st != old {
-        schedule_leaf_neighbors(x, y, z, st);
+        if !quiet_neighbors {
+            schedule_leaf_neighbors(x, y, z, st);
+        }
         // Identity, not state: `Containers.dropContentsOnDestroy` is guarded by
         // `!state.is(newState.getBlock())`, so a chest that is waterlogged, re-faced or
         // re-paired keeps its contents. Guarding this on `st != old` made every state
@@ -16986,14 +17036,60 @@ fn set_block_if_inner_dim(
             });
     }
     refresh_hidden_neighbors(x, y, z);
-    block_updated_dim(dim, x, y, z);
-    live_block_changed(dim, RsPos(x, y, z), old, st);
-    #[cfg(feature = "create-offload")]
-    create_block_changed(dim, x, y, z, old, st);
-    live_create_on_block_set(dim, x, y, z, old, st);
+    if !quiet_neighbors {
+        block_updated_dim(dim, x, y, z);
+        live_block_changed(dim, RsPos(x, y, z), old, st);
+        #[cfg(feature = "create-offload")]
+        create_block_changed(dim, x, y, z, old, st);
+        live_create_on_block_set(dim, x, y, z, old, st);
+    }
     note_world_persist_dirty();
     dwal_note_block_set(dim, x, y, z, st);
     true
+}
+
+/// `Level.setBlock` for piston-flight writes: the state lands through the
+/// same write path as any edit, but `neighbors` decides whether the
+/// neighborChanged/mechanics cascade runs (vanilla flags 68/20 suppress it,
+/// the explicit `Level.blockUpdated` on the retracting base re-enables it)
+/// and `clients` is left to the caller's `note_block_update_dim` — the
+/// drain applies both halves of `RedstoneBlockWorld::apply_redstone_flight_change`.
+fn set_block_flight_dim(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    expected: Option<u32>,
+    neighbors: bool,
+) -> bool {
+    set_block_if_inner_dim_opts(dim, x, y, z, st, expected, !neighbors)
+}
+
+/// Commit a redstone pass's `writes` map honoring the flight-flag splits
+/// recorded by `apply_redstone_flight_change`: quiet writes skip the
+/// neighbor cascade, and the `clients` bit alone queues the block update —
+/// the wire half of vanilla's flag 18/68/82/20 cells.
+fn commit_redstone_writes(
+    dim: DimId,
+    writes: BTreeMap<RsPos, u32>,
+    flight_writes: &BTreeMap<RsPos, u8>,
+) {
+    for (RsPos(x, y, z), state) in writes {
+        let pos = RsPos(x, y, z);
+        match flight_writes.get(&pos) {
+            Some(&flags) => {
+                set_block_flight_dim(dim, x, y, z, state, None, flags & 1 != 0);
+                if flags & 2 != 0 {
+                    note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+                }
+            }
+            None => {
+                set_block_if_inner_dim(dim, x, y, z, state, None);
+                note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+            }
+        }
+    }
 }
 
 /// The Overworld event registration of `set_block_if_inner_dim`: every write
@@ -17061,6 +17157,22 @@ fn set_block_if_dim_edit(
     st: u32,
     expected: Option<u32>,
 ) -> bool {
+    set_block_if_dim_edit_opts(dim, x, y, z, st, expected, false)
+}
+
+/// `set_block_if_dim_edit` with the same `quiet_neighbors` split as
+/// [`set_block_if_inner_dim_opts`] — piston-flight writes in the Nether and
+/// the End suppress the neighbor cascade exactly like Overworld flag-68/20
+/// cells.
+fn set_block_if_dim_edit_opts(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    expected: Option<u32>,
+    quiet_neighbors: bool,
+) -> bool {
     // The generator's answer for this cell does not depend on the overlay, so it is taken before
     // the world lock: the write is the only thing this path serialises, and it is asked once.
     if y.checked_sub(MIN_Y).is_none() {
@@ -17101,10 +17213,12 @@ fn set_block_if_dim_edit(
         refresh_hidden_neighbors_dim(dim, x, y, z);
         note_lightning_rod_dim(dim, x, y, z, old, st);
     }
-    // The non-Overworld twin of the Overworld neighbour-update cascade: rails,
-    // copper bulbs and note blocks follow the written dimension.
-    block_updated_dim(dim, x, y, z);
-    live_block_changed(dim, RsPos(x, y, z), old, st);
+    if !quiet_neighbors {
+        // The non-Overworld twin of the Overworld neighbour-update cascade:
+        // rails, copper bulbs and note blocks follow the written dimension.
+        block_updated_dim(dim, x, y, z);
+        live_block_changed(dim, RsPos(x, y, z), old, st);
+    }
     if old != st {
         if let Some(reg) = breg() {
             if reg.name_of(old) != reg.name_of(st) {
@@ -17131,9 +17245,11 @@ fn set_block_if_dim_edit(
     // `set_block_if_inner_dim` — a hopper/water/lava placed in the Nether or
     // the End registers and schedules exactly like an Overworld write.
     register_dim_scheduled(dim, x, y, z, st);
-    #[cfg(feature = "create-offload")]
-    create_block_changed(dim, x, y, z, old, st);
-    live_create_on_block_set(dim, x, y, z, old, st);
+    if !quiet_neighbors {
+        #[cfg(feature = "create-offload")]
+        create_block_changed(dim, x, y, z, old, st);
+        live_create_on_block_set(dim, x, y, z, old, st);
+    }
     note_world_persist_dirty();
     dwal_note_block_set(dim, x, y, z, st);
     true
@@ -18093,6 +18209,23 @@ struct LiveRedstoneWorld<'a> {
     tnt: Vec<RsPos>,
     /// `NoteBlock.playNote` rising-edge events.
     note_blocks: Vec<RsPos>,
+    /// `moveBlocks`' `PushReaction.DESTROY` cells (`pos`, pre-push state):
+    /// the drain runs them through `block_loot_drop_stacks` +
+    /// `drop_live_stack_dim` and the 2001 break effect.
+    piston_drops: Vec<(RsPos, u32)>,
+    /// `Level.blockEvent` calls a consumed event broadcasts —
+    /// `(pos, action, param)`: `ClientboundBlockEventPacket` 0x08.
+    piston_events: Vec<(RsPos, u8, u8)>,
+    /// `setBlockEntity(newMovingBlockEntity(...))` calls made this pass —
+    /// each needs its `ClientboundBlockEntityDataPacket` on the wire.
+    piston_bes: Vec<(RsPos, RsMovingPistonBe)>,
+    /// `Level.setBlock` flag splits for piston-flight writes: bit 0 = run
+    /// the neighborChanged/mechanics cascade, bit 1 = queue the client
+    /// block update. Absent entries are full-notify writes.
+    flight_writes: BTreeMap<RsPos, u8>,
+    /// `PistonBaseBlock.triggerEvent`'s `playSound` calls — extend plays
+    /// `block.piston.extend`, retract `block.piston.contract`.
+    piston_sounds: Vec<(RsPos, bool)>,
 }
 
 impl LiveRedstoneWorld<'_> {
@@ -18176,6 +18309,32 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         }
         if self.state_at(pos) != state {
             self.writes.insert(pos, state);
+            // A full-notify write supersedes any earlier flight-flagged one
+            // at the same cell: vanilla's per-call flags cannot merge, so
+            // the later, louder write wins the drain.
+            self.flight_writes.remove(&pos);
+        }
+    }
+
+    /// `Level.setBlock` with the piston-flight flag split carried through
+    /// to the drain: `neighbors` gates the neighborChanged/mechanics
+    /// cascade, `clients` the block-update packet (see
+    /// [`set_block_flight_dim`]).
+    fn apply_redstone_flight_change(
+        &mut self,
+        pos: RsPos,
+        state: u32,
+        comparator_output: Option<u8>,
+        neighbors: bool,
+        clients: bool,
+    ) {
+        if let Some(output) = comparator_output {
+            self.state.comparator_outputs.insert(pos, output);
+        }
+        if self.state_at(pos) != state {
+            self.writes.insert(pos, state);
+            self.flight_writes
+                .insert(pos, u8::from(neighbors) | (u8::from(clients) << 1));
         }
     }
 
@@ -18229,6 +18388,36 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
 
     fn ignite_tnt_cell(&mut self, pos: RsPos) {
         self.tnt.push(pos);
+    }
+
+    /// The live `moving_piston` block entity: stored in `live_piston_marks`
+    /// (the world's flight-entity table) and queued so the drain sends its
+    /// update tag to clients watching the chunk.
+    fn mark_moving_piston(&mut self, pos: RsPos, be: RsMovingPistonBe) {
+        live_piston_marks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark(self.dim_id(), pos, be);
+        self.piston_bes.push((pos, be));
+    }
+
+    fn piston_destroy(&mut self, pos: RsPos, state: u32) {
+        self.piston_drops.push((pos, state));
+    }
+
+    fn piston_event(&mut self, pos: RsPos, action: u8, param: u8) {
+        self.piston_events.push((pos, action, param));
+    }
+
+    /// `ServerLevel.isHandlingTick`: redstone passes that run on the tick
+    /// thread answer true, matching `checkIfExtend`'s retraction-event
+    /// choice; off-thread edits (worldgen, direct calls) answer false.
+    fn piston_handling_tick(&self) -> bool {
+        worldgen::on_tick_thread()
+    }
+
+    fn piston_sound(&mut self, pos: RsPos, extending: bool) {
+        self.piston_sounds.push((pos, extending));
     }
 }
 
@@ -18369,16 +18558,11 @@ fn live_block_changed(dim: DimId, pos @ RsPos(x, y, z): RsPos, old: u32, new: u3
 #[allow(clippy::too_many_arguments)]
 fn commit_live_redstone_effects(
     dim: DimId,
-    writes: BTreeMap<RsPos, u32>,
     dispensers: Vec<RsPos>,
     sounds: Vec<(RsPos, String)>,
     tnt: Vec<RsPos>,
     note_blocks: Vec<RsPos>,
 ) {
-    for (RsPos(x, y, z), state) in writes {
-        set_block_if_inner_dim(dim, x, y, z, state, None);
-        note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
-    }
     for RsPos(x, y, z) in dispensers {
         fire_dispenser_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
     }
@@ -18431,7 +18615,7 @@ fn commit_live_redstone_effects(
 
 fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
     let Some(reg) = breg() else { return };
-    let (writes, dispensers, sounds, tnt, note_blocks) = {
+    let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
         let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
@@ -18448,6 +18632,11 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
             sounds: Vec::new(),
             tnt: Vec::new(),
             note_blocks: Vec::new(),
+            piston_drops: Vec::new(),
+            piston_events: Vec::new(),
+            piston_bes: Vec::new(),
+            flight_writes: Default::default(),
+            piston_sounds: Vec::new(),
         };
         if let Some(block_id) = scheduled {
             // The canonical sim (`rs_run_tick`) owns the observer pulse; the
@@ -18503,9 +18692,181 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
             world.sounds,
             world.tnt,
             world.note_blocks,
+            world.piston_drops,
+            world.piston_events,
+            world.piston_bes,
+            world.flight_writes,
+            world.piston_sounds,
         )
     };
-    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
+    commit_redstone_writes(dim, writes, &flight_writes);
+    commit_live_redstone_effects(dim, dispensers, sounds, tnt, note_blocks);
+    drain_piston_pass_outputs(
+        reg,
+        dim,
+        piston_drops,
+        piston_events,
+        piston_bes,
+        piston_sounds,
+    );
+}
+
+/// The post-write half of a redstone pass's piston output: the consumed
+/// block events (`ClientboundBlockEventPacket` 0x08 — the client's own
+/// `triggerEvent` rebuilds the flight entities from it), each
+/// `PistonMovingBlockEntity`'s update tag, the `PushReaction.DESTROY`
+/// loot + break effect, and the extend/contract sounds. Runs after every
+/// world write so `block_at_dim` answers the post-move state — which is
+/// also why the event's block id resolves `moving_piston` cells back to
+/// their piston family first (vanilla's `blockEvent` carries the piston
+/// block, never `moving_piston`).
+fn drain_piston_pass_outputs(
+    reg: &BReg,
+    dim: DimId,
+    piston_drops: Vec<(RsPos, u32)>,
+    piston_events: Vec<(RsPos, u8, u8)>,
+    piston_bes: Vec<(RsPos, RsMovingPistonBe)>,
+    piston_sounds: Vec<(RsPos, bool)>,
+) {
+    // `PistonBaseBlock.triggerEvent`'s wire half: the consumed block event
+    // reaches clients after the world writes — vanilla's client-side
+    // `triggerEvent` rebuilds the flight entities from it, and the
+    // `block_entity_data` packets below carry their
+    // `PistonMovingBlockEntity.getUpdateTag` payloads.
+    if !piston_events.is_empty() {
+        let audience = client_snapshot();
+        for (RsPos(x, y, z), action, param) in piston_events {
+            // A retraction event fires while the base cell already reads
+            // `moving_piston`; vanilla's packet names the piston block —
+            // the flight state's TYPE prop is the piston family.
+            let cell = block_at_dim(dim, x, y, z);
+            let block_id = if reg.name_of(cell) == "minecraft:moving_piston" {
+                let piston_name = match reg.get_prop(cell, "type").as_deref() {
+                    Some("sticky") => "minecraft:sticky_piston",
+                    _ => "minecraft:piston",
+                };
+                reg.block_id_of(reg.state_of(piston_name, None))
+            } else {
+                reg.block_id_of(cell)
+            };
+            broadcast_block_event_dim_block(&audience, dim, (x, y, z), action, param, block_id);
+        }
+    }
+    for (RsPos(x, y, z), be) in piston_bes {
+        send_moving_piston_be_update(reg, dim, x, y, z, &be);
+    }
+    for (RsPos(x, y, z), extending) in piston_sounds {
+        let (name, pitch) = if extending {
+            (
+                "block.piston.extend",
+                0.6 + 0.25 * piston_pitch_frac(dim, x, y, z, true),
+            )
+        } else {
+            (
+                "block.piston.contract",
+                0.6 + 0.15 * piston_pitch_frac(dim, x, y, z, false),
+            )
+        };
+        play_world_sound(
+            dim,
+            name,
+            SOUND_SOURCE_BLOCKS,
+            f64::from(x) + 0.5,
+            f64::from(y) + 0.5,
+            f64::from(z) + 0.5,
+            0.5,
+            pitch,
+        );
+    }
+    // `moveBlocks`' `PushReaction.DESTROY` arm: `dropResources` (the loot
+    // pipeline, unconditional per `dfy.a(dtc,dcx,jd,dqh)` — no doTileDrops
+    // gate) plus the 2001 break effect; vanilla skips the effect for FIRE.
+    for (RsPos(x, y, z), st) in piston_drops {
+        if reg.name_of(st) != "minecraft:fire" {
+            let mut p = Vec::with_capacity(13);
+            p.extend_from_slice(&2001i32.to_be_bytes());
+            write_pos(&mut p, x, y, z);
+            p.extend_from_slice(&(st as i32).to_be_bytes());
+            p.push(0);
+            broadcast_near(dim, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, -1, |_c| {
+                (0x28, p.clone())
+            });
+        }
+        if let Some(stacks) = block_loot_drop_stacks(st, None, Some((dim, x, y, z))) {
+            for stack in stacks {
+                drop_live_stack_dim(
+                    dim,
+                    (
+                        f64::from(x) + 0.5,
+                        f64::from(y) + 0.5,
+                        f64::from(z) + 0.5,
+                    ),
+                    stack,
+                );
+            }
+        }
+    }
+}
+
+/// Vanilla's `0.6 + rand * range` piston pitch, drawn from the world's
+/// seeded per-position RNG (`use_random`) so the value is deterministic
+/// per activation site instead of a fresh `Math.random` each call.
+fn piston_pitch_frac(dim: DimId, x: i32, y: i32, z: i32, extending: bool) -> f32 {
+    let salt = if extending { 0x9E37_79B9_7F4A_7C15u64 } else { 0x85EB_CA77_C2B2_AE63u64 };
+    (use_random(dim, x, y, z, salt) % 1000) as f32 / 1000.0
+}
+
+/// `PistonMovingBlockEntity.getUpdateTag` (`dsy.a(ub, jo$a)` →
+/// `ClientboundBlockEntityDataPacket`): `blockState`/`facing`/`extending`/
+/// `progress`/`source` plus the position and `minecraft:piston` type id.
+/// The client animates the flight locally — the server never resends
+/// progress, so this packet ships once per `newMovingBlockEntity` call.
+fn send_moving_piston_be_update(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32, be: &RsMovingPistonBe) {
+    let Some(facts) = crate::block_registry::block_entity_facts() else { return };
+    let Some(type_id) = facts.type_id_of("minecraft:piston") else {
+        return;
+    };
+    // `dsy.saveAdditional` writes exactly five keys — position and type id
+    // travel in the packet header, not the tag.
+    let mut nbt = Vec::with_capacity(96);
+    nbt.push(10); // anonymous TAG_Compound
+    // `NbtUtils.writeBlockState`: `{Name, Properties{...}}` of the moved state.
+    nbt.push(10);
+    nbt_str(&mut nbt, "blockState");
+    nbt.push(8);
+    nbt_str(&mut nbt, "Name");
+    nbt_str(&mut nbt, reg.name_of(be.moved_state));
+    nbt.push(10);
+    nbt_str(&mut nbt, "Properties");
+    if let Some(properties) = reg.properties_of(be.moved_state) {
+        for (key, value) in properties {
+            nbt.push(8);
+            nbt_str(&mut nbt, &key);
+            nbt_str(&mut nbt, &value);
+        }
+    }
+    nbt.push(0);
+    nbt.push(3);
+    nbt_str(&mut nbt, "facing");
+    nbt.extend_from_slice(&(be.direction as i32).to_be_bytes());
+    nbt.push(5);
+    nbt_str(&mut nbt, "progress");
+    // `dsy`'s NBT `progress` is `progressO` — `progress` one game tick back.
+    nbt.extend_from_slice(&be.progress_o.to_be_bytes());
+    for (name, value) in [
+        ("extending", be.extending as u8),
+        ("source", be.source as u8),
+    ] {
+        nbt.push(1);
+        nbt_str(&mut nbt, name);
+        nbt.push(value);
+    }
+    nbt.push(0);
+    let mut packet = Vec::with_capacity(15 + nbt.len());
+    write_pos(&mut packet, x, y, z);
+    write_varint(&mut packet, i64::from(type_id));
+    packet.extend_from_slice(&nbt);
+    broadcast_chunk_dim_packet(dim, x >> 4, z >> 4, 0x07, &packet);
 }
 
 fn live_redstone_tick() {
@@ -18564,7 +18925,175 @@ fn live_redstone_tick() {
                 );
             }
         }
+        // `PistonMovingBlockEntity.tick` for every `moving_piston` block
+        // entity in flight: progress advances 0.5 per game tick and the
+        // finished ones write `updateFromNeighbourShapes(movedState)` at
+        // their cell — the landing `set_block` feeds `live_block_changed`
+        // so the neighbourChanged cascade vanilla runs on landing fires too.
+        let sweep = advance_moving_pistons(now);
+        for (dim, RsPos(x, y, z), be) in sweep.landed {
+            let Some(reg) = breg() else { continue };
+            if reg.name_of(block_at_dim(dim, x, y, z)) != "minecraft:moving_piston" {
+                continue;
+            }
+            if set_block_if_dim(dim, x, y, z, moving_piston_landing(reg, &be), None) {
+                note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+            }
+        }
+        for (dim, pos, be, delta) in sweep.flying {
+            if delta > 0.0 {
+                moving_piston_push_entities(dim, pos, &be, delta);
+            }
+        }
     });
+}
+
+/// `PistonMovingBlockEntity.moveCollidedEntities` + `moveStuckEntities`
+/// (`dsy.a(dcw,jd,float,dsy)` / `dsy.b(...)`): entities whose AABB
+/// intersects the moved block's swept volume are displaced along the
+/// movement direction, a slime payload stamps its launch velocity, and a
+/// horizontal honey payload drags the airborne entities above it.
+///
+/// Bounded versus vanilla: the moved block's collision shape is its cell's
+/// unit cube (pushed `NORMAL`-reaction states are almost always full
+/// blocks), the swept query box stretches *forward* along the movement by
+/// this tick's progress delta like `getMovementArea`, the push distance is
+/// the axis overlap capped at the delta plus 0.01 — `entity.move
+/// (MoverType.PISTON)`'s own collision resolution is not reproduced — and
+/// non-mob entities other than players are not pushed (item frames,
+/// armor stands, projectiles keep vanilla's narrower entity set anyway).
+fn moving_piston_push_entities(dim: DimId, pos: RsPos, be: &RsMovingPistonBe, delta: f32) {
+    let Some(reg) = breg() else { return };
+    // `dsy.f()`: movement direction is `direction` extending, opposite
+    // retracting; `dsy.e(p)`: the render offset is `p - 1` extending,
+    // `1 - p` retracting, along `direction`.
+    let (mdir, offset) = if be.extending {
+        (be.direction, f64::from(be.progress) - 1.0)
+    } else {
+        (be.direction.opposite(), 1.0 - f64::from(be.progress))
+    };
+    let (dx, dy, dz) = mdir.offset();
+    let (ox, oy, oz) = be.direction.offset();
+    let base = EntityAabb {
+        min_x: f64::from(pos.0) + f64::from(ox) * offset,
+        min_y: f64::from(pos.1) + f64::from(oy) * offset,
+        min_z: f64::from(pos.2) + f64::from(oz) * offset,
+        max_x: f64::from(pos.0) + f64::from(ox) * offset + 1.0,
+        max_y: f64::from(pos.1) + f64::from(oy) * offset + 1.0,
+        max_z: f64::from(pos.2) + f64::from(oz) * offset + 1.0,
+    };
+    // `getMovementArea(shapeAABB, dir, delta)`: the moved cube stretched
+    // FORWARD along the travel axis by this tick's progress — entities in
+    // the leading edge are what the block is about to occupy.
+    let d = f64::from(delta);
+    let swept = EntityAabb {
+        min_x: base.min_x - if dx < 0 { d } else { 0.0 },
+        min_y: base.min_y - if dy < 0 { d } else { 0.0 },
+        min_z: base.min_z - if dz < 0 { d } else { 0.0 },
+        max_x: base.max_x + if dx > 0 { d } else { 0.0 },
+        max_y: base.max_y + if dy > 0 { d } else { 0.0 },
+        max_z: base.max_z + if dz > 0 { d } else { 0.0 },
+    };
+    // `getMovement(sweptAABB, dir, entityAABB)`: the leading-face overlap —
+    // `max_axis - entity.min_axis` moving positive, mirrored negative.
+    let axis_overlap = |aabb: &EntityAabb| match (dx, dy, dz) {
+        (1, 0, 0) => swept.max_x - aabb.min_x,
+        (-1, 0, 0) => aabb.max_x - swept.min_x,
+        (0, 1, 0) => swept.max_y - aabb.min_y,
+        (0, -1, 0) => aabb.max_y - swept.min_y,
+        (0, 0, 1) => swept.max_z - aabb.min_z,
+        (0, 0, -1) => aabb.max_z - swept.min_z,
+        _ => 0.0,
+    };
+    let name = reg.name_of(be.moved_state);
+    let is_slime = name == "minecraft:slime_block";
+    let is_honey = name == "minecraft:honey_block";
+    // `moveStuckEntities`: a horizontal honey payload drags the entities in
+    // the 0.5-block band above its top face that are NOT supported by the
+    // moved block itself (`isSupportedBy(pos)` — entities standing on the
+    // honey move through the ordinary collision push instead).
+    let honey_top = if is_honey && mdir.axis() != RsAxis::Y {
+        Some(EntityAabb {
+            min_x: base.min_x,
+            min_y: base.max_y,
+            min_z: base.min_z,
+            max_x: base.max_x,
+            max_y: base.max_y + 0.500001,
+            max_z: base.max_z,
+        })
+    } else {
+        None
+    };
+    // One push decision shared by mobs and players: `push` is the
+    // swept-volume axis overlap capped at the tick's travel (`+ 0.01` is
+    // `moveEntityByPiston`'s epsilon); a qualifying honey-stuck entity is
+    // dragged the full delta.
+    let push_one = |aabb: EntityAabb, on_ground: bool| -> Option<f64> {
+        let mut push = 0.0f64;
+        if aabb.intersects(swept) {
+            let movement = axis_overlap(&aabb);
+            if movement > 0.0 {
+                push = movement.min(d) + 0.01;
+            }
+        }
+        if let Some(top) = honey_top {
+            // `moveStuckEntities` eligibility: on the ground, not supported
+            // by the moved cell (feet resting on its top face), inside the
+            // band — dragged the full delta.
+            let supported = aabb.min_y <= base.max_y + 0.02;
+            if on_ground && !supported && aabb.intersects(top) {
+                push = push.max(d);
+            }
+        }
+        (push > 0.0).then_some(push)
+    };
+    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if mob.dim != dim {
+            continue;
+        }
+        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = mob_dimensions(mob.etype);
+        let aabb = EntityAabb::from_dimensions(p.0, p.1, p.2, w, h);
+        let on_ground = mob_has_support_dim(dim, mob.etype, p.0, p.1, p.2);
+        let Some(push) = push_one(aabb, on_ground) else {
+            continue;
+        };
+        p.0 += f64::from(dx) * push;
+        p.1 += f64::from(dy) * push;
+        p.2 += f64::from(dz) * push;
+        drop(p);
+        if is_slime {
+            // `moveCollidedEntities`'s slime arm stamps the delta-movement
+            // axis to ±1 for every non-player entity.
+            let mut vel = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+            if dx != 0 {
+                vel[0] = f64::from(dx);
+            } else if dy != 0 {
+                vel[1] = f64::from(dy);
+            } else {
+                vel[2] = f64::from(dz);
+            }
+        }
+    }
+    // `moveCollidedEntities` runs for `Entity` — players included (the
+    // `!(entity instanceof ServerPlayer)` guard exempts them only from the
+    // slime velocity stamp). Player positions are client-authoritative, so
+    // this keeps the server-side AABB honest between position packets; the
+    // vanilla client predicts the same push locally.
+    for client in client_snapshot() {
+        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            continue;
+        }
+        let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        // Vanilla `EntityDimensions` for the player: 0.6 x 1.8.
+        let aabb = EntityAabb::from_dimensions(p.0, p.1, p.2, 0.6, 1.8);
+        let Some(push) = push_one(aabb, p.5) else {
+            continue;
+        };
+        p.0 += f64::from(dx) * push;
+        p.1 += f64::from(dy) * push;
+        p.2 += f64::from(dz) * push;
+    }
 }
 
 fn chunk_hotspot_quarantine() -> &'static ChunkHotspotQuarantine {
@@ -36202,6 +36731,11 @@ mod p8a_parity_tests {
                 sounds: Vec::new(),
                 tnt: Vec::new(),
                 note_blocks: Vec::new(),
+                piston_drops: Vec::new(),
+                piston_events: Vec::new(),
+                piston_bes: Vec::new(),
+                flight_writes: BTreeMap::new(),
+                piston_sounds: Vec::new(),
             };
             world.analog_signal(RsPos(x, y, z))
         };
@@ -36219,6 +36753,11 @@ mod p8a_parity_tests {
                 sounds: Vec::new(),
                 tnt: Vec::new(),
                 note_blocks: Vec::new(),
+                piston_drops: Vec::new(),
+                piston_events: Vec::new(),
+                piston_bes: Vec::new(),
+                flight_writes: BTreeMap::new(),
+                piston_sounds: Vec::new(),
             };
             world.analog_signal(RsPos(x, y, z))
         };
@@ -36448,6 +36987,11 @@ mod w3_live_wire_tests {
             sounds: Vec::new(),
             tnt: Vec::new(),
             note_blocks: Vec::new(),
+            piston_drops: Vec::new(),
+            piston_events: Vec::new(),
+            piston_bes: Vec::new(),
+            flight_writes: BTreeMap::new(),
+            piston_sounds: Vec::new(),
         }
     }
 
@@ -38064,6 +38608,11 @@ mod surv1b_main_tests {
                 sounds: Vec::new(),
                 tnt: Vec::new(),
                 note_blocks: Vec::new(),
+                piston_drops: Vec::new(),
+                piston_events: Vec::new(),
+                piston_bes: Vec::new(),
+                flight_writes: BTreeMap::new(),
+                piston_sounds: Vec::new(),
             };
             world.daylight_env(RsPos(0, 64, 0))
         };
@@ -38079,6 +38628,11 @@ mod surv1b_main_tests {
                 sounds: Vec::new(),
                 tnt: Vec::new(),
                 note_blocks: Vec::new(),
+                piston_drops: Vec::new(),
+                piston_events: Vec::new(),
+                piston_bes: Vec::new(),
+                flight_writes: BTreeMap::new(),
+                piston_sounds: Vec::new(),
             };
             world.daylight_env(RsPos(0, 64, 0))
         };

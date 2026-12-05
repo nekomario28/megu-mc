@@ -20243,12 +20243,16 @@ fn try_use_block_family(
         }
         return true;
     }
-    // `MovingPistonBlock.useWithoutItem`: a leftover moving-piston cell with no
-    // block entity is removed outright (server side only).
+    // `MovingPistonBlock.useWithoutItem`: a leftover moving-piston cell is
+    // removed outright only while its `PistonMovingBlockEntity` is already
+    // gone (`level.getBlockEntity(pos) == null`); a live flight record keeps
+    // the cell — vanilla returns PASS and the click falls through.
     if name == "minecraft:moving_piston" {
-        set_block_dim(dim, x, y, z, 0);
-        note_block_update_dim(dim, x, y, z, 0);
-        return true;
+        if !moving_piston_be_present(dim, RsPos(x, y, z)) {
+            set_block_dim(dim, x, y, z, 0);
+            note_block_update_dim(dim, x, y, z, 0);
+            return true;
+        }
     }
     // `DragonEggBlock.useWithoutItem`: teleport the egg to a random air cell
     // within ±15 x/z and ±7 y of the click, inside the world border; the scan
@@ -24967,9 +24971,23 @@ fn broadcast_block_event_dim(
     action: u8,
     param: u8,
 ) {
-    let Some(block) =
-        breg().and_then(|reg| reg.block_id_of(block_at_dim(dim, pos.0, pos.1, pos.2)))
-    else {
+    let block_id =
+        breg().and_then(|reg| reg.block_id_of(block_at_dim(dim, pos.0, pos.1, pos.2)));
+    broadcast_block_event_dim_block(audience, dim, pos, action, param, block_id);
+}
+
+/// `broadcast_block_event_dim` with the block id supplied by the caller —
+/// `PistonBaseBlock`'s retraction event fires while its cell already reads
+/// `moving_piston`, but vanilla's packet names the piston block itself.
+fn broadcast_block_event_dim_block(
+    audience: &[Arc<Client>],
+    dim: DimId,
+    pos: BlockPos,
+    action: u8,
+    param: u8,
+    block: Option<i32>,
+) {
+    let Some(block) = block else {
         return;
     };
     let mut body = Vec::with_capacity(12);

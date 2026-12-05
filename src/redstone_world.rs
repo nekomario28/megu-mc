@@ -271,6 +271,55 @@ fn piston_head_state(reg: &BReg, facing: RsDir, sticky: bool) -> Option<u32> {
     )
 }
 
+/// `Blocks.MOVING_PISTON.defaultBlockState().setValue(FACING, facing).setValue
+/// (TYPE, pistonType)` — `PistonBaseBlock.movingPistonState`, one state for
+/// every cell the event moves.
+fn moving_piston_state(reg: &BReg, facing: RsDir, sticky: bool) -> Option<u32> {
+    reg.checked_state(
+        "minecraft:moving_piston",
+        &[
+            ("facing".to_string(), facing.property().to_string()),
+            (
+                "type".to_string(),
+                if sticky { "sticky" } else { "normal" }.to_string(),
+            ),
+        ],
+    )
+}
+
+/// `this.defaultBlockState().setValue(FACING, ...)` on the piston base — the
+/// `movedState` a retraction's source entity carries, or the `extended=true`
+/// write `triggerEvent` lands after a successful extension.
+fn piston_base_state(reg: &BReg, sticky: bool, facing: RsDir, extended: bool) -> Option<u32> {
+    reg.checked_state(
+        if sticky {
+            "minecraft:sticky_piston"
+        } else {
+            "minecraft:piston"
+        },
+        &[
+            ("facing".to_string(), facing.property().to_string()),
+            ("extended".to_string(), extended.to_string()),
+        ],
+    )
+}
+
+/// `PistonMovingBlockEntity.tick`'s landing state: the tick writes
+/// `updateFromNeighbourShapes(movedState)` and then clears `WATERLOGGED`
+/// when the landed state carries it (`dsy.a(dcw,jd,dtc,dsy)` — the
+/// neighbour-shape fix-ups themselves, wall/fence reconnection, ride the
+/// `neighborChanged` wave the landing write already triggers).
+pub(crate) fn moving_piston_landing(reg: &BReg, be: &RsMovingPistonBe) -> u32 {
+    if reg
+        .get_prop(be.moved_state, "waterlogged")
+        .is_some_and(|value| value == "true")
+    {
+        reg.with_prop(be.moved_state, "waterlogged", "false")
+    } else {
+        be.moved_state
+    }
+}
+
 fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
     let mut properties = Vec::<(String, String)>::new();
     let mut prop = |key: &str, value: String| properties.push((key.into(), value));
@@ -611,35 +660,83 @@ trait RedstoneBlockWorld: RsWorldDim {
             .moving_at(self.dim_id(), pos, now)
     }
 
-    /// Record the mid-flight marker an extension leaves at a moved cell.
-    fn mark_moving_piston(&mut self, pos: RsPos, now: u64) {
+    /// `Level.setBlockEntity(newMovingBlockEntity(...))`: store the
+    /// `PistonMovingBlockEntity` record the moving cell's world state points
+    /// at — `moved_state`, `direction`, `extending`, `source` and the
+    /// 0.0-progress clock the engine's retraction rule reads.
+    fn mark_moving_piston(&mut self, pos: RsPos, be: RsMovingPistonBe) {
         live_piston_marks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .mark(self.dim_id(), pos, now);
+            .mark(self.dim_id(), pos, be);
     }
 
-    /// Drop the mid-flight marker (the one-tick-pulse "spit out" case, or a
-    /// retraction that actually pulls the block home).
-    fn clear_moving_piston(&mut self, pos: RsPos) {
+    /// Remove and return the flight entity — `PistonBaseBlock.triggerEvent`'s
+    /// `finalTick` inputs. The landing write is the caller's.
+    fn take_moving_piston(&mut self, pos: RsPos) -> Option<RsMovingPistonBe> {
         live_piston_marks()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear(self.dim_id(), pos);
+            .take(self.dim_id(), pos)
     }
+
+    /// `moveBlocks`' `PushReaction.DESTROY` arm: `dropResources` plus the
+    /// break effect the client plays (the `!FIRE` gate on
+    /// `addDestroyBlockEffect` lives in the host). Registry worlds that keep
+    /// no item pipeline record it for tests; the default drops it.
+    fn piston_destroy(&mut self, _pos: RsPos, _state: u32) {}
+
+    /// `Level.blockEvent`: the `ClientboundBlockEventPacket` a consumed
+    /// piston event puts on the wire (`action` 0/1/2, `param` the facing's
+    /// 3D data value). Registry-less hosts record or drop it.
+    fn piston_event(&mut self, _pos: RsPos, _action: u8, _param: u8) {}
+
+    /// `ServerLevel.isHandlingTick` for `checkIfExtend`'s sticky-drop
+    /// decision: a live pass on the tick thread answers true. Worlds that
+    /// cannot tell keep the `false` default.
+    fn piston_handling_tick(&self) -> bool {
+        false
+    }
+
+    /// `Level.setBlock` with vanilla's piston-flight write flags split from
+    /// the neighbor/client cascade: `neighbors` runs the
+    /// `neighborChanged`/mechanics fan-out, `clients` queues the block
+    /// update. `moveBlocks` writes flight cells with flags 68/20 (neither),
+    /// `toDestroy`/source clears with 18/82 (clients only) and the base's
+    /// EXTENDED flip with 67 (both) — hosts with a single write path may
+    /// ignore the split.
+    fn apply_redstone_flight_change(
+        &mut self,
+        pos: RsPos,
+        state: u32,
+        comparator_output: Option<u8>,
+        neighbors: bool,
+        clients: bool,
+    ) {
+        let _ = (neighbors, clients);
+        self.apply_redstone_change(pos, state, comparator_output);
+    }
+
+    /// `PistonBaseBlock.triggerEvent`'s `level.playSound`: extend plays
+    /// `block.piston.extend`, retract `block.piston.contract`, at the base
+    /// position to nearby clients.
+    fn piston_sound(&mut self, _pos: RsPos, _extending: bool) {}
 }
 
-/// Per-position `moving_piston` flight markers for worlds that keep no piston
-/// state of their own (the live dimensions). Vanilla stores these on the
-/// `moving_piston` block entity for the two game ticks a pushed cell is in
-/// flight; the table expires entries lazily on read and eagerly on mark.
+/// Per-position `moving_piston` block-entity records for worlds that keep no
+/// block-entity store of their own (the live dimensions). Vanilla hangs
+/// these on the `moving_piston` block entity for the two game ticks a pushed
+/// cell is in flight; the table expires entries lazily on read and eagerly
+/// on mark, and the live tick lands the finished ones through
+/// [`take_landed_moving_pistons`].
 ///
 /// Keyed by `(dimension, position)`: same-coordinate pistons in the
-/// Overworld and the Nether must never share a mark. Views that cannot name
-/// their dimension share the `None` bucket — the pre-dimension behaviour.
+/// Overworld and the Nether must never share a record. Views that cannot
+/// name their dimension share the `None` bucket — the pre-dimension
+/// behaviour.
 #[derive(Default)]
-struct LivePistonMarks {
-    moving: BTreeMap<(Option<crate::worldgen::DimId>, RsPos), RsMovingPiston>,
+pub(crate) struct LivePistonMarks {
+    moving: BTreeMap<(Option<crate::worldgen::DimId>, RsPos), RsMovingPistonBe>,
 }
 
 fn live_piston_marks() -> &'static Mutex<LivePistonMarks> {
@@ -649,7 +746,9 @@ fn live_piston_marks() -> &'static Mutex<LivePistonMarks> {
 
 impl LivePistonMarks {
     /// `PistonMovingBlockEntity.tick` catch-up: `progress += 0.5` per elapsed
-    /// game tick; the entity is gone once progress reaches 1.0.
+    /// game tick; the entity is gone once progress reaches 1.0. `now` is the
+    /// host's server-tick index — each server tick advances game time by
+    /// `GAME_TICKS_PER_TICK` game ticks.
     fn moving_at(
         &mut self,
         dim: Option<crate::worldgen::DimId>,
@@ -657,33 +756,130 @@ impl LivePistonMarks {
         now: u64,
     ) -> Option<RsMovingPiston> {
         let key = (dim, pos);
-        let moving = self.moving.get_mut(&key)?;
-        if moving.last_ticked < now {
-            moving.progress += 0.5 * (now - moving.last_ticked) as f32;
-            moving.last_ticked = now;
+        let be = self.moving.get_mut(&key)?;
+        if be.last_ticked < now {
+            let elapsed_gt = (now - be.last_ticked) * u64::from(GAME_TICKS_PER_TICK);
+            let before = be.progress;
+            be.progress = (be.progress + 0.5 * elapsed_gt as f32).min(1.0);
+            if elapsed_gt > 0 {
+                // `dsy.c = dsy.b` runs before each tick's `+= 0.5`, so after
+                // `elapsed` game ticks `progressO` is the value `progress`
+                // held `elapsed - 1` increments ago.
+                be.progress_o = (before + 0.5 * (elapsed_gt - 1) as f32).min(1.0);
+            }
+            be.last_ticked = now;
         }
-        if moving.progress >= 1.0 {
-            self.moving.remove(&key);
-            return None;
-        }
-        Some(*moving)
+        // The record stays until `advance_moving_pistons` lands it — a
+        // matured-but-unticked entity still exists for `checkIfExtend`'s
+        // retraction choice, exactly like vanilla's not-yet-ticked BE.
+        Some(be.projection())
     }
 
-    fn mark(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos, now: u64) {
+    fn mark(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos, be: RsMovingPistonBe) {
+        // Stale-record sweep: a flight lasts ~3 game ticks, so anything stamped
+        // more than ~4 game ticks (in the host's server ticks) before this mark
+        // is a leak, not a flight.
+        let stale_window = (4 / u64::from(GAME_TICKS_PER_TICK)).max(1);
         self.moving
-            .retain(|_, m| now.saturating_sub(m.last_ticked) < 4);
-        self.moving.insert(
-            (dim, pos),
-            RsMovingPiston {
-                progress: 0.0,
-                last_ticked: now,
-            },
-        );
+            .retain(|_, m| be.last_ticked.saturating_sub(m.last_ticked) < stale_window);
+        self.moving.insert((dim, pos), be);
     }
 
+    fn take(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> Option<RsMovingPistonBe> {
+        self.moving.remove(&(dim, pos))
+    }
+
+    /// Whether a `moving_piston` block entity record exists at `pos` —
+    /// `MovingPistonBlock.useWithoutItem`'s `getBlockEntity(pos) == null`
+    /// check: only a cell whose entity is gone is removed on click.
+    fn present(&self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> bool {
+        self.moving.contains_key(&(dim, pos))
+    }
+
+    /// Forget any record at `pos` without landing it — `MovingPistonBlock`'s
+    /// block-entity dies with a genuine block-identity replacement.
     fn clear(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) {
         self.moving.remove(&(dim, pos));
     }
+}
+
+/// `moving_piston` forget on block-identity replacement: vanilla's entity is
+/// bound to the cell's block, so a non-piston write simply drops the record
+/// (`finalTick` landing runs only through `PistonBaseBlock`'s explicit
+/// calls, which take the record themselves).
+pub(crate) fn clear_moving_piston_be(dim: crate::worldgen::DimId, pos: RsPos) {
+    live_piston_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear(Some(dim), pos);
+}
+
+/// `level.getBlockEntity(pos) != null` for a `moving_piston` cell —
+/// `MovingPistonBlock.useWithoutItem` removes the cell only when its
+/// `PistonMovingBlockEntity` is already gone.
+pub(crate) fn moving_piston_be_present(
+    dim: crate::worldgen::DimId,
+    pos: RsPos,
+) -> bool {
+    live_piston_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .present(Some(dim), pos)
+}
+
+/// One `PistonMovingBlockEntity.tick` pass over the live records:
+/// `landed` entries finished (`progress` was already 1.0 at tick start —
+/// `dsy` checks `progressO` before adding this tick's 0.5, so a cell
+/// created at t lands at t + 3) and `flying` entries are still mid-flight
+/// with the progress delta this pass applied, for `moveCollidedEntities`.
+pub(crate) struct MovingPistonSweep {
+    pub(crate) landed: Vec<(crate::worldgen::DimId, RsPos, RsMovingPistonBe)>,
+    pub(crate) flying: Vec<(crate::worldgen::DimId, RsPos, RsMovingPistonBe, f32)>,
+}
+
+/// `PistonMovingBlockEntity.tick`'s per-game-tick advance for every live
+/// record: `progress += 0.5` per elapsed game tick (`now` is the host's
+/// server-tick index, `GAME_TICKS_PER_TICK` game ticks each). Finished
+/// records are removed and returned for the host to land —
+/// `updateFromNeighbourShapes(movedState)` at the cell (the `isSourcePiston
+/// -> AIR` branch is `dsy.k()`/finalTick-only: the tick path always lands
+/// the moved state).
+pub(crate) fn advance_moving_pistons(now: u64) -> MovingPistonSweep {
+    let mut sweep = MovingPistonSweep {
+        landed: Vec::new(),
+        flying: Vec::new(),
+    };
+    live_piston_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .moving
+        .retain(|(dim, pos), be| {
+            if be.progress >= 1.0 {
+                if let Some(dim) = dim {
+                    sweep.landed.push((*dim, *pos, *be));
+                }
+                return false;
+            }
+            let mut delta = 0.0f32;
+            if be.last_ticked < now {
+                let before = be.progress;
+                let elapsed_gt = (now - be.last_ticked) * u64::from(GAME_TICKS_PER_TICK);
+                be.progress = (be.progress + 0.5 * elapsed_gt as f32).min(1.0);
+                if elapsed_gt > 0 {
+                    // Same `progressO = progress`-before-increment rule as
+                    // `moving_at`: after `elapsed` game ticks it holds the
+                    // value `progress` had `elapsed - 1` increments ago.
+                    be.progress_o = (before + 0.5 * (elapsed_gt - 1) as f32).min(1.0);
+                }
+                be.last_ticked = now;
+                delta = be.progress - before;
+            }
+            if let Some(dim) = dim {
+                sweep.flying.push((*dim, *pos, *be, delta));
+            }
+            true
+        });
+    sweep
 }
 
 struct RedstoneWorldAdapter<'a, W> {
@@ -996,6 +1192,10 @@ impl<W: RedstoneBlockWorld> RedstoneWorld for RedstoneWorldAdapter<'_, W> {
     fn moving_piston_at(&self, pos: RsPos, now: u64) -> Option<RsMovingPiston> {
         self.world.moving_piston_at(pos, now)
     }
+
+    fn piston_handling_tick(&self) -> bool {
+        self.world.piston_handling_tick()
+    }
 }
 
 impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
@@ -1101,63 +1301,219 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
         self.world.ignite_tnt_cell(pos);
     }
 
-    /// `PistonBaseBlock.triggerEvent` applied to real registry states. Every
-    /// moved cell keeps its exact state id (properties included); the head
-    /// cell gets air on retract or a `piston_head` state on extend, and each
-    /// cell an extension displaces is stamped as a `moving_piston` flight
-    /// marker for the sticky-drop rule.
+    /// `moveBlocks`' per-cell loop: `toDestroy` cells drop through
+    /// `piston_destroy` then go air; `toMove` cells (reversed so a line
+    /// cannot clobber itself) leave `moving_piston` + a
+    /// `PistonMovingBlockEntity` carrying their pre-move state at the
+    /// destination; sources that are not another cell's destination go air.
+    /// Every write keeps vanilla's `Level.setBlock` flags: flight cells 68
+    /// (neither neighbors nor clients), `toDestroy`/source clears 18/82
+    /// (clients only) — the drain turns them into quiet writes.
+    fn apply_move_cells(
+        &mut self,
+        facing: RsDir,
+        extending: bool,
+        plan: &RsPistonPlan,
+        moving: Option<u32>,
+        now: u64,
+    ) {
+        let air = state_from_rs_block(self.reg, &RsBlock::Air)
+            .unwrap_or_else(|| self.reg.state_of("air", None));
+        let push_dir = if extending { facing } else { facing.opposite() };
+        for &cell in plan.to_destroy.iter().rev() {
+            let state = self.world.state_at(cell);
+            self.world.piston_destroy(cell, state);
+            // flag 18 = KNOWN_SHAPE|CLIENTS.
+            self.world
+                .apply_redstone_flight_change(cell, air, None, false, true);
+        }
+        for &cell in plan.to_move.iter().rev() {
+            let state = self.world.state_at(cell);
+            let dst = cell.relative(push_dir);
+            if let Some(mv) = moving {
+                // flag 68 = MOVE_BY_PISTON|INVISIBLE.
+                self.world
+                    .apply_redstone_flight_change(dst, mv, None, false, false);
+                self.world.mark_moving_piston(
+                    dst,
+                    RsMovingPistonBe {
+                        moved_state: state,
+                        direction: facing,
+                        extending,
+                        source: false,
+                        progress: 0.0,
+                        progress_o: 0.0,
+                        last_ticked: now,
+                    },
+                );
+            }
+        }
+        // `Level.setBlock(src, air, 82)` for sources that are not also a
+        // destination — a source is covered exactly when `cell - push_dir`
+        // is itself being pushed.
+        for &cell in &plan.to_move {
+            if !plan.to_move.iter().any(|&src| src.relative(push_dir) == cell) {
+                // flag 82 = MOVE_BY_PISTON|KNOWN_SHAPE|CLIENTS.
+                self.world
+                    .apply_redstone_flight_change(cell, air, None, false, true);
+            }
+        }
+    }
+
+    /// `PistonBaseBlock.triggerEvent` + `moveBlocks` over real registry
+    /// states: pushed cells and the head become `moving_piston` block states
+    /// carrying `PistonMovingBlockEntity` records (`RsMovingPistonBe`), the
+    /// base itself turns into `moving_piston` on retraction, and the block
+    /// event goes on the wire. `finalTick` landings run while the cell still
+    /// reads `moving_piston`, like vanilla's explicit calls.
+    ///
+    /// `TYPE` on `moving_piston` states: pushed cells always carry `normal`
+    /// (`MovingPistonBlock`'s default property — `moveBlocks` never sets it);
+    /// only the head entity and the retraction's base entity carry the
+    /// piston's own type.
     fn apply_piston_plan(
         &mut self,
         pos: RsPos,
         facing: RsDir,
         extending: bool,
         plan: &RsPistonPlan,
+        retract: RsPistonRetract,
         drop_pulled: bool,
         now: u64,
     ) -> bool {
-        let push_dir = if extending { facing } else { facing.opposite() };
         let air = state_from_rs_block(self.reg, &RsBlock::Air)
             .unwrap_or_else(|| self.reg.state_of("air", None));
-        // Collect every moved state before any origin clears, like the sim:
-        // a contiguous line cannot clobber itself mid-shift.
-        let moved: Vec<(RsPos, u32)> = if drop_pulled {
-            Vec::new()
-        } else {
-            plan.to_move
-                .iter()
-                .map(|&cell| (cell.steps(push_dir, 1), self.world.state_at(cell)))
-                .collect()
-        };
         let head = pos.relative(facing);
-        self.world.apply_redstone_change(head, air, None);
-        for &cell in &plan.to_destroy {
-            self.world.apply_redstone_change(cell, air, None);
-        }
-        if drop_pulled {
-            // Event 2 leaves the pushed block where it landed: the cells stay
-            // put and the mid-flight markers are consumed.
-            for &cell in &plan.to_move {
-                self.world.clear_moving_piston(cell);
-            }
-        } else {
-            for &cell in &plan.to_move {
-                self.world.apply_redstone_change(cell, air, None);
-            }
-            for (dst, state) in moved {
-                self.world.apply_redstone_change(dst, state, None);
-                if extending {
-                    self.world.mark_moving_piston(dst, now);
-                }
-            }
-            if extending {
-                let sticky = matches!(
-                    self.redstone_block(pos),
-                    RsBlock::Piston { sticky: true, .. }
+        let sticky = matches!(
+            self.redstone_block(pos),
+            RsBlock::Piston { sticky: true, .. }
+        );
+        let moving_pushed = moving_piston_state(self.reg, facing, false);
+        let moving_head = moving_piston_state(self.reg, facing, sticky);
+        if extending {
+            // `moveBlocks(true)`: destroy/moved cells first, then the head's
+            // source entity carrying the `piston_head` state, then
+            // `triggerEvent`'s flag-67 `extended=true` write on the base.
+            self.apply_move_cells(facing, true, plan, moving_pushed, now);
+            if let (Some(mv), Some(head_state)) =
+                (moving_head, piston_head_state(self.reg, facing, sticky))
+            {
+                // flag 68 for the head's flight cell too.
+                self.world
+                    .apply_redstone_flight_change(head, mv, None, false, false);
+                self.world.mark_moving_piston(
+                    head,
+                    RsMovingPistonBe {
+                        moved_state: head_state,
+                        direction: facing,
+                        extending: true,
+                        source: true,
+                        progress: 0.0,
+                        progress_o: 0.0,
+                        last_ticked: now,
+                    },
                 );
-                if let Some(head_state) = piston_head_state(self.reg, facing, sticky) {
-                    self.world.apply_redstone_change(head, head_state, None);
+            }
+            if let Some(base) = piston_base_state(self.reg, sticky, facing, true) {
+                // flag 67 = MOVE_BY_PISTON|CLIENTS|NEIGHBORS — the full write.
+                self.world.apply_redstone_change(pos, base, None);
+            }
+            self.world.piston_sound(pos, true);
+            self.world.piston_event(pos, 0, facing as u8);
+        } else {
+            // `triggerEvent` retract order: `finalTick` a `moving_piston`
+            // entity already at the head cell (a mid-flight extension lands
+            // instantly — `dsy.k()`), then the base swaps to `moving_piston`
+            // carrying the retracted default state. `finalTick` only writes
+            // while the cell still reads `moving_piston`.
+            let head_is_flight =
+                self.reg.name_of(self.world.state_at(head)) == "minecraft:moving_piston";
+            if let Some(be) = self.world.take_moving_piston(head) {
+                if head_is_flight {
+                    let landed = if be.source {
+                        air
+                    } else {
+                        moving_piston_landing(self.reg, &be)
+                    };
+                    self.world.apply_redstone_change(head, landed, None);
                 }
             }
+            if let (Some(mv), Some(base)) =
+                (moving_head, piston_base_state(self.reg, sticky, facing, false))
+            {
+                // flag 20 suppresses the automatic cascade, but vanilla then
+                // calls `Level.blockUpdated(pos, MOVING_PISTON)` explicitly —
+                // neighbors DO re-evaluate while clients get no block update
+                // (their own `triggerEvent` predicts the flight).
+                self.world
+                    .apply_redstone_flight_change(pos, mv, None, true, false);
+                self.world.mark_moving_piston(
+                    pos,
+                    RsMovingPistonBe {
+                        moved_state: base,
+                        direction: facing,
+                        extending: false,
+                        source: true,
+                        progress: 0.0,
+                        progress_o: 0.0,
+                        last_ticked: now,
+                    },
+                );
+            }
+            let event = if drop_pulled { 2 } else { 1 };
+            // The sticky arm's two-out check runs for every sticky
+            // retraction before the pull gate: a qualifying extending
+            // `moving_piston` entity `finalTick`s in place (`pulledBack`)
+            // and skips `moveBlocks`/`removeBlock` entirely.
+            let mut pulled_back = false;
+            if sticky {
+                let two_out = pos.steps(facing, 2);
+                let qualifies = self
+                    .reg
+                    .name_of(self.world.state_at(two_out))
+                    == "minecraft:moving_piston"
+                    && self
+                        .world
+                        .moving_piston_at(two_out, now)
+                        .is_some_and(|m| m.direction == facing && m.extending);
+                if qualifies {
+                    if let Some(be) = self.world.take_moving_piston(two_out) {
+                        let landed = if be.source {
+                            air
+                        } else {
+                            moving_piston_landing(self.reg, &be)
+                        };
+                        self.world.apply_redstone_change(two_out, landed, None);
+                        pulled_back = true;
+                    }
+                }
+            }
+            if !pulled_back {
+                match retract {
+                    RsPistonRetract::Pull => {
+                        // `moveBlocks(false)` prelude: a `piston_head` still
+                        // at the head cell goes first (flag 20).
+                        if self.reg.name_of(self.world.state_at(head))
+                            == "minecraft:piston_head"
+                        {
+                            self.world
+                                .apply_redstone_flight_change(head, air, None, false, false);
+                        }
+                        self.apply_move_cells(facing, false, plan, moving_pushed, now);
+                    }
+                    RsPistonRetract::RemoveHead => {
+                        // `removeBlock(head, false)` — the full-notify air
+                        // write; covers non-sticky bases, the sticky gate
+                        // failing and the action-2 drop alike.
+                        self.world.apply_redstone_change(head, air, None);
+                    }
+                    // A failed `moveBlocks(false)` resolve: vanilla ignores
+                    // the result — no cell write at all.
+                    RsPistonRetract::Ignored => {}
+                }
+            }
+            self.world.piston_sound(pos, false);
+            self.world.piston_event(pos, event, facing as u8);
         }
         true
     }
@@ -1209,6 +1565,11 @@ pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, po
             sounds: Vec::new(),
             tnt: Vec::new(),
             note_blocks: Vec::new(),
+            piston_drops: Vec::new(),
+            piston_events: Vec::new(),
+            piston_bes: Vec::new(),
+            flight_writes: Default::default(),
+            piston_sounds: Vec::new(),
         };
         {
             let mut adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
@@ -1223,7 +1584,8 @@ pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, po
             world.note_blocks,
         )
     };
-    commit_live_redstone_effects(dim, writes, dispensers, sounds, tnt, note_blocks);
+    commit_redstone_writes(dim, writes, &BTreeMap::new());
+    commit_live_redstone_effects(dim, dispensers, sounds, tnt, note_blocks);
 }
 
 #[cfg(test)]
@@ -1243,18 +1605,27 @@ mod redstone_world_adapter_tests {
         use crate::worldgen::DimId;
         let pos = RsPos(4, 64, -2);
         let (overworld, nether) = (Some(DimId::Overworld), Some(DimId::Nether));
+        let be = |now| RsMovingPistonBe {
+            moved_state: 0,
+            direction: RsDir::East,
+            extending: true,
+            source: false,
+            progress: 0.0,
+            progress_o: 0.0,
+            last_ticked: now,
+        };
         let mut marks = LivePistonMarks::default();
-        marks.mark(overworld, pos, 10);
+        marks.mark(overworld, pos, be(10));
         // The Nether view at the same coordinates sees no in-flight marker.
         assert!(marks.moving_at(nether, pos, 10).is_none());
         assert!(marks.moving_at(overworld, pos, 10).is_some());
         // Marking the Nether independently does not disturb the Overworld one.
-        marks.mark(nether, pos, 10);
+        marks.mark(nether, pos, be(10));
         marks.clear(overworld, pos);
         assert!(marks.moving_at(nether, pos, 10).is_some());
         assert!(marks.moving_at(overworld, pos, 10).is_none());
         // Dimension-agnostic views share the `None` bucket.
-        marks.mark(None, pos, 10);
+        marks.mark(None, pos, be(10));
         assert!(marks.moving_at(None, pos, 10).is_some());
         assert!(marks.moving_at(overworld, pos, 10).is_none());
     }
