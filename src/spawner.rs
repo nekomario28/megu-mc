@@ -31,7 +31,7 @@ pub(crate) trait World {
 
 /// Placement family used by `NaturalSpawner` when checking a generated creature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CreaturePlacement { Ground, Water, Lava, Air }
+pub(crate) enum CreaturePlacement { Ground, Water, Lava, Unrestricted }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CreatureSpawnerData {
@@ -47,19 +47,20 @@ pub(crate) trait ChunkGenerationWorld {
     fn ground_spawnable(&mut self, kind: &str, pos: Pos) -> bool;
     fn water_spawnable(&mut self, kind: &str, pos: Pos) -> bool;
     fn lava_spawnable(&mut self, kind: &str, pos: Pos) -> bool;
-    fn air_spawnable(&mut self, kind: &str, pos: Pos) -> bool;
     fn add_creature(&mut self, kind: &str, pos: Pos);
 }
 
+/// `SpawnPlacements.<type>.isSpawnPositionOk` family for a creature-table
+/// kind — the same `spawn_placements` registration [`table_placement`] reads
+/// for the runtime passes, so the chunk-generation herd and the per-tick
+/// attempt cannot drift apart (turtle is `ON_GROUND`, not water; parrot is
+/// `ON_GROUND`, not air; fox/panda are `NO_RESTRICTIONS`; strider `IN_LAVA`).
 fn creature_placement(kind: &str) -> CreaturePlacement {
-    match kind {
-        "minecraft:cod" | "minecraft:salmon" | "minecraft:tropical_fish"
-        | "minecraft:pufferfish" | "minecraft:squid" | "minecraft:glow_squid"
-        | "minecraft:dolphin" | "minecraft:turtle" | "minecraft:axolotl"
-        | "minecraft:guardian" | "minecraft:elder_guardian" => CreaturePlacement::Water,
-        "minecraft:strider" => CreaturePlacement::Lava,
-        "minecraft:bat" | "minecraft:parrot" => CreaturePlacement::Air,
-        _ => CreaturePlacement::Ground,
+    match crate::table_placement(kind, crate::MobCategory::Creature) {
+        crate::SpawnPlacementType::OnGround => CreaturePlacement::Ground,
+        crate::SpawnPlacementType::InWater => CreaturePlacement::Water,
+        crate::SpawnPlacementType::InLava => CreaturePlacement::Lava,
+        crate::SpawnPlacementType::NoRestrictions => CreaturePlacement::Unrestricted,
     }
 }
 
@@ -104,7 +105,10 @@ pub(crate) fn spawn_mobs_for_chunk_generation(
                 CreaturePlacement::Ground => world.ground_spawnable(&entry.kind, pos),
                 CreaturePlacement::Water => world.water_spawnable(&entry.kind, pos),
                 CreaturePlacement::Lava => world.lava_spawnable(&entry.kind, pos),
-                CreaturePlacement::Air => world.air_spawnable(&entry.kind, pos),
+                // `SpawnPlacementTypes.NO_RESTRICTIONS.isSpawnPositionOk` answers
+                // `true` unconditionally; the kind's own predicate is the
+                // `checkSpawnRules` half this pass does not model.
+                CreaturePlacement::Unrestricted => true,
             };
             if accepted { world.add_creature(&entry.kind, pos); }
         }

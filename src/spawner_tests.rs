@@ -20,15 +20,32 @@ impl ChunkGenerationWorld for ChunkCreatureScene {
     fn lava_spawnable(&mut self, kind: &str, pos: Pos) -> bool {
         self.checks.push((CreaturePlacement::Lava, kind.to_owned(), pos)); self.accept
     }
-    fn air_spawnable(&mut self, kind: &str, pos: Pos) -> bool {
-        self.checks.push((CreaturePlacement::Air, kind.to_owned(), pos)); self.accept
-    }
     fn add_creature(&mut self, kind: &str, pos: Pos) { self.spawned.push((kind.to_owned(), pos)); }
 }
 
 fn seed_passing(probability: f32) -> u64 {
     (0..10_000).find(|seed| { let mut rng = Lcg::new(*seed); rng.next_f32() < probability })
         .expect("fixture seed passing probability")
+}
+
+/// `creature_placement` reads the same `spawn_placements` registration
+/// `table_placement` answers for the runtime passes: turtle is `ON_GROUND`
+/// (not water), parrot `ON_GROUND` (not air), fox/panda `NO_RESTRICTIONS`,
+/// strider `IN_LAVA`, guardian `IN_WATER`.
+#[test]
+fn chunk_generation_placement_uses_the_spawn_placements_registration() {
+    for (kind, expected) in [
+        ("minecraft:turtle", CreaturePlacement::Ground),
+        ("minecraft:parrot", CreaturePlacement::Ground),
+        ("minecraft:fox", CreaturePlacement::Unrestricted),
+        ("minecraft:panda", CreaturePlacement::Unrestricted),
+        ("minecraft:strider", CreaturePlacement::Lava),
+        ("minecraft:guardian", CreaturePlacement::Water),
+        ("minecraft:cod", CreaturePlacement::Water),
+        ("minecraft:sheep", CreaturePlacement::Ground),
+    ] {
+        assert_eq!(creature_placement(kind), expected, "{kind}");
+    }
 }
 
 fn plains_creature_spawners(biome: &str, category: &str) -> Vec<CreatureSpawnerData> {

@@ -3205,7 +3205,14 @@ fn live_natural_spawn_in_pack(
         if current.len() >= MOB_CAP {
             return false;
         }
-        let mob = new_live_mob(spec.id, dim, pos, spec.max_health, None);
+        // `Slime.finalizeSpawn` (`ckm.a`, inherited by `MagmaCube`) rolls the
+        // size before the entity exists; every other kind keeps the registry
+        // health and no size override.
+        let (hp, slime_size) = match natural_spawn_slime_vitals(kind) {
+            Some((size, hp)) => (hp, Some(size)),
+            None => (spec.max_health, None),
+        };
+        let mob = new_live_mob(spec.id, dim, pos, hp, slime_size);
         // `AgeableMob.finalizeSpawn` runs before the mob is registered, so the
         // newborn's first `set_entity_data` already carries `DATA_BABY_ID`.
         finalize_natural_spawn_baby(&mob, pack_index);
@@ -3262,9 +3269,11 @@ fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
         // gets, and what `Horse$HorseGroupData`/`Llama`'s group data pass as
         // `super(true)`.
         "sheep" | "cow" | "pig" | "chicken" | "mooshroom" | "horse" | "llama" | "goat"
-        | "turtle" | "camel" | "armadillo" | "sniffer" | "bee" | "cat" | "panda" => 0.05,
+        | "turtle" | "armadillo" | "sniffer" | "bee" | "cat" | "panda" => 0.05,
         // `AbstractHorse.finalizeSpawn`: `new AgeableMobGroupData(0.2F)`.
-        "donkey" | "mule" => 0.20,
+        // `Camel.finalizeSpawn` chains straight into it with no group-data
+        // override of its own, so it shares the donkey/mule 20%.
+        "camel" | "donkey" | "mule" => 0.20,
         // `Rabbit$RabbitGroupData`, `Ocelot` and `PolarBear` pass `1.0F`.
         "rabbit" | "ocelot" | "polar_bear" => 1.0,
         // `Fox$FoxGroupData` passes `super(false)` and then makes its own third
@@ -3300,6 +3309,29 @@ fn natural_baby_override_odds(short_name: &str) -> f32 {
         "piglin" | "hoglin" => 0.20,
         _ => 0.0,
     }
+}
+
+/// `Slime.finalizeSpawn` (`ckm.a`, inherited by `MagmaCube`): `size =
+/// nextInt(3)`; a size below 2 then rolls `nextFloat() < 0.5F *
+/// specialMultiplier` for `+1`; `setSize(1 << size, true)` writes the synced
+/// size and the `size²` health a fresh spawn carries. Returns the `SlimeSize`
+/// and spawn health for slime/magma_cube, `None` for every other kind.
+fn natural_spawn_slime_vitals(kind: &str) -> Option<(SlimeSize, f32)> {
+    let short = kind.strip_prefix("minecraft:").unwrap_or(kind);
+    if !matches!(short, "slime" | "magma_cube") {
+        return None;
+    }
+    let mut size = world_rng::next_below(3);
+    if size < 2 && world_rng::next_f64() < f64::from(0.5 * mob_spawn_special_multiplier()) {
+        size += 1;
+    }
+    let edge = 1u32 << size;
+    let slime_size = match edge {
+        1 => SlimeSize::Small,
+        2 => SlimeSize::Medium,
+        _ => SlimeSize::Large,
+    };
+    Some((slime_size, (edge * edge) as f32))
 }
 
 /// `AgeableMob.finalizeSpawn` (`bsl.a`) plus the non-`AgeableMob` overrides:
@@ -4003,14 +4035,6 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
         breg().is_some_and(|reg| {
             reg.name_of(block_at_dim(self.dim, pos.0, pos.1, pos.2)) == "minecraft:lava"
         })
-    }
-
-    fn air_spawnable(&mut self, _kind: &str, pos: (i32, i32, i32)) -> bool {
-        let Some(reg) = breg() else {
-            return false;
-        };
-        reg.is_air(block_at_dim(self.dim, pos.0, pos.1, pos.2))
-            && reg.is_air(block_at_dim(self.dim, pos.0, pos.1 + 1, pos.2))
     }
 
     fn add_creature(&mut self, kind: &str, pos: (i32, i32, i32)) {
@@ -9401,7 +9425,7 @@ mod finalize_spawn_and_breeding_tests {
     fn ageable_group_data_chances_are_the_constructor_arguments() {
         for kind in [
             "sheep", "cow", "pig", "chicken", "mooshroom", "horse", "llama", "goat", "turtle",
-            "camel", "armadillo", "sniffer", "bee", "cat", "panda",
+            "armadillo", "sniffer", "bee", "cat", "panda",
         ] {
             assert_eq!(
                 natural_baby_odds(kind, 1),
@@ -9409,7 +9433,10 @@ mod finalize_spawn_and_breeding_tests {
                 "{kind}: AgeableMobGroupData(true) defaults to 0.05F"
             );
         }
-        for kind in ["donkey", "mule"] {
+        // `Camel.finalizeSpawn` chains straight into
+        // `AbstractHorse.finalizeSpawn`, whose `AgeableMobGroupData(0.2F)`
+        // gives donkey/mule/camel the 20% chance.
+        for kind in ["camel", "donkey", "mule"] {
             assert_eq!(
                 natural_baby_odds(kind, 1),
                 0.20,
@@ -9456,6 +9483,32 @@ mod finalize_spawn_and_breeding_tests {
         }
         // An unlisted mob never spawns young through this seam.
         assert_eq!(natural_baby_odds("enderman", 1), 0.0);
+    }
+
+    /// `Slime.finalizeSpawn` (`ckm.a`, inherited by `MagmaCube`): `nextInt(3)`
+    /// picks the size, a size under 2 rolls `nextFloat() < 0.5F *
+    /// specialMultiplier` for `+1`, and `setSize(1 << size, true)` gives the
+    /// synced edge and `size²` health — Small 1, Medium 4, Large 16.
+    #[test]
+    fn slime_spawn_rolls_size_and_health_in_vanilla_order() {
+        let _guard = world_guard();
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x51A4E);
+        let mut seen = Vec::new();
+        for _ in 0..600 {
+            let (size, hp) = natural_spawn_slime_vitals("slime").expect("slime rolls");
+            seen.push((size, hp));
+        }
+        world_rng::restore(saved);
+        for (size, hp) in [
+            (SlimeSize::Small, 1.0f32),
+            (SlimeSize::Medium, 4.0),
+            (SlimeSize::Large, 16.0),
+        ] {
+            assert!(seen.contains(&(size, hp)), "{size:?} hp {hp}");
+        }
+        assert!(natural_spawn_slime_vitals("zombie").is_none());
+        assert!(natural_spawn_slime_vitals("magma_cube").is_some());
     }
 
     /// The headline number: a natural pink *baby* sheep is

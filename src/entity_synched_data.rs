@@ -1381,7 +1381,10 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
                 }
             }
         }
-        "llama" => {
+        // `Llama.finalizeSpawn` (strength then variant) is inherited by
+        // `TraderLlama`, which reaches it through `Llama.finalizeSpawn` after
+        // forcing its own group data adult.
+        "llama" | "trader_llama" => {
             // `Llama.finalizeSpawn`: strength first (float edge + int draw),
             // then the variant — the order the shared stream sees.
             let (strength, variant) = roll_llama_spawn();
@@ -1879,7 +1882,9 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                 pumpkin == SNOW_GOLEM_PUMPKIN_BIT,
             );
         }
-        "llama" => {
+        // `TraderLlama` shares `Llama`'s synched-data layout (strength 19,
+        // variant 20) and inherits the same `finalizeSpawn` rolls.
+        "llama" | "trader_llama" => {
             // AbstractHorse flags (17) / chested (18) stay default; strength
             // (19) and variant (20) are `int`.
             if let Some(s) = rolls.llama_strength {
@@ -2760,6 +2765,29 @@ mod tests {
             (150..700).contains(&high),
             "{high} of {N} reached 4-5, want about 320"
         );
+    }
+
+    /// `TraderLlama.finalizeSpawn` reaches `Llama.finalizeSpawn` after forcing
+    /// its own group data adult, so the spawn rolls strength then variant on
+    /// the shared stream exactly like a llama's.
+    #[test]
+    fn trader_llama_spawn_rolls_the_llama_strength_and_variant() {
+        let _guard = world_guard();
+        let etype = name_to_etype("trader_llama").expect("trader_llama is a registered type");
+        let mob = new_live_mob(
+            etype,
+            DimId::Overworld,
+            (0.5, 64.0, 0.5, 0.0, 0.0),
+            30.0,
+            None,
+        );
+        let saved = world_rng::saved_state();
+        world_rng::seed(0x7AA_DE5);
+        let rolls = roll_mob_meta(&mob, None);
+        assert!(rolls.llama_strength.is_some(), "trader_llama rolls strength");
+        assert!(rolls.llama_variant.is_some(), "trader_llama rolls variant");
+        world_rng::restore(saved);
+        forget_mob_meta(mob.eid);
     }
 
     /// W3 `TropicalFish.finalizeSpawn`'s 10% arm: `Util.getRandom(

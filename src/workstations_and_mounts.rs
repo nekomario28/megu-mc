@@ -1069,6 +1069,14 @@ fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> Entity
     if let Some(item) = weapon {
         eq.set(EquipmentSlot::MainHand, (item, 1u8, Vec::new()));
     }
+    // `Drowned.finalizeSpawn`: after `Zombie.finalizeSpawn`, an empty offhand
+    // takes a nautilus shell on `nextFloat() < 0.03F` (the guaranteed-drop
+    // flag has no equipment field yet).
+    if name == "drowned" && (roll >> 44) % 1_000 < 30 {
+        if let Some(item) = name_to_item("nautilus_shell") {
+            eq.set(EquipmentSlot::OffHand, (item, 1u8, Vec::new()));
+        }
+    }
     eq
 }
 
@@ -1127,6 +1135,9 @@ fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<
         "zombified_piglin" => arm("golden_sword", false),
         "piglin_brute" => arm("golden_axe", false),
         "vex" => arm("iron_sword", true),
+        // `Illusioner.finalizeSpawn`: `setItemSlot(MAINHAND, BOW)` before the
+        // `SpellcasterIllager`/`Monster` chain rolls armour.
+        "illusioner" => arm("bow", true),
         // `Drowned.populateDefaultEquipmentSlots` has no `super` call: a 10%
         // `nextFloat() > 0.9F` gate, then `nextInt(16) < 10` trident else rod.
         "drowned" => {
@@ -2791,6 +2802,9 @@ mod workstations_and_mounts_tests {
         assert_eq!(main("zombified_piglin", 3, 0), item("golden_sword"));
         assert_eq!(main("piglin_brute", 3, 0), item("golden_axe"));
         assert_eq!(main("vex", 3, 0), item("iron_sword"));
+        // `Illusioner.finalizeSpawn`: `setItemSlot(MAINHAND, BOW)` before the
+        // `SpellcasterIllager`/`Monster` armour roll.
+        assert_eq!(main("illusioner", 3, 0), item("bow"));
         // Piglin: bit 0 of the roll picks golden sword vs crossbow.
         assert_eq!(main("piglin", 3, 0), item("golden_sword"));
         assert_eq!(main("piglin", 3, 1), item("crossbow"));
@@ -2820,6 +2834,20 @@ mod workstations_and_mounts_tests {
         assert_eq!(main("drowned", 3, 100 << 32), 0);
         // The gate does not depend on difficulty.
         assert_eq!(main("drowned", 1, 100 << 32), 0);
+
+        // `Drowned.finalizeSpawn`: an empty offhand takes a nautilus shell on
+        // `nextFloat() < 0.03F` — the roll's bits 44..53 are that draw.
+        assert_eq!(
+            *default_mob_equipment("drowned", 3, 0).get(EquipmentSlot::OffHand),
+            (item("nautilus_shell"), 1, Vec::new())
+        );
+        // Bits 44..53 = 32 is outside the 3% roll; the weapon gate still
+        // passes and the main-hand pick is unaffected.
+        assert_eq!(
+            *default_mob_equipment("drowned", 3, 32 << 44).get(EquipmentSlot::OffHand),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(main("drowned", 3, 32 << 44), item("trident"));
     }
 
     #[test]

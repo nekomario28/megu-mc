@@ -1092,8 +1092,10 @@ impl OverworldSpawnRules {
             | "minecraft:horse"
             | "minecraft:llama"
             | "minecraft:mule"
+            | "minecraft:panda"
             | "minecraft:pig"
-            | "minecraft:sheep" => animal_rules(ANIMALS_SPAWNABLE_ON),
+            | "minecraft:sheep"
+            | "minecraft:trader_llama" => animal_rules(ANIMALS_SPAWNABLE_ON),
             "minecraft:fox" => animal_rules(FOXES_SPAWNABLE_ON),
             "minecraft:frog" => animal_rules(FROGS_SPAWNABLE_ON),
             "minecraft:goat" => animal_rules(GOATS_SPAWNABLE_ON),
@@ -1144,11 +1146,26 @@ impl OverworldSpawnRules {
     }
 }
 
-/// `SpawnPlacements` placement type for a spawner-table kind. Water tables need
-/// a water cell; the guardian registrations name `IN_WATER` explicitly
-/// (`buk.<clinit>` rows 5 and 62); everything else that reaches the generic
-/// attempt is `ON_GROUND`, including the bat.
+/// `SpawnPlacements` placement type for a spawner-table kind. The jar-extracted
+/// `spawn_placements` rows in `assets/vanilla_world_facts_1211.json` answer the
+/// kind's own `SpawnPlacements.register` placement — guardian/elder_guardian
+/// `in_water`, strider `in_lava`, fox/panda/trader_llama `no_restrictions`,
+/// everything else `on_ground`. Without that artifact the pinned `buk.<clinit>`
+/// registrations below answer the same rows by hand (documented debt, same as
+/// [`OverworldSpawnRules::table_rules`]); a kind with no registration keeps the
+/// category shape: the water tables need a water cell.
 pub(crate) fn table_placement(kind: &str, table_category: MobCategory) -> SpawnPlacementType {
+    if let Some(placement) = spawn_placement_row(kind)
+        .and_then(|row| row.get("placement_type"))
+        .map(|value| value.str())
+    {
+        return match placement {
+            "in_water" => SpawnPlacementType::InWater,
+            "in_lava" => SpawnPlacementType::InLava,
+            "no_restrictions" => SpawnPlacementType::NoRestrictions,
+            _ => SpawnPlacementType::OnGround,
+        };
+    }
     match table_category {
         MobCategory::Axolotls
         | MobCategory::UndergroundWaterCreature
@@ -1156,10 +1173,14 @@ pub(crate) fn table_placement(kind: &str, table_category: MobCategory) -> SpawnP
         | MobCategory::WaterAmbient => SpawnPlacementType::InWater,
         _ => match kind {
             "minecraft:guardian" | "minecraft:elder_guardian" => SpawnPlacementType::InWater,
-            // `buk.<clinit>` registers `FOX` (row 1091) and `PANDA` (row 1125)
-            // against `NO_RESTRICTIONS` so snow/non-full `#*_spawnable_on`
-            // surfaces are not rejected by `ON_GROUND`'s sturdy-face test.
-            "minecraft:fox" | "minecraft:panda" => SpawnPlacementType::NoRestrictions,
+            "minecraft:strider" => SpawnPlacementType::InLava,
+            // `buk.<clinit>` registers FOX (row 1091), PANDA (row 1125) and
+            // TRADER_LLAMA (row 1159) against NO_RESTRICTIONS so snow/non-full
+            // `#*_spawnable_on` surfaces are not rejected by ON_GROUND's
+            // sturdy-face test.
+            "minecraft:fox" | "minecraft:panda" | "minecraft:trader_llama" => {
+                SpawnPlacementType::NoRestrictions
+            }
             _ => SpawnPlacementType::OnGround,
         },
     }
@@ -1975,6 +1996,11 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
     };
     static RULES: OnceLock<OverworldSpawnRules> = OnceLock::new();
     let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
+    // `table_rules` reads player feet for the rows that exclude a nearby
+    // player; project the `(x, y, z)` tuples once per tick, and keep the
+    // registry for the generic attempt's placement site.
+    let player_cells: Vec<[f64; 3]> = players.iter().map(|&(x, y, z)| [x, y, z]).collect();
+    let reg = breg();
     let mut sorted_chunks: Vec<(i32, i32)> = spawn_chunks.iter().copied().collect();
     sorted_chunks.sort_unstable();
     for &(cx, cz) in &sorted_chunks {
@@ -2030,28 +2056,11 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
                         entry
                     }
                 };
-                if !matches!(
-                    entry.kind.as_str(),
-                    "minecraft:bogged"
-                        | "minecraft:creeper"
-                        | "minecraft:drowned"
-                        | "minecraft:enderman"
-                        | "minecraft:husk"
-                        | "minecraft:ocelot"
-                        | "minecraft:skeleton"
-                        | "minecraft:slime"
-                        | "minecraft:spider"
-                        | "minecraft:stray"
-                        | "minecraft:witch"
-                        | "minecraft:zombie"
-                        | "minecraft:zombie_villager"
-                ) || !entries.iter().any(|current| std::ptr::eq(current, entry))
-                {
+                // Vanilla tests membership of the selected SpawnerData object
+                // in the current position's list after crossing a biome edge.
+                if !entries.iter().any(|current| std::ptr::eq(current, entry)) {
                     continue;
                 }
-                let mob = OverworldSpawnMob::from_id(&entry.kind)
-                    .expect("nightly monster dispatch covers every matched kind");
-                let etype = name_to_etype(&entry.kind).expect("registered nightly monster");
                 // Streaming can generate chunks while holding the client cache
                 // lock. Copy the light sources before taking the world-write guard.
                 let light_sources = sources.entry(chunk).or_insert_with(|| {
@@ -2066,14 +2075,45 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
                     );
                     nearby
                 });
-                match try_nightly_monster_at(dim, pos, mob, etype, cap, light_sources, rules) {
-                    NightlySpawnAttempt::Rejected => continue,
-                    NightlySpawnAttempt::AtCap => return,
-                    NightlySpawnAttempt::Spawned => {
-                        chunk_spawned += 1;
-                        // `getMaxSpawnClusterSize` bounds one chunk's packs.
-                        if chunk_spawned >= NIGHTLY_MONSTER_CLUSTER_LIMIT {
-                            break 'packs;
+                match OverworldSpawnMob::from_id(&entry.kind) {
+                    Some(mob) => {
+                        let etype =
+                            name_to_etype(&entry.kind).expect("registered nightly monster");
+                        match try_nightly_monster_at(
+                            dim, pos, mob, etype, cap, light_sources, rules,
+                        ) {
+                            NightlySpawnAttempt::Rejected => continue,
+                            NightlySpawnAttempt::AtCap => return,
+                            NightlySpawnAttempt::Spawned => {
+                                chunk_spawned += 1;
+                                // `getMaxSpawnClusterSize` bounds one chunk's packs.
+                                if chunk_spawned >= NIGHTLY_MONSTER_CLUSTER_LIMIT {
+                                    break 'packs;
+                                }
+                            }
+                        }
+                    }
+                    // A monster-table kind `OverworldSpawnMob` does not model —
+                    // the `spawn_overrides` rows (`monument`'s guardian,
+                    // `pillager_outpost`'s pillager) and any datapack kind —
+                    // answers its own `SpawnPlacements` registration through the
+                    // same placement + predicate attempt the category scratch
+                    // runs for its generic kinds.
+                    None => {
+                        if let Some(reg) = reg {
+                            if nightly_table_spawn_attempt(
+                                dim,
+                                pos,
+                                &entry.kind,
+                                reg,
+                                light_sources,
+                                &player_cells,
+                            ) {
+                                chunk_spawned += 1;
+                                if chunk_spawned >= NIGHTLY_MONSTER_CLUSTER_LIMIT {
+                                    break 'packs;
+                                }
+                            }
                         }
                     }
                 }
@@ -2464,6 +2504,77 @@ where
         return true;
     }
     false
+}
+
+/// `spawn_nightly_hostile_scratch`'s attempt for a monster-table kind
+/// `OverworldSpawnMob` does not model — today the `spawn_overrides` rows the
+/// pinned structures carry (`monument` → guardian, `pillager_outpost` →
+/// pillager) plus any datapack kind. The site check is
+/// [`table_placement_allows`] against the kind's own `SpawnPlacements`
+/// registration and the predicate is [`OverworldSpawnRules::table_rules`], the
+/// same two answers [`generic_spawn_attempt`] gives; the category
+/// `NaturalSpawnState`/`SpawnCostState` census that pass builds is not part of
+/// this scratch's model, so the attempt keeps this pass's own bounds — the
+/// per-chunk cluster limit and the monster-cap check inside
+/// [`live_natural_spawn`].
+fn nightly_table_spawn_attempt(
+    dim: DimId,
+    pos: NaturalSpawnPos,
+    kind: &str,
+    reg: &BReg,
+    light_sources: &GenSources,
+    players: &[[f64; 3]],
+) -> bool {
+    let clear = |state| {
+        !reg.is_collision_shape_full_block(state)
+            && !reg.is_liquid(state)
+            && !reg.in_tag(state, "minecraft:prevent_mob_spawning_inside")
+    };
+    let NaturalSpawnPos { x, y, z } = pos;
+    let support = block_at_dim(dim, x, y - 1, z);
+    let site = SpawnPlacementContext {
+        ground_supports_spawn: default_is_valid_spawn(
+            reg.side_solid(support, 1),
+            reg.luminance_of(support),
+        ),
+        clear_here: clear(block_at_dim(dim, x, y, z)),
+        clear_above: clear(block_at_dim(dim, x, y + 1, z)),
+        water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
+        above_redstone_conductor: reg.is_redstone_conductor(block_at_dim(dim, x, y + 1, z)),
+        ..SpawnPlacementContext::default()
+    };
+    if !table_placement_allows(kind, MobCategory::Monster, site)
+        || (table_placement(kind, MobCategory::Monster) == SpawnPlacementType::NoRestrictions
+            && !(site.clear_here && site.clear_above))
+    {
+        return false;
+    }
+    static RULES: OnceLock<OverworldSpawnRules> = OnceLock::new();
+    let rules = RULES.get_or_init(OverworldSpawnRules::vanilla);
+    let queries = LiveNaturalSpawnQueries {
+        dim,
+        reg,
+        sources: light_sources,
+    };
+    let rules_ok = match rules.table_rules(kind, pos, &queries, &mut WorldRngDraws, players) {
+        Some(allowed) => allowed,
+        // Kinds with no registration here keep the monster-table category
+        // shape, the same fallback `generic_spawn_attempt` applies.
+        None => {
+            !queries.is_peaceful()
+                && rules.dark_enough(pos, &queries, &mut WorldRngDraws)
+                && queries.is_valid_spawn(NaturalSpawnPos { y: pos.y - 1, ..pos })
+        }
+    };
+    if !rules_ok {
+        return false;
+    }
+    let yaw = nightly_spawn_float() * 360.0;
+    live_natural_spawn(
+        kind,
+        dim,
+        (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, yaw, 0.0),
+    )
 }
 
 /// The generic natural-spawn dispatch for custom dimensions: every registered
@@ -4722,11 +4833,13 @@ fn try_spawn_mob_group(
             ("minecraft:llama", ANIMALS_SPAWNABLE_ON),
             ("minecraft:mooshroom", MOOSHROOMS_SPAWNABLE_ON),
             ("minecraft:mule", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:panda", ANIMALS_SPAWNABLE_ON),
             ("minecraft:parrot", PARROTS_SPAWNABLE_ON),
             ("minecraft:pig", ANIMALS_SPAWNABLE_ON),
             ("minecraft:rabbit", RABBITS_SPAWNABLE_ON),
             ("minecraft:sheep", ANIMALS_SPAWNABLE_ON),
             ("minecraft:skeleton_horse", ANIMALS_SPAWNABLE_ON),
+            ("minecraft:trader_llama", ANIMALS_SPAWNABLE_ON),
             ("minecraft:wolf", WOLVES_SPAWNABLE_ON),
             ("minecraft:zombie_horse", ANIMALS_SPAWNABLE_ON),
         ] {
@@ -4764,6 +4877,32 @@ fn try_spawn_mob_group(
                     .unwrap(),
                 "{kind} at raw brightness 8"
             );
+        }
+    }
+
+    /// `table_placement` answers the `SpawnPlacements` registration: the
+    /// jar-extracted `spawn_placements` rows first, the pinned `buk.<clinit>`
+    /// fallback when the artifact is absent. Guardian/elder_guardian are
+    /// `in_water`, strider `in_lava`, fox/panda/trader_llama `no_restrictions`
+    /// (snow and non-full spawnable-on surfaces), turtle/parrot `on_ground`.
+    #[test]
+    fn table_placement_matches_the_spawn_placements_registrations() {
+        for (kind, category, expected) in [
+            ("minecraft:guardian", MobCategory::Monster, SpawnPlacementType::InWater),
+            ("minecraft:elder_guardian", MobCategory::Monster, SpawnPlacementType::InWater),
+            ("minecraft:strider", MobCategory::Creature, SpawnPlacementType::InLava),
+            ("minecraft:fox", MobCategory::Creature, SpawnPlacementType::NoRestrictions),
+            ("minecraft:panda", MobCategory::Creature, SpawnPlacementType::NoRestrictions),
+            (
+                "minecraft:trader_llama",
+                MobCategory::Creature,
+                SpawnPlacementType::NoRestrictions,
+            ),
+            ("minecraft:turtle", MobCategory::Creature, SpawnPlacementType::OnGround),
+            ("minecraft:parrot", MobCategory::Creature, SpawnPlacementType::OnGround),
+            ("minecraft:sheep", MobCategory::Creature, SpawnPlacementType::OnGround),
+        ] {
+            assert_eq!(table_placement(kind, category), expected, "{kind}");
         }
     }
 
