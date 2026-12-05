@@ -297,7 +297,8 @@ class NeoForgeS3BatchTests(unittest.TestCase):
         codec = cls.root / "decode.rs"
         codec.write_text(f'#![allow(dead_code)]\n#[path = "{ROOT / "src/landing_types.rs"}"]\n'
                          f'mod landing_types;\n{DECODER}')
-        cls.checked("rustc", "--edition=2021", "--cfg", 'feature="neoforge-events"', codec,
+        cls.checked("rustc", "--edition=2021", "--cfg", 'feature="neoforge-events"',
+                    "--cfg", "test", codec,
                     "--extern", f"megu_core={core_rlib}", "-o", cls.codec)
         source = cls.root / "BatchCheck.java"
         source.write_text(BATCH_RUNNER)
