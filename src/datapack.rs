@@ -6295,12 +6295,12 @@ static BLOCK_SOUND_FACTS: OnceLock<Option<BlockSoundFacts>> = OnceLock::new();
 /// The generator, pinned in the artifact header so a hand-written or stale file is
 /// rejected instead of being read as data.
 const SOUND_FACTS_GENERATOR: &str = "tools/block_sound_facts.py";
-const SOUND_FACTS_FORMAT: u64 = 1;
+const BLOCK_SOUND_FACTS_FORMAT: u64 = 1;
 const SOUND_FACTS_EXTRACTOR_VERSION: u64 = 1;
 /// The 1.21.1 server jar every fact was read from, the same digest
 /// `tools/vanilla_java.py` pins.
-const SOUND_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
-const SOUND_FACTS_MINECRAFT: &str = "1.21.1";
+const BLOCK_SOUND_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
+const BLOCK_SOUND_FACTS_MINECRAFT: &str = "1.21.1";
 const SOUND_FACTS_STEM: &str = "block_sound_facts";
 
 /// One distinct `SoundType` signature: the volume/pitch scalars and the five
@@ -6346,9 +6346,9 @@ impl BlockSoundFacts {
     /// call site, so every consumer gets the same fail-closed answer.
     fn parse(bytes: &[u8]) -> Result<BlockSoundFacts, String> {
         let doc = jparse(bytes).ok_or("not a JSON document")?;
-        if crate::json::jnum(&doc, "format") != Some(SOUND_FACTS_FORMAT as f64) {
+        if crate::json::jnum(&doc, "format") != Some(BLOCK_SOUND_FACTS_FORMAT as f64) {
             return Err(format!(
-                "format {:?} != {SOUND_FACTS_FORMAT}",
+                "format {:?} != {BLOCK_SOUND_FACTS_FORMAT}",
                 crate::json::jnum(&doc, "format")
             ));
         }
@@ -6366,13 +6366,13 @@ impl BlockSoundFacts {
                 crate::json::jstr(&doc, "generated_by")
             ));
         }
-        if crate::json::jstr(&doc, "minecraft").as_deref() != Some(SOUND_FACTS_MINECRAFT) {
+        if crate::json::jstr(&doc, "minecraft").as_deref() != Some(BLOCK_SOUND_FACTS_MINECRAFT) {
             return Err(format!(
-                "minecraft {:?} != {SOUND_FACTS_MINECRAFT}",
+                "minecraft {:?} != {BLOCK_SOUND_FACTS_MINECRAFT}",
                 crate::json::jstr(&doc, "minecraft")
             ));
         }
-        if crate::json::jstr(&doc, "jar_sha1").as_deref() != Some(SOUND_FACTS_JAR_SHA1) {
+        if crate::json::jstr(&doc, "jar_sha1").as_deref() != Some(BLOCK_SOUND_FACTS_JAR_SHA1) {
             return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
         }
         let group_rows = crate::json::jarr(&doc, "groups").ok_or("no groups array")?;

@@ -13670,6 +13670,11 @@ fn live_crafter_powered(reg: &'static BReg, (dim, x, y, z): DimBlockPos, now: i6
         sounds: Vec::new(),
         tnt: Vec::new(),
         note_blocks: Vec::new(),
+        piston_drops: Vec::new(),
+        piston_events: Vec::new(),
+        piston_bes: Vec::new(),
+        flight_writes: Default::default(),
+        piston_sounds: Vec::new(),
     };
     let mut torches = BTreeMap::new();
     let adapter = RedstoneWorldAdapter::new(reg, &mut world, &mut torches);
@@ -14868,7 +14873,7 @@ fn write_open_chest_packets(
         title
     }));
     let _ = send_packet(s, 0x33, p);
-    let mut window: Vec<Stack> = Vec::with_capacity(rows + 36);
+    let mut window: Vec<Stack> = Vec::with_capacity((rows + 36) as usize);
     window.extend(initial.iter().cloned());
     for wsl in rows..(rows + 36) {
         let islot = wsl - rows + 9; // window inv section -> inv slots 9..44

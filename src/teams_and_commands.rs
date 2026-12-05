@@ -7255,7 +7255,7 @@ fn command_block_execute_trigger(
             // The dedup-skipped trigger keeps its stored `successCount` and
             // still propagates the chain.
             let (dx, dy, dz) = step.2.delta();
-            cursor = (cursor.0 + dx, cursor.1 + dy, cursor.2 + dz);
+            cursor = (cursor.0, cursor.1 + dx, cursor.2 + dy, cursor.3 + dz);
             first = false;
             continue;
         }

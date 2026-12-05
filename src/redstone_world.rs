@@ -1198,6 +1198,68 @@ impl<W: RedstoneBlockWorld> RedstoneWorld for RedstoneWorldAdapter<'_, W> {
     }
 }
 
+impl<W: RedstoneBlockWorld> RedstoneWorldAdapter<'_, W> {
+    /// `moveBlocks`' per-cell loop: `toDestroy` cells drop through
+    /// `piston_destroy` then go air; `toMove` cells (reversed so a line
+    /// cannot clobber itself) leave `moving_piston` + a
+    /// `PistonMovingBlockEntity` carrying their pre-move state at the
+    /// destination; sources that are not another cell's destination go air.
+    /// Every write keeps vanilla's `Level.setBlock` flags: flight cells 68
+    /// (neither neighbors nor clients), `toDestroy`/source clears 18/82
+    /// (clients only) — the drain turns them into quiet writes.
+    fn apply_move_cells(
+        &mut self,
+        facing: RsDir,
+        extending: bool,
+        plan: &RsPistonPlan,
+        moving: Option<u32>,
+        now: u64,
+    ) {
+        let air = state_from_rs_block(self.reg, &RsBlock::Air)
+            .unwrap_or_else(|| self.reg.state_of("air", None));
+        let push_dir = if extending { facing } else { facing.opposite() };
+        for &cell in plan.to_destroy.iter().rev() {
+            let state = self.world.state_at(cell);
+            self.world.piston_destroy(cell, state);
+            // flag 18 = KNOWN_SHAPE|CLIENTS.
+            self.world
+                .apply_redstone_flight_change(cell, air, None, false, true);
+        }
+        for &cell in plan.to_move.iter().rev() {
+            let state = self.world.state_at(cell);
+            let dst = cell.relative(push_dir);
+            if let Some(mv) = moving {
+                // flag 68 = MOVE_BY_PISTON|INVISIBLE.
+                self.world
+                    .apply_redstone_flight_change(dst, mv, None, false, false);
+                self.world.mark_moving_piston(
+                    dst,
+                    RsMovingPistonBe {
+                        moved_state: state,
+                        direction: facing,
+                        extending,
+                        source: false,
+                        progress: 0.0,
+                        progress_o: 0.0,
+                        last_ticked: now,
+                    },
+                );
+            }
+        }
+        // `Level.setBlock(src, air, 82)` for sources that are not also a
+        // destination — a source is covered exactly when `cell - push_dir`
+        // is itself being pushed.
+        for &cell in &plan.to_move {
+            if !plan.to_move.iter().any(|&src| src.relative(push_dir) == cell) {
+                // flag 82 = MOVE_BY_PISTON|KNOWN_SHAPE|CLIENTS.
+                self.world
+                    .apply_redstone_flight_change(cell, air, None, false, true);
+            }
+        }
+    }
+}
+
+
 impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
     fn set_component(&mut self, pos: RsPos, block: RsBlock) {
         let state = self.world.state_at(pos);
@@ -1301,64 +1363,6 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
         self.world.ignite_tnt_cell(pos);
     }
 
-    /// `moveBlocks`' per-cell loop: `toDestroy` cells drop through
-    /// `piston_destroy` then go air; `toMove` cells (reversed so a line
-    /// cannot clobber itself) leave `moving_piston` + a
-    /// `PistonMovingBlockEntity` carrying their pre-move state at the
-    /// destination; sources that are not another cell's destination go air.
-    /// Every write keeps vanilla's `Level.setBlock` flags: flight cells 68
-    /// (neither neighbors nor clients), `toDestroy`/source clears 18/82
-    /// (clients only) — the drain turns them into quiet writes.
-    fn apply_move_cells(
-        &mut self,
-        facing: RsDir,
-        extending: bool,
-        plan: &RsPistonPlan,
-        moving: Option<u32>,
-        now: u64,
-    ) {
-        let air = state_from_rs_block(self.reg, &RsBlock::Air)
-            .unwrap_or_else(|| self.reg.state_of("air", None));
-        let push_dir = if extending { facing } else { facing.opposite() };
-        for &cell in plan.to_destroy.iter().rev() {
-            let state = self.world.state_at(cell);
-            self.world.piston_destroy(cell, state);
-            // flag 18 = KNOWN_SHAPE|CLIENTS.
-            self.world
-                .apply_redstone_flight_change(cell, air, None, false, true);
-        }
-        for &cell in plan.to_move.iter().rev() {
-            let state = self.world.state_at(cell);
-            let dst = cell.relative(push_dir);
-            if let Some(mv) = moving {
-                // flag 68 = MOVE_BY_PISTON|INVISIBLE.
-                self.world
-                    .apply_redstone_flight_change(dst, mv, None, false, false);
-                self.world.mark_moving_piston(
-                    dst,
-                    RsMovingPistonBe {
-                        moved_state: state,
-                        direction: facing,
-                        extending,
-                        source: false,
-                        progress: 0.0,
-                        progress_o: 0.0,
-                        last_ticked: now,
-                    },
-                );
-            }
-        }
-        // `Level.setBlock(src, air, 82)` for sources that are not also a
-        // destination — a source is covered exactly when `cell - push_dir`
-        // is itself being pushed.
-        for &cell in &plan.to_move {
-            if !plan.to_move.iter().any(|&src| src.relative(push_dir) == cell) {
-                // flag 82 = MOVE_BY_PISTON|KNOWN_SHAPE|CLIENTS.
-                self.world
-                    .apply_redstone_flight_change(cell, air, None, false, true);
-            }
-        }
-    }
 
     /// `PistonBaseBlock.triggerEvent` + `moveBlocks` over real registry
     /// states: pushed cells and the head become `moving_piston` block states

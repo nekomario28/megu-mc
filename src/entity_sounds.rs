@@ -1,23 +1,23 @@
-//! Mob/entity vocalizations — `entity.<type>.{ambient,hurt,death,step}` —
-//! resolved per entity type from the `entity_sounds` section of
-//! `assets/vanilla_world_facts_1211.json` (`tools/vanilla_world_facts.py`,
-//! pinned 1.21.1 jar bytecode). Facts only: no hand-maintained per-mob sound
-//! tables. Coordinate-free by contract — block/generic `SoundType` audio
-//! belongs to the block-sound lane; `step.block_sounds` counts those.
-//!
-//! Vanilla wiring mirrored here (`btp`/`btn`/`bsr` in the pinned jar):
-//! - hurt: `LivingEntity.playHurtSound` -> `makeSound(getHurtSound)` ->
-//!   `Entity.playSound(sound, getSoundVolume(), getVoicePitch())`.
-//! - death: `LivingEntity.die` -> `playSound(getDeathSound(),
-//!   getSoundVolume(), 1.0 + (nextFloat - nextFloat) * 0.2)` — pitch jitter,
-//!   not voice pitch.
-//! - ambient: `Mob.baseTick` — `isAlive && random.nextInt(1000) <
-//!   ++ambientSoundTime` fires, then `ambientSoundTime =
-//!   -getAmbientSoundInterval()` and `playAmbientSound()` ->
-//!   `makeSound(getAmbientSound())`.
-//! - step: `Entity.move` accumulates horizontal distance (`aa += dist *
-//!   0.6`) and fires `playStepSound` when it crosses the next integer
-//!   threshold while on ground and out of water.
+// Mob/entity vocalizations — `entity.<type>.{ambient,hurt,death,step}` —
+// resolved per entity type from the `entity_sounds` section of
+// `assets/vanilla_world_facts_1211.json` (`tools/vanilla_world_facts.py`,
+// pinned 1.21.1 jar bytecode). Facts only: no hand-maintained per-mob sound
+// tables. Coordinate-free by contract — block/generic `SoundType` audio
+// belongs to the block-sound lane; `step.block_sounds` counts those.
+//
+// Vanilla wiring mirrored here (`btp`/`btn`/`bsr` in the pinned jar):
+// - hurt: `LivingEntity.playHurtSound` -> `makeSound(getHurtSound)` ->
+//   `Entity.playSound(sound, getSoundVolume(), getVoicePitch())`.
+// - death: `LivingEntity.die` -> `playSound(getDeathSound(),
+//   getSoundVolume(), 1.0 + (nextFloat - nextFloat) * 0.2)` — pitch jitter,
+//   not voice pitch.
+// - ambient: `Mob.baseTick` — `isAlive && random.nextInt(1000) <
+//   ++ambientSoundTime` fires, then `ambientSoundTime =
+//   -getAmbientSoundInterval()` and `playAmbientSound()` ->
+//   `makeSound(getAmbientSound())`.
+// - step: `Entity.move` accumulates horizontal distance (`aa += dist *
+//   0.6`) and fires `playStepSound` when it crosses the next integer
+//   threshold while on ground and out of water.
 
 /// The parsed world-facts document, shared by the row index and the
 /// `sound_sources` order lookup — one `jparse` per process.

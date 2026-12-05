@@ -6997,9 +6997,9 @@ pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, d
 /// `block_sound_facts` artifact. `None` for air, a modded block, or a checkout
 /// whose artifact did not load — callers skip the sound rather than inventing
 /// one.
-fn block_sound_group(state: u32) -> Option<&'static crate::datapack::BlockSoundGroupFact> {
+fn block_sound_group(state: u32) -> Option<&'static BlockSoundGroupFact> {
     let name = crate::block_registry::breg()?.name_of(state);
-    crate::datapack::block_sound_facts()?.group_of(name)
+    block_sound_facts()?.group_of(name)
 }
 
 /// Raw (`Registry.getId`) `minecraft:sound_event` id of the named event — the
@@ -19944,7 +19944,7 @@ fn use_random(dim: DimId, x: i32, y: i32, z: i32, salt: u64) -> u64 {
         ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ (z as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
         ^ salt
-        ^ u64::from(dim as u8) << 56
+        ^ u64::from(dim.raw()) << 56
         ^ (TICK.load(Ordering::Relaxed)) << 17;
     crate::generation_math::fastutil_mix64(seed)
 }
@@ -20247,10 +20247,9 @@ fn try_use_block_family(
             return false;
         }
         if name == "minecraft:redstone_ore" {
-            if let Some(lit) = reg.state_of("minecraft:lit_redstone_ore", None) {
-                if lit != 0 && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
-                    note_block_update_dim(dim, x, y, z, lit);
-                }
+            let lit = reg.state_of("minecraft:lit_redstone_ore", None);
+            if lit != 0 && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
+                note_block_update_dim(dim, x, y, z, lit);
             }
         }
         return true;
@@ -22741,7 +22740,7 @@ mod gamemode_interaction_tests {
     fn block_break_emits_the_2001_level_event_with_the_state_id() {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
-        if !crate::datapack::block_sound_facts_test_ready() {
+        if !block_sound_facts_test_ready() {
             return;
         }
         let (me, mut peer) = crate::effect_tests::client_pair();
