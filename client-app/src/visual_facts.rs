@@ -3146,7 +3146,7 @@ mod tests {
             (r#""format":1"#, r#""format":99"#),
             (MINECRAFT, "1.21.0"),
             (WORLD_GENERATOR, "tools/other.py"),
-            (r#""extractor_version":3"#, r#""extractor_version":99"#),
+            (r#""extractor_version":4"#, r#""extractor_version":99"#),
             // A section that lost its derivation tier.
             (r#""biome_visuals":"resource""#, r#""biome_visuals":"""#),
             // A section that is no longer present.
