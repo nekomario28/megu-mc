@@ -58,7 +58,7 @@ fn section<'a>(doc: &'a JsonValue, key: &str) -> &'a [JsonValue] {
         .unwrap_or_else(|| panic!("{key} is not an array"))
 }
 
-fn field_str(row: &JsonValue, key: &str) -> &str {
+fn field_str<'a>(row: &'a JsonValue, key: &str) -> &'a str {
     row.get_str(key)
         .unwrap_or_else(|| panic!("row has no string `{key}`: {row:?}"))
 }
@@ -395,7 +395,7 @@ fn decode_payload(serializer: usize, bytes: &[u8]) -> Result<MetaValue, ()> {
         21 => MetaValue::Pose(r.read_varint().map_err(|_| ())?),
         _ => return Err(()),
     };
-    if r.is_empty() {
+    if r.remaining() == 0 {
         Ok(value)
     } else {
         Err(())
