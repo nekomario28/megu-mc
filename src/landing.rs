@@ -168,29 +168,52 @@ fn ensure_jvm_started() -> Result<(), String> {
     Ok(())
 }
 
-pub fn initialize() -> Result<(), String> {
+/// Which Java loader adapter this process is configured for, and the classpath
+/// that names it, when this build can serve it.
+///
+/// Two callers ask this one question: [`initialize`] boots the adapter it
+/// answers for, and `mod_runtime_select` reads it to decide whether the embedded
+/// JVM owns this boot. A classpath this build cannot serve — or two classpaths at
+/// once — is an `Err` carrying the refusal, so a variable is never silently
+/// ignored by either caller.
+pub(crate) fn armed_adapter() -> Result<Option<(Loader, std::ffi::OsString)>, String> {
     let fabric = std::env::var_os("MEGU_FABRIC_CLASSPATH");
     let neoforge = std::env::var_os("MEGU_NEOFORGE_CLASSPATH");
-    if fabric.is_some() && neoforge.is_some() {
-        return Err("Select only one Java loader adapter".into());
-    }
-    let (classpath, loader) = match (fabric, neoforge) {
+    match (fabric, neoforge) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err("Select only one Java loader adapter".to_string()),
         (Some(path), None) => {
             if !cfg!(feature = "fabric-probe") {
-                return Err("Fabric adapter requires --features fabric-probe".into());
+                return Err("Fabric adapter requires --features fabric-probe".to_string());
             }
-            (path, Loader::Fabric)
+            Ok(Some((Loader::Fabric, path)))
         }
         (None, Some(path)) => {
             if !cfg!(feature = "neoforge-events") {
-                return Err("NeoForge adapter requires --features neoforge-events".into());
+                return Err("NeoForge adapter requires --features neoforge-events".to_string());
             }
-            (path, Loader::NeoForge)
+            Ok(Some((Loader::NeoForge, path)))
         }
-        _ => return Ok(()),
+    }
+}
+
+/// The adapter's name as the `[mod-runtime]` boot line spells it.
+pub(crate) fn adapter_name(loader: Loader) -> &'static str {
+    match loader {
+        Loader::Fabric => "fabric",
+        Loader::NeoForge => "neoforge",
+    }
+}
+
+pub fn initialize() -> Result<(), String> {
+    let Some((loader, classpath)) = armed_adapter()? else {
+        return Ok(());
     };
     #[cfg(not(feature = "java-compat"))]
     {
+        // `armed_adapter` already refuses an adapter feature this build lacks,
+        // and both adapter features imply `java-compat`, so only a hand-built
+        // feature combination reaches this arm.
         let _ = classpath;
         match loader {
             Loader::Fabric => Err("MEGU_FABRIC_CLASSPATH requires --features fabric-probe".into()),

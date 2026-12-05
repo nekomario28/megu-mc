@@ -100,6 +100,9 @@ include!("mod_offload_bridge.rs");
 #[cfg(feature = "create-offload")]
 include!("aeronautics_and_dim_bridge.rs");
 include!("live_mod_bridge.rs");
+// Which mod runtime owns a boot (`MEGU_MOD_RUNTIME`): spliced into the
+// composition root, which is the only place the two runtime arms are chosen.
+include!("mod_runtime_select.rs");
 // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: the pure solver shares one file with
 // `megu_server_files::directional_shadow`; splicing it in keeps it out of the
 // module-layer graph (a `mod` would be a new node) while the probe sites
@@ -29963,15 +29966,28 @@ fn main() {
             }
         }
     }
+    // Which mod runtime owns this boot (`MEGU_MOD_RUNTIME`, precedence in
+    // `src/mod_runtime_select.rs`), logged once here so the boot log states it
+    // before either runtime arms. An impossible request (a typo, `jvm` with no
+    // classpath, `wasm` on a build without it) refuses the boot instead of
+    // silently running the other runtime, and does so before the mod scan pays
+    // for itself.
+    if let Err(error) = announce_mod_runtime() {
+        eprintln!("[mod-runtime] {error}");
+        std::process::exit(2);
+    }
     // Live mod suite (mod-suite feature): scans MEGU_MODS_DIR and arms the
     // operator mod-sync/progression files. Inert unless the feature is built
     // in *and* one of its env vars names a file or directory.
     live_mod_suite_boot();
     // Zero-JVM Tier-2 mods: compile every discovered `mods/*.jar` to `MWC1`
     // cached `.wasm` and arm the live plugin supervisor. Inert without a mods
-    // directory, and absent entirely from a default build.
+    // directory, and absent entirely from a default build. The selection above
+    // is the only thing that decides whether this arm runs at all.
     #[cfg(feature = "mod-suite")]
-    wasm_host_bridge::boot();
+    if mod_runtime_wants_wasm() {
+        wasm_host_bridge::boot();
+    }
     // Claims enforcement self-check: every shared helper must answer `true`
     // for an operator — a regression would silently deny all interacts.
     if !live_claims_enforcement_surface() {
@@ -31252,9 +31268,15 @@ fn main() {
         eprintln!("[spine] safe world spawn at {x:.1} {y:.1} {z:.1}");
     }
     boot_prof.mark("spawn-search");
-    if let Err(error) = landing::initialize() {
-        eprintln!("[mod-compatibility] {error}");
-        std::process::exit(1);
+    // The Java owner boots only when the runtime selection gives it the mods:
+    // `MEGU_MOD_RUNTIME=wasm` keeps the embedded JVM down even with a classpath
+    // armed, and a selection that answers `jvm` always has one, because
+    // `announce_mod_runtime` refuses a `jvm` request without it.
+    if mod_runtime_wants_jvm() {
+        if let Err(error) = landing::initialize() {
+            eprintln!("[mod-compatibility] {error}");
+            std::process::exit(1);
+        }
     }
     boot_prof.mark("landing");
     if let Some(keygen) = online_auth {
