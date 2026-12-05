@@ -375,13 +375,6 @@ pub(crate) fn mob_death_sound_pos(mob: &Mob, x: f64, y: f64, z: f64) {
     emit_entity_sound_at_pos(mob, "death", x, y, z);
 }
 
-/// `LivingEntity.die`'s `getDeathSound` — called from `live_mob_death`, the
-/// single choke every kill path (`kill_mob*`, `mob_env_die`, melee sweeps)
-/// already funnels through, before `broadcast_seen_destroy`.
-pub(crate) fn mob_death_sound(mob: &Mob) {
-    emit_entity_sound(mob, "death");
-}
-
 /// `hurt_sound_eid`: the `hurt_anim` broadcast sites only carry an eid; look
 /// the mob up without deadlocking — `try_lock` because several callers
 /// already hold `mobs()` while broadcasting. A contended lookup drops one
@@ -427,7 +420,7 @@ pub(crate) fn mob_sound_state_prune() {
 }
 
 /// `entity.<event>` -> the `J::Str` payload, `None` for null/missing.
-fn event_name<'a>(j: Option<&'a J>) -> Option<&'a str> {
+fn event_name(j: Option<&J>) -> Option<&str> {
     match j {
         Some(J::Str(s)) => Some(s.as_str()),
         _ => None,
@@ -770,7 +763,7 @@ mod entity_sound_tests {
             .insert(mob_eid);
         lk(clients()).push(Arc::new(client));
         let mob = test_mob(mob_eid, "zombie");
-        mob_death_sound(&mob);
+        emit_entity_sound(&mob, "death");
         let packets = drain_peer(&mut peer);
         let sound = packets
             .iter()

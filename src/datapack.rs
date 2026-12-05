@@ -6399,8 +6399,12 @@ impl BlockSoundFacts {
                 fall_sound: leak_str(sound_fact_text(row, "fall")?),
             });
         }
-        if groups.is_empty() {
-            return Err("artifact groups section is empty".to_string());
+        if groups.is_empty()
+            || groups.iter().any(|g| {
+                g.break_sound.is_empty() || g.step_sound.is_empty() || g.hit_sound.is_empty()
+            })
+        {
+            return Err("artifact groups section is empty or incomplete".to_string());
         }
         let mut blocks = std::collections::HashMap::new();
         for row in crate::json::jarr(&doc, "blocks").ok_or("no blocks array")? {

@@ -2119,14 +2119,6 @@ fn block_event_sound(name: &str, action: u8, parameter: u8) -> Option<&'static s
     }
 }
 
-/// Which `SoundType` event of a block's sound group an emitter wants.
-#[derive(Clone, Copy)]
-enum BlockSoundPick {
-    Break,
-    Step,
-    Fall,
-}
-
 /// The sound-group row `name` resolves to in
 /// `assets/block_sound_facts_1211.json`, `None` for names outside the
 /// vanilla table (modded blocks) or an unavailable artifact.
@@ -2136,25 +2128,6 @@ fn block_sound_group_fact(
     let short = block_state_base_name(name);
     let bare = short.rsplit(':').next().unwrap_or(short);
     crate::block_sound_facts::active()?.group_of(bare)
-}
-
-/// The `minecraft:`-namespaced event name for `name`'s sound-group row.
-fn block_sound_event(name: &str, pick: BlockSoundPick) -> Option<String> {
-    let group = block_sound_group_fact(name)?;
-    let sound = match pick {
-        BlockSoundPick::Break => &group.break_sound,
-        BlockSoundPick::Step => &group.step_sound,
-        BlockSoundPick::Fall => &group.fall_sound,
-    };
-    Some(format!("minecraft:{sound}"))
-}
-
-/// `SoundType.break` for the block `name` resolves to — the same
-/// `level_event` 2001 family lookup, now read from the extracted group
-/// table instead of a name-substring heuristic. `None` for names outside
-/// the vanilla 1.21.1 table; callers pick their documented no-fact path.
-fn break_sound_for_block(name: &str) -> Option<String> {
-    block_sound_event(name, BlockSoundPick::Break)
 }
 
 /// Decoded `level_particles` options → the payload the bounded particle
@@ -6790,7 +6763,7 @@ impl LiveSession {
         surface: GroundSurfaceKind,
         landing_speed: f32,
     ) {
-        if !(landing_speed > 0.0) {
+        if landing_speed <= 0.0 || landing_speed.is_nan() {
             // The block the feet rest on: `y - 0.01` keeps a full block's
             // top face (feet exactly on `y = N`) resolving to the support
             // at `N - 1` while a slab/carpet top still resolves to itself.
@@ -25794,16 +25767,19 @@ mod tests {
         );
         assert_eq!(block_event_sound("minecraft:stone", 0, 0), None);
 
+        let break_sound = |name: &str| {
+            block_sound_group_fact(name).map(|g| format!("minecraft:{}", g.break_sound))
+        };
         assert_eq!(
-            break_sound_for_block("minecraft:oak_log").as_deref(),
+            break_sound("minecraft:oak_log").as_deref(),
             Some("minecraft:block.wood.break")
         );
         assert_eq!(
-            break_sound_for_block("minecraft:glass").as_deref(),
+            break_sound("minecraft:glass").as_deref(),
             Some("minecraft:block.glass.break")
         );
         assert_eq!(
-            break_sound_for_block("minecraft:stone").as_deref(),
+            break_sound("minecraft:stone").as_deref(),
             Some("minecraft:block.stone.break")
         );
 

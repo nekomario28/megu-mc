@@ -8127,7 +8127,6 @@ fn player_water_splash_tick(c: &Client) {
 /// sprinting — crouching and walking literally multiply by `0.0` — and
 /// climbing, fall-flying and ordinary flight charge nothing at all. Stats
 /// (`awardStat`) have no counterpart here; only the exhaustion arm matters.
-
 fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // Once per client per tick, before the health lock is taken downstream:
     // keep the equipment attribute view attr_of reports current.

@@ -4832,8 +4832,10 @@ fn live_raid_mobs() -> &'static LockedMap<i32, (DimId, BlockPos, RaidRaiderId)> 
 /// raider that died is a defeat, but `remove_live_mob` has already dropped
 /// it from `mobs()` by the time `live_raid_step` scans, so the death has to
 /// be recorded at the funnel instead of inferred from absence.
-fn live_raid_pending_deaths() -> &'static Mutex<Vec<(i32, DimId, [f64; 3])>> {
-    static PENDING: OnceLock<Mutex<Vec<(i32, DimId, [f64; 3])>>> = OnceLock::new();
+type PendingRaidDeath = (i32, DimId, [f64; 3]);
+
+fn live_raid_pending_deaths() -> &'static Mutex<Vec<PendingRaidDeath>> {
+    static PENDING: OnceLock<Mutex<Vec<PendingRaidDeath>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
 }
 

@@ -17151,23 +17151,10 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
     drop(lv);
 }
 
-/// A non-Overworld block write updates its overlay, caches, and dimension-aware
-/// mechanisms. The overlay wins, and writing the generated state erases its edit.
-fn set_block_if_dim_edit(
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    st: u32,
-    expected: Option<u32>,
-) -> bool {
-    set_block_if_dim_edit_opts(dim, x, y, z, st, expected, false)
-}
-
-/// `set_block_if_dim_edit` with the same `quiet_neighbors` split as
-/// [`set_block_if_inner_dim_opts`] — piston-flight writes in the Nether and
-/// the End suppress the neighbor cascade exactly like Overworld flag-68/20
-/// cells.
+/// `set_block_if_dim_edit_opts` — non-Overworld block write with the same
+/// `quiet_neighbors` split as [`set_block_if_inner_dim_opts`]: piston-flight
+/// writes in the Nether and the End suppress the neighbor cascade exactly like
+/// Overworld flag-68/20 cells.
 fn set_block_if_dim_edit_opts(
     dim: DimId,
     x: i32,
@@ -19121,12 +19108,12 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
         // `NoteBlock.useWithoutItem`: right-click cycles `note`, clears
         // `powered` and plays once; the held item is not consumed by tuning.
         "minecraft:note_block" => {
-            if !c.is_spectator() {
-                if note_block_use_dim(dim, (x, y, z)).is_some_and(|(_, _, _, played)| played) {
-                    // `NoteBlock.playNote`'s `level.blockEvent(pos, this, 0, 0)`:
-                    // the client reads instrument/note/pitch from the blockstate.
-                    broadcast_block_event_dim(&client_snapshot(), dim, (x, y, z), 0, 0);
-                }
+            if !c.is_spectator()
+                && note_block_use_dim(dim, (x, y, z)).is_some_and(|(_, _, _, played)| played)
+            {
+                // `NoteBlock.playNote`'s `level.blockEvent(pos, this, 0, 0)`:
+                // the client reads instrument/note/pitch from the blockstate.
+                broadcast_block_event_dim(&client_snapshot(), dim, (x, y, z), 0, 0);
             }
             return true;
         }

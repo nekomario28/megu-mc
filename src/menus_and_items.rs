@@ -14157,28 +14157,6 @@ fn container_set_content_wire(id: u8, state_id: i32, slots: &[Stack], carried: &
     out
 }
 
-/// One `container_set_slot` body (0x15): the window id, the state id, the slot
-/// index as the signed 16-bit field vanilla writes — `-1` is outside the window,
-/// not slot zero — and the stack.
-fn container_set_slot_wire(id: u8, state_id: i32, slot: i16, stack: &Stack) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
-    out.push(id);
-    write_varint(&mut out, i64::from(state_id));
-    out.extend_from_slice(&slot.to_be_bytes());
-    out.extend_from_slice(&slot_wire(stack));
-    out
-}
-
-/// One `container_set_data` body (0x14): the window id and the two signed
-/// 16-bit property fields vanilla's furnace and crafting menus send.
-fn container_set_data_wire(id: u8, property: i16, value: i16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5);
-    out.push(id);
-    out.extend_from_slice(&property.to_be_bytes());
-    out.extend_from_slice(&value.to_be_bytes());
-    out
-}
-
 /// [`slot_wire`] for a stack held as loose fields. The drop pool keeps
 /// `(item, count, comps)` across three `Drop` fields, and metadata/window
 /// emitters that re-derive the encoding by hand drift from the codec, so the
@@ -35184,7 +35162,24 @@ mod container_wire_oracle_tests {
             .unwrap_or_else(|| panic!("row {row:?} has no numeric argument {at}"))
     }
 
-    fn text<'a>(row: &'a megu_core::json::JsonValue, at: usize) -> &'a str {
+    fn container_set_slot_wire(id: u8, state_id: i32, slot: i16, stack: &Stack) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.push(id);
+        write_varint(&mut out, i64::from(state_id));
+        out.extend_from_slice(&slot.to_be_bytes());
+        out.extend_from_slice(&slot_wire(stack));
+        out
+    }
+
+    fn container_set_data_wire(id: u8, property: i16, value: i16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5);
+        out.push(id);
+        out.extend_from_slice(&property.to_be_bytes());
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    fn text(row: &megu_core::json::JsonValue, at: usize) -> &str {
         row.get("args")
             .and_then(|args| args.as_array())
             .and_then(|args| args.get(at))

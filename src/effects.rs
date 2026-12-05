@@ -1415,10 +1415,8 @@ pub(super) fn tick_effects(c: &Client) {
             // `RaidOmenMobEffect.isDurationEffectTick` answers
             // `duration == 1`: the raid trigger rides the instance's last
             // tick, 600 ticks (30 s) after Bad Omen converted.
-            id if Some(id) == raid_omen_internal => {
-                if duration == 1 {
-                    raid_omen_expiries.push(e.amp);
-                }
+            id if Some(id) == raid_omen_internal && duration == 1 => {
+                raid_omen_expiries.push(e.amp);
             }
             _ => {}
         }

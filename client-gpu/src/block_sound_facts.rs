@@ -158,6 +158,14 @@ pub fn active() -> Option<&'static BlockSoundFacts> {
     }
 }
 
+/// Diagnostic reason when the process-wide block sound facts failed to load.
+pub fn missing_reason() -> Option<&'static str> {
+    match install(&[]) {
+        Slot::Loaded(_) => None,
+        Slot::Missing(reason) => Some(reason.as_str()),
+    }
+}
+
 fn install(extra: &[PathBuf]) -> &'static Slot {
     ACTIVE.get_or_init(|| {
         let mut candidates: Vec<PathBuf> = extra.to_vec();

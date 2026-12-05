@@ -2246,6 +2246,7 @@ trait RedstoneUpdates: RedstoneWorld {
     /// applies at — hosts stamp `moving_piston` flight markers with it.
     /// Hosts that cannot rewrite blocks report `false`, which keeps the
     /// piston's `extended` flag off — a move must never half-apply.
+    #[allow(clippy::too_many_arguments)]
     fn apply_piston_plan(
         &mut self,
         _pos: RsPos,
@@ -2566,7 +2567,8 @@ mod redstone_sim_test_support {
             self.ignited_tnt.push(pos);
         }
 
-        fn apply_piston_plan(
+        #[allow(clippy::too_many_arguments)]
+    fn apply_piston_plan(
             &mut self,
             pos: RsPos,
             facing: RsDir,
@@ -4667,14 +4669,11 @@ mod redstone_tests {
             // projection reports `progressO` (`getProgress(0)`), the value
             // `progress` held one game tick ago.
             let be = *self.moving_pistons.get(&pos)?;
-            let mut progress = be.progress;
             let mut progress_o = be.progress_o;
             let mut last_ticked = be.last_ticked;
             if last_ticked < now {
                 let elapsed = now - last_ticked;
-                let before = progress;
-                progress = (progress + 0.5 * elapsed as f32).min(1.0);
-                progress_o = (before + 0.5 * (elapsed - 1) as f32).min(1.0);
+                progress_o = (be.progress + 0.5 * (elapsed - 1) as f32).min(1.0);
                 last_ticked = now;
             }
             // `dsy` is gone once `progressO` reaches 1.0 — it lands on that
@@ -4920,13 +4919,13 @@ mod redstone_tests {
         let lever_on = registered(reg, "lever", &[("face", "wall"), ("powered", "true"), ("facing", "north")]);
         let lever_off = registered(reg, "lever", &[("face", "wall"), ("powered", "false"), ("facing", "north")]);
 
-        world.states.insert(lever, lever_on.clone());
+        world.states.insert(lever, lever_on);
         world.apply_redstone_change(lever, lever_on, None);
         world.drain_updates(&mut torches);
         assert_eq!(world.state_at(note), note_id("true"));
         assert_eq!(world.note_blocks, [note]);
 
-        world.apply_redstone_change(lever, lever_off.clone(), None);
+        world.apply_redstone_change(lever, lever_off, None);
         world.drain_updates(&mut torches);
         assert_eq!(world.state_at(note), note_id("false"));
         assert_eq!(world.note_blocks.len(), 1, "no replay on the falling edge");

@@ -1068,6 +1068,7 @@ struct MeleeAttackCalc {
 /// - a critical hit plays `entity.player.attack.crit`;
 /// - otherwise `entity.player.attack.strong` when the charge passed 0.9,
 ///   `entity.player.attack.weak` below it.
+///
 /// Vanilla skips every attack sound when the hit carried no damage at all
 /// (`f2 <= 0 && f5 <= 0` -> `goto` past the sound block).
 fn play_melee_attack_sound(
@@ -1285,7 +1286,7 @@ fn sweep_mobs_for_melee(
             dead.push((other.eid, other.etype, ox, oy, oz));
         }
         drop(health);
-        mob_hurt_sound(&other);
+        mob_hurt_sound(other);
         swept.push(other.eid);
     }
 }

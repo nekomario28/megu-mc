@@ -6911,10 +6911,6 @@ fn sound_pkt_named_ex(
     p
 }
 
-fn sound_pkt_named(name: &str, x: f64, y: f64, z: f64) -> Vec<u8> {
-    sound_pkt_named_ex(name, SOUND_SOURCE_MASTER, x, y, z, 1.0, 1.0)
-}
-
 /// [`sound_pkt_named_ex`] at vanilla's default (1.0, 1.0) volume/pitch — the
 /// shape nearly every positional one-shot takes.
 fn sound_pkt_named_src(name: &str, source: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
@@ -16617,8 +16613,10 @@ fn death_drop_marks() -> &'static Mutex<HashSet<i32>> {
 /// removal path that was missed, not the normal cleanup.
 const MAX_WATER_TOUCH_ROWS: usize = 65_536;
 
-fn water_touch_states() -> &'static Mutex<HashMap<i32, (bool, f64, f64, f64)>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, (bool, f64, f64, f64)>>> = OnceLock::new();
+type WaterTouchState = (bool, f64, f64, f64);
+
+fn water_touch_states() -> &'static Mutex<HashMap<i32, WaterTouchState>> {
+    static STATES: OnceLock<Mutex<HashMap<i32, WaterTouchState>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -20319,12 +20317,10 @@ fn try_use_block_family(
     // removed outright only while its `PistonMovingBlockEntity` is already
     // gone (`level.getBlockEntity(pos) == null`); a live flight record keeps
     // the cell — vanilla returns PASS and the click falls through.
-    if name == "minecraft:moving_piston" {
-        if !moving_piston_be_present(dim, RsPos(x, y, z)) {
-            set_block_dim(dim, x, y, z, 0);
-            note_block_update_dim(dim, x, y, z, 0);
-            return true;
-        }
+    if name == "minecraft:moving_piston" && !moving_piston_be_present(dim, RsPos(x, y, z)) {
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        return true;
     }
     // `DragonEggBlock.useWithoutItem`: teleport the egg to a random air cell
     // within ±15 x/z and ±7 y of the click, inside the world border; the scan
@@ -20335,7 +20331,7 @@ fn try_use_block_family(
             let ry = (use_random(dim, x, y, z, 0xE66) % 15) as i32 - 7;
             let rz = (use_random(dim, x, y, z, 0x691) % 31) as i32 - 15;
             let (tx, ty, tz) = (x + rx, y + ry, z + rz);
-            if ty < MIN_Y || ty >= MIN_Y + 384 || block_at_dim(dim, tx, ty, tz) != 0 {
+            if !(MIN_Y..MIN_Y + 384).contains(&ty) || block_at_dim(dim, tx, ty, tz) != 0 {
                 continue;
             }
             set_block_dim(dim, tx, ty, tz, clicked);
@@ -23153,7 +23149,7 @@ mod decoration_placement_tests {
             let mut pl = &prefix[..];
             assert_eq!(read_varint(&mut pl), Some(i64::from(holder)), "{name}");
             assert!(pl.is_empty(), "the holder prefix is the id and nothing else");
-            let body = sound_pkt_named(name, 0.0, 0.0, 0.0);
+            let body = sound_pkt_named_ex(name, SOUND_SOURCE_MASTER, 0.0, 0.0, 0.0, 1.0, 1.0);
             let (inline, decoded, ranged, _) = sound_body_name(&body);
             // Holder 0 is the inline reference; the identifier follows, so the
             // event can never collapse onto registry entry 0.
