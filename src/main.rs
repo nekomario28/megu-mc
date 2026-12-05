@@ -28223,7 +28223,7 @@ mod claims_sync_wire_tests {
         // later test's `@a`, which is how one red test turned a selector count
         // red somewhere else.
         struct ClaimsFixture;
-        impl Drop for ClaimsFixture {
+        impl std::ops::Drop for ClaimsFixture {
             fn drop(&mut self) {
                 clients()
                     .lock()
