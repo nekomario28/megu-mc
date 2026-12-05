@@ -103,13 +103,23 @@ struct SoundCtx<'a> {
 }
 
 impl<'a> SoundCtx<'a> {
+    /// `hp` falls back to `f32::MAX` under contention: the same non-reentrant
+    /// mutex class as `pos` applies here — a damage path holding the `hp`
+    /// guard across the sound call must never wedge the tick. `MAX` reads as
+    /// "not low on health" for the `when` comparisons, the neutral side of
+    /// every artifact condition.
     fn new(mob: &'a Mob, x: f64, y: f64, z: f64) -> Self {
+        let hp = mob
+            .hp
+            .try_lock()
+            .map(|h| *h)
+            .unwrap_or(f32::MAX);
         SoundCtx {
             mob,
             x,
             y,
             z,
-            hp: *lk(&mob.hp),
+            hp,
             baby: is_baby(mob.eid),
         }
     }
@@ -303,6 +313,25 @@ fn voice_pitch(row: &J, baby: bool) -> f32 {
 /// `sound_entity` (0x67) packet to everyone tracking the entity, under the
 /// row's `SoundSource`. No-op when the type has no row or the pick is silent.
 fn emit_entity_sound(mob: &Mob, section_key: &str) {
+    // `try_lock`, never `lk`: several damage callers (the environmental tick
+    // among them) already hold this mob's `pos` guard when the hurt/death
+    // sound fires, and a blocking re-lock is a same-thread deadlock — std
+    // mutexes are not reentrant. A genuinely contended cross-thread lock
+    // drops one sound rather than wedging the tick, the same policy
+    // `mob_hurt_sound_eid` already documents for the `mobs()` lookup; the
+    // pos-holding hot paths call the `*_pos` variants with the coordinates
+    // they already hold instead.
+    let Ok(pos) = mob.pos.try_lock() else {
+        return;
+    };
+    let (x, y, z, ..) = *pos;
+    drop(pos);
+    emit_entity_sound_at_pos(mob, section_key, x, y, z);
+}
+
+/// The emit body once coordinates are known: shared by the locking wrapper
+/// and by callers that already hold the mob's position under its lock.
+fn emit_entity_sound_at_pos(mob: &Mob, section_key: &str, x: f64, y: f64, z: f64) {
     let Some(row) = sound_row(mob.etype) else {
         return;
     };
@@ -312,7 +341,6 @@ fn emit_entity_sound(mob: &Mob, section_key: &str) {
     if matches!(section, J::Null) {
         return;
     }
-    let (x, y, z, ..) = *lk(&mob.pos);
     let ctx = SoundCtx::new(mob, x, y, z);
     let Some(event) = resolve_event(section, &ctx) else {
         return;
@@ -333,6 +361,18 @@ fn emit_entity_sound(mob: &Mob, section_key: &str) {
 /// one (vanilla plays hurt *and* death on a killing hit).
 pub(crate) fn mob_hurt_sound(mob: &Mob) {
     emit_entity_sound(mob, "hurt");
+}
+
+/// `mob_hurt_sound` for a caller already holding the mob's `pos` guard: the
+/// coordinates come out of that guard, so the emit path never re-locks the
+/// mutex this thread is holding.
+pub(crate) fn mob_hurt_sound_pos(mob: &Mob, x: f64, y: f64, z: f64) {
+    emit_entity_sound_at_pos(mob, "hurt", x, y, z);
+}
+
+/// `mob_death_sound` for a caller already holding the mob's `pos` guard.
+pub(crate) fn mob_death_sound_pos(mob: &Mob, x: f64, y: f64, z: f64) {
+    emit_entity_sound_at_pos(mob, "death", x, y, z);
 }
 
 /// `LivingEntity.die`'s `getDeathSound` — called from `live_mob_death`, the

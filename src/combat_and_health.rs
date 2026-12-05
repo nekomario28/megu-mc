@@ -7875,8 +7875,10 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     live_raid_note_death(mob.eid, mob.dim, pos);
     // `LivingEntity.die`'s `getDeathSound` — every kill path funnels here
     // before `broadcast_seen_destroy`, so the `sound_entity` packet still
-    // reaches the mob's trackers.
-    mob_death_sound(mob);
+    // reaches the mob's trackers. The death position arrives as a parameter
+    // because several kill paths still hold the mob's `pos` guard here — the
+    // emit cannot re-lock it on the same thread.
+    mob_death_sound_pos(mob, pos[0], pos[1], pos[2]);
     if let Some(behavior) = state.behavior {
         apply_live_mob_effects(mob, mob.dim, pos, behavior.on_death(), &[]);
     }

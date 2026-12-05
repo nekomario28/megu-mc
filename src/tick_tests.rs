@@ -11638,6 +11638,14 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         reset_mob_can_pick_up_loot_for_tests();
+        // The sound state is keyed by eid and the eid counter rewinds to 9000
+        // for every run: an inherited ambient countdown or step accumulator
+        // fires on a different tick than a fresh one, and the firing draws
+        // rng — the parallel/serial streams diverge without a reset.
+        mob_sound_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         sitting_cats()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

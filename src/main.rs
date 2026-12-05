@@ -8820,7 +8820,11 @@ fn commit_live_mob_dimension(
             };
             *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
-            mob_hurt_sound_eid(m.eid);
+            // `mp` is this mob's `pos` guard, held across the whole iteration:
+            // the sound must fire with the coordinates already in hand, since
+            // the emit path cannot re-lock `pos` on the same thread.
+            let (sx, sy, sz, ..) = *mp;
+            mob_hurt_sound_pos(m, sx, sy, sz);
             if hp <= 0.0 {
                 let (x, y, z, ..) = *mp;
                 drop(mp);
