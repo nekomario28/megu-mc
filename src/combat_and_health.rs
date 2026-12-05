@@ -6310,7 +6310,8 @@ fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> B
         }
         // vanilla: TNT destroyed by an explosion primes itself — short fuse
         // (0.5-1.5s), this is what makes chains work
-        if (2094..=2095).contains(&st) {
+        let is_tnt = breg().is_some_and(|reg| reg.name_of(st) == "minecraft:tnt");
+        if is_tnt {
             primed_new.push([x, y, z]);
         } else if tile_drops {
             // `block_destroy_drops` resolves the block's loot table with
