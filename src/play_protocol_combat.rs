@@ -3103,7 +3103,10 @@ mod animal_interaction_tests {
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
         assert!(
-            live_dolphin_has_fish(dolphin.eid),
+            dolphin_got_fish_eids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&dolphin.eid),
             "`setGotFish(true)` after the feed"
         );
         // A dolphin never enters love — `Animal.mobInteract` is not inherited.

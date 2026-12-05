@@ -3053,14 +3053,6 @@ fn live_dolphin_got_fish(eid: i32) {
         .insert(eid);
 }
 
-#[cfg(test)]
-fn live_dolphin_has_fish(eid: i32) -> bool {
-    dolphin_got_fish_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&eid)
-}
-
 /// `AbstractHorse.isTamed` for a live equine — the `SkeletonHorse`/`ZombieHorse`
 /// `mobInteract` gate (`cho.b`/`chs.b` answer `InteractionResult.FAIL` when the
 /// tamed bit is clear).

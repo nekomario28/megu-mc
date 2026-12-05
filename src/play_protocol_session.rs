@@ -147,12 +147,11 @@ pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
 // All four go out before vanilla's `brand`, so the client has already moved to
 // `ConnectionType.NEOFORGE` (and answered the query) by the time it sees the
 // brand or `update_enabled_features` and would otherwise fall back to the
-// "other" path. Upstream additionally waits for pong 0 before running the
-// vanilla prologue; this server gates on the client's `select_known_packs`
-// answer instead, which the client cannot send before it has answered the
-// query (its answer is written on receipt, ahead of the brand it also answers),
-// so the same ordering holds without making every vanilla login wait for a
-// pong.
+// "other" path. After the prologue, `config_neo_wait_prologue` waits briefly
+// for either the peer's `neoforge:register` query answer (modded peer) or its
+// `pong(0)` reply (vanilla peer), so negotiation finishes before vanilla's
+// `select_known_packs` and `config_neo_run_frozen_sync` runs in upstream's
+// early-task slot without stalling scripted peers that ignore ping 0.
 //
 // A peer that never answers the query keeps the plain vanilla sequence: it
 // receives four frames vanilla clients already handle — `minecraft:register` /
@@ -176,6 +175,11 @@ const CONFIG_C2S_CUSTOM_PAYLOAD_ID: i64 = 0x02;
 const CONFIG_S2C_PING_ID: i64 = 0x05;
 /// The ping id `startConfiguration` sends.
 const CONFIG_NEO_PING_ID: i32 = 0;
+/// How long the phase waits after sending the prologue for either the peer's
+/// `neoforge:register` query answer or its `pong(0)` reply. Real NeoForge and
+/// vanilla clients answer immediately; this bound only applies to scripted
+/// peers that ignore both.
+const CONFIG_NEO_PROLOGUE_WAIT_MS: u64 = 250;
 /// How long the phase waits for the peer's `frozen_registry_sync_completed`
 /// before continuing without it. A real NeoForge client answers immediately;
 /// the budget bounds one that stops mid-task, and losing the answer costs only
@@ -308,6 +312,42 @@ fn send_config_neo_prologue(s: &mut TcpStream, compression: Option<usize>) -> st
     write_varint(&mut ping, CONFIG_S2C_PING_ID);
     ping.extend_from_slice(&CONFIG_NEO_PING_ID.to_be_bytes());
     write_frame(s, &ping, compression)
+}
+
+/// Wait for the prologue barrier (`ServerConfigurationPacketListenerImpl`'s
+/// ping-0 gate): return as soon as the peer answers `neoforge:register`
+/// (accepted -> `true`, rejected/disconnected -> `false`) or answers ping 0
+/// without a query reply (vanilla peer -> `true`). Scripted peers that ignore
+/// both fall through after `CONFIG_NEO_PROLOGUE_WAIT_MS` as plain vanilla.
+fn config_neo_wait_prologue(
+    s: &mut TcpStream,
+    rx: &mut RxBuf,
+    compression: Option<usize>,
+    rate: &mut connection_limits::PacketRateLimit,
+    link: &mut ConfigLink,
+) -> bool {
+    if link.neo.is_none() {
+        return true;
+    }
+    s.set_read_timeout(Some(Duration::from_millis(50))).ok();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(CONFIG_NEO_PROLOGUE_WAIT_MS) {
+        if link
+            .neo
+            .as_ref()
+            .is_some_and(|neo| neo.state != ConfigNeoState::Querying)
+        {
+            return true;
+        }
+        if link.last_pong == Some(CONFIG_NEO_PING_ID) {
+            return true;
+        }
+        match config_next_frame(s, rx, compression, rate, link) {
+            ConfigPoll::Abort => return false,
+            ConfigPoll::Frame(..) | ConfigPoll::Serviced => continue,
+        }
+    }
+    true
 }
 
 /// `NetworkPayloadSetup.from(results)` keys one group per `ConnectionProtocol`
@@ -2282,6 +2322,128 @@ mod config_negotiation_session_tests {
         let (id, body) = read_frame(&mut peer).expect("the configuration disconnect");
         assert_eq!(id, 0x02, "configuration `disconnect`");
         assert!(!body.is_empty(), "the disconnect carries a component");
+    }
+
+    /// Regression for the `run_config_exchange` ordering bug: the prologue
+    /// barrier must finish negotiation *before* `select_known_packs`, so a
+    /// NeoForge peer receives `neoforge:network`, the re-registered channel
+    /// list, and the entire frozen-registry task before `select_known_packs`
+    /// (`0x0e`) ever hits the wire.
+    #[test]
+    fn run_config_exchange_completes_frozen_sync_before_known_packs() {
+        let (mut server, mut peer) = loopback_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let (mut link, mut rx, mut rate) = linked(&mut server);
+        let components = super::config_neo_handshake_tests::neo_peer_components();
+
+        let mut brand_pkt = Vec::new();
+        write_varint(&mut brand_pkt, 0x01);
+        write_str(&mut brand_pkt, "minecraft:brand");
+        write_str(&mut brand_pkt, "megu");
+        let mut features_pkt = Vec::new();
+        write_varint(&mut features_pkt, 0x0c);
+        write_varint(&mut features_pkt, 0);
+        let mut known_packs_pkt = Vec::new();
+        write_varint(&mut known_packs_pkt, 0x0e);
+        write_varint(&mut known_packs_pkt, 0);
+        let cfg = vec![
+            (0x01_i64, brand_pkt),
+            (0x0c_i64, features_pkt),
+            (0x0e_i64, known_packs_pkt),
+        ];
+
+        let peer_lane = std::thread::spawn(move || {
+            // 1. Prologue: unregister, register, query, ping(0).
+            assert_eq!(read_custom_payload(&mut peer).0, "minecraft:unregister");
+            assert_eq!(read_custom_payload(&mut peer).0, "minecraft:register");
+            assert_eq!(read_custom_payload(&mut peer).0, NEOFORGE_REGISTER_CHANNEL);
+            let (id, _) = read_frame(&mut peer).expect("prologue ping");
+            assert_eq!(id, CONFIG_S2C_PING_ID);
+
+            // 2. Answer the query.
+            peer.write_all(&config_frame(
+                CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+                &query_answer(components),
+            ))
+            .expect("peer query answer");
+
+            // 3. Read setup, post-setup register, and frozen-registry frames;
+            //    none of them may be preceded by `select_known_packs` (0x0e).
+            let mut saw_setup = false;
+            let mut saw_sync_start = false;
+            let mut saw_snapshot = false;
+            loop {
+                let (id, body) = read_frame(&mut peer).expect("pre-known-packs frame");
+                assert_ne!(
+                    id, CONFIG_S2C_SELECT_KNOWN_PACKS_767,
+                    "frozen registry sync must finish before select_known_packs"
+                );
+                if id == CONFIG_S2C_CUSTOM_PAYLOAD_ID {
+                    let (ch, _) = decode_config_custom_payload(&body).expect("custom payload");
+                    match ch.as_str() {
+                        megu_proto::neoforge_negotiation::NEOFORGE_NETWORK_CHANNEL => {
+                            saw_setup = true;
+                        }
+                        megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL => {
+                            assert!(saw_setup, "setup precedes frozen sync");
+                            saw_sync_start = true;
+                        }
+                        megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_CHANNEL => {
+                            assert!(saw_sync_start, "sync start precedes snapshot");
+                            saw_snapshot = true;
+                        }
+                        megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL => {
+                            assert!(saw_snapshot, "snapshot precedes sync completed");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // 4. Confirm frozen sync, then complete vanilla known-packs + finish.
+            peer.write_all(&config_frame(
+                CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+                &custom_payload_body(
+                    megu_proto::neoforge_negotiation::NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+                    &[],
+                ),
+            ))
+            .expect("peer sync completed");
+
+            loop {
+                let (id, _) = read_frame(&mut peer).expect("known packs");
+                if id == CONFIG_S2C_SELECT_KNOWN_PACKS_767 {
+                    break;
+                }
+            }
+            peer.write_all(&config_frame(0x07, &[0]))
+                .expect("known packs reply");
+
+            loop {
+                let (id, _) = read_frame(&mut peer).expect("finish configuration");
+                if id == 0x03 {
+                    break;
+                }
+            }
+            peer.write_all(&config_frame(0x03, &[]))
+                .expect("finish ack");
+        });
+
+        assert!(run_config_exchange(
+            &mut server,
+            &mut rx,
+            &cfg,
+            None,
+            &mut rate,
+            &mut link,
+            false
+        ));
+        peer_lane.join().expect("peer lane completes");
+        assert_eq!(
+            link.neo.expect("handshake ran").state,
+            ConfigNeoState::Synced
+        );
     }
 
     /// Both leases are one code path in both builds; the magic one drops the

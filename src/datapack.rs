@@ -6472,22 +6472,21 @@ pub(crate) fn block_sound_facts() -> Option<&'static BlockSoundFacts> {
     install_block_sound_facts().as_ref()
 }
 
-/// Test hook: `true` when the pinned artifact loaded, `false` (with one line
-/// naming the generator) when this checkout has no generated data.
 #[cfg(test)]
-pub(crate) fn block_sound_facts_test_ready() -> bool {
-    if block_sound_facts().is_some() {
-        return true;
-    }
-    eprintln!(
-        "skipping a sound-facts assertion: run `python3 {SOUND_FACTS_GENERATOR}          --write` to generate the pinned artifact"
-    );
-    false
-}
-
-#[cfg(test)]
-mod block_sound_facts_tests {
+pub(crate) mod block_sound_facts_tests {
     use super::*;
+
+    /// Test hook: `true` when the pinned artifact loaded, `false` (with one line
+    /// naming the generator) when this checkout has no generated data.
+    pub(crate) fn block_sound_facts_test_ready() -> bool {
+        if block_sound_facts().is_some() {
+            return true;
+        }
+        eprintln!(
+            "skipping a sound-facts assertion: run `python3 {SOUND_FACTS_GENERATOR}          --write` to generate the pinned artifact"
+        );
+        false
+    }
 
     /// A minimal provenance-valid document with two groups and three blocks.
     fn fixture() -> String {

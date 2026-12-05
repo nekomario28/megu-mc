@@ -8564,8 +8564,14 @@ fn run_config_exchange(
     // before it sees the brand it would otherwise treat as a vanilla server.
     // Vanilla peers receive four frames they already parse or discard.
     link.neo = config_neo_begin();
-    if link.neo.is_some() && send_config_neo_prologue(s, compression).is_err() {
-        return false;
+    if link.neo.is_some() {
+        link.last_pong = None;
+        if send_config_neo_prologue(s, compression).is_err() {
+            return false;
+        }
+        if !config_neo_wait_prologue(s, rx, compression, rate, link) {
+            return false;
+        }
     }
     for (pid, pkt) in cfg {
         if *pid == CONFIG_S2C_SELECT_KNOWN_PACKS_767 {
@@ -22798,7 +22804,7 @@ mod gamemode_interaction_tests {
     fn block_break_emits_the_2001_level_event_with_the_state_id() {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
-        if !block_sound_facts_test_ready() {
+        if !crate::block_sound_facts_tests::block_sound_facts_test_ready() {
             return;
         }
         let (me, mut peer) = crate::effect_tests::client_pair();
