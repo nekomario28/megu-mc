@@ -62,12 +62,12 @@ for path in "${excluded[@]}"; do
     rm -rf -- "${path%/}"
     printf '/%s\n' "$path" >> .gitignore
 done
-# Every remaining *_1211* name under assets/ and tests/data/ is generated from the
-# pinned 1.21.1 jar by tools/vanilla_data/ - Mojang-derived data the public tree
+# Every remaining *_1211* name under assets/, tests/data/, and evidence/ is
+# generated from the pinned 1.21.1 jar - Mojang-derived data the public tree
 # regenerates instead of redistributing. Collect first so removing a directory
 # cannot confuse the traversal.
 generated=()
-for dir in assets tests/data; do
+for dir in assets tests/data evidence; do
     [[ -d $dir ]] || continue
     while IFS= read -r -d '' path; do generated+=("$path"); done \
         < <(find "$dir" -name '*_1211*' -print0)
@@ -77,7 +77,7 @@ for path in "${generated[@]}"; do rm -rf -- "$path"; done
 # host paths and invocation IDs never enter the public source tree.
 while IFS= read -r -d '' path; do rm -f -- "$path"; done \
     < <(find evidence -name '*unit.jsonl' -print0 2>/dev/null || true)
-printf '/assets/**/*_1211*\n/tests/data/**/*_1211*\n/evidence/**/*unit.jsonl\n' >> .gitignore
+printf '/assets/**/*_1211*\n/tests/data/**/*_1211*\n/evidence/**/*_1211*\n/evidence/**/*unit.jsonl\n' >> .gitignore
 
 git init -q --template= -b "$branch"
 git -c core.hooksPath=/dev/null add -- .
@@ -100,7 +100,7 @@ for path in assets/blocks_1211.json tests/data/dimension_terrain_1211 \
     git check-ignore -q --no-index -- "$path" || die "not ignored: $path"
 done
 forbidden=$(git ls-files -- '*.jar' '*.class' 'world_overlay*.bin*' \
-                         'assets/*_1211*' 'tests/data/*_1211*' "${excluded[@]%/}")
+                         'assets/*_1211*' 'tests/data/*_1211*' 'evidence/*_1211*' "${excluded[@]%/}")
 [[ -z $forbidden ]] || die "forbidden index entries: $forbidden"
 ignored=$(git ls-files -ci --exclude-standard)
 [[ -z $ignored ]] || die "tracked ignored files: $ignored"
