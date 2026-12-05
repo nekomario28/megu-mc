@@ -50,6 +50,7 @@ COPY tools/vanilla_data/gen_vanilla_data.py tools/vanilla_data/version_pack.py \
     tools/vanilla_data/verify_pack.py tools/vanilla_data/Extract.java \
     tools/vanilla_data/export_block_registry_assets.py tools/vanilla_data/
 COPY tools/vanilla_java.py tools/vanilla_structure_assets.py \
+    tools/vanilla_graphics_facts.py tools/vanilla_world_facts.py \
     tools/biome_tree_from_jar.py tools/block_predicate_oracle.py \
     tools/block_state_facts_from_jar.py tools/block_behaviour_facts.py \
     tools/block_entity_facts_from_jar.py tools/villager_type_facts.py \
