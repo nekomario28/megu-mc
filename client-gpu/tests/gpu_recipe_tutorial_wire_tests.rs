@@ -804,3 +804,62 @@ fn lang_fuels_and_icon_atlas_ingest_arbitrary_mods_and_locales() {
     );
     assert_eq!(tmp.file_count(), 1, "zero extraction: {:?}", tmp.0);
 }
+
+/// Two-layer fixture for the `build_item_icon_atlas_with_colors` merge
+/// declared in `tools/layer_merge_audit.py`: layers arrive lowest priority
+/// first, the reversed walk plus `or_insert` keeps the highest layer's
+/// sprite for a contested id, and a low-only id still packs.
+#[test]
+fn icon_atlas_merge_keeps_the_highest_priority_layer_sprite() {
+    use megu_client_mesh::asset_pipeline::ResourcePackLayer;
+
+    let solid = |r: u8, g: u8, b: u8| (2u32, 2u32, [r, g, b, 255].repeat(4));
+    let generated = |texture: &str| {
+        format!(
+            "{{\"parent\":\"minecraft:item/generated\",\"textures\":{{\"layer0\":\"{texture}\"}}}}"
+        )
+    };
+    let mut low = ResourcePackLayer {
+        name: "low".to_owned(),
+        ..ResourcePackLayer::default()
+    };
+    let mut high = ResourcePackLayer {
+        name: "high".to_owned(),
+        ..ResourcePackLayer::default()
+    };
+    // The low layer owns both models — a resource pack overriding only the
+    // sprite must still win, exactly as a pack re-texturing vanilla does.
+    for item in ["contested", "low_only"] {
+        low.models.insert(
+            format!("minecraft:item/{item}"),
+            generated(&format!("minecraft:item/{item}")),
+        );
+    }
+    low.sprites
+        .insert("minecraft:item/contested".to_owned(), solid(0, 255, 0));
+    high.sprites
+        .insert("minecraft:item/contested".to_owned(), solid(255, 0, 0));
+    low.sprites
+        .insert("minecraft:item/low_only".to_owned(), solid(0, 0, 255));
+
+    // Lowest priority first, exactly as `discover_asset_layers` orders them.
+    let atlas = megu_client_gpu::recipe_ingest::build_item_icon_atlas(&[low, high]);
+
+    let center = |id: &str| {
+        let uv = atlas.uv(id).unwrap_or_else(|| panic!("{id} must pack"));
+        let cx = (((uv[0] + uv[2]) * 0.5) * atlas.width as f32) as usize;
+        let cy = (((uv[1] + uv[3]) * 0.5) * atlas.height as f32) as usize;
+        let at = (cy * atlas.width as usize + cx) * 4;
+        (atlas.rgba[at], atlas.rgba[at + 1], atlas.rgba[at + 2])
+    };
+    assert_eq!(
+        center("minecraft:contested"),
+        (255, 0, 0),
+        "the highest-priority layer's sprite wins a contested id"
+    );
+    assert_eq!(
+        center("minecraft:low_only"),
+        (0, 0, 255),
+        "a sprite only the low layer carries still packs"
+    );
+}

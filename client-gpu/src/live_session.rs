@@ -21280,9 +21280,9 @@ mod tests {
         // [-0.5, 0.5, -0.5], not minus the unrotated pivot.
         assert_eq!(mirror.transform.quaternion, [0.0, 1.0, 0.0, 0.0]);
         let expected_origin = [1.0, 0.0, 100.2];
-        for axis in 0..3 {
+        for (axis, &expected) in expected_origin.iter().enumerate() {
             assert!(
-                (mirror.transform.position[axis] - expected_origin[axis]).abs() < 1.0e-5,
+                (mirror.transform.position[axis] - expected).abs() < 1.0e-5,
                 "mirror render origin must be the mapped center minus the rotated pivot: {:?}",
                 mirror.transform.position
             );

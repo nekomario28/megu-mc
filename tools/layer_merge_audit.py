@@ -122,13 +122,6 @@ SITES = {
         'test-only copy of the production assembler with the same order. It '
         'shadows the production function inside the test module, so it must '
         'stay identical (reported as duplicate-owner debt).'),
-    ('src/block_registry.rs', 'dp_tag_files'): (
-        'low-to-high', 'last-wins', 'high',
-        'walks `Gen::packs()`, so the layers arrive low-to-high '
-        '(`datapacks/vanilla` first, then the rest by name) and `insert` '
-        'keeps the last write: the highest-priority pack supplies a tag id '
-        'two packs define. The caller owns the member-level merge, including '
-        '`required` resolution.'),
     ('src/play_protocol.rs', 'merge_registry_overlays'): (
         'low-to-high', 'last-wins', 'not-a-merge',
         'splices whole registry payloads into the config packet list; the '
@@ -146,6 +139,11 @@ SITES = {
     ('client-ui/src/retained_cache.rs', 'composite'): (
         'low-to-high', 'last-wins', 'not-a-merge',
         'UI layer compositing, a draw order.'),
+    ('client-gpu/src/recipe_ingest.rs', 'build_item_icon_atlas_with_colors'): (
+        'high-to-low', 'first-wins', 'high',
+        'layers arrive lowest-first, the `.rev()` walk visits the highest '
+        'layer first, and `or_insert` keeps its model/sprite: a resource '
+        'pack overrides the vanilla model exactly as the game does.'),
 }
 
 # Merge sites the shape scan cannot infer: the loop walks an index range, a
@@ -186,6 +184,13 @@ EXTRAS = {
         'per-id sound event merge in a helper: `replace: true` overwrites and '
         'a merge appends variants in layer order. The sound fixture owns it; '
         'declared here so the file is not silently unexamined.'),
+    ('src/block_registry.rs', 'dp_tag_files'): (
+        'low-to-high', 'last-wins', 'high',
+        'walks `pack_source::pack_dirs()`, which sorts `datapacks/vanilla` '
+        'first and the rest by name (low-to-high); `insert` keeps the last '
+        'write, so the highest-priority pack supplies a tag id two packs '
+        'define. The caller owns the member-level merge, including '
+        '`required` resolution.'),
 }
 
 # Declared sites that resolve to the lowest layer today. Each entry names the
