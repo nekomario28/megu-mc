@@ -121,6 +121,11 @@ Thumbs.db
 /evidence/**/*unit.jsonl
 tools/palette_bench/target/
 
+# ---- release artifacts -----------------------------------------------------------------------
+# Release bundles are generated outputs; receipts/manifests may be curated, but the compressed
+# binary payload itself is never source and must not return to the index.
+/dist/**/*.tar.gz
+
 # ---- server runtime state (test/live server runs in the repo root) ---------------------------
 banned-ips.json
 banned-players.json
