@@ -26,7 +26,7 @@ layers = [
     # Brigadier port owns its own reader/tree/dispatcher and references no other crate module.
     ["ingress_guard", "tick_stats", "chunk_ack", "connection_limits", "trace_env",
      "async_chunk_delivery", "chunkprof", "lockprof", "loopprof", "net_reactor",
-     "tickprof",
+     "registry_cell", "tickprof",
      "brigadier"],
 ]
 modules = [name for layer in layers for name in layer]
@@ -36,7 +36,7 @@ graph = d.ModuleGraph(
         ("brigadier_wire", "brigadier"),
         ("chest_loot", "generation_math"),
         ("spawner", "generation_math"), ("spawner", "nbt"),
-        ("landing", "effects"), ("landing", "java_compat"), ("landing", "landing_types"),
+        ("landing", "block_registry"), ("landing", "effects"), ("landing", "java_compat"), ("landing", "landing_types"),
         ("landing", "world_rng"),
         ("java_compat", "landing_types"),
         ("tick_persistence", "scheduled_ticks"),
@@ -70,7 +70,7 @@ graph = d.ModuleGraph(
         ("generation_context", "worldgen"), ("generation_context", "block_registry"),
         ("generation_context", "generation_math"),
         ("pack_source", "json"),
-        ("block_registry", "json"), ("block_registry", "pack_source"),
+        ("block_registry", "json"), ("block_registry", "pack_source"), ("block_registry", "registry_cell"),
         ("worldgen", "json"), ("worldgen", "pack_source"), ("worldgen", "generation_math"),
         ("worldgen", "block_registry"),
         ("feature", "trace_env"), ("worldgen", "trace_env"),

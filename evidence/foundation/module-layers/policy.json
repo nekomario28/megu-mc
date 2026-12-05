@@ -75,6 +75,7 @@
       "lockprof",
       "loopprof",
       "net_reactor",
+      "registry_cell",
       "tickprof"
     ]
   ],
@@ -115,6 +116,10 @@
     [
       "block_registry",
       "pack_source"
+    ],
+    [
+      "block_registry",
+      "registry_cell"
     ],
     [
       "brigadier_wire",
@@ -231,6 +236,10 @@
     [
       "java_compat",
       "landing_types"
+    ],
+    [
+      "landing",
+      "block_registry"
     ],
     [
       "landing",
@@ -379,6 +388,10 @@
     [
       "main",
       "pack_source"
+    ],
+    [
+      "main",
+      "registry_cell"
     ],
     [
       "main",
