@@ -493,7 +493,29 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     nether = rust_function(natural, "spawn_nether_natural_dim_scratch")
     require_runtime(nightly, r"nightly_monster_spawners\(dim,\s*pos\)", "Overworld biome monster lookup")
     require_runtime(nightly, r"choose_nightly_spawner\(entries\)", "Overworld weighted monster selection")
-    require_runtime(nightly, r"!\s*matches!\(\s*entry\.kind\.as_str\(\)", "Overworld monster exclusion guard")
+    require_runtime(nightly, r"match\s+OverworldSpawnMob::from_id\(&entry\.kind\)",
+                    "Overworld monster enum dispatch")
+    require_runtime(nightly, r"Some\(mob\)\s*=>", "Overworld monster typed branch")
+    require_runtime(nightly, r"None\s*=>", "Overworld monster-table fallback branch")
+    require_runtime(nightly, r"nightly_table_spawn_attempt\(",
+                    "Overworld monster-table fallback dispatch")
+    require_runtime(nightly,
+                    r"!entries\.iter\(\)\.any\(\|current\|\s*std::ptr::eq\(current,\s*entry\)\)",
+                    "Overworld biome-edge membership guard")
+    typed_attempt = rust_function(natural, "try_nightly_monster_at")
+    for pattern, label in (
+        (r"natural_spawn_placement_allows\(", "typed monster placement guard"),
+        (r"rules\.allows\(mob,", "typed monster species predicate"),
+        (r"register_live_mob_for_despawn\(", "typed monster live insertion"),
+    ):
+        require_runtime(typed_attempt, pattern, label)
+    fallback_attempt = rust_function(natural, "nightly_table_spawn_attempt")
+    for pattern, label in (
+        (r"table_placement_allows\(kind,\s*MobCategory::Monster", "fallback monster placement guard"),
+        (r"rules\.table_rules\(kind,", "fallback monster species predicate"),
+        (r"live_natural_spawn\(", "fallback monster live insertion"),
+    ):
+        require_runtime(fallback_attempt, pattern, label)
     require_runtime(nether, r"rules\.spawners_at\(", "Nether biome spawner lookup")
     require_runtime(nether, r"choose_nether_spawner\(entries", "Nether weighted spawner selection")
     require_runtime(nether, r"entry\.min_count\s*\+\s*rng\.next_bound\(entry\.max_count\s*-\s*entry\.min_count\s*\+\s*1\)",
@@ -519,11 +541,17 @@ def parse_spawn_runtime(root=ROOT, sources=None):
                                   rust_function(sources["nether_spawn_rules"], "from_id"))
     }
 
-    ow_dispatch_match = re.search(r"entry\.kind\.as_str\(\),\s*(.*?)\s*\)", nightly, re.S)
-    if not ow_dispatch_match:
-        raise AuditError("missing Overworld nightly monster dispatch")
-    overworld_monsters = set(re.findall(r'"(minecraft:[a-z_]+)"', ow_dispatch_match.group(1)))
-    require_runtime(nightly, r"entry\.kind\.as_str\(\)", "Overworld monster kind guard")
+    overworld_impl = natural.split("impl OverworldSpawnMob {", 1)
+    if len(overworld_impl) != 2:
+        raise AuditError("missing OverworldSpawnMob implementation")
+    overworld_from_id = rust_function(overworld_impl[1], "from_id")
+    natural_dispatch = set(re.findall(
+        r'"(minecraft:[a-z_]+)"\s*=>\s*Self::',
+        overworld_from_id,
+    ))
+    if not natural_dispatch:
+        raise AuditError("empty OverworldSpawnMob::from_id dispatch")
+    overworld_monsters = set(natural_dispatch)
 
     main = sources["main"]
     environment_tick = rust_function(main, "environment_time_tick")
@@ -602,11 +630,6 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     ):
         require_runtime(subterranean_attempt, pattern, label)
     overworld_categories.update(underground_categories)
-    natural_dispatch = set(re.findall(
-        r'"(minecraft:[a-z_]+)"\s*=>\s*Self::',
-        rust_function(natural, "from_id"),
-    ))
-
     chunkgen = rust_function(main, "live_chunkgen_run")
     require_runtime(chunkgen, r"spawner::spawn_mobs_for_chunk_generation\(", "chunkgen -> spawner")
     require_runtime(chunkgen, r"feature::spawners_for\(b,\s*category\)", "chunkgen biome entry lookup")

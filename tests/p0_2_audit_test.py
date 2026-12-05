@@ -154,6 +154,35 @@ class P02AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(audit.AuditError, "Nether spawn cost"):
             audit.parse_spawn_runtime(sources=changed_natural)
 
+    def test_nightly_enum_dispatch_and_fallback_fail_closed(self):
+        sources = self.spawn_sources()
+        changed = dict(sources)
+        changed["natural_spawner"] = sources["natural_spawner"].replace(
+            "match OverworldSpawnMob::from_id(&entry.kind) {",
+            "match disabled_overworld_spawn_dispatch(&entry.kind) {",
+            1,
+        )
+        with self.assertRaisesRegex(audit.AuditError, "Overworld monster enum dispatch"):
+            audit.parse_spawn_runtime(sources=changed)
+
+        changed = dict(sources)
+        changed["natural_spawner"] = sources["natural_spawner"].replace(
+            "rules.table_rules(kind, pos", "rules.disabled_table_rules(kind, pos"
+        )
+        with self.assertRaisesRegex(audit.AuditError, "fallback monster species predicate"):
+            audit.parse_spawn_runtime(sources=changed)
+
+    def test_missing_enum_member_leaves_a_vanilla_monster_unreachable(self):
+        sources = self.spawn_sources()
+        changed = dict(sources)
+        row = '            "minecraft:zombie" => Self::Zombie,\n'
+        assert row in sources["natural_spawner"]
+        changed["natural_spawner"] = sources["natural_spawner"].replace(row, "", 1)
+        runtime = audit.parse_spawn_runtime(sources=changed)
+        biomes = audit.load_json_dir("biome")
+        _, failures = audit.audit_spawn_reachability(biomes, audit.tree_biomes(), runtime)
+        self.assertIn("overworld: unreachable weighted monster minecraft:zombie", "\n".join(failures))
+
     def test_new_live_spawn_dispatch_requires_gated_tick_and_weighted_rules(self):
         sources = self.spawn_sources()
         baseline = audit.parse_spawn_runtime(sources=sources)
