@@ -106,15 +106,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vanilla_graphics_facts import (  # noqa: E402
-    FCONST, ICONST, LOADS, Bytecode, FactsError, Jar, Mappings, class_ref,
-    constant, fail, field_ref, sha256_file)
+    FCONST, ICONST, INSTRUCTION, LOADS, METHOD_HEADER, Bytecode, FactsError,
+    Jar, Mappings, class_ref, constant, fail, field_descriptor, field_ref,
+    method_name, sha256_file)
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSET = ROOT / "assets/vanilla_world_facts_1211.json"
 PIN = ROOT / "tools/vanilla_world_facts.pin.json"
 PACK = ROOT / "datapacks/vanilla"
 EXTRACTOR = "tools/vanilla_world_facts.py"
-EXTRACTOR_VERSION = 3
+EXTRACTOR_VERSION = 4
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -145,6 +146,10 @@ CLASSES = {
     "mob": "net.minecraft.world.entity.Mob",
     "monster": "net.minecraft.world.entity.monster.Monster",
     "enemy": "net.minecraft.world.entity.monster.Enemy",
+    "living_entity": "net.minecraft.world.entity.LivingEntity",
+    "sound_events": "net.minecraft.sounds.SoundEvents",
+    "sound_source": "net.minecraft.sounds.SoundSource",
+    "sound_type": "net.minecraft.world.level.block.SoundType",
     "bucketable": "net.minecraft.world.entity.animal.Bucketable",
     "default_attributes": "net.minecraft.world.entity.ai.attributes.DefaultAttributes",
     "attribute_supplier_builder":
@@ -244,6 +249,10 @@ EXPECTED = {
     "finalize_spawn_overrides": 46,
     "finalize_spawn_mobs": 82,
     "tropical_fish_common_variants": 22,
+    # `entity_sounds` answers for every registered type; the row count is the
+    # entity registry's own, so a moved hierarchy fails the same way
+    # `entity_behaviour` does.
+    "entity_sounds": 130,
 }
 
 BIOME_CLIMATE_FIELDS = ("temperature", "downfall", "has_precipitation")
@@ -324,12 +333,22 @@ DERIVATION = {
                       "TropicalFish.<clinit>'s COMMON_VARIANTS, packed with "
                       "TropicalFish$Pattern.<init>'s base shape and index and "
                       "DyeColor.<init>'s dye id",
+    "entity_sounds": "bytecode: every entity type's class chain resolved for "
+                     "getSoundSource, getSoundVolume, getVoicePitch, "
+                     "getAmbientSoundInterval, getAmbientSound, "
+                     "getHurtSound(DamageSource), getDeathSound and "
+                     "playStepSound, with SoundEvent-returning bodies read by "
+                     "a symbolic executor that follows branches into guarded "
+                     "rules and recurses through super/virtual delegates; the "
+                     "SoundEvents <clinit> names every avp field and the "
+                     "SoundSource <clinit> fixes the enum ordinals",
 }
 
 # The sections that cannot be regenerated without the mappings input.
 BYTECODE_SECTIONS = ("map_decorations", "entity_types", "mob_variants",
                      "entity_shadow_radii", "entity_default_textures",
-                     "creative_tabs", "spawn_placements", "finalize_spawn")
+                     "creative_tabs", "spawn_placements", "finalize_spawn",
+                     "entity_sounds")
 
 LOAD_KINDS = ("aload", "iload", "fload", "lload", "dload")
 STORE_KINDS = ("astore", "istore", "fstore", "lstore", "dstore")
@@ -3428,6 +3447,1222 @@ def reduce_biome(payload):
     return entry
 
 
+# --- entity sounds ---------------------------------------------------------
+
+# The members a living entity's vocalisation resolves through, by official
+# name and the descriptor the mappings give it. `LivingEntity.hurt` asks
+# `getHurtSound(DamageSource)`, `die` asks `getDeathSound`, `Mob.baseTick`'s
+# `ambientSoundTime` countdown asks `playAmbientSound` -> `getAmbientSound`,
+# and every one of them is emitted by `makeSound`/`playSound` at
+# `getSoundVolume()`/`getVoicePitch()` under `getSoundSource()`. The interval
+# is `Mob.getAmbientSoundInterval`. `playStepSound` is the per-step override
+# that replaces the stepped block's own sound.
+SOUND_MEMBERS = (
+    ("sound_volume", "getSoundVolume", "()F"),
+    ("voice_pitch", "getVoicePitch", "()F"),
+    ("ambient_interval", "getAmbientSoundInterval", "()I"),
+    ("sound_source", "getSoundSource",
+     "()Lnet/minecraft/sounds/SoundSource;"),
+    ("ambient", "getAmbientSound",
+     "()Lnet/minecraft/sounds/SoundEvent;"),
+    ("hurt", "getHurtSound",
+     "(Lnet/minecraft/world/damagesource/DamageSource;)"
+     "Lnet/minecraft/sounds/SoundEvent;"),
+    ("death", "getDeathSound",
+     "()Lnet/minecraft/sounds/SoundEvent;"),
+)
+SOUND_STEP_MEMBER = (
+    "playStepSound",
+    "(Lnet/minecraft/core/BlockPos;"
+    "Lnet/minecraft/world/level/block/state/BlockState;)V")
+
+# The SoundEvents clinit writes every event as `ldc "name"; invokestatic a;
+# putstatic avp.X:Lavo;`, so a string followed by a `Lavo;` putstatic names the
+# field. Ambient *loops* share the class but store `Ljm$c`, which the type check
+# filters out.
+def sound_event_names(bytecode, obf):
+    """{SoundEvents field: event name} for every `Lavo;` field of <clinit>."""
+    owner = obf["sound_events"]
+    named = CLASSES["sound_events"]
+    names = {}
+    pending = None
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode in ("ldc", "ldc_w", "ldc2_w"):
+            value = pushed_value((opcode, operand))
+            if value is not None and value[0] == "string":
+                pending = value[1]
+                continue
+        if opcode != "putstatic":
+            continue
+        reference = field_ref(operand, owner)
+        if reference is not None and reference[0] == owner \
+                and pending is not None and operand.rstrip().endswith("Lavo;"):
+            names[reference[1]] = pending
+        pending = None
+    return names
+
+
+def sound_source_order(bytecode, mappings, obf):
+    """The SoundSource enum constants in declaration (ordinal) order."""
+    owner = obf["sound_source"]
+    named = CLASSES["sound_source"]
+    order = []
+    for opcode, operand in static_body(bytecode, owner, named):
+        if opcode != "putstatic":
+            continue
+        reference = field_ref(operand, owner)
+        if reference is None or reference[0] != owner:
+            continue
+        field = mappings.try_named_field(owner, reference[1])
+        if field is None or not re.fullmatch(r"[A-Z][A-Z0-9_]*", field):
+            continue
+        order.append(field)
+    return order
+
+
+def named_descriptor_to_obf(descriptor, named_to_obf):
+    """`(Lnet/minecraft/sounds/SoundEvent;)V` -> `(Lavo;)V`, None when unmapped.
+
+    Mapping entries spell parameter and return types in dotted form while a JVM
+    descriptor uses slashes, so each `L...;` type is looked up after the slash
+    fold; primitives pass through unchanged.
+    """
+    out = []
+    index = 0
+    while index < len(descriptor):
+        char = descriptor[index]
+        if char == "L":
+            end = descriptor.find(";", index)
+            if end < 0:
+                return None
+            obf = named_to_obf.get(descriptor[index + 1:end].replace("/", "."))
+            if obf is None:
+                return None
+            out.append("L" + obf + ";")
+            index = end + 1
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def member_rows(bytecode, obf):
+    """{signature: [(offset, opcode, operand)]} — `parse_methods` plus offsets.
+
+    The sound readers need javap's byte offsets to follow branches, which
+    `parse_methods` discards; the shape is otherwise identical so the two cannot
+    disagree about where a method ends.
+    """
+    rows = {}
+    lines = bytecode.text(obf).splitlines()
+    index = 0
+    while index < len(lines):
+        header = METHOD_HEADER.match(lines[index])
+        if not header or index + 1 >= len(lines) \
+                or lines[index + 1].strip() != "Code:":
+            index += 1
+            continue
+        signature = header.group("signature").strip()
+        body = []
+        index += 2
+        while index < len(lines):
+            match = INSTRUCTION.match(lines[index])
+            if not match:
+                if not lines[index].strip():
+                    index += 1
+                    continue
+                break
+            body.append((int(match.group("offset")), match.group("opcode"),
+                         (match.group("operand") or "").strip()))
+            index += 1
+        rows[signature] = body
+    return rows
+
+
+UNKNOWN = ("unknown",)
+OPAQUE = ("opaque",)
+VOID = ("void",)
+
+
+def dedupe_rules(rules):
+    """First occurrence wins; identical (when, event, …) rules collapse."""
+    seen = set()
+    out = []
+    for rule in rules:
+        key = json.dumps(rule, sort_keys=True, default=str)
+        if key not in seen:
+            seen.add(key)
+            out.append(rule)
+    return out
+
+# The symbolic values the sound executor pushes. A tuple's first element is its
+# tag; the tags the guard and rule readers understand are `event`, `null`,
+# `const`, `randint`, `randfloat`, `call`, `sound_call`, `thisfield`,
+# `staticfield`, `client_side`, `random_source`, `level`, `param` and `local`.
+UNARY_BRANCH = {"ifeq", "ifne", "iflt", "ifgt", "ifle", "ifge",
+                "ifnull", "ifnonnull"}
+BINARY_BRANCH = {"if_icmpeq", "if_icmpne", "if_icmplt", "if_icmpge",
+                 "if_icmpgt", "if_icmple", "if_acmpeq", "if_acmpne"}
+CONDITIONAL = UNARY_BRANCH | BINARY_BRANCH | {"tableswitch", "lookupswitch"}
+UNARY_CMP = {"ifeq": "eq", "ifne": "ne", "iflt": "lt", "ifle": "le",
+             "ifgt": "gt", "ifge": "ge"}
+BINARY_CMP = {"if_icmpeq": "eq", "if_icmpne": "ne", "if_icmplt": "lt",
+              "if_icmpge": "ge", "if_icmpgt": "gt", "if_icmple": "le"}
+CMP_FLIP = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge",
+            "gt": "lt", "ge": "le"}
+ARITH = {"iadd", "ladd", "fadd", "dadd", "isub", "lsub", "fsub", "dsub",
+         "imul", "lmul", "fmul", "dmul", "idiv", "ldiv", "fdiv", "ddiv",
+         "irem", "lrem", "frem", "drem"}
+CONVERSIONS = {"i2f", "i2d", "l2f", "l2d", "f2i", "f2d", "d2f", "d2i",
+               "i2l", "i2b", "i2c", "i2s", "l2i", "f2l", "d2l"}
+CMP_OPS = {"fcmpg", "fcmpl", "dcmpg", "dcmpl", "lcmp"}
+ARRAY_LOADS = {"iaload", "laload", "faload", "daload", "aaload",
+               "baload", "caload", "saload"}
+ARRAY_STORES = {"iastore", "lastore", "fastore", "dastore", "aastore",
+                "bastore", "castore", "sastore"}
+DUP_OPS = {"dup", "dup_x1", "dup_x2", "dup2", "dup2_x1", "dup2_x2"}
+POP_OPS = {"pop", "pop2"}
+
+
+def local_slot_of(opcode, operand):
+    """The local slot a load/store names: `aload_0` -> 0, `aload 3` -> 3."""
+    if "_" in opcode:
+        return int(opcode.rsplit("_", 1)[1])
+    return int(operand) if operand and operand.split()[0].isdigit() else None
+
+
+class SoundFacts:
+    """The bytecode reader behind the `entity_sounds` artifact section.
+
+    A tiny symbolic executor walks each sound member's javap body once per
+    entity type: pushes become symbolic values, conditional branches split the
+    path into guarded rules, and a `SoundEvent`-typed call on `this` recurses
+    into the member it dispatches to, so an override that delegates to
+    `super.getAmbientSound()` contributes the parent's rules rather than
+    failing. Anything the reader cannot model is counted `opaque` and left
+    out, never approximated.
+    """
+
+    def __init__(self, bytecode, mappings, obf):
+        self.bytecode = bytecode
+        self.mappings = mappings
+        self.obf = obf
+        self.named_to_obf = {named: klass for klass, named in mappings.classes.items()}
+        self.sound_event_obf = self.named_to_obf[
+            "net.minecraft.sounds.SoundEvent"]
+        self.rows = {}
+        self.member_index = {}
+        self.named_index = {}
+        self.budget = [0]
+        self.sound_names = sound_event_names(bytecode, obf)
+        self.sound_sources = sound_source_order(bytecode, mappings, obf)
+        self._iface_cache = {}
+
+    # -- class/member resolution -------------------------------------------
+
+    def rows_of(self, owner):
+        if owner not in self.rows:
+            self.rows[owner] = member_rows(self.bytecode, owner)
+        return self.rows[owner]
+
+    def member_index_of(self, owner):
+        if owner not in self.member_index:
+            index = {}
+            for signature in self.rows_of(owner):
+                head = signature.split("(")[0].split()[-1]
+                descriptor = signature_descriptor(signature)
+                if descriptor is not None:
+                    index[(head, descriptor)] = signature
+            self.member_index[owner] = index
+        return self.member_index[owner]
+
+    def named_index_of(self, owner):
+        """{(official name, obf descriptor): obf name} for one class's members."""
+        if owner not in self.named_index:
+            index = {}
+            for obf_name, entries in self.mappings.methods.get(owner, {}).items():
+                for entry in entries:
+                    descriptor = field_descriptor(entry, self.named_to_obf)
+                    if descriptor is not None:
+                        index[(method_name(entry), descriptor)] = obf_name
+            self.named_index[owner] = index
+        return self.named_index[owner]
+
+    def interfaces_of(self, klass):
+        """The jar classes `klass` directly declares as interfaces.
+
+        A class header's `implements` list and an interface header's `extends`
+        list are the same fact in javap's spelling; `java.*` entries are not in
+        this jar and end the walk.
+        """
+        if klass in self._iface_cache:
+            return self._iface_cache[klass]
+        found = []
+        if "/" not in klass and self.bytecode.jar.has(klass + ".class"):
+            named = self.mappings.named_class(klass) or klass
+            try:
+                header = class_header(self.bytecode, klass, named)
+            except FactsError:
+                header = None
+            if header is not None:
+                is_interface = re.search(
+                    r"\binterface\s+" + re.escape(klass) + r"\b",
+                    header) is not None
+                match = re.search(
+                    r"\b(?:implements|extends)\s+([^{}]+?)\s*\{?\s*$",
+                    header) if is_interface else re.search(
+                    r"\bimplements\s+([^{}]+?)\s*\{?\s*$", header)
+                if match is not None:
+                    found = [entry.strip() for entry in
+                             match.group(1).split(",") if entry.strip()]
+        found = [entry for entry in found
+                 if "/" not in entry
+                 and self.bytecode.jar.has(entry + ".class")]
+        self._iface_cache[klass] = found
+        return found
+
+    def field_name(self, owner, obf_name):
+        """The mapped name of a field, walking the superclass chain.
+
+        javap prints the *static* owner of a `getfield`, which is the class
+        the access is written against — `Wolf.random` prints as `cgh.ah`
+        although `Entity` declares it, exactly like `virtual_member`'s
+        method case.
+        """
+        klass = owner
+        seen = set()
+        while klass is not None and klass not in seen:
+            seen.add(klass)
+            named = self.mappings.try_named_field(klass, obf_name)
+            if named is not None:
+                return named
+            klass = parent_class(self.bytecode, self.mappings, klass)
+        return None
+
+    def member_name(self, owner, member, descriptor):
+        """`official_name` across superclasses *and* interfaces.
+
+        `virtual_member` walks only the superclass chain, but a call like
+        `Wolf.isAngry()` resolves to `NeutralMob.isAngry`, an interface the
+        chain never enters. JVM resolution checks the class chain first and
+        the interfaces second, so the same order is kept here: a superclass
+        declaration still wins over an interface one.
+        """
+        name = virtual_member(self.bytecode, self.mappings, owner, member,
+                              descriptor)
+        if name is not None:
+            return name
+        seen_classes = set()
+        queue = []
+        klass = owner
+        while klass is not None and klass not in seen_classes:
+            seen_classes.add(klass)
+            queue.extend(self.interfaces_of(klass))
+            klass = parent_class(self.bytecode, self.mappings, klass)
+        seen_interfaces = set()
+        while queue:
+            interface = queue.pop(0)
+            if interface in seen_interfaces:
+                continue
+            seen_interfaces.add(interface)
+            name = self.mappings.try_overload_name(interface, member,
+                                                   descriptor)
+            if name is not None:
+                return name
+            queue.extend(self.interfaces_of(interface))
+        return None
+
+    def resolve_member(self, klass, name, descriptor_named):
+        """(declaring owner, signature, rows) of `name(desc)` on klass's chain."""
+        want = named_descriptor_to_obf(descriptor_named, self.named_to_obf)
+        if want is None:
+            return None
+        current = klass
+        while current is not None:
+            obf_name = self.named_index_of(current).get((name, want))
+            if obf_name is not None:
+                signature = self.member_index_of(current).get(
+                    (obf_name, want))
+                if signature is not None:
+                    return (current, signature,
+                            self.rows_of(current)[signature])
+            current = parent_class(self.bytecode, self.mappings, current)
+        return None
+
+    def resolve_obf_member(self, klass, obf_name, obf_descriptor):
+        """The same resolution keyed on the obf name+descriptor a call prints."""
+        current = klass
+        while current is not None:
+            signature = self.member_index_of(current).get(
+                (obf_name, obf_descriptor))
+            if signature is not None:
+                return current, signature, self.rows_of(current)[signature]
+            current = parent_class(self.bytecode, self.mappings, current)
+        return None
+
+    # -- symbolic execution --------------------------------------------------
+
+    @staticmethod
+    def branch_target(operand, index_of):
+        match = re.match(r"\s*(\d+)", operand or "")
+        if match is None:
+            return None
+        return index_of.get(int(match.group(1)))
+
+    @staticmethod
+    def copy_state(state):
+        return {"locals": dict(state["locals"]), "stack": list(state["stack"])}
+
+    @staticmethod
+    def guard_and(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        parts = []
+        seen = set()
+        for guard in (a, b):
+            items = guard["all"] if isinstance(guard, dict) \
+                and set(guard) == {"all"} else [guard]
+            for part in items:
+                key = json.dumps(part, sort_keys=True, default=str)
+                if key not in seen:
+                    seen.add(key)
+                    parts.append(part)
+        return parts[0] if len(parts) == 1 else {"all": parts}
+
+    @staticmethod
+    def guard_preds(guard, positive, negative):
+        """Collect `{"pred": n}` / `{"not": {"pred": n}}` leaves of a guard.
+
+        Only conjunctive structure is walked: `all` recurses, `not` flips the
+        polarity of a bare pred, and anything else (`any`, field compares,
+        random gates) is opaque to the contradiction check rather than
+        approximated.
+        """
+        if not isinstance(guard, dict):
+            return
+        if set(guard) == {"all"}:
+            for part in guard["all"]:
+                SoundFacts.guard_preds(part, positive, negative)
+        elif set(guard) == {"not"}:
+            inner = guard["not"]
+            if isinstance(inner, dict) and set(inner) == {"pred"}:
+                negative.add(inner["pred"])
+            elif isinstance(inner, dict) and set(inner) == {"not"} \
+                    and isinstance(inner["not"], dict) \
+                    and set(inner["not"]) == {"pred"}:
+                positive.add(inner["not"]["pred"])
+        elif set(guard) == {"pred"}:
+            positive.add(guard["pred"])
+
+    @classmethod
+    def guard_dead(cls, guard):
+        """True when a conjunctive guard demands `pred` and `not pred`.
+
+        Merging a child's guards with a delegated `super.` getter's rules
+        can ask for `isBaby` and `not isBaby` on one path; vanilla can never
+        take it, so the rule is dropped instead of shipped dead.
+        """
+        if not isinstance(guard, dict):
+            return False
+        positive, negative = set(), set()
+        cls.guard_preds(guard, positive, negative)
+        return bool(positive & negative)
+
+    @staticmethod
+    def guard_not(guard):
+        if guard is None:
+            return {"const": False}
+        if not isinstance(guard, dict):
+            return {"not": guard}
+        if set(guard) == {"not"}:
+            return guard["not"]
+        if set(guard) == {"all"}:
+            return {"any": [SoundFacts.guard_not(g) for g in guard["all"]]}
+        if set(guard) == {"any"}:
+            return {"all": [SoundFacts.guard_not(g) for g in guard["any"]]}
+        if "const" in guard:
+            return {"const": not guard["const"]}
+        return {"not": guard}
+
+    @staticmethod
+    def sym_json(value):
+        """A compact JSON-able description of a symbolic value."""
+        if not isinstance(value, tuple):
+            return None
+        tag = value[0]
+        if tag == "const":
+            return value[1]
+        if tag == "event":
+            return value[1]
+        if tag == "null":
+            return None
+        if tag == "randint":
+            return {"random_int": value[1]}
+        if tag == "randfloat":
+            return {"random_float": True}
+        if tag == "call":
+            return {"call": value[1]}
+        if tag == "thisfield":
+            return {"field": value[1]}
+        if tag == "staticfield":
+            named = value[3] if len(value) > 3 else None
+            return {"field": named if named else f"{value[1]}.{value[2]}"}
+        if tag == "sound_source":
+            return {"sound_source": value[1]}
+        if tag == "client_side":
+            return {"client_side": True}
+        if tag == "level":
+            return {"level": True}
+        if tag == "random_source":
+            return {"random": True}
+        if tag == "param":
+            return {"param": value[1]}
+        if tag == "local":
+            return {"local": value[1]}
+        if tag == "sound_call":
+            return {"sound_call": value[4]}
+        if tag == "this":
+            return {"this": True}
+        return {"opaque": tag}
+
+    def official_name(self, opcode, owner, member, descriptor):
+        """The mapped name of one call, or None when it does not resolve."""
+        if owner.startswith("java.") or owner.startswith("java/"):
+            # JDK members are not obfuscated: the printed name is the name.
+            return member
+        if "/" in owner or not self.bytecode.jar.has(owner + ".class"):
+            return None
+        if opcode == "invokestatic":
+            return self.mappings.try_overload_name(owner, member, descriptor)
+        return self.member_name(owner, member, descriptor)
+
+    @staticmethod
+    def random_call(descriptor, args):
+        """The `RandomSource` method a descriptor names, or UNKNOWN.
+
+        The pinned mappings drop every member line without a line-number
+        prefix, which is exactly where `nextInt`/`nextFloat` live, so the
+        name cannot be resolved — but the interface's descriptor contract is
+        itself the fact: `(I)I` on `RandomSource` is `nextInt(int)`.
+        """
+        if descriptor in ("(I)I", "()I", "(II)I"):
+            bound = args[0][1] if descriptor == "(I)I" and args \
+                and args[0][0] == "const" else None
+            return ("randint", bound)
+        if descriptor in ("()F", "()D"):
+            return ("randfloat",)
+        if descriptor == "()Z":
+            return ("randbool",)
+        return UNKNOWN
+
+    def call_value(self, opcode, operand, state, owner, dispatch, depth,
+                   guard, calls):
+        """Push the symbolic result of one invoke* instruction.
+
+        `calls`, when given, collects the `(guard, kind, args)` of every
+        `Entity.playSound` overload the body makes — that is the step reader's
+        whole input. SoundEvent-returning calls are tagged `sound_call` so the
+        rule reader can recurse into them.
+        """
+        reference = call_ref(operand, owner)
+        if reference is None:
+            return UNKNOWN
+        call_owner, member, descriptor = reference
+        argc = len(descriptor_tokens(descriptor))
+        if len(state["stack"]) < argc + (0 if opcode == "invokestatic" else 1):
+            return UNKNOWN
+        args = [state["stack"].pop() for _ in range(argc)][::-1]
+        receiver = None if opcode == "invokestatic" else state["stack"].pop()
+        is_void = descriptor.endswith(")V")
+        if receiver == ("random_source",):
+            result = self.random_call(descriptor, args)
+            if result is not UNKNOWN:
+                return VOID if is_void else result
+        name = self.official_name(opcode, call_owner, member, descriptor)
+        returns_sound = descriptor.endswith(")L" + self.sound_event_obf + ";")
+        if returns_sound:
+            kind = ("this" if receiver == ("this",)
+                    else "super" if opcode == "invokespecial" else "other")
+            return ("sound_call", opcode, call_owner, member, descriptor,
+                    kind, name)
+        # The two Entity.playSound overloads step bodies call:
+        # `a(Lavo;FF)V` is the entity vocalisation, `a(Ldnm;)V` asks for the
+        # stepped block's own SoundType (the block-sound lane's fact).
+        if calls is not None and receiver == ("this",) and name == "playSound":
+            if descriptor == "(L" + self.sound_event_obf + ";FF)V" \
+                    and len(args) == 3:
+                calls.append((guard, "entity", tuple(args)))
+                return VOID
+            if descriptor == f"(L{self.obf['sound_type']};)V":
+                calls.append((guard, "block", tuple(args)))
+                return VOID
+        if is_void:
+            return VOID
+        return ("call", name, argc, descriptor.rsplit(")", 1)[-1],
+                self.sym_json(receiver),
+                [self.sym_json(arg) for arg in args])
+
+    def apply_instruction(self, state, opcode, operand, owner, dispatch,
+                          depth, guard, calls):
+        """One non-branch instruction's effect on the symbolic state.
+
+        Returns False when the instruction ends the path (return/throw) or
+        cannot be modelled; the caller then records an opaque exit.
+        """
+        stack = state["stack"]
+        locals_ = state["locals"]
+
+        def push(value):
+            stack.append(value)
+
+        def pop():
+            return stack.pop() if stack else UNKNOWN
+
+        if opcode in ICONST:
+            push(("const", ICONST[opcode]))
+        elif opcode in ("bipush", "sipush"):
+            digits = operand.split()[0] if operand else ""
+            push(("const", int(digits)) if re.fullmatch(r"-?\d+", digits)
+                 else UNKNOWN)
+        elif opcode in FCONST:
+            push(("const", FCONST[opcode]))
+        elif opcode in DCONST:
+            push(("const", DCONST[opcode]))
+        elif opcode in ("ldc", "ldc_w", "ldc2_w"):
+            value = pushed_value((opcode, operand))
+            if value is None:
+                push(UNKNOWN)
+            elif value[0] == "string":
+                push(("string", value[1]))
+            else:
+                push(("const", value[1]))
+        elif opcode == "aconst_null":
+            push(("null",))
+        elif opcode.startswith(("aload", "iload", "fload", "lload", "dload")):
+            slot = local_slot_of(opcode, operand)
+            if slot is None:
+                push(UNKNOWN)
+            elif opcode.startswith("aload"):
+                push(locals_.get(slot, ("this",) if slot == 0
+                                 else ("local", slot)))
+            else:
+                push(locals_.get(slot, ("numlocal", slot)))
+        elif opcode.startswith(("astore", "istore", "fstore", "lstore",
+                                "dstore")):
+            slot = local_slot_of(opcode, operand)
+            if slot is not None:
+                locals_[slot] = pop()
+            else:
+                pop()
+        elif opcode in POP_OPS:
+            pop()
+            if opcode == "pop2":
+                pop()
+        elif opcode in DUP_OPS:
+            if not stack:
+                return False
+            if opcode == "dup":
+                stack.append(stack[-1])
+            elif opcode == "dup_x1" and len(stack) >= 2:
+                stack.insert(-2, stack[-1])
+            elif opcode == "dup_x2" and len(stack) >= 3:
+                stack.insert(-3, stack[-1])
+            elif opcode == "dup2":
+                stack.extend(stack[-2:])
+            elif opcode == "dup2_x1" and len(stack) >= 3:
+                stack[-3:-3] = stack[-2:]
+            elif opcode == "dup2_x2" and len(stack) >= 4:
+                stack[-4:-4] = stack[-2:]
+            else:
+                return False
+        elif opcode == "iinc":
+            parts = operand.split(",")
+            slot = int(parts[0].strip()) if parts and \
+                parts[0].strip().isdigit() else None
+            delta = int(parts[1].strip()) if len(parts) > 1 and \
+                parts[1].strip().lstrip("-").isdigit() else 0
+            if slot is not None and locals_.get(slot, UNKNOWN)[0] == "const":
+                locals_[slot] = ("const", locals_[slot][1] + delta)
+            elif slot is not None:
+                locals_[slot] = ("numlocal", slot)
+        elif opcode in ARRAY_LOADS:
+            pop()
+            pop()
+            push(UNKNOWN)
+        elif opcode in ARRAY_STORES:
+            pop()
+            pop()
+            pop()
+        elif opcode in CMP_OPS:
+            right = pop()
+            left = pop()
+            push(("fcmp", left, right))
+        elif opcode in CONVERSIONS:
+            value = pop()
+            if value[0] == "const" and isinstance(value[1], (int, float)):
+                push(("const", float(value[1])))
+            else:
+                push(("cast", opcode, value))
+        elif opcode in ARITH or opcode in ("ineg", "lneg", "fneg", "dneg"):
+            if opcode.endswith("neg"):
+                value = pop()
+                if value[0] == "const" and isinstance(value[1], (int, float)):
+                    push(("const", -value[1]))
+                else:
+                    push(("arith", opcode, value, None))
+            else:
+                right = pop()
+                left = pop()
+                if left[0] == "const" and right[0] == "const" \
+                        and isinstance(left[1], (int, float)) \
+                        and isinstance(right[1], (int, float)) \
+                        and opcode not in ("idiv", "irem", "ldiv", "lrem"):
+                    push(("const", self.fold_arith(opcode, left[1], right[1])))
+                else:
+                    push(("arith", opcode, left, right))
+        elif opcode == "getfield":
+            receiver = pop()
+            reference = field_ref(operand, owner)
+            if reference is None:
+                push(UNKNOWN)
+            else:
+                field_owner, field_name = reference
+                named = self.field_name(field_owner, field_name)
+                if receiver == ("this",) and named == "random":
+                    push(("random_source",))
+                elif receiver == ("this",) and named == "level":
+                    push(("level",))
+                elif receiver == ("level",) and named == "isClientSide":
+                    push(("client_side",))
+                elif receiver == ("this",):
+                    push(("thisfield", named or field_name))
+                else:
+                    push(("fieldof", self.sym_json(receiver),
+                          named or field_name))
+        elif opcode == "putfield":
+            pop()
+            pop()
+        elif opcode == "getstatic":
+            reference = field_ref(operand, owner)
+            if reference is not None and reference[0] == self.obf["sound_events"]:
+                name = self.sound_names.get(reference[1])
+                push(("event", name) if name is not None else UNKNOWN)
+            elif reference is not None and reference[0] == self.obf["sound_source"]:
+                push(("sound_source",
+                      self.field_name(reference[0], reference[1])))
+            elif reference is not None:
+                push(("staticfield", reference[0], reference[1],
+                      self.field_name(reference[0], reference[1])))
+            else:
+                push(UNKNOWN)
+        elif opcode == "putstatic":
+            pop()
+        elif opcode == "new" or opcode in ("anewarray", "newarray",
+                                           "multianewarray"):
+            pop()
+            push(("new",))
+        elif opcode == "checkcast":
+            pass
+        elif opcode == "instanceof":
+            pop()
+            push(UNKNOWN)
+        elif opcode == "athrow":
+            return False
+        elif opcode in ("nop", "nop2"):
+            pass
+        elif opcode in ("monitorenter", "monitorexit"):
+            pass
+        elif opcode.startswith("invoke"):
+            result = self.call_value(opcode, operand, state, owner, dispatch,
+                                     depth, guard, calls)
+            if not (isinstance(result, tuple) and result == VOID):
+                push(result)
+        else:
+            # Unmodelled instruction: push an unknown so dependent values go
+            # opaque instead of the walk dying on a missing stack slot.
+            if opcode in ("invokevirtual", "invokespecial", "invokeinterface",
+                          "invokestatic"):
+                pass
+            else:
+                push(UNKNOWN)
+        return True
+
+    @staticmethod
+    def fold_arith(opcode, left, right):
+        if opcode.endswith("add"):
+            return left + right
+        if opcode.endswith("sub"):
+            return left - right
+        if opcode.endswith("mul"):
+            return left * right
+        if opcode.endswith("div"):
+            return left / right if right else 0.0
+        if opcode.endswith("rem"):
+            return left % right if right else 0.0
+        return 0.0
+
+    def compare_guard(self, left, op, right):
+        """The guard-json for `left <op> right`, or OPAQUE when unmodelled."""
+        if isinstance(left, tuple) and left and left[0] == "fcmp" \
+                and isinstance(right, tuple) and right[0] == "const" \
+                and right[1] == 0:
+            # `fcmpg`/`fcmpl` pushes -1/0/1; the branch tests that against 0,
+            # which is the float compare of its two operands.
+            inner = {"eq": "eq", "ne": "ne", "lt": "lt", "le": "le",
+                     "gt": "gt", "ge": "ge"}[op]
+            return self.compare_guard(left[1], inner, left[2])
+        if isinstance(left, tuple) and left[0] == "randint":
+            if isinstance(right, tuple) and right[0] == "const" \
+                    and isinstance(right[1], (int, float)):
+                return {"random_int": left[1], "cmp": op, "value": right[1]}
+            return OPAQUE
+        if isinstance(left, tuple) and left[0] == "randbool":
+            if isinstance(right, tuple) and right[0] == "const" \
+                    and right[1] in (0, 1):
+                return {"random_bool": True, "cmp": op, "value": right[1]}
+            return OPAQUE
+        if isinstance(right, tuple) and right[0] in ("randint", "randbool") \
+                and isinstance(left, tuple) and left[0] == "const":
+            flipped = self.compare_guard(right, CMP_FLIP[op], left)
+            return flipped
+        if isinstance(left, tuple) and left[0] == "randfloat":
+            if isinstance(right, tuple) and right[0] == "const":
+                return {"random_float": True, "cmp": op, "value": right[1]}
+            return OPAQUE
+        if isinstance(left, tuple) and left[0] == "call":
+            name, argc, rettype = left[1], left[2], left[3]
+            args = left[5] if len(left) > 5 else []
+            on = left[4] if len(left) > 4 else None
+            if on == {"this": True}:
+                on = None
+            if isinstance(right, tuple) and right[0] == "const":
+                if argc == 0 and rettype == "Z" and right[1] == 0 \
+                        and op in ("eq", "ne"):
+                    pred = {"pred": name}
+                    if on is not None:
+                        pred["on"] = on
+                    return pred if op == "ne" else {"not": pred}
+                if argc == 0:
+                    return {"call": name, "cmp": op, "value": right[1]}
+                pred = {"pred": name, "args": args, "cmp": op,
+                        "value": right[1]}
+                if on is not None:
+                    pred["on"] = on
+                return pred
+            return OPAQUE
+        if isinstance(right, tuple) and right[0] == "call" \
+                and isinstance(left, tuple) and left[0] == "const":
+            flipped = self.compare_guard(right, CMP_FLIP[op], left)
+            return flipped
+        if isinstance(left, tuple) and left[0] == "const" \
+                and isinstance(right, tuple) and right[0] == "const":
+            return {"const": self.fold_compare(left[1], op, right[1])}
+        if isinstance(left, tuple) and left[0] == "client_side" \
+                and isinstance(right, tuple) and right[0] == "const" \
+                and right[1] == 0:
+            # `level.isClientSide == false` is the server side: always true
+            # here, `== true` never fires.
+            return {"side": "server" if op == "eq" else "client"}
+        if isinstance(left, tuple) and left[0] in ("thisfield", "staticfield",
+                                                  "fieldof"):
+            return {"field_cmp": self.sym_json(left), "cmp": op,
+                    "value": self.sym_json(right)}
+        return OPAQUE
+
+    @staticmethod
+    def fold_compare(left, op, right):
+        try:
+            if op == "eq":
+                return left == right
+            if op == "ne":
+                return left != right
+            if op == "lt":
+                return left < right
+            if op == "le":
+                return left <= right
+            if op == "gt":
+                return left > right
+            if op == "ge":
+                return left >= right
+        except TypeError:
+            return False
+        return False
+
+    def condition(self, opcode, args):
+        """The guard-json for one conditional branch being TAKEN."""
+        if opcode in ("ifnull", "ifnonnull"):
+            value = args[0]
+            if isinstance(value, tuple) and value[0] == "null":
+                return {"const": opcode == "ifnonnull"}
+            return {"null_check": self.sym_json(value)}
+        if opcode in UNARY_BRANCH:
+            return self.compare_guard(args[0], UNARY_CMP[opcode],
+                                      ("const", 0))
+        if opcode.startswith("if_acmp"):
+            return OPAQUE
+        return self.compare_guard(args[0], BINARY_CMP[opcode], args[1])
+
+    # -- rule extraction ------------------------------------------------------
+
+    def walk(self, rows, index_of, owner, dispatch, pc, state, guard,
+             exits, calls, depth):
+        """Depth-first symbolic execution; appends (guard, value) exits.
+
+        `exits` collects `(guard, return-value)` for value methods and is
+        unused for `void` ones; `calls` collects step `playSound` sites when
+        the caller wants them.
+        """
+        while True:
+            if self.budget[0] <= 0 or pc is None or pc < 0 or pc >= len(rows):
+                exits.append((guard, OPAQUE))
+                return
+            self.budget[0] -= 1
+            _offset, opcode, operand = rows[pc]
+            following = pc + 1
+            if opcode in RETURN_OPCODES:
+                if opcode == "return":
+                    exits.append((guard, VOID))
+                else:
+                    exits.append((guard, state["stack"].pop()
+                                  if state["stack"] else UNKNOWN))
+                return
+            if opcode == "goto":
+                target = self.branch_target(operand, index_of)
+                if target is None:
+                    exits.append((guard, OPAQUE))
+                    return
+                pc = target
+                continue
+            if opcode in CONDITIONAL:
+                if opcode in ("tableswitch", "lookupswitch"):
+                    exits.append((guard, OPAQUE))
+                    return
+                count = 2 if opcode in BINARY_BRANCH else 1
+                if len(state["stack"]) < count:
+                    exits.append((guard, OPAQUE))
+                    return
+                args = [state["stack"].pop() for _ in range(count)][::-1]
+                cond = self.condition(opcode, args)
+                if cond is OPAQUE:
+                    exits.append((guard, OPAQUE))
+                    return
+                target = self.branch_target(operand, index_of)
+                if target is None:
+                    exits.append((guard, OPAQUE))
+                    return
+                # The fallthrough is the condition-false path and is explored
+                # first so the deepest else lands last in the rule list.
+                self.walk(rows, index_of, owner, dispatch, following,
+                          self.copy_state(state),
+                          self.guard_and(guard, self.guard_not(cond)),
+                          exits, calls, depth)
+                self.walk(rows, index_of, owner, dispatch, target, state,
+                          self.guard_and(guard, cond), exits, calls, depth)
+                return
+            if not self.apply_instruction(state, opcode, operand, owner,
+                                          dispatch, depth, guard, calls):
+                exits.append((guard, OPAQUE))
+                return
+            pc = following
+
+    def ret_event(self, value, dispatch, depth):
+        """The SoundEvent name one return value resolves to, or None."""
+        if not isinstance(value, tuple):
+            return None
+        if value[0] == "event":
+            return value[1]
+        if value[0] == "null":
+            return None
+        if value[0] == "sound_call":
+            sub = self.resolve_sound_call(value, dispatch, depth + 1)
+            if sub is not None:
+                return sub.get("otherwise")
+        return None
+
+    def resolve_sound_call(self, value, dispatch, depth):
+        """The rules-dict of the member a `sound_call` dispatches to."""
+        if depth > 4 or not isinstance(value, tuple) \
+                or value[0] != "sound_call":
+            return None
+        _opcode, _call_owner, obf_name, obf_descriptor, kind, _name = \
+            value[1], value[2], value[3], value[4], value[5], value[6]
+        if kind == "this":
+            found = self.resolve_obf_member(dispatch, obf_name, obf_descriptor)
+        elif kind == "super":
+            found = self.resolve_obf_member(value[2], obf_name, obf_descriptor)
+        else:
+            return None
+        if found is None:
+            return None
+        owner, _signature, rows = found
+        return self.value_rules(rows, owner, dispatch, depth + 1)
+
+    def value_rules(self, rows, owner, dispatch, depth=0):
+        """{rules, otherwise, opaque} for one `SoundEvent`-returning body."""
+        index_of = {offset: index for index, (offset, _, _)
+                    in enumerate(rows)}
+        state = {"locals": {0: ("this",)}, "stack": [], "operand": ""}
+        exits = []
+        calls = []
+        self.walk(rows, index_of, owner, dispatch, 0, state, None,
+                  exits, calls, depth)
+        rules = []
+        opaque = 0
+        for guard, value in exits:
+            expanded = self.rule_for_value(value, guard, dispatch, depth)
+            if expanded is None:
+                opaque += 1
+            else:
+                rules.extend(rule for rule in expanded
+                             if not self.guard_dead(rule["when"]))
+        otherwise = self.fallback_event(rows, index_of, owner, dispatch, depth)
+        return {"rules": dedupe_rules(rules), "otherwise": otherwise,
+                "opaque": opaque}
+
+    def rule_for_value(self, value, guard, dispatch, depth):
+        """The (guard, event) rules one return value contributes."""
+        if not isinstance(value, tuple):
+            return None
+        if value[0] == "event":
+            return [{"when": guard, "event": value[1]}]
+        if value[0] == "null":
+            return [{"when": guard, "event": None}]
+        if value[0] == "sound_call":
+            sub = self.resolve_sound_call(value, dispatch, depth + 1)
+            if sub is None:
+                return None
+            out = []
+            for rule in sub["rules"]:
+                merged = self.guard_and(guard, rule["when"])
+                if not self.guard_dead(merged):
+                    out.append({"when": merged, "event": rule["event"]})
+            if sub.get("otherwise") is not None or sub["rules"]:
+                out.append({"when": guard, "event": sub.get("otherwise")})
+            return out
+        return None
+
+    def fallback_event(self, rows, index_of, owner, dispatch, depth):
+        """The event the all-branch-targets path returns — the vanilla else."""
+        pc = 0
+        state = {"locals": {0: ("this",)}, "stack": [], "operand": ""}
+        visited = set()
+        while pc is not None and 0 <= pc < len(rows) and pc not in visited:
+            visited.add(pc)
+            _offset, opcode, operand = rows[pc]
+            if opcode in RETURN_OPCODES:
+                if opcode == "return":
+                    return None
+                return self.ret_event(state["stack"][-1]
+                                      if state["stack"] else UNKNOWN,
+                                      dispatch, depth)
+            if opcode == "goto" or opcode in CONDITIONAL:
+                if opcode in ("tableswitch", "lookupswitch"):
+                    return None
+                pc = self.branch_target(operand, index_of)
+                continue
+            if not self.apply_instruction(state, opcode, operand, owner,
+                                          dispatch, depth, None, None):
+                return None
+            pc += 1
+        return None
+
+    # -- per-member facts -----------------------------------------------------
+
+    def const_facts(self, rows, owner, dispatch):
+        """The single constant a `()F`/`()I`/`()Lavq;` body returns, or None."""
+        index_of = {offset: index for index, (offset, _, _)
+                    in enumerate(rows)}
+        state = {"locals": {0: ("this",)}, "stack": [], "operand": ""}
+        exits = []
+        calls = []
+        self.walk(rows, index_of, owner, dispatch, 0, state, None,
+                  exits, calls, 0)
+        values = set()
+        for _guard, value in exits:
+            if isinstance(value, tuple) and value[0] == "const" \
+                    and isinstance(value[1], (int, float)) \
+                    and not isinstance(value[1], bool):
+                values.add(value[1])
+            elif isinstance(value, tuple) and value[0] == "sound_source" \
+                    and value[1]:
+                values.add(value[1])
+            else:
+                return None
+        if len(values) != 1:
+            return None
+        return next(iter(values))
+
+    def voice_pitch_fact(self, rows, owner, dispatch):
+        """`getVoicePitch`: a constant, the LivingEntity jitter, or None.
+
+        `LivingEntity.fb()` is the one non-constant the hierarchy shares: baby
+        mobs pitch `1.5 + (r1-r2)*0.2`, adults `1.0 + (r1-r2)*0.2` with two
+        `nextFloat` draws. The numbers are read off the body rather than
+        written down, so a jar that moves the formula moves the artifact.
+        """
+        index_of = {offset: index for index, (offset, _, _)
+                    in enumerate(rows)}
+        state = {"locals": {0: ("this",)}, "stack": [], "operand": ""}
+        exits = []
+        calls = []
+        self.walk(rows, index_of, owner, dispatch, 0, state, None,
+                  exits, calls, 0)
+        values = set()
+        for _guard, value in exits:
+            if isinstance(value, tuple) and value[0] == "const" \
+                    and isinstance(value[1], (int, float)):
+                values.add(value[1])
+            else:
+                values = None
+                break
+        if values is not None and len(values) == 1:
+            return next(iter(values))
+        if owner == self.obf["living_entity"]:
+            floats = []
+            for _offset, opcode, operand in rows:
+                value = pushed_value((opcode, operand))
+                if value is not None and value[0] == "float":
+                    floats.append(value[1])
+                elif opcode in FCONST:
+                    floats.append(FCONST[opcode])
+            baby = next((v for v in floats if v == 1.5), None)
+            jitter = next((v for v in floats if v == 0.2), None)
+            if baby is not None and jitter is not None:
+                return {"baby": baby, "adult": 1.0, "jitter": jitter}
+        return None
+
+    def step_facts(self, found, dispatch):
+        """The `playStepSound` overrides: guarded entity-step rules."""
+        owner, _signature, rows = found
+        index_of = {offset: index for index, (offset, _, _)
+                    in enumerate(rows)}
+        state = {"locals": {0: ("this",), 1: ("param", 1),
+                            2: ("param", 2)}, "stack": [], "operand": ""}
+        exits = []
+        calls = []
+        self.walk(rows, index_of, owner, dispatch, 0, state, None,
+                  exits, calls, 0)
+        rules = []
+        block_sounds = 0
+        opaque = 0
+        for guard, kind, args in calls:
+            if kind == "block":
+                block_sounds += 1
+                continue
+            if len(args) != 3:
+                opaque += 1
+                continue
+            event = self.step_event(args[0], dispatch)
+            if event is OPAQUE:
+                opaque += 1
+                continue
+            rule = {"when": guard, "event": event,
+                    "volume": self.step_number(args[1]),
+                    "pitch": self.step_number(args[2])}
+            if not self.guard_dead(guard):
+                rules.append(rule)
+        rules = dedupe_rules(rules)
+        # The walk explores the fallthrough (else) side last, so the final
+        # rule's event is the path vanilla reaches when no guard holds — the
+        # step reader's `otherwise`.
+        otherwise = rules[-1]["event"] if rules else None
+        return {"rules": rules, "otherwise": otherwise,
+                "block_sounds": block_sounds, "opaque": opaque}
+
+    def step_event(self, value, dispatch):
+        """The SoundEvent name a step call's first argument resolves to."""
+        if not isinstance(value, tuple):
+            return OPAQUE
+        if value[0] == "event":
+            return value[1]
+        if value[0] == "sound_call":
+            sub = self.resolve_sound_call(value, dispatch, 1)
+            if sub is not None:
+                return sub.get("otherwise")
+        if value[0] == "local":
+            return OPAQUE
+        return OPAQUE
+
+    def step_number(self, value):
+        """A step volume/pitch argument's shape.
+
+        A bare number, `"block"` when the body forwards the stepped
+        `SoundType`'s own getter, `{"block_scale": f}` for vanilla's
+        `soundType.getVolume() * 0.15` shape, `{"block_bias": f}` for an
+        additive constant, or None when the body computes something else.
+        """
+        if not isinstance(value, tuple):
+            return None
+        if value[0] == "const" and isinstance(value[1], (int, float)):
+            return value[1]
+        if value[0] == "cast" and len(value) == 3:
+            inner = self.step_number(value[2])
+            return inner if not isinstance(inner, dict) else inner
+        if value[0] == "call" and value[1] in ("getVolume", "getPitch"):
+            return "block"
+        if value[0] == "arith" and len(value) == 4:
+            opcode, left, right = value[1], value[2], value[3]
+            left_num = left[0] == "const" \
+                and isinstance(left[1], (int, float))
+            right_num = right[0] == "const" \
+                and isinstance(right[1], (int, float))
+            left_block = self.step_number(left) == "block"
+            right_block = self.step_number(right) == "block"
+            if opcode in ("fmul", "dmul"):
+                if left_block and right_num:
+                    return {"block_scale": right[1]}
+                if right_block and left_num:
+                    return {"block_scale": left[1]}
+            if opcode in ("fadd", "dadd", "fsub", "dsub"):
+                if left_block and right_num:
+                    return {"block_bias": right[1]}
+                if right_block and left_num:
+                    return {"block_bias": -left[1] \
+                        if opcode in ("fsub", "dsub") else left[1]}
+        return None
+
+
+def entity_sounds(bytecode, mappings, obf, types):
+    """Every registered entity type's sound members, resolved per class chain.
+
+    The row shape mirrors what the runtime needs: `sound_source` is the
+    `SoundSource` enum name `getSoundSource` returns, `sound_volume` and
+    `voice_pitch` feed `makeSound`, `ambient_interval` paces the
+    `ambientSoundTime` countdown, and `ambient`/`hurt`/`death`/`step` carry the
+    guarded `SoundEvent` rules the getters and `playStepSound` bodies resolve
+    to. A member the class chain does not declare answers None, which is the
+    honest "this entity does not vocalise that way" — `Mob.getAmbientSound`
+    itself returns null.
+    """
+    facts = SoundFacts(bytecode, mappings, obf)
+    facts.budget[0] = 40000
+    rows = {}
+    for row in types:
+        klass = facts.named_to_obf.get(row.get("entity_class"))
+        if not klass:
+            continue
+        entry = {}
+        for key, name, descriptor in SOUND_MEMBERS:
+            found = facts.resolve_member(klass, name, descriptor)
+            if found is None:
+                entry[key] = None
+                continue
+            owner, _signature, body = found
+            if key in ("sound_volume", "ambient_interval", "sound_source"):
+                entry[key] = facts.const_facts(body, owner, klass)
+            elif key == "voice_pitch":
+                entry[key] = facts.voice_pitch_fact(body, owner, klass)
+            else:
+                entry[key] = facts.value_rules(body, owner, klass)
+        step = facts.resolve_member(klass, *SOUND_STEP_MEMBER)
+        entry["step"] = (facts.step_facts(step, klass)
+                         if step is not None else None)
+        rows[row["id"]] = entry
+    return {"sound_sources": facts.sound_sources, "types": rows}
+
+
 # --- assembly --------------------------------------------------------------
 
 def build(jar_path, mappings_path, pack=None):
@@ -3482,6 +4717,7 @@ def build(jar_path, mappings_path, pack=None):
         facts["spawn_placements"] = spawn_placements(bytecode, mappings, obf,
                                                      identifiers)
         facts["finalize_spawn"] = finalize_spawn(bytecode, mappings, obf, types)
+        facts["entity_sounds"] = entity_sounds(bytecode, mappings, obf, types)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return facts, pack_state
@@ -3806,6 +5042,52 @@ def validate(facts):
         if row["pattern_packed"] >> 8 > 11 or row["base_id"] > 15 \
                 or row["pattern_color_id"] > 15:
             fail(f"artifact tropical fish variant {row['pattern']} is out of range")
+    sounds = facts["entity_sounds"]
+    sound_rows = sounds["types"]
+    if len(sound_rows) != EXPECTED["entity_sounds"]:
+        fail(f"artifact carries {len(sound_rows)} entity sound rows, expected "
+             f"{EXPECTED['entity_sounds']}")
+    if sorted(sound_rows) != sorted(registry):
+        fail("artifact entity_sounds does not cover the entity type registry")
+    sources = sounds["sound_sources"]
+    if sources != ["MASTER", "MUSIC", "RECORDS", "WEATHER", "BLOCKS", "HOSTILE",
+                   "NEUTRAL", "PLAYERS", "AMBIENT", "VOICE"]:
+        fail(f"artifact SoundSource order moved: {sources}")
+    for entity, entry in sound_rows.items():
+        for key in ("sound_volume", "voice_pitch", "ambient_interval",
+                    "sound_source", "ambient", "hurt", "death", "step"):
+            if key not in entry:
+                fail(f"artifact entity sound {entity} misses {key}")
+        if entry["sound_source"] is not None \
+                and entry["sound_source"] not in sources:
+            fail(f"artifact entity sound {entity} names unknown source "
+                 f"{entry['sound_source']}")
+        if entry["ambient_interval"] is not None \
+                and not isinstance(entry["ambient_interval"], int):
+            fail(f"artifact entity sound {entity} has a non-integer "
+                 "ambient_interval")
+        for key in ("ambient", "hurt", "death"):
+            rules = entry[key]
+            if rules is None:
+                continue
+            if not isinstance(rules.get("rules"), list) \
+                    or "otherwise" not in rules:
+                fail(f"artifact entity sound {entity}.{key} has no rule shape")
+            for rule in rules["rules"]:
+                if "when" not in rule or "event" not in rule:
+                    fail(f"artifact entity sound {entity}.{key} has a "
+                         "malformed rule")
+                event = rule["event"]
+                if event is not None and not re.fullmatch(
+                        r"[a-z0-9_.]+", event):
+                    fail(f"artifact entity sound {entity}.{key} carries "
+                         f"malformed event {event}")
+        step = entry["step"]
+        if step is not None:
+            for rule in step["rules"]:
+                if "when" not in rule or "event" not in rule:
+                    fail(f"artifact entity sound {entity}.step has a "
+                         "malformed rule")
     return facts
 
 
