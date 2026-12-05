@@ -2863,7 +2863,7 @@ fn try_trigger_totem_of_undying(c: &Client, hp_after_damage: f32, kind: TotemDam
                 let p = lk(&c.pos);
                 *p
             };
-            let snd = sound_pkt_named("item.totem.use", px, py, pz);
+            let snd = sound_pkt_named_src("item.totem.use", SOUND_SOURCE_PLAYERS, px, py, pz);
             broadcast_seen(c.eid, |_c| (0x68, snd.clone()));
             // Death protection replaces existing effects with the vanilla grant set.
             grant_totem_effects(c, &mut lk(&c.effs));
@@ -3254,7 +3254,7 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
             let p = lk(&me.pos);
             *p
         };
-        let snd = sound_pkt_named("entity.item.break", x, y + 1.0, z);
+        let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
         broadcast(-1, |_c| (0x68, snd.clone()));
     }
     // resync the four armor slots (cheap: keeps client honest)
@@ -5151,7 +5151,13 @@ fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
     let be = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     lk(bolts()).push((be, server_ticks(BOLT_LIFE_GT) as i32));
     broadcast(-1, |_c| (0x01, spawn_typed_pkt(be, 64, mx, my, mz)));
-    let ts = sound_pkt_named("entity.lightning_bolt.thunder", mx, my, mz);
+    let ts = sound_pkt_named_src(
+        "entity.lightning_bolt.thunder",
+        SOUND_SOURCE_WEATHER,
+        mx,
+        my,
+        mz,
+    );
     broadcast(-1, |_c| (0x68, ts.clone()));
 }
 
@@ -7422,7 +7428,7 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
     }
     broadcast_seen(mob.eid, |_| (0x5b, wolf_body_armor_packet(mob.eid, &after)));
     if after.1 == 0 {
-        let packet = sound_pkt_named("entity.item.break", px, py, pz);
+        let packet = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_NEUTRAL, px, py, pz);
         broadcast_seen(mob.eid, |_| (0x68, packet.clone()));
     }
     0.0
@@ -8047,6 +8053,69 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
         && reg.get_prop(below, "facing") == facing
 }
 
+/// `Entity.bn` -> `bo`: the dry→wet edge plays `getSplashSound` below speed
+/// 0.25 and `getHighSpeedSplashSound` at or above it — players override both
+/// getters to `entity.player.splash` / `entity.player.splash.high_speed`.
+/// Vanilla runs the water state for every living entity and game mode, so
+/// this rides the per-player map tick rather than the survival-gated
+/// exhaustion hook. Volume is
+/// `min(sqrt(dx²·0.2 + dy² + dz²·0.2) · (riding ? 0.9 : 0.2), 1)` over the
+/// stored per-tick position delta — the server's `getDeltaMovement`
+/// equivalent — at pitch `1 + (rand − rand) · 0.4`, PLAYERS source like every
+/// `Entity.playSound`. Spectators force the touch flag false like vanilla's
+/// vehicle gate; a dead player keeps tracking state but stays silent.
+fn player_water_splash_tick(c: &Client) {
+    let (x, y, z, ..) = *lk(&c.pos);
+    let dim = *lk(&c.dim);
+    let wet = *lk(&c.gm) != 3
+        && aabb_in_water_dim(
+            dim,
+            player_bounding_box(x, y, z, *lk(&c.sneaking), *lk(&c.fall_fly)),
+        );
+    let alive = *lk(&c.hp) > 0.0;
+    let (entered, dx, dy, dz) = {
+        let mut touches = water_touch_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match touches.get(&c.eid) {
+            Some(&(was_wet, lx, ly, lz)) => {
+                let delta = (x - lx, y - ly, z - lz);
+                touches.insert(c.eid, (wet, x, y, z));
+                (!was_wet && wet, delta.0, delta.1, delta.2)
+            }
+            None => {
+                touches.insert(c.eid, (wet, x, y, z));
+                (false, 0.0, 0.0, 0.0)
+            }
+        }
+    };
+    if !(entered && alive) {
+        return;
+    }
+    let speed = (dx * dx * 0.2 + dy * dy + dz * dz * 0.2).sqrt() as f32;
+    let mounted = if vehicle_of(c.eid).is_some() {
+        0.9
+    } else {
+        0.2
+    };
+    let volume = (speed * mounted).min(1.0);
+    let pitch = 1.0 + (world_rng::next_f64() - world_rng::next_f64()) as f32 * 0.4;
+    play_world_sound(
+        dim,
+        if volume < 0.25 {
+            "entity.player.splash"
+        } else {
+            "entity.player.splash.high_speed"
+        },
+        SOUND_SOURCE_PLAYERS,
+        x,
+        y,
+        z,
+        volume,
+        pitch,
+    );
+}
+
 /// `ServerPlayer.checkMovementStatistics` (`aqv.b(DDD)`, offsets 0–452) for
 /// one client per tick. Vanilla returns early for passengers and for
 /// `didNotMove` (every delta exactly `0.0`), then picks exactly one arm:
@@ -8056,6 +8125,7 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
 /// sprinting — crouching and walking literally multiply by `0.0` — and
 /// climbing, fall-flying and ordinary flight charge nothing at all. Stats
 /// (`awardStat`) have no counterpart here; only the exhaustion arm matters.
+
 fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // Once per client per tick, before the health lock is taken downstream:
     // keep the equipment attribute view attr_of reports current.
@@ -15159,6 +15229,120 @@ mod player_mechanics_parity_tests {
         for (x, y, z, st) in lane_blocks.drain(..) {
             crate::set_block_dim(DimId::Overworld, x, y, z, st);
         }
+    }
+
+    /// `Entity.bn` -> `bo`: the dry→wet edge emits `entity.player.splash`
+    /// (speed metric under 0.25) or `entity.player.splash.high_speed` at the
+    /// PLAYERS source; vanilla's `an` first-tick flag and the still-wet ticks
+    /// stay silent. The volume rides the stored per-tick position delta —
+    /// `min(speed * 0.2, 1)` unmounted.
+    #[cfg(all(test, megu_vanilla_data))]
+    #[test]
+    fn water_entry_edge_plays_the_player_splash() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().expect("block registry");
+        let water = reg.state_of("minecraft:water", None);
+        let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(997_001);
+        let client = Arc::new(client);
+        *lk(&client.pos) = (8.5, 64.0, 8.5, 0.0, 0.0, true);
+        *lk(&client.effs) = Vec::new();
+        *lk(&client.gm) = 0;
+        *lk(&client.sneaking) = false;
+        *lk(&client.fall_fly) = false;
+        *lk(&client.sprinting) = false;
+        lk(clients()).push(client.clone());
+        let prior = crate::block_at_dim(DimId::Overworld, 8, 64, 8);
+        crate::set_block_dim(DimId::Overworld, 8, 64, 8, water);
+        // Drain every queued frame and keep only the sound packets: unrelated
+        // traffic must not mask or impersonate a 0x68.
+        let drain_sounds = |receiver: &mut TcpStream| -> Vec<Vec<u8>> {
+            let mut sounds = Vec::new();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while let Some((id, body)) = read_packet(receiver, deadline) {
+                if id == 0x68 {
+                    sounds.push(body);
+                }
+            }
+            sounds
+        };
+        let decode_splash = |body: &[u8]| {
+            let mut s = body;
+            assert_eq!(read_varint(&mut s), Some(0), "inline holder form");
+            let n = usize::try_from(read_varint(&mut s).expect("name length")).unwrap();
+            let name = std::str::from_utf8(&s[..n]).unwrap().to_owned();
+            s = &s[n..];
+            assert_eq!(s[0], 0, "no fixed audible range");
+            s = &s[1..];
+            let source = read_varint(&mut s).expect("source");
+            let px = i32::from_be_bytes(s[0..4].try_into().unwrap());
+            let py = i32::from_be_bytes(s[4..8].try_into().unwrap());
+            let pz = i32::from_be_bytes(s[8..12].try_into().unwrap());
+            s = &s[12..];
+            let volume = f32::from_be_bytes(s[0..4].try_into().unwrap());
+            let pitch = f32::from_be_bytes(s[4..8].try_into().unwrap());
+            (name, source, px, py, pz, volume, pitch)
+        };
+        let at = |client: &Arc<Client>, x: f64, y: f64, z: f64| {
+            *lk(&client.pos) = (x, y, z, 0.0, 0.0, true);
+            player_water_splash_tick(client);
+        };
+
+        // First wet tick: `an` suppresses the edge, so no packet leaves.
+        at(&client, 8.5, 64.0, 8.5);
+        assert!(
+            drain_sounds(&mut receiver).is_empty(),
+            "first wet tick stays silent"
+        );
+        // Still wet on the next tick: no repeat splash.
+        at(&client, 8.5, 64.0, 8.5);
+        assert!(
+            drain_sounds(&mut receiver).is_empty(),
+            "a wet tick does not re-fire"
+        );
+        // Dry feet again (x = 9.4 clears the water cell's [8, 9) span): the
+        // edge state resets silently.
+        at(&client, 9.4, 64.0, 8.5);
+        assert!(
+            drain_sounds(&mut receiver).is_empty(),
+            "leaving the water is silent"
+        );
+
+        // Gentle re-entry: dx = -0.5 gives speed sqrt(0.25*0.2) ≈ 0.224, so
+        // the volume is ≈ 0.045 — the plain `entity.player.splash` arm.
+        at(&client, 8.9, 64.0, 8.5);
+        let sounds = drain_sounds(&mut receiver);
+        assert_eq!(sounds.len(), 1, "the entry edge emits one sound packet");
+        let (name, source, px, py, pz, volume, pitch) = decode_splash(&sounds[0]);
+        assert_eq!(name, "minecraft:entity.player.splash");
+        assert_eq!(source, 7, "PLAYERS source");
+        assert_eq!((px, py, pz), (71, 512, 68), "fixed-point x8 position");
+        let expected = ((0.5f64 * 0.5f64 * 0.2f64).sqrt() as f32 * 0.2).min(1.0);
+        assert!(
+            (volume - expected).abs() < 1e-6,
+            "volume {volume} vs {expected}"
+        );
+        assert!((0.6..=1.4).contains(&pitch), "pitch jitter band: {pitch}");
+
+        // A fast re-entry crosses the 0.25 volume gate into the high-speed
+        // variant at the clamped volume of 1.0.
+        at(&client, 8.5, 70.0, 8.5);
+        assert!(drain_sounds(&mut receiver).is_empty());
+        at(&client, 8.5, 64.0, 8.5);
+        let sounds = drain_sounds(&mut receiver);
+        assert_eq!(sounds.len(), 1, "the fast entry edge emits one packet");
+        let (name, source, _, _, _, volume, pitch) = decode_splash(&sounds[0]);
+        assert_eq!(name, "minecraft:entity.player.splash.high_speed");
+        assert_eq!(source, 7);
+        assert_eq!(volume, 1.0, "speed 6 clamps the mounted volume");
+        assert!((0.6..=1.4).contains(&pitch));
+
+        crate::set_block_dim(DimId::Overworld, 8, 64, 8, prior);
+        lk(clients()).retain(|c| c.eid != 997_001);
+        water_touch_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&997_001);
     }
 
     /// The `Attributes` clinit rows: `attr_default` answers the player

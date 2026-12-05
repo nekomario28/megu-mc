@@ -743,6 +743,35 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         if impact.damage <= 0.0 {
             return;
         }
+        // `LivingEntity.hurt` -> `getFallSound(damage)` + `playBlockFallSound`:
+        // both fire only when the computed damage is positive, both travel
+        // through `Entity.playSound` — the entity's own sound source at the
+        // entity position — and the block thud uses the `SoundType` of the
+        // block under the feet (`BlockPos.containing(x, y - 0.2, z)`, which is
+        // the same `position`/`state` this function already sampled). Players
+        // override the fall-sound pair to `entity.player.*`; `damage > 4`
+        // (the integer-truncated damage, like vanilla's `if_icmple`) picks the
+        // big variant.
+        let fall_sound = if impact.damage as i32 > 4 {
+            "entity.player.big_fall"
+        } else {
+            "entity.player.small_fall"
+        };
+        play_world_sound(dim, fall_sound, SOUND_SOURCE_PLAYERS, x, y, z, 1.0, 1.0);
+        if !crate::block_registry::breg().is_some_and(|reg| reg.is_air(state)) {
+            if let Some(group) = block_sound_group(state) {
+                play_world_sound(
+                    dim,
+                    group.fall_sound,
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    group.volume * 0.5,
+                    group.pitch * 0.75,
+                );
+            }
+        }
         let was_alive = *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
         // Typed source: `stalagmite` for an upward dripstone tip and `fall` for
         // every other landing, so armor is bypassed, the source's own tag set

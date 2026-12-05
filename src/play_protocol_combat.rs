@@ -1042,6 +1042,59 @@ struct MeleeAttackCalc {
     sweep_ratio: f32,
 }
 
+/// Vanilla `Player.attack` (`cmx`) sound selection. Every event rides the
+/// attacker's own PLAYERS source at the attacker position, volume/pitch
+/// (1, 1), broadcast to everyone inside the 16-block floor:
+/// - a fully blocked hit plays only `entity.player.attack.nodamage` and
+///   returns before any damage sound (`avp.ud` early path);
+/// - `entity.player.attack.knockback` additionally plays when the attack is
+///   sprinting and fully charged (`cmx.cc()` = isSprinting && charge > 0.9);
+/// - a sweeping attack (`kind == 0` sword + `sweeping_attack_gate`, vanilla's
+///   flag11) plays `entity.player.attack.sweep` instead of the weak/strong
+///   pick;
+/// - a critical hit plays `entity.player.attack.crit`;
+/// - otherwise `entity.player.attack.strong` when the charge passed 0.9,
+///   `entity.player.attack.weak` below it.
+/// Vanilla skips every attack sound when the hit carried no damage at all
+/// (`f2 <= 0 && f5 <= 0` -> `goto` past the sound block).
+fn play_melee_attack_sound(
+    me: &Arc<Client>,
+    charge: f32,
+    critical: bool,
+    kind: i64,
+    on_ground: bool,
+    blocked: bool,
+    dealt: bool,
+) {
+    if !dealt {
+        return;
+    }
+    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let sprinting = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let play = |name: &'static str| {
+        play_world_sound(dim, name, SOUND_SOURCE_PLAYERS, px, py, pz, 1.0, 1.0);
+    };
+    if blocked {
+        play("entity.player.attack.nodamage");
+        return;
+    }
+    if sprinting && charge > 0.9 {
+        play("entity.player.attack.knockback");
+    }
+    if kind == 0 && sweeping_attack_gate(charge, on_ground, sprinting, critical) {
+        play("entity.player.attack.sweep");
+    } else if critical {
+        play("entity.player.attack.crit");
+    } else {
+        play(if charge > 0.9 {
+            "entity.player.attack.strong"
+        } else {
+            "entity.player.attack.weak"
+        });
+    }
+}
+
 fn melee_effect_attack_bonus(me: &Client) -> f32 {
     let ef = lk(&me.effs);
     let strength = ef
@@ -1482,15 +1535,15 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                             *p
                         };
-                        let snd = sound_pkt_named("entity.item.break", pxx, pyy, pzz);
-                        broadcast_near_packet(
+                        play_world_sound(
                             *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                            "entity.item.break",
+                            SOUND_SOURCE_PLAYERS,
                             pxx,
                             pyy,
                             pzz,
-                            -1,
-                            0x68,
-                            &snd,
+                            1.0,
+                            1.0,
                         );
                     }
                     held_slot_resync(me);
@@ -1530,6 +1583,18 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     if let Ok(mut w) = v.sock.lock() {
                         let _ = send_packet(&mut w, 0x5a, vel.clone());
                     }
+                    // `cmx` attack sounds ride the attacker at (1, 1); the
+                    // shield-blocked hit is vanilla's nodamage early path.
+                    let (_, _, _, _, _, attack_grounded) = *lk(&me.pos);
+                    play_melee_attack_sound(
+                        me,
+                        calc.charge,
+                        calc.critical,
+                        calc.kind,
+                        attack_grounded,
+                        vb,
+                        raw > 0.0,
+                    );
                     found = Some((v.eid, v.name.clone(), hh, hurt_yaw));
                 }
             }
@@ -1714,18 +1779,30 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                         *p
                     };
-                    let snd = sound_pkt_named("entity.item.break", pxx, pyy, pzz);
-                    broadcast_near_packet(
+                    play_world_sound(
                         *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                        "entity.item.break",
+                        SOUND_SOURCE_PLAYERS,
                         pxx,
                         pyy,
                         pzz,
-                        -1,
-                        0x68,
-                        &snd,
+                        1.0,
+                        1.0,
                     );
                 }
                 held_slot_resync(me);
+                // `cmx` attack sounds: placed before the sprint reset below so
+                // `isSprinting` still reflects the hit, matching vanilla's
+                // attack-time read.
+                play_melee_attack_sound(
+                    me,
+                    calc.charge,
+                    calc.critical,
+                    calc.kind,
+                    grounded,
+                    false,
+                    accepted_damage > 0.0,
+                );
                 let h = m.hp.lock().unwrap_or_else(|e| e.into_inner());
                 if *h <= 0.0 {
                     let (mx, my, mz, ..) = {

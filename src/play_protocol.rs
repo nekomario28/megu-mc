@@ -5176,6 +5176,15 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     #[cfg(not(feature = "neoforge-events"))]
     set_block_dim(dim, x, y, z, 0);
     note_block_update_dim(dim, x, y, z, 0);
+    // `World.breakBlock` -> `syncWorldEvent(2001, pos, Block.getRawIdFromState
+    // (state))`: the client turns the level event into the break particles and
+    // the `SoundType.getBreakSound()` event, so the server only has to carry
+    // the destroyed state's id. Every early return above already mirrors the
+    // vanilla predicates that keep `breakBlock` from running, and air is never
+    // a break target.
+    if !block_registry::breg().is_some_and(|reg| reg.is_air(old)) {
+        sync_world_event(dim, x, y, z, 2001, old as i32);
+    }
     // `BeehiveBlock.playerDestroy`: Silk Touch keeps the occupants inside the
     // dropped item, otherwise `emptyAllLivingFromHive` releases every occupant
     // as a live bee and the colony turns hostile unless a fire nearby has
@@ -6851,10 +6860,16 @@ fn spawn_falling_pkt(eid: i32, state: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
 // The id now comes from `assets/sound_facts_1211.json` (all 1611 events) instead
 // of a hand table, and the `+ 1` is applied exactly once, in the writer.
 const SOUND_SOURCE_MASTER: u32 = 0;
+/// `SoundSource.WEATHER`
+const SOUND_SOURCE_WEATHER: u32 = 3;
 /// `SoundSource.BLOCKS`
 const SOUND_SOURCE_BLOCKS: u32 = 4;
+/// `SoundSource.HOSTILE`
+const SOUND_SOURCE_HOSTILE: u32 = 5;
 /// `SoundSource.NEUTRAL`
 const SOUND_SOURCE_NEUTRAL: u32 = 6;
+// `SoundSource.PLAYERS` (= 7) lives next to its first consumer in
+// `combat_and_health.rs`; every `include!`d file shares the module scope.
 
 /// `minecraft:<name>` for a bare event name; a namespaced name passes through.
 fn sound_identifier(name: &str) -> String {
@@ -6898,6 +6913,12 @@ fn sound_pkt_named(name: &str, x: f64, y: f64, z: f64) -> Vec<u8> {
     sound_pkt_named_ex(name, SOUND_SOURCE_MASTER, x, y, z, 1.0, 1.0)
 }
 
+/// [`sound_pkt_named_ex`] at vanilla's default (1.0, 1.0) volume/pitch — the
+/// shape nearly every positional one-shot takes.
+fn sound_pkt_named_src(name: &str, source: u32, x: f64, y: f64, z: f64) -> Vec<u8> {
+    sound_pkt_named_ex(name, source, x, y, z, 1.0, 1.0)
+}
+
 /// `Level.playSound(null, x, y, z, event, source, volume, pitch)`: every player
 /// in `dim` inside vanilla's `PlayerList` radius (`16 * volume`, 16-block
 /// floor) hears the event. The range is passed in directly rather than read
@@ -6928,6 +6949,55 @@ fn play_world_sound(
             let _ = send_packet(&mut w, 0x68, body.clone());
         }
     }
+}
+
+/// `ClientboundLevelEventPacket` (0x28) body: `writeInt(event)`,
+/// `writeBlockPos`, `writeInt(data)`, `writeBoolean(globalEvent)` — the fixed
+/// i32 widths vanilla's `WorldEventS2CPacket` uses, not varints.
+fn level_event_packet(event: i32, x: i32, y: i32, z: i32, data: i32, global: bool) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&event.to_be_bytes());
+    write_pos(&mut p, x, y, z);
+    p.extend_from_slice(&data.to_be_bytes());
+    p.push(u8::from(global));
+    p
+}
+
+/// `ServerWorld.syncWorldEvent`/`syncGlobalEvent`: the `globalSoundEvents`
+/// gamerule picks the audience — on, every online player gets the packet with
+/// `globalEvent=true` (vanilla `broadcastAll` reaches every dimension); off,
+/// same-dimension players inside the vanilla 64-block level-event radius get it
+/// with `globalEvent=false`. `me_eid` is not a parameter because a level event
+/// is a world fact, not a player-targeted one; callers that must spare one
+/// recipient build the packet through [`level_event_packet`] and
+/// [`broadcast_near`] themselves.
+pub(crate) fn sync_world_event(dim: DimId, x: i32, y: i32, z: i32, event: i32, data: i32) {
+    if gamerule_live_value("globalSoundEvents") != 0 {
+        let p = level_event_packet(event, x, y, z, data, true);
+        broadcast_packet(-1, 0x28, &p);
+        return;
+    }
+    // Vanilla measures the 64-block radius from the block position's raw
+    // integer coordinates (`BlockPos.getX()` widened to double), not the cell
+    // centre a sound packet would use.
+    let p = level_event_packet(event, x, y, z, data, false);
+    broadcast_near(
+        dim,
+        f64::from(x),
+        f64::from(y),
+        f64::from(z),
+        -1,
+        move |_| (0x28, p.clone()),
+    );
+}
+
+/// The `SoundType` facts for the block a state id names, from the pinned
+/// `block_sound_facts` artifact. `None` for air, a modded block, or a checkout
+/// whose artifact did not load — callers skip the sound rather than inventing
+/// one.
+fn block_sound_group(state: u32) -> Option<&'static crate::datapack::BlockSoundGroupFact> {
+    let name = crate::block_registry::breg()?.name_of(state);
+    crate::datapack::block_sound_facts()?.group_of(name)
 }
 
 /// Raw (`Registry.getId`) `minecraft:sound_event` id of the named event — the
@@ -10805,7 +10875,7 @@ fn end_portal_spawn_sound(dim: DimId, x: f64, y: f64, z: f64) {
     // client's own sound registry — no local sound id table to keep in sync.
     // The absent-range flag belongs between the identifier and the source;
     // leaving it out shifted every following field by a byte.
-    let p = sound_pkt_named("block.end_portal.spawn", x, y, z);
+    let p = sound_pkt_named_src("block.end_portal.spawn", SOUND_SOURCE_BLOCKS, x, y, z);
     if gamerule_live_value("globalSoundEvents") != 0 {
         broadcast_packet(-1, 0x68, &p);
         return;
@@ -15963,9 +16033,23 @@ fn use_sign_item(
         // `SoundEvents.WAXED_SIGN_INTERACT_FAIL` is `block.sign.
         // waxed_interact_fail` in 1.21.1; the older spelling here named no
         // event at all and played the fail sound with an undecodable body.
-        let snd = sound_pkt_named("block.sign.waxed_interact_fail", pos.0, pos.1, pos.2);
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x68, snd);
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+        let snd = sound_pkt_named_src(
+            "block.sign.waxed_interact_fail",
+            SOUND_SOURCE_BLOCKS,
+            pos.0,
+            pos.1,
+            pos.2,
+        );
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x68,
+            snd,
+        );
+        let _ = send_packet(
+            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x05,
+            ack(seq),
+        );
         return true;
     }
     // Vanilla `SignBlock.useItemOn`: dyeing, glowing, and waxing require
@@ -16475,6 +16559,16 @@ fn death_drop_marks() -> &'static Mutex<HashSet<i32>> {
     MARKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// `Entity.bn`'s water-touch flag (`aj`) plus the previous tick's position —
+/// the delta is the server's `getDeltaMovement` equivalent and must track
+/// every game mode, so it cannot ride `lastp` (survival-only). Map absence is
+/// vanilla's `an` first-tick suppression: an entity that joins already wet
+/// stays silent. `bo()` plays the splash only on the false→true edge.
+fn water_touch_states() -> &'static Mutex<HashMap<i32, (bool, f64, f64, f64)>> {
+    static STATES: OnceLock<Mutex<HashMap<i32, (bool, f64, f64, f64)>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn drop_player_items_on_death(player: &Arc<Client>) {
     if *player.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
         return;
@@ -16498,6 +16592,22 @@ fn drop_player_items_on_death(player: &Arc<Client>) {
         let _ = send_packet(&mut w, 0x22, ge);
     }
     broadcast_seen_ex_packet(player.eid, player.eid, 0x1f, &death_evt);
+    // `LivingEntity.die` -> `playSound(getDeathSound())`: a player answers
+    // `entity.player.death` at volume/pitch (1, 1) through their own PLAYERS
+    // source. It fires before the keepInventory gate below because vanilla's
+    // `die` plays the sound whether or not the inventory scatters.
+    let (ddx, ddy, ddz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let ddim = *player.dim.lock().unwrap_or_else(|e| e.into_inner());
+    play_world_sound(
+        ddim,
+        "entity.player.death",
+        SOUND_SOURCE_PLAYERS,
+        ddx,
+        ddy,
+        ddz,
+        1.0,
+        1.0,
+    );
     // `enderPearlsVanishOnDeath`: the dying owner's in-flight pearls die with
     // them — before keepInventory decides the inventory's fate, exactly like
     // vanilla `LivingEntity.die`'s pearl cleanup.
@@ -19290,6 +19400,7 @@ fn forget_per_eid_state(eid: i32) {
     player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     death_drop_marks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    water_touch_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     beacon_menu_anchors().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     // PARITY-58-C2S: per-connection packet state dies with the connection.
     chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
@@ -22568,6 +22679,67 @@ mod gamemode_interaction_tests {
             me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
         }
         assert!(!skip_block_use(&me, 0));
+    }
+
+    /// `World.breakBlock` -> `syncWorldEvent(2001, pos, Block.getRawIdFromState
+    /// (state))`: the confirmed break emits the level event the client turns
+    /// into the `SoundType.break` sound and the debris lattice — the server
+    /// only carries the destroyed state's id on packet 0x28.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn block_break_emits_the_2001_level_event_with_the_state_id() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        if !crate::datapack::block_sound_facts_test_ready() {
+            return;
+        }
+        let (me, mut peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let (x, y, z) = (2, 70, 4);
+        // Stand next to the cell so the 64-block `broadcast_near` audience
+        // (the `globalSoundEvents`-off path) reaches this client either way.
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
+        let stone = name_to_state("stone").unwrap();
+        set_block(x, y, z, stone);
+        finish_block_break(&me, DimId::Overworld, x, y, z, stone);
+        let mut found = None;
+        while let Some((id, body)) = read_frame(&mut peer) {
+            if id == 0x28 && body.len() >= 17 {
+                let event = i32::from_be_bytes(body[0..4].try_into().unwrap());
+                if event == 2001 {
+                    found = Some(body);
+                    break;
+                }
+            }
+        }
+        let body = found.expect("a 2001 level event rides the wire");
+        assert_eq!(&body[0..4], &2001i32.to_be_bytes());
+        // `write_pos`: x/z in bits 38..64 / 12..38, y in the low 12.
+        let packed = i64::from_be_bytes(body[4..12].try_into().unwrap());
+        assert_eq!((packed >> 38) & 0x3ffffff, (x as i64) & 0x3ffffff);
+        assert_eq!((packed >> 12) & 0x3ffffff, (z as i64) & 0x3ffffff);
+        assert_eq!(packed & 0xfff, (y as i64) & 0xfff);
+        let data = i32::from_be_bytes(body[12..16].try_into().unwrap());
+        assert_eq!(data, stone as i32, "data is the destroyed state id");
+        assert_eq!(body.len(), 17, "trailing byte is the globalEvent flag");
+    }
+
+    /// `level_event_packet` is the fixed-width `ClientboundLevelEventPacket`
+    /// body — i32 event, packed BlockPos i64, i32 data, bool global — the
+    /// shape `sync_world_event` emits for every world event.
+    #[test]
+    fn level_event_packet_writes_the_fixed_width_body() {
+        let p = level_event_packet(2001, 5, -3, 7, 12345, true);
+        assert_eq!(&p[0..4], &2001i32.to_be_bytes());
+        let packed = i64::from_be_bytes(p[4..12].try_into().unwrap());
+        assert_eq!((packed >> 38) & 0x3ffffff, 5);
+        assert_eq!((packed >> 12) & 0x3ffffff, 7);
+        assert_eq!(packed & 0xfff, (-3i64) & 0xfff);
+        assert_eq!(&p[12..16], &12345i32.to_be_bytes());
+        assert_eq!(p[16], 1);
+        assert_eq!(level_event_packet(1000, 0, 0, 0, 0, false).len(), 17);
     }
 }
 

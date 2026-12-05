@@ -2119,56 +2119,42 @@ fn block_event_sound(name: &str, action: u8, parameter: u8) -> Option<&'static s
     }
 }
 
-/// Best-effort block-family `break` sound for `level_event` 2001 — the
-/// packet carries only a block-state id, so the family is inferred from
-/// the registry name like the data-driven `SoundType` table does.
-fn break_sound_for_block(name: &str) -> &'static str {
-    let short = block_state_base_name(name)
-        .rsplit(':')
-        .next()
-        .unwrap_or(name);
-    if short.contains("glass")
-        || short.contains("amethyst")
-        || short == "ice"
-        || short.ends_with("_ice")
-    {
-        "minecraft:block.glass.break"
-    } else if short.contains("leaves") || short.contains("vine") || short.contains("sapling") {
-        "minecraft:block.grass.break"
-    } else if short.contains("wool") || short.contains("carpet") {
-        "minecraft:block.wool.break"
-    } else if short.contains("gravel") {
-        "minecraft:block.gravel.break"
-    } else if short.contains("snow") {
-        "minecraft:block.snow.break"
-    } else if short.contains("slime") || short.contains("honeycomb") {
-        "minecraft:block.slime_block.break"
-    } else if short.contains("sand") && !short.contains("sandstone") {
-        "minecraft:block.sand.break"
-    } else if short.contains("log")
-        || short.contains("stem")
-        || short.contains("planks")
-        || short.contains("wood")
-        || short.contains("fence")
-        || short.contains("door")
-        || short.contains("trapdoor")
-        || short.contains("chest")
-        || short.contains("barrel")
-        || short.contains("sign")
-        || short.contains("ladder")
-        || short.contains("torch")
-    {
-        "minecraft:block.wood.break"
-    } else if short.contains("dirt")
-        || short.contains("grass_block")
-        || short.contains("farmland")
-        || short.contains("mud")
-        || short.contains("soil")
-    {
-        "minecraft:block.gravel.break"
-    } else {
-        "minecraft:block.stone.break"
-    }
+/// Which `SoundType` event of a block's sound group an emitter wants.
+#[derive(Clone, Copy)]
+enum BlockSoundPick {
+    Break,
+    Step,
+    Fall,
+}
+
+/// The sound-group row `name` resolves to in
+/// `assets/block_sound_facts_1211.json`, `None` for names outside the
+/// vanilla table (modded blocks) or an unavailable artifact.
+fn block_sound_group_fact(
+    name: &str,
+) -> Option<&'static crate::block_sound_facts::BlockSoundGroup> {
+    let short = block_state_base_name(name);
+    let bare = short.rsplit(':').next().unwrap_or(short);
+    crate::block_sound_facts::active()?.group_of(bare)
+}
+
+/// The `minecraft:`-namespaced event name for `name`'s sound-group row.
+fn block_sound_event(name: &str, pick: BlockSoundPick) -> Option<String> {
+    let group = block_sound_group_fact(name)?;
+    let sound = match pick {
+        BlockSoundPick::Break => &group.break_sound,
+        BlockSoundPick::Step => &group.step_sound,
+        BlockSoundPick::Fall => &group.fall_sound,
+    };
+    Some(format!("minecraft:{sound}"))
+}
+
+/// `SoundType.break` for the block `name` resolves to — the same
+/// `level_event` 2001 family lookup, now read from the extracted group
+/// table instead of a name-substring heuristic. `None` for names outside
+/// the vanilla 1.21.1 table; callers pick their documented no-fact path.
+fn break_sound_for_block(name: &str) -> Option<String> {
+    block_sound_event(name, BlockSoundPick::Break)
 }
 
 /// Decoded `level_particles` options → the payload the bounded particle
@@ -6791,28 +6777,45 @@ impl LiveSession {
     /// Footstep or landing dust for `surface`; heavy landings also feed
     /// the camera micro-physics dip impulse on the next
     /// `step_tactile_frame`. Silent while the preset is `Off`.
+    ///
+    /// Audio split follows vanilla ownership: footsteps are client-predicted
+    /// (`Entity.playStepSound` on the local player → `SoundType.step` at
+    /// `volume * 0.15` / `pitch` through the PLAYERS source), while landing
+    /// thumps are server-owned (`entity.player.*_fall` plus the block `fall`
+    /// event, both gated on positive fall damage) — a landing therefore
+    /// only feeds the dust/tactile path here and never double-plays.
     pub fn on_footstep_or_landing(
         &mut self,
         pos: [f32; 3],
         surface: GroundSurfaceKind,
         landing_speed: f32,
     ) {
-        let sound = match surface {
-            GroundSurfaceKind::Sand => "minecraft:block.sand.step",
-            GroundSurfaceKind::Snow => "minecraft:block.snow.step",
-            GroundSurfaceKind::Gravel => "minecraft:block.gravel.step",
-            GroundSurfaceKind::MudOrShallowWater => "minecraft:block.mud.step",
-            GroundSurfaceKind::FallenLeaves => "minecraft:block.azalea_leaves.step",
-            GroundSurfaceKind::StoneOrWood => "minecraft:block.stone.step",
-        };
-        let pos = [pos[0], pos[1], pos[2]];
-        self.emit_effect_sound(
-            sound,
-            4,
-            if landing_speed > 0.0 { 0.8 } else { 0.35 },
-            0.8,
-            pos,
-        );
+        if !(landing_speed > 0.0) {
+            // The block the feet rest on: `y - 0.01` keeps a full block's
+            // top face (feet exactly on `y = N`) resolving to the support
+            // at `N - 1` while a slab/carpet top still resolves to itself.
+            let (bx, by, bz) = (
+                pos[0].floor() as i32,
+                (pos[1] - 0.01).floor() as i32,
+                pos[2].floor() as i32,
+            );
+            let step = self
+                .world
+                .get_block_state(bx, by, bz)
+                .and_then(|state| state_block_name(&self.world, self.mod_registry.as_ref(), state))
+                .and_then(block_sound_group_fact)
+                .filter(|group| group.step_sound != "intentionally_empty")
+                .map(|group| {
+                    (
+                        format!("minecraft:{}", group.step_sound),
+                        group.volume * 0.15,
+                        group.pitch,
+                    )
+                });
+            if let Some((sound, volume, pitch)) = step {
+                self.emit_effect_sound(&sound, 7, volume, pitch, pos);
+            }
+        }
         if landing_speed.is_finite() && landing_speed > 0.0 {
             self.tactile_landing_impulse = self.tactile_landing_impulse.max(landing_speed);
         }
@@ -15550,13 +15553,28 @@ impl LiveSession {
             pos[2] as f32 + 0.5,
         ];
         if event == 2001 {
-            // Block break: `data` is the destroyed block-state id — derive the
-            // family break sound and spawn the vanilla debris lattice.
+            // Block break: `data` is the destroyed block-state id. Vanilla's
+            // `LevelRenderer` 2001 path reads the state's `SoundType` and
+            // plays `break` at the group's volume with the pitch jittered
+            // into `pitch * [0.8, 1.2)`; a name outside the vanilla table
+            // (modded block, missing artifact) takes the documented
+            // stone-break no-fact path.
             let state = data.max(0) as u32;
-            let sound = state_block_name(&self.world, self.mod_registry.as_ref(), state)
-                .map(break_sound_for_block)
-                .unwrap_or("minecraft:block.stone.break");
-            self.emit_effect_sound(sound, 4, 1.0, 0.8, center);
+            let group = state_block_name(&self.world, self.mod_registry.as_ref(), state)
+                .and_then(block_sound_group_fact);
+            let jitter = {
+                let seed = self.next_particle_seed(center.map(f64::from));
+                ((seed >> 40) as f32 / 16777216.0) * 0.4 + 0.8
+            };
+            let (sound, volume, pitch) = match group {
+                Some(group) => (
+                    format!("minecraft:{}", group.break_sound),
+                    group.volume,
+                    group.pitch * jitter,
+                ),
+                None => ("minecraft:block.stone.break".to_string(), 1.0, jitter),
+            };
+            self.emit_effect_sound(&sound, 4, volume, pitch, center);
             // `ClientLevel.addDestroyBlockEffect` is a one-liner into
             // `ParticleEngine.destroy(pos, state)`: the state's own shape boxes
             // seed a `0.25`-block lattice of `TerrainParticle`s. Megu spawned a

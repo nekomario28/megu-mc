@@ -1,0 +1,11 @@
+{
+  "artifact": "assets/block_sound_facts_1211.json",
+  "artifact_bytes": 83020,
+  "artifact_sha256": "65ce2bdf9d987f92618d5c25890c2f9b354b3f2fe0a1c559606a018aea1a4d5d",
+  "extractor": "tools/block_sound_facts.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/block_sound_facts.py --verify regenerates from the pinned jar and fails when either the artifact or this manifest no longer matches the generator."
+}

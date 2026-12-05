@@ -1607,8 +1607,9 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     broadcast(-1, |_c| {
         (0x01, spawn_typed_pkt(eid, 64, bx as f64 + 0.5, by as f64, bz as f64 + 0.5))
     });
-    let ts = sound_pkt_named(
+    let ts = sound_pkt_named_src(
         "entity.lightning_bolt.thunder",
+        SOUND_SOURCE_WEATHER,
         bx as f64 + 0.5,
         by as f64,
         bz as f64 + 0.5,
@@ -2047,6 +2048,11 @@ fn tick_environment_players(
         // per tick whether or not its colours changed.
         for c in env_clients.iter() {
             map_inventory_tick(c);
+        }
+        // `Entity.bn`/`bo` water state runs for every living entity in every
+        // game mode — before the survival gate below, like the map tick.
+        for c in env_clients.iter() {
+            player_water_splash_tick(c);
         }
         let cls: &[Arc<Client>] = env_clients;
         for c in cls.iter() {
@@ -6728,14 +6734,21 @@ fn apply_live_mob_effects(
                 } else {
                     "entity.ghast.warn"
                 };
-                let packet = sound_pkt_named(sound, pos[0], pos[1], pos[2]);
+                let packet =
+                    sound_pkt_named_src(sound, SOUND_SOURCE_HOSTILE, pos[0], pos[1], pos[2]);
                 broadcast_seen(mob.eid, |_| (0x68, packet.clone()));
             }
             WardenSonicCharge => {
                 let mut packet = mob.eid.to_be_bytes().to_vec();
                 packet.push(62);
                 broadcast_seen(mob.eid, |_| (0x1f, packet.clone()));
-                let sound = sound_pkt_named("entity.warden.sonic_charge", pos[0], pos[1], pos[2]);
+                let sound = sound_pkt_named_src(
+                    "entity.warden.sonic_charge",
+                    SOUND_SOURCE_HOSTILE,
+                    pos[0],
+                    pos[1],
+                    pos[2],
+                );
                 broadcast_seen(mob.eid, |_| (0x68, sound.clone()));
             }
             PiglinBarter { player_eid } => {
@@ -19701,6 +19714,21 @@ fn try_live_block_placement(
             if set_block_if_inner_dim(dim, x, y, z, doubled, Some(clicked_st)) {
                 note_block_update_dim(dim, x, y, z, doubled);
                 ac_consume_placed_item(c, held);
+                // The absorb is still a placement: the resulting `double`
+                // slab's `SoundType.getPlaceSound()` plays at the cell centre
+                // with vanilla's `(volume+1)/2`, `pitch*0.8` shaping.
+                if let Some(group) = block_sound_group(doubled) {
+                    play_world_sound(
+                        dim,
+                        group.place_sound,
+                        SOUND_SOURCE_BLOCKS,
+                        f64::from(x) + 0.5,
+                        f64::from(y) + 0.5,
+                        f64::from(z) + 0.5,
+                        (group.volume + 1.0) * 0.5,
+                        group.pitch * 0.8,
+                    );
+                }
             }
         });
         return true;
@@ -19764,6 +19792,10 @@ fn try_live_block_placement(
             .cloned()
     };
     let mut components_applied = false;
+    // The state the primary cell committed, captured inside the save guard so
+    // the place sound below names the block that actually landed (a neighbour
+    // pass could still rewrite it before the packet goes out).
+    let mut placed_state = None;
     with_save_guard(|| {
         if let Some(t) = __pt {
             eprintln!(
@@ -19780,6 +19812,7 @@ fn try_live_block_placement(
             }
         }
         if wrote {
+            placed_state = Some(block_at_dim(dim, tx, ty, tz));
             // `BlockItem.place` → `BlockEntity.applyComponentsFromItemStack`:
             // the placed cell's block entity starts from the item's components,
             // right after the `setBlock` write.
@@ -19814,6 +19847,25 @@ fn try_live_block_placement(
     // a dispensed one wake the comparator reading them identically.
     if components_applied {
         wake_comparator_output_signal(dim, (tx, ty, tz));
+    }
+    // `BlockItem.place` → `World.playSound(player, pos, group.getPlaceSound(),
+    // BLOCKS, (group.volume+1)/2, group.pitch*0.8)` at the target cell's centre,
+    // once per placement regardless of how many cells the block wrote. The
+    // packet reaches the placer too: vanilla excludes it only because the
+    // vanilla client predicts the sound itself, and Megu's client does not.
+    if let Some(state) = placed_state {
+        if let Some(group) = block_sound_group(state) {
+            play_world_sound(
+                dim,
+                group.place_sound,
+                SOUND_SOURCE_BLOCKS,
+                f64::from(tx) + 0.5,
+                f64::from(ty) + 0.5,
+                f64::from(tz) + 0.5,
+                (group.volume + 1.0) * 0.5,
+                group.pitch * 0.8,
+            );
+        }
     }
     true
 }

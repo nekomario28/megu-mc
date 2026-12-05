@@ -184,6 +184,20 @@ REGISTRY = (
           depends_on=(),
           jar=SERVER_JAR,
           mappings=False),
+    # The block sound groups (`BlockState.getSoundGroup()`'s SoundType: volume,
+    # pitch and the break/place/step/hit/fall events) live in the jar's own
+    # registries, so the same live-registry tier reads them. Every block-sound
+    # consumer — break level events, place sounds, footsteps, landing thuds —
+    # resolves through this one table rather than a per-block name list.
+    # `assets/blocks_1211.json` fixes the block order the rows are keyed by.
+    Entry(id='block_sound_facts',
+          extractor='tools/block_sound_facts.py',
+          artifact='assets/block_sound_facts_1211.json',
+          pin='tools/block_sound_facts.pin.json',
+          requires=(REFERENCE_BLOCKS,),
+          depends_on=(),
+          jar=SERVER_JAR,
+          mappings=False),
     # `VillagerData` carries two registry ids (villager type and profession) and
     # the type `VillagerType.byBiome` answers at a spawn position. Vanilla owns
     # all three in `VillagerType`'s static biome map plus both registries'

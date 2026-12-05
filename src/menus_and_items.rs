@@ -4702,7 +4702,7 @@ fn drop_tick() {
                 // order and the first take arms `takeXpDelay`, so the orb the store
                 // offers first is the one vanilla takes. (The one random draw in
                 // `aiStep` picks an item entity, not an orb.)
-                let Some(xeid) = reachable.map(|orb| orb.0) else {
+                let Some((xeid, orb_pos)) = reachable.map(|orb| (orb.0, orb.2)) else {
                     continue;
                 };
                 let Some(points) = xp_orb_take_points(xeid) else {
@@ -4721,6 +4721,26 @@ fn drop_tick() {
                 if xp_orb_spend_unit(xeid, c.eid) {
                     clear_entity_dim(xeid);
                     broadcast_seen_destroy(xeid);
+                    // `ExperienceOrb.playerTouch` -> `playSound`:
+                    // `entity.experience_orb.pickup` at the orb position, PLAYERS
+                    // source, volume 0.1 and pitch `(rand * 0.7 + 0.2) * 2`.
+                    // Vanilla passes the collector as the except-player because
+                    // the vanilla client plays the pickup sound itself on the
+                    // predicted collect; Megu's client does not, so the packet
+                    // goes to everyone inside the 16*0.1->16-block floor.
+                    let pitch = ((crate::world_rng::next_u64() >> 40) as f32 / 16777216.0 * 0.7
+                        + 0.2)
+                        * 2.0;
+                    play_world_sound(
+                        pdim,
+                        "entity.experience_orb.pickup",
+                        SOUND_SOURCE_PLAYERS,
+                        orb_pos[0],
+                        orb_pos[1],
+                        orb_pos[2],
+                        0.1,
+                        pitch,
+                    );
                 }
             }
         }
@@ -21144,6 +21164,45 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
                 chorus_cooldown_start(me, it);
             }
+            // `LivingEntity.completeUsingItem` -> `Player.eat`:
+            // `getEatingSound(stack)` picks `entity.generic.drink` when the
+            // item's use animation is DRINK (every `potion_contents` carrier —
+            // potion, splash, lingering, ominous bottle — plus the two
+            // drinkables that carry no potion component, `milk_bucket` and
+            // `honey_bottle`) and `entity.generic.eat` otherwise, at volume
+            // 0.5 and `getSoundPitch()` = `1 + (rand - 0.5) * 0.1` through the
+            // player's PLAYERS source. `Player.completeUsingItem` then plays
+            // `entity.player.burp` at (1, 1) on the same position.
+            let (ex, ey, ez, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let edim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let drink = comp_get(&eaten.2, COMP_POTION_CONTENTS).is_some()
+                || matches!(item_to_name(it), Some("milk_bucket" | "honey_bottle"));
+            let eat_sound = if drink {
+                "entity.generic.drink"
+            } else {
+                "entity.generic.eat"
+            };
+            let sound_pitch = 1.0 + ((world_rng::next_u64() >> 40) as f32 / 16777216.0 - 0.5) * 0.1;
+            play_world_sound(
+                edim,
+                eat_sound,
+                SOUND_SOURCE_PLAYERS,
+                ex,
+                ey,
+                ez,
+                0.5,
+                sound_pitch,
+            );
+            play_world_sound(
+                edim,
+                "entity.player.burp",
+                SOUND_SOURCE_PLAYERS,
+                ex,
+                ey,
+                ez,
+                1.0,
+                1.0,
+            );
         }
     }
 }
@@ -26704,7 +26763,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
         }
     }
     if damage_inv_slot(me, selected) {
-        let snd = sound_pkt_named("entity.item.break", x, y + 1.0, z);
+        let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
         broadcast_near(
             *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
             x,
@@ -26752,7 +26811,7 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x17, cp);
     }
     let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let snd = sound_pkt_named(&sound, x, y + 1.0, z);
+    let snd = sound_pkt_named_src(&sound, SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
     broadcast_near(
         *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
         x,

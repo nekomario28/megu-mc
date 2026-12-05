@@ -18,6 +18,7 @@
 //! pure functions unit tests exercise without an adapter.
 
 pub mod atmosphere;
+pub mod block_sound_facts;
 pub mod clipboard;
 pub mod crack_overlay_pass;
 pub mod entity_appearance;

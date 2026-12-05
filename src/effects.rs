@@ -1364,7 +1364,8 @@ pub(super) fn tick_effects(c: &Client) {
                             let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
                             *p
                         };
-                        let snd = sound_pkt_named("item.totem.use", px, py, pz);
+                        let snd =
+                            sound_pkt_named_src("item.totem.use", SOUND_SOURCE_PLAYERS, px, py, pz);
                         broadcast_seen(c.eid, |_c| (0x68, snd.clone()));
                     }
                 }
