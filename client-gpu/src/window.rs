@@ -14995,14 +14995,22 @@ impl GpuApp {
                 .unwrap_or_else(|| live.frame_timings.frame_ms_p95());
             if p95_ms.is_finite() && p95_ms > 0.0 {
                 active.renderer.observe_frame_p95_ms(p95_ms);
-                // The same measured work-P95 feeds the mesher-side upload
-                // budget inside the live world — `MeshCache::report_frame_time_p95_us`
-                // adapts `MeshCache::upload_budget`, which previously had no
-                // production caller and was fed the renderer's
-                // render-interval (period) P95.
-                live.world
-                    .mesh_cache
-                    .report_frame_time_p95_us(p95_ms * 1_000.0);
+            }
+            // The same measured work-P95 feeds the mesher-side upload
+            // budget inside the live world —
+            // `MeshCache::report_frame_time_p95_us` adapts
+            // `MeshCache::upload_budget`. While the session's work window
+            // has produced no sample yet, the renderer's own measured
+            // upload-frame P95 stands in — the same arbitration
+            // `begin_render_upload_frame` applies internally before the
+            // external feed latches.
+            let mesh_p95_us = if p95_ms.is_finite() && p95_ms > 0.0 {
+                p95_ms * 1_000.0
+            } else {
+                active.renderer.last_upload_frame_p95_us()
+            };
+            if mesh_p95_us.is_finite() && mesh_p95_us > 0.0 {
+                live.world.mesh_cache.report_frame_time_p95_us(mesh_p95_us);
             }
         }
         self.apply_governor_stage(stage);
