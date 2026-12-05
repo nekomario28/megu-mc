@@ -71,6 +71,50 @@ silently corrupt but looks fine is not. So the contract is:
 The trade-off is explicit: fewer mods run than a loader that skips and
 hopes, but none of them can corrupt a world.
 
+## Runtime selection
+
+Two runtimes can execute a mod's code, and a boot arms exactly one of them.
+`MEGU_MOD_RUNTIME` (`auto` | `jvm` | `wasm`, default `auto`) is the one
+switch; [`src/mod_runtime_select.rs`](../src/mod_runtime_select.rs) owns the
+decision, [`landing`](../src/landing.rs) owns the loader adapters it asks
+about, and [`src/main.rs`](../src/main.rs) is the only place the two arms are
+started.
+
+| Runtime | Engine | What it executes | Armed by |
+|---|---|---|---|
+| `jvm` | Embedded Java owner ([`java_compat`](../src/java_compat.rs) behind [`landing`](../src/landing.rs)) | The mod's own bytecode, against the re-implemented loader APIs. The more faithful runtime, and the one whose feature gates are `neoforge-events` / `fabric-probe`. | `MEGU_NEOFORGE_CLASSPATH` / `MEGU_FABRIC_CLASSPATH` on a build carrying that adapter |
+| `wasm` | Zero-JVM Tier-2 bridge ([`wasm_host_bridge`](../src/wasm_host_bridge.rs) over [`wasm-mod-runtime`](../wasm-mod-runtime/src/lib.rs)) | Only the statically verified handlers the pipeline can lift to the rev-3 host ABI (`megu_on_event`), plus native `.mmod` packages. A handler that needs more escalates to Tier 3 instead of running. | `mod-suite` built **and** a mods directory holding archives |
+
+Precedence:
+
+1. An explicit `jvm` or `wasm` wins outright. The other runtime is not
+   armed, even when its own precondition holds, so one JAR can never run in
+   two engines.
+2. `auto` — the default — runs `jvm` when a loader classpath is armed,
+   because it executes more of the mod than a lifted handler can; otherwise
+   it runs `wasm`; with neither it runs no mod runtime and serves a vanilla
+   world.
+3. A request the build or the environment cannot serve is a **refused
+   boot** (exit 2), not a silent downgrade: an unknown value, `jvm` without a
+   classpath, `wasm` on a build without `mod-suite`, or two classpaths at
+   once.
+
+The decision is logged once, before either runtime arms, as
+`[mod-runtime] MEGU_MOD_RUNTIME=<choice> -> <runtime> (<reason>)`. Operators
+read that line instead of inferring the runtime from which subsystem's log
+appeared.
+
+**Which runtime does not change the world's content.** `MEGU_MODS_DIR` is
+scanned for data under both arms, so the modded block/item table and the
+state ids it assigns are identical whichever engine runs the code. Those ids
+are what a chunk overlay stores, and `modded_block_states_round_trip_through_save_and_restart`
+(`src/persistence_tests.rs`) proves they survive a save and restart, including
+the property half of a multi-state block. What the selection cannot fix is a
+*changing* JAR set: the ids are assigned per scan, so adding, removing or
+updating a mod shifts them. Carrying a world between JAR sets goes through the
+anvil import/export path and its `{Name, Properties}` tombstones (§5), not
+through the native overlay.
+
 ## 1. Recursive Jar-in-Jar
 
 Mods that embed other mods (Create addons, libraries, loader shims) declare

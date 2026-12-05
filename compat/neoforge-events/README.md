@@ -25,6 +25,8 @@ cargo build --features fabric-probe,neoforge-events -j 1
 
 For a normal server, put statically supported NeoForge mod JARs in its isolated `mods/` directory and set `MEGU_NEOFORGE_CLASSPATH` to the absolute path of `.build/classpath.txt`. Leave `MEGU_FABRIC_CLASSPATH` unset. This opt-in does not replace the server's normal world, networking or save path. Use a separate working directory and world for verification.
 
+Under the default `MEGU_MOD_RUNTIME=auto`, an armed classpath selects this embedded JVM runtime and leaves the zero-JVM Tier-2 wasm bridge down, so a mod's handlers run in exactly one engine — the `[mod-runtime]` boot line states which one. `MEGU_MOD_RUNTIME=wasm` keeps the JVM down even when a classpath is set; the [operator guide](../../docs/operator-guide.md#which-mod-runtime-a-mod-gets) documents the precedence.
+
 `EventChecks` exercises original registration/cancellation/unregister, priority, canceled-event delivery, shutdown/start and mod-bus listener rejection. `tests/neoforge_bootstrap_test.py` verifies multi-mod startup, subscriber routing, constructor injection, dedicated-server filtering and fail-closed rejection. `compat/fabric-probe/server_verify.py --neoforge` verifies normal player packets, adult-cow ticks, damage, saved-world reload and startup rejection across native, Fabric and NeoForge modes. Runtime JAR hashes are retained in the receipt.
 
 Full NeoForge reference-server comparison, FML lifecycle and arbitrary mod compatibility remain NOT RUN. Crop/loot and other entities remain outside the validated landing contract.

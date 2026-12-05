@@ -8410,6 +8410,11 @@ fn send_config_links_and_reports(s: &mut TcpStream, compression: Option<usize>) 
 /// post-join burst refreshes. Returns true when a resource pack went out,
 /// in which case the caller holds the finish until a terminal `0x06`
 /// status arrives.
+///
+/// `transfer` (`0x0b`) is deliberately absent: this server never redirects a
+/// client during configuration. The supported redirect is the play-phase
+/// `/transfer` (`0x73`); see "Clientbound packets this server never sends" in
+/// `docs/operator-guide.md`.
 fn send_config_cookie_and_pack(s: &mut TcpStream, compression: Option<usize>) -> bool {
     if let Ok(list) = std::env::var("MEGU_STORE_COOKIE") {
         for pair in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {

@@ -182,6 +182,77 @@ MEGU_MODS_DIR=./mods ./megu --port 25565
   (1.21.1) generation, and Aeronautics support is the native 6-DOF
   adapter, not a promise that every addon version runs.
 
+### Which mod runtime a mod gets
+
+Two runtimes can execute mod code, and a server runs exactly one of them
+per boot. **`MEGU_MOD_RUNTIME`** is the switch:
+
+| Value | What runs | Requires |
+| :--- | :--- | :--- |
+| `auto` (default) | The embedded JVM when a loader classpath is armed, otherwise the zero-JVM Tier-2 WebAssembly bridge | nothing |
+| `jvm` | Only the embedded Java owner | `MEGU_NEOFORGE_CLASSPATH` or `MEGU_FABRIC_CLASSPATH`, and a build with `--features neoforge-events` (or `fabric-probe`) |
+| `wasm` | Only the zero-JVM Tier-2 bridge: `mods/*.jar` handlers lifted to `.wasm` | a build with `--features mod-suite` (release builds ship it) |
+
+Precedence, in order:
+
+1. An explicit `jvm` or `wasm` wins outright: the other runtime is not
+   armed even when its own precondition holds.
+2. `auto` prefers the embedded JVM when a loader classpath is armed,
+   because that runtime executes more of the mod than a lifted handler
+   can, and falls back to the Tier-2 wasm bridge when none is armed.
+3. With neither available the boot runs no mod runtime and still serves a
+   vanilla world.
+
+The decision is logged once, before either runtime arms:
+
+```text
+[mod-runtime] MEGU_MOD_RUNTIME=auto -> jvm (neoforge classpath armed; tier-2 wasm disabled)
+[mod-runtime] MEGU_MOD_RUNTIME=auto -> wasm (no loader classpath armed)
+[mod-runtime] MEGU_MOD_RUNTIME=auto -> none (no loader classpath and this build has no tier-2 runtime)
+```
+
+A request the build or the environment cannot serve refuses the boot
+(exit 2) rather than silently running the other runtime: `jvm` with no
+classpath, `wasm` on a build without `mod-suite`, an unknown value such as
+`jvmm`, or two classpaths at once.
+
+The switch decides which engine runs a mod's **code**. Modded **block and
+item content** is unaffected: `MEGU_MODS_DIR` is still scanned for data
+either way, so a world's modded blocks resolve under both runtimes — and
+their state ids survive a save and restart, which
+`modded_block_states_round_trip_through_save_and_restart`
+(`src/persistence_tests.rs`) proves. See
+[mod-compatibility.md](mod-compatibility.md#runtime-selection) for the
+mechanics and the tier model.
+
+### Clientbound packets this server never sends
+
+Two vanilla 1.21.1 clientbound packets are **unimplemented by design**: both
+act before a player is in the world, and the redirect Megu supports is the
+operator-driven play-phase `/transfer`, not a pre-join handoff.
+
+| Phase | Packet | Why it never goes out |
+| :--- | :--- | :--- |
+| Login | `cookie_request` (`0x05`) | Login-phase cookies carry proxy/network state through login. Nothing here needs a value back from the client, so the exchange ends at `login_success` (`0x02`) and a client is never asked for `cookie_response` (`0x04`). |
+| Configuration | `transfer` (`0x0b`) | Megu never redirects a client during configuration; the supported redirect is `/transfer` (`0x73`) once the player is in play. |
+
+What *is* implemented, so you use the supported mechanism instead:
+
+- **Login:** `disconnect` (`0x00`), `encryption_request` (`0x01`),
+  `login_success` (`0x02`), `set_compression` (`0x03`) and
+  `login_plugin_request` (`0x04`, the Velocity modern-forwarding channel).
+- **Configuration:** cookies go out as `cookie_request` (`0x00`) and
+  `store_cookie` (`0x0a`) under `MEGU_COOKIE_REQUEST` / `MEGU_STORE_COOKIE`,
+  resource packs as `add_resource_pack` (`0x09`), and the client's answers
+  are serviced before `finish_configuration` (`0x03`).
+- **Play:** `cookie_request` (`0x16`), `store_cookie` (`0x6b`) and
+  `transfer` (`0x73`, the `/transfer` command).
+
+Nothing is left hanging: a vanilla client never receives either packet, so
+no client waits on a reply that will not come. A proxy or mod that expects
+a *login-phase* cookie to be collected will find it skipped — use the
+configuration- or play-phase form above instead.
+
 ## Quick start: operator commands and safety
 
 ```text
@@ -500,6 +571,8 @@ Environment knobs the runtime actually reads:
 | `MEGU_RCON_PORT` | unset | RCON listener port — only starts when set together with a nonempty `MEGU_RCON_PASS` |
 | `MEGU_RCON_BIND_ADDR` | 127.0.0.1 | RCON bind address |
 | `MEGU_VERSION_DIR` | unset | kernel version pack directory for the block registry |
+| `MEGU_MODS_DIR` | `./mods` when it exists | mod directory scanned for JARs: block/item data always, mod code through the runtime `MEGU_MOD_RUNTIME` selects |
+| `MEGU_MOD_RUNTIME` | `auto` | `auto`/`jvm`/`wasm`: which engine executes mod code. `auto` runs the embedded JVM when a loader classpath is armed (`MEGU_NEOFORGE_CLASSPATH` / `MEGU_FABRIC_CLASSPATH`), else the zero-JVM Tier-2 wasm bridge. An unservable request refuses the boot (exit 2); the decision is logged as `[mod-runtime] …` |
 | `MEGU_CONFIG` | `server.toml` | path of the optional config file |
 | `MEGU_ENABLE_QUERY` | off | `1`/`true` enables the GameSpy4 UDP Query responder; `enable-query=true` in `server.properties` also enables it |
 | `MEGU_QUERY_PORT` | game port | UDP Query port; overrides `query.port` in `server.properties` |

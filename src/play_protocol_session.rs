@@ -558,6 +558,13 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     write_str(&mut ls, &name);
     write_varint(&mut ls, 0);
     ls.push(0);
+    // Login success (`0x02`) ends the login phase; the client answers
+    // `login_acknowledged` (`0x03`) and the configuration phase begins. Two
+    // clientbound packets are deliberately never sent along the way: login
+    // `cookie_request` (`0x05`) and configuration `transfer` (`0x0b`). Both act
+    // before a player is in the world, and the redirect this server supports is
+    // the operator-driven play-phase `/transfer` (`0x73`). See "Clientbound
+    // packets this server never sends" in `docs/operator-guide.md`.
     if send_packet(&mut s, 2, ls).is_err() {
         return None;
     }
