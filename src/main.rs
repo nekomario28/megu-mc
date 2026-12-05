@@ -27703,10 +27703,7 @@ fn live_anvil_load_if_armed() {
         .map(std::path::PathBuf::from)
     {
         if dir.is_dir() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now = u64::from(anvil_region_timestamp());
             match anvil_take_world_snapshot(&dir, &backup_dir, "pre-load", now) {
                 Ok(id) => eprintln!("[anvil] snapshot {id} written to {}", backup_dir.display()),
                 Err(error) => eprintln!(
