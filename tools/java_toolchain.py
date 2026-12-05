@@ -79,9 +79,15 @@ def resolve_java_home(*, environ: dict[str, str] | None = None,
         path_home = None
 
     homes = discovered_homes[:explicit_count]
+    # Version-aware discoveries outrank an unversioned PATH install: the
+    # NeoForge/minecraft toolchain is pinned to JDK 21, and a newer system
+    # java on PATH (for example a distribution's bleeding-edge default) is
+    # not a valid substitute — its stricter type-annotation checking rejects
+    # the pinned neoforge universal jar. PATH remains the fallback when no
+    # installation was discovered at all.
+    homes.extend(discovered_homes[explicit_count:])
     if path_home is not None:
         homes.append(path_home)
-    homes.extend(discovered_homes[explicit_count:])
 
     seen: set[str] = set()
     for home in homes:
