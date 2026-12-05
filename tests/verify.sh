@@ -142,6 +142,12 @@ python3 tests/layer_merge_audit_test.py
 python3 tests/cargo_test_contract_test.py
 python3 tests/forest_stage_check_test.py
 python3 tests/container_oracle_test.py
+# `container_set_content`/`set_slot`/`set_data` are rebuilt by hand at every
+# emitter, and an empty slot, an absent slot and a truncated carried stack are
+# each a silent off-by-one. The bodies and the `ItemStack` slot codec come from
+# the pinned jar's own packet codecs; `container_wire_oracle_tests` in
+# `src/menus_and_items.rs` compares the production encoders to them.
+python3 tests/container_wire_oracle_test.py
 python3 tests/surface_oracle_test.py
 python3 tests/surface_condition_oracle_test.py
 python3 tests/surface_scan_oracle_test.py

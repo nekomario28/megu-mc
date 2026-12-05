@@ -1,0 +1,229 @@
+{
+ "extractor": "tools/container_wire_oracle.py",
+ "extractor_version": 1,
+ "format": 1,
+ "items": {
+  "diamond_sword": 838,
+  "stone": 1
+ },
+ "jar_sha1": "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
+ "jar_sha256": "e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb",
+ "mappings_sha1": "03f8985492bda0afc0898465341eb0acef35f570",
+ "minecraft": "1.21.1",
+ "oracle_sha256": "e80ea6c712cddb888c53f6d614c01742a086d908cd1d1391f53681f49be02259",
+ "protocol": 767,
+ "rows": [
+  {
+   "args": [
+    "empty"
+   ],
+   "hex": "00",
+   "kind": "slot",
+   "label": "slot_empty"
+  },
+  {
+   "args": [
+    "stone:1"
+   ],
+   "hex": "01010000",
+   "kind": "slot",
+   "label": "slot_stone_1"
+  },
+  {
+   "args": [
+    "stone:64"
+   ],
+   "hex": "40010000",
+   "kind": "slot",
+   "label": "slot_stone_64"
+  },
+  {
+   "args": [
+    "diamond_sword:1"
+   ],
+   "hex": "01c6060000",
+   "kind": "slot",
+   "label": "slot_sword_1"
+  },
+  {
+   "args": [
+    "diamond_sword:3"
+   ],
+   "hex": "03c6060000",
+   "kind": "slot",
+   "label": "slot_sword_3"
+  },
+  {
+   "args": [
+    0,
+    0,
+    "-",
+    "empty"
+   ],
+   "hex": "00000000",
+   "kind": "set_content",
+   "label": "content_empty_list"
+  },
+  {
+   "args": [
+    0,
+    7,
+    "empty",
+    "empty"
+   ],
+   "hex": "0007010000",
+   "kind": "set_content",
+   "label": "content_one_empty_slot"
+  },
+  {
+   "args": [
+    2,
+    1,
+    "empty,stone:1",
+    "stone:64"
+   ],
+   "hex": "020102000101000040010000",
+   "kind": "set_content",
+   "label": "content_mixed"
+  },
+  {
+   "args": [
+    0,
+    300,
+    "stone:1,empty",
+    "empty"
+   ],
+   "hex": "00ac0202010100000000",
+   "kind": "set_content",
+   "label": "content_two_byte_state"
+  },
+  {
+   "args": [
+    255,
+    2147483647,
+    "stone:1",
+    "empty"
+   ],
+   "hex": "ffffffffff07010101000000",
+   "kind": "set_content",
+   "label": "content_max_state"
+  },
+  {
+   "args": [
+    0,
+    128,
+    "diamond_sword:3",
+    "empty"
+   ],
+   "hex": "0080010103c606000000",
+   "kind": "set_content",
+   "label": "content_clamped_count"
+  },
+  {
+   "args": [
+    0,
+    5,
+    "stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1,stone:1",
+    "empty"
+   ],
+   "hex": "00052e0101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000001010000010100000101000000",
+   "kind": "set_content",
+   "label": "content_46_slots"
+  },
+  {
+   "args": [
+    0,
+    0,
+    0,
+    "empty"
+   ],
+   "hex": "0000000000",
+   "kind": "set_slot",
+   "label": "slot_state_0_slot_0"
+  },
+  {
+   "args": [
+    0,
+    5,
+    36,
+    "stone:64"
+   ],
+   "hex": "0005002440010000",
+   "kind": "set_slot",
+   "label": "slot_hotbar"
+  },
+  {
+   "args": [
+    3,
+    300,
+    45,
+    "stone:1"
+   ],
+   "hex": "03ac02002d01010000",
+   "kind": "set_slot",
+   "label": "slot_offhand"
+  },
+  {
+   "args": [
+    0,
+    1,
+    -1,
+    "stone:1"
+   ],
+   "hex": "0001ffff01010000",
+   "kind": "set_slot",
+   "label": "slot_outside"
+  },
+  {
+   "args": [
+    255,
+    2147483647,
+    200,
+    "empty"
+   ],
+   "hex": "ffffffffff0700c800",
+   "kind": "set_slot",
+   "label": "slot_max_state"
+  },
+  {
+   "args": [
+    0,
+    0,
+    0
+   ],
+   "hex": "0000000000",
+   "kind": "set_data",
+   "label": "data_zero"
+  },
+  {
+   "args": [
+    1,
+    3,
+    300
+   ],
+   "hex": "010003012c",
+   "kind": "set_data",
+   "label": "data_cooking"
+  },
+  {
+   "args": [
+    0,
+    32767,
+    -32768
+   ],
+   "hex": "007fff8000",
+   "kind": "set_data",
+   "label": "data_min_value"
+  },
+  {
+   "args": [
+    2,
+    1,
+    5
+   ],
+   "hex": "0200010005",
+   "kind": "set_data",
+   "label": "data_small"
+  }
+ ]
+}

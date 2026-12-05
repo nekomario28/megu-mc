@@ -14126,6 +14126,54 @@ fn slot_wire(s: &Stack) -> Vec<u8> {
     slot_wire_parts(s.0, s.1, &s.2)
 }
 
+// ---------- container update bodies (0x13 / 0x14 / 0x15) ----------
+//
+// VANILLA OWNER: `ClientboundContainerSetContentPacket`,
+// `ClientboundContainerSetSlotPacket` and `ClientboundContainerSetDataPacket`'s
+// own `STREAM_CODEC`s. MEGU OWNER: these three functions. Each was hand-built at
+// every emitter, and none of the three mistakes such a body can make is local:
+// an empty slot and an absent slot are the same single zero byte, the state id
+// is a `VarInt` beside a fixed-width slot index, and the carried stack trails
+// the list with no field of its own. `evidence/wire/container_1211.json` is the
+// pinned jar's bytes for both, and `container_wire_oracle_tests` below fails if
+// any of these disagree with it.
+
+/// One `container_set_content` body (0x13): the window id, the state id, every
+/// window slot in index order, then the carried stack.
+fn container_set_content_wire(id: u8, state_id: i32, slots: &[Stack], carried: &Stack) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + slots.len() * 4);
+    out.push(id);
+    write_varint(&mut out, i64::from(state_id));
+    write_varint(&mut out, slots.len() as i64);
+    for stack in slots {
+        out.extend_from_slice(&slot_wire(stack));
+    }
+    out.extend_from_slice(&slot_wire(carried));
+    out
+}
+
+/// One `container_set_slot` body (0x15): the window id, the state id, the slot
+/// index as the signed 16-bit field vanilla writes — `-1` is outside the window,
+/// not slot zero — and the stack.
+fn container_set_slot_wire(id: u8, state_id: i32, slot: i16, stack: &Stack) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.push(id);
+    write_varint(&mut out, i64::from(state_id));
+    out.extend_from_slice(&slot.to_be_bytes());
+    out.extend_from_slice(&slot_wire(stack));
+    out
+}
+
+/// One `container_set_data` body (0x14): the window id and the two signed
+/// 16-bit property fields vanilla's furnace and crafting menus send.
+fn container_set_data_wire(id: u8, property: i16, value: i16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.push(id);
+    out.extend_from_slice(&property.to_be_bytes());
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
 /// [`slot_wire`] for a stack held as loose fields. The drop pool keeps
 /// `(item, count, comps)` across three `Drop` fields, and metadata/window
 /// emitters that re-derive the encoding by hand drift from the codec, so the
@@ -14820,18 +14868,13 @@ fn write_open_chest_packets(
         title
     }));
     let _ = send_packet(s, 0x33, p);
-    let mut q = vec![1u8];
-    write_varint(&mut q, i64::from(state_id));
-    write_varint(&mut q, (rows + 36) as i64);
-    for norm in initial {
-        q.extend_from_slice(&slot_wire(norm));
-    }
+    let mut window: Vec<Stack> = Vec::with_capacity(rows + 36);
+    window.extend(initial.iter().cloned());
     for wsl in rows..(rows + 36) {
         let islot = wsl - rows + 9; // window inv section -> inv slots 9..44
-        let (it, c, _cc) = inv.get(&islot).cloned().unwrap_or((0, 0, Vec::new()));
-        q.extend_from_slice(&slot_wire(&(it, c, _cc)));
+        window.push(inv.get(&islot).cloned().unwrap_or((0, 0, Vec::new())));
     }
-    q.extend_from_slice(&slot_wire(&(0, 0, Vec::new()))); // carried
+    let q = container_set_content_wire(1, state_id, &window, &(0, 0, Vec::new()));
     let _ = send_packet(s, 0x13, q);
 }
 #[cfg(all(test, megu_vanilla_data))]
@@ -17367,20 +17410,16 @@ fn send_live_contents(
     player_slots: std::ops::Range<i16>,
     cursor: &Stack,
 ) {
-    let mut packet = vec![id];
-    write_varint(&mut packet, i64::from(state_id));
-    write_varint(&mut packet, (slots.len() + player_slots.len() + trailing_slots.len()) as i64);
-    for stack in slots {
-        packet.extend_from_slice(&slot_wire(stack));
-    }
+    let mut window: Vec<Stack> = Vec::with_capacity(
+        slots.len() + player_slots.len() + trailing_slots.len(),
+    );
+    window.extend_from_slice(slots);
     let empty = Stack::default();
     for slot in player_slots {
-        packet.extend_from_slice(&slot_wire(inventory.get(&slot).unwrap_or(&empty)));
+        window.push(inventory.get(&slot).unwrap_or(&empty).clone());
     }
-    for stack in trailing_slots {
-        packet.extend_from_slice(&slot_wire(stack));
-    }
-    packet.extend_from_slice(&slot_wire(cursor));
+    window.extend_from_slice(trailing_slots);
+    let packet = container_set_content_wire(id, state_id, &window, cursor);
     let _ = send_packet(sock, 0x13, packet);
 }
 
@@ -35085,5 +35124,118 @@ mod hopper_dimension_invariance_tests {
             "{custom:?}: a custom dimension hopper pushes like any other"
         );
         restore(saved);
+    }
+}
+
+/// The pinned 1.21.1 container-update bodies against the encoders above.
+///
+/// `evidence/wire/container_1211.json` is written by
+/// `tools/container_wire_oracle.py` from the pinned server jar, which encodes
+/// every row through the packet's own `STREAM_CODEC` (and
+/// `ItemStack.OPTIONAL_STREAM_CODEC` for the slot rows). Nothing here models a
+/// layout: the expected bytes are the jar's, and the written bytes are the ones
+/// `container_set_content_wire`, `container_set_slot_wire`,
+/// `container_set_data_wire` and `slot_wire` produce.
+#[cfg(test)]
+mod container_wire_oracle_tests {
+    use super::*;
+
+    const ARTIFACT: &str = include_str!("../evidence/wire/container_1211.json");
+
+    fn doc() -> megu_core::json::JsonValue {
+        megu_core::json::parse_json(ARTIFACT).expect("the container wire artifact is JSON")
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "odd hex length in {hex:?}");
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("hex digit")
+            })
+            .collect()
+    }
+
+    /// One slot spec (`empty`, or `<item>:<count>`) as the stack the encoders
+    /// take, with the item id from the jar's registry rather than a table here.
+    fn stack(spec: &str, items: &megu_core::json::JsonValue) -> Stack {
+        if spec == "empty" {
+            return (0, 0, Vec::new());
+        }
+        let (name, count) = spec
+            .split_once(':')
+            .unwrap_or_else(|| panic!("slot spec {spec:?} is not <item>:<count>"));
+        let id = items.get_i64(name, -1);
+        assert!(id >= 0, "the artifact carries no registry id for {name}");
+        (id, count.parse::<u8>().expect("a stack count"), Vec::new())
+    }
+
+    fn number(row: &megu_core::json::JsonValue, at: usize) -> i64 {
+        row.get("args")
+            .and_then(|args| args.as_array())
+            .and_then(|args| args.get(at))
+            .and_then(megu_core::json::JsonValue::as_i64)
+            .unwrap_or_else(|| panic!("row {row:?} has no numeric argument {at}"))
+    }
+
+    fn text<'a>(row: &'a megu_core::json::JsonValue, at: usize) -> &'a str {
+        row.get("args")
+            .and_then(|args| args.as_array())
+            .and_then(|args| args.get(at))
+            .and_then(megu_core::json::JsonValue::as_str)
+            .unwrap_or_else(|| panic!("row {row:?} has no textual argument {at}"))
+    }
+
+    #[test]
+    fn every_container_body_matches_the_pinned_bytes() {
+        let doc = doc();
+        assert_eq!(doc.get_str("minecraft"), Some("1.21.1"));
+        let items = doc.get("items").expect("the artifact names no items");
+        let rows = doc
+            .get("rows")
+            .and_then(megu_core::json::JsonValue::as_array)
+            .expect("the artifact carries no rows");
+        assert!(!rows.is_empty(), "the artifact carries no rows");
+        let mut kinds = std::collections::BTreeSet::new();
+        for row in rows {
+            let label = row.get_str("label").expect("a row has a label");
+            let kind = row.get_str("kind").expect("a row has a kind");
+            kinds.insert(kind.to_string());
+            let want = hex_bytes(row.get_str("hex").expect("a row carries bytes"));
+            let got = match kind {
+                "slot" => slot_wire(&stack(text(row, 0), items)),
+                "set_content" => {
+                    let slots: Vec<Stack> = match text(row, 2) {
+                        "-" => Vec::new(),
+                        specs => specs.split(',').map(|spec| stack(spec, items)).collect(),
+                    };
+                    container_set_content_wire(
+                        u8::try_from(number(row, 0)).expect("a window id"),
+                        i32::try_from(number(row, 1)).expect("a state id"),
+                        &slots,
+                        &stack(text(row, 3), items),
+                    )
+                }
+                "set_slot" => container_set_slot_wire(
+                    u8::try_from(number(row, 0)).expect("a window id"),
+                    i32::try_from(number(row, 1)).expect("a state id"),
+                    i16::try_from(number(row, 2)).expect("a slot index"),
+                    &stack(text(row, 3), items),
+                ),
+                "set_data" => container_set_data_wire(
+                    u8::try_from(number(row, 0)).expect("a window id"),
+                    i16::try_from(number(row, 1)).expect("a property id"),
+                    i16::try_from(number(row, 2)).expect("a property value"),
+                ),
+                other => panic!("row {label} names an unknown packet {other}"),
+            };
+            assert_eq!(got, want, "{label} does not match the jar's bytes");
+        }
+        let expected: std::collections::BTreeSet<String> = ["set_content", "set_data", "set_slot", "slot"]
+            .iter()
+            .map(|kind| kind.to_string())
+            .collect();
+        assert_eq!(kinds, expected, "the artifact does not cover every body");
     }
 }
