@@ -249,9 +249,11 @@ INVARIANTS = (
     Invariant(
         key="piston.retract_pull_vs_drop",
         area="piston",
-        rule="PistonBaseBlock retraction: TRIGGER_CONTRACT (1) pulls the pushed block "
-             "back, and a sticky piston whose pushed block is still a mid-extension "
-             "moving_piston uses TRIGGER_DROP (2) instead.",
+        rule="PistonBaseBlock retraction: the event choice is sticky-independent in "
+             "the bytecode (`dsv` reads isSticky only inside triggerEvent, never in "
+             "the selection arm) — TRIGGER_CONTRACT (1) is the default and becomes "
+             "TRIGGER_DROP (2) only when the two-out cell is still a mid-extension "
+             "moving_piston; the sticky difference lives in the event handling.",
         anchors=(Anchor(PISTON_BASE, "field", "TRIGGER_CONTRACT"),
                  Anchor(PISTON_BASE, "field", "TRIGGER_DROP")),
         expected=(1, 2),
@@ -260,8 +262,10 @@ INVARIANTS = (
             (
                 marker("pull event id", r"const EVENT_PULL: u8 = (\d+);", 1),
                 marker("drop event id", r"const EVENT_DROP: u8 = (\d+);", 2),
-                marker("a plain piston always pulls",
-                       r"if !sticky \{\s*return EVENT_PULL;"),
+                marker("the mid-flight half-progress check",
+                       r"moving\.progress < 0\.5"),
+                marker("pull is the selection default",
+                       r"_ => EVENT_PULL"),
             ),
             tests=("p4b_parity_sticky_piston_one_tick_drop",
                    "memory_sticky_piston_one_tick_pulse_drops_the_block"),
