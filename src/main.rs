@@ -27698,6 +27698,24 @@ fn live_anvil_load_if_armed() {
     let Some(dir) = anvil_world_dir_from_env() else {
         return;
     };
+    if let Some(backup_dir) = std::env::var_os("MEGU_ANVIL_BACKUP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        if dir.is_dir() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match anvil_take_world_snapshot(&dir, &backup_dir, "pre-load", now) {
+                Ok(id) => eprintln!("[anvil] snapshot {id} written to {}", backup_dir.display()),
+                Err(error) => eprintln!(
+                    "[anvil] pre-load snapshot to {} failed: {error}",
+                    backup_dir.display()
+                ),
+            }
+        }
+    }
     match live_anvil_load_dir(&dir) {
         Ok(summary) => eprintln!("[anvil] loaded {}: {summary:?}", dir.display()),
         Err(error) => eprintln!("[anvil] load of {} failed: {error}", dir.display()),

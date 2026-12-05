@@ -38,11 +38,6 @@
       "date": "2026-11-27"
     },
     {
-      "module": "mod-offload/src/kernel_router.rs",
-      "reason": "Structural kernel routing is staged mod-offload infrastructure pending a live feature-description producer",
-      "date": "2026-11-27"
-    },
-    {
       "module": "server-files/src/modules_config.rs",
       "reason": "Optional module configuration and lockfile integrity support is staged server-files infrastructure with no live server startup consumer yet",
       "date": "2026-11-27"
@@ -73,11 +68,6 @@
       "date": "2026-11-29"
     },
     {
-      "module": "core/src/vanilla_physics.rs",
-      "reason": "Bytecode-verified gravity, friction, jump and fall-damage constants are staged for the shared server tick and client prediction; the live entity tick still derives movement from its own tables",
-      "date": "2026-11-29"
-    },
-    {
       "module": "core/src/nbt_sidecar.rs",
       "reason": "Unknown-NBT preservation and the bounded unresolved ledger are staged load/save infrastructure; no NBT reader or writer round-trips unknown keys through them yet",
       "date": "2026-11-29"
@@ -91,6 +81,16 @@
       "module": "mod-offload/src/entity_spatial.rs",
       "reason": "SoA entity pool, spatial collision solve and item/orb merge kernels are exercised by mod-offload/tests/stealth_trap_parity.rs only; the server still runs its own src/entity_spatial.rs implementation",
       "date": "2026-11-29"
+    },
+    {
+      "module": "core/src/tier25_guard_batch.rs",
+      "reason": "Tier-2.5 zero-JNI-idle entry guards and tick-batch coalescer are unit-tested in core/tests/tier25_guard_batch_tests.rs only; staged for Tier-2.5 mod-offload dispatch integration",
+      "date": "2026-12-06"
+    },
+    {
+      "module": "mod-adapter-core/src/engine_primitives.rs",
+      "reason": "Declarative parallel engine primitives (storage, fluid, energy, pipe, recipe, kinetic, animated BER specs) are unit-tested in mod-adapter-core only; staged for the declarative mod-adapter runtime",
+      "date": "2026-12-06"
     }
   ]
 }

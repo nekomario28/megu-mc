@@ -95,7 +95,6 @@ fn anvil_save_transaction_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Capture the on-disk Anvil world before importing or migrating it. The
 /// caller supplies the timestamp so snapshot identities are deterministic.
-#[cfg(all(test, feature = "mod-suite", megu_vanilla_data))]
 fn anvil_take_world_snapshot(
     world_root: &std::path::Path,
     backup_root: &std::path::Path,
