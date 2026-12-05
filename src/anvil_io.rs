@@ -1738,7 +1738,6 @@ impl AnvilLevelDat {
         &mut self.data
     }
 
-    #[cfg(all(test, megu_vanilla_data))]
     fn data_version(&self) -> i32 {
         anvil_i32(self.data(), "DataVersion").unwrap_or(0)
     }
