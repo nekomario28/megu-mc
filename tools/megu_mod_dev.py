@@ -99,6 +99,9 @@ TOP_LEVEL_KEYS = (
     "schema",
     "mod_id",
     "mc_version_range",
+    "requires",
+    "optional_features",
+    "worldgen_epoch",
     "portals",
     "progression_barriers",
     "biome_regions",
@@ -148,6 +151,8 @@ UNSAFE_EXTENSIONS = frozenset(
 SAFE_MOD_ID = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 CAPABILITY = re.compile(r"^[a-z][a-z0-9_]*$")
+FEATURE_ID = re.compile(r"^[A-Za-z0-9_./:-]{1,256}$")
+WORLDGEN_EPOCH = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 NAMESPACE = re.compile(r"^[a-z0-9_.-]+$")
 PATH_CHARS = re.compile(r"^[a-z0-9_./-]+$")
 
@@ -269,6 +274,17 @@ def tag_or_resource_error(text):
         return "must be a string"
     body = text[1:] if text.startswith("#") else text
     return resource_location_error(body)
+
+
+def capability_name_error(text):
+    """Mirror `valid_capability_name` in unified_bundle.rs; return a reason or None."""
+    if not isinstance(text, str):
+        return "must be a string"
+    if len(text) > 64 or not CAPABILITY.fullmatch(text):
+        return "not a clean versionless snake-case name"
+    if re.search(r"_v[0-9]+$", text):
+        return "hard-pins a '_v<digits>' revision suffix"
+    return None
 
 
 def _version_key(major, minor, patch):
@@ -720,6 +736,15 @@ class BundleValidator:
             reason = version_range_error(range_text)
             if reason:
                 self._fail("/mc_version_range", "bundle.version_range", f"{range_text!r} is not a version range: {reason}", "use e.g. \"[1.21.1,)\" or \">=1.21.1 <1.22\"")
+        requires = self._array(root, "requires", "", required=False)
+        for index, entry in enumerate(requires or []):
+            self._capability_requirement(entry, f"/requires/{index}")
+        features = self._array(root, "optional_features", "", required=False)
+        for index, entry in enumerate(features or []):
+            self._optional_feature(entry, f"/optional_features/{index}")
+        epoch = root.get("worldgen_epoch")
+        if epoch is not None and (not isinstance(epoch, str) or not WORLDGEN_EPOCH.fullmatch(epoch)):
+            self._fail("/worldgen_epoch", "bundle.worldgen_epoch", f"{epoch!r} is not a valid worldgen epoch", "use null or 1..=128 bytes of [A-Za-z0-9_.:-]")
         portals = self._array(root, "portals", "")
         for index, entry in enumerate(portals or []):
             self._portal(entry, f"/portals/{index}")
@@ -763,6 +788,54 @@ class BundleValidator:
         return None
 
     # -- sections -----------------------------------------------------------
+    def _capability_requirement(self, entry, pointer):
+        """Mirror `parse_capability_requirement`: bare name string or object."""
+        if isinstance(entry, str):
+            reason = capability_name_error(entry)
+            if reason:
+                self._fail(pointer, "bundle.capability", f"capability {entry!r} {reason}", "use a lowercase snake-case name without a '_v<digits>' suffix")
+            return
+        obj = self._expect_object(entry, pointer)
+        if obj is None:
+            return
+        self._check_keys(obj, ("name", "min_rev", "optional"), pointer)
+        name = self._string(obj, "name", pointer)
+        if name is not None:
+            reason = capability_name_error(name)
+            if reason:
+                self._fail(f"{pointer}/name", "bundle.capability", f"capability {name!r} {reason}", "use a lowercase snake-case name without a '_v<digits>' suffix")
+        if "min_rev" in obj and obj["min_rev"] is not None:
+            self._integer(obj, "min_rev", pointer, 0, 0xFFFFFFFF, required=False)
+        self._boolean(obj, "optional", pointer)
+
+    def _optional_feature(self, entry, pointer):
+        """Mirror `parse_optional_feature` in unified_bundle.rs."""
+        obj = self._expect_object(entry, pointer)
+        if obj is None:
+            return
+        self._check_keys(
+            obj,
+            ("id", "kind", "requires", "references", "isolated", "affects_worldgen", "affects_core_state", "cross_mod", "cosmetic"),
+            pointer,
+        )
+        feature_id = self._string(obj, "id", pointer)
+        if feature_id is not None and not FEATURE_ID.fullmatch(feature_id):
+            self._fail(f"{pointer}/id", "bundle.id", f"feature id {feature_id!r} is invalid", "use 1..=256 bytes of [A-Za-z0-9_./:-]")
+        kind = self._string(obj, "kind", pointer)
+        if kind is not None:
+            reason = capability_name_error(kind)
+            if reason:
+                self._fail(f"{pointer}/kind", "bundle.capability", f"feature kind {kind!r} {reason}", "use a bounded lowercase snake-case family")
+        requires = self._array(obj, "requires", pointer, required=False, cap=MAX_INNER_ENTRIES)
+        for index, item in enumerate(requires or []):
+            self._capability_requirement(item, f"{pointer}/requires/{index}")
+        self._string_list(obj, "references", pointer, "rl", required=False)
+        self._boolean(obj, "isolated", pointer)
+        self._boolean(obj, "affects_worldgen", pointer, default=True)
+        self._boolean(obj, "affects_core_state", pointer, default=True)
+        self._boolean(obj, "cross_mod", pointer)
+        self._boolean(obj, "cosmetic", pointer)
+
     def _portal(self, entry, pointer):
         obj = self._expect_object(entry, pointer)
         if obj is None:

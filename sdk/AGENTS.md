@@ -77,8 +77,10 @@ file = "megu-mod-bundle.json"  # required, exact
 `megu-mod.toml` is read by `tools/megu_mod_dev.py`; the server itself consumes
 `megu-mod-bundle.json`. The package range may be omitted for a pure native mod;
 the bundle still requires `mc_version_range` and uses `"*"` for an unconstrained
-native package. Capability declarations live only in the package manifest and
-do not add keys to the strict runtime bundle.
+native package. Capability declarations appear in both documents, with
+different shapes: the manifest lists bare capability names, while the strict
+runtime bundle accepts name strings or `{name, min_rev, optional}` objects in
+`requires` and feature objects in `optional_features`.
 
 ## 4. `megu-mod-bundle.json` — exact contract
 
@@ -89,6 +91,9 @@ Top-level keys (nothing else is accepted):
 | `schema` | yes | exactly `"megu-mod-bundle/1"` |
 | `mod_id` | yes | resource location (`ruby_starter` or `ruby_starter:core`) |
 | `mc_version_range` | yes | Maven `[1.21.1,)` or SemVer `>=1.21.1 <1.22` |
+| `requires` | yes (may be `[]`) | array of capability names or `{name, min_rev?, optional?}`, max 1024 |
+| `optional_features` | yes (may be `[]`) | array of `{id, kind, ...}` feature objects, max 1024 |
+| `worldgen_epoch` | yes (null for unpinned) | string 1..=128 `[A-Za-z0-9_.:-]` or null |
 | `portals` | yes (may be `[]`) | array, max 1024 |
 | `progression_barriers` | yes (may be `[]`) | array, max 1024 |
 | `biome_regions` | yes (may be `[]`) | array, max 1024 |

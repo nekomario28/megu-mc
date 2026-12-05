@@ -2,13 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://megu.megumin.tech/schemas/megu-mod-bundle-v1.schema.json",
   "title": "megu-mod-bundle/1",
-  "description": "Fail-closed declarative mod bundle consumed by mod-adapter-core/src/unified_bundle.rs (`DeclarativeModBundle::from_json`). Every key here is accepted; every other key is rejected. The document describes a JVM-free mod: portals, progression barriers, biome regions, creature specs, custom payload channels, and optionally spells, custom statuses, and multiblock rituals. Ids are Minecraft resource locations (`namespace:path`, unqualified names default to `minecraft:`), section counts are capped at 1024 entries, and version ranges accept Maven (`[1.21.1,)`) or SemVer (`>=1.21.1 <1.22`) syntax. Duplicate spell/status/ritual ids and duplicate ritual pattern offsets are rejected by the runtime and by `tools/megu_mod_dev.py validate`.",
+  "description": "Fail-closed declarative mod bundle consumed by mod-adapter-core/src/unified_bundle.rs (`DeclarativeModBundle::from_json`). Every key here is accepted; every other key is rejected. The document describes a JVM-free mod: structural capability requirements, optional feature boundaries, an optional world-generation epoch pin, portals, progression barriers, biome regions, creature specs, custom payload channels, and optionally spells, custom statuses, and multiblock rituals. Ids are Minecraft resource locations (`namespace:path`, unqualified names default to `minecraft:`), section counts are capped at 1024 entries, and version ranges accept Maven (`[1.21.1,)`) or SemVer (`>=1.21.1 <1.22`) syntax. Duplicate spell/status/ritual ids and duplicate ritual pattern offsets are rejected by the runtime and by `tools/megu_mod_dev.py validate`.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
     "mod_id",
     "mc_version_range",
+    "requires",
+    "optional_features",
+    "worldgen_epoch",
     "portals",
     "progression_barriers",
     "biome_regions",
@@ -27,6 +30,31 @@
     "mc_version_range": {
       "description": "Minecraft compatibility range checked per install target. Maven interval syntax opens with `[` or `(` (e.g. `[1.21,1.21.5]`, `[1.21.1,)`); otherwise Fabric SemVer syntax is parsed (`>=1.21.1`, `~1.21.1`, `1.21.x`, `>=1.21.1 <1.22 || 26.3`). Empty or malformed ranges are rejected.",
       "$ref": "#/$defs/versionRange"
+    },
+    "requires": {
+      "description": "Versionless structural capability requirements (`BundleCapabilityRequirement`). Required (may be empty).",
+      "type": "array",
+      "maxItems": 1024,
+      "items": { "$ref": "#/$defs/capabilityRequirement" }
+    },
+    "optional_features": {
+      "description": "Explicitly declared optional feature boundaries (`BundleOptionalFeature`) the structural loader may skip when the asserted isolation holds. Required (may be empty).",
+      "type": "array",
+      "maxItems": 1024,
+      "items": { "$ref": "#/$defs/optionalFeature" }
+    },
+    "worldgen_epoch": {
+      "description": "Pinned world-generation epoch this bundle requires. Required; use null for an unpinned bundle. When a string it must be 1..=128 bytes of `[A-Za-z0-9_.:-]`.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$",
+          "examples": ["epoch_2026a", "ww2:epoch-3"]
+        },
+        { "type": "null" }
+      ]
     },
     "portals": {
       "description": "Portal rules folded into `dimension_mod::PortalRegistry`. Required (may be empty).",
@@ -134,6 +162,96 @@
       "type": "array",
       "maxItems": 512,
       "items": { "$ref": "#/$defs/resourceLocation" }
+    },
+    "capabilityName": {
+      "description": "Versionless structural capability name: 1..=64 bytes, starts with a lowercase ASCII letter, then only lowercase letters, digits, and underscores. A trailing `_v<digits>` revision suffix is rejected; contract revisions are managed by the engine.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "not": { "pattern": "_v[0-9]+$" },
+      "examples": ["block_registry", "recipe", "fluid_bus"]
+    },
+    "capabilityRequirement": {
+      "description": "One capability requirement. Either a bare capability name string (shorthand for `{\"name\": ...}`) or an object pinning `min_rev` and/or marking the requirement `optional`.",
+      "oneOf": [
+        { "$ref": "#/$defs/capabilityName" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": { "$ref": "#/$defs/capabilityName" },
+            "min_rev": {
+              "description": "Minimum capability contract revision. Omit or use null for unpinned.",
+              "anyOf": [
+                { "$ref": "#/$defs/u32" },
+                { "type": "null" }
+              ]
+            },
+            "optional": {
+              "description": "Soft requirement: the bundle still loads when the capability is absent. Default false.",
+              "type": "boolean",
+              "default": false
+            }
+          }
+        }
+      ]
+    },
+    "optionalFeature": {
+      "description": "One explicitly declared optional feature boundary (`BundleOptionalFeature`). The booleans are conservative author claims: the structural loader may skip the feature only when it is isolated, does not mutate world generation, and does not affect core gameplay/save state. Unknown safety facts default conservatively — `affects_worldgen` and `affects_core_state` default to true, everything else to false.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": {
+          "description": "Stable machine-readable feature id: 1..=256 bytes of `[A-Za-z0-9_./:-]`. Not a resource location; uppercase is allowed.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9_./:-]+$",
+          "examples": ["create_integration", "RubyOreGen.v2"]
+        },
+        "kind": {
+          "description": "Feature family: `recipe`, `cross_mod_integration`, `client_cosmetic`, or a bounded custom snake-case family.",
+          "$ref": "#/$defs/capabilityName"
+        },
+        "requires": {
+          "description": "Capabilities used only by this feature. At most 512 entries.",
+          "type": "array",
+          "maxItems": 512,
+          "items": { "$ref": "#/$defs/capabilityRequirement" }
+        },
+        "references": {
+          "description": "Exact resource references used only by this feature.",
+          "$ref": "#/$defs/resourceLocationList"
+        },
+        "isolated": {
+          "description": "Author assertion that the feature has no dependency edge into core features. Default false.",
+          "type": "boolean",
+          "default": false
+        },
+        "affects_worldgen": {
+          "description": "Author assertion that the feature mutates world generation. Default true.",
+          "type": "boolean",
+          "default": true
+        },
+        "affects_core_state": {
+          "description": "Author assertion that the feature mutates core gameplay/save state. Default true.",
+          "type": "boolean",
+          "default": true
+        },
+        "cross_mod": {
+          "description": "Whether this is an optional integration with another mod. Default false.",
+          "type": "boolean",
+          "default": false
+        },
+        "cosmetic": {
+          "description": "Whether this is purely cosmetic/client-side. Default false.",
+          "type": "boolean",
+          "default": false
+        }
+      }
     },
     "portal": {
       "description": "One portal rule. `name` is a free-form rule identifier (built-in rules spell dimension id plus suffix, e.g. `ad_astra:moon:rocket_ascent`) and only has to be non-empty; the ids around it are validated resource locations.",
