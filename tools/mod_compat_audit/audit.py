@@ -131,6 +131,7 @@ def run_shimcheck(work, java_home, env, asm, jars):
     wrapper = shim_root / "tools/shimcheck.py"
     wrapper.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / "tools/shimcheck.py", wrapper)
+    shutil.copyfile(ROOT / "tools/java_toolchain.py", wrapper.parent / "java_toolchain.py")
     adapter = shim_root / "compat/neoforge-events"
     scanner = adapter / SCANNER
     scanner.parent.mkdir(parents=True)
