@@ -2626,14 +2626,21 @@ mod redstone_sim_test_support {
                             },
                         );
                     }
-                } else if drop_pulled {
-                    // Event 2 leaves the pushed block where it landed: the
-                    // cells stay put and the mid-flight marker is consumed,
-                    // so a short-pulsed sticky piston can never delete the
-                    // block it pushed.
-                    for &cell in &plan.to_move {
-                        self.moving_pistons.remove(&cell);
-                    }
+                } else if drop_pulled
+                    && matches!(
+                        self.redstone_block(pos),
+                        RsBlock::Piston { sticky: true, .. }
+                    )
+                {
+                    // Event 2's sticky arm `finalTick`s the two-out flight
+                    // entity in place (`triggerEvent`): the pushed block
+                    // stays where it landed. `plan` is empty on this arm —
+                    // `moveBlocks(false)` never ran — so the marker to consume
+                    // is the cell `checkIfExtend` read, not a plan member.
+                    // Deeper flight entities keep flying and land normally;
+                    // a non-sticky base never enters this arm, so its pushed
+                    // cells land on schedule like vanilla.
+                    self.moving_pistons.remove(&pos.steps(facing, 2));
                 }
             }
             // The base flips EXTENDED inside the apply (vanilla writes it
@@ -4522,21 +4529,21 @@ mod redstone_tests {
             let now = self.now;
             let mut landed = Vec::new();
             self.moving_pistons.retain(|pos, be| {
-                // `dsy` checks `progressO >= 1.0` before adding this tick's
-                // 0.5, so a cell created at t lands at t + 3, not t + 2.
-                if be.progress >= 1.0 {
-                    landed.push((*pos, *be));
-                    return false;
-                }
                 if be.last_ticked < now {
                     let before = be.progress;
                     let elapsed = now - be.last_ticked;
                     be.progress = (be.progress + 0.5 * elapsed as f32).min(1.0);
-                    if elapsed > 0 {
-                        be.progress_o =
-                            (before + 0.5 * (elapsed - 1) as f32).min(1.0);
-                    }
+                    be.progress_o = (before + 0.5 * (elapsed - 1) as f32).min(1.0);
                     be.last_ticked = now;
+                }
+                // `dsy.tick` lands when `progressO` — the progress held at the
+                // start of this tick — is already 1.0, so a cell created at t
+                // lands at t + 3, not t + 2. Checking after the catch-up keeps
+                // a compressed `advance` honest: an entity whose landing tick
+                // fell inside the elapsed window lands now, not one call late.
+                if be.progress_o >= 1.0 {
+                    landed.push((*pos, *be));
+                    return false;
                 }
                 true
             });
@@ -4667,14 +4674,15 @@ mod redstone_tests {
                 let elapsed = now - last_ticked;
                 let before = progress;
                 progress = (progress + 0.5 * elapsed as f32).min(1.0);
-                if elapsed > 0 {
-                    progress_o = (before + 0.5 * (elapsed - 1) as f32).min(1.0);
-                }
+                progress_o = (before + 0.5 * (elapsed - 1) as f32).min(1.0);
                 last_ticked = now;
             }
-            // A matured record still exists until `tick_moving_pistons` lands
-            // it — vanilla's BE.tick removes it, so `checkIfExtend` can still
-            // see it on the landing tick.
+            // `dsy` is gone once `progressO` reaches 1.0 — it lands on that
+            // tick — so a matured record projects as absent even before
+            // `tick_moving_pistons` physically removes it.
+            if progress_o >= 1.0 {
+                return None;
+            }
             Some(RsMovingPiston {
                 progress: progress_o,
                 last_ticked,
@@ -6858,6 +6866,9 @@ mod redstone_tests {
                 == Some("true");
             assert_eq!(extended, count == 12, "{count} blocks: vanilla cap is 12");
             if count == 12 {
+                // The twelve pushed cells are `moving_piston` flights until
+                // their entities land — cell 13 only reads `stone` after.
+                world.advance(4, &mut torches);
                 assert_eq!(world.state_at(RsPos(13, 0, 0)), stone);
             } else {
                 assert_eq!(world.state_at(RsPos(1, 0, 0)), stone);
@@ -6871,8 +6882,9 @@ mod redstone_tests {
     fn memory_sticky_piston_pulls_back_and_slime_ignores_honey() {
         let _guard = crate::world_guard();
         let reg = breg().unwrap();
-        // Sticky pull: power, let the flight finish (2 game ticks), unpower —
-        // the pushed stone comes back onto the head cell.
+        // Sticky pull: power, let the flight finish (`dsy` lands on the third
+        // tick after creation), unpower — the pushed stone comes back onto
+        // the head cell.
         let mut world = MemoryWorld::new(reg);
         let mut torches = BTreeMap::new();
         let piston = RsPos(0, 0, 0);
@@ -6892,12 +6904,11 @@ mod redstone_tests {
         world.states.insert(head, stone);
         world.apply_redstone_change(power, registered(reg, "redstone_block", &[]), None);
         world.drain_updates(&mut torches);
-        world.advance(1, &mut torches);
+        world.advance(3, &mut torches);
         assert_eq!(world.state_at(dst), stone, "push must land the stone");
-        world.advance(2, &mut torches);
         world.apply_redstone_change(power, air, None);
         world.drain_updates(&mut torches);
-        world.advance(3, &mut torches);
+        world.advance(6, &mut torches);
         assert_eq!(world.state_at(head), stone, "sticky piston must pull back");
         assert_eq!(world.state_at(dst), air);
 
@@ -6924,7 +6935,7 @@ mod redstone_tests {
         world.states.insert(beside_dst, honey);
         world.apply_redstone_change(power, registered(reg, "redstone_block", &[]), None);
         world.drain_updates(&mut torches);
-        world.advance(1, &mut torches);
+        world.advance(3, &mut torches);
         assert_eq!(world.state_at(dst), slime, "slime must move");
         assert_eq!(
             world.state_at(beside_dst),
@@ -6994,6 +7005,9 @@ mod redstone_tests {
             Some("true"),
             "quasi-connected power must extend the piston"
         );
+        // The pushed stone is a `moving_piston` flight until its entity
+        // lands on the third tick after creation.
+        world.advance(4, &mut torches);
         assert_eq!(world.state_at(head.relative(RsDir::East)), registered(reg, "stone", &[]));
 
         // The same pass reads the phantom cell's UP neighbour, two cells above
@@ -7047,6 +7061,12 @@ mod redstone_tests {
             ),
         );
         world.states.insert(head, stone);
+        // Pushed cells get `moving_piston` with `FACING` only (`TYPE` stays
+        // `normal`); the head cell and the retracting base carry the sticky
+        // type — `moveBlocks`/`triggerEvent` set `TYPE` from the piston only
+        // on those two writes.
+        let pushed_state =
+            moving_piston_state(reg, RsDir::East, false).expect("moving_piston state");
         let moving_state =
             moving_piston_state(reg, RsDir::East, true).expect("moving_piston state");
         world.apply_redstone_change(power, registered(reg, "redstone_block", &[]), None);
@@ -7054,7 +7074,7 @@ mod redstone_tests {
         world.advance(1, &mut torches);
         assert_eq!(
             world.state_at(dst),
-            moving_state,
+            pushed_state,
             "extension leaves moving_piston + entity at the destination"
         );
         // Unpower one game tick into the flight: the moving_piston entity is
@@ -7106,8 +7126,11 @@ mod redstone_tests {
             "piston_head",
             &[("facing", "east"), ("short", "false"), ("type", "sticky")],
         );
+        // `moveBlocks` writes pushed cells' `moving_piston` with `FACING`
+        // only — `TYPE` stays `normal` even for a sticky piston (only the
+        // head cell and the retracting base carry the sticky type).
         let moving_state =
-            moving_piston_state(reg, RsDir::East, true).expect("moving_piston state");
+            moving_piston_state(reg, RsDir::East, false).expect("moving_piston state");
         world.states.insert(
             piston,
             registered(
@@ -7167,11 +7190,6 @@ mod redstone_tests {
         let piston = RsPos(0, 0, 0);
         let torch = piston.relative(RsDir::East);
         let power = piston.relative(RsDir::South);
-        let torch_state = registered(
-            reg,
-            "redstone_torch",
-            &[("lit", "true"), ("facing", "east")],
-        );
         world.states.insert(
             piston,
             registered(reg, "piston", &[("facing", "east"), ("extended", "false")]),
@@ -7183,15 +7201,28 @@ mod redstone_tests {
         world.apply_redstone_change(power, registered(reg, "redstone_block", &[]), None);
         world.drain_updates(&mut torches);
         world.advance(1, &mut torches);
+        // `moveBlocks` clears the DESTROY cell then writes the head flight
+        // over it unconditionally — the cell reads `moving_piston`, not air,
+        // until the head entity lands as `piston_head`.
         assert_eq!(
             world.state_at(torch),
-            registered(reg, "air", &[]),
-            "a DESTROY-reaction cell is removed, not moved"
+            moving_piston_state(reg, RsDir::East, false).expect("moving_piston state"),
+            "the head flight entity occupies the destroyed cell"
         );
         assert_eq!(
             world.piston_destroyed.as_slice(),
             &[(torch, torch_state)],
             "the DESTROY arm must surface the destroyed state to the drop pipeline"
+        );
+        world.advance(4, &mut torches);
+        assert_eq!(
+            world.state_at(torch),
+            registered(
+                reg,
+                "piston_head",
+                &[("facing", "east"), ("short", "false"), ("type", "normal")]
+            ),
+            "the head entity lands as piston_head"
         );
     }
 }
@@ -8307,10 +8338,11 @@ mod p6c_redstone_parity_tests {
         grid.set_block(RsPos(0, 0, 1), RsBlock::RedstoneBlock);
         grid.advance(0);
         assert_eq!(grid.redstone_block(RsPos(2, 0, 0)), RsBlock::Solid);
-        // The pushed block is a `moving_piston` for two game ticks — a
-        // retraction before it finishes would drop the block instead of
-        // pulling it, so the pull path needs the extension to complete.
-        grid.advance(2);
+        // The pushed block is a `moving_piston` flight until `dsy` lands it
+        // on the third tick after creation — a retraction while it is still
+        // in flight would fire event 2 (drop) instead of pulling, so the
+        // pull path needs the extension to fully land first.
+        grid.advance(3);
         grid.set_block(RsPos(0, 0, 1), RsBlock::Air);
         grid.advance(0);
         // The retract resolver pulls the block from face+2 back onto the head
