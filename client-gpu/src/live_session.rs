@@ -85,7 +85,7 @@ use megu_client_mesh::{
     Quad, SectionCoord, DIRECTION_BUCKETS, EDGE, SECTION_CELLS,
 };
 use megu_kernel::player_physics::{
-    step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
+    relative_input, step_player_physics, PlayerInputState, PlayerPhysicsState, SurfaceKind,
 };
 use megu_kernel::qol_gameplay::{
     evaluate_looking_at_hud, HarvestTool, LookingAtBlock, LookingAtEntity, LookingAtHudInfo,
@@ -10877,9 +10877,9 @@ impl LiveSession {
         {
             return false;
         }
-        let yaw_rad = f64::from(yaw_deg).to_radians();
-        let probe_x = (feet[0] - yaw_rad.sin() * 0.55).floor() as i32;
-        let probe_z = (feet[2] + yaw_rad.cos() * 0.55).floor() as i32;
+        let probe = relative_input(0.0, 1.0, 0.55, yaw_deg);
+        let probe_x = (feet[0] + probe[0]).floor() as i32;
+        let probe_z = (feet[2] + probe[2]).floor() as i32;
         let cur_x = feet[0].floor() as i32;
         let cur_z = feet[2].floor() as i32;
         if probe_x == cur_x && probe_z == cur_z {
@@ -20743,6 +20743,18 @@ mod tests {
         assert!(
             !live.try_auto_jump(feet, 0.0, 1.0, false, false),
             "2-block wall must not trigger auto_jump"
+        );
+
+        // Rotated yaw (90 deg faces -X in vanilla) probes via `relative_input`.
+        live.world.apply_block_update([1, 64, 2], 1).unwrap();
+        let west_feet = [2.3, 64.0, 2.5];
+        assert!(
+            live.try_auto_jump(west_feet, 90.0, 1.0, false, false),
+            "yaw=90 (-X) must detect 1-block obstacle at x=1"
+        );
+        assert!(
+            !live.try_auto_jump(west_feet, -90.0, 1.0, false, false),
+            "yaw=-90 (+X) must not trigger on obstacle behind the player"
         );
     }
 

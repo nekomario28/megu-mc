@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Decoder and lifecycle store for the live Create kinetic sync channel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::protocol::WireReader;
+
+/// Canonical path suffixes for kinetic sync/update custom payload channels,
+/// matching any mod namespace that speaks the `KNT1` wire contract.
+pub const KINETIC_SYNC_CHANNEL_PATH: &str = "kinetic_sync_v1";
+pub const KINETIC_UPDATE_CHANNEL_PATH: &str = "kinetic_update_v1";
+
+/// Namespace-generic predicate: `true` when `channel` is `<namespace>:kinetic_sync_v1`
+/// or `<namespace>:kinetic_update_v1` with a valid non-empty namespace.
+pub fn is_kinetic_channel_id(channel: &str) -> bool {
+    let Some((namespace, path)) = channel.split_once(':') else {
+        return false;
+    };
+    !namespace.is_empty()
+        && matches!(path, KINETIC_SYNC_CHANNEL_PATH | KINETIC_UPDATE_CHANNEL_PATH)
+}
 
 /// Custom-payload channel the Create adapter streams kinetic snapshots on.
 ///
@@ -265,9 +280,25 @@ pub struct KineticSyncStore {
     live: BTreeMap<StoreKey, KineticSyncRecord>,
     pending_updates: Vec<KineticSyncRecord>,
     pending_removals: Vec<DimensionedPos>,
+    registered_channels: BTreeSet<String>,
 }
 
 impl KineticSyncStore {
+    /// Register a custom payload channel announced during mod handshake so
+    /// arbitrary namespaces can drive this store without hardcoded mod IDs.
+    pub fn register_channel(&mut self, channel: impl Into<String>) -> bool {
+        let channel = channel.into();
+        if !channel.contains(':') {
+            return false;
+        }
+        self.registered_channels.insert(channel)
+    }
+
+    /// `true` when `channel` was explicitly registered or matches the
+    /// namespace-generic kinetic channel path contract.
+    pub fn accepts_channel(&self, channel: &str) -> bool {
+        self.registered_channels.contains(channel) || is_kinetic_channel_id(channel)
+    }
     pub fn apply_batch(&mut self, records: Vec<KineticSyncRecord>) {
         for record in records {
             let key = store_key(record.dim, record.position());
@@ -485,5 +516,20 @@ mod tests {
         store.evict_chunk(0, -1);
         assert!(store.at(12, 64, -7).is_none());
         assert!(store.at(33, 64, 17).is_some());
+    }
+
+    #[test]
+    fn channel_dispatch_supports_arbitrary_namespaces_and_handshake_registration() {
+        let mut store = KineticSyncStore::default();
+        assert!(store.accepts_channel(CHANNEL_CREATE_KINETIC_SYNC));
+        assert!(store.accepts_channel(CHANNEL_CREATE_KINETIC_UPDATE));
+        assert!(store.accepts_channel("zzzmod:kinetic_sync_v1"));
+        assert!(store.accepts_channel("zzzmod:kinetic_update_v1"));
+        assert!(!store.accepts_channel("zzzmod:unrelated"));
+        assert!(!store.accepts_channel(":kinetic_sync_v1"));
+
+        assert!(!store.register_channel("no_namespace"));
+        assert!(store.register_channel("zzzmod:custom_rotary"));
+        assert!(store.accepts_channel("zzzmod:custom_rotary"));
     }
 }

@@ -6286,6 +6286,21 @@ fn anvil_merge_authored_block_entities(authored: &[AnvilNbt], records: &mut Vec<
     }
 }
 
+/// Deterministic `(dz, dx)` chunk enumeration for an `n x n` export window
+/// `[ox..ox+n) x [oz..oz+n)`. Kept independent of `.mca` region boundaries
+/// (`div_euclid(32)`) so generation order never shifts when a window straddles
+/// `cx = -1 | 0` or `cz = -1 | 0`.
+fn anvil_window_chunks(ox: i32, oz: i32, n: i32) -> Vec<(i32, i32)> {
+    let cap = usize::try_from(n).map_or(0, |s| s.saturating_mul(s));
+    let mut chunks = Vec::with_capacity(cap);
+    for dz in 0..n {
+        for dx in 0..n {
+            chunks.push((ox + dx, oz + dz));
+        }
+    }
+    chunks
+}
+
 /// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
 /// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
 /// merging into any existing region files at `out_dir` so multi-window captures
@@ -6324,29 +6339,30 @@ fn export_anvil_world_window(
     let region_dir = out_dir.join(rel);
     std::fs::create_dir_all(&region_dir)
         .map_err(|e| format!("cannot create {}: {e}", region_dir.display()))?;
-    let mut by_region: std::collections::BTreeMap<(i32, i32), Vec<(i32, i32)>> =
-        std::collections::BTreeMap::new();
-    for dz in 0..n {
-        for dx in 0..n {
-            let (cx, cz) = (ox + dx, oz + dz);
-            by_region
-                .entry((cx.div_euclid(32), cz.div_euclid(32)))
-                .or_default()
-                .push((cx, cz));
-        }
-    }
+    let window_chunks = anvil_window_chunks(ox, oz, n);
     let timestamp = anvil_region_timestamp();
     let empty_overlay: HashMap<u32, u32> = HashMap::new();
     let _transaction = anvil_save_transaction_lock();
+    // Populate the whole request box under vanilla's population discipline before
+    // extracting sections, then iterate in deterministic `(dz, dx)` order rather
+    // than grouping by `.mca` region first (which split windows straddling
+    // region boundaries such as `cx = -1 | 0` and shifted cross-chunk tree order).
+    worldgen::with_gen_dim(dim, |g| {
+        g.populate_request_box(
+            ox,
+            oz,
+            ox + n - 1,
+            oz + n - 1,
+            crate::feature::populate,
+        );
+    });
     // Every window chunk's sections, generated first and serialized below: the drain
     // between the two passes reads and rewrites exactly the sections that get
     // written, so a chunk is never exported from a state its ticks did not see.
     let mut generated: std::collections::BTreeMap<(i32, i32), Vec<AnvilSection>> =
         std::collections::BTreeMap::new();
-    for chunks in by_region.values() {
-        for &(cx, cz) in chunks {
-            generated.insert((cx, cz), anvil_export_sections(dim, cx, cz, &empty_overlay));
-        }
+    for &(cx, cz) in &window_chunks {
+        generated.insert((cx, cz), anvil_export_sections(dim, cx, cz, &empty_overlay));
     }
     let drain = anvil_window_drain(dim, (ox, oz, n), &mut generated);
     if drain.leaf.ticks > 0
@@ -6372,6 +6388,14 @@ fn export_anvil_world_window(
             drain.authored.values().map(Vec::len).sum::<usize>(),
             drain.payloads_outside
         );
+    }
+    let mut by_region: std::collections::BTreeMap<(i32, i32), Vec<(i32, i32)>> =
+        std::collections::BTreeMap::new();
+    for (cx, cz) in window_chunks {
+        by_region
+            .entry((cx.div_euclid(32), cz.div_euclid(32)))
+            .or_default()
+            .push((cx, cz));
     }
     for ((rx, rz), chunks) in by_region {
         let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
@@ -14865,5 +14889,33 @@ mod anvil_window_drain_tests {
             "the tooltip component survives with its empty payload"
         );
         assert_eq!(anvil_block_entity_pos(&record), Some(pos));
+    }
+
+    #[test]
+    fn anvil_window_chunks_preserves_dz_dx_order_across_region_boundaries() {
+        // Window straddling both cx = -1 | 0 and cz = -1 | 0 region boundaries
+        // (4 distinct `.mca` regions) must stay in strict row-major (dz, dx) order.
+        let order = anvil_window_chunks(-1, -1, 3);
+        assert_eq!(
+            order,
+            vec![
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (0, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ]
+        );
+        // Relative ordering must be invariant to region boundaries: shifting
+        // the window by +32 in X (single region) produces the exact same
+        // relative (dx, dz) sequence.
+        let shifted = anvil_window_chunks(31, -1, 3);
+        let rel_boundary: Vec<(i32, i32)> = order.iter().map(|&(x, z)| (x + 1, z + 1)).collect();
+        let rel_single: Vec<(i32, i32)> = shifted.iter().map(|&(x, z)| (x - 31, z + 1)).collect();
+        assert_eq!(rel_boundary, rel_single);
     }
 }

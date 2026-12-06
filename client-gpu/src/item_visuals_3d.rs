@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use megu_client::visual_facts::{ItemColorProvider, ItemColorProviderKind};
+use megu_client_mesh::glint::{
+    glint_composite, glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default,
+    glint_uv, GlintVariant, DEFAULT_GLINT_SPEED, DEFAULT_GLINT_STRENGTH, GLINT_DISCARD_ALPHA,
+};
 
 use crate::held_item_model::{ItemDisplayPose, ItemDisplayTransform, MODEL_UNITS_PER_BLOCK};
 use crate::vanilla_i18n_data::VanillaTextsAndFonts;
@@ -690,6 +694,219 @@ pub fn composite_tinted_overlay_rgba(
         }
     }
     out
+}
+
+/// Parameters controlling the vanilla 2D item-icon enchantment-glint (foil)
+/// pass (`RenderType.glint()` / `GLINT_TEXTURING(8.0f)`).
+///
+/// The caller supplies `elapsed_millis` from its monotonic frame clock (vanilla
+/// `Util.getMillis()`); this module never reads wall-clock time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemFoilParams {
+    /// Monotonic milliseconds (`Util.getMillis()`).
+    pub elapsed_millis: u64,
+    /// `Options.glintSpeed` (vanilla default `0.5`).
+    pub glint_speed: f32,
+    /// `Options.glintStrength` (vanilla default `0.75`).
+    pub glint_strength: f32,
+}
+
+impl Default for ItemFoilParams {
+    fn default() -> Self {
+        Self {
+            elapsed_millis: 0,
+            glint_speed: DEFAULT_GLINT_SPEED,
+            glint_strength: DEFAULT_GLINT_STRENGTH,
+        }
+    }
+}
+
+impl ItemFoilParams {
+    /// Default vanilla speed and strength at `elapsed_millis`.
+    pub const fn new(elapsed_millis: u64) -> Self {
+        Self {
+            elapsed_millis,
+            glint_speed: DEFAULT_GLINT_SPEED,
+            glint_strength: DEFAULT_GLINT_STRENGTH,
+        }
+    }
+
+    /// Explicit `Options.glintSpeed` and `Options.glintStrength` at
+    /// `elapsed_millis`.
+    pub const fn with_options(elapsed_millis: u64, glint_speed: f32, glint_strength: f32) -> Self {
+        Self {
+            elapsed_millis,
+            glint_speed,
+            glint_strength,
+        }
+    }
+}
+
+/// Bilinear repeating lookup of a raw gamma glint sheet (`TextureStateShard`
+/// with `blur = true`, `mipmap = false`, `GL_REPEAT`).
+fn sample_glint_bilinear(glint: &SpriteRgba<'_>, u: f32, v: f32) -> [f32; 4] {
+    let w = glint.width as usize;
+    let h = glint.height as usize;
+    let fu = u.rem_euclid(1.0) * w as f32 - 0.5;
+    let fv = v.rem_euclid(1.0) * h as f32 - 0.5;
+    let x0 = fu.floor() as isize;
+    let y0 = fv.floor() as isize;
+    let tx = fu - x0 as f32;
+    let ty = fv - y0 as f32;
+    let ix0 = x0.rem_euclid(w as isize) as usize;
+    let iy0 = y0.rem_euclid(h as isize) as usize;
+    let ix1 = (ix0 + 1) % w;
+    let iy1 = (iy0 + 1) % h;
+
+    let read = |x: usize, y: usize| -> [f32; 4] {
+        let base = (y * w + x) * 4;
+        let Some(px) = glint.rgba.get(base..base + 4) else {
+            return [0.0; 4];
+        };
+        [
+            f32::from(px[0]) / 255.0,
+            f32::from(px[1]) / 255.0,
+            f32::from(px[2]) / 255.0,
+            f32::from(px[3]) / 255.0,
+        ]
+    };
+
+    let c00 = read(ix0, iy0);
+    let c10 = read(ix1, iy0);
+    let c01 = read(ix0, iy1);
+    let c11 = read(ix1, iy1);
+    let mut out = [0.0f32; 4];
+    for ch in 0..4 {
+        let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+        let bottom = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+        out[ch] = top * (1.0 - ty) + bottom * ty;
+    }
+    out
+}
+
+/// Apply vanilla's 2D item enchantment-glint (foil) pass over a decoded RGBA8
+/// item icon in CPU memory.
+///
+/// The UV matrix (`GLINT_TEXTURING(8.0f)`, 10° roll, `(-f, f1)` scroll) and
+/// display-space blend (`clamp(base + (texel * fade)^2, 0, 1)`, alpha untouched)
+/// come directly from [`megu_client_mesh::glint`]. Transparent icon texels
+/// (`alpha == 0`) remain untouched so the foil stays masked to the item
+/// silhouette, and glint texels with `alpha < GLINT_DISCARD_ALPHA` are discarded
+/// per `rendertype_glint.fsh`.
+///
+/// Invalid icon views return an empty vector; an invalid glint sheet or zero
+/// strength returns a verbatim copy of `icon`.
+pub fn apply_item_foil_rgba(
+    icon: &SpriteRgba<'_>,
+    glint: &SpriteRgba<'_>,
+    params: ItemFoilParams,
+) -> Vec<u8> {
+    if !icon.is_valid() {
+        return Vec::new();
+    }
+    let fade = glint_fade(glint_strength_or_default(params.glint_strength), 1.0);
+    if !glint.is_valid() || fade <= 0.0 {
+        return icon.rgba.to_vec();
+    }
+    let scroll = glint_scroll(
+        params.elapsed_millis,
+        glint_speed_or_default(params.glint_speed),
+    );
+    let scale = GlintVariant::Item.scale();
+    let width = icon.width as f32;
+    let height = icon.height as f32;
+    let mut out = icon.rgba.to_vec();
+
+    for y in 0..icon.height {
+        let v = (y as f32 + 0.5) / height;
+        for x in 0..icon.width {
+            let index = (y as usize * icon.width as usize + x as usize) * 4;
+            if out[index + 3] == 0 {
+                continue;
+            }
+            let u = (x as f32 + 0.5) / width;
+            let [gu, gv] = glint_uv([u, v], scroll, scale);
+            let texel = sample_glint_bilinear(glint, gu, gv);
+            if texel[3] < GLINT_DISCARD_ALPHA {
+                continue;
+            }
+            let base_srgb = [
+                f32::from(out[index]) / 255.0,
+                f32::from(out[index + 1]) / 255.0,
+                f32::from(out[index + 2]) / 255.0,
+            ];
+            let lifted = glint_composite(base_srgb, [texel[0], texel[1], texel[2]], fade);
+            for ch in 0..3 {
+                out[index + ch] = (lifted[ch] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Composite a stack of 2D `item/generated` sprite layers (`(sprite, tint)`)
+/// into a square `out_size × out_size` RGBA8 icon and optionally run the
+/// vanilla enchantment-glint (foil) pass over the result.
+///
+/// Layers are sampled nearest-neighbor in order (`layer0`, `layer1`, ...) with
+/// Porter-Duff source-over compositing and per-layer `ItemColors` tinting.
+/// Invalid sizes (`0` or `> MAX_ISOMETRIC_ICON_SIZE`) or a layer list with no
+/// valid sprites yield an empty vector.
+pub fn render_2d_item_icon_rgba(
+    layers: &[(&SpriteRgba<'_>, Option<[u8; 3]>)],
+    out_size: u32,
+    foil: Option<(&SpriteRgba<'_>, ItemFoilParams)>,
+) -> Vec<u8> {
+    if out_size == 0 || out_size > MAX_ISOMETRIC_ICON_SIZE || layers.is_empty() {
+        return Vec::new();
+    }
+    let Some(out_len) = rgba_len(out_size, out_size) else {
+        return Vec::new();
+    };
+    if !layers.iter().any(|(sprite, _)| sprite.is_valid()) {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; out_len];
+    let size = out_size as f32;
+
+    for (sprite, tint) in layers {
+        if !sprite.is_valid() {
+            continue;
+        }
+        let tint = tint.unwrap_or([255; 3]);
+        for y in 0..out_size {
+            let v = (y as f32 + 0.5) / size;
+            for x in 0..out_size {
+                let u = (x as f32 + 0.5) / size;
+                let sampled = sample_nearest(sprite, u, v);
+                if sampled[3] == 0 {
+                    continue;
+                }
+                let index = (y as usize * out_size as usize + x as usize) * 4;
+                let src_a = f32::from(sampled[3]) / 255.0;
+                let dst_a = f32::from(out[index + 3]) / 255.0;
+                let out_a = src_a + dst_a * (1.0 - src_a);
+                if out_a <= 0.0 {
+                    continue;
+                }
+                for ch in 0..3 {
+                    let src_c = f32::from(sampled[ch]) * f32::from(tint[ch]) / 255.0;
+                    let dst_c = f32::from(out[index + ch]);
+                    let blended = (src_c * src_a + dst_c * dst_a * (1.0 - src_a)) / out_a;
+                    out[index + ch] = blended.round().clamp(0.0, 255.0) as u8;
+                }
+                out[index + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    match foil {
+        Some((glint, params)) => {
+            let icon = SpriteRgba::new(out_size, out_size, &out);
+            apply_item_foil_rgba(&icon, glint, params)
+        }
+        None => out,
+    }
 }
 
 fn valid_window_icon(icon: &WindowIconRgba) -> bool {
@@ -2569,5 +2786,99 @@ mod item_color_tests {
         assert!(tinted[0] < untinted[0] && tinted[2] < tinted[0]);
         // A transparent overlay texel leaves the base alone.
         assert_eq!(&tinted[4..7], &[100, 100, 100]);
+    }
+}
+
+#[cfg(test)]
+mod item_foil_2d_tests {
+    use super::*;
+
+    #[test]
+    fn foil_lifts_opaque_pixels_by_vanilla_display_composite_and_masks_transparent() {
+        let icon_rgba = [
+            40u8, 60, 80, 255, // opaque pixel
+            40, 60, 80, 0, // transparent silhouette exterior
+        ];
+        let icon = SpriteRgba::new(2, 1, &icon_rgba);
+        let glint_rgba = [128u8, 64, 200, 255];
+        let glint = SpriteRgba::new(1, 1, &glint_rgba);
+        let params = ItemFoilParams::new(1_000);
+
+        let out = apply_item_foil_rgba(&icon, &glint, params);
+        let expected = glint_composite(
+            [40.0 / 255.0, 60.0 / 255.0, 80.0 / 255.0],
+            [128.0 / 255.0, 64.0 / 255.0, 200.0 / 255.0],
+            DEFAULT_GLINT_STRENGTH,
+        );
+        for ch in 0..3 {
+            let want = (expected[ch] * 255.0).round() as u8;
+            assert_eq!(out[ch], want, "channel {ch} must match vanilla display lift");
+        }
+        assert_eq!(out[3], 255, "alpha channel must remain untouched");
+        assert_eq!(
+            &out[4..8],
+            &[40, 60, 80, 0],
+            "transparent icon texels must not receive foil"
+        );
+    }
+
+    #[test]
+    fn foil_zero_strength_and_low_alpha_glint_leave_icon_unchanged() {
+        let icon_rgba = [90u8, 120, 150, 255];
+        let icon = SpriteRgba::new(1, 1, &icon_rgba);
+        let glint_rgba = [200u8, 100, 255, 255];
+        let glint = SpriteRgba::new(1, 1, &glint_rgba);
+
+        assert_eq!(
+            apply_item_foil_rgba(&icon, &glint, ItemFoilParams::with_options(500, 0.5, 0.0)),
+            icon_rgba
+        );
+
+        let low_alpha_glint = [200u8, 100, 255, 10]; // 10/255 < 0.1 discard threshold
+        let discard_glint = SpriteRgba::new(1, 1, &low_alpha_glint);
+        assert_eq!(
+            apply_item_foil_rgba(&icon, &discard_glint, ItemFoilParams::new(500)),
+            icon_rgba
+        );
+    }
+
+    #[test]
+    fn foil_scrolls_over_time_on_patterned_glint_sheet() {
+        let icon_rgba = [32u8, 32, 32, 255].repeat(4);
+        let icon = SpriteRgba::new(2, 2, &icon_rgba);
+        let glint_rgba = [
+            220u8, 80, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 220, 80, 255, 255,
+        ];
+        let glint = SpriteRgba::new(2, 2, &glint_rgba);
+
+        let t0 = apply_item_foil_rgba(&icon, &glint, ItemFoilParams::new(0));
+        let t1 = apply_item_foil_rgba(&icon, &glint, ItemFoilParams::new(3_500));
+        assert_ne!(t0, t1, "scrolling glint texture must advance with elapsed_millis");
+    }
+
+    #[test]
+    fn render_2d_item_icon_composites_tinted_layers_and_optional_foil() {
+        let base_rgba = [200u8, 200, 200, 255];
+        let overlay_rgba = [255u8, 255, 255, 128];
+        let base = SpriteRgba::new(1, 1, &base_rgba);
+        let overlay = SpriteRgba::new(1, 1, &overlay_rgba);
+        let glint_rgba = [180u8, 90, 255, 255];
+        let glint = SpriteRgba::new(1, 1, &glint_rgba);
+
+        let plain = render_2d_item_icon_rgba(
+            &[(&base, None), (&overlay, Some([100, 200, 50]))],
+            2,
+            None,
+        );
+        assert_eq!(plain.len(), 2 * 2 * 4);
+        let foiled = render_2d_item_icon_rgba(
+            &[(&base, None), (&overlay, Some([100, 200, 50]))],
+            2,
+            Some((&glint, ItemFoilParams::new(250))),
+        );
+        assert_eq!(foiled.len(), plain.len());
+        assert!(foiled[2] > plain[2], "purple glint must lift blue channel");
+        assert!(render_2d_item_icon_rgba(&[], 16, None).is_empty());
+        assert!(render_2d_item_icon_rgba(&[(&base, None)], 0, None).is_empty());
     }
 }

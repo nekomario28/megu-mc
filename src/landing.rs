@@ -2364,10 +2364,13 @@ mod tests {
         assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
 
         // BigDripleafBlock.entityInside tilts `none` -> `unstable`.
+        let feet_pos = (pos.0, pos.1 + 1, pos.2);
+        let orig_feet = block_at_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2);
         let dripleaf = reg.with_prop(reg.state_of("minecraft:big_dripleaf", None), "tilt", "none");
-        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, dripleaf);
+        set_block_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2, dripleaf);
         let _ = dispatch_entity_inside(&client, &step, dripleaf);
-        let after_leaf = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        let after_leaf = block_at_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2);
+        set_block_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2, orig_feet);
         assert_eq!(
             reg.get_prop(after_leaf, "tilt").as_deref(),
             Some("unstable"),

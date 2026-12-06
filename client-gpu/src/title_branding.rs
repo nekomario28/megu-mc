@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use megu_client_mesh::png_decode;
 use megu_core::zip_archive::LazyZipIndex;
+use megu_ui::state::Screen;
 
 use crate::live_session::SessionPaths;
 use crate::vanilla_bootstrap::{
@@ -1255,6 +1256,38 @@ pub fn title_brand_layout(screen_w: u32, screen_h: u32, gui_scale: u32) -> Title
     }
 }
 
+/// Whether `screen` renders the title panorama backdrop behind its chrome.
+/// Both [`Screen::Title`] and [`Screen::AboutMegu`] share the live panorama;
+/// in-game and modal gameplay screens do not.
+pub fn screen_shows_title_panorama(screen: Screen) -> bool {
+    matches!(screen, Screen::Title | Screen::AboutMegu)
+}
+
+/// Whether `screen` draws the `MINECRAFT / MEGU EDITION` wordmark and splash
+/// text. [`Screen::AboutMegu`] keeps the panorama backdrop but suppresses the
+/// title banner so the about/credits panel owns the header area.
+pub fn screen_shows_title_banner(screen: Screen) -> bool {
+    matches!(screen, Screen::Title)
+}
+
+/// Branding status summary for [`Screen::AboutMegu`] (`None` on every other
+/// screen), reporting whether the runtime banner assets loaded and how many
+/// splash entries are available.
+pub fn about_megu_branding_summary(assets: &TitleBrandingAssets, screen: Screen) -> Option<String> {
+    if screen != Screen::AboutMegu {
+        return None;
+    }
+    let banner_status = if assets.has_banner() {
+        "custom-banner"
+    } else {
+        "fallback-banner"
+    };
+    Some(format!(
+        "MEGU EDITION ({banner_status}, {} splashes)",
+        assets.splashes.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,5 +1324,23 @@ mod tests {
         let expected = 10.0 * at_zero.scale;
         assert!((rotated[0] - expected * 20f32.to_radians().cos()).abs() < 1.0e-4);
         assert!((rotated[1] + expected * 20f32.to_radians().sin()).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn about_megu_screen_keeps_panorama_and_suppresses_title_banner() {
+        assert!(screen_shows_title_panorama(Screen::Title));
+        assert!(screen_shows_title_panorama(Screen::AboutMegu));
+        assert!(!screen_shows_title_panorama(Screen::InGameHud));
+
+        assert!(screen_shows_title_banner(Screen::Title));
+        assert!(!screen_shows_title_banner(Screen::AboutMegu));
+        assert!(!screen_shows_title_banner(Screen::InGameHud));
+
+        let assets = TitleBrandingAssets::fallback();
+        assert!(about_megu_branding_summary(&assets, Screen::Title).is_none());
+        let summary = about_megu_branding_summary(&assets, Screen::AboutMegu)
+            .expect("AboutMegu screen produces branding summary");
+        assert!(summary.contains("MEGU EDITION"));
+        assert!(summary.contains("fallback-banner"));
     }
 }

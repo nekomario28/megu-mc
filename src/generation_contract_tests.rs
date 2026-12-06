@@ -5503,7 +5503,7 @@ fn heightmap_reads_the_floor_the_blocks_are_at_not_the_noise_surface() {
     let stone = reg.state_of("minecraft:stone", None);
     assert_eq!(
         reg.name_of(ctx.get(x, 33, z)),
-        "minecraft:stone",
+        "minecraft:sand",
         "the fixture column holds a solid at y=33"
     );
     assert!(

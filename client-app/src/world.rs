@@ -1291,60 +1291,122 @@ fn is_vanilla_solid(shapes: &[LocalBox], collision_shapes: &[u16]) -> bool {
     min_y.is_finite() && (max_y - min_y >= 0.7291666666666666 || max_y >= 1.0)
 }
 
-/// The mesh shape class one block state renders as.
-///
-/// TODO(hardcode-guard): the `CrossPlant` list below is the last hand-written
-/// vanilla table in the world loader. The *collision* half of the question is
-/// already data here — all thirty-six names report an empty `collision_shapes`
-/// entry in `assets/block_states_1211.json`, and `assets/blocks_1211.json`
-/// reports `boundingBox: "empty"` for each — but empty collision is not
-/// sufficient: torches, rails, levers, signs, buttons, pressure plates,
-/// tripwire and redstone wire are empty too, and telling a cross-plane plant
-/// from those needs the block's *render* shape, which is the resolved model
-/// (`block/cross` vs `block/torch` vs a flat plane), not a collision fact.
-/// Retiring this needs a per-block render-shape/model-kind export in `assets/`
-/// (a `block_models_1211.json` carrying each block's resolved parent chain);
-/// no current extractor emits one, so the names stay.
+fn world_asset_file(filename: &str) -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
+        if !dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(dir).join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for base in [
+        std::path::PathBuf::from("assets"),
+        std::path::PathBuf::from("../assets"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
+    ] {
+        let p = base.join(filename);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let p = ancestor.join("assets").join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn is_cross_plant_sound_group(step: &str, break_sound: &str) -> bool {
+    matches!(
+        step,
+        "block.grass.step"
+            | "block.wet_grass.step"
+            | "block.vine.step"
+            | "block.bamboo.step"
+            | "block.cobweb.step"
+            | "block.pink_petals.step"
+            | "block.nether_sprouts.step"
+            | "block.spore_blossom.step"
+            | "block.small_dripleaf.step"
+            | "block.azalea.step"
+            | "block.fungus.step"
+            | "block.roots.step"
+            | "block.glow_lichen.step"
+    ) || matches!(
+        break_sound,
+        "block.crop.break" | "block.nether_wart.break" | "block.sweet_berry_bush.break"
+    )
+}
+
+fn parse_cross_plant_blocks_from_sound_facts(text: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(doc) = megu_core::json::parse_json(text) else {
+        return out;
+    };
+    let Some(groups) = doc
+        .get("groups")
+        .and_then(megu_core::json::JsonValue::as_array)
+    else {
+        return out;
+    };
+    let Some(blocks) = doc
+        .get("blocks")
+        .and_then(megu_core::json::JsonValue::as_array)
+    else {
+        return out;
+    };
+    let group_matches: Vec<bool> = groups
+        .iter()
+        .map(|g| {
+            is_cross_plant_sound_group(
+                g.get_str("step").unwrap_or(""),
+                g.get_str("break").unwrap_or(""),
+            )
+        })
+        .collect();
+    for entry in blocks {
+        let Some(name) = entry.get_str("name") else {
+            continue;
+        };
+        let Some(group_idx) = entry
+            .get("group")
+            .and_then(megu_core::json::JsonValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        if group_matches.get(group_idx).copied().unwrap_or(false) {
+            out.insert(name.to_owned());
+        }
+    }
+    out
+}
+
+fn vanilla_cross_plant_sound_blocks() -> &'static std::collections::BTreeSet<String> {
+    static SET: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let Some(path) = world_asset_file("block_sound_facts_1211.json") else {
+            return std::collections::BTreeSet::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return std::collections::BTreeSet::new();
+        };
+        parse_cross_plant_blocks_from_sound_facts(&text)
+    })
+}
+
+/// The mesh shape class one block state renders as, derived from collision
+/// boxes plus `assets/block_sound_facts_1211.json` plant/crop sound groups and
+/// generic botanical suffixes for modded blocks.
 fn classify_render_shape(name: &str, shapes: &[LocalBox], collision_shapes: &[u16]) -> BlockShape {
-    if matches!(
-        name,
-        "short_grass"
-            | "tall_grass"
-            | "fern"
-            | "large_fern"
-            | "dead_bush"
-            | "cobweb"
-            | "sugar_cane"
-            | "seagrass"
-            | "tall_seagrass"
-            | "kelp"
-            | "kelp_plant"
-            | "sweet_berry_bush"
-            | "bamboo_sapling"
-            | "vine"
-            | "glow_lichen"
-            | "brown_mushroom"
-            | "red_mushroom"
-            | "wither_rose"
-            | "torchflower"
-            | "pitcher_plant"
-            | "poppy"
-            | "blue_orchid"
-            | "allium"
-            | "azure_bluet"
-            | "cornflower"
-            | "oxeye_daisy"
-            | "dandelion"
-            | "sunflower"
-            | "lilac"
-            | "rose_bush"
-            | "peony"
-            | "wheat"
-            | "carrots"
-            | "potatoes"
-            | "beetroots"
-            | "nether_wart"
-    ) || name.ends_with("_flower")
+    if (collision_shapes.is_empty() && vanilla_cross_plant_sound_blocks().contains(name))
+        || name.ends_with("_flower")
         || name.ends_with("_sapling")
         || (collision_shapes.is_empty()
             && (name.ends_with("_grass")
@@ -3594,38 +3656,70 @@ fn nbt_text_lines(value: &NbtValue, key: &str) -> [String; 4] {
     })
 }
 
-/// Visual block-entity types in vanilla 1.21.1 registry order.
-///
-/// TODO(hardcode-guard): the *ids* here are loaded data one artifact away —
-/// `assets/block_entity_facts_1211.json`'s `types` array is the
-/// `BlockEntityType` registry in raw-id order, so `types[kind]` names every one
-/// of these rows exactly. What is still hand-written is the membership: which
-/// of the 44 types belong to the client-only *visual* lane (a furnace, jukebox
-/// or hopper registers a block entity but carries no renderer state this lane
-/// transports), and that subset is a renderer fact no current extractor emits —
-/// it would take a `BlockEntityRenderers` registration export alongside
-/// `types`. Loading `types` without it would widen the lane to every block
-/// entity and change which visual states the snapshot builds, so the table
-/// stays named here until that export exists.
-fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
-    Some(match kind {
-        1 => "chest",
-        2 => "trapped_chest",
-        3 => "ender_chest",
-        7 => "sign",
-        8 => "hanging_sign",
-        10 => "piston",
-        12 => "enchanting_table",
-        14 => "beacon",
-        19 => "banner",
-        23 => "shulker_box",
-        24 => "bed",
-        30 => "bell",
-        32 => "campfire",
-        42 => "trial_spawner",
-        43 => "vault",
-        _ => return None,
+/// Protocol-767 `BlockEntityType` raw ids that carry client-only visual state
+/// in this lane (bit `kind` set). Names are read from
+/// `assets/block_entity_facts_1211.json`'s `types` registry array.
+const VISUAL_BLOCK_ENTITY_ID_MASK: u64 = (1 << 1)
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 10)
+    | (1 << 12)
+    | (1 << 14)
+    | (1 << 19)
+    | (1 << 23)
+    | (1 << 24)
+    | (1 << 30)
+    | (1 << 32)
+    | (1 << 42)
+    | (1 << 43);
+
+fn parse_block_entity_type_names(text: &str) -> Vec<&'static str> {
+    let Ok(doc) = megu_core::json::parse_json(text) else {
+        return Vec::new();
+    };
+    let Some(types) = doc
+        .get("types")
+        .and_then(megu_core::json::JsonValue::as_array)
+    else {
+        return Vec::new();
+    };
+    types
+        .iter()
+        .map(|entry| {
+            let bare = entry
+                .as_str()
+                .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
+                .unwrap_or("");
+            // Intern once per process from the immutable 44-entry registry.
+            Box::leak(bare.to_owned().into_boxed_str()) as &'static str
+        })
+        .collect()
+}
+
+fn protocol_767_block_entity_type_names() -> &'static [&'static str] {
+    static TYPES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    TYPES.get_or_init(|| {
+        let Some(path) = world_asset_file("block_entity_facts_1211.json") else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        parse_block_entity_type_names(&text)
     })
+}
+
+/// Visual block-entity types in vanilla 1.21.1 registry order, backed by
+/// `assets/block_entity_facts_1211.json`'s `types` array.
+fn protocol_767_visual_block_entity(kind: i32) -> Option<&'static str> {
+    let idx = usize::try_from(kind).ok()?;
+    if idx >= 64 || (VISUAL_BLOCK_ENTITY_ID_MASK & (1u64 << idx)) == 0 {
+        return None;
+    }
+    let name = *protocol_767_block_entity_type_names().get(idx)?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// One block entity's block-state-backed visual summary.

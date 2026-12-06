@@ -315,10 +315,29 @@ pub(crate) fn vanilla_properties() -> &'static VanillaServerProperties {
     VANILLA_PROPERTIES.get_or_init(VanillaServerProperties::default)
 }
 
+/// Propagate `server.properties` fair-play keys into the live policy table at
+/// boot. When a Vanilla file omits the keys, `ServerFairPlayPolicy::default()`
+/// matches `LiveServerPolicy::default()` (fully permissive), keeping the pure
+/// Vanilla default unchanged.
+fn apply_fair_play_policy_from_properties(
+    props: &megu_server_files::properties::ServerProperties,
+) {
+    let fp = props.fair_play_policy();
+    let mut live = live_server_policy()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    live.minimap_mode = fp.minimap_mode.as_str().to_owned();
+    live.allow_cave_map = fp.allow_cave_map;
+    live.allow_mob_radar = fp.allow_mob_radar;
+    live.player_radar_scope = fp.player_radar_scope.as_str().to_owned();
+    live.allow_waypoint_teleport = fp.allow_waypoint_teleport;
+}
+
 /// Install the boot resolution. A second call is ignored, like every other
 /// boot-time `OnceLock` in this module.
 fn install_vanilla_properties(props: &megu_server_files::properties::ServerProperties) {
     let _ = VANILLA_PROPERTIES.set(VanillaServerProperties::from_properties(props));
+    apply_fair_play_policy_from_properties(props);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -560,10 +579,11 @@ const SERVER_PROPERTIES_KEYS: &[(&str, &str)] = &[
     ("view-distance", "MEGU_VIEW_DISTANCE"),
     ("simulation-distance", "MEGU_SIMULATION_DISTANCE"),
     ("rcon.port", "MEGU_RCON_PORT"),
-    ("rcon.password", "MEGU_RCON_PASSWORD"),
-    // The listener actually reads `MEGU_RCON_PASS`; the properties layer feeds
-    // both so a Vanilla file's `rcon.password` takes effect, not just parses.
+    // The RCON listener reads `MEGU_RCON_PASS`; map `rcon.password` directly
+    // so a Vanilla file's `rcon.password` takes effect without a dead alias.
     ("rcon.password", "MEGU_RCON_PASS"),
+    ("enable-query", "MEGU_ENABLE_QUERY"),
+    ("query.port", "MEGU_QUERY_PORT"),
     ("player-idle-timeout", "MEGU_IDLE_TIMEOUT_SECS"),
     ("op-permission-level", "MEGU_OP_PERMISSION_LEVEL"),
     ("pvp", "MEGU_PVP"),
@@ -715,6 +735,9 @@ fn server_properties_key_value(
         "generator-settings" => Some(typed.generator_settings()),
         "resource-pack" => Some(typed.resource_pack()),
         "require-resource-pack" => Some(typed.require_resource_pack().to_string()),
+        "enable-query" => Some(typed.enable_query().to_string()),
+        "query.port" => Some(typed.query_port().to_string()),
+        "enforce-secure-profile" => Some(typed.enforce_secure_profile().to_string()),
         _ => Some(raw.to_owned()),
     }
 }
@@ -738,9 +761,7 @@ fn server_properties_env(
         .map(|value| ops_bool_str(value).unwrap_or(false))
         .unwrap_or(false);
     for &(key, env) in SERVER_PROPERTIES_KEYS {
-        if !rcon_enabled
-            && matches!(env, "MEGU_RCON_PORT" | "MEGU_RCON_PASS" | "MEGU_RCON_PASSWORD")
-        {
+        if !rcon_enabled && matches!(env, "MEGU_RCON_PORT" | "MEGU_RCON_PASS") {
             continue;
         }
         if emitted.contains(env) || is_set(env) {
@@ -1778,14 +1799,12 @@ mod server_config_tests {
             let got: BTreeMap<&str, String> =
                 server_properties_env(&props, None, |_| false).into_iter().collect();
             assert!(
-                !got.contains_key("MEGU_RCON_PORT")
-                    && !got.contains_key("MEGU_RCON_PASS")
-                    && !got.contains_key("MEGU_RCON_PASSWORD"),
+                !got.contains_key("MEGU_RCON_PORT") && !got.contains_key("MEGU_RCON_PASS"),
                 "rcon fills must be suppressed without enable-rcon=true: {body:?}"
             );
             assert!(server_properties_unknown_keys(&props).is_empty());
         }
-        // `enable-rcon=true` releases the port, password and RCON fills.
+        // `enable-rcon=true` releases the port and password fills.
         let props = server_properties_parse(
             "enable-rcon=true\nrcon.port=25575\nrcon.password=secret\n",
         );
@@ -1793,7 +1812,10 @@ mod server_config_tests {
             server_properties_env(&props, None, |_| false).into_iter().collect();
         assert_eq!(got["MEGU_RCON_PORT"], "25575");
         assert_eq!(got["MEGU_RCON_PASS"], "secret");
-        assert_eq!(got["MEGU_RCON_PASSWORD"], "secret");
+        assert!(
+            !got.contains_key("MEGU_RCON_PASSWORD"),
+            "dead MEGU_RCON_PASSWORD alias must not be emitted"
+        );
         // An already-set `MEGU_RCON_PORT` is upper-layer state: the gate only
         // decides what the properties file itself fills.
         let got: BTreeMap<&str, String> = server_properties_env(
@@ -2636,5 +2658,64 @@ admin_token = "secret"
         assert_eq!(bad.idle_sleep_secs, 120);
         assert_eq!(bad.notes.len(), 1, "{:?}", bad.notes);
         assert!(bad.notes[0].contains("MEGU_IDLE_SLEEP_SECS"), "{:?}", bad.notes);
+    }
+
+    #[test]
+    fn server_properties_query_and_secure_profile_export_through_typed_layer() {
+        let text = "server-port=25570\nenable-query=true\nquery.port=25577\nenforce-secure-profile=true\n";
+        let raw = server_properties_parse(text);
+        let typed = megu_server_files::properties::ServerProperties::parse(text)
+            .expect("valid server.properties");
+        let got: BTreeMap<&str, String> = server_properties_env(&raw, Some(&typed), |_| false)
+            .into_iter()
+            .collect();
+        assert_eq!(got["MEGU_ENABLE_QUERY"], "true");
+        assert_eq!(got["MEGU_QUERY_PORT"], "25577");
+        assert_eq!(got["MEGU_ENFORCE_SECURE_PROFILE"], "true");
+    }
+
+    #[test]
+    fn server_properties_fair_play_policy_propagates_to_live_policy() {
+        let _guard = crate::test_support::global_world_test_guard();
+        let saved = live_server_policy()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        // Pure Vanilla file (keys absent) preserves permissive defaults.
+        let vanilla = megu_server_files::properties::ServerProperties::parse("server-port=25565\n")
+            .expect("vanilla server.properties");
+        apply_fair_play_policy_from_properties(&vanilla);
+        {
+            let live = live_server_policy()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(live.minimap_mode, "unrestricted");
+            assert!(live.allow_cave_map);
+            assert!(live.allow_mob_radar);
+            assert_eq!(live.player_radar_scope, "all");
+            assert!(live.allow_waypoint_teleport);
+        }
+
+        // Explicit opt-in fair-play keys propagate all five fields.
+        let restricted = megu_server_files::properties::ServerProperties::parse(
+            "minimap-mode=fair_play\nallow-cave-map=false\nallow-mob-radar=false\nplayer-radar-scope=party_only\nallow-waypoint-teleport=false\n",
+        )
+        .expect("restricted server.properties");
+        apply_fair_play_policy_from_properties(&restricted);
+        {
+            let live = live_server_policy()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(live.minimap_mode, "fair_play");
+            assert!(!live.allow_cave_map);
+            assert!(!live.allow_mob_radar);
+            assert_eq!(live.player_radar_scope, "party_only");
+            assert!(!live.allow_waypoint_teleport);
+        }
+
+        *live_server_policy()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = saved;
     }
 }

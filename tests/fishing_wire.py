@@ -161,20 +161,17 @@ def live(game):
 
         creative_slot(client, 36, 931)  # fishing_rod
         summary["stages"]["rod"] = "verified: creative inventory slot update"
-        use_rod(client, 101)
-        try:
-            client.until(lambda *_: BOBBER_ENTITY_TYPE in client.entities.values(),
-                         "bobber-spawn-0x38")
-        except ContractFailure:
-            summary["skipped"]["air_click_0x38"] = (
-                "no bobber spawn followed the vanilla block_place air-use packet")
-            use_rod(client, 101, air_click_packet=False)
-            client.until(lambda *_: BOBBER_ENTITY_TYPE in client.entities.values(),
-                         "bobber-spawn-0x39")
+        use_rod(client, 101, air_click_packet=True)
+        # Server `0x38` (`use_item_on`) handles the 1.21+ air-use sentinel
+        # `{-1, 255, -1}, face = -1` directly via `use_air_item_from_hand`;
+        # require it without falling back to `0x39`.
+        client.until(lambda *_: BOBBER_ENTITY_TYPE in client.entities.values(),
+                     "bobber-spawn-0x38")
         bobber_id = next(eid for eid, kind in client.entities.items()
                          if kind == BOBBER_ENTITY_TYPE)
         summary["stages"]["cast"] = {
             "status": "verified: bobber spawn packet",
+            "cast_packet": "0x38",
             "entity_id": bobber_id,
             "entity_type": BOBBER_ENTITY_TYPE,
         }
@@ -185,12 +182,27 @@ def live(game):
         # 3.75s settle window. The dip must be distinguished from the flight
         # arc: it is a y drop that happens after the bobber has already
         # reported one stable (repeated) y.
+        # Wait briefly for the bobber to finish its cast arc and settle on the
+        # water surface (the bite window only opens after 3.75s), then record
+        # its resting surface y so we can detect the -0.25 bite submerge on the
+        # very first dip tick while `b.bit` is still true (waiting for the
+        # restore tick would miss the catch because `b.bit` clears when `b.dip`
+        # reaches 0).
+        settle_until = time.monotonic() + 2.5
+        while time.monotonic() < settle_until:
+            try:
+                client.read(min(0.2, settle_until - time.monotonic()))
+            except (TimeoutError, OSError):
+                break
+        surface_ys = [p[1] for p in client.entity_positions.get(bobber_id, [])]
+        surface_y = surface_ys[-1] if surface_ys else None
+
         def saw_dip():
-            # The dip is the only UPWARD y change in the bobber's track: the
-            # cast arc descends monotonically, the bobber then sits level, and
-            # the bite dips it -0.25 before the restore packet brings it back.
             ys = [p[1] for p in client.entity_positions.get(bobber_id, [])]
-            return any(b - a > 0.1 for a, b in zip(ys, ys[1:]))
+            if not ys:
+                return False
+            ref = surface_y if surface_y is not None else ys[0]
+            return any(ref - y > 0.15 for y in ys[len(surface_ys):])
 
         client.until(
             lambda *_: saw_dip()
@@ -198,16 +210,17 @@ def live(game):
             or any(n == "minecraft:entity.fishing_bobber.splash"
                    for _, n in client.sound_events),
             "bite-signal")
-        # The three signals emit on the same tick but in separate packets —
-        # drain briefly so whichever one tripped `until` doesn't gate the others.
-        drain_until = time.monotonic() + 1.5
+        # The three signals emit on the same tick in separate packets — drain
+        # at most 0.15s (3 ticks) so we verify all three while `b.dip > 0`
+        # (6 ticks = 0.30s) and `b.bit` is still open for the reel-in!
+        drain_until = time.monotonic() + 0.15
         while time.monotonic() < drain_until and not (
                 saw_dip()
                 and 30 in client.particle_events
                 and any(n == "minecraft:entity.fishing_bobber.splash"
                         for _, n in client.sound_events)):
             try:
-                client.read(min(0.2, drain_until - time.monotonic()))
+                client.read(min(0.05, drain_until - time.monotonic()))
             except (TimeoutError, OSError):
                 break
         dipped = saw_dip()
@@ -219,10 +232,13 @@ def live(game):
             "splash_sound": splash,
             "fishing_particles": particles,
         }
-        if not (dipped and splash and particles):
-            summary["skipped"]["bite_signal"] = (
-                "bite landed but the wire signal was incomplete: "
-                f"dip={dipped} splash={splash} particles={particles}")
+        # Server `tick_environment_bobbers` emits all three bite signals
+        # (`b.dip` submerge/restore, `entity.fishing_bobber.splash` sound 0x68,
+        # and particle id 30 on 0x29). Fail closed if any signal is missing.
+        require(
+            dipped and splash and particles,
+            f"bite-signal-incomplete-dip={dipped}-splash={splash}-particles={particles}",
+        )
 
         before = len(client.slot_items)
         use_rod(client, 102, air_click_packet=False)

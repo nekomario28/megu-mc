@@ -743,6 +743,7 @@ pub(crate) enum Pr {
     Solid,
     Replaceable,
     WouldSurvive(String),
+    WouldSurviveHanging(String),
     InsideWB,
     HasSturdy([i32; 3], u8),
     Unobstructed,
@@ -823,12 +824,22 @@ pub(crate) fn p_pred(j: &J) -> Option<Pr> {
                 .map(p_pred)
                 .collect::<Option<_>>()?,
         ),
-        "would_survive" => Pr::WouldSurvive(
-            js(j, "state")
+        "would_survive" => {
+            let (name, hanging) = js(j, "state")
                 .and_then(bs_parts)
-                .map(|(n, _)| n)
-                .unwrap_or_default(),
-        ),
+                .map(|(n, props)| {
+                    let h = props
+                        .and_then(|p| jstr(p, "hanging"))
+                        .is_some_and(|v| v == "true");
+                    (n, h)
+                })
+                .unwrap_or_default();
+            if hanging {
+                Pr::WouldSurviveHanging(name)
+            } else {
+                Pr::WouldSurvive(name)
+            }
+        }
         "inside_world_bounds" => Pr::InsideWB,
         "has_sturdy_face" => {
             let d = match jstr(j, "direction").as_deref() {
@@ -855,6 +866,7 @@ pub(crate) fn p_pred(j: &J) -> Option<Pr> {
             | Pr::Solid
             | Pr::Replaceable
             | Pr::WouldSurvive(_)
+            | Pr::WouldSurviveHanging(_)
             | Pr::InsideWB
             | Pr::Unobstructed
     );
@@ -1229,11 +1241,15 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
                         | "minecraft:azalea_leaves"
                 )
         }
+        // `MangrovePropaguleBlock.canSurvive` (`dkt.a` @0-31): when `hanging=false`
+        // (the `trees_mangrove` placement filter state), delegates to
+        // `SaplingBlock`/`BushBlock.canSurvive` -> `MangrovePropaguleBlock.mayPlaceOn`
+        // (`dkt.b` @0-25): `#minecraft:dirt` | `farmland` | `clay` — never checking
+        // `pos.above()`. Hanging propagules (`hanging=true`) are routed to
+        // `Pr::WouldSurviveHanging` and require `minecraft:mangrove_leaves` above.
         "minecraft:mangrove_propagule" => {
-            let an = reg.name_of(ctx.get(x, y + 1, z));
-            an.contains("leaves")
-                || an.contains("log")
-                || is_dirtish(reg, below)
+            reg.in_tag(below, "minecraft:dirt")
+                || reg.name_of(below) == "minecraft:farmland"
                 || reg.name_of(below) == "minecraft:clay"
         }
         "minecraft:brown_mushroom" | "minecraft:red_mushroom" => {
@@ -1324,6 +1340,17 @@ pub(crate) fn test_pred(pr: &Pr, reg: &BReg, ctx: &mut FC, x: i32, y: i32, z: i3
             // (`state.canSurvive(level, pos)`) at the candidate position, not the
             // block that happens to be there.
             if want.is_empty() {
+                false
+            } else {
+                can_place(reg, ctx, want, x, y, z)
+            }
+        }
+        Pr::WouldSurviveHanging(want) => {
+            // `MangrovePropaguleBlock.canSurvive` (`dkt.a` @0-23) when `hanging=true`:
+            // `level.getBlockState(pos.above()).is(Blocks.MANGROVE_LEAVES)` only.
+            if want == "minecraft:mangrove_propagule" {
+                reg.name_of(ctx.get(x, y + 1, z)) == "minecraft:mangrove_leaves"
+            } else if want.is_empty() {
                 false
             } else {
                 can_place(reg, ctx, want, x, y, z)
@@ -2395,6 +2422,82 @@ mod tests {
                 p.get(&mut ctx, &mut Xor::seed(0), pos.0, pos.1, pos.2),
                 reg.state_of(want, None),
                 "{pos:?} must answer the state the pinned provider answers"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn mangrove_propagule_would_survive_separates_ground_and_hanging_states() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        let ground = p_pred(&j(
+            r#"{"type":"minecraft:would_survive","state":{"Name":"minecraft:mangrove_propagule","Properties":{"age":"0","hanging":"false","stage":"0","waterlogged":"false"}}}"#,
+        ))
+        .expect("ground mangrove_propagule predicate");
+        let hanging = p_pred(&j(
+            r#"{"type":"minecraft:would_survive","state":{"Name":"minecraft:mangrove_propagule","Properties":{"age":"0","hanging":"true","stage":"0","waterlogged":"false"}}}"#,
+        ))
+        .expect("hanging mangrove_propagule predicate");
+
+        // Ground propagule (`hanging=false`, as in `trees_mangrove.json`) must
+        // reject non-dirt/non-clay floors even when mangrove leaves or logs sit
+        // directly above at y+1.
+        let m_leaves = reg.state_of("minecraft:mangrove_leaves", None);
+        let m_log = reg.state_of("minecraft:mangrove_log", None);
+        let air = reg.state_of("minecraft:air", None);
+        for bad_floor in [
+            "minecraft:mangrove_roots",
+            "minecraft:stone",
+            "minecraft:dirt_path",
+            "minecraft:water",
+        ] {
+            let floor_st = reg.state_of(bad_floor, None);
+            for (above_name, above_st) in [
+                ("mangrove_leaves", m_leaves),
+                ("mangrove_log", m_log),
+                ("air", air),
+            ] {
+                ctx.set(0, 63, 0, floor_st);
+                ctx.set(0, 64, 0, air);
+                ctx.set(0, 65, 0, above_st);
+                assert!(
+                    !test_pred(&ground, reg, &mut ctx, 0, 64, 0),
+                    "ground propagule must reject floor={bad_floor} even with above={above_name}"
+                );
+            }
+        }
+
+        // Ground propagule accepts `#minecraft:dirt`, `farmland`, and `clay`.
+        ctx.set(0, 65, 0, air);
+        for ok_floor in [
+            "minecraft:mud",
+            "minecraft:muddy_mangrove_roots",
+            "minecraft:grass_block",
+            "minecraft:farmland",
+            "minecraft:clay",
+        ] {
+            ctx.set(0, 63, 0, reg.state_of(ok_floor, None));
+            assert!(
+                test_pred(&ground, reg, &mut ctx, 0, 64, 0),
+                "ground propagule must accept floor={ok_floor}"
+            );
+        }
+
+        // Hanging propagule (`hanging=true`) requires `minecraft:mangrove_leaves`
+        // directly above regardless of floor.
+        ctx.set(0, 63, 0, reg.state_of("minecraft:mud", None));
+        ctx.set(0, 65, 0, m_leaves);
+        assert!(test_pred(&hanging, reg, &mut ctx, 0, 64, 0));
+        for bad_above in ["minecraft:oak_leaves", "minecraft:mangrove_log", "minecraft:air"] {
+            ctx.set(0, 65, 0, reg.state_of(bad_above, None));
+            assert!(
+                !test_pred(&hanging, reg, &mut ctx, 0, 64, 0),
+                "hanging propagule must reject above={bad_above}"
             );
         }
     }

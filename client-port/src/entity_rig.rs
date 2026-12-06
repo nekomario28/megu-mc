@@ -104,160 +104,40 @@ pub struct EntityRigSpec {
     pub translucent_shell: bool,
 }
 
-/// Canonical 1.21.1 `EntityType` registry ids, protocol id = array index.
-///
-/// The ids stay in code because they *are* the protocol-767 wire identity this
-/// crate classifies on: [`classify_entity_rig`] answers exactly the ids this
-/// array spans, and a checkout without generated assets must still answer every
-/// one of them. The dimensions are not repeated here — see
-/// [`FALLBACK_ENTITY_SIZES`] for the clean-room table and [`EntityRigFacts`] for
-/// the jar-extracted authority.
-///
-/// TODO(hardcode-guard): this is the one table in the file the guard still
-/// flags, and it cannot be retired without a new extractor, because
-/// `EntityRigFacts::parse` matches artifact rows *to this array by registry id*
-/// — the id list is the bootstrap key the artifact is validated against, so
-/// loading it from the artifact would be circular. `vanilla_world_facts_1211`
-/// already carries the rows in protocol order; the missing piece is an emitter
-/// that writes the bare protocol-767 `EntityType` id order as its own artifact
-/// key (e.g. `entity_type_order` in `vanilla_world_facts_1211.json`), which
-/// would let this array be loaded and leave only the clean-room fallback named
-/// here.
-const ENTITY_IDS: [&str; 130] = [
-    "minecraft:allay",                  // 0
-    "minecraft:area_effect_cloud",      // 1
-    "minecraft:armadillo",              // 2
-    "minecraft:armor_stand",            // 3
-    "minecraft:arrow",                  // 4
-    "minecraft:axolotl",                // 5
-    "minecraft:bat",                    // 6
-    "minecraft:bee",                    // 7
-    "minecraft:blaze",                  // 8
-    "minecraft:block_display",          // 9
-    "minecraft:boat",                   // 10
-    "minecraft:bogged",                 // 11
-    "minecraft:breeze",                 // 12
-    "minecraft:breeze_wind_charge",     // 13
-    "minecraft:camel",                  // 14
-    "minecraft:cat",                    // 15
-    "minecraft:cave_spider",            // 16
-    "minecraft:chest_boat",             // 17
-    "minecraft:chest_minecart",         // 18
-    "minecraft:chicken",                // 19
-    "minecraft:cod",                    // 20
-    "minecraft:command_block_minecart", // 21
-    "minecraft:cow",                    // 22
-    "minecraft:creeper",                // 23
-    "minecraft:dolphin",                // 24
-    "minecraft:donkey",                 // 25
-    "minecraft:dragon_fireball",        // 26
-    "minecraft:drowned",                // 27
-    "minecraft:egg",                    // 28
-    "minecraft:elder_guardian",         // 29
-    "minecraft:end_crystal",            // 30
-    "minecraft:ender_dragon",           // 31
-    "minecraft:ender_pearl",            // 32
-    "minecraft:enderman",               // 33
-    "minecraft:endermite",              // 34
-    "minecraft:evoker",                 // 35
-    "minecraft:evoker_fangs",           // 36
-    "minecraft:experience_bottle",      // 37
-    "minecraft:experience_orb",         // 38
-    "minecraft:eye_of_ender",           // 39
-    "minecraft:falling_block",          // 40
-    "minecraft:firework_rocket",        // 41
-    "minecraft:fox",                    // 42
-    "minecraft:frog",                   // 43
-    "minecraft:furnace_minecart",       // 44
-    "minecraft:ghast",                  // 45
-    "minecraft:giant",                  // 46
-    "minecraft:glow_item_frame",        // 47
-    "minecraft:glow_squid",             // 48
-    "minecraft:goat",                   // 49
-    "minecraft:guardian",               // 50
-    "minecraft:hoglin",                 // 51
-    "minecraft:hopper_minecart",        // 52
-    "minecraft:horse",                  // 53
-    "minecraft:husk",                   // 54
-    "minecraft:illusioner",             // 55
-    "minecraft:interaction",            // 56
-    "minecraft:iron_golem",             // 57
-    "minecraft:item",                   // 58
-    "minecraft:item_display",           // 59
-    "minecraft:item_frame",             // 60
-    "minecraft:ominous_item_spawner",   // 61
-    "minecraft:fireball",               // 62
-    "minecraft:leash_knot",             // 63
-    "minecraft:lightning_bolt",         // 64
-    "minecraft:llama",                  // 65
-    "minecraft:llama_spit",             // 66
-    "minecraft:magma_cube",             // 67
-    "minecraft:marker",                 // 68
-    "minecraft:minecart",               // 69
-    "minecraft:mooshroom",              // 70
-    "minecraft:mule",                   // 71
-    "minecraft:ocelot",                 // 72
-    "minecraft:painting",               // 73
-    "minecraft:panda",                  // 74
-    "minecraft:parrot",                 // 75
-    "minecraft:phantom",                // 76
-    "minecraft:pig",                    // 77
-    "minecraft:piglin",                 // 78
-    "minecraft:piglin_brute",           // 79
-    "minecraft:pillager",               // 80
-    "minecraft:polar_bear",             // 81
-    "minecraft:potion",                 // 82
-    "minecraft:pufferfish",             // 83
-    "minecraft:rabbit",                 // 84
-    "minecraft:ravager",                // 85
-    "minecraft:salmon",                 // 86
-    "minecraft:sheep",                  // 87
-    "minecraft:shulker",                // 88
-    "minecraft:shulker_bullet",         // 89
-    "minecraft:silverfish",             // 90
-    "minecraft:skeleton",               // 91
-    "minecraft:skeleton_horse",         // 92
-    "minecraft:slime",                  // 93
-    "minecraft:small_fireball",         // 94
-    "minecraft:sniffer",                // 95
-    "minecraft:snow_golem",             // 96
-    "minecraft:snowball",               // 97
-    "minecraft:spawner_minecart",       // 98
-    "minecraft:spectral_arrow",         // 99
-    "minecraft:spider",                 // 100
-    "minecraft:squid",                  // 101
-    "minecraft:stray",                  // 102
-    "minecraft:strider",                // 103
-    "minecraft:tadpole",                // 104
-    "minecraft:text_display",           // 105
-    "minecraft:tnt",                    // 106
-    "minecraft:tnt_minecart",           // 107
-    "minecraft:trader_llama",           // 108
-    "minecraft:trident",                // 109
-    "minecraft:tropical_fish",          // 110
-    "minecraft:turtle",                 // 111
-    "minecraft:vex",                    // 112
-    "minecraft:villager",               // 113
-    "minecraft:vindicator",             // 114
-    "minecraft:wandering_trader",       // 115
-    "minecraft:warden",                 // 116
-    "minecraft:wind_charge",            // 117
-    "minecraft:witch",                  // 118
-    "minecraft:wither",                 // 119
-    "minecraft:wither_skeleton",        // 120
-    "minecraft:wither_skull",           // 121
-    "minecraft:wolf",                   // 122
-    "minecraft:zoglin",                 // 123
-    "minecraft:zombie",                 // 124
-    "minecraft:zombie_horse",           // 125
-    "minecraft:zombie_villager",        // 126
-    "minecraft:zombified_piglin",       // 127
-    "minecraft:player",                 // 128
-    "minecraft:fishing_bobber",         // 129
-];
+/// Canonical protocol-767 `EntityType` id order, loaded lazily from
+/// `assets/vanilla_world_facts_1211.json`'s `entity_types` array (whose rows
+/// are emitted in protocol-767 registry order). Returns an empty slice when no
+/// generated asset file is present on disk.
+fn canonical_entity_type_order() -> &'static [String] {
+    static ORDER: OnceLock<Vec<String>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        for candidate in facts_artifact_candidates() {
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&candidate) else {
+                continue;
+            };
+            let Ok(doc) = parse_json_with_limits(&text, JsonLimits::default(), true) else {
+                continue;
+            };
+            let Some(listed) = doc.get("entity_types").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            let ids: Vec<String> = listed
+                .iter()
+                .filter_map(|row| row.get_str("id").map(str::to_owned))
+                .collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+        Vec::new()
+    })
+}
 
 /// Pinned 1.21.1 `EntityType.Builder.sized(width, height)` collision sizes, in
-/// [`ENTITY_IDS`] order — the clean-room fallback, not the authority.
+/// protocol-767 entity-type id order — the clean-room fallback, not the authority.
 ///
 /// The authority is `entity_types` in `assets/vanilla_world_facts_1211.json`,
 /// which `tools/vanilla_world_facts.py` disassembles out of
@@ -536,11 +416,22 @@ impl EntityRigFacts {
         if listed.is_empty() {
             return Err(fail("entity_types carries no rows".to_owned()));
         }
-        let mut rows: Vec<Option<EntityTypeFacts>> = vec![None; ENTITY_IDS.len()];
+        let order = canonical_entity_type_order();
+        let slot_count = if order.is_empty() {
+            FALLBACK_ENTITY_SIZES.len().max(listed.len())
+        } else {
+            order.len()
+        };
+        let mut rows: Vec<Option<EntityTypeFacts>> = vec![None; slot_count];
         for (index, row) in listed.iter().enumerate() {
             let facts = entity_type_facts(row)
                 .map_err(|detail| fail(format!("entity_types[{index}]: {detail}")))?;
-            match ENTITY_IDS.iter().position(|id| *id == facts.id) {
+            let slot = if order.is_empty() {
+                (index < rows.len()).then_some(index)
+            } else {
+                order.iter().position(|id| id == &facts.id)
+            };
+            match slot {
                 Some(slot) if rows[slot].is_some() => {
                     return Err(fail(format!(
                         "entity_types: {} is registered twice",
@@ -562,6 +453,18 @@ impl EntityRigFacts {
     /// The row for one protocol-767 entity-type id.
     pub fn entity(&self, entity_type_id: u16) -> Option<&EntityTypeFacts> {
         self.rows.get(usize::from(entity_type_id))?.as_ref()
+    }
+
+    /// Resolve a bare or namespaced entity id path to its protocol-767 slot.
+    pub fn index_of_path(&self, path: &str) -> Option<u16> {
+        self.rows
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .and_then(|row| row.id.rsplit(':').next())
+                    == Some(path)
+            })
+            .and_then(|index| u16::try_from(index).ok())
     }
 
     /// Every row the artifact carried, in protocol-id order.
@@ -815,8 +718,16 @@ pub fn entity_eye_height(entity_type_id: u16) -> Option<f32> {
 /// the drawable item/projectile proxy template.
 pub fn classify_entity_rig(entity_type_id: u16) -> Option<EntityRigSpec> {
     use EntityRigArchetype::*;
-    let name = *ENTITY_IDS.get(usize::from(entity_type_id))?;
     let (width, height) = entity_rig_size(entity_type_id)?;
+    let name = entity_rig_facts()
+        .and_then(|facts| facts.entity(entity_type_id))
+        .map(|row| row.id.as_str())
+        .or_else(|| {
+            canonical_entity_type_order()
+                .get(usize::from(entity_type_id))
+                .map(String::as_str)
+        })
+        .unwrap_or("minecraft:unknown");
     let archetype = match entity_type_id {
         3 | 11 | 12 | 27 | 33 | 35 | 46 | 54 | 55 | 57 | 78 | 79 | 80 | 91 | 96 | 102 | 113
         | 114 | 115 | 116 | 118 | 119 | 120 | 124 | 126 | 127 | 128 => Biped,
@@ -1045,10 +956,15 @@ pub fn classify_entity_rig_named(
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    if let Some(spec) = ENTITY_IDS
-        .iter()
-        .position(|registered| registered.rsplit(':').next() == Some(path.as_str()))
-        .and_then(|index| classify_entity_rig(index as u16))
+    if let Some(spec) = entity_rig_facts()
+        .and_then(|facts| facts.index_of_path(&path))
+        .or_else(|| {
+            canonical_entity_type_order()
+                .iter()
+                .position(|registered| registered.rsplit(':').next() == Some(path.as_str()))
+                .and_then(|index| u16::try_from(index).ok())
+        })
+        .and_then(classify_entity_rig)
     {
         return spec;
     }
@@ -7348,7 +7264,7 @@ mod modded_classifier_tests {
 
     #[test]
     fn vanilla_names_resolve_to_byte_identical_canonical_specs() {
-        for id in 0..ENTITY_IDS.len() as u16 {
+        for id in 0..FALLBACK_ENTITY_SIZES.len() as u16 {
             let canonical = classify_entity_rig(id).expect("protocol id must classify");
             for alias in [
                 canonical.name,
@@ -7362,7 +7278,7 @@ mod modded_classifier_tests {
             }
         }
         // The numeric path is untouched: out-of-range ids still yield None.
-        assert!(classify_entity_rig(ENTITY_IDS.len() as u16).is_none());
+        assert!(classify_entity_rig(FALLBACK_ENTITY_SIZES.len() as u16).is_none());
         assert!(classify_entity_rig(u16::MAX).is_none());
     }
 

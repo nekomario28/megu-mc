@@ -3163,13 +3163,6 @@ fn ext_is_water(st: u32) -> bool {
     breg().is_some_and(|r| r.name_of(st) == "minecraft:water")
 }
 
-/// The four-block material window below the actual pre-surface top. A surface
-/// material may be applied to an aquifer/default solid above the density top,
-/// but not to deep solids far below the saved heightmap.
-fn surface_material_applies(y: i32, surface_top: i32) -> bool {
-    y >= surface_top.saturating_sub(4)
-}
-
 fn classify_surface_cell(
     density: f64,
     aquifer: Option<u32>,
@@ -11501,6 +11494,34 @@ impl Gen {
         reach.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
 
+    /// Highest `y` a surface extension (`frozenOceanExtension` iceberg or
+    /// `erodedBadlandsExtension` pillar) can place in column `(x, z)`, or
+    /// `None` when the chunk has no extension reach or this column carries no
+    /// extension.
+    ///
+    /// Fast-path gated on `cc.mats.ext_reach` (`OnceLock<i16>`), so chunks
+    /// outside `frozen_ocean`, `deep_frozen_ocean`, and `eroded_badlands`
+    /// return `None` in one cached load with zero extra noise work.
+    fn surface_ext_column_top(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        lx: usize,
+        lz: usize,
+        cc: &ChunkCols,
+    ) -> Option<i32> {
+        if cc.mats.ext_reach(self, cc) <= i32::from(i16::MIN) {
+            return None;
+        }
+        let is_nether = self.preset == NoisePreset::Nether;
+        let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+        let h = self.prelim_corners(cx, cz, is_nether);
+        let run_depth = self.run_depth(x, z);
+        let est_min = self.est_min(lx, lz, h, run_depth, is_nether);
+        let ce = self.column_ext(cc, x, z, lz, lx, est_min);
+        ce.roof.max(ce.ice.map(|ic| ic.start))
+    }
+
     /// `SurfaceRules.Context.getMinSurfaceLevel`'s four corner heights
     /// (`NoiseChunk.preliminarySurfaceLevel` at the chunk's corners); the nether's
     /// `preliminarySurfaceLevel` is not interpolated.
@@ -15416,18 +15437,16 @@ impl Gen {
         }
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
-        let surface_top = cc.wtop[lz * 16 + lx] as i32;
-        if surface_material_applies(y, surface_top) {
-            if let Some(st) = cc.mat(self, lx, lz, y) {
-                if st != u32::MAX {
-                    return self.vein_override(&cc, x, y, z, st);
-                }
+        // Vanilla `SurfaceSystem.buildSurface` (`dzq.class`) applies surface rules to
+        // every `defaultBlock` (`stone`) cell in the column, including aquifer barriers
+        // (`d <= 0.0 && aq.is_none()`) far below water surface `cc.wtop` (e.g., ocean
+        // floors at `y = 31..45` under `wtop = 62`).
+        if let Some(st) = cc.mat(self, lx, lz, y) {
+            if st != u32::MAX {
+                return self.vein_override(&cc, x, y, z, st);
             }
         }
-        match aq {
-            Some(st) => st,
-            None => self.deep_state_cached(x, y, z, &cc),
-        }
+        self.deep_state_cached(x, y, z, &cc)
     }
 
     /// `frozenOceanExtension`'s write at a cell the aquifer already answered: its snow
@@ -15804,15 +15823,14 @@ impl Gen {
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
         let m = mats.get_or_insert_with(|| cc.surface_mats(self));
-        // Vanilla applies the surface stage to the finished column, so its writes answer
-        // before the aquifer's does at the same cell. Two ranges ask: a column the
-        // extensions raised (`ext_lo`, where `frozenOceanExtension`'s ice replaces air
-        // and water) and the barrier cell the aquifer declines below the surface.
+        // Vanilla applies the surface stage (`SurfaceSystem.buildSurface`, `dzq.class`)
+        // to the finished column: both extension cells (`ext_range`, where
+        // `frozenOceanExtension` replaces air/water) and every aquifer barrier cell
+        // (`aq.is_none()`, which writes `defaultBlock` `stone` regardless of depth
+        // below `cc.wtop`, e.g., lukewarm ocean floors at `y = 31..45` under `wtop = 62`).
         let (ext_low, ext_high) = m.ext_range[lz * 16 + lx];
         let in_ext = y >= i32::from(ext_low) && y <= i32::from(ext_high);
-        if in_ext
-            || (aq.is_none() && surface_material_applies(y, cc.wtop[lz * 16 + lx] as i32))
-        {
+        if in_ext || aq.is_none() {
             if let Some(st) = mat_in(m, lx, lz, y) {
                 if st != u32::MAX {
                     let st = self.vein_override(cc, x, y, z, st);
@@ -16205,34 +16223,58 @@ impl Gen {
     pub(crate) fn top_ws(&mut self, x: i32, z: i32) -> i32 {
         let cx = x >> 4;
         let cz = z >> 4;
+        let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         if self.beard_depth > 0 {
             // Same first hit as `cols`: a final column already in `col_c` wins, so a
             // bearded answer for a chunk built earlier in this round is preserved.
             if let Some(c) = self.col_c.get(&(cx, cz)) {
                 m3_inc_split(M3_COLS_HIT_OWNER, M3_COLS_HIT_WORKER);
-                return c.wtop((x & 15) as usize, (z & 15) as usize) + 1;
+                return c.wtop(lx, lz) + 1;
             }
             return self.base_col_wtop_cached(x, z) + 1;
         }
         match self.cols(cx, cz) {
-            Some(c) => c.wtop((x & 15) as usize, (z & 15) as usize) + 1,
+            Some(c) => {
+                let mut top = c.wtop(lx, lz) + 1;
+                // During FEATURES (`pop_active.is_some()`), `SurfaceSystem.buildSurface`
+                // has already run and `ProtoChunk.setBlockState` raised heightmaps over
+                // `frozenOceanExtension` icebergs and `erodedBadlandsExtension` pillars.
+                // Raising the column bound here lets `FreezeTop` and heightmap-driven
+                // features scan down from the true iceberg/pillar top instead of stopping
+                // at `sea + 1`, while keeping pre-surface structure starts unchanged.
+                if self.pop_active.is_some() {
+                    if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, &c) {
+                        top = top.max(ext_top + 1);
+                    }
+                }
+                top
+            }
             None => self.min_y,
         }
     }
     /// OCEAN_FLOOR_WG-style height (first solid + 1). See [`Gen::top_ws`] for the
-    /// `beard_depth > 0` single-column path.
+    /// `beard_depth > 0` single-column path and post-surface extension bound.
     pub(crate) fn top_oc(&mut self, x: i32, z: i32) -> i32 {
         let cx = x >> 4;
         let cz = z >> 4;
+        let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         if self.beard_depth > 0 {
             if let Some(c) = self.col_c.get(&(cx, cz)) {
                 m3_inc_split(M3_COLS_HIT_OWNER, M3_COLS_HIT_WORKER);
-                return c.surface((x & 15) as usize, (z & 15) as usize) + 1;
+                return c.surface(lx, lz) + 1;
             }
             return self.base_col_surf_cached(x, z) + 1;
         }
         match self.cols(cx, cz) {
-            Some(c) => c.surface((x & 15) as usize, (z & 15) as usize) + 1,
+            Some(c) => {
+                let mut top = c.surface(lx, lz) + 1;
+                if self.pop_active.is_some() {
+                    if let Some(ext_top) = self.surface_ext_column_top(cx, cz, lx, lz, &c) {
+                        top = top.max(ext_top + 1);
+                    }
+                }
+                top
+            }
             None => self.min_y,
         }
     }
@@ -20895,13 +20937,47 @@ mod wg_tests {
         }
     }
 
+    /// Vanilla `SurfaceSystem.buildSurface` (`dzq.class`) evaluates surface rules on every
+    /// `defaultBlock` (`stone`) cell in `[est_min..scan_top]`, including aquifer barriers
+    /// (`d <= 0.0 && aq.is_none()`) far below the ocean surface (`wtop = 62`). Measured on
+    /// seed 0 `minecraft:lukewarm_ocean` chunk `(29, 21)`: `(466, 33, 344)` is `sand` and
+    /// `(464, 32, 339)` above an air cave is `sandstone`, both well below `wtop - 4 = 58`.
     #[test]
-    fn the_surface_material_window_stops_at_deep_solids() {
-        assert!(surface_material_applies(62, 62));
-        assert!(surface_material_applies(59, 62));
-        assert!(surface_material_applies(58, 62));
-        assert!(!surface_material_applies(57, 62));
-        assert!(!surface_material_applies(33, 62));
+    fn aquifer_barrier_below_ocean_receives_surface_material() {
+        let _guard = crate::world_guard();
+        let _guard = lock_gen();
+        assert!(init(0, crate::name_to_state));
+        let Some(data) = worldgen_test_support::data_snapshot() else {
+            return;
+        };
+        let mut g = Gen::fresh_scratch(data);
+        let cc = g.cols(29, 21).expect("columns for lukewarm_ocean (29, 21)");
+        let reg = breg().expect("registry");
+        let sand = reg.state_of("minecraft:sand", None);
+        let sandstone = reg.state_of("minecraft:sandstone", None);
+
+        for (x, y, z, expected, label) in [
+            (466, 33, 344, sand, "sand"),
+            (464, 32, 339, sandstone, "sandstone"),
+        ] {
+            let d = g.block_density(&cc, x, y, z);
+            assert!(d <= 0.0, "({x},{y},{z}) must be a non-positive density barrier");
+            assert_eq!(
+                g.aq_state(x, y, z, d),
+                None,
+                "({x},{y},{z}) must be an aquifer barrier (defaultBlock stone)"
+            );
+            let (marked_state, _) = g.terrain_cell_marked(&cc, x, y, z);
+            assert_eq!(
+                marked_state, expected,
+                "terrain_cell_marked({x},{y},{z}) must apply SurfaceSystem {label}"
+            );
+            let direct_state = g.block_state_at(x, y, z, |_, _, _| {});
+            assert_eq!(
+                direct_state, expected,
+                "block_state_at({x},{y},{z}) must apply SurfaceSystem {label}"
+            );
+        }
     }
 
     /// The terrain stage files a mark on the cell the fill wrote a *settled* fluid into, and
@@ -22073,6 +22149,44 @@ mod wg_tests {
             pillars > 0,
             "none of the eroded-badlands fixtures raised a pillar: the badlands half of the \
              reach is not exercised"
+        );
+    }
+
+    /// During `FEATURES` (`pop_active.is_some()`), `top_ws`/`top_oc` must raise their
+    /// upper scan bound over `frozen_ocean` iceberg columns so `freeze_top_layer` and
+    /// heightmap-driven features discover `snow_block`/`packed_ice` above `sea + 1`,
+    /// while pre-surface queries (`pop_active.is_none()` or `beard_depth > 0`) keep the
+    /// noise-only column height.
+    #[test]
+    fn frozen_ocean_top_ws_and_top_oc_include_iceberg_height_during_features() {
+        let _guard = crate::world_guard();
+        let _guard = lock_gen();
+        let mut g = Gen::load_preset_uncached(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("datapack");
+
+        // Native seed 0 chunk (-182, 175) column (7, 2) has a frozen_ocean iceberg
+        // reaching y=93 (snow_block) where vanilla places snow[layers=1] at y=94.
+        let (cx, cz) = (-182, 175);
+        let (x, z) = (cx * 16 + 7, cz * 16 + 2);
+        let pre_ws = g.top_ws(x, z);
+        let pre_oc = g.top_oc(x, z);
+        assert!(
+            pre_ws <= g.sea + 1,
+            "pre-surface top_ws {pre_ws} must stay at noise/sea level"
+        );
+
+        g.pop_active = Some((cx, cz));
+        let post_ws = g.top_ws(x, z);
+        let post_oc = g.top_oc(x, z);
+        g.pop_active = None;
+
+        assert!(
+            post_ws > 90 && post_ws > pre_ws,
+            "FEATURES top_ws {post_ws} must cover iceberg top above pre-surface {pre_ws}"
+        );
+        assert!(
+            post_oc > 90 && post_oc > pre_oc,
+            "FEATURES top_oc {post_oc} must cover iceberg top above pre-surface {pre_oc}"
         );
     }
 

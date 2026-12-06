@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mod_adapter_core::blockstates::is_valid_resource_location;
-use mod_adapter_core::data_loader::LoadedModData;
+use mod_adapter_core::data_loader::{parse_json, JsonValue, LoadedModData};
 
 pub use mod_adapter_core::blockstates::{
     BlockDef, BlockRegistry, BlockStateEntry, PropertyDef, RegistryError, DEFAULT_BASE_STATE_ID,
@@ -242,6 +242,360 @@ pub fn create_registry_with_blockstates(
 ) -> Result<CreateBlockRegistry, RegistryError> {
     create_jar_first_registry(base_state_id, &core_create_block_defs(), blockstates)
         .map(JarFirstRegistry::into_registry)
+}
+
+// ---------- JAR blockstates/*.json harvesting & expansion ----------
+
+const MAX_BLOCKSTATE_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WHEN_DEPTH: usize = 32;
+const MAX_EXPANDED_COMBINATIONS: usize = 16_384;
+
+/// Model-application keys inside a variant entry object; used to distinguish
+/// a vanilla variant model object (`{"model": "...", "y": 90}`) from a
+/// Forge/NeoForge nested property map (`{"x": {...}, "y": {...}, "z": {...}}`).
+const VARIANT_MODEL_KEYS: &[&str] = &[
+    "model",
+    "x",
+    "y",
+    "z",
+    "uvlock",
+    "weight",
+    "textures",
+    "transform",
+    "submodel",
+    "custom",
+];
+
+/// The block id one `assets/<ns>/blockstates/<path>.json` archive member
+/// declares, if any.
+pub fn declared_blockstate_id(member: &str) -> Option<String> {
+    let rest = member.strip_prefix("assets/")?;
+    let stem = rest.strip_suffix(".json")?;
+    let (namespace, path) = stem.split_once('/')?;
+    if namespace.is_empty() {
+        return None;
+    }
+    let block = path.strip_prefix("blockstates/")?;
+    if block.is_empty() {
+        return None;
+    }
+    let id = format!("{namespace}:{block}");
+    is_valid_resource_location(&id).then_some(id)
+}
+
+/// Parse one `assets/<ns>/blockstates/<path>.json` payload into a deterministic
+/// list of [`PropertyDef`]s (sorted by property name and value).
+///
+/// Covers:
+/// - Vanilla `variants` selector keys (`"axis=x,powered=false"`, `"a|b"`, `""`,
+///   `"normal"`),
+/// - Forge/NeoForge nested property-map `variants` (`"axis": {"x": ..., "y": ...}`),
+/// - `multipart[].when` clauses including nested `AND` / `OR` arrays, `"a|b"`
+///   value unions, and JSON string / boolean / integer values,
+/// - Automatic completion of single-sided boolean properties observed in
+///   `multipart` conditions (e.g. `{"north": true}` expands to `["false", "true"]`).
+///
+/// Returns `None` only when the payload is not a valid blockstate JSON object.
+pub fn parse_blockstate_json(bytes: &[u8]) -> Option<Vec<PropertyDef>> {
+    let root = parse_json(bytes).ok()?;
+    parse_blockstate_json_value(&root)
+}
+
+/// [`parse_blockstate_json`] over an already-parsed [`JsonValue`].
+pub fn parse_blockstate_json_value(root: &JsonValue) -> Option<Vec<PropertyDef>> {
+    let obj = root.as_object()?;
+    let mut props: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut multipart_props: BTreeSet<String> = BTreeSet::new();
+    let mut seen_form = false;
+
+    if let Some(variants) = obj.get("variants").and_then(JsonValue::as_object) {
+        seen_form = true;
+        for (key, value) in variants {
+            let trimmed = key.trim();
+            if trimmed.is_empty() || trimmed == "normal" {
+                continue;
+            }
+            if trimmed.contains('=') {
+                record_selector_key(trimmed, &mut props);
+            } else if let Some(sub_obj) = value.as_object() {
+                // Nested Forge/NeoForge property map: `"axis": {"x": {...}, "y": {...}}`.
+                if !sub_obj.is_empty() && !is_variant_model_object(sub_obj) {
+                    for sub_key in sub_obj.keys() {
+                        record_property_values(trimmed, sub_key, &mut props);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(multipart) = obj.get("multipart").and_then(JsonValue::as_array) {
+        seen_form = true;
+        for part in multipart {
+            if let Some(when) = part
+                .as_object()
+                .and_then(|o| o.get("when"))
+                .and_then(JsonValue::as_object)
+            {
+                record_when_clause(when, &mut props, &mut multipart_props, 0);
+            }
+        }
+    }
+
+    if !seen_form {
+        return None;
+    }
+
+    // In multipart blockstates (such as Create's `fluid_pipe`), boolean
+    // properties frequently appear only on one side (`{"north": true}`) because
+    // the `false` state simply omits that sub-model. Complete the boolean pair
+    // so Cartesian state expansion matches the full blockstate space.
+    for prop_name in &multipart_props {
+        if let Some(values) = props.get_mut(prop_name) {
+            if values.len() == 1 && (values.contains("true") || values.contains("false")) {
+                values.insert("false".to_string());
+                values.insert("true".to_string());
+            }
+        }
+    }
+
+    Some(
+        props
+            .into_iter()
+            .filter(|(_, values)| !values.is_empty())
+            .map(|(name, values)| PropertyDef {
+                name,
+                values: values.into_iter().collect(),
+            })
+            .collect(),
+    )
+}
+
+fn is_variant_model_object(obj: &BTreeMap<String, JsonValue>) -> bool {
+    obj.iter().all(|(k, v)| {
+        if !VARIANT_MODEL_KEYS.contains(&k.as_str()) {
+            return false;
+        }
+        match k.as_str() {
+            "x" | "y" | "z" | "weight" => matches!(v, JsonValue::Number(_)),
+            "model" => matches!(v, JsonValue::String(_)),
+            "uvlock" => matches!(v, JsonValue::Bool(_)),
+            _ => true,
+        }
+    })
+}
+
+fn record_selector_key(key: &str, props: &mut BTreeMap<String, BTreeSet<String>>) {
+    for pair in key.split(',') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        record_property_values(name.trim(), value.trim(), props);
+    }
+}
+
+fn record_when_clause(
+    when: &BTreeMap<String, JsonValue>,
+    props: &mut BTreeMap<String, BTreeSet<String>>,
+    multipart_props: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_WHEN_DEPTH {
+        return;
+    }
+    for (name, value) in when {
+        if name == "OR" || name == "AND" {
+            if let Some(sub_clauses) = value.as_array() {
+                for sub in sub_clauses {
+                    if let Some(sub_obj) = sub.as_object() {
+                        record_when_clause(sub_obj, props, multipart_props, depth + 1);
+                    }
+                }
+            }
+            continue;
+        }
+        let prop_name = name.trim();
+        if prop_name.is_empty() {
+            continue;
+        }
+        match value {
+            JsonValue::String(text) => {
+                record_property_values(prop_name, text, props);
+                multipart_props.insert(prop_name.to_string());
+            }
+            JsonValue::Bool(flag) => {
+                record_property_values(prop_name, if *flag { "true" } else { "false" }, props);
+                multipart_props.insert(prop_name.to_string());
+            }
+            JsonValue::Number(num) if num.is_finite() => {
+                let text = if num.fract().abs() < f64::EPSILON
+                    && *num >= i64::MIN as f64
+                    && *num <= i64::MAX as f64
+                {
+                    format!("{}", *num as i64)
+                } else {
+                    num.to_string()
+                };
+                record_property_values(prop_name, &text, props);
+                multipart_props.insert(prop_name.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_property_values(
+    name: &str,
+    value: &str,
+    props: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let entry = props.entry(name.to_string()).or_default();
+    for v in value.split('|') {
+        let v = v.trim();
+        if !v.is_empty() {
+            entry.insert(v.to_string());
+        }
+    }
+}
+
+fn merge_property_defs(existing: &mut Vec<PropertyDef>, incoming: Vec<PropertyDef>) {
+    let mut merged: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for prop in existing.drain(..).chain(incoming) {
+        let entry = merged.entry(prop.name).or_default();
+        for val in prop.values {
+            entry.insert(val);
+        }
+    }
+    for (name, values) in merged {
+        if !values.is_empty() {
+            existing.push(PropertyDef {
+                name,
+                values: values.into_iter().collect(),
+            });
+        }
+    }
+}
+
+/// Expand a block's [`PropertyDef`] list into all concrete `(property, value)`
+/// combinations in deterministic Cartesian order. Returns `None` if any
+/// property has no values or the Cartesian product exceeds
+/// [`MAX_EXPANDED_COMBINATIONS`].
+pub fn expand_property_combinations(
+    properties: &[PropertyDef],
+) -> Option<Vec<Vec<(String, String)>>> {
+    let mut total = 1usize;
+    for prop in properties {
+        if prop.values.is_empty() {
+            return None;
+        }
+        total = total.checked_mul(prop.values.len())?;
+        if total > MAX_EXPANDED_COMBINATIONS {
+            return None;
+        }
+    }
+    let mut states: Vec<Vec<(String, String)>> = vec![Vec::with_capacity(properties.len())];
+    for prop in properties {
+        let mut next = Vec::with_capacity(states.len() * prop.values.len());
+        for state in &states {
+            for value in &prop.values {
+                let mut extended = state.clone();
+                extended.push((prop.name.clone(), value.clone()));
+                next.push(extended);
+            }
+        }
+        states = next;
+    }
+    Some(states)
+}
+
+/// Aggregate result of harvesting `assets/<ns>/blockstates/*.json` across a
+/// directory of mod JARs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JarHarvestedBlockstates {
+    /// Parsed blockstate property tables keyed by canonical `<ns>:<path>`.
+    pub blockstates: BTreeMap<String, Vec<PropertyDef>>,
+    /// Archives successfully indexed.
+    pub jars_indexed: usize,
+    /// Archives rejected as unreadable or malformed.
+    pub jars_rejected: usize,
+    /// Blockstate JSON entries that could not be parsed.
+    pub malformed_entries: usize,
+}
+
+/// Harvest all `assets/<ns>/blockstates/*.json` tables from an in-memory JAR
+/// (Stored or Deflate, including one level of nested Jar-in-Jar) using
+/// [`parse_blockstate_json`].
+pub fn harvest_blockstates_from_zip(
+    zip_bytes: &[u8],
+) -> Result<BTreeMap<String, Vec<PropertyDef>>, megu_core::zip_archive::ZipError> {
+    let index = megu_core::zip_archive::ZipSliceIndex::open_filtered(zip_bytes, |member| {
+        declared_blockstate_id(member).is_some()
+    })?;
+    let mut out: BTreeMap<String, Vec<PropertyDef>> = BTreeMap::new();
+    for entry in index.entries() {
+        let Some(block_id) = declared_blockstate_id(&entry.name) else {
+            continue;
+        };
+        let Ok(payload) = index.read_entry(&entry.name, MAX_BLOCKSTATE_JSON_BYTES) else {
+            continue;
+        };
+        let Some(props) = parse_blockstate_json(&payload) else {
+            continue;
+        };
+        out.entry(block_id)
+            .and_modify(|existing| merge_property_defs(existing, props.clone()))
+            .or_insert(props);
+    }
+    Ok(out)
+}
+
+/// Harvest all `assets/<ns>/blockstates/*.json` tables from every `.jar` file
+/// in `dir` in deterministic filename order.
+pub fn harvest_blockstates_from_dir(dir: &Path) -> JarHarvestedBlockstates {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return JarHarvestedBlockstates::default();
+    };
+    let mut jars: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        })
+        .collect();
+    jars.sort();
+
+    let mut harvested = JarHarvestedBlockstates::default();
+    for jar in &jars {
+        let Ok(index) = megu_core::zip_archive::LazyZipIndex::open_filtered(jar, |member| {
+            declared_blockstate_id(member).is_some()
+        }) else {
+            harvested.jars_rejected += 1;
+            continue;
+        };
+        harvested.jars_indexed += 1;
+        for entry in index.entries() {
+            let Some(block_id) = declared_blockstate_id(&entry.name) else {
+                continue;
+            };
+            let Ok(payload) = index.read_entry(&entry.name, MAX_BLOCKSTATE_JSON_BYTES) else {
+                harvested.malformed_entries += 1;
+                continue;
+            };
+            let Some(props) = parse_blockstate_json(&payload) else {
+                harvested.malformed_entries += 1;
+                continue;
+            };
+            harvested
+                .blockstates
+                .entry(block_id)
+                .and_modify(|existing| merge_property_defs(existing, props.clone()))
+                .or_insert(props);
+        }
+    }
+    harvested
 }
 
 // ---------- the modded item table ----------
@@ -1634,5 +1988,252 @@ mod tests {
             "megu-blockstates-{tag}-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    // ---------- JAR blockstates/*.json parser & fallback reduction ----------
+
+    #[test]
+    fn parse_blockstate_json_covers_variants_multipart_and_or_bool_number_and_nested() {
+        // Create 6.x fluid_pipe-style multipart JSON using JSON boolean literals
+        // on only the `true` side: single-sided booleans must expand to
+        // `["false", "true"]` so the full 2^7 = 128 state space is recovered.
+        let fluid_pipe_json = br#"{
+            "multipart": [
+                {"when": {"north": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"south": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"east": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"west": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"up": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"down": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"AND": [{"waterlogged": true}, {"OR": [{"north": false}, {"south": "true|false"}]}]}, "apply": {"model": "create:block/fluid_pipe/casing"}}
+            ]
+        }"#;
+        let pipe_props = parse_blockstate_json(fluid_pipe_json).expect("fluid_pipe parses");
+        let pipe_names: Vec<&str> = pipe_props.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            pipe_names,
+            vec!["down", "east", "north", "south", "up", "waterlogged", "west"]
+        );
+        for prop in &pipe_props {
+            assert_eq!(prop.values, vec!["false", "true"], "{}", prop.name);
+        }
+        let pipe_combos = expand_property_combinations(&pipe_props).expect("pipe expands");
+        assert_eq!(pipe_combos.len(), 128);
+
+        // Nested AND/OR + integer values in multipart.
+        let tiered_json = br#"{
+            "multipart": [
+                {"when": {"AND": [{"level": 0}, {"facing": "north|south"}]}, "apply": {"model": "create:block/a"}},
+                {"when": {"OR": [{"level": 1}, {"level": 2}]}, "apply": {"model": "create:block/b"}}
+            ]
+        }"#;
+        let tiered_props = parse_blockstate_json(tiered_json).expect("tiered parses");
+        assert_eq!(
+            tiered_props,
+            vec![
+                PropertyDef::new("facing", &["north", "south"]),
+                PropertyDef::new("level", &["0", "1", "2"]),
+            ]
+        );
+
+        // Forge/NeoForge nested variants property map.
+        let nested_variants_json = br#"{
+            "variants": {
+                "axis": {
+                    "x": {"model": "create:block/shaft"},
+                    "y": {"model": "create:block/shaft"},
+                    "z": {"model": "create:block/shaft"}
+                }
+            }
+        }"#;
+        let nested_props = parse_blockstate_json(nested_variants_json).expect("nested parses");
+        assert_eq!(nested_props, vec![PropertyDef::new("axis", &["x", "y", "z"])]);
+
+        // Empty selector (`""` / `"normal"`) produces a valid 0-property block.
+        assert_eq!(
+            parse_blockstate_json(br#"{"variants":{"":{"model":"create:block/depot"}}}"#),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_blockstate_json(br#"{"variants":{"normal":{"model":"create:block/depot"}}}"#),
+            Some(vec![])
+        );
+
+        // Non-blockstate JSON fails closed as `None`.
+        assert_eq!(parse_blockstate_json(br#"{"parent":"block/cube_all"}"#), None);
+        assert_eq!(parse_blockstate_json(b"not json"), None);
+    }
+
+    #[test]
+    fn expand_property_combinations_produces_deterministic_cartesian_product() {
+        let props = vec![
+            PropertyDef::new("axis", &["x", "y", "z"]),
+            PropertyDef::new("powered", &["false", "true"]),
+        ];
+        let combos = expand_property_combinations(&props).expect("expands");
+        assert_eq!(combos.len(), 6);
+        assert_eq!(
+            combos[0],
+            vec![
+                ("axis".to_string(), "x".to_string()),
+                ("powered".to_string(), "false".to_string()),
+            ]
+        );
+        assert_eq!(
+            combos[5],
+            vec![
+                ("axis".to_string(), "z".to_string()),
+                ("powered".to_string(), "true".to_string()),
+            ]
+        );
+        assert_eq!(expand_property_combinations(&[]), Some(vec![vec![]]));
+        assert_eq!(
+            expand_property_combinations(&[PropertyDef::new("empty", &[])]),
+            None
+        );
+    }
+
+    #[test]
+    fn harvest_blockstates_from_zip_reduces_name_fallback_blocks_for_create_6x() {
+        let baseline = create_jar_first_registry(
+            DEFAULT_BASE_STATE_ID,
+            &core_create_block_defs(),
+            &BTreeMap::new(),
+        )
+        .expect("baseline registry");
+        assert_eq!(baseline.provenance().name_fallback_blocks, 31);
+        assert_eq!(baseline.provenance().jar_blockstate_blocks, 0);
+
+        let fluid_pipe = br#"{
+            "multipart": [
+                {"when": {"north": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"south": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"east": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"west": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"up": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"down": true}, "apply": {"model": "create:block/fluid_pipe/side"}},
+                {"when": {"waterlogged": true}, "apply": {"model": "create:block/fluid_pipe/rim"}}
+            ]
+        }"#;
+        let clutch = br#"{
+            "multipart": [
+                {"when": {"AND": [{"axis": "x|y|z"}, {"powered": true}]}, "apply": {"model": "create:block/clutch_on"}}
+            ]
+        }"#;
+        let shaft = br#"{
+            "variants": {
+                "axis": {
+                    "x": {"model": "create:block/shaft"},
+                    "y": {"model": "create:block/shaft"},
+                    "z": {"model": "create:block/shaft"}
+                }
+            }
+        }"#;
+        let depot = br#"{"variants":{"":{"model":"create:block/depot"}}}"#;
+        let steam_engine = br#"{
+            "variants": {
+                "face=ceiling,facing=east,waterlogged=false": {"model": "create:block/steam_engine"},
+                "face=floor,facing=north,waterlogged=true": {"model": "create:block/steam_engine"},
+                "face=wall,facing=south,waterlogged=false": {"model": "create:block/steam_engine"},
+                "face=wall,facing=west,waterlogged=true": {"model": "create:block/steam_engine"}
+            }
+        }"#;
+        let encased_pipe = br#"{
+            "multipart": [
+                {"when": {"north": true}, "apply": {"model": "create:block/encased_pipe/open"}},
+                {"when": {"south": true}, "apply": {"model": "create:block/encased_pipe/open"}}
+            ]
+        }"#;
+
+        let jar = stored_zip(&[
+            ("assets/create/blockstates/fluid_pipe.json", fluid_pipe.as_slice()),
+            ("assets/create/blockstates/clutch.json", clutch.as_slice()),
+            ("assets/create/blockstates/shaft.json", shaft.as_slice()),
+            ("assets/create/blockstates/depot.json", depot.as_slice()),
+            (
+                "assets/create/blockstates/steam_engine.json",
+                steam_engine.as_slice(),
+            ),
+            (
+                "assets/create/blockstates/encased_fluid_pipe.json",
+                encased_pipe.as_slice(),
+            ),
+            // Non-blockstate JSON must be ignored.
+            ("assets/create/models/block/depot.json", b"{}".as_slice()),
+        ]);
+
+        let harvested = harvest_blockstates_from_zip(&jar).expect("harvest zip");
+        assert_eq!(harvested.len(), 6);
+
+        let built = create_jar_first_registry(
+            DEFAULT_BASE_STATE_ID,
+            &core_create_block_defs(),
+            &harvested,
+        )
+        .expect("merged registry");
+        let prov = built.provenance();
+        assert!(prov.jar_blockstates_loaded);
+        assert_eq!(prov.jar_blockstate_blocks, 6);
+        // 5 of the 31 built-in catalog blocks were promoted from NameFallback to
+        // JarBlockstates (plus 1 JAR-only block `encased_fluid_pipe`).
+        assert_eq!(prov.name_fallback_blocks, 26);
+        assert!(prov.name_fallback_blocks < baseline.provenance().name_fallback_blocks);
+
+        for id in [
+            "create:fluid_pipe",
+            "create:clutch",
+            "create:shaft",
+            "create:depot",
+            "create:steam_engine",
+            "create:encased_fluid_pipe",
+        ] {
+            assert_eq!(
+                built.provenance_of(id),
+                Some(Provenance::JarBlockstates),
+                "{id}"
+            );
+        }
+        assert_eq!(state_count(built.registry(), "create:fluid_pipe"), 128);
+        assert_eq!(state_count(built.registry(), "create:clutch"), 6);
+        assert_eq!(state_count(built.registry(), "create:shaft"), 3);
+        assert_eq!(state_count(built.registry(), "create:depot"), 1);
+        assert_eq!(state_count(built.registry(), "create:steam_engine"), 24);
+        assert_eq!(state_count(built.registry(), "create:encased_fluid_pipe"), 4);
+    }
+
+    #[test]
+    fn harvest_blockstates_from_dir_reads_jar_directory_and_reduces_fallback() {
+        let dir = temp_dir("jar-blockstates-harvest");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let jar = stored_zip(&[
+            (
+                "assets/create/blockstates/hand_crank.json",
+                br#"{"variants":{"facing=down|east|north|south|up|west,waterlogged=false|true":{"model":"create:block/hand_crank"}}}"#.as_slice(),
+            ),
+            (
+                "assets/create/blockstates/stressometer.json",
+                br#"{"multipart":[{"when":{"AND":[{"axis_along_first":true},{"facing":"down|east|north|south|up|west"}]},"apply":{"model":"create:block/stressometer"}}]}"#.as_slice(),
+            ),
+        ]);
+        std::fs::write(dir.join("create-6.0.10.jar"), &jar).expect("write jar");
+
+        let harvested = harvest_blockstates_from_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(harvested.jars_indexed, 1);
+        assert_eq!(harvested.jars_rejected, 0);
+        assert_eq!(harvested.malformed_entries, 0);
+        assert_eq!(harvested.blockstates.len(), 2);
+
+        let built = create_jar_first_registry(
+            DEFAULT_BASE_STATE_ID,
+            &core_create_block_defs(),
+            &harvested.blockstates,
+        )
+        .expect("registry from dir");
+        assert_eq!(built.provenance().jar_blockstate_blocks, 2);
+        assert_eq!(built.provenance().name_fallback_blocks, 29);
+        assert_eq!(state_count(built.registry(), "create:hand_crank"), 12);
+        assert_eq!(state_count(built.registry(), "create:stressometer"), 12);
     }
 }

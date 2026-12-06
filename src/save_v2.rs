@@ -13826,4 +13826,145 @@ mod w12_p0_container_persistence_tests {
             "furnace output survives cold restart"
         );
     }
+
+    #[test]
+    fn legacy_svp1_and_svx1_decode_and_upgrade_to_svp2_svx2() {
+        let mut body = Vec::new();
+        // spawn_pitch = 12.5, 0 players, 0 mobs, 0 raids
+        body.extend_from_slice(&12.5_f32.to_be_bytes());
+        body.push(0);
+        body.push(0);
+        body.push(0);
+        // Legacy SVX1 extension: all COMMAND_GAMERULE_DEFAULTS + 0 mob attributes (no raid roster).
+        body.extend_from_slice(SAVE_ENTITY_RULES_MAGIC);
+        megu_core::varint::write_varlong_i64(COMMAND_GAMERULE_DEFAULTS.len() as i64, &mut body);
+        for &(name, _, default) in COMMAND_GAMERULE_DEFAULTS.iter() {
+            megu_core::varint::write_varlong_i64(name.len() as i64, &mut body);
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&default.to_be_bytes());
+        }
+        body.push(0); // 0 mob attributes
+
+        // Wrap in legacy SVP1 footer.
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&body);
+        framed.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        framed.extend_from_slice(SAVE_STATE_MAGIC);
+
+        let (prefix, extracted) =
+            split_save_footer(&framed, SAVE_STATE_MAGIC).expect("split SVP1 footer");
+        assert!(prefix.is_empty());
+        let state = SaveState::read(extracted.expect("SVP1 body")).expect("decode SVP1+SVX1");
+        assert_eq!(state.spawn_pitch, 12.5);
+        assert_eq!(
+            state.gamerules.as_ref().map(Vec::len),
+            Some(COMMAND_GAMERULE_DEFAULTS.len())
+        );
+
+        // Fresh save emits SVP2 + SVX2 rather than legacy SVP1/SVX1.
+        let _guard = crate::test_support::global_world_test_guard();
+        let mut modern = Vec::new();
+        save_world_into(&mut modern);
+        assert!(
+            modern.windows(4).any(|w| w == SAVE_STATE_V2_MAGIC),
+            "modern save must emit SVP2"
+        );
+        assert!(
+            modern.windows(4).any(|w| w == SAVE_ENTITY_RULES_V2_MAGIC),
+            "modern save must emit SVX2"
+        );
+    }
+
+    #[test]
+    fn legacy_met2_and_met3_decode_and_upgrade_to_met4() {
+        let _guard = crate::test_support::global_world_test_guard();
+        for (magic, has_comps, expected_time) in [
+            (b"MET2", false, 4_200u64),
+            (b"MET3", true, 8_400u64),
+        ] {
+            inv_store().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut payload = Vec::new();
+            payload.push(0); // 0 Overworld chunks
+            payload.extend_from_slice(magic);
+            payload.push(0); // 0 mobs
+            payload.extend_from_slice(&expected_time.to_be_bytes());
+            // 1 offline player inventory ("alex", slot 0 -> item 1, count 7)
+            payload.push(1);
+            payload.extend_from_slice(&4u16.to_be_bytes());
+            payload.extend_from_slice(b"alex");
+            payload.push(1);
+            payload.extend_from_slice(&0i16.to_be_bytes());
+            payload.push(1);
+            payload.push(7);
+            if has_comps {
+                payload.push(0); // 0 components in MET3
+            }
+
+            load_world_from(&payload).expect("legacy MET2/MET3 load_world_from");
+            assert_eq!(WORLD_TIME.load(Ordering::Relaxed), expected_time);
+            assert_eq!(
+                inv_store()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get("alex")
+                    .and_then(|inv| inv.get(&0))
+                    .map(|s| (s.0, s.1)),
+                Some((1, 7)),
+                "{:?} inventory must survive migration",
+                std::str::from_utf8(magic)
+            );
+        }
+
+        // Re-saving upgrades to MET4.
+        let mut modern = Vec::new();
+        save_world_into(&mut modern);
+        assert!(
+            modern.windows(4).any(|w| w == b"MET4"),
+            "upgraded save must emit MET4"
+        );
+    }
+
+    #[test]
+    fn legacy_fal1_migrates_cell_to_falling_entity_and_resaves_as_fal2() {
+        let _guard = crate::test_support::global_world_test_guard();
+        let (fx, fy, fz): (i32, i32, i32) = (1_441, 72, -1_441);
+        let sand_state = 42u32;
+        falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // Payload with 1 Overworld chunk edit placing `sand_state` at (fx, fy, fz)
+        // and no MET* section so decode_legacy_meta leaves the cursor at FAL1.
+        let mut payload = Vec::new();
+        payload.push(1); // 1 Overworld chunk
+        payload.extend_from_slice(&(fx >> 4).to_be_bytes());
+        payload.extend_from_slice(&(fz >> 4).to_be_bytes());
+        payload.push(1); // 1 block edit in chunk
+        payload.extend_from_slice(&local_idx(fx, fy, fz).to_be_bytes());
+        megu_core::varint::write_varlong_i64(i64::from(sand_state), &mut payload);
+        payload.extend_from_slice(b"FAL1");
+        payload.push(1); // 1 falling cell
+        payload.extend_from_slice(&fx.to_be_bytes());
+        payload.extend_from_slice(&fy.to_be_bytes());
+        payload.extend_from_slice(&fz.to_be_bytes());
+
+        load_world_from(&payload).expect("legacy FAL1 load_world_from");
+        assert_eq!(
+            block_at(fx, fy, fz),
+            0,
+            "FAL1 migration clears the source block cell to air"
+        );
+        {
+            let queue = falling().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].state, sand_state);
+            assert_eq!((queue[0].x, queue[0].y, queue[0].z), (f64::from(fx) + 0.5, f64::from(fy), f64::from(fz) + 0.5));
+        }
+
+        let mut modern = Vec::new();
+        save_world_into(&mut modern);
+        assert!(
+            modern.windows(4).any(|w| w == b"FAL2"),
+            "upgraded save must emit FAL2"
+        );
+        falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }

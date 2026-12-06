@@ -411,51 +411,6 @@
     },
     {
       "check": "dead_server_config_field",
-      "symbol": "MEGU_RCON_PASSWORD",
-      "file": "src/server_config.rs",
-      "line": 301,
-      "reason": "server.properties rcon.password deliberately feeds both MEGU_RCON_PASSWORD and MEGU_RCON_PASS; the listener only reads MEGU_RCON_PASS \u2014 this is a documented dead alias.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.enable_query",
-      "file": "server-files/src/properties.rs",
-      "line": 752,
-      "reason": "GS4 query responder is not implemented; enable_query()/set_enable_query() only round-trip the file.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.query_port",
-      "file": "server-files/src/properties.rs",
-      "line": 762,
-      "reason": "GS4 query responder is not implemented; query_port()/set_query_port() only round-trip the file.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.enforce_secure_profile",
-      "file": "server-files/src/properties.rs",
-      "line": 772,
-      "reason": "Mojang signed-chat enforcement is not implemented; the accessor pair only round-trips the file.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.fair_play_policy",
-      "file": "server-files/src/properties.rs",
-      "line": 786,
-      "reason": "The whole-policy getter/setter is unused \u2014 server_init sets the five keys individually via doc_mut() and no runtime path reads fair_play_policy().",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
       "symbol": "ServerProperties.bool",
       "file": "server-files/src/properties.rs",
       "line": 1668,
@@ -507,51 +462,6 @@
       "reason": "enable-jmx-monitoring drives the JVM's JMX MBean server, a Java-only facility Megu's server does not expose; the accessor pair only round-trips the file.",
       "lane": "LT-WIRE-SERVER-PROPERTIES",
       "date": "2026-12-02"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerFairPlayPolicy.minimap_mode",
-      "file": "server-files/src/properties.rs",
-      "line": 505,
-      "reason": "ServerFairPlayPolicy is parsed with permissive defaults but fair_play_policy() is never called outside properties.rs \u2014 the minimap/radar/waypoint policy never reaches the client or session code.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerFairPlayPolicy.allow_cave_map",
-      "file": "server-files/src/properties.rs",
-      "line": 507,
-      "reason": "ServerFairPlayPolicy is parsed with permissive defaults but fair_play_policy() is never called outside properties.rs \u2014 the minimap/radar/waypoint policy never reaches the client or session code.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerFairPlayPolicy.allow_mob_radar",
-      "file": "server-files/src/properties.rs",
-      "line": 509,
-      "reason": "ServerFairPlayPolicy is parsed with permissive defaults but fair_play_policy() is never called outside properties.rs \u2014 the minimap/radar/waypoint policy never reaches the client or session code.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerFairPlayPolicy.player_radar_scope",
-      "file": "server-files/src/properties.rs",
-      "line": 511,
-      "reason": "ServerFairPlayPolicy is parsed with permissive defaults but fair_play_policy() is never called outside properties.rs \u2014 the minimap/radar/waypoint policy never reaches the client or session code.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerFairPlayPolicy.allow_waypoint_teleport",
-      "file": "server-files/src/properties.rs",
-      "line": 514,
-      "reason": "ServerFairPlayPolicy is parsed with permissive defaults but fair_play_policy() is never called outside properties.rs \u2014 the minimap/radar/waypoint policy never reaches the client or session code.",
-      "lane": "SERVER-PROPERTIES",
-      "date": "2026-11-24"
     },
     {
       "check": "unwired_subsystem_entry",

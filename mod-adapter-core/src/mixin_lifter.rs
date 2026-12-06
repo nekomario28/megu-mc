@@ -3106,6 +3106,767 @@ pub fn extract_entity_ai_spec(bytes: &[u8]) -> Result<ExtractedEntityAiSpec, VmE
     })
 }
 
+// ---------------------------------------------------------------------------
+// Tier-2 (`BoundedJvmShim`) static lifting for simple `@Accessor` (read/write)
+// and simple forwarding `@Invoker` sites — strictly fail-closed to Tier 3.
+// ---------------------------------------------------------------------------
+
+/// Direction of a Tier-2 statically lifted `@Accessor` binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorAccessKind {
+    /// Simple field read (`get*`/`is*`, `()T`).
+    Read,
+    /// Simple field write (`set*`, `(T)V`).
+    Write,
+}
+
+impl AccessorAccessKind {
+    /// Stable operator-facing name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+impl fmt::Display for AccessorAccessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of statically verifying one member handler's JVM bytecode for Tier-2
+/// proxy safety.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberBytecodeVerdict {
+    /// Abstract Mixin interface method (empty `Code`) or straight-line simple
+    /// field read/write / method forward with no forbidden host references.
+    SimpleProxy,
+    /// Handler contains an unsupported opcode (control flow, `invokedynamic`,
+    /// allocation, exception throw, monitor, or truncated/undefined bytecode).
+    UnsupportedOpcode(u8),
+    /// Handler references a forbidden host class (reflection, IO, native, etc.).
+    ForbiddenHostReference,
+    /// Class bytes could not be parsed or the requested method was not found.
+    MalformedClass,
+}
+
+/// Structured fail-closed rejection reason keeping a member site at Tier 3
+/// (`RequiresFallback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier2MemberRejection {
+    /// Site is neither `@Accessor` nor `@Invoker`.
+    UnsupportedAnnotation,
+    /// Handler captures local variables — complex capture stays Tier 3.
+    CapturesLocals,
+    /// Handler bytecode contains unsupported opcodes or forbidden references.
+    UnsupportedBytecode,
+    /// Target class is a forbidden host class (reflection/IO/native/etc.).
+    ForbiddenHostClass,
+    /// `@Invoker` targets a constructor (`<init>`/`<clinit>`).
+    ConstructorTarget,
+    /// Handler name or JVM descriptor is not a provably simple field
+    /// read/write or simple method forward.
+    OpaqueSignature,
+    /// Attempted write (`set*`) to a read-only/constant allowlisted field.
+    ReadOnlyFieldWrite,
+    /// `(target class, field)` is outside the verified Tier-2 field tables.
+    UnknownField,
+    /// `(target class, method)` is outside the verified Tier-2 forward tables.
+    UnknownMethod,
+}
+
+impl Tier2MemberRejection {
+    /// Stable operator-facing reason.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnsupportedAnnotation => "not an @Accessor or @Invoker site",
+            Self::CapturesLocals => "handler captures locals — complex capture stays Tier 3",
+            Self::UnsupportedBytecode => {
+                "handler bytecode contains unsupported opcodes or forbidden references — stays Tier 3"
+            }
+            Self::ForbiddenHostClass => "target class is a forbidden host class — stays Tier 3",
+            Self::ConstructorTarget => {
+                "@Invoker targets a constructor (<init>/<clinit>) — stays Tier 3"
+            }
+            Self::OpaqueSignature => {
+                "handler signature is not a provably simple field read/write or method forward"
+            }
+            Self::ReadOnlyFieldWrite => {
+                "@Accessor write targets a read-only or constant field — stays Tier 3"
+            }
+            Self::UnknownField => "field is outside the verified Tier-2 accessor table",
+            Self::UnknownMethod => "method is outside the verified Tier-2 invoker forward table",
+        }
+    }
+}
+
+impl fmt::Display for Tier2MemberRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One simple read or write `@Accessor` site statically lifted to Tier 2
+/// (`BoundedJvmShim`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiftedTier2AccessorBinding {
+    pub site: MixinSite,
+    /// Canonical `Class#field` display (`Entity#yRot`).
+    pub field: String,
+    pub access: AccessorAccessKind,
+    pub value_kind: AccessorValueKind,
+    pub tier: crate::fallback::ExecutionTier,
+}
+
+/// One simple forwarding `@Invoker` site statically lifted to Tier 2
+/// (`BoundedJvmShim`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiftedTier2InvokerBinding {
+    pub site: MixinSite,
+    /// Canonical `Class#method` display (`Entity#setRot`).
+    pub method: String,
+    /// `true` when the target also belongs to the pure read-only query table.
+    pub is_read_only: bool,
+    pub tier: crate::fallback::ExecutionTier,
+}
+
+/// Deterministic Tier-2 lifting plan for `@Accessor` (read/write) and
+/// `@Invoker` (simple method forward) sites. Strictly fail-closed: any single
+/// rejected site keeps [`Self::tier`] at `RequiresFallback` (Tier 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiftedTier2MemberPlan {
+    pub accessors: Vec<LiftedTier2AccessorBinding>,
+    pub invokers: Vec<LiftedTier2InvokerBinding>,
+    pub rejected: Vec<(MixinSite, Tier2MemberRejection)>,
+}
+
+impl LiftedTier2MemberPlan {
+    /// `true` when every presented `@Accessor`/`@Invoker` site lifted cleanly.
+    pub fn is_fully_lifted(&self) -> bool {
+        self.rejected.is_empty()
+    }
+
+    /// Execution tier satisfied by this member surface: `BoundedJvmShim`
+    /// (Tier 2) when every site lifted and at least one binding was produced,
+    /// otherwise `RequiresFallback` (Tier 3).
+    pub fn tier(&self) -> crate::fallback::ExecutionTier {
+        if self.rejected.is_empty() && (!self.accessors.is_empty() || !self.invokers.is_empty()) {
+            crate::fallback::ExecutionTier::BoundedJvmShim
+        } else {
+            crate::fallback::ExecutionTier::RequiresFallback
+        }
+    }
+}
+
+/// Plain mutable stored vanilla fields that may lift as Tier-2 `@Accessor`
+/// writes (`set*`, `(T)V`) under `BoundedJvmShim`. Constant, registry-internal,
+/// and owner-identity fields deliberately stay absent so writes to them fail
+/// closed as [`Tier2MemberRejection::ReadOnlyFieldWrite`].
+const SAFE_WRITABLE_ACCESSOR_FIELDS: &[SafeAccessorField] = &[
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        fields: &["yRot"],
+        canonical: "Entity#yRot",
+        kind: AccessorValueKind::Float,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        fields: &["xRot"],
+        canonical: "Entity#xRot",
+        kind: AccessorValueKind::Float,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        fields: &["onGround"],
+        canonical: "Entity#onGround",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/LivingEntity",
+            "net/minecraft/class_1309",
+        ],
+        fields: &["health"],
+        canonical: "LivingEntity#health",
+        kind: AccessorValueKind::Float,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/item/ItemStack",
+            "net/minecraft/class_1799",
+        ],
+        fields: &["count"],
+        canonical: "ItemStack#count",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/inventory/Slot",
+            "net/minecraft/class_1735",
+        ],
+        fields: &["x"],
+        canonical: "Slot#x",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/inventory/Slot",
+            "net/minecraft/class_1735",
+        ],
+        fields: &["y"],
+        canonical: "Slot#y",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/vehicle/MinecartFurnace",
+            "net/minecraft/class_1696",
+        ],
+        fields: &["fuel"],
+        canonical: "MinecartFurnace#fuel",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/entity/item/ItemEntity",
+            "net/minecraft/class_1542",
+        ],
+        fields: &["health"],
+        canonical: "ItemEntity#health",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/world/effect/MobEffectInstance",
+            "net/minecraft/class_1293",
+        ],
+        fields: &["hiddenEffect"],
+        canonical: "MobEffectInstance#hiddenEffect",
+        kind: AccessorValueKind::Ref,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/nbt/NbtAccounter",
+            "net/minecraft/class_2505",
+        ],
+        fields: &["usage"],
+        canonical: "NbtAccounter#usage",
+        kind: AccessorValueKind::Int,
+    },
+    SafeAccessorField {
+        classes: &[
+            "net/minecraft/gametest/framework/GameTestHelper",
+            "net/minecraft/class_4516",
+        ],
+        fields: &["finalCheckAdded"],
+        canonical: "GameTestHelper#finalCheckAdded",
+        kind: AccessorValueKind::Int,
+    },
+];
+
+/// Verified vanilla methods eligible for Tier-2 simple method forwarding via
+/// `@Invoker` under `BoundedJvmShim`. Destructive/allocating/world-mutating
+/// calls (`<init>`, `discard`, `kill`, `die`, `hurt`, `teleportTo`, `setBlock`,
+/// `spawnItemParticles`) remain strictly excluded and fail closed to Tier 3.
+const TIER2_FORWARD_INVOKER_METHODS: &[SafeInvokerMethod] = &[
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setRot", "setRotation", "method_5636"],
+        canonical: "Entity#setRot",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setYRot", "setYaw", "method_36456"],
+        canonical: "Entity#setYRot",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setXRot", "setPitch", "method_36457"],
+        canonical: "Entity#setXRot",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setOnGround", "method_24830"],
+        canonical: "Entity#setOnGround",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setDeltaMovement", "setVelocity", "method_18799"],
+        canonical: "Entity#setDeltaMovement",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setPos", "setPosition", "method_5814"],
+        canonical: "Entity#setPos",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setAirSupply", "setAir", "method_5854"],
+        canonical: "Entity#setAirSupply",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setTicksFrozen", "setFrozenTicks", "method_32317"],
+        canonical: "Entity#setTicksFrozen",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setSilent", "method_5803"],
+        canonical: "Entity#setSilent",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setNoGravity", "method_5875"],
+        canonical: "Entity#setNoGravity",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setInvisible", "method_5648"],
+        canonical: "Entity#setInvisible",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["setInvulnerable", "method_5684"],
+        canonical: "Entity#setInvulnerable",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/Entity",
+            "net/minecraft/class_1297",
+        ],
+        methods: &["extinguishFire", "method_5702"],
+        canonical: "Entity#extinguishFire",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/LivingEntity",
+            "net/minecraft/class_1309",
+        ],
+        methods: &["heal", "method_6025"],
+        canonical: "LivingEntity#heal",
+    },
+    SafeInvokerMethod {
+        classes: &[
+            "net/minecraft/world/entity/LivingEntity",
+            "net/minecraft/class_1309",
+        ],
+        methods: &["setHealth", "method_6033"],
+        canonical: "LivingEntity#setHealth",
+    },
+];
+
+/// Parse exactly one JVM field type descriptor from the front of `sig`.
+/// Rejects `void`, empty/unterminated class names, multi-dimensional arrays,
+/// and any forbidden host class reference.
+fn parse_single_jvm_type(sig: &str, allow_array: bool) -> Option<(AccessorValueKind, &str)> {
+    let mut bytes = sig.bytes();
+    let first = bytes.next()?;
+    match first {
+        b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' => Some((AccessorValueKind::Int, &sig[1..])),
+        b'F' | b'D' => Some((AccessorValueKind::Float, &sig[1..])),
+        b'L' => {
+            let semi = sig.find(';')?;
+            let internal = &sig[1..semi];
+            if internal.is_empty()
+                || internal.contains(';')
+                || internal.contains('(')
+                || internal.contains(')')
+                || is_forbidden_host_class(internal)
+            {
+                return None;
+            }
+            Some((AccessorValueKind::Ref, &sig[semi + 1..]))
+        }
+        b'[' if allow_array => {
+            let (_, rest) = parse_single_jvm_type(&sig[1..], false)?;
+            Some((AccessorValueKind::Ref, rest))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a JVM method descriptor `(P1P2...)R` into `(param_kinds, return_kind)`.
+/// Returns `None` on empty, malformed, or forbidden-host descriptors.
+fn parse_method_descriptor_types(
+    descriptor: &str,
+) -> Option<(Vec<AccessorValueKind>, Option<AccessorValueKind>)> {
+    let rest = descriptor.strip_prefix('(')?;
+    let close = rest.find(')')?;
+    let mut params_str = &rest[..close];
+    let ret_str = &rest[close + 1..];
+    let mut params = Vec::new();
+    while !params_str.is_empty() {
+        let (kind, next) = parse_single_jvm_type(params_str, true)?;
+        params.push(kind);
+        params_str = next;
+    }
+    if ret_str == "V" {
+        return Some((params, None));
+    }
+    let (ret_kind, trailing) = parse_single_jvm_type(ret_str, true)?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    Some((params, Some(ret_kind)))
+}
+
+/// Statically verify raw JVM `Code` bytes for a simple `@Accessor`/`@Invoker`
+/// proxy. Empty code (abstract Mixin interface method) and straight-line
+/// load/field/invoke/return sequences pass; control flow, `invokedynamic`,
+/// object/array allocation, `athrow`, monitors, and unknown/truncated opcodes
+/// fail closed.
+pub fn verify_simple_member_bytecode(code: &[u8]) -> MemberBytecodeVerdict {
+    if code.is_empty() {
+        return MemberBytecodeVerdict::SimpleProxy;
+    }
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let Some(&opcode) = code.get(pc) else {
+            return MemberBytecodeVerdict::UnsupportedOpcode(0xFF);
+        };
+        let Some(width) = jvms_insn_width(code, pc) else {
+            return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+        };
+        let allowed = matches!(
+            opcode,
+            // nop, aconst_null..sipush
+            0x00..=0x11
+            // iload..aload and shorthand iload_0..aload_3
+            | 0x15..=0x2D
+            // pop, pop2, dup
+            | 0x57..=0x59
+            // ireturn..return
+            | 0xAC..=0xB1
+            // getstatic, putstatic, getfield, putfield
+            | 0xB2..=0xB5
+            // invokevirtual, invokespecial, invokestatic, invokeinterface
+            | 0xB6..=0xB9
+            // checkcast
+            | 0xC0
+        );
+        if !allowed {
+            return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+        }
+        pc += width;
+    }
+    MemberBytecodeVerdict::SimpleProxy
+}
+
+/// Verify one method inside a compiled `.class` file for Tier-2 simple
+/// `@Accessor`/`@Invoker` proxy safety, checking both opcodes and constant-pool
+/// field/method/class references against [`is_forbidden_host_class`].
+pub fn verify_class_member_bytecode(
+    class_bytes: &[u8],
+    method_name: &str,
+    method_descriptor: &str,
+) -> MemberBytecodeVerdict {
+    let Ok(class) = parse_class_methods(class_bytes) else {
+        return MemberBytecodeVerdict::MalformedClass;
+    };
+    let Some(method) = class
+        .methods
+        .iter()
+        .find(|m| m.name == method_name && m.descriptor == method_descriptor)
+    else {
+        return MemberBytecodeVerdict::MalformedClass;
+    };
+    let opcode_verdict = verify_simple_member_bytecode(&method.code);
+    if opcode_verdict != MemberBytecodeVerdict::SimpleProxy {
+        return opcode_verdict;
+    }
+    let code = method.code.as_slice();
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let Some(&opcode) = code.get(pc) else {
+            return MemberBytecodeVerdict::UnsupportedOpcode(0xFF);
+        };
+        let Some(width) = jvms_insn_width(code, pc) else {
+            return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+        };
+        match opcode {
+            0xB2..=0xB5 => {
+                let Some(index) = read_u2(code, pc + 1) else {
+                    return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+                };
+                match class.resolve_field_reference(index) {
+                    Ok((owner, _, _)) => {
+                        if is_forbidden_host_class(&owner) {
+                            return MemberBytecodeVerdict::ForbiddenHostReference;
+                        }
+                    }
+                    Err(_) => return MemberBytecodeVerdict::MalformedClass,
+                }
+            }
+            0xB6..=0xB9 => {
+                let Some(index) = read_u2(code, pc + 1) else {
+                    return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+                };
+                match class.resolve_method_reference(index) {
+                    Ok((owner, name, _)) => {
+                        if is_forbidden_host_class(&owner) || name == "<init>" || name == "<clinit>"
+                        {
+                            return MemberBytecodeVerdict::ForbiddenHostReference;
+                        }
+                    }
+                    Err(_) => return MemberBytecodeVerdict::MalformedClass,
+                }
+            }
+            0xC0 => {
+                let Some(index) = read_u2(code, pc + 1) else {
+                    return MemberBytecodeVerdict::UnsupportedOpcode(opcode);
+                };
+                match class.resolve_class_name(index) {
+                    Ok(target) => {
+                        if is_forbidden_host_class(&target) {
+                            return MemberBytecodeVerdict::ForbiddenHostReference;
+                        }
+                    }
+                    Err(_) => return MemberBytecodeVerdict::MalformedClass,
+                }
+            }
+            _ => {}
+        }
+        pc += width;
+    }
+    MemberBytecodeVerdict::SimpleProxy
+}
+
+fn lift_tier2_accessor_site(
+    site: &MixinSite,
+) -> Result<LiftedTier2AccessorBinding, Tier2MemberRejection> {
+    if site.annotation != MixinAnnotationKind::Accessor {
+        return Err(Tier2MemberRejection::UnsupportedAnnotation);
+    }
+    if site.captures_locals {
+        return Err(Tier2MemberRejection::CapturesLocals);
+    }
+    let class = normalize_class(&site.target_class);
+    if class.is_empty() || is_forbidden_host_class(&class) {
+        return Err(Tier2MemberRejection::ForbiddenHostClass);
+    }
+    let name = strip_mixin_member_prefix(site.handler_name.as_str());
+    let (params, ret) = parse_method_descriptor_types(&site.handler_descriptor)
+        .ok_or(Tier2MemberRejection::OpaqueSignature)?;
+
+    let is_setter_name = name
+        .strip_prefix("set")
+        .is_some_and(|rest| rest.chars().next().is_some_and(char::is_uppercase));
+    let is_getter_name = name.starts_with("get") || name.starts_with("is");
+
+    let (access, sig_value_kind) = match (is_setter_name, is_getter_name, params.as_slice(), ret) {
+        (true, _, [param_kind], None) => (AccessorAccessKind::Write, *param_kind),
+        (_, true, [], Some(ret_kind)) => (AccessorAccessKind::Read, ret_kind),
+        _ => return Err(Tier2MemberRejection::OpaqueSignature),
+    };
+
+    let fields = if site.target_method != site.handler_name {
+        vec![site.target_method.clone()]
+    } else {
+        let candidates = infer_accessor_field_names(name);
+        if candidates.is_empty() {
+            return Err(Tier2MemberRejection::OpaqueSignature);
+        }
+        candidates
+    };
+
+    let row = match access {
+        AccessorAccessKind::Read => SAFE_ACCESSOR_FIELDS
+            .iter()
+            .find(|r| {
+                r.classes.contains(&class.as_str())
+                    && fields.iter().any(|f| r.fields.contains(&f.as_str()))
+            })
+            .ok_or(Tier2MemberRejection::UnknownField)?,
+        AccessorAccessKind::Write => {
+            if let Some(writable) = SAFE_WRITABLE_ACCESSOR_FIELDS.iter().find(|r| {
+                r.classes.contains(&class.as_str())
+                    && fields.iter().any(|f| r.fields.contains(&f.as_str()))
+            }) {
+                writable
+            } else if SAFE_ACCESSOR_FIELDS.iter().any(|r| {
+                r.classes.contains(&class.as_str())
+                    && fields.iter().any(|f| r.fields.contains(&f.as_str()))
+            }) {
+                return Err(Tier2MemberRejection::ReadOnlyFieldWrite);
+            } else {
+                return Err(Tier2MemberRejection::UnknownField);
+            }
+        }
+    };
+
+    if row.kind != sig_value_kind {
+        return Err(Tier2MemberRejection::OpaqueSignature);
+    }
+
+    Ok(LiftedTier2AccessorBinding {
+        site: site.clone(),
+        field: row.canonical.to_string(),
+        access,
+        value_kind: row.kind,
+        tier: crate::fallback::ExecutionTier::BoundedJvmShim,
+    })
+}
+
+fn lift_tier2_invoker_site(
+    site: &MixinSite,
+    mappings: &TinyV2MappingTable,
+) -> Result<LiftedTier2InvokerBinding, Tier2MemberRejection> {
+    if site.annotation != MixinAnnotationKind::Invoker {
+        return Err(Tier2MemberRejection::UnsupportedAnnotation);
+    }
+    if site.captures_locals {
+        return Err(Tier2MemberRejection::CapturesLocals);
+    }
+    let target_method = if site.target_method != site.handler_name {
+        site.target_method.clone()
+    } else {
+        infer_invoker_target_name(site.handler_name.as_str())
+            .ok_or(Tier2MemberRejection::OpaqueSignature)?
+    };
+    if target_method == "<init>" || target_method == "<clinit>" {
+        return Err(Tier2MemberRejection::ConstructorTarget);
+    }
+    // Validate that the invoker descriptor carries only simple non-forbidden
+    // parameter and return types.
+    parse_method_descriptor_types(&site.handler_descriptor)
+        .ok_or(Tier2MemberRejection::OpaqueSignature)?;
+
+    let (canonical_class, canonical_method) =
+        mappings.canonical_target(&site.target_class, &target_method);
+    let class = normalize_class(canonical_class.as_ref());
+    if class.is_empty() || is_forbidden_host_class(&class) {
+        return Err(Tier2MemberRejection::ForbiddenHostClass);
+    }
+
+    if let Some(row) = SAFE_INVOKER_METHODS
+        .iter()
+        .find(|r| r.classes.contains(&class.as_str()) && r.methods.contains(&canonical_method))
+    {
+        return Ok(LiftedTier2InvokerBinding {
+            site: site.clone(),
+            method: row.canonical.to_string(),
+            is_read_only: true,
+            tier: crate::fallback::ExecutionTier::BoundedJvmShim,
+        });
+    }
+
+    let row = TIER2_FORWARD_INVOKER_METHODS
+        .iter()
+        .find(|r| r.classes.contains(&class.as_str()) && r.methods.contains(&canonical_method))
+        .ok_or(Tier2MemberRejection::UnknownMethod)?;
+
+    Ok(LiftedTier2InvokerBinding {
+        site: site.clone(),
+        method: row.canonical.to_string(),
+        is_read_only: false,
+        tier: crate::fallback::ExecutionTier::BoundedJvmShim,
+    })
+}
+
+/// Statically lift simple read/write `@Accessor` and simple forwarding
+/// `@Invoker` sites to Tier 2 (`BoundedJvmShim`), using the built-in
+/// Intermediary→Mojmap anchors. Non-`@Accessor`/non-`@Invoker` sites are
+/// skipped (they remain [`lift_mixin_sites`]' responsibility).
+pub fn lift_tier2_member_sites(sites: &[MixinSite]) -> LiftedTier2MemberPlan {
+    lift_tier2_member_sites_with_mappings(sites, &TinyV2MappingTable::default())
+}
+
+/// [`lift_tier2_member_sites`] with an explicit Intermediary→canonical mapping
+/// table merged in.
+pub fn lift_tier2_member_sites_with_mappings(
+    sites: &[MixinSite],
+    mappings: &TinyV2MappingTable,
+) -> LiftedTier2MemberPlan {
+    lift_tier2_member_sites_with_bytecode(sites, mappings, &std::collections::BTreeMap::new())
+}
+
+/// [`lift_tier2_member_sites_with_mappings`] with optional per-handler raw JVM
+/// `Code` bytes keyed by `(mixin_class, handler_name)`. Any handler whose
+/// bytecode fails [`verify_simple_member_bytecode`] is rejected fail-closed as
+/// [`Tier2MemberRejection::UnsupportedBytecode`] (Tier 3).
+pub fn lift_tier2_member_sites_with_bytecode(
+    sites: &[MixinSite],
+    mappings: &TinyV2MappingTable,
+    handler_bytecode: &std::collections::BTreeMap<(String, String), Vec<u8>>,
+) -> LiftedTier2MemberPlan {
+    let mut plan = LiftedTier2MemberPlan::default();
+    for site in sites {
+        if site.annotation != MixinAnnotationKind::Accessor
+            && site.annotation != MixinAnnotationKind::Invoker
+        {
+            continue;
+        }
+        if let Some(code) =
+            handler_bytecode.get(&(site.mixin_class.clone(), site.handler_name.clone()))
+        {
+            if verify_simple_member_bytecode(code) != MemberBytecodeVerdict::SimpleProxy {
+                plan.rejected
+                    .push((site.clone(), Tier2MemberRejection::UnsupportedBytecode));
+                continue;
+            }
+        }
+        match site.annotation {
+            MixinAnnotationKind::Accessor => match lift_tier2_accessor_site(site) {
+                Ok(binding) => plan.accessors.push(binding),
+                Err(reason) => plan.rejected.push((site.clone(), reason)),
+            },
+            MixinAnnotationKind::Invoker => match lift_tier2_invoker_site(site, mappings) {
+                Ok(binding) => plan.invokers.push(binding),
+                Err(reason) => plan.rejected.push((site.clone(), reason)),
+            },
+            _ => {}
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4166,4 +4927,414 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------------------
+    // Tier-2 (`BoundedJvmShim`) `@Accessor` (read/write) & `@Invoker`
+    // (simple method forward) static lifting + fail-closed contracts
+    // -------------------------------------------------------------------
+
+    fn member_site(
+        target_class: &str,
+        target_method: &str,
+        annotation: MixinAnnotationKind,
+        handler_name: &str,
+        handler_descriptor: &str,
+    ) -> MixinSite {
+        MixinSite {
+            mixin_class: "com/example/mixin/MemberMixin".into(),
+            target_class: target_class.into(),
+            target_method: target_method.into(),
+            annotation,
+            at: None,
+            cancellable: false,
+            captures_locals: false,
+            handler_name: handler_name.into(),
+            handler_descriptor: handler_descriptor.into(),
+        }
+    }
+
+    #[test]
+    fn tier2_accessor_lifts_simple_reads_and_writes_to_bounded_jvm_shim() {
+        let sites = vec![
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "yRot",
+                MixinAnnotationKind::Accessor,
+                "getYRot",
+                "()F",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "yRot",
+                MixinAnnotationKind::Accessor,
+                "setYRot",
+                "(F)V",
+            ),
+            member_site(
+                "net/minecraft/class_1297",
+                "onGround",
+                MixinAnnotationKind::Accessor,
+                "my_mod$setOnGround",
+                "(Z)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/LivingEntity",
+                "health",
+                MixinAnnotationKind::Accessor,
+                "my_mod$setHealth",
+                "(F)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/vehicle/MinecartFurnace",
+                "fuel",
+                MixinAnnotationKind::Accessor,
+                "setFuel",
+                "(I)V",
+            ),
+            member_site(
+                "net/minecraft/world/item/ItemStack",
+                "setCount",
+                MixinAnnotationKind::Accessor,
+                "setCount",
+                "(I)V",
+            ),
+        ];
+
+        let plan = lift_tier2_member_sites(&sites);
+        assert!(plan.is_fully_lifted(), "rejected: {:?}", plan.rejected);
+        assert_eq!(plan.tier(), crate::fallback::ExecutionTier::BoundedJvmShim);
+        assert_eq!(plan.accessors.len(), 6);
+        assert!(plan.invokers.is_empty());
+
+        let summary: Vec<(&str, AccessorAccessKind, AccessorValueKind)> = plan
+            .accessors
+            .iter()
+            .map(|b| (b.field.as_str(), b.access, b.value_kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Entity#yRot", AccessorAccessKind::Read, AccessorValueKind::Float),
+                ("Entity#yRot", AccessorAccessKind::Write, AccessorValueKind::Float),
+                ("Entity#onGround", AccessorAccessKind::Write, AccessorValueKind::Int),
+                ("LivingEntity#health", AccessorAccessKind::Write, AccessorValueKind::Float),
+                ("MinecartFurnace#fuel", AccessorAccessKind::Write, AccessorValueKind::Int),
+                ("ItemStack#count", AccessorAccessKind::Write, AccessorValueKind::Int),
+            ]
+        );
+        assert!(plan
+            .accessors
+            .iter()
+            .all(|b| b.tier == crate::fallback::ExecutionTier::BoundedJvmShim));
+    }
+
+    #[test]
+    fn tier2_accessor_fails_closed_on_readonly_writes_unknown_fields_and_bad_signatures() {
+        let mut captured = member_site(
+            "net/minecraft/world/entity/Entity",
+            "yRot",
+            MixinAnnotationKind::Accessor,
+            "setYRot",
+            "(F)V",
+        );
+        captured.captures_locals = true;
+
+        let sites = vec![
+            // Read-only constant/registry/owner fields must not accept writes.
+            member_site(
+                "net/minecraft/SystemReport",
+                "OPERATING_SYSTEM",
+                MixinAnnotationKind::Accessor,
+                "setOPERATING_SYSTEM",
+                "(Ljava/lang/String;)V",
+            ),
+            member_site(
+                "net/minecraft/core/MappedRegistry",
+                "toId",
+                MixinAnnotationKind::Accessor,
+                "setToId",
+                "(Ljava/lang/Object;)V",
+            ),
+            // Unknown field outside allowlist.
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "unknownField",
+                MixinAnnotationKind::Accessor,
+                "setUnknownField",
+                "(I)V",
+            ),
+            // Mismatched type (Int descriptor for Float field) and multi-arg setter.
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "yRot",
+                MixinAnnotationKind::Accessor,
+                "setYRot",
+                "(I)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "yRot",
+                MixinAnnotationKind::Accessor,
+                "setYRot",
+                "(FF)V",
+            ),
+            // Forbidden host class parameter.
+            member_site(
+                "net/minecraft/world/effect/MobEffectInstance",
+                "hiddenEffect",
+                MixinAnnotationKind::Accessor,
+                "setHiddenEffect",
+                "(Ljava/lang/reflect/Method;)V",
+            ),
+            // Local capture fails closed to Tier 3.
+            captured,
+        ];
+
+        let plan = lift_tier2_member_sites(&sites);
+        assert!(!plan.is_fully_lifted());
+        assert_eq!(plan.tier(), crate::fallback::ExecutionTier::RequiresFallback);
+        assert!(plan.accessors.is_empty());
+
+        let reasons: Vec<Tier2MemberRejection> =
+            plan.rejected.iter().map(|(_, reason)| *reason).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Tier2MemberRejection::ReadOnlyFieldWrite,
+                Tier2MemberRejection::ReadOnlyFieldWrite,
+                Tier2MemberRejection::UnknownField,
+                Tier2MemberRejection::OpaqueSignature,
+                Tier2MemberRejection::OpaqueSignature,
+                Tier2MemberRejection::OpaqueSignature,
+                Tier2MemberRejection::CapturesLocals,
+            ]
+        );
+    }
+
+    #[test]
+    fn tier2_invoker_lifts_simple_method_forwards_and_queries_to_bounded_jvm_shim() {
+        let sites = vec![
+            member_site(
+                "net/minecraft/world/level/block/state/BlockBehaviour",
+                "getShape",
+                MixinAnnotationKind::Invoker,
+                "create$callGetShape",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "setRot",
+                MixinAnnotationKind::Invoker,
+                "my_mod$invokeSetRot",
+                "(FF)V",
+            ),
+            member_site(
+                "net/minecraft/class_1297",
+                "method_5636",
+                MixinAnnotationKind::Invoker,
+                "callSetRot",
+                "(FF)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/LivingEntity",
+                "invokeHeal",
+                MixinAnnotationKind::Invoker,
+                "invokeHeal",
+                "(F)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "extinguishFire",
+                MixinAnnotationKind::Invoker,
+                "callExtinguishFire",
+                "()V",
+            ),
+        ];
+
+        let plan = lift_tier2_member_sites(&sites);
+        assert!(plan.is_fully_lifted(), "rejected: {:?}", plan.rejected);
+        assert_eq!(plan.tier(), crate::fallback::ExecutionTier::BoundedJvmShim);
+        assert_eq!(plan.invokers.len(), 5);
+
+        let summary: Vec<(&str, bool)> = plan
+            .invokers
+            .iter()
+            .map(|b| (b.method.as_str(), b.is_read_only))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("BlockBehaviour#getShape", true),
+                ("Entity#setRot", false),
+                ("Entity#setRot", false),
+                ("LivingEntity#heal", false),
+                ("Entity#extinguishFire", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tier2_invoker_fails_closed_on_constructors_destructive_methods_and_captures() {
+        let mut captured = member_site(
+            "net/minecraft/world/entity/Entity",
+            "setRot",
+            MixinAnnotationKind::Invoker,
+            "invokeSetRot",
+            "(FF)V",
+        );
+        captured.captures_locals = true;
+
+        let sites = vec![
+            member_site(
+                "net/minecraft/world/entity/item/FallingBlockEntity",
+                "<init>",
+                MixinAnnotationKind::Invoker,
+                "create$init",
+                "()Lnet/minecraft/world/entity/item/FallingBlockEntity;",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "discard",
+                MixinAnnotationKind::Invoker,
+                "callDiscard",
+                "()V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/LivingEntity",
+                "spawnItemParticles",
+                MixinAnnotationKind::Invoker,
+                "invokeSpawnItemParticles",
+                "(Lnet/minecraft/world/item/ItemStack;I)V",
+            ),
+            member_site(
+                "net/minecraft/world/entity/Entity",
+                "setRot",
+                MixinAnnotationKind::Invoker,
+                "invokeSetRot",
+                "(Ljava/lang/Runtime;)V",
+            ),
+            captured,
+        ];
+
+        let plan = lift_tier2_member_sites(&sites);
+        assert!(!plan.is_fully_lifted());
+        assert_eq!(plan.tier(), crate::fallback::ExecutionTier::RequiresFallback);
+        assert!(plan.invokers.is_empty());
+
+        let reasons: Vec<Tier2MemberRejection> =
+            plan.rejected.iter().map(|(_, reason)| *reason).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Tier2MemberRejection::ConstructorTarget,
+                Tier2MemberRejection::UnknownMethod,
+                Tier2MemberRejection::UnknownMethod,
+                Tier2MemberRejection::OpaqueSignature,
+                Tier2MemberRejection::CapturesLocals,
+            ]
+        );
+    }
+
+    #[test]
+    fn tier2_member_bytecode_verification_rejects_unsupported_opcodes_and_forbidden_hosts() {
+        // Abstract Mixin interface method (empty code) and straight-line field
+        // put/get or method forward pass verification.
+        assert_eq!(
+            verify_simple_member_bytecode(&[]),
+            MemberBytecodeVerdict::SimpleProxy
+        );
+        // aload_0; fload_1; putfield #1; return
+        assert_eq!(
+            verify_simple_member_bytecode(&[0x2A, 0x23, 0xB5, 0x00, 0x01, 0xB1]),
+            MemberBytecodeVerdict::SimpleProxy
+        );
+        // invokedynamic (0xBA) and conditional branch (ifeq 0x99) fail closed.
+        assert_eq!(
+            verify_simple_member_bytecode(&[0xBA, 0x00, 0x01, 0x00, 0x00, 0xB1]),
+            MemberBytecodeVerdict::UnsupportedOpcode(0xBA)
+        );
+        assert_eq!(
+            verify_simple_member_bytecode(&[0x1B, 0x99, 0x00, 0x03, 0xB1]),
+            MemberBytecodeVerdict::UnsupportedOpcode(0x99)
+        );
+
+        // Class-level verification rejects forbidden host calls.
+        let mut asm = ClassAssembler::new("com/example/mixin/BadProxy");
+        let reflect_invoke = asm.cp.method_ref(
+            "java/lang/reflect/Method",
+            "invoke",
+            "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let bad_body = code(&[&[0x2A], &member(0xB6, reflect_invoke), &[0x57, 0xB1]]);
+        let bad_class = asm.finish(&[MethodSpec::new("setYRot", "(F)V", 2, 2, bad_body)]);
+        assert_eq!(
+            verify_class_member_bytecode(&bad_class, "setYRot", "(F)V"),
+            MemberBytecodeVerdict::ForbiddenHostReference
+        );
+
+        // Integrating bytecode checks into `lift_tier2_member_sites_with_bytecode`
+        // keeps sites with unsupported opcodes at Tier 3.
+        let setter = member_site(
+            "net/minecraft/world/entity/Entity",
+            "yRot",
+            MixinAnnotationKind::Accessor,
+            "setYRot",
+            "(F)V",
+        );
+        let mut bytecode = std::collections::BTreeMap::new();
+        bytecode.insert(
+            (setter.mixin_class.clone(), setter.handler_name.clone()),
+            vec![0xBA, 0x00, 0x01, 0x00, 0x00, 0xB1],
+        );
+        let plan = lift_tier2_member_sites_with_bytecode(
+            &[setter],
+            &TinyV2MappingTable::default(),
+            &bytecode,
+        );
+        assert!(!plan.is_fully_lifted());
+        assert_eq!(plan.tier(), crate::fallback::ExecutionTier::RequiresFallback);
+        assert_eq!(plan.rejected.len(), 1);
+        assert_eq!(plan.rejected[0].1, Tier2MemberRejection::UnsupportedBytecode);
+    }
+
+    #[test]
+    fn tier2_mixed_plan_fails_closed_when_any_site_is_rejected() {
+        let good_accessor = member_site(
+            "net/minecraft/world/entity/Entity",
+            "yRot",
+            MixinAnnotationKind::Accessor,
+            "setYRot",
+            "(F)V",
+        );
+        let good_invoker = member_site(
+            "net/minecraft/world/entity/Entity",
+            "setRot",
+            MixinAnnotationKind::Invoker,
+            "invokeSetRot",
+            "(FF)V",
+        );
+        let bad_invoker = member_site(
+            "net/minecraft/world/entity/Entity",
+            "kill",
+            MixinAnnotationKind::Invoker,
+            "invokeKill",
+            "()V",
+        );
+
+        let all_good = lift_tier2_member_sites(&[good_accessor.clone(), good_invoker.clone()]);
+        assert!(all_good.is_fully_lifted());
+        assert_eq!(
+            all_good.tier(),
+            crate::fallback::ExecutionTier::BoundedJvmShim
+        );
+
+        let mixed = lift_tier2_member_sites(&[good_accessor, good_invoker, bad_invoker]);
+        assert!(!mixed.is_fully_lifted());
+        assert_eq!(mixed.accessors.len(), 1);
+        assert_eq!(mixed.invokers.len(), 1);
+        assert_eq!(mixed.rejected.len(), 1);
+        assert_eq!(
+            mixed.tier(),
+            crate::fallback::ExecutionTier::RequiresFallback
+        );
+    }
 }

@@ -3,12 +3,6 @@
   "comment": "Documented vertical-slice wiring gaps tolerated by tools/client_vertical_wiring_audit.py. Every entry is a half-wired gameplay feature: P0 = core vanilla path broken, P1 = real feature gap, P2 = unused/low-priority channel. The gate fails on any NEW unwired item; an entry whose item becomes wired is reported as a stale waiver and must be removed.",
   "waivers": [
     {
-      "check": "hud_state_writers",
-      "id": "HudState::crafting_conflict",
-      "priority": "P2",
-      "reason": "recipe-conflict switcher has no producer yet — modded-only QoL overlay"
-    },
-    {
       "check": "s2c_play_event_consumption",
       "id": "PlayEvent::CookieRequest",
       "priority": "P2",
@@ -67,12 +61,6 @@
       "id": "PlayEvent::TagQuery",
       "priority": "P2",
       "reason": "tag_query drops — command-block NBT query reply unused"
-    },
-    {
-      "check": "screen_state_reachability",
-      "id": "Screen::AboutMegu",
-      "priority": "P2",
-      "reason": "reached only via client-ui-internal UiAction::OpenScreen (title AboutMegu button); never named by the host"
     }
   ]
 }

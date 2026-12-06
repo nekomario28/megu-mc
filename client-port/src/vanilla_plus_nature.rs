@@ -2362,102 +2362,82 @@ const PLANT_SUFFIX_TOKENS: &[&str] = &[
     "bluet", "mushroom", "fungus",
 ];
 
-/// Name endings that mark a block as a solid cube and veto every positive
-/// classification — the hard fail-closed layer. A block that is tagged as a
-/// crop but clearly named `*_ore` or `*_planks` stays silent rather than
-/// swaying. Exact names (`"stone"`, `"dirt"`) match too.
-///
-/// TODO(hardcode-guard): the two classifiers below are handed an id, a tag
-/// slice and the mod registry — no block *shape* — so a cube can only be
-/// recognised by the words in its id, which is why this vocabulary doubles as a
-/// list of vanilla block names. The fact that would retire it exists but does
-/// not reach here: `assets/blocks_1211.json` carries `boundingBox`
-/// (`"block"`/`"empty"`) and `assets/block_states_1211.json` carries
-/// `collision_shapes`, and every one of these names reports a full collision
-/// box there. Retiring this needs either a block-shape parameter on
-/// [`classify_leaf_block`]/[`classify_wind_sway_block`] (callers today pass
-/// three arguments) or a crate-local block-shape fact loaded from those
-/// artifacts; neither exists yet, so the vocabulary stays as the clean-room
-/// fallback.
-const SOLID_NAME_HINTS: &[&str] = &[
-    "stone",
-    "deepslate",
-    "andesite",
-    "diorite",
-    "granite",
-    "tuff",
-    "calcite",
-    "slate",
-    "shale",
-    "basalt",
-    "blackstone",
-    "netherrack",
-    "obsidian",
-    "bedrock",
-    "dripstone",
-    "planks",
-    "log",
-    "wood",
-    "stem",
-    "hyphae",
-    "beam",
-    "pillar",
-    "brick",
-    "bricks",
-    "tile",
-    "tiles",
-    "terracotta",
-    "concrete",
-    "concrete_powder",
-    "glass",
-    "sand",
-    "sandstone",
-    "gravel",
-    "dirt",
-    "mud",
-    "clay",
-    "ice",
-    "snow",
-    "rock",
-    "cobblestone",
-    "prismarine",
-    "quartz",
-    "amethyst",
-    "crystal",
-    "gem",
-    "ore",
-    "metal",
-    "alloy",
-    "ingot",
-    "copper",
-    "iron",
-    "gold",
-    "steel",
-    "brass",
-    "zinc",
-    "titanium",
-    "casing",
-    "machine",
-    "block",
-    "crate",
-    "barrel",
-    "chest",
-    "furnace",
-    "anvil",
-    "lamp",
-    "slab",
-    "stairs",
-    "stair",
-    "wall",
-    "fence",
-    "gate",
-    "door",
-    "trapdoor",
-    "rail",
-    "shelf",
-    "pot",
-    "vase",
+/// Generic structural suffix tokens for modded/unregistered blocks that are
+/// solid architectural pieces rather than swaying foliage. Vanilla solid blocks
+/// are resolved from `assets/blocks_1211.json` (`boundingBox == "block"`).
+const SOLID_STRUCTURAL_SUFFIXES: &[&str] = &[
+    "planks", "brick", "tile", "tiles", "ore", "metal", "alloy", "ingot", "casing", "machine",
+    "block", "crate", "slab", "stairs", "stair", "wall", "fence", "gate", "door", "trapdoor",
+    "shelf", "pillar", "beam", "rock", "crystal", "gem",
 ];
+
+fn solid_blocks_asset_path() -> Option<std::path::PathBuf> {
+    const ARTIFACT: &str = "blocks_1211.json";
+    if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
+        if !dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(dir).join(ARTIFACT);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for base in [
+        std::path::PathBuf::from("assets"),
+        std::path::PathBuf::from("../assets"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
+    ] {
+        let p = base.join(ARTIFACT);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let p = ancestor.join("assets").join(ARTIFACT);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn parse_solid_blocks_from_assets(blocks_json: &str) -> std::collections::BTreeSet<String> {
+    let mut solid = std::collections::BTreeSet::new();
+    let Ok(doc) = megu_core::json::parse_json(blocks_json) else {
+        return solid;
+    };
+    let Some(arr) = doc.as_array() else {
+        return solid;
+    };
+    for entry in arr {
+        if entry.get_str("boundingBox") == Some("block")
+            && entry
+                .get("transparent")
+                .and_then(megu_core::json::JsonValue::as_bool)
+                == Some(false)
+        {
+            if let Some(name) = entry.get_str("name") {
+                solid.insert(name.to_owned());
+            }
+        }
+    }
+    solid
+}
+
+fn vanilla_solid_blocks() -> &'static std::collections::BTreeSet<String> {
+    static SOLID: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    SOLID.get_or_init(|| {
+        let Some(path) = solid_blocks_asset_path() else {
+            return std::collections::BTreeSet::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return std::collections::BTreeSet::new();
+        };
+        parse_solid_blocks_from_assets(&text)
+    })
+}
 
 /// `true` when the bare path names an obviously solid block. Deliberately
 /// conservative: the cost of a false veto is a plant that does not sway,
@@ -2476,7 +2456,10 @@ pub(crate) fn is_small_plant_path(path: &str) -> bool {
 }
 
 pub(crate) fn is_solid_block_name(path: &str) -> bool {
-    SOLID_NAME_HINTS
+    if vanilla_solid_blocks().contains(path) {
+        return true;
+    }
+    SOLID_STRUCTURAL_SUFFIXES
         .iter()
         .any(|h| path == *h || ends_with_token(path, h))
 }

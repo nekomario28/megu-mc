@@ -11,6 +11,12 @@
 //! quick-stack / container-sort planners, and the chat scroll-lock
 //! state.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use megu_core::json::{parse_json, JsonValue};
+
 use crate::state::UiLang;
 
 // ---------------------------------------------------------------------------
@@ -512,20 +518,79 @@ impl ShulkerPeekSummary {
 /// namespaced form (`minecraft:cooked_beef`) and common aliases
 /// (`steak`); returns `None` for non-foods.
 ///
-/// TODO(hardcode-guard): the table below is the food-property oracle missing
-/// from `assets/`. `assets/item_facts_1211.json` carries the item registry, the
-/// stack/damage/enchantability row, `food_effects()` and the tool rules, but not
-/// `FoodProperties.nutrition()` / `saturationModifier()` — the two numbers this
-/// preview renders. Retiring the table therefore needs that pair added to the
-/// item extractor (`tools/vanilla_data/gen_vanilla_data.sh`'s item facts step,
-/// one `[nutrition, saturation_modifier]` entry per `FoodProperties` item);
-/// the nine aliases (`steak`, `beef`, `raw_beef`, ...) stay as name aliases
-/// because vanilla registers `cooked_beef` and the legacy spellings collide
-/// only after the `raw_`/`cooked_` prefix is stripped.
+const FOOD_BEHAVIOUR_FACTS_ARTIFACT: &str = "block_behaviour_facts_1211.json";
+
+fn food_behaviour_facts_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
+        if !dir.trim().is_empty() {
+            paths.push(PathBuf::from(dir).join(FOOD_BEHAVIOUR_FACTS_ARTIFACT));
+        }
+    }
+    paths.push(Path::new("assets").join(FOOD_BEHAVIOUR_FACTS_ARTIFACT));
+    paths.push(Path::new("../assets").join(FOOD_BEHAVIOUR_FACTS_ARTIFACT));
+    paths.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets")
+            .join(FOOD_BEHAVIOUR_FACTS_ARTIFACT),
+    );
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            paths.push(ancestor.join("assets").join(FOOD_BEHAVIOUR_FACTS_ARTIFACT));
+        }
+    }
+    paths
+}
+
+fn parse_food_stats_from_behaviour_facts(text: &str) -> BTreeMap<String, (u8, f32)> {
+    let mut out = BTreeMap::new();
+    let Ok(doc) = parse_json(text) else {
+        return out;
+    };
+    let Some(items) = doc.get("items").and_then(JsonValue::as_array) else {
+        return out;
+    };
+    for entry in items {
+        let Some(name) = entry.get_str("name") else {
+            continue;
+        };
+        let nutrition = entry
+            .get("nutrition")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0);
+        let saturation = entry
+            .get("saturation")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
+        if saturation.is_finite() && (nutrition > 0 || saturation > 0.0) {
+            out.insert(name.to_owned(), (nutrition, saturation.max(0.0)));
+        }
+    }
+    out
+}
+
+fn vanilla_food_stats_table() -> &'static BTreeMap<String, (u8, f32)> {
+    static TABLE: OnceLock<BTreeMap<String, (u8, f32)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        for path in food_behaviour_facts_candidates() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let parsed = parse_food_stats_from_behaviour_facts(&text);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        BTreeMap::new()
+    })
+}
+
 /// Component-first food preview: prefers an item's `minecraft:food` component
 /// `(nutrition, saturation)` when present (supporting modded foods and custom
 /// component overrides without hardcoded lists), and falls back to
-/// [`food_preview_stats`] for vanilla items without an explicit component.
+/// [`food_preview_stats`] (backed by `assets/block_behaviour_facts_1211.json`)
+/// for vanilla items without an explicit component.
 pub fn food_preview_stats_with_component(
     item_name: &str,
     component_food: Option<(u8, f32)>,
@@ -538,6 +603,9 @@ pub fn food_preview_stats_with_component(
     food_preview_stats(item_name)
 }
 
+/// Look up vanilla 1.21.1 `(nutrition, saturation)` from the extracted
+/// `assets/block_behaviour_facts_1211.json` item table, normalizing common
+/// legacy aliases (`steak` -> `cooked_beef`, `raw_<meat>` -> `<meat>`).
 pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
     let name = item_name
         .trim()
@@ -545,51 +613,20 @@ pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (hunger, saturation): (u8, f32) = match name.as_str() {
-        "apple" => (4, 2.4),
-        "baked_potato" => (5, 6.0),
-        "beetroot" => (1, 1.2),
-        "beetroot_soup" => (6, 7.2),
-        "bread" => (5, 6.0),
-        "carrot" => (3, 3.6),
-        "chorus_fruit" => (4, 2.4),
-        "cooked_beef" | "steak" => (8, 12.8),
-        "cooked_chicken" => (6, 7.2),
-        "cooked_cod" => (5, 6.0),
-        "cooked_mutton" => (6, 9.6),
-        "cooked_porkchop" => (8, 12.8),
-        "cooked_rabbit" => (5, 6.0),
-        "cooked_salmon" => (6, 9.6),
-        "cookie" => (2, 0.4),
-        "dried_kelp" => (1, 0.6),
-        "enchanted_golden_apple" => (4, 9.6),
-        "glow_berries" => (2, 0.4),
-        "golden_apple" => (4, 9.6),
-        "golden_carrot" => (6, 14.4),
-        "honey_bottle" => (6, 1.2),
-        "melon_slice" => (2, 1.2),
-        "mushroom_stew" => (6, 7.2),
-        "ominous_bottle" => (1, 0.2),
-        "poisonous_potato" => (2, 1.2),
-        "potato" => (1, 0.6),
-        "pufferfish" => (1, 0.2),
-        "pumpkin_pie" => (8, 4.8),
-        "rabbit_stew" => (10, 12.0),
-        "raw_beef" | "beef" => (3, 1.8),
-        "raw_chicken" | "chicken" => (2, 1.2),
-        "raw_cod" | "cod" => (2, 0.4),
-        "raw_mutton" | "mutton" => (2, 1.2),
-        "raw_porkchop" | "porkchop" => (3, 1.8),
-        "raw_rabbit" | "rabbit" => (3, 1.8),
-        "raw_salmon" | "salmon" => (2, 0.4),
-        "rotten_flesh" => (4, 0.8),
-        "spider_eye" => (2, 3.2),
-        "suspicious_stew" => (6, 7.2),
-        "sweet_berries" => (2, 0.4),
-        "tropical_fish" => (1, 0.2),
-        _ => return None,
-    };
-    Some((hunger, saturation))
+    if name.is_empty() {
+        return None;
+    }
+    let table = vanilla_food_stats_table();
+    if let Some(&stats) = table.get(&name) {
+        return Some(stats);
+    }
+    if name == "steak" {
+        return table.get("cooked_beef").copied();
+    }
+    if let Some(stripped) = name.strip_prefix("raw_") {
+        return table.get(stripped).copied();
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,21 +1773,33 @@ mod tests {
 
     // -- food preview -----------------------------------------------------
 
+    fn assert_food_stats(item: &str, expected: (u8, f32)) {
+        let actual = food_preview_stats(item)
+            .unwrap_or_else(|| panic!("expected food stats for {item}"));
+        assert_eq!(actual.0, expected.0, "nutrition mismatch for {item}");
+        assert!(
+            (actual.1 - expected.1).abs() < 1e-5,
+            "saturation mismatch for {item}: got {}, expected {}",
+            actual.1,
+            expected.1
+        );
+    }
+
     #[test]
     fn food_preview_vanilla_values() {
-        assert_eq!(food_preview_stats("minecraft:apple"), Some((4, 2.4)));
-        assert_eq!(food_preview_stats("bread"), Some((5, 6.0)));
-        assert_eq!(food_preview_stats("cooked_beef"), Some((8, 12.8)));
-        assert_eq!(food_preview_stats("steak"), Some((8, 12.8)));
-        assert_eq!(food_preview_stats("golden_carrot"), Some((6, 14.4)));
-        assert_eq!(food_preview_stats("cooked_porkchop"), Some((8, 12.8)));
-        assert_eq!(food_preview_stats("golden_apple"), Some((4, 9.6)));
-        assert_eq!(food_preview_stats("baked_potato"), Some((5, 6.0)));
-        assert_eq!(food_preview_stats("melon_slice"), Some((2, 1.2)));
-        assert_eq!(food_preview_stats("sweet_berries"), Some((2, 0.4)));
-        assert_eq!(food_preview_stats("suspicious_stew"), Some((6, 7.2)));
-        assert_eq!(food_preview_stats("pumpkin_pie"), Some((8, 4.8)));
-        assert_eq!(food_preview_stats("rabbit_stew"), Some((10, 12.0)));
+        assert_food_stats("minecraft:apple", (4, 2.4));
+        assert_food_stats("bread", (5, 6.0));
+        assert_food_stats("cooked_beef", (8, 12.8));
+        assert_food_stats("steak", (8, 12.8));
+        assert_food_stats("golden_carrot", (6, 14.4));
+        assert_food_stats("cooked_porkchop", (8, 12.8));
+        assert_food_stats("golden_apple", (4, 9.6));
+        assert_food_stats("baked_potato", (5, 6.0));
+        assert_food_stats("melon_slice", (2, 1.2));
+        assert_food_stats("sweet_berries", (2, 0.4));
+        assert_food_stats("suspicious_stew", (6, 7.2));
+        assert_food_stats("pumpkin_pie", (8, 4.8));
+        assert_food_stats("rabbit_stew", (10, 12.0));
         assert_eq!(food_preview_stats("minecraft:stone"), None);
         assert_eq!(food_preview_stats(""), None);
         assert_eq!(food_preview_stats("diamond_pickaxe"), None);
@@ -1783,11 +1832,7 @@ mod tests {
             ("potato", (1, 0.6)),
         ];
         for (name, expected) in cases {
-            assert_eq!(
-                food_preview_stats(&format!("minecraft:{name}")),
-                Some(expected),
-                "vanilla 1.21.1 food mismatch for {name}"
-            );
+            assert_food_stats(&format!("minecraft:{name}"), expected);
         }
     }
 
@@ -1816,6 +1861,17 @@ mod tests {
             food_preview_stats_with_component("modid:inedible_rock", Some((0, 0.0))),
             None
         );
+    }
+
+    #[test]
+    fn food_preview_parser_reads_behaviour_facts_schema() {
+        let json = r#"{"items":[
+            {"name":"air","nutrition":0,"saturation":0.0},
+            {"name":"custom_berry","nutrition":3,"saturation":1.8}
+        ]}"#;
+        let parsed = parse_food_stats_from_behaviour_facts(json);
+        assert_eq!(parsed.get("custom_berry"), Some(&(3, 1.8)));
+        assert!(!parsed.contains_key("air"));
     }
 
     // -- keybind conflicts ------------------------------------------------

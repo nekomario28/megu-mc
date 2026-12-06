@@ -216,44 +216,141 @@ pub fn vanilla_plus_decision(
     MeshUpgradeDecision::Upgrade3d(category)
 }
 
-pub(crate) const VANILLA_GROUND_FLORA: &[&str] = &[
-    "dandelion",
-    "poppy",
-    "blue_orchid",
-    "allium",
-    "azure_bluet",
-    "red_tulip",
-    "orange_tulip",
-    "white_tulip",
-    "pink_tulip",
-    "oxeye_daisy",
-    "cornflower",
-    "lily_of_the_valley",
-    "torchflower",
-    "pink_petals",
-    "wither_rose",
-    "sunflower",
-    "lilac",
-    "rose_bush",
-    "peony",
-    "pitcher_plant",
-    "grass",
-    "short_grass",
-    "tall_grass",
-    "fern",
-    "large_fern",
-    "dead_bush",
-    "nether_sprouts",
-    "brown_mushroom",
-    "red_mushroom",
-    "spore_blossom",
-    "small_dripleaf",
-    "big_dripleaf",
-];
+fn flora_asset_path(filename: &str) -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
+        if !dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(dir).join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for base in [
+        std::path::PathBuf::from("assets"),
+        std::path::PathBuf::from("../assets"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
+    ] {
+        let p = base.join(filename);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let p = ancestor.join("assets").join(filename);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn is_ground_flora_sound_step(step: &str) -> bool {
+    matches!(
+        step,
+        "block.grass.step"
+            | "block.pink_petals.step"
+            | "block.nether_sprouts.step"
+            | "block.spore_blossom.step"
+            | "block.small_dripleaf.step"
+            | "block.big_dripleaf.step"
+    )
+}
+
+fn parse_ground_flora_from_assets(
+    blocks_json: &str,
+    sound_facts_json: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut empty_bb = std::collections::BTreeSet::new();
+    if let Ok(doc) = megu_core::json::parse_json(blocks_json) {
+        if let Some(arr) = doc.as_array() {
+            for entry in arr {
+                if entry.get_str("boundingBox") == Some("empty") {
+                    if let Some(name) = entry.get_str("name") {
+                        empty_bb.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut flora = std::collections::BTreeSet::new();
+    let Ok(doc) = megu_core::json::parse_json(sound_facts_json) else {
+        return flora;
+    };
+    let Some(groups) = doc.get("groups").and_then(megu_core::json::JsonValue::as_array) else {
+        return flora;
+    };
+    let Some(blocks) = doc.get("blocks").and_then(megu_core::json::JsonValue::as_array) else {
+        return flora;
+    };
+    let group_steps: Vec<&str> = groups
+        .iter()
+        .map(|g| g.get_str("step").unwrap_or(""))
+        .collect();
+    for entry in blocks {
+        let Some(name) = entry.get_str("name") else {
+            continue;
+        };
+        let Some(group_idx) = entry
+            .get("group")
+            .and_then(megu_core::json::JsonValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(&step) = group_steps.get(group_idx) else {
+            continue;
+        };
+        if step == "block.big_dripleaf.step"
+            || (empty_bb.contains(name) && is_ground_flora_sound_step(step))
+        {
+            flora.insert(name.to_owned());
+        }
+    }
+    flora
+}
+
+fn vanilla_ground_flora_set() -> &'static std::collections::BTreeSet<String> {
+    static SET: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let (Some(blocks_path), Some(sounds_path)) = (
+            flora_asset_path("blocks_1211.json"),
+            flora_asset_path("block_sound_facts_1211.json"),
+        ) else {
+            return std::collections::BTreeSet::new();
+        };
+        let (Ok(blocks_text), Ok(sounds_text)) = (
+            std::fs::read_to_string(blocks_path),
+            std::fs::read_to_string(sounds_path),
+        ) else {
+            return std::collections::BTreeSet::new();
+        };
+        parse_ground_flora_from_assets(&blocks_text, &sounds_text)
+    })
+}
 
 pub(crate) fn is_vanilla_ground_flora(path: &str) -> bool {
     let id = path.rsplit(':').next().unwrap_or(path);
-    VANILLA_GROUND_FLORA.contains(&id)
+    if id == "grass" {
+        // Legacy pre-1.20.3 alias for `short_grass`.
+        return true;
+    }
+    let set = vanilla_ground_flora_set();
+    if !set.is_empty() {
+        return set.contains(id);
+    }
+    // Clean-room fallback when assets/ are absent: generic botanical suffixes only.
+    id.ends_with("_flower")
+        || id.ends_with("_tulip")
+        || id.ends_with("_grass")
+        || id.ends_with("_fern")
+        || id.ends_with("_bush")
+        || id.ends_with("_mushroom")
+        || id.ends_with("_dripleaf")
+        || id.ends_with("_sprouts")
+        || id.ends_with("_petals")
 }
 
 /// Classifies a block id into a Vanilla+ category.

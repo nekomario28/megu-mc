@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 
 use megu_client_mesh::RenderBackendPreference;
 use megu_proto::friend_relay::InviteCode;
+use megu_proto::frl_e2ee::{format_friend_id, parse_friend_id, FriendAllowlist};
 
 use crate::audio_out::AudioSinkKind;
 use crate::crash_reporter::parse_report_url;
+use crate::friend_client::FriendHostSession;
+use crate::friends_store::{
+    load_or_create_identity, parse_sas_code, FriendShareMode, FriendsStore,
+};
 use crate::hardware_profile::{probe_host_hardware, recommend_tuning};
 use crate::settings::{
     sanitize_shader_selector, ClientSettings, CloudMode, CrashReportMode, DistantHorizon,
@@ -108,6 +113,16 @@ pub struct CliConfig {
     pub port: u16,
     pub join_code: Option<InviteCode>,
     pub relay: Option<String>,
+    /// `--friend-share <off|friends_only|selected_friends>`: optional CLI
+    /// override for `FRL3-FRIEND` E2EE world sharing (`None` = Pure Vanilla
+    /// zero-cost default / defer to `megu-friends.toml`).
+    pub friend_share: Option<FriendShareMode>,
+    /// `--friend-allow <megu-id:...>`: repeatable 1-hop friend public key
+    /// override validated fail-closed at parse time.
+    pub friend_allow: Vec<String>,
+    /// `--friend-verify-sas <NNNNNN>`: optional expected 6-digit SAS code for
+    /// out-of-band E2EE verification.
+    pub friend_verify_sas: Option<u32>,
     pub server_bin: Option<PathBuf>,
     pub seed: Option<i64>,
 
@@ -256,6 +271,9 @@ impl Default for CliConfig {
             port: 25565,
             join_code: None,
             relay: None,
+            friend_share: None,
+            friend_allow: Vec::new(),
+            friend_verify_sas: None,
             server_bin: None,
             seed: None,
             mc_version: megu_proto::ProtocolVersion::V1_21_1,
@@ -342,6 +360,9 @@ impl fmt::Debug for CliConfig {
             .field("port", &self.port)
             .field("join_code", &self.join_code)
             .field("relay", &self.relay)
+            .field("friend_share", &self.friend_share)
+            .field("friend_allow", &self.friend_allow)
+            .field("friend_verify_sas", &self.friend_verify_sas)
             .field("server_bin", &self.server_bin)
             .field("seed", &self.seed)
             .field("mc_version", &self.mc_version)
@@ -440,6 +461,58 @@ impl CliConfig {
             return game_dir.join("crash-reports");
         }
         PathBuf::from("crash-reports")
+    }
+
+    /// Build the effective 1-hop `FRL3-FRIEND` allowlist by overlaying
+    /// `--friend-share` and `--friend-allow` onto a loaded [`FriendsStore`].
+    pub fn build_friend_allowlist(&self, store: &FriendsStore) -> Result<FriendAllowlist, String> {
+        store.active_allowlist_with_overrides(self.friend_share, &self.friend_allow)
+    }
+
+    /// Register an E2EE `FRL3-FRIEND` host session through
+    /// [`FriendHostSession::register_e2ee_friends`] using `<gameDir>`'s
+    /// persistent identity and `megu-friends.toml` merged with CLI overrides.
+    pub fn start_e2ee_friend_host(
+        &self,
+        protocol_version: i32,
+        world_name: &str,
+        max_guests: u8,
+        timeout: std::time::Duration,
+    ) -> Result<FriendHostSession, String> {
+        let dir = self
+            .game_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let identity = load_or_create_identity(&dir)
+            .map_err(|e| format!("FRL3 identity load failed: {e}"))?;
+        let mut store = FriendsStore::load(&dir)
+            .map_err(|e| format!("megu-friends.toml load failed: {e}"))?;
+        store.bind_identity(&identity);
+        let effective_mode = self.friend_share.unwrap_or(store.share_mode);
+        if effective_mode == FriendShareMode::Off {
+            return Err(
+                "friend sharing is off (pass --friend-share friends_only|selected_friends or enable it in megu-friends.toml)"
+                    .to_string(),
+            );
+        }
+        let relay = self
+            .relay
+            .clone()
+            .or_else(|| store.relay_addr.clone())
+            .ok_or_else(|| {
+                "FRL3 friend sharing requires --relay <host:port>, MEGU_RELAY, or relay_addr in megu-friends.toml"
+                    .to_string()
+            })?;
+        let allowlist = self.build_friend_allowlist(&store)?;
+        FriendHostSession::register_e2ee_friends(
+            &relay,
+            protocol_version,
+            world_name,
+            max_guests,
+            identity,
+            allowlist,
+            timeout,
+        )
     }
 
     /// Whether the run requests a server or render action (as opposed to a
@@ -954,6 +1027,7 @@ define_cli_flag_handlers! {
         ("--minimap-mode", minimap_mode, HostMinimapMode, "invalid --minimap-mode '{raw}' (expected unrestricted, fair_play, or disabled)"),
         ("--player-radar", player_radar, HostPlayerRadarScope, "invalid --player-radar '{raw}' (expected all, party_only, or none)"),
         ("--crash-report-mode", crash_report_mode, CrashReportMode, "invalid --crash-report-mode '{raw}' (expected ask, auto_crash_only, or off)"),
+        ("--friend-share", friend_share, FriendShareMode, "invalid --friend-share '{raw}' (expected off, friends_only, or selected_friends)"),
     }
     // Standard optional Minecraft launcher flags that take a single value.
     ignored_values {
@@ -1052,6 +1126,22 @@ fn parse_args_inner<S: AsRef<str>>(args: &[S], secrets: Vec<String>) -> Result<C
                 cfg.join_code = Some(
                     InviteCode::parse(&raw)
                         .map_err(|e| format!("invalid --join-code '{raw}': {e}"))?,
+                );
+            }
+            "--friend-allow" => {
+                let raw = take_val(flag, &mut i)?;
+                let pk = parse_friend_id(&raw)
+                    .map_err(|e| format!("invalid --friend-allow '{raw}': {e}"))?;
+                let canonical = format_friend_id(&pk);
+                if !cfg.friend_allow.contains(&canonical) {
+                    cfg.friend_allow.push(canonical);
+                }
+            }
+            "--friend-verify-sas" => {
+                let raw = take_val(flag, &mut i)?;
+                cfg.friend_verify_sas = Some(
+                    parse_sas_code(&raw)
+                        .map_err(|e| format!("invalid --friend-verify-sas '{raw}': {e}"))?,
                 );
             }
             "--seed" => {
@@ -1238,6 +1328,12 @@ LAUNCHER COMPATIBILITY FLAGS:
   --join-code <MEGU-XXXX-XXXX>       Join a shared world using a friend invite
   --relay <host:port>                Friend-relay address (or set MEGU_RELAY once;
                                    required for --join-code and world sharing)
+  --friend-share <mode>              FRL3 E2EE world-share mode: off|friends_only|
+                                   selected_friends (default: defer to megu-friends.toml)
+  --friend-allow <megu-id:...>       Add a 1-hop E2EE friend key to the session
+                                   allowlist (repeatable; checksum-validated)
+  --friend-verify-sas <NNNNNN>       Expected 6-digit SAS code for out-of-band
+                                   E2EE peer verification
   --port <port>                      Server port (default: 25565)
   --server-bin <path>                megu server binary for --quickPlaySingleplayer
   --seed <seed>                      World seed for a new --quickPlaySingleplayer world
@@ -1723,8 +1819,45 @@ mod tests {
             vec!["--max-fps", "fast"],
             vec!["--gpu-backend", "vulkan"],
             vec!["--gpu-backend"],
+            vec!["--friend-share", "friends_of_friends"],
+            vec!["--friend-allow", "megu-id:INVALID"],
+            vec!["--friend-verify-sas", "12345"],
+            vec!["--friend-verify-sas", "12a456"],
         ] {
             assert!(parse_args(&argv).is_err(), "{argv:?} must fail");
         }
+    }
+
+    #[test]
+    fn parses_frl3_friend_share_allowlist_and_sas_flags() {
+        let defaults = parse_args(&[] as &[&str]).unwrap();
+        assert_eq!(defaults.friend_share, None);
+        assert!(defaults.friend_allow.is_empty());
+        assert_eq!(defaults.friend_verify_sas, None);
+
+        let alice = megu_proto::frl_e2ee::Frl3Identity::from_secret([0x21; 32]);
+        let bob = megu_proto::frl_e2ee::Frl3Identity::from_secret([0x22; 32]);
+        let alice_lower = alice.friend_id().to_lowercase();
+        let cfg = parse_args(&[
+            "--friend-share",
+            "friends_only",
+            "--friend-allow",
+            &alice_lower,
+            "--friend-allow",
+            &alice.friend_id(),
+            "--friend-verify-sas",
+            "042198",
+        ])
+        .unwrap();
+        assert_eq!(cfg.friend_share, Some(FriendShareMode::FriendsOnly));
+        assert_eq!(cfg.friend_allow, vec![alice.friend_id()]);
+        assert_eq!(cfg.friend_verify_sas, Some(42_198));
+
+        let mut store = FriendsStore::default();
+        store.add_friend("Bob", &bob.friend_id()).unwrap();
+        let allowlist = cfg.build_friend_allowlist(&store).unwrap();
+        assert_eq!(allowlist.len(), 2);
+        assert!(allowlist.contains(&alice.public_key()));
+        assert!(allowlist.contains(&bob.public_key()));
     }
 }

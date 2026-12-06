@@ -1176,6 +1176,18 @@ def forceload_command(window):
             f"{ox * 16} {oz * 16} {(ox + n) * 16 - 1} {(oz + n) * 16 - 1}")
 
 
+def forceload_chunk_command(dimension, cx, cz):
+    """The console line that force-loads a single chunk inside its own dimension."""
+    bx, bz = int(cx) * 16, int(cz) * 16
+    return f"execute in {dimension} run forceload add {bx} {bz} {bx + 15} {bz + 15}"
+
+
+def chunk_readiness_probe(dimension, cx, cz, window_index, chunk_index):
+    """One `if loaded` probe for a single planned chunk."""
+    return (f"execute in {dimension} if loaded {int(cx) * 16 + 8} 64 {int(cz) * 16 + 8} "
+            f"run say M2_WINDOW_{window_index}_{chunk_index}")
+
+
 def readiness_probes(windows):
     """One `if loaded` probe per planned chunk, each tagged with the window it belongs to.
 
@@ -1186,9 +1198,8 @@ def readiness_probes(windows):
     probes = []
     for index, window in enumerate(windows):
         for chunk_index, (cx, cz) in enumerate(window_chunks(window)):
-            probes.append(
-                f"execute in {window['dimension']} if loaded {cx * 16 + 8} 64 {cz * 16 + 8} "
-                f"run say M2_WINDOW_{index}_{chunk_index}")
+            probes.append(chunk_readiness_probe(
+                window["dimension"], cx, cz, index, chunk_index))
     return probes
 
 
@@ -1284,7 +1295,8 @@ def capture_megu(plan, megu_binary, out_dir, *, runner=None, verify=True):
 
 def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=None,
                    work_dir=None, seed=0, java_bin="java", java_xmx="1G",
-                   startup_timeout=300, locate_timeout=120, capture_timeout=1800):
+                   startup_timeout=300, locate_timeout=120, capture_timeout=1800,
+                   sequential_forceload=False):
     """Locate a receipt's uncovered targets on an authentic server and plan their capture.
 
     One server instance per seed serves all three dimensions (`execute in <dimension>`
@@ -1336,35 +1348,66 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
         windows = windows_for_results(results, seed)
         if windows and native_root is not None:
             deadline = time.monotonic() + float(capture_timeout)
-            batch_size = 4
-            for batch_start in range(0, len(windows), batch_size):
-                batch = windows[batch_start:batch_start + batch_size]
-                since = session.mark()
-                for window in batch:
-                    session.send(forceload_command(window))
-                probes = readiness_probes(batch)
-                expected = len(probes)
-                while True:
-                    for probe in probes:
-                        session.send(probe)
-                    if session.poll(
-                        lambda lines, n=expected: len(ready_tokens(lines)) >= n,
-                        2.0,
-                        since=since,
-                    ):
-                        break
-                    if time.monotonic() >= deadline:
-                        raise ProofError(
-                            f"{len(probes) - len(ready_tokens(session.lines[since:]))} force-loaded "
-                            f"chunk(s) in batch {batch_start} never reported loaded within "
-                            f"{capture_timeout:g}s; last lines: {session.tail()}")
-                save_mark = session.mark()
-                session.send("save-all flush")
-                session.wait(lambda lines: any("Saved the game" in line for line in lines),
-                             max(30.0, deadline - time.monotonic()),
-                             "save-all flush", since=save_mark)
-                for dim in sorted({window["dimension"] for window in batch}):
+            if sequential_forceload:
+                # Force-load one chunk at a time in deterministic `(dz, dx)` order (`window_chunks`),
+                # waiting for each chunk to reach `minecraft:full` before scheduling the next so
+                # vanilla's worker pool does not invert cross-chunk feature population order.
+                for win_index, window in enumerate(windows):
+                    dim = window["dimension"]
+                    for chunk_index, (cx, cz) in enumerate(window_chunks(window)):
+                        since = session.mark()
+                        session.send(forceload_chunk_command(dim, cx, cz))
+                        probe = chunk_readiness_probe(dim, cx, cz, win_index, chunk_index)
+                        token = (win_index, chunk_index)
+                        while True:
+                            session.send(probe)
+                            if session.poll(
+                                lambda lines, tok=token: tok in ready_tokens(lines),
+                                2.0,
+                                since=since,
+                            ):
+                                break
+                            if time.monotonic() >= deadline:
+                                raise ProofError(
+                                    f"force-loaded chunk ({cx},{cz}) in window {win_index} "
+                                    f"never reported loaded within {capture_timeout:g}s; "
+                                    f"last lines: {session.tail()}")
+                    save_mark = session.mark()
+                    session.send("save-all flush")
+                    session.wait(lambda lines: any("Saved the game" in line for line in lines),
+                                 max(30.0, deadline - time.monotonic()),
+                                 "save-all flush", since=save_mark)
                     session.send(f"execute in {dim} run forceload remove all")
+            else:
+                batch_size = 4
+                for batch_start in range(0, len(windows), batch_size):
+                    batch = windows[batch_start:batch_start + batch_size]
+                    since = session.mark()
+                    for window in batch:
+                        session.send(forceload_command(window))
+                    probes = readiness_probes(batch)
+                    expected = len(probes)
+                    while True:
+                        for probe in probes:
+                            session.send(probe)
+                        if session.poll(
+                            lambda lines, n=expected: len(ready_tokens(lines)) >= n,
+                            2.0,
+                            since=since,
+                        ):
+                            break
+                        if time.monotonic() >= deadline:
+                            raise ProofError(
+                                f"{len(probes) - len(ready_tokens(session.lines[since:]))} force-loaded "
+                                f"chunk(s) in batch {batch_start} never reported loaded within "
+                                f"{capture_timeout:g}s; last lines: {session.tail()}")
+                    save_mark = session.mark()
+                    session.send("save-all flush")
+                    session.wait(lambda lines: any("Saved the game" in line for line in lines),
+                                 max(30.0, deadline - time.monotonic()),
+                                 "save-all flush", since=save_mark)
+                    for dim in sorted({window["dimension"] for window in batch}):
+                        session.send(f"execute in {dim} run forceload remove all")
     finally:
         session.close()
 
@@ -1978,6 +2021,9 @@ def main(argv=None):
     parser.add_argument("--capture-timeout", type=int, default=1800,
                         help="seconds to wait for the located windows to load and save "
                              "(default 1800)")
+    parser.add_argument("--sequential-forceload", action="store_true",
+                        help="force-load one chunk at a time in deterministic (dz, dx) order "
+                             "during --locate-missing capture to eliminate worker-order drift")
     parser.add_argument("--capture-megu", nargs="?", const="", metavar="TARGETED_PLAN",
                         help="replay a targeted plan into the port; the value may be omitted "
                              "when --plan names the plan instead")
@@ -2026,7 +2072,8 @@ def main(argv=None):
                 native_root=args.native_root, work_dir=args.work_dir,
                 seed=args.locate_seed, java_bin=args.java_bin, java_xmx=args.java_xmx,
                 startup_timeout=args.startup_timeout, locate_timeout=args.locate_timeout,
-                capture_timeout=args.capture_timeout)
+                capture_timeout=args.capture_timeout,
+                sequential_forceload=args.sequential_forceload)
             totals = targeted["totals"]
             found = sum(1 for item in targeted["results"] if item["status"] == "found")
             print(f"m2 locate: {found}/{len(targeted['results'])} target(s) found, "

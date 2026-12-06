@@ -1563,10 +1563,12 @@ fn gen_iceberg(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), state: u32)
         for dz in -k1..k1 {
             let mut y = -1;
             while y > -i1 {
-                // `Mth.floor(k1 * (1 - y^2 / (i1 * 8)))`: the tall shape's narrowing
-                // underside
+                // `Mth.floor((float)k1 * (1.0f - (float)Math.pow(y, 2.0) / ((float)i1 * 8.0f)))`:
+                // single-precision float arithmetic in `ecr.a(ecg)` bytecode (offsets 219..234).
                 let r = if tall {
-                    (k1 as f64 * (1.0 - (y as f64).powi(2) / (i1 as f64 * 8.0))).floor() as i32
+                    (k1 as f32
+                        * (1.0f32 - (y as f64).powi(2) as f32 / (i1 as f32 * 8.0f32)))
+                    .floor() as i32
                 } else {
                     k1
                 };
@@ -1776,9 +1778,11 @@ fn iceberg_smooth(
                 if !(is_iceberg_state(reg, cur) || n == "minecraft:snow") {
                     continue;
                 }
+                // `IcebergFeature.smooth` (`ecr.a`): `belowIsAir` reads `pos.e()` (`below`),
+                // then clears `pos` and `pos.d()` (`above`, `server.txt:6715`).
                 if ctx.is_air(p.0, p.1 - 1, p.2) {
                     ctx.set(p.0, p.1, p.2, air);
-                    ctx.set(p.0, p.1 - 1, p.2, air);
+                    ctx.set(p.0, p.1 + 1, p.2, air);
                 } else if is_iceberg_state(reg, cur) {
                     let neighbours = [
                         ctx.get(p.0 - 1, p.1, p.2),
@@ -1877,11 +1881,12 @@ fn iceberg_top_ring(
                 ctx.set(p.0, p.1, p.2, water);
             } else {
                 ctx.set(p.0, p.1, p.2, air);
-                // `IcebergFeature.a(dcx, jd)`: `getBlockState(p.below()).is(dga.dN)`
-                // (`Blocks.SNOW -> dN`). `state.is(Block)` ignores properties, so this
-                // matches every `snow[layers=1..8]`, not only the default lid.
-                if reg.name_of(ctx.get(p.0, p.1 - 1, p.2)) == "minecraft:snow" {
-                    ctx.set(p.0, p.1 - 1, p.2, air);
+                // `IcebergFeature.removeFloatingSnowLayer` (`ecr.a(dcx, jd)`):
+                // `getBlockState(pos.d()).is(dga.dN)` where `jd.d()` is `BlockPos.above()`
+                // (`server.txt:6715`) and `dga.dN` is `Blocks.SNOW`. `state.is(Block)`
+                // ignores properties, so every `snow[layers=1..8]` above is cleared.
+                if reg.name_of(ctx.get(p.0, p.1 + 1, p.2)) == "minecraft:snow" {
+                    ctx.set(p.0, p.1 + 1, p.2, air);
                 }
             }
         }
@@ -1892,7 +1897,7 @@ fn iceberg_top_ring(
 mod iceberg_parity_tests {
     use super::iceberg_radius_round;
     #[cfg(megu_vanilla_data)]
-    use super::{gen_iceberg, iceberg_top_ring, Cf};
+    use super::{gen_iceberg, iceberg_smooth, iceberg_top_ring, Cf};
     #[cfg(megu_vanilla_data)]
     use crate::block_registry::breg;
     #[cfg(megu_vanilla_data)]
@@ -1982,14 +1987,14 @@ mod iceberg_parity_tests {
         );
     }
 
-    /// The cap ring clears the block *under* an erased ice cell when it is snow, and the
-    /// reference asks about the block, not a state: `IcebergFeature.a(dcx, jd)` is
-    /// `getBlockState(p.below()).is(dga.dN)` with `Blocks.SNOW -> dN`. `minecraft:snow`
-    /// carries a `layers` property, so a lid of `snow[layers=3]` must be cleared exactly
-    /// like `snow[layers=1]`.
+    /// The cap ring clears a floating snow layer *above* an erased ice cell:
+    /// `IcebergFeature.removeFloatingSnowLayer` (`ecr.a(dcx, jd)`) checks
+    /// `getBlockState(p.above()).is(Blocks.SNOW)` (`jd.d() -> above`,
+    /// `dga.dN -> Blocks.SNOW`). `state.is(Block)` ignores properties, so
+    /// `snow[layers=3]` above is cleared while snow below stays intact.
     #[test]
     #[cfg(megu_vanilla_data)]
-    fn iceberg_cap_clears_any_snow_layer_under_an_erased_ice_cell() {
+    fn iceberg_cap_clears_any_snow_layer_above_an_erased_ice_cell() {
         // Touches process-global server state; serialized on the world guard.
         let _guard = crate::world_guard();
 
@@ -2007,6 +2012,7 @@ mod iceberg_parity_tests {
         // and a zero offset the centre cell is at `(0/13)^2 + (0/4)^2 - 1 = -1 < 0`, so it
         // is inside the ellipse and gets erased.
         ctx.set(0, 60, 0, packed);
+        ctx.set(0, 61, 0, snow3);
         ctx.set(0, 59, 0, snow3);
 
         iceberg_top_ring(&mut ctx, 12, 0, (0, 60, 0), false, 0.0, (0, 0, 0), 0, 4);
@@ -2014,13 +2020,47 @@ mod iceberg_parity_tests {
         assert_eq!(
             ctx.get(0, 60, 0),
             air,
-            "the ring must erase the ice cell above snow[layers=3]"
+            "the ring must erase the ice cell under snow[layers=3]"
+        );
+        assert_eq!(
+            ctx.get(0, 61, 0),
+            air,
+            "floating snow[layers=3] above an erased ice cell must be cleared"
         );
         assert_eq!(
             ctx.get(0, 59, 0),
+            snow3,
+            "snow below the erased cell is not floating and must remain intact"
+        );
+    }
+
+    /// `IcebergFeature.smooth` (`ecr.a`) clears both `pos` and `pos.above()` (`jd.d()`)
+    /// when `belowIsAir(pos)` (`jd.e()`) holds.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_smooth_clears_block_above_when_below_is_air() {
+        let _guard = crate::world_guard();
+
+        let reg = breg().expect("block registry");
+        let packed = reg.state_of("minecraft:packed_ice", None);
+        let snow_block = reg.state_of("minecraft:snow_block", None);
+        let air = reg.state_of("minecraft:air", None);
+
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        // Cell (0, 64, 0) has air below (y=63) and snow_block above (y=65).
+        ctx.set(0, 64, 0, packed);
+        ctx.set(0, 65, 0, snow_block);
+
+        iceberg_smooth(&mut ctx, (0, 64, 0), 2, 1, false, 2);
+
+        assert_eq!(ctx.get(0, 64, 0), air, "floating ice cell must be cleared");
+        assert_eq!(
+            ctx.get(0, 65, 0),
             air,
-            "snow[layers=3] under an erased ice cell must be cleared: the reference \
-             tests `is(Blocks.SNOW)`, not `snow[layers=1]`"
+            "cell above floating ice must be cleared by smooth (pos.above())"
         );
     }
 
@@ -9542,8 +9582,9 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
             if pos.1 > sea - 1 {
                 return;
             }
-            let water = reg.state_of("minecraft:water", None);
-            if ctx.get(pos.0, pos.1, pos.2) != water && ctx.get(pos.0, pos.1 - 1, pos.2) != water {
+            if reg.name_of(ctx.get(pos.0, pos.1, pos.2)) != "minecraft:water"
+                && reg.name_of(ctx.get(pos.0, pos.1 - 1, pos.2)) != "minecraft:water"
+            {
                 return;
             }
             let packed = reg.state_of("minecraft:packed_ice", None);
@@ -9577,7 +9618,11 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
                     pos.2 + rng.next_bound(k) - rng.next_bound(k),
                 );
                 let cur = ctx.get(p.0, p.1, p.2);
-                if reg.is_air(cur) || cur == water || cur == ice || cur == packed {
+                if reg.is_air(cur)
+                    || reg.name_of(cur) == "minecraft:water"
+                    || cur == ice
+                    || cur == packed
+                {
                     for &(dx, dy, dz) in &DIRS {
                         if ctx.get(p.0 + dx, p.1 + dy, p.2 + dz) == blue {
                             if !ctx.out_of_h(p.1) {

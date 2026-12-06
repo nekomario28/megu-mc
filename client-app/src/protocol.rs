@@ -4718,10 +4718,9 @@ pub fn encode_cookie_response(key: &str, payload: Option<&[u8]>) -> Result<Vec<u
 
 /// The `legacy_server_list_ping` (`0xfe`) frame.
 ///
-/// The 1.6-era server list probe is two bare bytes with **no** `VarInt` length
-/// prefix, so it cannot go through the framed
-/// [`ProtocolClient::send_named`] path at all — it is written straight to the
-/// socket by [`ProtocolClient::send_legacy_server_list_ping`].
+/// The 1.6-era server list probe is two bare bytes (`[0xFE, 0x01]`) with **no**
+/// `VarInt` length prefix; [`ProtocolClient::send_legacy_server_list_ping`]
+/// sends it unframed through [`ProtocolClient::send_named`].
 pub fn legacy_server_list_ping_bytes() -> [u8; 2] {
     [0xFE, 0x01]
 }
@@ -7344,6 +7343,19 @@ impl ProtocolClient {
         payload: &[u8],
     ) -> Result<(), String> {
         let pid = self.c2s_id(phase, name)?;
+        if phase == PacketPhase::Handshake && name == "legacy_server_list_ping" {
+            let pid_byte = u8::try_from(pid).map_err(|_| {
+                format!("legacy server list ping id out of u8 range: {pid}")
+            })?;
+            let mut raw = Vec::with_capacity(1 + payload.len());
+            raw.push(pid_byte);
+            raw.extend_from_slice(payload);
+            self.stream
+                .write_all(&raw)
+                .map_err(|e| format!("failed to write legacy server list ping: {e}"))?;
+            self.packets_tx += 1;
+            return Ok(());
+        }
         self.send_raw(pid, payload)
     }
 
@@ -8035,14 +8047,16 @@ impl ProtocolClient {
 
     /// Send the unframed `legacy_server_list_ping` (`0xfe`) probe.
     ///
-    /// The legacy ping is two bare bytes with no `VarInt` length prefix, so it
-    /// cannot use the framed [`Self::send_raw`] path; it is written straight to
-    /// the socket, which is also why it must be the *first* thing a legacy
-    /// connection sends.
+    /// The legacy ping is two bare bytes (`[0xFE, 0x01]`) with no `VarInt`
+    /// length prefix; [`Self::send_named`] resolves `0xfe` from the active
+    /// protocol table and writes the unframed bytes straight to the socket,
+    /// which is also why it must be the *first* thing a legacy connection sends.
     pub fn send_legacy_server_list_ping(&mut self) -> Result<(), String> {
-        self.stream
-            .write_all(&legacy_server_list_ping_bytes())
-            .map_err(|e| format!("failed to write legacy server list ping: {e}"))
+        self.send_named(
+            PacketPhase::Handshake,
+            "legacy_server_list_ping",
+            &legacy_server_list_ping_bytes()[1..],
+        )
     }
 
     /// `player_input` in the active version's shape: 767's float impulse +
@@ -11635,5 +11649,35 @@ mod tests {
             Some("minecraft:allay"),
             "clearing restores the builtin table"
         );
+    }
+
+    #[test]
+    fn send_legacy_server_list_ping_writes_unframed_fe_01_via_send_named() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback addr");
+        let stream = TcpStream::connect(addr).expect("loopback connect");
+        let (mut peer, _) = listener.accept().expect("loopback accept");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+
+        let codec = megu_proto::VersionRouter::with_v767_and_v777()
+            .select(PROTOCOL_767)
+            .expect("v767 codec");
+        let mut client = ProtocolClient::on_stream(
+            stream,
+            codec,
+            megu_proto::ProtocolVersion::V1_21_1,
+            OnlineAuthOptions::default(),
+        );
+        client
+            .send_legacy_server_list_ping()
+            .expect("legacy ping writes");
+        assert_eq!(client.packets_tx, 1);
+
+        let mut received = [0u8; 2];
+        peer.read_exact(&mut received)
+            .expect("unframed 2-byte legacy ping");
+        assert_eq!(received, [0xFE, 0x01]);
     }
 }

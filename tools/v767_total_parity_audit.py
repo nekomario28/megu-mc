@@ -1283,14 +1283,34 @@ def _registry_evidence(root, packets, registries, module, consts):
         registered_names = {entry["name"] for entry in registries["entity_type"]}
         for name in sorted(spawn_names - registered_names):
             errors.append(f"natural spawner references unknown entity type: {name}")
-    try:
-        names = _entries(client_entity, "ENTITY_IDS", STRING,
-                         lambda entry: _literal(entry.group(0)))
-        for index, name in enumerate(names):
-            if index < len(registries["entity_type"]) and registries["entity_type"][index]["name"] == name:
-                evidence["entity_type"]["client"].add(index)
-    except AuditError as exc:
-        errors.append(str(exc))
+    if re.search(r'\bfn\s+canonical_entity_type_order\b', rust_code(client_entity)) and "assets/vanilla_world_facts_1211.json" in client_entity:
+        world_facts_path = Path(root) / "assets/vanilla_world_facts_1211.json"
+        if world_facts_path.exists():
+            try:
+                wf = json.loads(world_facts_path.read_text(encoding="utf-8"))
+                listed = wf.get("entity_types")
+                if not isinstance(listed, list) or len(listed) != len(registries["entity_type"]):
+                    errors.append(
+                        f"entity_types asset count mismatch: v767={len(registries['entity_type'])} world_facts={len(listed) if isinstance(listed, list) else 'invalid'}"
+                    )
+                else:
+                    for index, row in enumerate(listed):
+                        name = row.get("id") if isinstance(row, dict) else None
+                        if name == registries["entity_type"][index]["name"]:
+                            evidence["entity_type"]["client"].add(index)
+                        else:
+                            errors.append(f"entity_types asset mismatch at {index}: {name!r}")
+            except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                errors.append(f"invalid world facts entity_types: {exc}")
+    else:
+        try:
+            names = _entries(client_entity, "ENTITY_IDS", STRING,
+                             lambda entry: _literal(entry.group(0)))
+            for index, name in enumerate(names):
+                if index < len(registries["entity_type"]) and registries["entity_type"][index]["name"] == name:
+                    evidence["entity_type"]["client"].add(index)
+        except AuditError as exc:
+            errors.append(str(exc))
 
     server_menus = server_items + "\n" + module
     # Menu ids appear as the kind of a live-opened screen, as the kind a menu

@@ -231,18 +231,6 @@ fn set_if_can_replace(ctx: &mut FC, p: P3, st: u32) -> bool {
     }
     false
 }
-fn set_if_can_replace_or_log(ctx: &mut FC, p: P3, st: u32) -> bool {
-    let reg = match breg() {
-        Some(r) => r,
-        None => return false,
-    };
-    let cur = ctx.get(p.0, p.1, p.2);
-    if tree_tables(reg).is_replaceable_or_log(reg, cur) {
-        ctx.set(p.0, p.1, p.2, st);
-        return true;
-    }
-    false
-}
 fn is_air_or_leaves(ctx: &mut FC, p: P3) -> bool {
     match breg() {
         Some(reg) => {
@@ -414,6 +402,19 @@ impl TrunkPl {
     pub fn height(&self, rng: &mut Xor) -> i32 {
         self.base + rng.next_bound(self.a + 1) + rng.next_bound(self.b + 1)
     }
+
+    /// Vanilla 1.21.1 `TrunkPlacer.isFree(level, pos)` — overridden by
+    /// `UpwardsBranchingTrunkPlacer.isFree` to also accept `can_grow_through`
+    /// (e.g. `#minecraft:mangrove_logs_can_grow_through`).
+    fn is_free(&self, reg: &BReg, tables: &TreeTables, cur: u32) -> bool {
+        if tables.is_replaceable_or_log(reg, cur) {
+            return true;
+        }
+        match &self.ty {
+            TP::UpwardsBranching { grow_through, .. } => in_block_set(reg, cur, grow_through),
+            _ => false,
+        }
+    }
     // the parameters are one trunk's own inputs, in the order the generator reads them
     #[expect(clippy::too_many_arguments)]
     pub fn generate(
@@ -466,7 +467,12 @@ impl TrunkPl {
                             continue;
                         }
                         let p = (start.0 + dx, start.1 + y, start.2 + dz);
-                        if set_if_can_replace_or_log(ctx, p, trunk_st) {
+                        // `GiantTrunkPlacer.placeLogIfFreeWithOffset` (`ehj.a` @0-25) calls
+                        // `TrunkPlacer.placeLogIfFree` (`ehm.a` @0-22): `if (isFree) placeLog(...)`.
+                        // `placeLog` (`ehm.b` -> `ehm.a` @0-42) gates on `validTreePos` (`edq.c`:
+                        // air or `#replaceable_by_trees`, rejecting `#logs`), so existing logs are
+                        // neither overwritten nor added to `logs`.
+                        if set_if_can_replace(ctx, p, trunk_st) {
                             logs.push(p);
                         }
                     }
@@ -775,9 +781,8 @@ impl TrunkPl {
                 let gate = |ctx: &mut FC, p: P3| {
                     let Some(reg) = breg() else { return false };
                     let cur = ctx.get(p.0, p.1, p.2);
-                    reg.is_air(cur)
-                        || reg.in_tag(cur, "minecraft:replaceable_by_trees")
-                        || in_block_set(reg, cur, grow_through)
+                    let tables = tree_tables(reg);
+                    tables.is_replaceable_or_log(reg, cur) || in_block_set(reg, cur, grow_through)
                 };
                 for hp in 0..height {
                     let cp = (start.0, start.1 + hp, start.2);
@@ -1036,16 +1041,18 @@ fn fancy_branch(ctx: &mut FC, a: P3, b: P3, trunk_st: u32, make: bool, logs: &mu
             } else {
                 "z"
             };
+            // Vanilla 1.21.1 `FancyTrunkPlacer.makeLimb` (`ehh.a` @139-184): when
+            // `make` is true, `placeLog` return value is discarded and the loop
+            // always continues to the end of the limb without returning early.
             if set_axis(ctx, p, trunk_st, axis) {
                 logs.push(p);
-                continue;
+            }
+        } else {
+            let cur = ctx.get(p.0, p.1, p.2);
+            if !tables.is_replaceable_or_log(reg, cur) {
+                return false;
             }
         }
-        let cur = ctx.get(p.0, p.1, p.2);
-        if tables.is_replaceable_or_log(reg, cur) {
-            continue;
-        }
-        return false;
     }
     true
 }
@@ -1177,8 +1184,9 @@ fn leaf_write(ctx: &mut FC, rng: &mut Xor, fsp: &Bsp, p: P3) -> bool {
     }
     let mut st = fsp.get(ctx, rng, p.0, p.1, p.2);
     if reg.get_prop(st, "waterlogged").is_some() {
-        let fluid = reg.fluid_name(cur);
-        let water = fluid == "minecraft:water" || fluid == "minecraft:flowing_water";
+        // Vanilla 1.21.1 `FoliagePlacer.tryPlaceLeaf`: `fluidState.isSourceOfType(Fluids.WATER)`
+        // waterlogs only on a water source, not flowing water.
+        let water = reg.fluid_name(cur) == "minecraft:water";
         st = reg.with_prop(st, "waterlogged", if water { "true" } else { "false" });
     }
     ctx.set(p.0, p.1, p.2, st);
@@ -2219,34 +2227,40 @@ impl RootP {
             vec![down]
         }
     }
-    fn place_root(&self, ctx: &mut FC, rng: &mut Xor, p: P3) -> bool {
-        let Some(reg) = breg() else { return false };
+    fn place_root(&self, ctx: &mut FC, rng: &mut Xor, p: P3, placed: &mut Vec<P3>) {
+        let Some(reg) = breg() else { return };
         let cur = ctx.get(p.0, p.1, p.2);
-        let waterlogged = is_water_st(reg, cur);
+        // Vanilla 1.21.1 `RootPlacer.placeRoot`: `fluidState.isSourceOfType(Fluids.WATER)`.
+        let waterlogged = reg.fluid_name(cur) == "minecraft:water";
         if in_block_set(reg, cur, &self.muddy_in) {
             let mut st = self.muddy_bsp.get(ctx, rng, p.0, p.1, p.2);
             if waterlogged {
                 st = reg.with_prop(st, "waterlogged", "true");
             }
             ctx.set(p.0, p.1, p.2, st);
-            return true;
+            placed.push(p);
+            return;
         }
         if !self.can_through(ctx, p) {
-            return false;
+            return;
         }
         let mut st = self.root_bsp.get(ctx, rng, p.0, p.1, p.2);
         if waterlogged {
             st = reg.with_prop(st, "waterlogged", "true");
         }
         ctx.set(p.0, p.1, p.2, st);
+        placed.push(p);
+        // Vanilla 1.21.1 `RootPlacer.placeRoot` (`egg.a` @96-117): `above_root_placement`
+        // writes through the same `rootSetter` `BiConsumer`, so its position also joins
+        // `root_positions` for `TreeFeature.updateLeaves`.
         if let (Some(c), Some(ab)) = (self.above_chance, self.above_bsp.as_ref()) {
             let ap = (p.0, p.1 + 1, p.2);
             if rng.next_f32() < c && ctx.is_air(ap.0, ap.1, ap.2) {
                 let st = ab.get(ctx, rng, ap.0, ap.1, ap.2);
                 ctx.set(ap.0, ap.1, ap.2, st);
+                placed.push(ap);
             }
         }
-        true
     }
     pub fn generate(&self, ctx: &mut FC, rng: &mut Xor, pos: P3, trunk_pos: P3) -> Option<Vec<P3>> {
         let mut roots = vec![];
@@ -2289,9 +2303,7 @@ impl RootP {
         }
         let mut placed = vec![];
         for rp in roots {
-            if self.place_root(ctx, rng, rp) {
-                placed.push(rp);
-            }
+            self.place_root(ctx, rng, rp, &mut placed);
         }
         Some(placed)
     }
@@ -2440,7 +2452,7 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
             for x in -j..=j {
                 for z in -j..=j {
                     let cur = ctx.get(trunk_start.0 + x, trunk_start.1 + y, trunk_start.2 + z);
-                    let ok = tables.is_replaceable_or_log(reg, cur)
+                    let ok = t.trunk_placer.is_free(reg, tables, cur)
                         && (t.ignore_vines || !tables.is_vine(reg, cur));
                     if ok {
                         continue;
@@ -2543,17 +2555,11 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
                                     places.push((lp.0 + ox, lp.1, lp.2 + oz));
                                 }
                             }
-                            // Vanilla's decorator shuffles candidate positions through a
-                            // separate random source. Cloning here gives that shuffle the
-                            // same deterministic input without consuming the feature RNG
-                            // draws the following decorators/placements own.
-                            let shuffle_seed =
-                                (crate::generation_math::hash_block_pos(dl[0].0, hive_y, dl[0].2)
-                                    as u64)
-                                    ^ 0x9e37_79b9_7f4a_7c15;
-                            let mut shuffle_rng = crate::generation_math::Xor::seed(shuffle_seed);
+                            // Vanilla 1.21.1 `BeehiveDecorator.place`: `Util.shuffle(list3, randomSource)`
+                            // draws directly from the feature RNG so subsequent decorators/trees
+                            // stay aligned with vanilla's stream.
                             for i in (1..places.len()).rev() {
-                                let j = shuffle_rng.next_bound(i as i32 + 1) as usize;
+                                let j = rng.next_bound(i as i32 + 1) as usize;
                                 places.swap(i, j);
                             }
                             let nest = tables.bee_nest_south;
@@ -3360,7 +3366,7 @@ pub(crate) fn p_tree(j: &J) -> Option<TreeExtra> {
 
 use crate::block_registry::{breg, mkprops};
 use crate::generation_context::FC;
-use crate::generation_providers::{dir_off, is_water_st, p_bsp, p_ip, Bsp, IP};
+use crate::generation_providers::{dir_off, p_bsp, p_ip, Bsp, IP};
 use crate::json::{jint, jnum, js, jstr};
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -4940,5 +4946,177 @@ mod tests {
         let prov = provider();
         set_dirt(&mut ctx, &mut rng, (0, 60, 0), &prov, false, &mut logs);
         assert_ne!(ctx.get(0, 60, 0), log, "vanilla writes dirt over a log");
+    }
+
+    #[test]
+    fn upwards_branching_is_free_accepts_mangrove_can_grow_through() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let tables = tree_tables(reg);
+        let upwards = TrunkPl {
+            base: 2,
+            a: 1,
+            b: 4,
+            ty: TP::UpwardsBranching {
+                extra_steps: IP::Const(1),
+                branch_prob: 0.5,
+                extra_len: IP::Const(0),
+                grow_through: vec!["#minecraft:mangrove_logs_can_grow_through".to_owned()],
+            },
+        };
+        let straight = TrunkPl {
+            base: 4,
+            a: 2,
+            b: 0,
+            ty: TP::Straight,
+        };
+        for name in [
+            "minecraft:mud",
+            "minecraft:mangrove_roots",
+            "minecraft:muddy_mangrove_roots",
+            "minecraft:moss_carpet",
+            "minecraft:mangrove_propagule",
+        ] {
+            let st = reg.state_of(name, None);
+            assert!(
+                upwards.is_free(reg, tables, st),
+                "UpwardsBranchingTrunkPlacer.isFree must accept {name}"
+            );
+            assert!(
+                !straight.is_free(reg, tables, st),
+                "StraightTrunkPlacer.isFree must reject {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_write_waterlogs_only_source_water_not_flowing_water() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(mut g) = crate::worldgen::Gen::load(0, crate::name_to_state) else {
+            return;
+        };
+        let water_src = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        let water_flow = reg.with_prop(reg.state_of("minecraft:water", None), "level", "4");
+        g.feat_write(4, 64, 4, water_src);
+        g.feat_write(5, 64, 4, water_flow);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let fsp = Bsp::Simple(reg.state_of("minecraft:jungle_leaves", None));
+        assert!(leaf_write(&mut ctx, &mut rng, &fsp, (4, 64, 4)));
+        assert!(leaf_write(&mut ctx, &mut rng, &fsp, (5, 64, 4)));
+        assert_eq!(
+            reg.get_prop(ctx.get(4, 64, 4), "waterlogged").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            reg.get_prop(ctx.get(5, 64, 4), "waterlogged").as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn giant_trunk_does_not_overwrite_existing_log_or_claim_it() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(mut g) = crate::worldgen::Gen::load(0, crate::name_to_state) else {
+            return;
+        };
+        let existing_oak_log = reg.state_of("minecraft:oak_log", None);
+        let jungle_log = reg.state_of("minecraft:jungle_log", None);
+        g.feat_write(4, 65, 4, existing_oak_log);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let extra = pinned_tree("mega_jungle_tree");
+        let giant = TrunkPl {
+            base: 4,
+            a: 0,
+            b: 0,
+            ty: TP::Giant,
+        };
+        let (_nodes, logs) = giant.generate(
+            &mut ctx,
+            &mut rng,
+            4,
+            (4, 64, 4),
+            &None,
+            jungle_log,
+            &extra,
+        );
+        assert_eq!(
+            ctx.get(4, 65, 4),
+            existing_oak_log,
+            "GiantTrunkPlacer/MegaJungleTrunkPlacer must not overwrite an existing log"
+        );
+        assert!(
+            !logs.contains(&(4, 65, 4)),
+            "existing log position must not be pushed into this tree's logs list"
+        );
+        assert_eq!(ctx.get(4, 64, 4), jungle_log);
+        assert!(logs.contains(&(4, 64, 4)));
+    }
+
+    #[test]
+    fn fancy_branch_make_continues_past_non_replaceable_obstruction() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(mut g) = crate::worldgen::Gen::load(0, crate::name_to_state) else {
+            return;
+        };
+        let stone = reg.state_of("minecraft:stone", None);
+        let oak_log = reg.state_of("minecraft:oak_log", None);
+        g.feat_write(4, 65, 4, stone);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut logs = Vec::new();
+        assert!(
+            fancy_branch(&mut ctx, (4, 64, 4), (4, 67, 4), oak_log, true, &mut logs),
+            "FancyTrunkPlacer.makeLimb with make=true must not abort early on obstruction"
+        );
+        assert_eq!(ctx.get(4, 65, 4), stone);
+        assert_eq!(reg.name_of(ctx.get(4, 64, 4)), "minecraft:oak_log");
+        assert_eq!(reg.name_of(ctx.get(4, 66, 4)), "minecraft:oak_log");
+        assert_eq!(reg.name_of(ctx.get(4, 67, 4)), "minecraft:oak_log");
+        assert!(logs.contains(&(4, 66, 4)));
+        assert!(logs.contains(&(4, 67, 4)));
+        assert!(!logs.contains(&(4, 65, 4)));
+    }
+
+    #[test]
+    fn root_placer_records_above_root_placement_position() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(mut g) = crate::worldgen::Gen::load(0, crate::name_to_state) else {
+            return;
+        };
+        let roots_st = reg.state_of("minecraft:mangrove_roots", None);
+        let muddy_st = reg.state_of("minecraft:muddy_mangrove_roots", None);
+        let moss_st = reg.state_of("minecraft:moss_carpet", None);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        let mut rng = Xor::seed_worldgen(0);
+        let rp = RootP {
+            trunk_off_y: IP::Const(2),
+            root_bsp: Bsp::Simple(roots_st),
+            above_chance: Some(1.0),
+            above_bsp: Some(Bsp::Simple(moss_st)),
+            grow_through: Vec::new(),
+            muddy_in: Vec::new(),
+            muddy_bsp: Bsp::Simple(muddy_st),
+            max_w: 8,
+            max_l: 15,
+            skew: 0.2,
+        };
+        let mut placed = Vec::new();
+        rp.place_root(&mut ctx, &mut rng, (4, 64, 4), &mut placed);
+        assert_eq!(ctx.get(4, 64, 4), roots_st);
+        assert_eq!(ctx.get(4, 65, 4), moss_st);
+        assert!(placed.contains(&(4, 64, 4)));
+        assert!(
+            placed.contains(&(4, 65, 4)),
+            "above_root_placement position must be recorded in root_positions"
+        );
     }
 }

@@ -1410,7 +1410,6 @@ impl ModOffloadBridge {
     }
 
     /// Drain item drops whose inventory effects have already committed.
-#[cfg(test)]
     fn drain_committed_actor_drops(&mut self) -> Vec<WorldItemDrop> {
         std::mem::take(&mut self.committed_actor_drops)
     }
@@ -1634,30 +1633,98 @@ impl ContraptionWorldQuery for LiveModWorldQuery {
     }
 }
 
-/// Map a live crop state onto the harvester's `CropCell`: growth stage from the
-/// real `age` property plus the drop table a Create harvester yields. Returns
-/// `None` for non-crops — the harvester skips the cell entirely then.
-fn mob_crop_cell(reg: &BReg, st: u32, name: &str) -> Option<CropCell> {
-    let (max_age, drop_item, drop_count): (u8, &str, u32) = match name {
-        "minecraft:wheat" => (7, "minecraft:wheat", 1),
-        "minecraft:carrots" => (7, "minecraft:carrot", 2),
-        "minecraft:potatoes" => (7, "minecraft:potato", 2),
-        "minecraft:beetroots" => (3, "minecraft:beetroot", 1),
-        "minecraft:nether_wart" => (3, "minecraft:nether_wart", 2),
-        "minecraft:cocoa" => (2, "minecraft:cocoa_beans", 2),
-        _ => return None,
+/// Maximum integer value declared for `prop` on `st`'s block in `reg`,
+/// derived from the registry's own property domain rather than a hardcoded
+/// per-crop age table.
+fn mob_prop_max_u8(reg: &BReg, st: u32, prop: &str) -> Option<u8> {
+    let mut max_val: Option<u8> = None;
+    let mut consecutive_misses = 0u8;
+    for value in 0u8..=32 {
+        let text = value.to_string();
+        let candidate = reg.with_prop(st, prop, &text);
+        if reg.get_prop(candidate, prop).as_deref() == Some(text.as_str()) {
+            max_val = Some(value);
+            consecutive_misses = 0;
+        } else if max_val.is_some() {
+            consecutive_misses = consecutive_misses.saturating_add(1);
+            if consecutive_misses >= 2 {
+                break;
+            }
+        }
+    }
+    max_val
+}
+
+/// Select the primary crop drop `(item_id, count)` from evaluated block loot
+/// rows: prefer the first non-seed item (falling back to the first positive
+/// entry when all entries are seeds) and sum duplicate stacks of that item.
+fn mob_select_crop_drop(items: &[crate::chest_loot::LootItem]) -> Option<(String, u32)> {
+    let primary = items
+        .iter()
+        .find(|entry| entry.count > 0 && !entry.item.ends_with("_seeds"))
+        .or_else(|| items.iter().find(|entry| entry.count > 0))?;
+    let total = items
+        .iter()
+        .filter(|entry| entry.item == primary.item && entry.count > 0)
+        .fold(0u32, |acc, entry| acc.saturating_add(entry.count as u32));
+    Some((primary.item.clone(), total.max(1)))
+}
+
+/// Evaluate `name`'s block loot table at a specific `age` property value using
+/// a deterministic seed so harvester probes stay reproducible.
+fn mob_eval_crop_loot_at_age(name: &str, age: u8) -> Option<Vec<crate::chest_loot::LootItem>> {
+    let mut block_properties = BTreeMap::new();
+    block_properties.insert("age".to_string(), age.to_string());
+    let ctx = crate::chest_loot::LootContext {
+        block_id: Some(ns_rl(name)),
+        block_properties,
+        ..crate::chest_loot::LootContext::default()
     };
-    let age: u8 = reg
-        .properties_of(st)?
-        .into_iter()
-        .find(|(prop, _)| prop == "age")?
-        .1
-        .parse()
-        .ok()?;
+    let mut rng = crate::generation_math::Lcg::new(0);
+    crate::chest_loot::evaluate_block_loot_table(name, &ctx, &mut rng)
+}
+
+/// Map a live crop state onto the harvester's `CropCell` from live registry
+/// facts and mounted block loot tables: growth stage and `max_age` come from
+/// the block's own `age` property domain, crop membership from `#minecraft:crops`/
+/// `#c:crops`/`#forge:crops` or age-gated loot table output, and drop item/count
+/// from the block's own mature loot table. Returns `None` for non-crops — the
+/// harvester skips the cell entirely then.
+fn mob_crop_cell(reg: &BReg, st: u32, name: &str) -> Option<CropCell> {
+    let age: u8 = reg.get_prop(st, "age")?.parse().ok()?;
+    let max_age = mob_prop_max_u8(reg, st, "age")?;
+    if max_age == 0 {
+        return None;
+    }
+    let is_tagged_crop = reg.in_tag(st, "minecraft:crops")
+        || reg.in_tag(st, "c:crops")
+        || reg.in_tag(st, "forge:crops");
+    let (drop_item, drop_count) = match mob_eval_crop_loot_at_age(name, max_age) {
+        Some(ripe_loot) => {
+            let ripe_drop = mob_select_crop_drop(&ripe_loot)?;
+            if !is_tagged_crop {
+                // Non-tagged `age` blocks (e.g. nether wart, cocoa, or modded
+                // crops) qualify only when their own loot table changes at
+                // maturity, keeping fire/cactus/kelp/sugar_cane excluded.
+                let young_drop = mob_eval_crop_loot_at_age(name, 0)
+                    .and_then(|items| mob_select_crop_drop(&items));
+                if young_drop.as_ref() == Some(&ripe_drop) {
+                    return None;
+                }
+            }
+            ripe_drop
+        }
+        None => {
+            if !is_tagged_crop || name_to_item(name).is_none() {
+                return None;
+            }
+            (ns_rl(name), 1)
+        }
+    };
     Some(CropCell {
         age,
         max_age,
-        drop_item: drop_item.to_string(),
+        drop_item,
         drop_count,
     })
 }
@@ -2030,31 +2097,98 @@ fn mod_offload_bridge() -> &'static Mutex<ModOffloadBridge> {
     mod_offload_bridge_raw()
 }
 
+/// Spawn committed contraption actor overflow drops into the live item-drop
+/// pool. Called only after the process-wide bridge mutex has been released so
+/// bridge and drop-pool locks are never nested. Returns the number of spawned
+/// item entities.
+fn mob_spawn_committed_actor_drops(committed: &[WorldItemDrop]) -> usize {
+    if committed.is_empty() {
+        return 0;
+    }
+    let empty_comps: Comps = Vec::new();
+    let mut spawned = 0usize;
+    for drop in committed {
+        if drop.count == 0 {
+            continue;
+        }
+        let Ok(raw_dim) = u32::try_from(drop.pos.dim) else {
+            continue;
+        };
+        let dim = DimId::from_raw(raw_dim);
+        let Some(item) = name_to_item(&drop.item_id) else {
+            eprintln!(
+                "[mod-offload] skipping unmapped actor overflow drop {:?}",
+                drop.item_id
+            );
+            continue;
+        };
+        let stack_max = item_stack_max(item, &empty_comps).clamp(1, i64::from(u8::MAX)) as u32;
+        let mut remaining = drop.count;
+        while remaining > 0 {
+            let cnt = remaining.min(stack_max) as u8;
+            remaining -= u32::from(cnt);
+            let entity = Drop {
+                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                x: drop.pos.x as f64 + 0.5,
+                y: drop.pos.y as f64 + 0.25,
+                z: drop.pos.z as f64 + 0.5,
+                item,
+                cnt,
+                comps: Vec::new(),
+                age: 0,
+                target: None,
+                thrower: None,
+            }
+            .world_scatter(dim);
+            spawn_drop_in_dim(entity, dim);
+            spawned = spawned.saturating_add(1);
+        }
+    }
+    spawned
+}
+
 /// Per-tick entry wired from `game_tick` as `run("mod_offload", mod_offload_tick)`.
 fn mod_offload_tick() {
     if !MOD_OFFLOAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let tick = TICK_IDX.load(Ordering::Relaxed);
-    let (edit_groups, had_work) = {
+    let (edit_groups, had_work, pre_committed_drops) = {
         let Ok(mut bridge) = mod_offload_bridge_raw().lock() else {
             return;
         };
-        if !bridge.has_work() {
+        if !bridge.has_work() && bridge.committed_actor_drops.is_empty() {
             MOD_OFFLOAD_ACTIVE.store(false, Ordering::Release);
             return;
         }
-        let out = bridge.step_tick(tick);
-        let had_work = out.did_any_work();
-        if out.actor_edit_groups.is_empty() {
-            // Common case: no staged world writes — avoid a second mutex lock.
-            if !had_work {
-                bridge.idle_ticks_skipped = bridge.idle_ticks_skipped.saturating_add(1);
+        if !bridge.has_work() {
+            let pending_drops = bridge.drain_committed_actor_drops();
+            (Vec::new(), !pending_drops.is_empty(), pending_drops)
+        } else {
+            let out = bridge.step_tick(tick);
+            let had_work = out.did_any_work();
+            if out.actor_edit_groups.is_empty() {
+                // Common case: no staged world writes — avoid a second mutex lock.
+                let pending_drops = if bridge.committed_actor_drops.is_empty() {
+                    Vec::new()
+                } else {
+                    bridge.drain_committed_actor_drops()
+                };
+                if !had_work && pending_drops.is_empty() {
+                    bridge.idle_ticks_skipped = bridge.idle_ticks_skipped.saturating_add(1);
+                }
+                (Vec::new(), had_work, pending_drops)
+            } else {
+                (out.actor_edit_groups, had_work, Vec::new())
             }
-            return;
         }
-        (out.actor_edit_groups, had_work)
     };
+    if !pre_committed_drops.is_empty() {
+        mob_spawn_committed_actor_drops(&pre_committed_drops);
+    }
+    if edit_groups.is_empty() {
+        return;
+    }
     // The process-wide offload bridge mutex is released here, before any live
     // world write. World application must never call back into a held bridge.
     let mut success_groups = Vec::with_capacity(edit_groups.len());
@@ -2066,7 +2200,7 @@ fn mod_offload_tick() {
                 .collect::<Vec<bool>>(),
         );
     }
-    if let Ok(mut bridge) = mod_offload_bridge_raw().lock() {
+    let committed_drops = if let Ok(mut bridge) = mod_offload_bridge_raw().lock() {
         let applied: u64 = success_groups
             .iter()
             .flat_map(|group| group.iter())
@@ -2075,9 +2209,16 @@ fn mod_offload_tick() {
         bridge.world_block_edits_applied =
             bridge.world_block_edits_applied.saturating_add(applied);
         bridge.finalize_staged_actor_batches(&success_groups);
-        if !had_work && applied == 0 {
+        let drained = bridge.drain_committed_actor_drops();
+        if !had_work && applied == 0 && drained.is_empty() {
             bridge.idle_ticks_skipped = bridge.idle_ticks_skipped.saturating_add(1);
         }
+        drained
+    } else {
+        Vec::new()
+    };
+    if !committed_drops.is_empty() {
+        mob_spawn_committed_actor_drops(&committed_drops);
     }
 }
 
@@ -3425,6 +3566,111 @@ mod mod_offload_bridge_tests {
             assert!(!bridge.portal_gates.contains_key(&7));
             let factory = bridge.offload.factory().expect("create factory armed");
             assert!(factory.portal_links().gate(7).is_none());
+        }
+    }
+
+    #[test]
+    fn mod_offload_tick_drains_and_spawns_committed_actor_drops() {
+        let _guard = crate::world_guard();
+        fresh_bridge();
+        let Some(stone_item) = name_to_item("minecraft:stone") else {
+            return;
+        };
+        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        {
+            let mut bridge = mod_offload_bridge()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            bridge.committed_actor_drops.push(WorldItemDrop {
+                pos: ModBlockPos::new(DimId::Overworld.raw() as i32, 4, 65, 4),
+                item_id: "minecraft:stone".to_string(),
+                count: 70,
+            });
+            bridge.committed_actor_drops.push(WorldItemDrop {
+                pos: ModBlockPos::new(DimId::Overworld.raw() as i32, 4, 65, 4),
+                item_id: "nonexistent_mod:ghost_item".to_string(),
+                count: 3,
+            });
+            bridge.committed_actor_drops.push(WorldItemDrop {
+                pos: ModBlockPos::new(DimId::Overworld.raw() as i32, 4, 65, 4),
+                item_id: "minecraft:stone".to_string(),
+                count: 0,
+            });
+        }
+
+        mod_offload_tick();
+
+        {
+            let bridge = mod_offload_bridge_raw()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                bridge.committed_actor_drops.is_empty(),
+                "mod_offload_tick must drain committed overflow drops"
+            );
+        }
+
+        let spawned: Vec<Drop> = {
+            let mut pool = drops().lock().unwrap_or_else(|e| e.into_inner());
+            pool.split_off(drops_before)
+        };
+        assert_eq!(spawned.len(), 2, "70 stone must split into 64 + 6 stacks");
+        let total: u32 = spawned.iter().map(|d| u32::from(d.cnt)).sum();
+        assert_eq!(total, 70);
+        assert!(spawned.iter().all(|d| d.item == stone_item));
+    }
+
+    #[test]
+    fn mod_offload_select_crop_drop_prefers_non_seed_and_sums_duplicates() {
+        let mk = |item: &str, count: i32| crate::chest_loot::LootItem {
+            item: item.to_string(),
+            count,
+            enchantment: None,
+            damage: 0,
+            potion: None,
+            stew_effects: Vec::new(),
+            exploration_map: None,
+            components: BTreeMap::new(),
+        };
+        assert_eq!(mob_select_crop_drop(&[]), None);
+        assert_eq!(mob_select_crop_drop(&[mk("minecraft:wheat", 0)]), None);
+        assert_eq!(
+            mob_select_crop_drop(&[
+                mk("minecraft:wheat_seeds", 2),
+                mk("minecraft:wheat", 1),
+                mk("minecraft:wheat", 2),
+            ]),
+            Some(("minecraft:wheat".to_string(), 3))
+        );
+        assert_eq!(
+            mob_select_crop_drop(&[mk("minecraft:wheat_seeds", 2)]),
+            Some(("minecraft:wheat_seeds".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn mod_offload_crop_cell_derives_age_domain_from_registry() {
+        let Some(reg) = breg() else {
+            return;
+        };
+        let stone = reg.state_of("minecraft:stone", None);
+        assert_eq!(mob_prop_max_u8(reg, stone, "age"), None);
+        assert_eq!(mob_crop_cell(reg, stone, "minecraft:stone"), None);
+
+        let wheat_base = reg.state_of("minecraft:wheat", None);
+        if reg.get_prop(wheat_base, "age").is_some() {
+            assert_eq!(mob_prop_max_u8(reg, wheat_base, "age"), Some(7));
+            let ripe = reg.with_prop(wheat_base, "age", "7");
+            let young = reg.with_prop(wheat_base, "age", "2");
+            let ripe_cell = mob_crop_cell(reg, ripe, "minecraft:wheat")
+                .expect("wheat must resolve via registry age domain and crop data");
+            assert_eq!(ripe_cell.age, 7);
+            assert_eq!(ripe_cell.max_age, 7);
+            assert!(ripe_cell.drop_count >= 1);
+            let young_cell = mob_crop_cell(reg, young, "minecraft:wheat")
+                .expect("immature wheat still exposes its age/max_age");
+            assert_eq!(young_cell.age, 2);
+            assert_eq!(young_cell.max_age, 7);
         }
     }
 }

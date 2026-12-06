@@ -25,7 +25,8 @@ use megu_client::audio_qol::{
 };
 use megu_client::friend_client::{FriendGuestBridge, FriendHostEvent, FriendHostSession};
 use megu_client::friends_store::{
-    load_or_create_identity, FriendShareMode as StoreShareMode, FriendsStore,
+    format_sas_code, load_or_create_identity, parse_sas_code, verify_sas_code,
+    FriendShareMode as StoreShareMode, FriendsStore,
 };
 use megu_client::integrated;
 use megu_client::protocol::{
@@ -9719,7 +9720,7 @@ impl GpuApp {
                     friend_id: f.friend_id.clone(),
                     selected_for_share: f.selected_for_share,
                     connected: false,
-                    sas_code: None,
+                    sas_code: f.verified_sas,
                 })
                 .collect();
         }
@@ -9893,13 +9894,92 @@ impl GpuApp {
         let Some(store) = &mut self.friends_store else {
             return;
         };
-        if let Some(entry) = store.friends.iter_mut().find(|f| f.friend_id == friend_id) {
-            entry.selected_for_share = selected;
+        if store.set_selected(friend_id, selected) {
             if let Err(err) = self.commit_friends_store() {
                 self.ui.friends.status = Some(err);
             }
         }
         self.refresh_friends_ui();
+    }
+
+    /// Verify a 6-digit E2EE Short Authentication String (`000000..=999999`)
+    /// for the active session with `friend_id`. Persists `verified_sas` to
+    /// `megu-friends.toml` on match; reports a mismatch without persisting.
+    pub fn verify_friend_sas(
+        &mut self,
+        friend_id: &str,
+        expected_sas: &str,
+    ) -> Result<bool, String> {
+        let expected = parse_sas_code(expected_sas)?;
+        let target_pk =
+            parse_friend_id(friend_id).map_err(|e| format!("invalid friend id '{friend_id}': {e}"))?;
+        let observed = self
+            .friend_join_sas
+            .as_ref()
+            .and_then(|(active_id, sas)| {
+                parse_friend_id(active_id)
+                    .ok()
+                    .filter(|pk| *pk == target_pk)
+                    .map(|_| *sas)
+            })
+            .ok_or_else(|| format!("no active E2EE session SAS for '{friend_id}'"))?;
+        if !verify_sas_code(observed, expected) {
+            self.ui.friends.status = Some(format!(
+                "SAS mismatch: expected {}, observed {}",
+                format_sas_code(expected),
+                format_sas_code(observed),
+            ));
+            self.refresh_friends_ui();
+            return Ok(false);
+        }
+        if let Some(store) = &mut self.friends_store {
+            store.record_sas_verification(friend_id, observed)?;
+            self.commit_friends_store()?;
+        }
+        self.ui.friends.status = Some(format!(
+            "SAS {} verified for {friend_id}",
+            format_sas_code(observed),
+        ));
+        self.refresh_friends_ui();
+        Ok(true)
+    }
+
+    /// Apply CLI `FRL3` friend-share overrides (`--friend-share` /
+    /// `--friend-allow`) to the in-game Friends store and live 1-hop allowlist.
+    /// No-op (zero cost) when both arguments are empty/`None`.
+    pub fn apply_cli_friend_overrides(
+        &mut self,
+        share_mode: Option<StoreShareMode>,
+        extra_allow_ids: &[String],
+    ) -> Result<usize, String> {
+        if share_mode.is_none() && extra_allow_ids.is_empty() {
+            return Ok(0);
+        }
+        if self.friends_store.is_none() {
+            self.load_friends_state();
+        }
+        let Some(store) = &mut self.friends_store else {
+            return Err("friends store not loaded".to_owned());
+        };
+        let mut added = 0usize;
+        for raw_id in extra_allow_ids {
+            let pk = parse_friend_id(raw_id)
+                .map_err(|e| format!("invalid friend id '{raw_id}': {e}"))?;
+            if let Some(existing) = store.friends.iter_mut().find(|f| f.public_key == pk) {
+                existing.selected_for_share = true;
+            } else {
+                let label = format!("CLI-{}", added + 1);
+                store.add_friend(&label, raw_id)?;
+                let _ = store.set_selected(raw_id, true);
+                added += 1;
+            }
+        }
+        if let Some(mode) = share_mode {
+            store.share_mode = mode;
+        }
+        self.commit_friends_store()?;
+        self.refresh_friends_ui();
+        Ok(added)
     }
 
     /// `UiAction::SaveRelayAddr` — persist the typed `host:port`; `""`
@@ -25772,6 +25852,110 @@ mod tests {
         assert!(parse_guest_link(&format!("megu-friend:{host_id}:{code}:AAAA")).is_err());
         // A missing segment can't be salvaged.
         assert!(parse_guest_link(&format!("megu-friend:{host_id}")).is_err());
+    }
+
+    /// 1-hop allowlist management + CLI override wiring on the Friends screen:
+    /// `SelectedFriends` admits only selected direct keys, `RemoveFriend`
+    /// revokes immediately, and `apply_cli_friend_overrides` merges validated
+    /// 1-hop keys without touching unrelated state.
+    #[test]
+    fn friends_one_hop_allowlist_selection_and_revoke_flow() {
+        let dir = std::env::temp_dir().join(format!(
+            "megu-gpu-friends-allowlist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = GpuApp::new(GpuCliConfig {
+            game_dir: Some(dir.clone()),
+            ..GpuCliConfig::default()
+        });
+        // Pure Vanilla default: empty overrides do not touch disk.
+        assert_eq!(app.apply_cli_friend_overrides(None, &[]).unwrap(), 0);
+        assert!(!dir.join("megu-identity.key").exists());
+
+        app.dispatch_ui_action(&UiAction::OpenScreen(Screen::Friends));
+        let alice = Frl3Identity::from_secret([0x31; 32]);
+        let bob = Frl3Identity::from_secret([0x32; 32]);
+        app.dispatch_ui_action(&UiAction::AddFriend {
+            name: "Alice".into(),
+            friend_id: alice.friend_id(),
+        });
+        app.dispatch_ui_action(&UiAction::AddFriend {
+            name: "Bob".into(),
+            friend_id: bob.friend_id(),
+        });
+        app.dispatch_ui_action(&UiAction::SetFriendShareMode(UiShareMode::SelectedFriends));
+        assert!(app.current_allowlist().is_empty());
+
+        app.dispatch_ui_action(&UiAction::SetFriendSelected {
+            friend_id: alice.friend_id(),
+            selected: true,
+        });
+        let allow = app.current_allowlist();
+        assert_eq!(allow.len(), 1);
+        assert!(allow.contains(&alice.public_key()));
+        assert!(!allow.contains(&bob.public_key()));
+
+        // CLI override adds Bob as selected 1-hop peer and flips mode.
+        let added = app
+            .apply_cli_friend_overrides(
+                Some(StoreShareMode::SelectedFriends),
+                &[bob.friend_id()],
+            )
+            .unwrap();
+        assert_eq!(added, 0); // Bob was already in store; marked selected.
+        let allow = app.current_allowlist();
+        assert_eq!(allow.len(), 2);
+        assert!(allow.contains(&bob.public_key()));
+
+        // Instant revoke drops Alice from the allowlist.
+        app.dispatch_ui_action(&UiAction::RemoveFriend {
+            friend_id: alice.friend_id(),
+        });
+        let allow = app.current_allowlist();
+        assert_eq!(allow.len(), 1);
+        assert!(!allow.contains(&alice.public_key()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 6-digit SAS verification persists confirmed codes to `megu-friends.toml`,
+    /// rejects mismatches without persisting, and fails closed on bad formats.
+    #[test]
+    fn friends_sas_verification_persists_match_and_rejects_mismatch_or_bad_format() {
+        let dir =
+            std::env::temp_dir().join(format!("megu-gpu-friends-sas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = GpuApp::new(GpuCliConfig {
+            game_dir: Some(dir.clone()),
+            ..GpuCliConfig::default()
+        });
+        app.dispatch_ui_action(&UiAction::OpenScreen(Screen::Friends));
+        let host = Frl3Identity::from_secret([0x41; 32]);
+        app.dispatch_ui_action(&UiAction::AddFriend {
+            name: "Host".into(),
+            friend_id: host.friend_id(),
+        });
+
+        // No active session SAS yet -> Err.
+        assert!(app.verify_friend_sas(&host.friend_id(), "042198").is_err());
+
+        app.friend_join_sas = Some((host.friend_id(), 42_198));
+        // Bad format -> Err.
+        assert!(app.verify_friend_sas(&host.friend_id(), "42198").is_err());
+        // Mismatch -> Ok(false), not persisted.
+        assert!(!app.verify_friend_sas(&host.friend_id(), "042199").unwrap());
+        assert_eq!(FriendsStore::load(&dir).unwrap().friends[0].verified_sas, None);
+
+        // Exact 6-digit match -> Ok(true), persisted and reflected in UI.
+        assert!(app.verify_friend_sas(&host.friend_id(), "042198").unwrap());
+        assert_eq!(
+            FriendsStore::load(&dir).unwrap().friends[0].verified_sas,
+            Some(42_198)
+        );
+        assert_eq!(app.ui.friends.friends[0].sas_code, Some(42_198));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `JoinFriendWorld` resolves the row and surfaces every failure on

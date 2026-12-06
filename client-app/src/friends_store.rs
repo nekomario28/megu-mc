@@ -26,6 +26,30 @@ pub const IDENTITY_FILE_NAME: &str = "megu-identity.key";
 /// Human-readable trusted-friends document inside the game directory.
 pub const FRIENDS_FILE_NAME: &str = "megu-friends.toml";
 
+/// Parse a 6-digit Short Authentication String (`000000..=999999`).
+/// Fail-closed: rejects non-digits or lengths other than 6.
+pub fn parse_sas_code(text: &str) -> Result<u32, String> {
+    let trimmed = text.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid SAS code '{trimmed}' (expected 6 decimal digits)"
+        ));
+    }
+    trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("invalid SAS code '{trimmed}'"))
+}
+
+/// Render a 6-digit SAS code with leading zeros (`000000..=999999`).
+pub fn format_sas_code(sas: u32) -> String {
+    format!("{:06}", sas % 1_000_000)
+}
+
+/// Compare an observed 6-digit session SAS against a user-expected SAS.
+pub fn verify_sas_code(observed: u32, expected: u32) -> bool {
+    observed < 1_000_000 && expected < 1_000_000 && observed == expected
+}
+
 /// Load the persistent `FRL3` identity from `<gameDir>/megu-identity.key`,
 /// generating and atomically persisting a fresh one on first launch.
 ///
@@ -171,6 +195,9 @@ pub struct FriendEntry {
     pub selected_for_share: bool,
     /// Free-form note (where they met, which server, ...).
     pub note: String,
+    /// Last 6-digit SAS (`000000..=999999`) the player confirmed out-of-band
+    /// with this friend. Omitted from TOML when unset.
+    pub verified_sas: Option<u32>,
 }
 
 /// A live world a friend is currently hosting, ready for the
@@ -274,6 +301,7 @@ impl FriendsStore {
             public_key,
             selected_for_share: false,
             note: String::new(),
+            verified_sas: None,
         });
         self.friends
             .last()
@@ -294,6 +322,38 @@ impl FriendsStore {
         self.friends.len() != before
     }
 
+    /// Toggle `selected_for_share` for a paired 1-hop friend (tolerant of
+    /// case/homoglyph variants via the checksum). Returns `true` iff found.
+    pub fn set_selected(&mut self, friend_id: &str, selected: bool) -> bool {
+        let entry = match parse_friend_id(friend_id) {
+            Ok(public_key) => self.friends.iter_mut().find(|f| f.public_key == public_key),
+            Err(_) => self.friends.iter_mut().find(|f| f.friend_id == friend_id),
+        };
+        if let Some(entry) = entry {
+            entry.selected_for_share = selected;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a confirmed 6-digit SAS for a paired friend. Fails closed if the
+    /// code is out of range or the friend is not in the 1-hop store.
+    pub fn record_sas_verification(&mut self, friend_id: &str, sas: u32) -> Result<(), String> {
+        if sas >= 1_000_000 {
+            return Err(format!("SAS code out of 6-digit range: {sas}"));
+        }
+        let entry = match parse_friend_id(friend_id) {
+            Ok(public_key) => self.friends.iter_mut().find(|f| f.public_key == public_key),
+            Err(_) => self.friends.iter_mut().find(|f| f.friend_id == friend_id),
+        };
+        let Some(entry) = entry else {
+            return Err(format!("friend '{friend_id}' is not in the 1-hop store"));
+        };
+        entry.verified_sas = Some(sas);
+        Ok(())
+    }
+
     /// Snapshot the keys `FRL3-FRIEND` may admit right now — strictly the
     /// directly paired friends the current [`share_mode`](Self::share_mode)
     /// selects, never a transitive expansion.
@@ -310,6 +370,40 @@ impl FriendsStore {
             }
         }
         allowlist
+    }
+
+    /// Build the 1-hop `FRL3-FRIEND` allowlist with optional CLI overrides:
+    /// `mode_override` overrides `self.share_mode` for persisted friends, and
+    /// each `extra_friend_ids` entry is validated fail-closed (checksum + no
+    /// self-key) and added directly as a 1-hop key.
+    pub fn active_allowlist_with_overrides(
+        &self,
+        mode_override: Option<FriendShareMode>,
+        extra_friend_ids: &[String],
+    ) -> Result<FriendAllowlist, String> {
+        let effective_mode = mode_override.unwrap_or(self.share_mode);
+        let mut allowlist = FriendAllowlist::new();
+        for friend in &self.friends {
+            let admitted = match effective_mode {
+                FriendShareMode::Off => false,
+                FriendShareMode::FriendsOnly => true,
+                FriendShareMode::SelectedFriends => friend.selected_for_share,
+            };
+            if admitted {
+                allowlist.add(friend.public_key);
+            }
+        }
+        for raw_id in extra_friend_ids {
+            let public_key = parse_friend_id(raw_id)
+                .map_err(|e| format!("invalid friend id '{raw_id}': {e}"))?;
+            if self.self_pk == Some(public_key) {
+                return Err("cannot allow your own megu-id as a friend".to_string());
+            }
+            if effective_mode != FriendShareMode::Off {
+                allowlist.add(public_key);
+            }
+        }
+        Ok(allowlist)
     }
 
     /// Serialize to the `megu-friends.toml` document.
@@ -332,6 +426,9 @@ impl FriendsStore {
                 friend.selected_for_share
             ));
             out.push_str(&format!("note = \"{}\"\n", escape_toml(&friend.note)));
+            if let Some(sas) = friend.verified_sas {
+                out.push_str(&format!("verified_sas = \"{}\"\n", format_sas_code(sas)));
+            }
         }
         out
     }
@@ -376,6 +473,11 @@ impl FriendsStore {
                             .ok_or_else(|| fail("selected_for_share must be true/false"))?
                     }
                     "note" => entry.note = parse_toml_string(value).map_err(|e| fail(&e))?,
+                    "verified_sas" => {
+                        let raw = parse_toml_string(value).map_err(|e| fail(&e))?;
+                        entry.verified_sas =
+                            Some(parse_sas_code(&raw).map_err(|e| fail(&e))?);
+                    }
                     // Unknown keys are ignored for forward compatibility.
                     _ => {}
                 },
@@ -409,6 +511,7 @@ impl FriendEntry {
             public_key: [0; 32],
             selected_for_share: false,
             note: String::new(),
+            verified_sas: None,
         }
     }
 }
@@ -684,5 +787,73 @@ mod tests {
             parse_friend_id(&FriendsStore::my_friend_id(&id)).unwrap(),
             id.public_key()
         );
+    }
+
+    #[test]
+    fn sas_code_parse_format_verify_and_persist_roundtrip() {
+        assert_eq!(parse_sas_code("042198").unwrap(), 42_198);
+        assert_eq!(format_sas_code(42_198), "042198");
+        assert!(verify_sas_code(42_198, 42_198));
+        assert!(!verify_sas_code(42_198, 42_199));
+        assert!(!verify_sas_code(1_000_000, 1_000_000));
+        for bad in ["", "12345", "1234567", "12a456", "-12345"] {
+            assert!(parse_sas_code(bad).is_err(), "must reject '{bad}'");
+        }
+
+        let dir = temp_game_dir("sas");
+        let alice = Frl3Identity::from_secret([0x71; 32]);
+        let mut store = FriendsStore::default();
+        store.add_friend("Alice", &alice.friend_id()).unwrap();
+        store
+            .record_sas_verification(&alice.friend_id().to_lowercase(), 42_198)
+            .unwrap();
+        assert!(store.set_selected(&alice.friend_id().to_lowercase(), true));
+        store.save(&dir).unwrap();
+
+        let loaded = FriendsStore::load(&dir).unwrap();
+        assert_eq!(loaded.friends[0].verified_sas, Some(42_198));
+        assert!(loaded.friends[0].selected_for_share);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_allowlist_with_overrides_enforces_one_hop_and_rejects_self() {
+        let me = Frl3Identity::from_secret([0x81; 32]);
+        let alice = Frl3Identity::from_secret([0x82; 32]);
+        let bob = Frl3Identity::from_secret([0x83; 32]);
+        let mut store = FriendsStore::default();
+        store.bind_identity(&me);
+        store.add_friend("Alice", &alice.friend_id()).unwrap();
+
+        // Off mode admits nobody even with CLI extra keys.
+        let off = store
+            .active_allowlist_with_overrides(Some(FriendShareMode::Off), &[bob.friend_id()])
+            .unwrap();
+        assert!(off.is_empty());
+
+        // FriendsOnly override admits persisted + CLI 1-hop keys.
+        let list = store
+            .active_allowlist_with_overrides(
+                Some(FriendShareMode::FriendsOnly),
+                &[bob.friend_id()],
+            )
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.contains(&alice.public_key()));
+        assert!(list.contains(&bob.public_key()));
+
+        // Self-key and invalid checksum fail closed.
+        assert!(store
+            .active_allowlist_with_overrides(
+                Some(FriendShareMode::FriendsOnly),
+                &[me.friend_id()],
+            )
+            .is_err());
+        assert!(store
+            .active_allowlist_with_overrides(
+                Some(FriendShareMode::FriendsOnly),
+                &["megu-id:INVALID".to_string()],
+            )
+            .is_err());
     }
 }

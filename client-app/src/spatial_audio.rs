@@ -395,64 +395,173 @@ const MATERIAL_CLASS_RULES: &[(MaterialClass, &[&str])] = &[
     ),
     (
         MaterialClass::Wood,
-        &[
-            // TODO(hardcode-guard): retire remaining vanilla non-keyword wood
-            // blocks once `AcousticMaterialLut` consumes `mineable/axe` from
-            // `blocks_1211.json`; this table remains the clean-room fallback.
-            "plank",
-            "log",
-            "stem",
-            "hyphae",
-            "wood",
-            "bamboo_mosaic",
-            "bamboo_block",
-            "bamboo_stairs",
-            "bamboo_slab",
-            "bookshelf",
-            "jukebox",
-            "note_block",
-            "chest",
-            "barrel",
-            "ladder",
-            "sign",
-            "door",
-            "trapdoor",
-            "fence",
-            "button",
-            "bed",
-            "banner",
-            "loom",
-            "lectern",
-            "composter",
-            "crafting_table",
-            "cartography_table",
-            "fletching_table",
-            "smithing_table",
-        ],
+        &["plank", "log", "stem", "hyphae", "wood", "sign", "door", "trapdoor", "fence"],
     ),
     (
         MaterialClass::Earth,
-        &[
-            // TODO(hardcode-guard): retire remaining vanilla shovel blocks
-            // once `AcousticMaterialLut` consumes `mineable/shovel`.
-            "dirt",
-            "grass",
-            "gravel",
-            "snow",
-            "clay",
-            "mud",
-            "mycelium",
-            "podzol",
-            "farmland",
-            "soul_soil",
-            "sand",
-        ],
+        &["dirt", "grass", "gravel", "snow", "clay", "mud", "sand"],
     ),
 ];
+
+fn sound_facts_asset_path() -> Option<std::path::PathBuf> {
+    const ARTIFACT: &str = "block_sound_facts_1211.json";
+    if let Ok(dir) = std::env::var("MEGU_ASSETS_DIR") {
+        if !dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(dir).join(ARTIFACT);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for base in [
+        std::path::PathBuf::from("assets"),
+        std::path::PathBuf::from("../assets"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
+    ] {
+        let p = base.join(ARTIFACT);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let p = ancestor.join("assets").join(ARTIFACT);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn material_class_from_sound_step(step: &str) -> Option<MaterialClass> {
+    if step.contains("wood")
+        || matches!(
+            step,
+            "block.ladder.step" | "block.scaffolding.step" | "block.stem.step"
+        )
+    {
+        return Some(MaterialClass::Wood);
+    }
+    if matches!(
+        step,
+        "block.wool.step"
+            | "block.moss.step"
+            | "block.moss_carpet.step"
+            | "block.azalea_leaves.step"
+            | "block.cherry_leaves.step"
+            | "block.vine.step"
+            | "block.cobweb.step"
+            | "block.sponge.step"
+            | "block.wet_sponge.step"
+            | "block.honey_block.step"
+            | "block.slime_block.step"
+    ) {
+        return Some(MaterialClass::SoftAbsorber);
+    }
+    if step.contains("glass") || step.contains("amethyst") {
+        return Some(MaterialClass::Glass);
+    }
+    if step.contains("metal")
+        || step.contains("copper")
+        || matches!(
+            step,
+            "block.anvil.step"
+                | "block.chain.step"
+                | "block.netherite_block.step"
+                | "block.lantern.step"
+                | "block.lodestone.step"
+                | "block.heavy_core.step"
+        )
+    {
+        return Some(MaterialClass::Metal);
+    }
+    if matches!(
+        step,
+        "block.gravel.step"
+            | "block.sand.step"
+            | "block.snow.step"
+            | "block.powder_snow.step"
+            | "block.mud.step"
+            | "block.muddy_mangrove_roots.step"
+            | "block.rooted_dirt.step"
+            | "block.grass.step"
+            | "block.soul_sand.step"
+            | "block.soul_soil.step"
+            | "block.wart_block.step"
+    ) {
+        return Some(MaterialClass::Earth);
+    }
+    None
+}
+
+fn parse_acoustic_classes_from_sound_facts(
+    text: &str,
+) -> std::collections::BTreeMap<String, MaterialClass> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(doc) = megu_core::json::parse_json(text) else {
+        return out;
+    };
+    let Some(groups) = doc
+        .get("groups")
+        .and_then(megu_core::json::JsonValue::as_array)
+    else {
+        return out;
+    };
+    let Some(blocks) = doc
+        .get("blocks")
+        .and_then(megu_core::json::JsonValue::as_array)
+    else {
+        return out;
+    };
+    let group_classes: Vec<Option<MaterialClass>> = groups
+        .iter()
+        .map(|g| g.get_str("step").and_then(material_class_from_sound_step))
+        .collect();
+    for entry in blocks {
+        let Some(name) = entry.get_str("name") else {
+            continue;
+        };
+        let Some(group_idx) = entry
+            .get("group")
+            .and_then(megu_core::json::JsonValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        if let Some(Some(class)) = group_classes.get(group_idx) {
+            out.insert(name.to_owned(), *class);
+        }
+    }
+    out
+}
+
+fn vanilla_sound_material_classes() -> &'static std::collections::BTreeMap<String, MaterialClass> {
+    static MAP: std::sync::OnceLock<std::collections::BTreeMap<String, MaterialClass>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let Some(path) = sound_facts_asset_path() else {
+            return std::collections::BTreeMap::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return std::collections::BTreeMap::new();
+        };
+        parse_acoustic_classes_from_sound_facts(&text)
+    })
+}
 
 fn classify_block_material(short: &str) -> MaterialClass {
     if matches!(short, "air" | "cave_air" | "void_air") {
         return MaterialClass::Air;
+    }
+    if short.contains("water") || short.contains("lava") {
+        return MaterialClass::Liquid;
+    }
+    if short.contains("leaves") {
+        return MaterialClass::SoftAbsorber;
+    }
+    if let Some(&class) = vanilla_sound_material_classes().get(short) {
+        return class;
     }
     for &(class, keys) in MATERIAL_CLASS_RULES {
         if keys.iter().any(|key| short.contains(key)) {

@@ -416,7 +416,7 @@ def audit_biomes_and_structures(biomes, structures, structure_sets):
 def rust_function(source, name):
     """Take a named Rust function body, excluding comments and adjacent functions."""
     source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
-    match = re.search(r"\bfn\s+" + re.escape(name) + r"\s*\(", source)
+    match = re.search(r"\bfn\s+" + re.escape(name) + r"\s*(?:<[^>]*>\s*)?\(", source)
     if not match:
         raise AuditError(f"missing Rust function anchor: {name}")
     start = source.find("{", match.end())
@@ -489,7 +489,7 @@ def parse_spawn_runtime(root=ROOT, sources=None):
     )
     require_runtime(rust_function(potential_impl[1], "add_charge"),
                     r"self\.charges\.push\(", "PotentialCalculator accumulates charges")
-    nightly = rust_function(natural, "spawn_nightly_hostile_scratch")
+    nightly = rust_function(natural, "spawn_nightly_hostile_scratch_bounded")
     nether = rust_function(natural, "spawn_nether_natural_dim_scratch")
     require_runtime(nightly, r"nightly_monster_spawners\(dim,\s*pos\)", "Overworld biome monster lookup")
     require_runtime(nightly, r"choose_nightly_spawner\(entries\)", "Overworld weighted monster selection")
@@ -516,7 +516,9 @@ def parse_spawn_runtime(root=ROOT, sources=None):
         (r"live_natural_spawn\(", "fallback monster live insertion"),
     ):
         require_runtime(fallback_attempt, pattern, label)
-    require_runtime(nether, r"rules\.spawners_at\(", "Nether biome spawner lookup")
+    require_runtime(nether, r"nether_mobs_at\(", "Nether biome spawner lookup")
+    require_runtime(rust_function(natural, "nether_mobs_at"), r"rules\.spawners_at\(",
+                    "Nether biome spawner helper delegates to NetherSpawnRules::spawners_at")
     require_runtime(nether, r"choose_nether_spawner\(entries", "Nether weighted spawner selection")
     require_runtime(nether, r"entry\.min_count\s*\+\s*rng\.next_bound\(entry\.max_count\s*-\s*entry\.min_count\s*\+\s*1\)",
                     "Nether weighted group-size sampling")

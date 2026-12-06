@@ -26,8 +26,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use megu_client_mesh::glint::{
+    glint_fade, glint_scroll, glint_speed_or_default, glint_strength_or_default, glint_uv,
+    GlintVariant,
+};
 use megu_core::json::{JsonValue, parse_json};
 
+use crate::item_visuals_3d::{apply_item_foil_rgba, ItemFoilParams, SpriteRgba};
 use crate::title_branding::RgbaImage;
 use crate::vanilla_jar::{
     AssetLayer, JarError, MAX_DECODED_RGBA_BYTES, MAX_VISUAL_ATLAS_DIM, check_png_budget,
@@ -109,6 +114,11 @@ pub enum VanillaGuiSpriteId {
 
 /// Prefix shared by every catalogued Vanilla GUI texture entry.
 const GUI_TEX_PREFIX: &str = "assets/minecraft/textures/gui/";
+
+/// Exact JAR member name of vanilla's 2D item enchantment-glint (foil) sheet,
+/// loaded alongside GUI sprites so pack overrides apply uniformly.
+pub const ENCHANTED_GLINT_ITEM_JAR_ENTRY: &str =
+    "assets/minecraft/textures/misc/enchanted_glint_item.png";
 
 /// Split `assets/<namespace>/textures/gui/<relative>` into
 /// `(namespace, relative)`.
@@ -408,11 +418,12 @@ impl VanillaGuiSpriteId {
 
     /// `true` when `name` is a catalogued GUI texture or its `.mcmeta`
     /// sidecar under `assets/<namespace>/textures/gui/` (any resource
-    /// namespace, `minecraft` included).
+    /// namespace, `minecraft` included), or the vanilla 2D item foil sheet.
     fn is_catalog_entry(name: &str) -> bool {
-        gui_texture_entry(name).is_some()
-            && !name.contains("..")
-            && (name.ends_with(".png") || name.ends_with(".png.mcmeta"))
+        name == ENCHANTED_GLINT_ITEM_JAR_ENTRY
+            || (gui_texture_entry(name).is_some()
+                && !name.contains("..")
+                && (name.ends_with(".png") || name.ends_with(".png.mcmeta")))
     }
 }
 
@@ -639,6 +650,9 @@ pub struct VanillaGuiAssets {
     pub borders: BTreeMap<VanillaGuiSpriteId, NineSliceBorder>,
     /// Sprites whose winning image declares non-nine-slice scaling.
     pub stretch: BTreeSet<VanillaGuiSpriteId>,
+    /// Decoded `textures/misc/enchanted_glint_item.png` (raw gamma RGBA8) for
+    /// 2D item-icon foil passes, honoring resource-pack priority order.
+    pub item_glint: Option<RgbaImage>,
     /// The client JAR the sprites came from, when one was read.
     pub source_jar: Option<PathBuf>,
     /// Every skipped/malformed source — a dropped entry can never look
@@ -670,6 +684,39 @@ impl VanillaGuiAssets {
     /// `mymod:container/crate.png`).
     pub fn named_texture(&self, relative_path: &str) -> Option<&RgbaImage> {
         self.named_textures.get(relative_path)
+    }
+
+    /// Borrow the loaded 2D item enchantment-glint sheet
+    /// (`textures/misc/enchanted_glint_item.png`), when decoded from a pack or
+    /// the client JAR.
+    pub fn item_glint_sprite(&self) -> Option<SpriteRgba<'_>> {
+        self.item_glint
+            .as_ref()
+            .map(|img| SpriteRgba::new(img.width, img.height, &img.rgba))
+            .filter(|sprite| sprite.is_valid())
+    }
+
+    /// Composite vanilla's 2D enchantment-glint (foil) pass over `icon` when
+    /// `enchanted` is `true` and [`Self::item_glint_sprite`] is loaded.
+    ///
+    /// Non-enchanted icons and missing glint sheets return `icon` unchanged
+    /// (never synthesizing a fake glint texture); invalid icons return empty.
+    pub fn render_gui_item_icon_with_foil(
+        &self,
+        icon: &SpriteRgba<'_>,
+        enchanted: bool,
+        params: ItemFoilParams,
+    ) -> Vec<u8> {
+        if !icon.is_valid() {
+            return Vec::new();
+        }
+        if !enchanted {
+            return icon.rgba.to_vec();
+        }
+        match self.item_glint_sprite() {
+            Some(glint) => apply_item_foil_rgba(icon, &glint, params),
+            None => icon.rgba.to_vec(),
+        }
     }
 
     /// `true` when the normal-state button skin decoded — the flagship
@@ -858,6 +905,26 @@ fn fold_layer(
     };
     let names = layer.names().to_vec();
     for name in names.iter().filter(|name| name.ends_with(".png")) {
+        if name == ENCHANTED_GLINT_ITEM_JAR_ENTRY {
+            if out.item_glint.is_some() {
+                continue;
+            }
+            let image = layer
+                .read(name, MAX_GUI_SPRITE_BYTES)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| decode_sprite_png(&bytes, *remaining));
+            match image {
+                Ok(image) => {
+                    *remaining -= image.rgba.len();
+                    out.item_glint = Some(image);
+                }
+                Err(error) => {
+                    out.notes
+                        .push(format!("{label}:{name}: item glint texture rejected: {error}"));
+                }
+            }
+            continue;
+        }
         let Some((namespace, relative)) = gui_texture_entry(name) else {
             continue;
         };
@@ -1384,6 +1451,53 @@ pub fn tessellate_nine_slice(dest: [f32; 4], entry: &SpriteAtlasEntry) -> Vec<Te
     out
 }
 
+/// One 2D GUI item enchantment-glint (foil) overlay quad for a slot rect.
+///
+/// Because `GLINT_TEXTURING(8.0f)` applies a 10° Z-roll after scaling and
+/// before translating by `(-f, f1)`, the four quad corners carry distinct
+/// transformed UVs in `[top-left, top-right, bottom-right, bottom-left]` order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GuiItemFoilQuad {
+    /// Destination slot rect `(x, y, w, h)` in logical UI pixels.
+    pub pos: [f32; 4],
+    /// Glint-matrix-transformed UVs for `[TL, TR, BR, BL]`.
+    pub uv_corners: [[f32; 2]; 4],
+    /// Fragment fade (`Options.glintStrength`, clamped to `[0, 1]`).
+    pub fade: f32,
+}
+
+/// Build the 2D GUI enchantment-glint overlay quad for an item slot at `dest`
+/// (`[x, y, w, h]`), driven by [`megu_client_mesh::glint`]'s
+/// `GLINT_TEXTURING(8.0f)` matrix.
+///
+/// Returns `None` for degenerate/non-finite rects or when `glint_strength`
+/// evaluates to `0.0`, keeping non-glinting or zero-strength draws zero-cost.
+pub fn build_gui_item_foil_quad(
+    dest: [f32; 4],
+    elapsed_millis: u64,
+    glint_speed: f32,
+    glint_strength: f32,
+) -> Option<GuiItemFoilQuad> {
+    let [x, y, w, h] = dest;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    let fade = glint_fade(glint_strength_or_default(glint_strength), 1.0);
+    if fade <= 0.0 {
+        return None;
+    }
+    let scroll = glint_scroll(elapsed_millis, glint_speed_or_default(glint_speed));
+    let scale = GlintVariant::Item.scale();
+    let corners = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let uv_corners = std::array::from_fn(|i| glint_uv(corners[i], scroll, scale));
+    Some(GuiItemFoilQuad {
+        pos: dest,
+        uv_corners,
+        fade,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Title panorama camera helper
 // ---------------------------------------------------------------------------
@@ -1645,5 +1759,60 @@ mod tests {
             gui_texture_full_path("mymod:container/crate.png"),
             "assets/mymod/textures/gui/container/crate.png"
         );
+    }
+
+    #[test]
+    fn jar_loads_enchanted_glint_item_with_pack_override_and_applies_gui_foil() {
+        let base_glint = solid_png([80, 40, 120, 255]);
+        let pack_glint = solid_png([200, 100, 240, 255]);
+        let jar = stored_zip(&[(super::ENCHANTED_GLINT_ITEM_JAR_ENTRY, base_glint.as_slice())]);
+        let pack = stored_zip(&[(super::ENCHANTED_GLINT_ITEM_JAR_ENTRY, pack_glint.as_slice())]);
+
+        let assets = load_vanilla_gui_from_jar_bytes(&jar, &[pack.as_slice()]);
+        assert!(
+            assets.named_textures.is_empty(),
+            "misc/enchanted_glint_item.png must stay separate from textures/gui/"
+        );
+        let loaded = assets
+            .item_glint_sprite()
+            .expect("item glint sheet must decode");
+        assert_eq!((loaded.width, loaded.height), (2, 2));
+        assert_eq!(
+            &loaded.rgba[0..4],
+            &[200, 100, 240, 255],
+            "higher-priority resource pack must override client.jar glint"
+        );
+
+        let icon_rgba = [32u8, 32, 32, 255, 0, 0, 0, 0];
+        let icon = super::SpriteRgba::new(2, 1, &icon_rgba);
+        let params = super::ItemFoilParams::new(1_000);
+        assert_eq!(
+            assets.render_gui_item_icon_with_foil(&icon, false, params),
+            icon_rgba,
+            "non-enchanted icon must bypass foil"
+        );
+        let foiled = assets.render_gui_item_icon_with_foil(&icon, true, params);
+        assert!(foiled[2] > icon_rgba[2], "enchanted icon must receive glint lift");
+        assert_eq!(&foiled[4..8], &[0, 0, 0, 0], "transparent pixel stays masked");
+    }
+
+    #[test]
+    fn gui_item_foil_quad_tracks_vanilla_item_glint_matrix() {
+        assert!(super::build_gui_item_foil_quad([0.0, 0.0, 0.0, 16.0], 0, 0.5, 0.75).is_none());
+        assert!(super::build_gui_item_foil_quad([0.0, 0.0, 16.0, 16.0], 0, 0.5, 0.0).is_none());
+
+        let q0 = super::build_gui_item_foil_quad([10.0, 20.0, 16.0, 16.0], 0, 0.5, 0.75)
+            .expect("valid slot quad");
+        let q1 = super::build_gui_item_foil_quad([10.0, 20.0, 16.0, 16.0], 2_000, 0.5, 0.75)
+            .expect("scrolled slot quad");
+        assert_eq!(q0.pos, [10.0, 20.0, 16.0, 16.0]);
+        assert!((q0.fade - 0.75).abs() < 1.0e-6);
+        // At t = 0, top-left UV (0, 0) stays at (0, 0) and top-right (1, 0) rolls by 10° at scale 8.0.
+        assert!((q0.uv_corners[0][0]).abs() < 1.0e-6);
+        assert!((q0.uv_corners[0][1]).abs() < 1.0e-6);
+        assert!(q0.uv_corners[1][0] > 7.8 && q0.uv_corners[1][1] > 1.3);
+        // U scrolls negatively and V scrolls positively with elapsed_millis.
+        assert!(q1.uv_corners[0][0] < q0.uv_corners[0][0]);
+        assert!(q1.uv_corners[0][1] > q0.uv_corners[0][1]);
     }
 }

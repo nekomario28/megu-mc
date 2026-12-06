@@ -43,10 +43,11 @@ use megu_core::zip_archive::LazyZipIndex;
 use megu_proto::table::ProtocolTable;
 use megu_ui::draw::UiColor;
 use megu_ui::recipe_browser::{
-    item_color, AnimatedPart, DungeonLootEntry, FuelEntry, ItemEntry, MobDropEntry, MachineTutorialAnimation,
-    MachineTutorialAxis, MachineTutorialScene, MachineTutorialStep, RecipeBrowserState, RecipeIndex, RecipeIngredient,
+    item_color, AnimatedPart, DungeonLootEntry, FuelEntry, ItemEntry, MachineTutorialAnimation,
+    MachineTutorialAxis, MachineTutorialScene, MachineTutorialStep, MobDropEntry, Recipe,
+    RecipeBrowserState, RecipeCategory, RecipeIndex, RecipeIngredient,
 };
-use megu_ui::state::UiLang;
+use megu_ui::state::{HudState, UiLang};
 
 use crate::item_visuals_3d::{
     composite_tinted_overlay_rgba, render_isometric_block_icon_rgba, ItemColorComponents,
@@ -1302,6 +1303,97 @@ pub fn machine_tutorial_scene_for(index: &RecipeIndex, item: &str) -> MachineTut
         scene.steps.push(step);
     }
     scene
+}
+
+/// Match `grid_inputs` against `recipe.inputs` one-to-one without reusing a
+/// slot (bounded to the 3×3 crafting grid, so recursion depth is at most 9).
+fn recipe_matches_inputs(
+    index: &RecipeIndex,
+    ingredients: &[RecipeIngredient],
+    items: &[&str],
+    used: &mut [bool],
+    slot: usize,
+) -> bool {
+    if slot == ingredients.len() {
+        return true;
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if !used[idx] && index.ingredient_accepts(&ingredients[slot], item) {
+            used[idx] = true;
+            if recipe_matches_inputs(index, ingredients, items, used, slot + 1) {
+                return true;
+            }
+            used[idx] = false;
+        }
+    }
+    false
+}
+
+/// Every crafting recipe in `index` whose ingredient multiset matches the
+/// non-empty items currently placed in the crafting grid.
+pub fn matching_crafting_recipes<'a>(
+    index: &'a RecipeIndex,
+    grid_inputs: &[&str],
+) -> Vec<&'a Recipe> {
+    let items: Vec<&str> = grid_inputs
+        .iter()
+        .copied()
+        .filter(|id| !id.is_empty())
+        .collect();
+    let Some(&first) = items.first() else {
+        return Vec::new();
+    };
+    if items.len() > 9 {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut matched = Vec::new();
+    for recipe in index.recipes_consuming(first) {
+        if !matches!(
+            recipe.category,
+            RecipeCategory::CraftingShaped | RecipeCategory::CraftingShapeless
+        ) {
+            continue;
+        }
+        if recipe.inputs.len() != items.len() || !seen.insert(recipe.id.as_str()) {
+            continue;
+        }
+        let mut used = [false; 9];
+        if recipe_matches_inputs(index, &recipe.inputs, &items, &mut used[..items.len()], 0) {
+            matched.push(recipe);
+        }
+    }
+    matched
+}
+
+/// Synchronize [`HudState::crafting_conflict`] from the active crafting-grid
+/// inputs. Pure Vanilla conflict-free grids (0 or 1 matching recipe) reset the
+/// overlay to `total_candidates = 0` so no extra HUD geometry is emitted.
+pub fn sync_crafting_conflict_overlay(
+    index: &RecipeIndex,
+    grid_inputs: &[&str],
+    hud: &mut HudState,
+) -> usize {
+    let count = matching_crafting_recipes(index, grid_inputs).len();
+    if count >= 2 {
+        hud.crafting_conflict.total_candidates = count;
+        hud.crafting_conflict.selected_index %= count;
+    } else {
+        hud.crafting_conflict.total_candidates = 0;
+        hud.crafting_conflict.selected_index = 0;
+    }
+    count
+}
+
+/// Advance the active crafting-conflict selection modulo `total_candidates`.
+pub fn cycle_crafting_conflict_selection(hud: &mut HudState) -> usize {
+    if hud.crafting_conflict.total_candidates >= 2 {
+        hud.crafting_conflict.selected_index =
+            (hud.crafting_conflict.selected_index + 1) % hud.crafting_conflict.total_candidates;
+    } else {
+        hud.crafting_conflict.selected_index = 0;
+    }
+    hud.crafting_conflict.selected_index
 }
 
 // ---------------------------------------------------------------------------
@@ -2605,5 +2697,76 @@ fn json_value_to_json(value: &JsonValue) -> Json {
             }
             Json::Obj(map)
         }
+    }
+}
+
+#[cfg(test)]
+mod crafting_conflict_tests {
+    use super::*;
+    use megu_ui::recipe_browser::ItemStack;
+
+    #[test]
+    fn sync_crafting_conflict_overlay_activates_only_when_multiple_recipes_collide() {
+        let mut index = RecipeIndex::new();
+        let mut r1 = Recipe::new("mod_a:oak_slab_alt", RecipeCategory::CraftingShapeless);
+        r1.inputs
+            .push(RecipeIngredient::item("minecraft:oak_planks", 1));
+        r1.inputs
+            .push(RecipeIngredient::item("minecraft:oak_planks", 1));
+        r1.outputs.push(ItemStack {
+            item: "mod_a:oak_panel".into(),
+            count: 2,
+        });
+        index.add_recipe(r1);
+
+        let mut r2 = Recipe::new("mod_b:oak_stick_alt", RecipeCategory::CraftingShaped);
+        r2.inputs
+            .push(RecipeIngredient::item("minecraft:oak_planks", 1));
+        r2.inputs
+            .push(RecipeIngredient::item("minecraft:oak_planks", 1));
+        r2.outputs.push(ItemStack {
+            item: "minecraft:stick".into(),
+            count: 4,
+        });
+        index.add_recipe(r2);
+
+        let mut r3 = Recipe::new("minecraft:oak_button", RecipeCategory::CraftingShapeless);
+        r3.inputs
+            .push(RecipeIngredient::item("minecraft:oak_planks", 1));
+        r3.outputs.push(ItemStack {
+            item: "minecraft:oak_button".into(),
+            count: 1,
+        });
+        index.add_recipe(r3);
+
+        let mut hud = HudState::default();
+
+        // Single-recipe vanilla grid keeps the conflict overlay inactive (zero cost).
+        assert_eq!(
+            sync_crafting_conflict_overlay(&index, &["minecraft:oak_planks"], &mut hud),
+            1
+        );
+        assert!(!hud.crafting_conflict.is_active());
+        assert_eq!(hud.crafting_conflict.total_candidates, 0);
+
+        // Two colliding recipes activate the switcher and cycle cleanly.
+        assert_eq!(
+            sync_crafting_conflict_overlay(
+                &index,
+                &["minecraft:oak_planks", "minecraft:oak_planks"],
+                &mut hud,
+            ),
+            2
+        );
+        assert!(hud.crafting_conflict.is_active());
+        assert_eq!(hud.crafting_conflict.total_candidates, 2);
+        assert_eq!(hud.crafting_conflict.selected_index, 0);
+        assert_eq!(cycle_crafting_conflict_selection(&mut hud), 1);
+        assert_eq!(cycle_crafting_conflict_selection(&mut hud), 0);
+
+        // Clearing the grid resets the overlay back to Pure Vanilla default.
+        assert_eq!(sync_crafting_conflict_overlay(&index, &[], &mut hud), 0);
+        assert!(!hud.crafting_conflict.is_active());
+        assert_eq!(hud.crafting_conflict.selected_index, 0);
     }
 }
