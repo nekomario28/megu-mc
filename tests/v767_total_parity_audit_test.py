@@ -604,17 +604,13 @@ class ServerScannerTests(unittest.TestCase):
                    for name, table in report["tables"].items()}
         self.assertEqual(missing["Play/Serverbound"], [])
         self.assertEqual(missing["Status/Serverbound"], [])
-        self.assertEqual(missing["Handshake/Serverbound"], ["legacy_server_list_ping"])
-        self.assertEqual(missing["Login/Serverbound"], ["cookie_response"])
-        self.assertEqual(missing["Login/Clientbound"], ["cookie_request"])
-        self.assertEqual(missing["Configuration/Serverbound"], ["custom_payload"])
-        self.assertEqual(missing["Configuration/Clientbound"], ["transfer"])
+        self.assertEqual(missing["Handshake/Serverbound"], [])
+        self.assertEqual(missing["Login/Serverbound"], [])
+        self.assertEqual(missing["Login/Clientbound"], [])
+        self.assertEqual(missing["Configuration/Serverbound"], [])
+        self.assertEqual(missing["Configuration/Clientbound"], [])
         self.assertEqual(missing["Play/Clientbound"], [])
-        # No vanilla 1.21.1 block, entity or megu path opens these four: they are
-        # the mod/datapack container sizes of the `generic_9xN` family.
-        self.assertEqual(missing["minecraft:menu"], [
-            "minecraft:generic_9x1", "minecraft:generic_9x2",
-            "minecraft:generic_9x4", "minecraft:generic_9x5"])
+        self.assertEqual(missing["minecraft:menu"], [])
 
     def test_absent_block_assets_skip_clean_room_while_half_pair_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:

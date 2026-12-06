@@ -549,8 +549,8 @@ impl TrunkPl {
                     foliage_radius: 0,
                     giant: true,
                 });
-                for oz in -1..=2 {
-                    for ox in -1..=2 {
+                for ox in -1..=2 {
+                    for oz in -1..=2 {
                         if (!(0..=1).contains(&ox) || !(0..=1).contains(&oz))
                             && rng.next_bound(3) <= 0
                         {
@@ -1609,8 +1609,8 @@ fn poplar_rhombus(
     side_hole: f32,
 ) {
     let i = giant as i32;
-    for z in -r..=(r + i) {
-        for x in -r..=(r + i) {
+    for x in -r..=(r + i) {
+        for z in -r..=(r + i) {
             let partial = fh - 1 == y || fh - 2 == y;
             let (adx, adz) = (x.abs(), z.abs());
             if partial && (adx == r || adz == r) {

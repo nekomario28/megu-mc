@@ -3928,8 +3928,8 @@ fn monument_simple_top(
     let k = s.black;
     floor_above(w, s, room.index, 0, 0, room.has_opening[DIR_DOWN]);
     ceiling_fill(w, s, room.connections[DIR_UP], [1, 4, 1, 6, 4, 6]);
-    for z in 1..=6 {
-        for x in 1..=6 {
+    for x in 1..=6 {
+        for z in 1..=6 {
             if rng.next_bound(3) != 0 {
                 let y = 2 + i32::from(rng.next_bound(4) != 0);
                 w.generate_box(x, y, z, x, 3, z, s.sponge, s.sponge, false);

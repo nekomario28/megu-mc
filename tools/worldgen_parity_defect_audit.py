@@ -578,6 +578,21 @@ ALLOW = (
     (RULE_AXIS, 'src/feature.rs', 'compute_carve_chunk', r'for ox in tx - 8\.\.=tx \+ 8',
      'ChunkGenerator.applyCarvers (`dui.a`) scans neighbor chunks in explicit `for (ox) { for (oz) {` '
      'order in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/template_structures.rs', 'Piece::portal_base', r'for dx in center\.0 - n\.\.=center\.0 \+ n',
+     'RuinedPortalPiece.placeNetherrackBase (`emv.b`) uses an explicit `for (dx) { for (dz) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed` (verified against M2 native ruined_portal captures)'),
+    (RULE_AXIS, 'src/fortress_monument.rs', 'monument_simple_top', r'for x in 1\.\.=6',
+     'OceanMonumentPieces.OceanMonumentSimpleTopRoom.postProcess (`emd$p.a`) uses an explicit '
+     '`for (x = 1..=6) { for (z = 1..=6) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/single_piece_structures.rs', 'DesertPyramidPiece::post_process_with_heightmap', r'for lx in roof_x0\.\.=roof_x1',
+     'DesertPyramidPiece.placeCollapsedRoof (`ekz.a`) uses an explicit `for (x) { for (z) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/tree.rs', 'TrunkPl::generate', r'for ox in -1\.\.=2',
+     'DarkOakTrunkPlacer.placeTrunk (`ehg.a`) uses an explicit `for (ox = -1..=2) { for (oz = -1..=2) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed` (verified against M2 native dark_oak captures)'),
+    (RULE_AXIS, 'src/tree.rs', 'poplar_rhombus', r'for x in -r\.\.=\(r \+ i\)',
+     'FoliagePlacer.placeLeavesRow (`egk.a` / `DarkOakFoliagePlacer`) uses an explicit '
+     '`for (x = -r..=r+i) { for (z = -r..=r+i) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
     (RULE_TRUNC, 'src/generation_math.rs', 'mth_cos', r'sin_table\(\)\[',
      'vanilla `Mth.cos` is `COS[(int)(value * 10430.378F + 16384.0F) & 65535]`: the int '
      'cast *is* the table-index narrowing, so no floor is possible or wanted'),

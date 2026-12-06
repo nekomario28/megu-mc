@@ -161,7 +161,9 @@ def audit(root):
                              r"s\.set_write_timeout\(Some\(Duration::from_secs\(10\)\)\)\.ok\(\);\s*"
                              r"let login_deadline = Instant::now\(\)\s*\+\s*connection_limits::login_timeout\(\);\s*"
                              r"let mut preplay_rate = connection_limits::PacketRateLimit::new\(Instant::now\(\)\);\s*"
-                             r"let \(id, hs\) = read_preplay_frame\(&mut s, login_deadline, None, &mut preplay_rate\)\?;")
+                             r"let \(id, hs\) = read_handshake_frame\(&mut s, login_deadline, &mut preplay_rate\)\?;")
+            and has(SESSION, r"fn read_handshake_frame\([^{}]*\{\s*"
+                             r"let \(id, hs\) = read_preplay_frame\(s, deadline, None, rate\)\?;")
             and has(SESSION, r"let \(lid, lbody\) = read_preplay_frame\(&mut s, login_deadline, None, &mut preplay_rate\)\?;")
             and has(SESSION, r"match read_preplay_frame\(&mut s, login_deadline, compression, &mut preplay_rate\)")
             and has(SESSION, r"run_config_exchange\(\s*&mut s,\s*&mut rx,\s*&cfg,\s*compression,\s*&mut preplay_rate,")

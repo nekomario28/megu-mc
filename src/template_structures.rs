@@ -4431,8 +4431,8 @@ impl Piece {
         let span = (self.bb[3] - self.bb[0] + 1 + (self.bb[5] - self.bb[2] + 1)) / 2;
         let offset = rng.next_bound((8 - span / 2).max(1));
         let n = WEIGHTS.len() as i32;
-        for dz in center.2 - n..=center.2 + n {
-            for dx in center.0 - n..=center.0 + n {
+        for dx in center.0 - n..=center.0 + n {
+            for dz in center.2 - n..=center.2 + n {
                 let distance = (dx - center.0).abs() + (dz - center.2).abs();
                 let index = (distance + offset).max(0);
                 if index >= n {
