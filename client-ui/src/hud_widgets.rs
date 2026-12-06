@@ -528,6 +528,16 @@ pub struct ChatInputOverlay {
     /// Recent chat lines, oldest first; the HUD draws the newest
     /// [`MAX_CHAT_SCROLLBACK_LINES`].
     pub scrollback: Vec<String>,
+    /// Current display tick clock used by `ChatRenderOptions::released_entries`
+    /// when `chat_delay > 0`.
+    pub display_tick: u64,
+    /// Arrival tick per `scrollback` line (same order as `scrollback`); empty
+    /// fails open so callers without a tick clock display all lines immediately.
+    pub scrollback_ticks: Vec<u64>,
+    /// Social-interactions blocked sender names checked by
+    /// `ChatRenderOptions::allows_line_with_hidden` when `hide_matched_names`
+    /// is enabled.
+    pub hidden_senders: Vec<String>,
 }
 
 impl ChatInputOverlay {
@@ -2699,12 +2709,22 @@ impl Ctx<'_> {
             .unwrap_or(ROW_BACK);
 
         let bottom = anchor.unwrap_or(self.h - ACTIONBAR_LIFT - 14);
+        let released = resolved
+            .map(|r| {
+                r.released_entries(
+                    chat.display_tick,
+                    &chat.scrollback_ticks,
+                    chat.scrollback.len(),
+                )
+            })
+            .unwrap_or(chat.scrollback.len())
+            .min(chat.scrollback.len());
         let mut drawn = 0i32;
-        for line in chat.scrollback.iter().rev() {
+        for line in chat.scrollback[..released].iter().rev() {
             if drawn as usize >= max_lines {
                 break;
             }
-            if resolved.is_some_and(|r| !r.allows_line(line)) {
+            if resolved.is_some_and(|r| !r.allows_line_with_hidden(line, &chat.hidden_senders)) {
                 continue;
             }
             let y = bottom - row_step * (drawn + 1);

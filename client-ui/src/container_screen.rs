@@ -2734,6 +2734,14 @@ impl ContainerScreenState {
         for ench in &item.enchantments {
             lines.push((format!("{} {}", ench.name, ench.level), palette::TEXT_DIM));
         }
+        if let Some((hunger, saturation)) =
+            crate::qol_helpers::food_preview_stats_with_component(&item.namespaced_id, None)
+        {
+            lines.push((
+                format!("+{hunger} Hunger  +{saturation:.1} Saturation"),
+                palette::TEXT_DIM,
+            ));
+        }
         for lore in &item.lore {
             lines.push((lore.clone(), palette::TEXT_DIM));
         }

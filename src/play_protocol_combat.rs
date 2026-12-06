@@ -1806,6 +1806,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 }
                 *h -= damage;
                 drop(h);
+                execute_note_last_attacker(m.eid, me.eid);
                 mob_hurt_sound(m);
                 queue_mace_smash(me, &held, calc.mace_fall, m.eid, [mx2, my2, mz2]);
                 // Vanilla swords sweep even without Sweeping Edge.

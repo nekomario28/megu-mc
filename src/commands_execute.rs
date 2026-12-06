@@ -41,9 +41,8 @@ fn execute_last_attacker(victim_eid: i32) -> Option<i32> {
         .copied()
 }
 
-#[cfg(test)]
-fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
-    if victim_eid == attacker_eid {
+pub(crate) fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
+    if victim_eid == attacker_eid || attacker_eid < 0 {
         return;
     }
     let mut map = last_hurt_by_store()
@@ -55,8 +54,7 @@ fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
     map.insert(victim_eid, attacker_eid);
 }
 
-#[cfg(test)]
-fn execute_clear_last_attacker(victim_eid: i32) {
+pub(crate) fn execute_clear_last_attacker(victim_eid: i32) {
     last_hurt_by_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

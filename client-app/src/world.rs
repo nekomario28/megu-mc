@@ -1346,6 +1346,15 @@ fn classify_render_shape(name: &str, shapes: &[LocalBox], collision_shapes: &[u1
             | "nether_wart"
     ) || name.ends_with("_flower")
         || name.ends_with("_sapling")
+        || (collision_shapes.is_empty()
+            && (name.ends_with("_grass")
+                || name.ends_with("_fern")
+                || name.ends_with("_bush")
+                || name.ends_with("_mushroom")
+                || name.ends_with("_sprouts")
+                || name.ends_with("_roots")
+                || name.ends_with("_crop")
+                || name.ends_with("_vines")))
     {
         BlockShape::CrossPlant
     } else if name.ends_with("_slab") {
@@ -9252,6 +9261,35 @@ mod tests {
         assert!(world
             .local_player_attribute("minecraft:player.entity_interaction_range")
             .is_none());
+    }
+
+    #[test]
+    fn w19_classify_render_shape_handles_modded_cross_plants_when_collision_empty() {
+        let full_box = [LocalBox {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+        }];
+        for name in [
+            "prairie_grass",
+            "mystic_fern",
+            "blueberry_bush",
+            "glow_mushroom",
+            "nether_sprouts",
+            "crimson_roots",
+            "tomato_crop",
+            "cave_vines",
+        ] {
+            assert_eq!(
+                classify_render_shape(name, &full_box, &[]),
+                BlockShape::CrossPlant,
+                "{name} with empty collision must render as CrossPlant"
+            );
+            assert_ne!(
+                classify_render_shape(name, &full_box, &[0]),
+                BlockShape::CrossPlant,
+                "{name} with solid collision must not render as CrossPlant"
+            );
+        }
     }
 
     /// `data_kept` gates the local player's attribute modifiers and tracked

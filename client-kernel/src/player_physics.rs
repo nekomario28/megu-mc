@@ -181,6 +181,14 @@ pub struct PlayerPhysicsState {
     pub water_movement_efficiency: f32,
     /// The Dolphin's Grace effect is active; it overrides the water drag to 0.96.
     pub dolphins_grace: bool,
+    /// `Attributes.MOVEMENT_SPEED` (`0.1` vanilla default).
+    pub movement_speed: f64,
+    /// `Attributes.GRAVITY` (`0.08` vanilla default).
+    pub gravity: f64,
+    /// `Attributes.JUMP_STRENGTH` (`0.42` vanilla default).
+    pub jump_strength: f64,
+    /// `Attributes.STEP_HEIGHT` (`0.6` vanilla default).
+    pub step_height: f64,
 }
 
 impl Default for PlayerPhysicsState {
@@ -204,6 +212,10 @@ impl Default for PlayerPhysicsState {
             flying_speed: DEFAULT_FLYING_SPEED,
             water_movement_efficiency: 0.0,
             dolphins_grace: false,
+            movement_speed: f64::from(BASE_MOVEMENT_SPEED),
+            gravity: GRAVITY,
+            jump_strength: JUMP_VELOCITY,
+            step_height: f64::from(STEP_HEIGHT),
         }
     }
 }
@@ -212,6 +224,38 @@ impl PlayerPhysicsState {
     pub fn aabb(self) -> Aabb {
         let (min, max) = self.pose.dimensions().bounds(self.pos);
         Aabb { min, max }
+    }
+
+    fn effective_movement_speed(self) -> f32 {
+        if self.movement_speed.is_finite() && self.movement_speed >= 0.0 {
+            self.movement_speed as f32
+        } else {
+            BASE_MOVEMENT_SPEED
+        }
+    }
+
+    fn effective_gravity(self) -> f64 {
+        if self.gravity.is_finite() && self.gravity >= 0.0 {
+            self.gravity
+        } else {
+            GRAVITY
+        }
+    }
+
+    fn effective_jump_strength(self) -> f64 {
+        if self.jump_strength.is_finite() && self.jump_strength >= 0.0 {
+            self.jump_strength
+        } else {
+            JUMP_VELOCITY
+        }
+    }
+
+    fn effective_step_height(self) -> f32 {
+        if self.step_height.is_finite() && self.step_height >= 0.0 {
+            self.step_height as f32
+        } else {
+            STEP_HEIGHT
+        }
     }
 }
 
@@ -314,7 +358,7 @@ fn water_movement(state: &PlayerPhysicsState, sprinting: bool) -> (f32, f32) {
     }
     if efficiency > 0.0 {
         drag += (WATER_MOVEMENT_EFFICIENCY_SLOW_DOWN - drag) * efficiency;
-        amount += (BASE_MOVEMENT_SPEED - amount) * efficiency;
+        amount += (state.effective_movement_speed() - amount) * efficiency;
     }
     if state.dolphins_grace {
         drag = DOLPHINS_GRACE_SLOW_DOWN;
@@ -358,12 +402,17 @@ enum VerticalPost {
 
 // Entity.maybeBackOffFromEdge uses 0.05-block decrements while the displaced
 // box has no support at step-height below its feet. Probe using shared collide.
-fn back_off_from_edge(bounds: Aabb, delta: &mut [f64; 3], shapes: &[Aabb]) -> Result<(), Error> {
+fn back_off_from_edge(
+    bounds: Aabb,
+    delta: &mut [f64; 3],
+    step_height: f32,
+    shapes: &[Aabb],
+) -> Result<(), Error> {
     let supported = |dx, dz| -> Result<bool, Error> {
         let probe = moved_aabb(bounds, dx, dz);
         Ok(collide(
             probe,
-            [0.0, -f64::from(STEP_HEIGHT), 0.0],
+            [0.0, -f64::from(step_height), 0.0],
             false,
             0.0,
             shapes,
@@ -653,7 +702,7 @@ pub fn step_player_physics(
         if deep_water || deep_lava {
             state.vel[1] += 0.04;
         } else if state.on_ground && state.jump_cooldown == 0 && !state.is_creative_flying {
-            state.vel[1] = JUMP_VELOCITY * surface.jump_factor();
+            state.vel[1] = state.effective_jump_strength() * surface.jump_factor();
             if input.sprint {
                 let (sin, cos) = yaw_sin_cos(yaw);
                 state.vel[0] -= sin * 0.2;
@@ -723,10 +772,13 @@ pub fn step_player_physics(
     // `LivingEntity.travel` samples `deltaMovement.y <= 0` once, at branch
     // entry, and both the Slow Falling cap and the fluid adjustment read it.
     let falling = state.vel[1] <= 0.0;
+    let base_gravity = state.effective_gravity();
+    let base_movement_speed = state.effective_movement_speed();
+    let step_height = state.effective_step_height();
     let gravity = if state.slow_falling && falling {
-        GRAVITY.min(SLOW_FALLING_GRAVITY)
+        base_gravity.min(SLOW_FALLING_GRAVITY)
     } else {
-        GRAVITY
+        base_gravity
     };
     let mut delta = state.vel;
     let (horizontal_drag, vertical_drag, vertical_post) = if state.is_creative_flying {
@@ -739,7 +791,7 @@ pub fn step_player_physics(
             // On the ground `getFrictionInfluencedSpeed` still returns the walking
             // acceleration, sprint modifier included, and `travel` drags by the
             // block friction instead of the flat 0.91.
-            let mut speed = BASE_MOVEMENT_SPEED
+            let mut speed = base_movement_speed
                 * (FRICTION_SPEED_COEFFICIENT / (friction * friction * friction));
             if input.sprint {
                 speed *= 1.3;
@@ -791,7 +843,7 @@ pub fn step_player_physics(
         let look_len_3d = (look_x * look_x + look_y * look_y + look_z * look_z).sqrt();
         let horizontal_velocity = state.vel[0].hypot(state.vel[2]);
         let lift = f64::from(pitch_radians).cos().powi(2) * (look_len_3d / 0.4).min(1.0);
-        delta[1] += GRAVITY * (-1.0 + lift * 0.75);
+        delta[1] += base_gravity * (-1.0 + lift * 0.75);
         if delta[1] < 0.0 && look_horiz_len > 0.0 {
             let d = delta[1] * -0.1 * lift;
             delta[0] += look_x * d / look_horiz_len;
@@ -845,7 +897,7 @@ pub fn step_player_physics(
             GROUND_DRAG
         }) * surface.speed_factor();
         let mut speed = if state.on_ground {
-            BASE_MOVEMENT_SPEED
+            base_movement_speed
                 * (FRICTION_SPEED_COEFFICIENT / (friction * friction * friction))
         } else {
             AIR_MOVE_SPEED
@@ -865,7 +917,7 @@ pub fn step_player_physics(
 
     if was_grounded && input.sneak && !state.in_water && !state.in_lava && !state.is_creative_flying
     {
-        back_off_from_edge(bounds, &mut delta, shapes)?;
+        back_off_from_edge(bounds, &mut delta, step_height, shapes)?;
     }
 
     // `Entity.move` consumes the stuck multiplier before the collision sweep, so
@@ -879,7 +931,7 @@ pub fn step_player_physics(
     // `Entity.collide` gates the step-up on `maxUpStep() > 0`, which is the
     // player's `STEP_HEIGHT` attribute whether or not they are gliding, so an
     // elytra flight steps up a slab like a walk does.
-    let col = collide(bounds, delta, was_grounded, STEP_HEIGHT, shapes)?;
+    let col = collide(bounds, delta, was_grounded, step_height, shapes)?;
     for axis in 0..3 {
         state.pos[axis] += col.delta[axis];
     }
@@ -888,7 +940,7 @@ pub fn step_player_physics(
     let standing_on_support = was_grounded && delta[1] == 0.0 && {
         collide(
             state.aabb(),
-            [0.0, -f64::from(STEP_HEIGHT), 0.0],
+            [0.0, -f64::from(step_height), 0.0],
             false,
             0.0,
             shapes,
@@ -992,6 +1044,58 @@ pub fn step_player_physics(
 #[cfg(test)]
 mod pose_tests {
     use super::*;
+
+    #[test]
+    fn w19_player_physics_respects_custom_gravity_jump_speed_and_step_height() {
+        let floor = vec![Aabb {
+            min: [-10.0, 0.0, -10.0],
+            max: [10.0, 1.0, 10.0],
+        }];
+        let mut fast = PlayerPhysicsState {
+            pos: [0.0, 1.0, 0.0],
+            on_ground: true,
+            movement_speed: 0.2,
+            gravity: 0.04,
+            jump_strength: 0.65,
+            step_height: 1.0,
+            ..PlayerPhysicsState::default()
+        };
+        let input = PlayerInputState {
+            forward: 1.0,
+            jump: true,
+            ..PlayerInputState::default()
+        };
+        let out = step_player_physics(
+            fast,
+            input,
+            SurfaceKind::Normal,
+            &floor,
+            |_, _, _| Ok(FluidCell::default()),
+        )
+        .unwrap();
+        assert!((out.state.pos[1] - 1.65).abs() < 1e-6, "pos y = {}", out.state.pos[1]);
+        assert!(out.state.vel[1] > 0.55, "vel y = {}", out.state.vel[1]);
+        assert!(out.state.pos[2] > 0.15, "doubled movement_speed advances faster: {}", out.state.pos[2]);
+
+        let mut with_ledge = floor;
+        with_ledge.push(Aabb {
+            min: [-2.0, 1.0, 0.35],
+            max: [2.0, 2.0, 2.0],
+        });
+        fast.vel = [0.0; 3];
+        let step_out = step_player_physics(
+            fast,
+            PlayerInputState {
+                forward: 1.0,
+                ..PlayerInputState::default()
+            },
+            SurfaceKind::Normal,
+            &with_ledge,
+            |_, _, _| Ok(FluidCell::default()),
+        )
+        .unwrap();
+        assert!((step_out.state.pos[1] - 2.0).abs() < 1e-6, "stepped onto 1.0-high ledge: {}", step_out.state.pos[1]);
+    }
 
     #[test]
     fn release_under_slab_keeps_low_pose_until_headroom_opens() {

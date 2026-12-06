@@ -20042,6 +20042,7 @@ fn forget_live_client(eid: i32) {
 /// authenticated mark, the lod_v1 budget and all the play-state maps. Shared
 /// by `disconnect_cleanup` and the panic path so neither leaves a ghost.
 fn forget_per_eid_state(eid: i32) {
+    execute_clear_last_attacker(eid);
     authenticated_players()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

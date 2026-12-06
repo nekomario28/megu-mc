@@ -4169,7 +4169,14 @@ impl AudioMixCore {
             AudioCmd::RemoveEntityPos { entity_id } => {
                 self.entities.remove(&entity_id);
             }
-            AudioCmd::ClearEntityPositions => self.entities.clear(),
+            AudioCmd::ClearEntityPositions => {
+                self.entities.clear();
+                for slot in &mut self.slots {
+                    if let Some(engine) = &mut slot.engine {
+                        engine.reset();
+                    }
+                }
+            }
             AudioCmd::ApplyAcousticResult {
                 voice_id,
                 occlusion_db,

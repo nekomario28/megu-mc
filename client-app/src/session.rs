@@ -859,6 +859,11 @@ impl SoundMixer {
     /// [`Self::remove_entity_position`].
     pub fn clear_entity_positions(&mut self) {
         self.entity_positions.clear();
+        for voice in &mut self.voices {
+            if let Some(engine) = &mut voice.engine {
+                engine.reset();
+            }
+        }
     }
 
     /// Last reported position of `entity_id` (diagnostics/tests).

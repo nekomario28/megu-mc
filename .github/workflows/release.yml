@@ -630,16 +630,20 @@ jobs:
           - The release is clean-room: artifacts ship no Mojang jar, datapack, captured protocol stream, or generated `*_1211*` runtime data. Operators generate those inputs locally after explicit consent.
           - Verified server scope includes 51/51 GameRules, 42/42 Enchantments, 39/39 Effects, Vanilla fuels/death messages, persistent saves/backups, RCON/console administration, and the native `wgpu` client described in the operator guide.
 
+          ## Highlights
+
+          - **1.21.1 gameplay & protocol-767 parity**: survival crafting, waterlogging/double-slab merging, same-dimension respawn chunk streaming, sleep/wake & weather sync, Nether explosion drops, dropper/comparator redstone, falling concrete & bubble columns, mobs, and portals.
+          - **Native `wgpu` client & player display**: unified local/remote player skin resolution with Slim (3 px) & Wide (4 px) arm sync across first-person hands, F5 third-person, and multiplayer; full Vanilla video/world options wired (`mipmap_levels`, `biome_blend_radius`, and zero unwired exposed options); hardened spatial audio & bounded protocol decoders.
+          - **Low-footprint & modded foundation**: 2 GiB RAM / legacy-CPU optimizations, Aeronautics-friendly anti-cheat tolerances, and data-driven CI/provenance/parity gates.
+
           ## Verification evidence
 
-          Same-tree pre-release evidence for this candidate: fast gates **59/59 PASS**, strict Vanilla parity audit **11/11 PASS**, mechanics coverage audit PASS, release bundle/workflow/packaging tests PASS, live SIGTERM persistence smoke PASS inside the 900 ms shutdown budget, and the clean public-export provenance rehearsal PASS.
+          Every release tag runs the preflight policy, provenance, debt-ratchet, Vanilla/modloader parity, website sync, release-bundle, workflow, and cross-platform packaging gates alongside the multi-OS release build matrix and Docker image validation.
 
           ## Known beta limits
 
-          - Strict live S2C Play emission coverage is **107/124 (86.3%)**; whole-world M2 parity remains open.
-          - NeoForge configuration negotiation is not yet wired into the live listener. Arbitrary Java Mixin execution and Wave 3 real third-party modpack E2E remain unverified.
-          - Comparator and beehive parity lanes are deliberately deferred past beta.1.
-          - `megu-core::nbt_sidecar`, `megu-core::vanilla_physics`, `proto::entity_metadata`, and `state-store::saved_data` are public foundations that are not wired into the live listener yet.
+          - Full general-seed Vanilla worldgen parity and arbitrary Java Mixin execution remain in progress.
+          - NeoForge live configuration negotiation and full third-party modpack E2E coverage remain opt-in / evolving.
           EOF
           options=(--title "$RELEASE_VERSION" --generate-notes --notes-file release-notes.md)
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then

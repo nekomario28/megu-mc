@@ -2351,6 +2351,7 @@ fn spin_attack_step() {
             *health -= damage;
             let dead = *health <= 0.0;
             drop(health);
+            execute_note_last_attacker(m.eid, spinner.eid);
             mob_hurt_sound_eid(m.eid);
             // `LivingEntity.knockback(0.4, dx, dz)` away from the spinner.
             let (dx, dz) = (mx - px, mz - pz);
@@ -2496,6 +2497,8 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             let dmg = mob_melee_mitigate(mob, accepted, 0);
             let mut hp = lk(&mob.hp);
             *hp = (*hp - dmg).max(0.0);
+            drop(hp);
+            execute_note_last_attacker(mob.eid, owner);
         }
     }
 }
@@ -2549,6 +2552,7 @@ fn wind_charge_strike_entity(
                         *h -= damage;
                         *h
                     };
+                    execute_note_last_attacker(m.eid, thrower_eid);
                     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
                     mob_hurt_sound_eid(m.eid);
                     if hp <= 0.0 {
@@ -5246,6 +5250,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         *h -= dmg;
         *h
     };
+    execute_note_last_attacker(m.eid, a.owner);
     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
     mob_hurt_sound_eid(m.eid);
     if dh <= 0.0 {
@@ -7021,6 +7026,9 @@ fn explosion_hurt_entities(
             // death roll reads for `damage_source_properties` and for the
             // attacker/direct-attacker entity parameters.
             record_mob_loot_damage_source(mob.eid, &spec.damage);
+            if let Some(attacker) = spec.damage.cause.or(spec.damage.direct) {
+                execute_note_last_attacker(mob.eid, attacker);
+            }
             let hp = {
                 let mut h = lk(&mob.hp);
                 *h = (*h - damage).max(0.0);
@@ -7851,6 +7859,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         *lk(&mob.hp) -= (1 + world_rng::next_u64() % 4) as f32;
         *lk(&mob.hurt_at) = Instant::now();
         *lk(&mob.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
+        execute_note_last_attacker(mob.eid, player.eid);
         broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
         mob_hurt_sound_eid(mob.eid);
     }
@@ -8627,6 +8636,9 @@ fn player_hurt_hp_write(
     taken: f32,
     source: &DamageSource<'_>,
 ) -> (f32, f32) {
+    if let Some(attacker) = source.cause.or(source.direct) {
+        execute_note_last_attacker(c.eid, attacker);
+    }
     let hp_damage = hurt_absorb(c, taken);
     *h = (*h - hp_damage).max(0.0);
     let exhaustion = if hp_damage > 0.0 {

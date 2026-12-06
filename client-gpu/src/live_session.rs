@@ -10785,6 +10785,26 @@ impl LiveSession {
         {
             self.physics_state.water_movement_efficiency = (wme as f32).clamp(0.0, 1.0);
         }
+        self.physics_state.movement_speed = self
+            .world
+            .local_player_attribute("minecraft:generic.movement_speed")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.1, |v| v.clamp(0.0, 1024.0));
+        self.physics_state.gravity = self
+            .world
+            .local_player_attribute("minecraft:generic.gravity")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.08, |v| v.clamp(0.0, 1.0));
+        self.physics_state.jump_strength = self
+            .world
+            .local_player_attribute("minecraft:generic.jump_strength")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.42, |v| v.clamp(0.0, 32.0));
+        self.physics_state.step_height = self
+            .world
+            .local_player_attribute("minecraft:generic.step_height")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.6, |v| v.clamp(0.0, 10.0));
         // `LocalPlayer.aiStep` decides sprint before `travel`; `sprint` here
         // is the resolved sprint-key state, and `self.sprinting` — the
         // gated `isSprinting()` — is what the kernel's speed modifier reads.

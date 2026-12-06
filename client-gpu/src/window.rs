@@ -13671,13 +13671,28 @@ impl GpuApp {
             .set_spyglass_alpha(if spyglass_active { 1.0 } else { 0.0 });
         // `Gui.renderCameraOverlays` needs the camera type and the spyglass
         // scope, which are window state rather than session state, so the
-        // overlay is projected here once both are known.
-        active
-            .renderer
-            .set_gameplay_screen_overlay(live.gameplay_screen_overlay(
-                self.camera_controller.mode == CameraMode::FirstPerson,
-                spyglass_active,
-            ));
+        // overlay is projected here once both are known, then scaled by
+        // vanilla's `screenEffectScale` accessibility option.
+        let mut overlay = live.gameplay_screen_overlay(
+            self.camera_controller.mode == CameraMode::FirstPerson,
+            spyglass_active,
+        );
+        let vanilla_opts = &self.ui.settings.vanilla;
+        overlay.portal_alpha =
+            megu_ui::hud_widgets::scaled_screen_effect_intensity(overlay.portal_alpha, vanilla_opts);
+        overlay.freezing_alpha = megu_ui::hud_widgets::scaled_screen_effect_intensity(
+            overlay.freezing_alpha,
+            vanilla_opts,
+        );
+        overlay.vignette_alpha = megu_ui::hud_widgets::scaled_screen_effect_intensity(
+            overlay.vignette_alpha,
+            vanilla_opts,
+        );
+        overlay.confusion_alpha = megu_ui::hud_widgets::scaled_screen_effect_intensity(
+            overlay.confusion_alpha,
+            vanilla_opts,
+        );
+        active.renderer.set_gameplay_screen_overlay(overlay);
         active.renderer.set_first_person_viewmodel(vm);
         // Slot-45 (`OFF_HAND`) mirror of the main-hand extras: same icon
         // atlas UVs and the same glint rule, keyed to the offhand stack.
@@ -14471,6 +14486,21 @@ impl GpuApp {
                 );
                 apply_live_bossbar_metadata(w, bossbars, &mut self.ui_draw_list);
             }
+            let autosave_active = self.singleplayer_server.is_some()
+                && self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.world.world_age > 0 && live.world.world_age % 6000 < 40);
+            let hud_widgets = megu_ui::hud_widgets::HudWidgetsRenderer::with_gui_scale(u32::from(
+                self.ui.settings.gui_scale,
+            ));
+            let _ = hud_widgets.render_autosave_indicator(
+                autosave_active,
+                &self.ui.settings.vanilla,
+                w,
+                h,
+                &mut self.ui_draw_list,
+            );
         }
         true
     }
@@ -14631,6 +14661,12 @@ impl GpuApp {
             // player's live instances; the inventory column paints them,
             // unfiltered, in the world's tick-rate units.
             screen.set_active_effects(&self.ui.hud.active_effects, self.ui.hud.server_tick_rate);
+            let is_op = self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.permission_level >= 2);
+            let _show_operator_tab =
+                screen.shows_operator_items_tab(is_op, &self.ui.settings.vanilla);
             screen.render_device(
                 space,
                 self.own_inventory_open.then_some(u32::MAX),
