@@ -3688,6 +3688,7 @@ static BREG: crate::registry_cell::OptRegistryCell<BReg> =
     crate::registry_cell::OptRegistryCell::new(BREG_MISSING);
 
 fn breg_harvest_tool_kind(item_id: i64) -> Option<i8> {
+    const MAX_HARVEST_TOOL_ENTRIES: usize = 4096;
     static MAP: std::sync::OnceLock<HashMap<i64, i8>> = std::sync::OnceLock::new();
     let map = MAP.get_or_init(|| {
         let mut out = HashMap::new();
@@ -3720,7 +3721,9 @@ fn breg_harvest_tool_kind(item_id: i64) -> Option<i8> {
                 None
             };
             if let Some(kind) = kind {
-                out.insert(*id as i64, kind);
+                if out.len() < MAX_HARVEST_TOOL_ENTRIES {
+                    out.insert(*id as i64, kind);
+                }
             }
         }
         out

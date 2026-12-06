@@ -2193,6 +2193,8 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
 /// `NoAI`, `Silent`, `CustomName`, `CustomNameVisible`, `Invulnerable`,
 /// `Glowing`, `Age`, `ExplosionRadius`, `AbsorptionAmount`) and merged into
 /// `execute_entity_data` so selector `nbt={...}` and `/data get` observe them.
+const MAX_EXECUTE_ENTITY_EXTRA_NBT: usize = 8192;
+
 static EXECUTE_ENTITY_EXTRA_NBT: OnceLock<Mutex<HashMap<i32, BTreeMap<NbtString, ExecTag>>>> =
     OnceLock::new();
 
@@ -2638,6 +2640,9 @@ fn execute_write_extra_entity_path(
         return Err(unsupported());
     }
     if let ExecTag::Compound(fields) = compound {
+        if store.len() >= MAX_EXECUTE_ENTITY_EXTRA_NBT && !store.contains_key(&eid) {
+            return Err("Entity NBT override store is full".to_owned());
+        }
         store.insert(eid, fields);
     }
     Ok(())
