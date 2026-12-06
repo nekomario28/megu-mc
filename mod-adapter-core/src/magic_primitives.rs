@@ -1357,6 +1357,9 @@ impl ActiveStatusEffects {
     /// remaining times, and expire anything hitting `0`. Iteration is in
     /// `BTreeMap` id order.
     pub fn tick(&mut self, registry: &CustomStatusRegistry) -> StatusTickReport {
+        if self.active.is_empty() {
+            return StatusTickReport::default();
+        }
         let mut report = StatusTickReport::default();
         let mut expired = Vec::new();
 
@@ -1743,6 +1746,9 @@ impl ManaNetwork {
     /// One snapshot-based transfer tick (see type docs). Fully
     /// deterministic: node and edge iteration follow `BTreeMap` order.
     pub fn tick(&mut self) -> NetworkTickReport {
+        if self.nodes.is_empty() {
+            return NetworkTickReport::default();
+        }
         let mut report = NetworkTickReport::default();
 
         // Phase 1: generation.
@@ -1753,20 +1759,24 @@ impl ManaNetwork {
                 report.generated += node.stored - before;
             }
         }
+        if self.edges.is_empty() {
+            return report;
+        }
 
-        // Phase 2: snapshot stored amounts and receiver space.
-        let stored: BTreeMap<String, f32> = self
+        // Phase 2: snapshot stored amounts and receiver space (borrowed `&str`
+        // keys avoid cloning every node ID twice per tick).
+        let stored: BTreeMap<&str, f32> = self
             .nodes
             .iter()
-            .map(|(id, n)| (id.clone(), n.stored))
+            .map(|(id, n)| (id.as_str(), n.stored))
             .collect();
-        let space: BTreeMap<String, f32> = self
+        let space: BTreeMap<&str, f32> = self
             .nodes
             .iter()
-            .map(|(id, n)| (id.clone(), (n.capacity - n.stored).max(0.0)))
+            .map(|(id, n)| (id.as_str(), (n.capacity - n.stored).max(0.0)))
             .collect();
 
-        // Phase 3: compute deltas from the snapshot.
+        // Phase 3: compute deltas from the snapshot without per-node `Vec` allocs.
         let mut deltas: BTreeMap<String, f32> = BTreeMap::new();
         for (id, node) in &self.nodes {
             if !node.role.can_push() {
@@ -1775,21 +1785,25 @@ impl ManaNetwork {
             let Some(targets) = self.edges.get(id) else {
                 continue;
             };
-            let budget = node.transfer_per_tick.min(stored[id]);
+            let budget = node.transfer_per_tick.min(stored[id.as_str()]);
             if budget <= 0.0 {
                 continue;
             }
-            let open: Vec<&String> = targets
+            let open_count = targets
                 .iter()
-                .filter(|t| space.get(*t).copied().unwrap_or(0.0) > 0.0)
-                .collect();
-            if open.is_empty() {
+                .filter(|t| space.get(t.as_str()).copied().unwrap_or(0.0) > 0.0)
+                .count();
+            if open_count == 0 {
                 continue;
             }
-            let share = budget / open.len() as f32;
+            let share = budget / open_count as f32;
             let mut sent = 0.0;
-            for target in open {
-                let amount = share.min(space.get(target.as_str()).copied().unwrap_or(0.0));
+            for target in targets {
+                let avail = space.get(target.as_str()).copied().unwrap_or(0.0);
+                if avail <= 0.0 {
+                    continue;
+                }
+                let amount = share.min(avail);
                 if amount <= 0.0 {
                     continue;
                 }

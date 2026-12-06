@@ -1384,20 +1384,25 @@ impl BlockEntityInstancePool {
             visible.push(record);
         }
 
-        let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
+        if visible.is_empty() {
+            return (Vec::new(), Vec::new(), stats);
+        }
+
+        let mut cursors: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut total = 0u32;
         for record in &visible {
             if self.templates.contains_key(&record.mesh_kind) {
-                *counts.entry(record.mesh_kind).or_default() += 1;
+                *cursors.entry(record.mesh_kind).or_default() += 1;
+                total += 1;
             }
         }
-        let total: u32 = counts.values().sum();
         let mut instances = vec![BlockEntityInstanceGpu::default(); total as usize];
-        let mut runs = Vec::with_capacity(counts.len());
-        let mut cursors: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut runs = Vec::with_capacity(cursors.len());
         let mut next = 0u32;
-        for (&kind, &count) in &counts {
+        for (&kind, slot) in &mut cursors {
+            let count = *slot;
             runs.push((kind, self.templates[&kind], next, count));
-            cursors.insert(kind, next);
+            *slot = next;
             next += count;
         }
         for record in visible {

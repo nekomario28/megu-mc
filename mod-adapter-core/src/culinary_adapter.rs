@@ -1934,6 +1934,12 @@ impl CookingPotCluster {
         registry: &CulinaryRegistry,
         max_process: usize,
     ) -> ClusterTickReport {
+        if self.runtime.is_quiet() {
+            return ClusterTickReport {
+                processed: 0,
+                results: Vec::new(),
+            };
+        }
         let mut due = Vec::new();
         let drain = self
             .runtime

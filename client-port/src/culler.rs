@@ -87,10 +87,39 @@ pub struct CullResult {
     pub culled: usize,
 }
 
+/// Inline storage for the standard six frustum planes, falling back to the
+/// heap only if a caller supplies more than six planes.
+enum FrustumPlanes {
+    Inline { planes: [[f32; 4]; 6], len: usize },
+    Heap(Vec<[f32; 4]>),
+}
+
+impl FrustumPlanes {
+    fn from_slice(src: &[[f32; 4]]) -> Self {
+        if src.len() <= 6 {
+            let mut planes = [[0.0; 4]; 6];
+            planes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                planes,
+                len: src.len(),
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[[f32; 4]] {
+        match self {
+            Self::Inline { planes, len } => &planes[..*len],
+            Self::Heap(planes) => planes.as_slice(),
+        }
+    }
+}
+
 /// Camera-frustum occlusion culler over a loaded section set.
 pub struct GraphCuller {
     camera: SectionCoord,
-    planes: Vec<[f32; 4]>,
+    planes: FrustumPlanes,
 }
 
 impl GraphCuller {
@@ -99,7 +128,7 @@ impl GraphCuller {
     pub fn new(camera: SectionCoord, planes: &[[f32; 4]]) -> Self {
         Self {
             camera,
-            planes: planes.to_vec(),
+            planes: FrustumPlanes::from_slice(planes),
         }
     }
 
@@ -109,7 +138,7 @@ impl GraphCuller {
             (coord.1 * EDGE as i32) as f32,
             (coord.2 * EDGE as i32) as f32,
         ];
-        box_in_frustum(min, &self.planes)
+        box_in_frustum(min, self.planes.as_slice())
     }
 
     /// Direction-monotonic BFS. `sections` is the full loaded set; it both
@@ -127,27 +156,46 @@ impl GraphCuller {
         &self,
         sections: impl IntoIterator<Item = (SectionCoord, SectionGraph)>,
     ) -> CullResult {
-        let map: HashMap<SectionCoord, SectionGraph> = sections.into_iter().collect();
+        // Pack each section's connectivity graph and accumulated entry-face
+        // mask into a single table so per-frame culling pays one HashMap
+        // allocation and one probe per pop/neighbor instead of two maps.
+        let iter = sections.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut nodes: HashMap<SectionCoord, (SectionGraph, u8)> = HashMap::with_capacity(lower);
+        let mut total_renderable = 0usize;
+        for (coord, graph) in iter {
+            if let Some((prev, _)) = nodes.insert(coord, (graph, 0)) {
+                if prev.renderable {
+                    total_renderable -= 1;
+                }
+            }
+            if graph.renderable {
+                total_renderable += 1;
+            }
+        }
         let mut result = CullResult::default();
         // Accumulated entry faces per visited node plus a processed flag in
         // bit 6; the camera starts saturated so no neighbor can re-queue it.
         // A node is enqueued once per newly gained entry face, so the flag
         // keeps `visible` free of duplicates on later pops.
         const PROCESSED: u8 = 1 << 6;
-        let mut entries: HashMap<SectionCoord, u8> = HashMap::with_capacity(map.len());
-        let mut queue = VecDeque::new();
-        entries.insert(self.camera, ALL_FACES);
+        let mut queue = VecDeque::with_capacity(nodes.len().min(256));
+        nodes
+            .entry(self.camera)
+            .and_modify(|(_, mask)| *mask = ALL_FACES)
+            .or_insert((SectionGraph::AIR, ALL_FACES));
         queue.push_back(self.camera);
         while let Some(coord) = queue.pop_front() {
-            let graph = map.get(&coord).copied().unwrap_or(SectionGraph::AIR);
-            let entry = entries.get_mut(&coord).expect("queued node");
-            if *entry & PROCESSED == 0 {
-                *entry |= PROCESSED;
-                if graph.renderable && self.in_frustum(coord) {
-                    result.visible.push(coord);
+            let (graph, entry_mask) = {
+                let (graph, entry) = nodes.get_mut(&coord).expect("queued node");
+                if *entry & PROCESSED == 0 {
+                    *entry |= PROCESSED;
+                    if graph.renderable && self.in_frustum(coord) {
+                        result.visible.push(coord);
+                    }
                 }
-            }
-            let entry_mask = *entry;
+                (*graph, *entry)
+            };
             let mut out = 0;
             for entry in Direction::ALL {
                 if entry_mask & entry.bit() == 0 {
@@ -172,21 +220,17 @@ impl GraphCuller {
                     continue;
                 };
                 let face = exit.opposite().bit();
-                if !map.contains_key(&next)
-                    || entries.get(&next).is_some_and(|mask| mask & face != 0)
-                    || !self.in_frustum(next)
-                {
+                let Some((_, next_mask)) = nodes.get_mut(&next) else {
+                    continue;
+                };
+                if *next_mask & face != 0 || !self.in_frustum(next) {
                     continue;
                 }
-                *entries.entry(next).or_default() |= face;
+                *next_mask |= face;
                 queue.push_back(next);
             }
         }
-        result.culled = map
-            .values()
-            .filter(|graph| graph.renderable)
-            .count()
-            .saturating_sub(result.visible.len());
+        result.culled = total_renderable.saturating_sub(result.visible.len());
         result
     }
 }

@@ -5548,11 +5548,12 @@ impl WorldState {
         self.metrics.total_sort_us += t_sort.elapsed().as_micros() as u64;
         refresh.extend(resorted);
 
-        for coord in refresh {
-            self.derive_section_artifacts(coord, camera)?;
+        if !refresh.is_empty() {
+            for coord in refresh {
+                self.derive_section_artifacts(coord, camera)?;
+            }
+            self.recompute_live_totals();
         }
-
-        self.recompute_live_totals();
         Ok(rebuilt_count)
     }
 
@@ -5584,23 +5585,28 @@ impl WorldState {
 
         let (grouped, buckets, unpacked) = {
             let quads = self.mesh_cache.mesh(coord).unwrap_or(&[]);
-            let mut packable = Vec::with_capacity(quads.len());
-            let mut unpacked = Vec::new();
-            for &quad in quads {
-                // `Quad::needs_unpacked_terrain` owns both halves of this
-                // split: shaped geometry the integer grid cannot place, and
-                // state ids past the renderer's 19-bit `CompactVoxelVertex`
-                // cap (every dynamic mod block state id >= 1_000_000), which
-                // the 12-byte stream would truncate to four zeroed invisible
-                // vertices.
-                if quad.needs_unpacked_terrain() {
-                    unpacked.push(quad);
-                } else {
-                    packable.push(quad);
+            if !quads.iter().any(Quad::needs_unpacked_terrain) {
+                let (grouped, buckets) = DirectionBuckets::group(quads);
+                (grouped, buckets, Vec::new())
+            } else {
+                let mut packable = Vec::with_capacity(quads.len());
+                let mut unpacked = Vec::new();
+                for &quad in quads {
+                    // `Quad::needs_unpacked_terrain` owns both halves of this
+                    // split: shaped geometry the integer grid cannot place, and
+                    // state ids past the renderer's 19-bit `CompactVoxelVertex`
+                    // cap (every dynamic mod block state id >= 1_000_000), which
+                    // the 12-byte stream would truncate to four zeroed invisible
+                    // vertices.
+                    if quad.needs_unpacked_terrain() {
+                        unpacked.push(quad);
+                    } else {
+                        packable.push(quad);
+                    }
                 }
+                let (grouped, buckets) = DirectionBuckets::group(&packable);
+                (grouped, buckets, unpacked)
             }
-            let (grouped, buckets) = DirectionBuckets::group(&packable);
-            (grouped, buckets, unpacked)
         };
         if unpacked.is_empty() {
             self.unpacked_terrain.remove(&coord);
@@ -7463,16 +7469,12 @@ impl WorldState {
     /// store: the entity owns the tick, the level owns the spawn — the same
     /// split vanilla makes by calling `level.addParticle` from the entity.
     fn tick_primed_tnt(&mut self) -> Vec<[f32; 3]> {
-        let primed: Vec<(i32, [f64; 3])> = self
-            .entities
-            .iter()
-            .filter(|(_, entity)| {
-                protocol_767_entity_name(entity.entity_type) == Some("minecraft:tnt")
-            })
-            .map(|(eid, entity)| (*eid, entity.pos))
-            .collect();
-        let mut smoke = Vec::with_capacity(primed.len());
-        for (eid, pos) in primed {
+        let mut smoke = Vec::new();
+        for (&eid, entity) in &self.entities {
+            if protocol_767_entity_name(entity.entity_type) != Some("minecraft:tnt") {
+                continue;
+            }
+            let pos = entity.pos;
             let entries = self.entity_metadata.entry(eid).or_default();
             let slot = entries.iter().position(|entry| entry.index == TNT_FUSE_INDEX);
             let fuse = match slot.map(|at| &entries[at].value) {

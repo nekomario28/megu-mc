@@ -5184,6 +5184,10 @@ impl LiveSession {
             section_revs,
         };
         let mut cache = self.nature_ambience_scan.borrow_mut();
+        if cache.valid && cache.key == key {
+            cache.hits += 1;
+            return;
+        }
         let manual_sites = |current: &[[f32; 3]], scanned: &[[f32; 3]]| {
             current
                 .iter()
@@ -5206,9 +5210,7 @@ impl LiveSession {
             .copied()
             .filter(|site| !cache.waterfall_bases.contains(site))
             .collect();
-        if cache.valid && cache.key == key {
-            cache.hits += 1;
-        } else {
+        {
             cache.misses += 1;
             let [cx, cy, cz] = center;
             let min_y = i64::from(self.world.dimension.min_y);
@@ -8604,6 +8606,26 @@ impl LiveSession {
     /// position (`SortedSet.last()`), with the local player's predicted
     /// progress merged in. Bounded to [`MAX_CRACK_TARGETS`] nearest entries.
     pub fn block_break_stage_targets(&self, camera: [f64; 3]) -> Vec<([i32; 3], u8)> {
+        let local_target = self
+            .mining
+            .target
+            .filter(|_| !self.mining.complete && self.mining.progress > 0.0)
+            .map(|(pos, _)| {
+                // `MultiPlayerGameMode.getDestroyStage`:
+                // `(int)(destroyProgress * 10.0F)`, cleared to -1 at zero.
+                let stage = (self.mining.progress.clamp(0.0, 0.999) * 10.0) as u8;
+                (pos, stage)
+            });
+        if self.world.block_destructions.is_empty() {
+            return match local_target {
+                Some((pos, stage))
+                    if stage <= CRACK_STAGE_MAX && crack_target_in_range(pos, camera) =>
+                {
+                    vec![(pos, stage)]
+                }
+                _ => Vec::new(),
+            };
+        }
         let mut stages: BTreeMap<[i32; 3], u8> = BTreeMap::new();
         let mut consider = |pos: [i32; 3], stage: u8| {
             if stage > CRACK_STAGE_MAX || !crack_target_in_range(pos, camera) {
@@ -8615,13 +8637,8 @@ impl LiveSession {
         for progress in self.world.block_destructions.values() {
             consider(progress.pos, progress.stage);
         }
-        if let Some((pos, _)) = self.mining.target {
-            if !self.mining.complete && self.mining.progress > 0.0 {
-                // `MultiPlayerGameMode.getDestroyStage`:
-                // `(int)(destroyProgress * 10.0F)`, cleared to -1 at zero.
-                let stage = (self.mining.progress.clamp(0.0, 0.999) * 10.0) as u8;
-                consider(pos, stage);
-            }
+        if let Some((pos, stage)) = local_target {
+            consider(pos, stage);
         }
         if stages.is_empty() {
             return Vec::new();

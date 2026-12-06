@@ -1450,6 +1450,10 @@ pub fn tick_rail_network(
     net: &mut RailNetwork,
     loaded_chunks: &BTreeSet<ChunkKey>,
 ) -> Vec<TransitEvent> {
+    if net.trains.is_empty() {
+        net.tick = net.tick.wrapping_add(1);
+        return Vec::new();
+    }
     let mut events = Vec::new();
     // `mem::take` the shared id snapshot so the collection borrow doesn't
     // overlap `&mut net` below; it goes back with its capacity intact, so

@@ -6,7 +6,7 @@
 //! camera, shades with face normal + AO + sky/block light and a deterministic
 //! block-ID color palette, then alpha-blends translucent quads back-to-front.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -1556,8 +1556,8 @@ fn render_frame_impl(
     // Opaque draw order: nearest sections first so the depth buffer (and
     // hardware Early-Z hierarchies) reject the overdraw behind them before
     // shading it. Depth-tested output is identical to unsorted order.
-    let mut visible_order: Vec<SectionCoord> = cull.visible.clone();
-    visible_order.sort_by_key(|coord| {
+    let mut visible_order: Vec<SectionCoord> = cull.visible;
+    visible_order.sort_unstable_by_key(|coord| {
         let min = [
             coord.0 as f32 * 16.0,
             coord.1 as f32 * 16.0,
@@ -1572,10 +1572,12 @@ fn render_frame_impl(
     });
     // Translucent draw list: (squared camera distance, coord, bucket draw mask).
     let mut translucent_sections: Vec<(f64, SectionCoord, u8)> = Vec::new();
-    // Multi-draw accounting: per-region set of drawn-section slab identities
-    // (vertex_offset, index_offset) so MultiDraw submissions are only counted
-    // when they contain at least one drawn section's draw.
-    let mut drawn_slabs: HashMap<[i32; 3], HashSet<(u32, u32)>> = HashMap::new();
+    // Multi-draw accounting: flat set of drawn-section slab identities
+    // `(region_origin, vertex_offset, index_offset)` so MultiDraw submissions
+    // are only counted when they contain at least one drawn section's draw
+    // without allocating a nested HashSet per visible region.
+    let mut drawn_slabs: HashSet<([i32; 3], u32, u32)> =
+        HashSet::with_capacity(visible_order.len());
 
     // Hi-Z depth prepass: rasterize opaque geometry depth-only, build the
     // max-depth pyramid, then re-run the shading pass with every section's
@@ -1671,10 +1673,11 @@ fn render_frame_impl(
             .region(coord)
             .and_then(|region| region.slab(coord))
         {
-            drawn_slabs
-                .entry(RenderRegions::origin_of(coord))
-                .or_default()
-                .insert((slab.vertex_offset, slab.index_offset));
+            drawn_slabs.insert((
+                RenderRegions::origin_of(coord),
+                slab.vertex_offset,
+                slab.index_offset,
+            ));
         }
 
         // Directional face bucketing: keep only the direction buckets whose
@@ -1789,10 +1792,8 @@ fn render_frame_impl(
         .commands()
         .iter()
         .filter(|cmd| {
-            drawn_slabs.get(&cmd.region).is_some_and(|slabs| {
-                cmd.draws
-                    .iter()
-                    .any(|d| slabs.contains(&(d.base_vertex as u32, d.first_index)))
+            cmd.draws.iter().any(|d| {
+                drawn_slabs.contains(&(cmd.region, d.base_vertex as u32, d.first_index))
             })
         })
         .count() as u64;

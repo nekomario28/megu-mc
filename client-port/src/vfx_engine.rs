@@ -1424,18 +1424,15 @@ impl VfxWorld {
         }
         // Expired emitters release their curve references; live particles
         // keep the pair alive through their own references.
-        let mut expired_curves = Vec::new();
+        let curves = &mut self.curves;
         self.emitters.retain(|e| {
             if e.value.ticks_left > 0 {
                 true
             } else {
-                expired_curves.push(e.value.curve_id);
+                curves.release(e.value.curve_id);
                 false
             }
         });
-        for id in expired_curves {
-            self.curves.release(id);
-        }
 
         for beam in &mut self.beams {
             beam.value.elapsed = beam.value.elapsed.saturating_add(1);

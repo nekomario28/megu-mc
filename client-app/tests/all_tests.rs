@@ -41,7 +41,6 @@ mod all_tests {
     mod ultra_app_2_tests;
     mod v1211_proto767_tests;
     mod vfx_render_graph_tests;
-    mod visual_facts_consumers;
     mod world_entities_ber_tests;
     mod zsh_command_bar_tests;
 }

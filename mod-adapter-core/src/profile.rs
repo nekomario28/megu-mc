@@ -696,6 +696,9 @@ impl UniversalModRuntime {
         max_steps_per_region: usize,
         max_us_per_region: Option<u64>,
     ) -> Vec<UniversalStepOutput> {
+        if self.active_regions.is_empty() {
+            return Vec::new();
+        }
         let budget = RegionBudget {
             max_steps: max_steps_per_region,
             max_time: max_us_per_region.map(Duration::from_micros),

@@ -2050,6 +2050,9 @@ impl MediaStreamScheduler {
         player_pos: [f64; 3],
         budget_bytes: usize,
     ) -> MediaTickPlan {
+        if registry.canvases.is_empty() {
+            return MediaTickPlan::default();
+        }
         let mut plan = MediaTickPlan::default();
         let mut nearest: BTreeMap<([u8; 32], MediaLodTier), f64> = BTreeMap::new();
         for canvas in registry.canvases() {

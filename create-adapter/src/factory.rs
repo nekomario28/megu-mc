@@ -761,6 +761,10 @@ impl CreateFactory {
         max_steps_per_region: usize,
         max_us_per_region: Option<u64>,
     ) -> Result<Vec<RegionStepOutput>, TransportError> {
+        if self.active_regions.is_empty() {
+            self.active_regions_last_tick = 0;
+            return Ok(Vec::new());
+        }
         let due_count = self
             .scheduler
             .runnable_region_count_for(&self.active_regions, tick);
@@ -778,6 +782,10 @@ impl CreateFactory {
         max_us_per_region: Option<u64>,
         max_workers: usize,
     ) -> Result<Vec<RegionStepOutput>, TransportError> {
+        if self.active_regions.is_empty() {
+            self.active_regions_last_tick = 0;
+            return Ok(Vec::new());
+        }
         let budget = RegionBudget {
             max_steps: max_steps_per_region,
             max_time: max_us_per_region.map(Duration::from_micros),

@@ -112,6 +112,9 @@ impl<K: Ord + Eq + Hash + Clone, V> ModTickRuntime<K, V> {
     /// Returns how many newly-queued keys this call added — keys already
     /// sitting in the backlog are not double-counted (the queue dedupes).
     pub fn enqueue_due(&mut self, now: u64) -> usize {
+        if self.wheel.is_empty() {
+            return 0;
+        }
         self.due_scratch.clear();
         self.wheel.pop_due(now, &mut self.due_scratch);
         let mut added = 0;
@@ -154,6 +157,9 @@ impl<K: Ord + Eq + Hash + Clone, V> ModTickRuntime<K, V> {
         cost_fn: impl FnMut(&K) -> u64,
         out: &mut Vec<K>,
     ) -> DrainReport {
+        if self.is_quiet() {
+            return DrainReport { items: 0, cost: 0 };
+        }
         self.enqueue_due(now);
         self.drain_backlog(max_items, max_cost, cost_fn, out)
     }

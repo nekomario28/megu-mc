@@ -2812,44 +2812,57 @@ pub fn section_geometry(
             }
         }
     }
+    if translucent.is_empty() && water_quads.is_empty() {
+        return out;
+    }
     // The world sort refers to the original packed quad indices and
     // interleaves translucent and water quads — re-apply it to both
     // streams so back-to-front ordering survives the split.
-    let mut ordered_translucent = Vec::new();
-    let mut ordered_water = Vec::new();
-    let mut seen = HashSet::new();
-    for &idx in translucent_order {
-        let index = idx as usize;
-        let quad = packed.get(index.saturating_mul(4)..index.saturating_mul(4).saturating_add(4));
-        let Some(quad) = quad else {
-            ordered_translucent.clear();
-            ordered_water.clear();
-            break;
-        };
-        let (layer, fluid) = packed_layer_fluid(quad[0].attributes);
-        if !seen.insert(index) {
-            ordered_translucent.clear();
-            ordered_water.clear();
-            break;
-        }
-        if layer == 3 && fluid == 1 {
-            if water_pass {
-                ordered_water.push(quad);
-            } else {
-                ordered_translucent.push(quad);
+    let (ordered_translucent, ordered_water) = if translucent_order.is_empty() {
+        (translucent, water_quads)
+    } else {
+        let mut ordered_translucent = Vec::with_capacity(translucent.len());
+        let mut ordered_water = Vec::with_capacity(water_quads.len());
+        let mut seen = HashSet::with_capacity(translucent_order.len());
+        for &idx in translucent_order {
+            let index = idx as usize;
+            let quad =
+                packed.get(index.saturating_mul(4)..index.saturating_mul(4).saturating_add(4));
+            let Some(quad) = quad else {
+                ordered_translucent.clear();
+                ordered_water.clear();
+                break;
+            };
+            let (layer, fluid) = packed_layer_fluid(quad[0].attributes);
+            if !seen.insert(index) {
+                ordered_translucent.clear();
+                ordered_water.clear();
+                break;
             }
-        } else if layer == 2 {
-            ordered_translucent.push(quad);
-        } else {
-            ordered_translucent.clear();
-            ordered_water.clear();
-            break;
+            if layer == 3 && fluid == 1 {
+                if water_pass {
+                    ordered_water.push(quad);
+                } else {
+                    ordered_translucent.push(quad);
+                }
+            } else if layer == 2 {
+                ordered_translucent.push(quad);
+            } else {
+                ordered_translucent.clear();
+                ordered_water.clear();
+                break;
+            }
         }
-    }
-    if ordered_translucent.len() != translucent.len() || ordered_water.len() != water_quads.len() {
-        ordered_translucent = translucent;
-        ordered_water = water_quads;
-    }
+        if ordered_translucent.len() != translucent.len() || ordered_water.len() != water_quads.len()
+        {
+            (translucent, water_quads)
+        } else {
+            (ordered_translucent, ordered_water)
+        }
+    };
+    out.translucent.reserve(ordered_translucent.len() * 4);
+    out.translucent_indices
+        .reserve(ordered_translucent.len() * 6);
     for quad in ordered_translucent {
         append_live_quad(&mut out.translucent, &mut out.translucent_indices, quad);
     }
@@ -3550,23 +3563,43 @@ fn reorder_tail_streams(
     if tail.is_empty() {
         return None;
     }
-    let position_of: HashMap<u32, usize> = tail_indices
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(slot, index)| (index, slot))
-        .collect();
+    let is_sorted = tail_indices.windows(2).all(|w| w[0] < w[1]);
     let mut ordered: Vec<&[PackedVertex]> = Vec::with_capacity(order.len());
-    let mut seen = HashSet::new();
     let mut valid = true;
-    for &index in order {
-        match position_of.get(&index) {
-            Some(&slot) if seen.insert(index) => {
-                ordered.push(&tail[slot * 4..slot * 4 + 4]);
+    if is_sorted {
+        // `build_translucent_tail` emits strictly ascending quad indices;
+        // binary search + a flat boolean table avoids allocating both a
+        // HashMap and a HashSet on every translucent re-sort.
+        let mut seen = vec![false; tail_indices.len()];
+        for &index in order {
+            match tail_indices.binary_search(&index) {
+                Ok(slot) if !seen[slot] => {
+                    seen[slot] = true;
+                    ordered.push(&tail[slot * 4..slot * 4 + 4]);
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
             }
-            _ => {
-                valid = false;
-                break;
+        }
+    } else {
+        let position_of: HashMap<u32, usize> = tail_indices
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(slot, index)| (index, slot))
+            .collect();
+        let mut seen = HashSet::with_capacity(order.len());
+        for &index in order {
+            match position_of.get(&index) {
+                Some(&slot) if seen.insert(index) => {
+                    ordered.push(&tail[slot * 4..slot * 4 + 4]);
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
             }
         }
     }
@@ -3579,8 +3612,16 @@ fn reorder_tail_streams(
             .collect();
     }
     let mut out = TailStreams {
-        translucent: Vec::new(),
-        translucent_indices: Vec::new(),
+        translucent: if water_pass {
+            Vec::new()
+        } else {
+            Vec::with_capacity(ordered.len() * 4)
+        },
+        translucent_indices: if water_pass {
+            Vec::new()
+        } else {
+            Vec::with_capacity(ordered.len() * 6)
+        },
         water: Vec::new(),
         water_indices: Vec::new(),
     };
@@ -24138,7 +24179,8 @@ impl GpuRenderer {
     /// (demo scene, sub-world entries/batches), so the mask can never
     /// hide a light a real fragment could reach.
     fn lit_union_light_mask(&self, uniforms: &VfxLightUniforms) -> u64 {
-        if self.scene.is_some()
+        if uniforms.light_count[0] == 0
+            || self.scene.is_some()
             || self.subworld_gpu.entry_count() != 0
             || self.subworld_gpu.batch_count() != 0
         {
