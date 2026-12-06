@@ -724,6 +724,27 @@ def format_census(report):
     return "\n".join(lines)
 
 
+def missing_artifact(jar, mappings, manifest_path):
+    """The absent-artifact verdict: NOTICE when the input is absent too.
+
+    The inventory is a local artifact (``assets/*_1211*`` is untracked because it
+    is derived from Mojang's jar). A tree that cannot hold the input must not be
+    red, but a machine that *has* the pinned jar and still measures nothing is a
+    preparation failure, not a pass.
+    """
+    command = f"python3 {EXTRACTOR_REL} --extract"
+    if Path(jar).is_file() and Path(mappings).is_file():
+        print(f"vanilla_block_hook_inventory: FAIL {manifest_path} is missing while the "
+              f"pinned server jar and mappings are present; generate it with "
+              f"`{command}`", file=sys.stderr)
+        return 1
+    print(f"vanilla_block_hook_inventory: NOTICE {manifest_path} is a local artifact and the "
+          f"pinned server jar/mappings are not on this checkout, so the vanilla block hook "
+          f"inventory cannot be judged here; generate it with `{command}` on a machine "
+          f"that has the jar")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=str(REPO_ROOT),
@@ -786,6 +807,9 @@ def main(argv=None):
             for line in untracked:
                 print(f"  {line}", file=sys.stderr)
         return 0
+
+    if arguments.manifest is None and not manifest_path.is_file():
+        return missing_artifact(arguments.jar, arguments.mappings, manifest_path)
 
     try:
         manifest = load_manifest(manifest_path)

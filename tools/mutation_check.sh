@@ -3057,7 +3057,9 @@ check "fortress turn pieces draw nextInt(3) for their chest flag" \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 
 check "monument core claims the east/north/up corner room" \
-  src/fortress_monument.rs '    let core_east_north_up = g.room(core_east_north).connections[DIR_UP].expect("core east/north/up");' \
+  src/fortress_monument.rs '    let Some(core_east_north_up) = g.room(core_east_north).connections[DIR_UP] else {
+        return;
+    };' \
   '    let core_east_north_up = core_east_north;' \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 check "end city admission reads the first occupied height and refuses below sixty" \
