@@ -441,7 +441,7 @@ pub(crate) fn fetch_registration_census(env: &mut JNIEnv) -> Result<String, Stri
 /// Every `dispatch*Encoded` entry has the same contract: stage mutations into
 /// `MutationBuffer` and answer the S1 batch text, so the caller can decode it
 /// with `decode_mutation_batch`.
-#[cfg(all(feature = "neoforge-events", feature = "mod-suite"))]
+#[cfg(feature = "neoforge-events")]
 fn call_hooks_wire(
     env: &mut JNIEnv,
     hooks: &JClass,
@@ -464,7 +464,7 @@ fn call_hooks_wire(
 
 /// An S1 batch that staged nothing — the answer of every host dispatch whose
 /// frozen listener census is empty, without a JNI crossing.
-#[cfg(all(feature = "neoforge-events", feature = "mod-suite"))]
+#[cfg(feature = "neoforge-events")]
 fn idle_s1_batch() -> S1EventOutcome {
     S1EventOutcome {
         canceled: false,
