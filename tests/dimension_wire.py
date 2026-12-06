@@ -91,10 +91,13 @@ def exercise(binary, root):
                 traveller.until_chunks(square(*chunk_of(spawn)))
 
                 # ---- (1) Overworld -> Nether through a real nether_portal block ----
+                # Place the portal offset from world spawn so OverworldObs does not
+                # spawn inside it and transit to the Nether while waiting for chunks.
                 command(traveller, "gamemode creative")
-                bx, by, bz = block_of(spawn)
+                sx, by, sz = block_of(spawn)
+                bx, bz = sx + 4, sz
                 command(traveller, f"setblock {bx} {by} {bz} minecraft:nether_portal")
-                traveller.move(*spawn)
+                traveller.move(bx + 0.5, float(by), bz + 0.5)
                 nether_type = await_respawn(
                     traveller, "minecraft:the_nether", (bx / 8, by, bz / 8))
                 require(nether_type == 3, "nether-wire-id")
