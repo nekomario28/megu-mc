@@ -10779,6 +10779,12 @@ impl LiveSession {
         // re-checks the airborne/not-wet gate, which is vanilla's
         // `isFallFlying` = `!onGround() && shared flag 7`.
         let start_elytra = std::mem::take(&mut self.start_elytra_requested);
+        if let Some(wme) = self
+            .world
+            .local_player_attribute("minecraft:generic.water_movement_efficiency")
+        {
+            self.physics_state.water_movement_efficiency = (wme as f32).clamp(0.0, 1.0);
+        }
         // `LocalPlayer.aiStep` decides sprint before `travel`; `sprint` here
         // is the resolved sprint-key state, and `self.sprinting` — the
         // gated `isSprinting()` — is what the kernel's speed modifier reads.
@@ -10955,8 +10961,26 @@ impl LiveSession {
                 },
             ));
         }
-        let reach = if self.hud.game_mode == 1 { 5.0 } else { 3.0 };
+        let reach = self.entity_interaction_range();
         raycast_entities(eye, direction, reach, &targets)
+    }
+
+    /// Effective entity reach (`minecraft:player.entity_interaction_range`),
+    /// falling back to vanilla creative (`5.0`) / survival (`3.0`) defaults.
+    pub fn entity_interaction_range(&self) -> f64 {
+        self.world
+            .local_player_attribute("minecraft:player.entity_interaction_range")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(if self.hud.game_mode == 1 { 5.0 } else { 3.0 })
+    }
+
+    /// Effective block reach (`minecraft:player.block_interaction_range`),
+    /// falling back to vanilla creative (`5.0`) / survival (`4.5`) defaults.
+    pub fn block_interaction_range(&self) -> f64 {
+        self.world
+            .local_player_attribute("minecraft:player.block_interaction_range")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(if self.hud.game_mode == 1 { 5.0 } else { 4.5 })
     }
 
     /// Block under the crosshair ray (`raycast_blocks`) using the live pose's
@@ -10976,7 +11000,7 @@ impl LiveSession {
         let pose = self.render_frame_pose()?;
         let eye = pose.eye;
         let direction = pose.look;
-        let reach = if self.hud.game_mode == 1 { 5.0 } else { 4.5 };
+        let reach = self.block_interaction_range();
         let fluid_mode = self.selection_fluid_clip_mode();
         raycast_blocks(eye, direction, reach, fluid_mode, |x, y, z| {
             match self.world.get_block_state(x, y, z) {
@@ -19496,20 +19520,34 @@ fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
         "beef",
         "porkchop",
         "chicken",
+        "mutton",
+        "rabbit",
+        "cod",
+        "salmon",
+        "tropical_fish",
+        "pufferfish",
         "carrot",
         "potato",
+        "beetroot",
         "cookie",
         "melon",
         "berry",
+        "berries",
         "chorus_fruit",
         "stew",
         "pie",
+        "spider_eye",
+        "rotten_flesh",
     ]
     .iter()
     .any(|s| name.contains(s))
     {
         FirstPersonUseKind::Eat
-    } else if name.contains("potion") || name.contains("milk") || name.contains("honey_bottle") {
+    } else if name.contains("potion")
+        || name.contains("milk")
+        || name.contains("honey_bottle")
+        || name.contains("ominous_bottle")
+    {
         FirstPersonUseKind::Drink
     } else if name.ends_with(":bow") {
         FirstPersonUseKind::BowDraw
@@ -20779,6 +20817,84 @@ mod tests {
         // value instead of latching at the flash strength.
         assert_eq!(live.thunder_flash(), 0.0);
         assert!((live.hud.screen_overlay.vignette_alpha - settled).abs() < 5e-3);
+    }
+
+    #[test]
+    fn w18_interaction_range_uses_synced_server_attributes_with_gamemode_fallback() {
+        use megu_client::protocol::{WireAttribute, WireAttributeModifier};
+
+        let mut live = LiveSession::offline_with_null_audio();
+        live.hud.game_mode = 0;
+        assert_eq!(live.block_interaction_range(), 4.5);
+        assert_eq!(live.entity_interaction_range(), 3.0);
+
+        live.hud.game_mode = 1;
+        assert_eq!(live.block_interaction_range(), 5.0);
+        assert_eq!(live.entity_interaction_range(), 5.0);
+
+        live.hud.game_mode = 0;
+        live.world.local_player_entity_id = Some(11);
+        live.world.entity_attributes.insert(
+            11,
+            vec![
+                WireAttribute {
+                    attribute: WorldState::vanilla_attribute_id(
+                        "minecraft:player.block_interaction_range",
+                    )
+                    .unwrap(),
+                    base: 4.5,
+                    modifiers: vec![WireAttributeModifier {
+                        id: "test:reach_boost".into(),
+                        amount: 3.0,
+                        operation: 0,
+                    }],
+                },
+                WireAttribute {
+                    attribute: WorldState::vanilla_attribute_id(
+                        "minecraft:player.entity_interaction_range",
+                    )
+                    .unwrap(),
+                    base: 3.0,
+                    modifiers: vec![WireAttributeModifier {
+                        id: "test:entity_reach".into(),
+                        amount: 1.5,
+                        operation: 0,
+                    }],
+                },
+            ],
+        );
+        assert!((live.block_interaction_range() - 7.5).abs() < 1e-9);
+        assert!((live.entity_interaction_range() - 4.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn w18_use_kind_from_name_covers_missing_vanilla_foods_and_ominous_bottle() {
+        for food in [
+            "minecraft:cooked_mutton",
+            "minecraft:cooked_rabbit",
+            "minecraft:cooked_cod",
+            "minecraft:cooked_salmon",
+            "minecraft:tropical_fish",
+            "minecraft:pufferfish",
+            "minecraft:glow_berries",
+            "minecraft:sweet_berries",
+            "minecraft:beetroot",
+            "minecraft:spider_eye",
+            "minecraft:rotten_flesh",
+            "minecraft:golden_carrot",
+            "minecraft:poisonous_potato",
+            "minecraft:suspicious_stew",
+        ] {
+            assert_eq!(use_kind_from_name(food), FirstPersonUseKind::Eat, "{food}");
+        }
+        assert_eq!(
+            use_kind_from_name("minecraft:ominous_bottle"),
+            FirstPersonUseKind::Drink
+        );
+        assert_eq!(
+            use_kind_from_name("minecraft:honey_bottle"),
+            FirstPersonUseKind::Drink
+        );
     }
 
     /// OVL-3: the pumpkin blur has a production writer again — the synced

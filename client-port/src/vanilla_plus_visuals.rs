@@ -446,49 +446,32 @@ pub struct BetterSnowResult {
 /// `*_fence_gate`, `*_wall`, torches, levers, buttons and pressure plates.
 /// Bottom slabs are passed separately via `is_bottom_slab`.
 ///
-/// TODO(hardcode-guard): the flower and ground-cover names below have no
-/// derivable attribute — `dandelion`, `poppy`, `fern` and friends are
-/// `FlowerBlock`/`BushBlock` instances whose ids are arbitrary, and the only
-/// authorities are `#minecraft:small_flowers` / `#minecraft:tall_flowers` or
-/// the block's non-full-cube shape. Neither reaches this function: it takes an
-/// id and nothing else, and `client-port` loads no block-tag or block-shape
-/// fact. Retiring the list needs a tag set (or the `assets/blocks_1211.json`
-/// `boundingBox`/`block_states_1211.json` `collision_shapes` fact) threaded
-/// into [`evaluate_better_snow`], which is a caller-contract change.
+/// Non-plant partial block suffixes that Better Snow can sit underneath.
+/// Flower/grass/fern/foliage matching delegates to
+/// [`crate::vanilla_plus_nature::is_small_plant_path`] so vanilla and modded
+/// plant families share a single canonical classifier.
+const BETTER_SNOW_NON_PLANT_SUFFIXES: &[&str] = &[
+    "fence",
+    "fence_gate",
+    "wall",
+    "button",
+    "pressure_plate",
+];
+
 pub fn is_better_snow_partial_block(block_id: &str) -> bool {
-    let id = block_path(block_id);
-    const LIST: &[&str] = &[
-        "short_grass",
-        "tall_grass",
-        "fern",
-        "large_fern",
-        "dead_bush",
-        "lever",
-        "dandelion",
-        "poppy",
-        "allium",
-        "cornflower",
-        "lily_of_the_valley",
-        "sunflower",
-        "lilac",
-        "rose_bush",
-        "peony",
-        "wither_rose",
-        "torchflower",
-        "pitcher_plant",
-        "pink_petals",
-    ];
-    LIST.contains(&id)
-        || id.ends_with("_tulip")
-        || id.ends_with("_orchid")
-        || id.ends_with("_daisy")
-        || id.ends_with("_bluet")
-        || id.ends_with("_fence")
-        || id.ends_with("_fence_gate")
-        || id.ends_with("_wall")
+    let id = block_path(block_id).to_ascii_lowercase();
+    if id.is_empty() {
+        return false;
+    }
+    if id == "lever"
         || id.ends_with("torch")
-        || id.ends_with("_button")
-        || id.ends_with("_pressure_plate")
+        || BETTER_SNOW_NON_PLANT_SUFFIXES
+            .iter()
+            .any(|suffix| crate::vanilla_plus_nature::ends_with_token(&id, suffix))
+    {
+        return true;
+    }
+    crate::vanilla_plus_nature::is_small_plant_path(&id)
 }
 
 /// Resolves whether a thin snow layer should be emitted at the base of a
@@ -1487,5 +1470,37 @@ mod tests {
             }
         }
         assert_eq!(rim_count, 4, "expected four perimeter rim quads");
+    }
+
+    #[test]
+    fn better_snow_supports_vanilla_and_modded_flowers_while_vetoing_cubes() {
+        for partial in [
+            "minecraft:short_grass",
+            "minecraft:dandelion",
+            "minecraft:red_tulip",
+            "minecraft:azure_bluet",
+            "minecraft:torchflower",
+            "minecraft:redstone_torch",
+            "minecraft:oak_fence",
+            "mymod:custom_flower",
+            "mymod:frost_fern",
+            "mymod:crystal_fence",
+        ] {
+            assert!(
+                is_better_snow_partial_block(partial),
+                "{partial} should qualify as a Better Snow partial block"
+            );
+        }
+        for solid in [
+            "minecraft:stone",
+            "mymod:flower_stone",
+            "mymod:grass_block",
+            "mymod:cauliflower",
+        ] {
+            assert!(
+                !is_better_snow_partial_block(solid),
+                "{solid} must not qualify as a Better Snow partial block"
+            );
+        }
     }
 }

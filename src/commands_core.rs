@@ -8525,12 +8525,9 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
             n += 1;
             // `TeleportCommand.performTeleport` runs the look-at after
             // `teleportTo`, and `ServerPlayer.lookAt` is the only sender of
-            // `player_look_at` (0x3f): the subject's own client, aimed from its
-            // feet anchor. `CommandSourceStack.getAnchor()` is FEET for every
-            // source this dispatch can build — `/execute anchored eyes` sets it
-            // on `ExecuteSource`, which never reaches `CmdCtx` (TODO(A9)) — so
-            // an EYES source anchor is a known gap, not a silent approximation
-            // of a reachable value.
+            // `player_look_at` (0x3f): uses `cmd_anchor()`, which carries
+            // `/execute anchored eyes|feet` via `EXEC_ANCHOR` and defaults to
+            // `TP_ANCHOR_FEET` outside `/execute`.
             if let (Some(point), TpMover::Player(client)) = (aim, mover) {
                 let target_entity = match &rot {
                     TpRot::FacingEntity(target, anchor) => Some((target.id(), *anchor)),
@@ -8538,7 +8535,7 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
                 };
                 let _ = send_play_player_look_at(
                     &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                    TP_ANCHOR_FEET,
+                    cmd_anchor(),
                     (point[0], point[1], point[2]),
                     target_entity,
                 );

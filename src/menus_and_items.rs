@@ -12396,8 +12396,8 @@ impl Default for VaultConfig {
         Self {
             loot_table: ResourceLocation::new("minecraft", "chests/trial_chambers/reward")
                 .expect("valid built-in resource"),
-            activation_range: 4.0,
-            deactivation_range: 4.5,
+            activation_range: structure_template::VAULT_DEFAULT_ACTIVATION_RANGE,
+            deactivation_range: structure_template::VAULT_DEFAULT_DEACTIVATION_RANGE,
             key_item: BlockEntityItem::new("minecraft:trial_key", 1),
             override_loot_table_to_display: None,
         }

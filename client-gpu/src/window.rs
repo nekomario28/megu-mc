@@ -3096,6 +3096,9 @@ pub struct GpuApp {
     /// glint): `Instant`, never `SystemTime`, so every overlay stays
     /// deterministic under replay and headless tests.
     ui_anim_epoch: Instant,
+    /// Opt-in distant-LOD column summary manager (`None` when `LodMode::Off`
+    /// so the Pure Vanilla default allocates nothing and performs zero LOD work).
+    lod_manager: Option<megu_client::lod::LodManager>,
     /// Per-frame live-particle staging scratch (tactile + ambience + VFX1
     /// billboards) — cleared and refilled only while particles exist.
     particle_scratch: Vec<VanillaParticleQuad>,
@@ -4393,6 +4396,7 @@ impl GpuApp {
             swapchain_acquire_wait: Duration::ZERO,
             last_frame_work: Duration::ZERO,
             fatal: None,
+            lod_manager: None,
         };
         for message in startup_status {
             app.status_line(message);
@@ -8023,9 +8027,23 @@ impl GpuApp {
         // classifier is the one place that knows which community mod provides
         // it, so this read can never drift from what the Mods screen shows.
         self.arm_builtin_qol_gates(settings);
-        // The renderer's frustum and section culler read `camera.far`;
-        // updating RenderConfig alone does not alter the active GPU path.
+        // The renderer's frustum and section culler read `camera.far`, and the
+        // `LodManager` owns the coarse/fine distant-column budget when opted in
+        // (`LodMode::Off` stays `None` — zero allocation, zero CPU cost).
         self.camera.far = effective_camera_far(video.view_distance, video.lod);
+        match resolve_lod_config(video.view_distance, video.lod) {
+            None => self.lod_manager = None,
+            Some(cfg) => {
+                if self
+                    .lod_manager
+                    .as_ref()
+                    .map(megu_client::lod::LodManager::config)
+                    != Some(cfg)
+                {
+                    self.lod_manager = Some(megu_client::lod::LodManager::new(cfg));
+                }
+            }
+        }
         if let Some(active) = &self.active {
             let should_fullscreen = settings.fullscreen;
             if active.window.fullscreen().is_some() != should_fullscreen {
@@ -16894,17 +16912,38 @@ fn mouse_pitch_delta(delta_y: f64, invert_y: bool) -> f64 {
     }
 }
 
-/// Camera far plane for the video settings: `LodMode` only extends the
-/// far plane (and haze falloff) — it does not draw LOD geometry.
-/// TODO(W12-LOD): real LOD cells should come from `client-port/src/lod.rs`
-/// `summarize_column` via `client-app`'s `LodManager`; until then this is
-/// a far-plane/haze control only.
-fn effective_camera_far(view_distance: u8, lod: LodMode) -> f32 {
-    let chunks = match lod {
-        LodMode::Off => i32::from(view_distance),
-        LodMode::Medium => i32::from(view_distance).max(64),
-        LodMode::Far => i32::from(view_distance).max(128),
+/// Distant-LOD memory budgets for `LodMode::Medium` and `LodMode::Far`.
+const LOD_MEDIUM_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const LOD_FAR_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Resolve the distant-LOD manager configuration for `(view_distance, lod)`.
+/// Returns `None` for `LodMode::Off` (Pure Vanilla default: zero LOD state,
+/// zero allocation, zero CPU work) and a bounded [`megu_client::lod::LodConfig`]
+/// for `Medium` / `Far` satisfying `full_detail_radius <= fine_lod_radius <= coarse_lod_radius`.
+pub fn resolve_lod_config(
+    view_distance: u8,
+    lod: LodMode,
+) -> Option<megu_client::lod::LodConfig> {
+    let full = i32::from(view_distance);
+    let (coarse, max_memory_bytes) = match lod {
+        LodMode::Off => return None,
+        LodMode::Medium => (full.max(64), LOD_MEDIUM_BUDGET_BYTES),
+        LodMode::Far => (full.max(128), LOD_FAR_BUDGET_BYTES),
     };
+    Some(megu_client::lod::LodConfig {
+        full_detail_radius: full,
+        fine_lod_radius: (full + coarse) / 2,
+        coarse_lod_radius: coarse,
+        max_memory_bytes,
+        transition_hysteresis_chunks: 1,
+    })
+}
+
+/// Camera far plane for the video settings, derived from [`resolve_lod_config`]
+/// so the frustum horizon and `LodManager` coarse radius share one source of truth.
+fn effective_camera_far(view_distance: u8, lod: LodMode) -> f32 {
+    let chunks = resolve_lod_config(view_distance, lod)
+        .map_or_else(|| i32::from(view_distance), |cfg| cfg.coarse_lod_radius);
     chunks as f32 * 16.0
 }
 
@@ -23686,6 +23725,26 @@ mod tests {
         assert_eq!(effective_camera_far(8, LodMode::Off), 128.0);
         assert_eq!(effective_camera_far(8, LodMode::Medium), 1024.0);
         assert_eq!(effective_camera_far(8, LodMode::Far), 2048.0);
+        assert_eq!(resolve_lod_config(8, LodMode::Off), None);
+        let med = resolve_lod_config(8, LodMode::Medium).expect("Medium LOD config");
+        assert_eq!(med.full_detail_radius, 8);
+        assert_eq!(med.fine_lod_radius, 36);
+        assert_eq!(med.coarse_lod_radius, 64);
+        assert_eq!(med.max_memory_bytes, LOD_MEDIUM_BUDGET_BYTES);
+        assert!(
+            med.full_detail_radius <= med.fine_lod_radius
+                && med.fine_lod_radius <= med.coarse_lod_radius
+        );
+        let far = resolve_lod_config(8, LodMode::Far).expect("Far LOD config");
+        assert_eq!(far.full_detail_radius, 8);
+        assert_eq!(far.fine_lod_radius, 68);
+        assert_eq!(far.coarse_lod_radius, 128);
+        assert_eq!(far.max_memory_bytes, LOD_FAR_BUDGET_BYTES);
+        let wide_med = resolve_lod_config(32, LodMode::Medium).expect("Wide Medium LOD");
+        assert!(
+            wide_med.full_detail_radius <= wide_med.fine_lod_radius
+                && wide_med.fine_lod_radius <= wide_med.coarse_lod_radius
+        );
         let chat = vec!["old line".to_owned()];
         assert_eq!(retained_chat_on_reconnect(true, &chat), chat);
         assert!(retained_chat_on_reconnect(false, &chat).is_empty());

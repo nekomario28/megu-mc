@@ -2305,7 +2305,7 @@ impl NatureModRegistry {
 
 /// `true` when `path` ends with `_<token>` — an underscore-delimited suffix,
 /// so `"glowfern"` never matches `fern` and `"catalog"` never matches `log`.
-fn ends_with_token(path: &str, token: &str) -> bool {
+pub(crate) fn ends_with_token(path: &str, token: &str) -> bool {
     path.len() > token.len()
         && path.ends_with(token)
         && path.as_bytes()[path.len() - token.len() - 1] == b'_'
@@ -2359,7 +2359,28 @@ const PLANT_BLOCK_TAGS: &[&str] = &[
 const PLANT_SUFFIX_TOKENS: &[&str] = &[
     "grass", "fern", "flower", "flowers", "blossom", "sapling", "seedling", "sprout", "shoot",
     "stalk", "crop", "crops", "cane", "reed", "tulip", "rose", "daisy", "lily", "orchid", "poppy",
-    "mushroom", "fungus",
+    "bluet", "mushroom", "fungus",
+];
+
+/// Vanilla non-suffixed small ground plants and flowers whose registry ids do
+/// not carry an underscore-delimited [`PLANT_SUFFIX_TOKENS`] ending (e.g.
+/// `dandelion`, `allium`, `cornflower`, `sunflower`, `dead_bush`). Shared by
+/// nature and visual classifiers so flower tables are never duplicated.
+const VANILLA_NON_SUFFIX_GROUND_PLANTS: &[&str] = &[
+    "dead_bush",
+    "dandelion",
+    "poppy",
+    "wither_rose",
+    "allium",
+    "cornflower",
+    "lily_of_the_valley",
+    "sunflower",
+    "lilac",
+    "rose_bush",
+    "peony",
+    "torchflower",
+    "pitcher_plant",
+    "pink_petals",
 ];
 
 /// Name endings that mark a block as a solid cube and veto every positive
@@ -2462,7 +2483,20 @@ const SOLID_NAME_HINTS: &[&str] = &[
 /// `true` when the bare path names an obviously solid block. Deliberately
 /// conservative: the cost of a false veto is a plant that does not sway,
 /// never a cube that does.
-fn is_solid_block_name(path: &str) -> bool {
+/// `true` when the normalized block path names a small ground plant or flower
+/// (via [`PLANT_SUFFIX_TOKENS`] or [`VANILLA_NON_SUFFIX_GROUND_PLANTS`]),
+/// fail-closed against [`is_solid_block_name`].
+pub(crate) fn is_small_plant_path(path: &str) -> bool {
+    if path.is_empty() || is_solid_block_name(path) {
+        return false;
+    }
+    VANILLA_NON_SUFFIX_GROUND_PLANTS.contains(&path)
+        || PLANT_SUFFIX_TOKENS
+            .iter()
+            .any(|token| ends_with_token(path, token))
+}
+
+pub(crate) fn is_solid_block_name(path: &str) -> bool {
     SOLID_NAME_HINTS
         .iter()
         .any(|h| path == *h || ends_with_token(path, h))
@@ -5082,5 +5116,28 @@ mod megu_natural_nature_tests {
                 "{name} must use the shared sway frequency {WIND_SWAY_FREQUENCY}",
             );
         }
+    }
+
+    #[test]
+    fn modded_leaves_and_flowers_classify_with_solid_veto() {
+        let reg = NatureModRegistry::new();
+        assert!(classify_leaf_block("mymod:custom_leaves", &[], &reg).is_some());
+        assert_eq!(
+            classify_wind_sway_block("mymod:custom_leaves", &[], &reg),
+            Some(WindSwayCategory::Leaves)
+        );
+        assert_eq!(
+            classify_wind_sway_block("mymod:custom_flower", &[], &reg),
+            Some(WindSwayCategory::ShortGrass)
+        );
+        assert_eq!(classify_leaf_block("mymod:leaves_block", &[], &reg), None);
+        assert_eq!(
+            classify_wind_sway_block("mymod:flower_stone", &[], &reg),
+            None
+        );
+        assert!(is_small_plant_path("custom_flower"));
+        assert!(is_small_plant_path("dandelion"));
+        assert!(!is_small_plant_path("cauliflower"));
+        assert!(!is_small_plant_path("flower_stone"));
     }
 }

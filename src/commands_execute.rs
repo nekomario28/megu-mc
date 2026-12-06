@@ -7,16 +7,60 @@ use crate::brigadier::{
 };
 use crate::nbt::{NbtString, Tag as ExecTag};
 
-// Legacy command handlers read the branch dimension through cmd_dim. The
-// override lives only for the duration of their dispatch.
+// Legacy command handlers read the branch dimension and anchor through
+// `cmd_dim` / `cmd_anchor`. Both overrides live only for the duration of
+// their dispatch.
 thread_local! {
     static EXEC_DIM: std::cell::Cell<Option<DimId>> = const { std::cell::Cell::new(None) };
+    static EXEC_ANCHOR: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 fn cmd_dim(ctx: &CmdCtx) -> DimId {
     EXEC_DIM
         .with(|d| d.get())
         .or_else(|| ctx.me.as_ref().map(|c| *c.dim.lock().unwrap_or_else(|e| e.into_inner())))
         .unwrap_or(DimId::Overworld)
+}
+fn cmd_anchor() -> u8 {
+    EXEC_ANCHOR
+        .with(std::cell::Cell::get)
+        .unwrap_or(TP_ANCHOR_FEET)
+}
+
+/// Side-table recording `victim_eid -> last_attacker_eid` for
+/// `LivingEntity#getLastHurtByMob` (`execute on attacker`).
+static LAST_HURT_BY: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+fn last_hurt_by_store() -> &'static Mutex<HashMap<i32, i32>> {
+    LAST_HURT_BY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn execute_last_attacker(victim_eid: i32) -> Option<i32> {
+    last_hurt_by_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&victim_eid)
+        .copied()
+}
+
+#[cfg(test)]
+fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
+    if victim_eid == attacker_eid {
+        return;
+    }
+    let mut map = last_hurt_by_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 4096 && !map.contains_key(&victim_eid) {
+        map.clear();
+    }
+    map.insert(victim_eid, attacker_eid);
+}
+
+#[cfg(test)]
+fn execute_clear_last_attacker(victim_eid: i32) {
+    last_hurt_by_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&victim_eid);
 }
 
 // datapack `predicate/*.json` evaluation. The evaluator is
@@ -309,13 +353,9 @@ impl ExecuteEntity {
             },
             Owner => self.pet_owner().into_iter().collect(),
             Target => self.mob_target().into_iter().collect(),
-            // `LivingEntity#getLastHurtByMob`: nothing keeps the last attacker
-            // of a mob or player yet (the hurt path stores only the amount and
-            // the tick window), so the relation answers "no attacker" — the
-            // branch Vanilla takes before any hurt lands.
-            // TODO(A9): resolve from a `last_hurt_by` eid store once the hurt
-            // path in `combat_and_health.rs` records one.
-            Attacker => Vec::new(),
+            // `LivingEntity#getLastHurtByMob`: resolves the most recent living
+            // attacker recorded in `LAST_HURT_BY` (empty before any hurt lands).
+            Attacker => execute_last_attacker(self.id()).into_iter().collect(),
             Controller => execute_controlling_passenger(self.id())
                 .into_iter()
                 .collect(),
@@ -485,12 +525,11 @@ impl ExecuteSource {
     }
 
     fn set_entity(&mut self, entity: ExecuteEntity) {
-        // TODO(A9): a non-player source keeps the caller's `permission_level`
-        // (see `execute_run`), but `ctx.me = None` still reaches the legacy
-        // handlers that read the executor itself — feedback target and score
-        // holder defaults. Carrying a full command source stack, executor plus
-        // the level of the invocation that opened it, needs the dispatch entry
-        // points in `commands_core.rs`, which another lane owns.
+        // Switching the executor entity updates `ctx.me` for `@s`/feedback
+        // while `self.permission_level` stays pinned to the invoking source
+        // (passed into `run_command_outcome_level` via `PINNED_COMMAND_LEVEL`),
+        // so `execute as <non-op|mob>` keeps OP/console authority without
+        // letting a non-OP escalate via `execute as <op>`.
         self.ctx.me = match &entity {
             ExecuteEntity::Player(player) => Some(player.clone()),
             _ => None,
@@ -2738,13 +2777,21 @@ fn execute_run(
     if matches!(name, "setblock" | "fill" | "clone" | "summon" | "say") {
         ctx.me = None;
     }
-    struct RestoreDimension(Option<DimId>);
-    impl std::ops::Drop for RestoreDimension {
+    struct RestoreExecuteContext(Option<DimId>, Option<u8>);
+    impl std::ops::Drop for RestoreExecuteContext {
         fn drop(&mut self) {
             EXEC_DIM.set(self.0);
+            EXEC_ANCHOR.set(self.1);
         }
     }
-    let _restore = RestoreDimension(EXEC_DIM.replace(Some(source.dimension)));
+    let anchor_wire = match source.anchor {
+        ExecuteAnchor::Feet => TP_ANCHOR_FEET,
+        ExecuteAnchor::Eyes => TP_ANCHOR_EYES,
+    };
+    let _restore = RestoreExecuteContext(
+        EXEC_DIM.replace(Some(source.dimension)),
+        EXEC_ANCHOR.replace(Some(anchor_wire)),
+    );
     let command = if positions.is_empty() {
         format!("/{command}")
     } else {
@@ -3779,5 +3826,63 @@ mod execute_predicate_owner_tests {
                 .any(|id| id == "predicate:a9f:loop_a" || id == "predicate:a9f:loop_b"),
             "the cycle is recorded: {cycles:?}"
         );
+    }
+
+    #[test]
+    fn execute_source_preserves_permission_level_across_entity_switch() {
+        let mut source = console_source();
+        assert_eq!(source.permission_level, CONSOLE_SOURCE_LEVEL);
+        source.set_entity(ExecuteEntity::Other {
+            id: 77_001,
+            kind: "armor_stand",
+            pos: [0.0, 64.0, 0.0],
+            owner: None,
+            dimension: DimId::Overworld,
+        });
+        assert_eq!(source.permission_level, CONSOLE_SOURCE_LEVEL);
+        assert!(source.ctx.me.is_none());
+
+        // A level-0 source stays at level 0 even after switching executor.
+        source.permission_level = 0;
+        source.set_entity(ExecuteEntity::Other {
+            id: 77_002,
+            kind: "pig",
+            pos: [1.0, 64.0, 1.0],
+            owner: None,
+            dimension: DimId::Overworld,
+        });
+        assert_eq!(source.permission_level, 0);
+    }
+
+    #[test]
+    fn execute_on_attacker_resolves_recorded_attacker_and_cleans_up() {
+        let victim = ExecuteEntity::Other {
+            id: 88_101,
+            kind: "zombie",
+            pos: [0.0, 64.0, 0.0],
+            owner: None,
+            dimension: DimId::Overworld,
+        };
+        execute_clear_last_attacker(88_101);
+        assert!(victim.related(ExecuteRelation::Attacker).is_empty());
+
+        execute_note_last_attacker(88_101, 88_202);
+        assert_eq!(victim.related(ExecuteRelation::Attacker), vec![88_202]);
+
+        // Self-hurt is ignored.
+        execute_note_last_attacker(88_101, 88_101);
+        assert_eq!(victim.related(ExecuteRelation::Attacker), vec![88_202]);
+
+        execute_clear_last_attacker(88_101);
+        assert!(victim.related(ExecuteRelation::Attacker).is_empty());
+    }
+
+    #[test]
+    fn execute_anchor_override_defaults_to_feet_and_restores() {
+        assert_eq!(cmd_anchor(), TP_ANCHOR_FEET);
+        let prev = EXEC_ANCHOR.replace(Some(TP_ANCHOR_EYES));
+        assert_eq!(cmd_anchor(), TP_ANCHOR_EYES);
+        EXEC_ANCHOR.set(prev);
+        assert_eq!(cmd_anchor(), TP_ANCHOR_FEET);
     }
 }

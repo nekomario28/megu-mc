@@ -522,6 +522,22 @@ impl ShulkerPeekSummary {
 /// the nine aliases (`steak`, `beef`, `raw_beef`, ...) stay as name aliases
 /// because vanilla registers `cooked_beef` and the legacy spellings collide
 /// only after the `raw_`/`cooked_` prefix is stripped.
+/// Component-first food preview: prefers an item's `minecraft:food` component
+/// `(nutrition, saturation)` when present (supporting modded foods and custom
+/// component overrides without hardcoded lists), and falls back to
+/// [`food_preview_stats`] for vanilla items without an explicit component.
+pub fn food_preview_stats_with_component(
+    item_name: &str,
+    component_food: Option<(u8, f32)>,
+) -> Option<(u8, f32)> {
+    if let Some((nutrition, saturation)) = component_food {
+        if saturation.is_finite() && (nutrition > 0 || saturation > 0.0) {
+            return Some((nutrition, saturation.max(0.0)));
+        }
+    }
+    food_preview_stats(item_name)
+}
+
 pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
     let name = item_name
         .trim()
@@ -553,6 +569,7 @@ pub fn food_preview_stats(item_name: &str) -> Option<(u8, f32)> {
         "honey_bottle" => (6, 1.2),
         "melon_slice" => (2, 1.2),
         "mushroom_stew" => (6, 7.2),
+        "ominous_bottle" => (1, 0.2),
         "poisonous_potato" => (2, 1.2),
         "potato" => (1, 0.6),
         "pufferfish" => (1, 0.2),
@@ -1737,6 +1754,68 @@ mod tests {
         assert_eq!(food_preview_stats("minecraft:stone"), None);
         assert_eq!(food_preview_stats(""), None);
         assert_eq!(food_preview_stats("diamond_pickaxe"), None);
+    }
+
+    #[test]
+    fn food_preview_covers_remaining_vanilla_1211_foods() {
+        let cases = [
+            ("dried_kelp", (1, 0.6)),
+            ("cooked_mutton", (6, 9.6)),
+            ("cooked_rabbit", (5, 6.0)),
+            ("cooked_chicken", (6, 7.2)),
+            ("cooked_cod", (5, 6.0)),
+            ("cooked_salmon", (6, 9.6)),
+            ("honey_bottle", (6, 1.2)),
+            ("glow_berries", (2, 0.4)),
+            ("chorus_fruit", (4, 2.4)),
+            ("tropical_fish", (1, 0.2)),
+            ("pufferfish", (1, 0.2)),
+            ("beetroot", (1, 1.2)),
+            ("beetroot_soup", (6, 7.2)),
+            ("mushroom_stew", (6, 7.2)),
+            ("spider_eye", (2, 3.2)),
+            ("rotten_flesh", (4, 0.8)),
+            ("poisonous_potato", (2, 1.2)),
+            ("ominous_bottle", (1, 0.2)),
+            ("enchanted_golden_apple", (4, 9.6)),
+            ("cookie", (2, 0.4)),
+            ("carrot", (3, 3.6)),
+            ("potato", (1, 0.6)),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                food_preview_stats(&format!("minecraft:{name}")),
+                Some(expected),
+                "vanilla 1.21.1 food mismatch for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn food_preview_component_first_supports_modded_and_custom_foods() {
+        // Modded item absent from vanilla table uses its minecraft:food component.
+        assert_eq!(
+            food_preview_stats_with_component("farmersdelight:bacon_sandwich", Some((10, 12.0))),
+            Some((10, 12.0))
+        );
+        // Custom component on a vanilla item overrides the default table.
+        assert_eq!(
+            food_preview_stats_with_component("minecraft:apple", Some((8, 16.0))),
+            Some((8, 16.0))
+        );
+        // Absent or invalid component falls back to vanilla lookup (or None for non-foods).
+        assert_eq!(
+            food_preview_stats_with_component("minecraft:apple", None),
+            Some((4, 2.4))
+        );
+        assert_eq!(
+            food_preview_stats_with_component("minecraft:apple", Some((4, f32::NAN))),
+            Some((4, 2.4))
+        );
+        assert_eq!(
+            food_preview_stats_with_component("modid:inedible_rock", Some((0, 0.0))),
+            None
+        );
     }
 
     // -- keybind conflicts ------------------------------------------------

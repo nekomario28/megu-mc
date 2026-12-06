@@ -979,6 +979,10 @@ const MODDED_FAMILIES: &[ModdedFamily] = &[
 /// keeps its `&'static str` contract without leaking per call. A poisoned
 /// lock is recovered, not propagated: the interner still serves correct
 /// names afterwards, it just may re-leak one entry.
+/// Hard ceiling on distinct modded entity names interned for the process
+/// lifetime so untrusted or fuzzed registry streams cannot leak unbounded memory.
+const MAX_INTERNED_ENTITY_NAMES: usize = 4096;
+
 fn intern_entity_name(name: &str) -> &'static str {
     use std::sync::{Mutex, OnceLock};
     static NAMES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
@@ -988,6 +992,9 @@ fn intern_entity_name(name: &str) -> &'static str {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&interned) = guard.iter().find(|&&entry| entry == name) {
         return interned;
+    }
+    if guard.len() >= MAX_INTERNED_ENTITY_NAMES {
+        return "modded:entity";
     }
     let interned: &'static str = Box::leak(name.to_owned().into_boxed_str());
     guard.push(interned);
@@ -1032,10 +1039,15 @@ pub fn classify_entity_rig_named(
     width_hint: Option<f32>,
     height_hint: Option<f32>,
 ) -> EntityRigSpec {
-    let path = name.rsplit(':').next().unwrap_or(name);
+    let path = name
+        .trim()
+        .rsplit(':')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
     if let Some(spec) = ENTITY_IDS
         .iter()
-        .position(|registered| registered.rsplit(':').next() == Some(path))
+        .position(|registered| registered.rsplit(':').next() == Some(path.as_str()))
         .and_then(|index| classify_entity_rig(index as u16))
     {
         return spec;
@@ -7854,5 +7866,20 @@ mod experience_orb_renderer_tests {
                 - 85.0_f32.to_radians()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn classify_entity_rig_named_handles_modded_and_mixed_case_ids() {
+        let golem = classify_entity_rig_named("MyMod:Crystal_Golem", None, None);
+        assert_eq!(golem.entity_type_id, MODDED_ENTITY_TYPE_ID);
+        assert_eq!(golem.archetype, EntityRigArchetype::Biped);
+
+        let airship = classify_entity_rig_named("valkyrien:Sky_Airship", Some(2.0), Some(1.5));
+        assert_eq!(airship.archetype, EntityRigArchetype::VehicleOrHanging);
+        assert_eq!((airship.width, airship.height), (2.0, 1.5));
+
+        let vanilla = classify_entity_rig_named("Minecraft:Zombie", None, None);
+        assert_eq!(vanilla.name, "minecraft:zombie");
+        assert_eq!(vanilla.archetype, EntityRigArchetype::Biped);
     }
 }

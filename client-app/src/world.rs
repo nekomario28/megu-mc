@@ -4741,6 +4741,86 @@ impl WorldState {
     /// [`Self::respawn_with_data_kept`]; this compatibility entry keeps the
     /// pre-`data_kept` callers on the keep-all path the server already sends
     /// for dimension moves.
+    /// Resolve a Protocol 767 `minecraft:attribute` registry id by canonical
+    /// (`"minecraft:player.block_interaction_range"`) or bare
+    /// (`"player.block_interaction_range"`) name.
+    pub fn vanilla_attribute_id(attr_id: &str) -> Option<i32> {
+        let name = attr_id.strip_prefix("minecraft:").unwrap_or(attr_id);
+        match name {
+            "generic.armor" => Some(0),
+            "generic.armor_toughness" => Some(1),
+            "generic.attack_damage" => Some(2),
+            "generic.attack_knockback" => Some(3),
+            "generic.attack_speed" => Some(4),
+            "player.block_break_speed" => Some(5),
+            "player.block_interaction_range" => Some(6),
+            "generic.burning_time" => Some(7),
+            "generic.explosion_knockback_resistance" => Some(8),
+            "player.entity_interaction_range" => Some(9),
+            "generic.fall_damage_multiplier" => Some(10),
+            "generic.flying_speed" => Some(11),
+            "generic.follow_range" => Some(12),
+            "generic.gravity" => Some(13),
+            "generic.jump_strength" => Some(14),
+            "generic.knockback_resistance" => Some(15),
+            "generic.luck" => Some(16),
+            "generic.max_absorption" => Some(17),
+            "generic.max_health" => Some(18),
+            "player.mining_efficiency" => Some(19),
+            "generic.movement_efficiency" => Some(20),
+            "generic.movement_speed" => Some(21),
+            "generic.oxygen_bonus" => Some(22),
+            "generic.safe_fall_distance" => Some(23),
+            "generic.scale" => Some(24),
+            "player.sneaking_speed" => Some(25),
+            "zombie.spawn_reinforcements" => Some(26),
+            "generic.step_height" => Some(27),
+            "player.submerged_mining_speed" => Some(28),
+            "player.sweeping_damage_ratio" => Some(29),
+            "generic.water_movement_efficiency" => Some(30),
+            _ => None,
+        }
+    }
+
+    /// Evaluate a synced `WireAttribute` using vanilla 1.21.1's
+    /// `AttributeInstance.calculateValue` formula:
+    /// `(base + sum(op0)) * (1.0 + sum(op1)) * prod(1.0 + op2)`.
+    pub fn evaluate_wire_attribute(attr: &WireAttribute) -> f64 {
+        let mut add = 0.0_f64;
+        let mut mult_base = 0.0_f64;
+        let mut mult_total = 1.0_f64;
+        for modifier in &attr.modifiers {
+            if !modifier.amount.is_finite() {
+                continue;
+            }
+            match modifier.operation {
+                0 => add += modifier.amount,
+                1 => mult_base += modifier.amount,
+                2 => mult_total *= 1.0 + modifier.amount,
+                _ => {}
+            }
+        }
+        let value = (attr.base + add) * (1.0 + mult_base) * mult_total;
+        if value.is_finite() { value } else { attr.base }
+    }
+
+    /// Effective value of `attr_id` for entity `eid` from server-synced
+    /// `UpdateAttributes` snapshots.
+    pub fn entity_attribute(&self, eid: i32, attr_id: &str) -> Option<f64> {
+        let id = Self::vanilla_attribute_id(attr_id)?;
+        self.entity_attributes
+            .get(&eid)?
+            .iter()
+            .find(|attr| attr.attribute == id)
+            .map(Self::evaluate_wire_attribute)
+    }
+
+    /// Effective value of `attr_id` for the local player entity.
+    pub fn local_player_attribute(&self, attr_id: &str) -> Option<f64> {
+        let eid = self.local_player_entity_id?;
+        self.entity_attribute(eid, attr_id)
+    }
+
     pub fn respawn(&mut self, dimension: DimensionMeta) {
         self.respawn_with_data_kept(dimension, RESPAWN_KEEP_ALL);
     }
@@ -9127,6 +9207,51 @@ mod tests {
             world.mesh_cache.section(coord).is_none(),
             "and so do its resident section meshes"
         );
+    }
+
+    #[test]
+    fn w18_local_player_attribute_evaluates_base_and_all_three_modifier_ops() {
+        use crate::protocol::{WireAttribute, WireAttributeModifier};
+
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        world.local_player_entity_id = Some(7);
+        world.entity_attributes.insert(
+            7,
+            vec![WireAttribute {
+                attribute: WorldState::vanilla_attribute_id("player.block_interaction_range")
+                    .unwrap(),
+                base: 4.5,
+                modifiers: vec![
+                    WireAttributeModifier {
+                        id: "minecraft:creative_mode_block_range".into(),
+                        amount: 0.5,
+                        operation: 0,
+                    },
+                    WireAttributeModifier {
+                        id: "test:mult_base".into(),
+                        amount: 0.2,
+                        operation: 1,
+                    },
+                    WireAttributeModifier {
+                        id: "test:mult_total".into(),
+                        amount: 0.5,
+                        operation: 2,
+                    },
+                ],
+            }],
+        );
+        // (4.5 + 0.5) * (1.0 + 0.2) * (1.0 + 0.5) = 5.0 * 1.2 * 1.5 = 9.0
+        let val_ns = world
+            .local_player_attribute("minecraft:player.block_interaction_range")
+            .expect("namespaced lookup");
+        let val_bare = world
+            .local_player_attribute("player.block_interaction_range")
+            .expect("bare lookup");
+        assert!((val_ns - 9.0).abs() < 1e-9, "got {val_ns}");
+        assert!((val_bare - 9.0).abs() < 1e-9, "got {val_bare}");
+        assert!(world
+            .local_player_attribute("minecraft:player.entity_interaction_range")
+            .is_none());
     }
 
     /// `data_kept` gates the local player's attribute modifiers and tracked

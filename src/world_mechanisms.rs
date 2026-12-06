@@ -5051,8 +5051,8 @@ const TRIAL_SPAWNER_SPAWN_RANGE: f64 = 4.0;
 const TRIAL_SPAWNER_TRACK_DISTANCE: f64 = 47.0;
 /// `VaultConfig`'s default ranges: the vault activates for a player inside
 /// `activationRange` and deactivates once they pass `deactivationRange`.
-const VAULT_ACTIVATION_RANGE: f64 = 4.0;
-const VAULT_DEACTIVATION_RANGE: f64 = 4.5;
+const VAULT_ACTIVATION_RANGE: f64 = structure_template::VAULT_DEFAULT_ACTIVATION_RANGE;
+const VAULT_DEACTIVATION_RANGE: f64 = structure_template::VAULT_DEFAULT_DEACTIVATION_RANGE;
 
 /// One live trial spawner: the wave machine plus the entity its
 /// `normal_config.spawn_potentials` names. `spawn_potential` is `None` until a

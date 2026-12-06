@@ -1295,8 +1295,8 @@ fn trial_spawner_block_entity(tag: &Tag) -> Tag {
 /// `BuiltInLootTables.TRIAL_CHAMBERS_REWARD` (`ern.S`) for the table and the two ranges
 /// the vault opens and closes at.
 const VAULT_DEFAULT_LOOT_TABLE: &str = "minecraft:chests/trial_chambers/reward";
-const VAULT_DEFAULT_ACTIVATION_RANGE: f64 = 4.0;
-const VAULT_DEFAULT_DEACTIVATION_RANGE: f64 = 4.5;
+pub(crate) const VAULT_DEFAULT_ACTIVATION_RANGE: f64 = 4.0;
+pub(crate) const VAULT_DEFAULT_DEACTIVATION_RANGE: f64 = 4.5;
 
 /// `VaultBlockEntity` (`dsk`)'s load+save round trip: `dsk.b(ub,jo$a)` writes `config`
 /// (`dsm.c`), `shared_data` (`dso.b`) and `server_data` (`dsn.b`), and both data codecs
