@@ -373,7 +373,8 @@ fn japanese_aesthetics_curves_are_mirrored_in_wgsl_without_new_bindings() {
         "if (shadow.sun_direction.y < 0.0)",
         "let lunar_path = pow72(max(dot(reflected, moon_axis), 0.0))",
         "* rise * shadow.moon_color.w",
-        "return vec4<f32>(color + suigetsu, 0.88)",
+        "let low_color = mix(color + suigetsu, fog_color, fog_factor)",
+        "return vec4<f32>(low_color, 0.88 * (1.0 - 0.35 * fog_factor))",
     ] {
         assert!(water.contains(curve), "missing water curve {curve}");
     }

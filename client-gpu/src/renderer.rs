@@ -2345,13 +2345,30 @@ pub struct WaterVertex {
 unsafe impl bytemuck::Pod for WaterVertex {}
 unsafe impl bytemuck::Zeroable for WaterVertex {}
 
+/// Vanilla `LiquidBlockRenderer.a`'s `0.001F` fluid face inset: every fluid
+/// face is pulled back along its outward normal so it never shares a plane
+/// with an adjacent solid block face (matching `terrain_vs`/`terrain_translucent_vs`).
+const WATER_FACE_INSET: f32 = 0.001;
+
 fn decode_water_vertex(vertex: &PackedVertex, origin_blocks: [f32; 3]) -> WaterVertex {
     let local = decode_packed_local(vertex.position);
+    // Match `face_normal(direction)` in `COMPOSITE_TERRAIN_WGSL`:
+    // 0 = -Y, 1 = +Y, 2 = -Z, 3 = +Z, 4 = -X, 5 = +X.
+    let normal = match vertex.attributes & 0x7 {
+        0 => [0.0, -1.0, 0.0],
+        1 => [0.0, 1.0, 0.0],
+        2 => [0.0, 0.0, -1.0],
+        3 => [0.0, 0.0, 1.0],
+        4 => [-1.0, 0.0, 0.0],
+        _ => [1.0, 0.0, 0.0],
+    };
     // Open water reads 15, shaded water dims. This is a depth proxy
     // because the water pass does not bind the scene depth texture.
     let sky_light = ((vertex.attributes >> 9) & 0xf) as f32 / 15.0;
     WaterVertex {
-        position: std::array::from_fn(|axis| origin_blocks[axis] + local[axis]),
+        position: std::array::from_fn(|axis| {
+            origin_blocks[axis] + local[axis] - normal[axis] * WATER_FACE_INSET
+        }),
         depth_hint: 1.0 - sky_light,
         tint: vertex.tint,
     }
@@ -11324,11 +11341,16 @@ pub fn composed_shadow_wgsl(source: &str, terrain: bool) -> String {
         let sampling = grown_sampling
             .replace("shadow.light_view_proj[", "shadow.shadow_rel[")
             .replace(
+                "let hash_world = world;",
+                "let hash_world = world + shadow.camera_position.xyz;",
+            )
+            .replace(
                 "dot(world - shadow.camera_position.xyz,\n                                    shadow.camera_forward.xyz)",
                 "dot(world, shadow.camera_forward.xyz)",
             );
         for anchor in [
             "shadow.shadow_rel[",
+            "let hash_world = world + shadow.camera_position.xyz;",
             "dot(world, shadow.camera_forward.xyz)",
         ] {
             assert!(
@@ -11338,15 +11360,20 @@ pub fn composed_shadow_wgsl(source: &str, terrain: bool) -> String {
         }
         let shader = source.replacen(
             "var color = in.albedo;",
-            "var color = in.albedo * (0.38 + 0.62 * shadow_visibility(in.world, n));",
+            "var shadow_mul = 1.0;\n    if (in.sky_light > 0.0) {\n        let sky_gate = clamp(in.sky_light / 15.0, 0.0, 1.0);\n        let vis = shadow_visibility_open(in.world, n, sky_openness(in.sky_light));\n        shadow_mul = mix(1.0, 0.38 + 0.62 * vis, sky_gate);\n    }\n    var color = in.albedo * shadow_mul;",
             1,
         );
         format!("{shader}\n{sampling}")
     } else {
-        let shader = source.replace(
-            "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);",
-            "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0) * shadow_visibility(in.world, n);",
-        );
+        let shader = source
+            .replace(
+                "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0);",
+                "light += vec3<f32>(env.sun.w) * max(dot(n, normalize(env.sun.xyz)), 0.0) * shadow_visibility(in.world, n);",
+            )
+            .replace(
+                "light = in.light;",
+                "var shadow_mul = 1.0;\n        if (in.sky_light > 0.0 && (in.mat_flags & MAT_FLAG_CLOUD_BIT) == 0u) {\n            let sky_gate = clamp(in.sky_light / 15.0, 0.0, 1.0);\n            let vis = shadow_visibility_open(in.world, n, sky_openness(in.sky_light));\n            shadow_mul = mix(1.0, 0.38 + 0.62 * vis, sky_gate);\n        }\n        light = in.light * shadow_mul;",
+            );
         // Lit receivers keep absolute model-space `in.world`, so they keep
         // the absolute `light_view_proj` fetches — the `shadow_rel` tail
         // simply goes unread.
@@ -21785,6 +21812,23 @@ impl GpuRenderer {
             pass.set_bind_group(0, &present_bg, &[]);
             pass.draw(0..3, 0..1);
         }
+        // Deferred first-person viewmodel draw: under `plan.hdr`, the
+        // viewmodel is skipped during the world pass so volumetric godrays
+        // (which march world depth, not viewmodel depth) cannot bleed over
+        // the held hand/item, and drawn here onto the surface `view` in
+        // `self.target_format` after HDR tonemapping.
+        if plan.hdr && !self.title_panorama_active {
+            let aspect = width.max(1) as f32 / height.max(1) as f32;
+            self.encode_viewmodels(
+                &mut encoder,
+                view,
+                self.target_format,
+                width,
+                height,
+                aspect,
+                true,
+            );
+        }
         self.ctx.queue.submit([encoder.finish()]);
     }
 
@@ -22930,7 +22974,7 @@ impl GpuRenderer {
             tone: [
                 sky_tier(self.shadow_quality),
                 env_tone_wetness(self.visual_style, self.rain_wetness),
-                0.0,
+                if self.post_frame.hdr { 1.0 } else { 0.0 },
                 0.0,
             ],
         };
@@ -24154,7 +24198,7 @@ impl GpuRenderer {
             tone: [
                 sky_tier(self.shadow_quality),
                 env_tone_wetness(self.visual_style, self.rain_wetness),
-                0.0,
+                if self.post_frame.hdr { 1.0 } else { 0.0 },
                 0.0,
             ],
         };
@@ -24778,6 +24822,23 @@ impl GpuRenderer {
             // vec4 only in this water-specific UBO to pass the same biome
             // depth tint/filter as underwater fog, without a new binding.
             uniforms.camera_right = self.water_depth_tint;
+            // Water does not sample shadow cascades or `camera_up`; carry the
+            // frame's exact terrain fog color (linear) and range/shape so
+            // distant water blends seamlessly into the horizon without a new
+            // binding.
+            if let Some(sky) = self.frame_sky {
+                let fog_lin = srgb_rgb_to_linear(sky.fog_rgb);
+                uniforms.camera_up = [fog_lin[0], fog_lin[1], fog_lin[2], 1.0];
+                uniforms.cascade_splits = [
+                    sky.fog_range.0,
+                    sky.fog_range.1,
+                    fog_shape_bit(sky.fog_shape),
+                    0.0,
+                ];
+            } else {
+                uniforms.camera_up = [0.0; 4];
+                uniforms.cascade_splits = [0.0; 4];
+            }
             let water = self.water.as_ref().expect("ensured");
             self.ctx.queue.write_buffer(
                 &water.uniform,
@@ -25956,15 +26017,21 @@ impl GpuRenderer {
                 self.celestial_weather_pass
                     .encode(encoder, view, depth_view, &env_frame);
             }
-            self.encode_viewmodels(
-                encoder,
-                view,
-                target.format,
-                width,
-                height,
-                aspect,
-                target.record_live_maps,
-            );
+            // When the HDR/volumetric post chain is active, defer the
+            // first-person viewmodel until after volumetric shafts + HDR
+            // tonemap in `encode_window_post_chain` so world-depth godrays
+            // cannot bleed over the hand/held item.
+            if !self.post_frame.hdr {
+                self.encode_viewmodels(
+                    encoder,
+                    view,
+                    target.format,
+                    width,
+                    height,
+                    aspect,
+                    target.record_live_maps,
+                );
+            }
         }
     }
 

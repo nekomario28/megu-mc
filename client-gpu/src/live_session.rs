@@ -126,8 +126,8 @@ use megu_core::math_opt_engine::{
 use megu_core::pose_ray::PlayerPoseKind;
 
 use crate::atmosphere::{
-    voxel_clouds_to_geometry_flagged, AtmosphereParams, BiomeAtmosphereBlender, ChunkFadeTracker,
-    CLOUD_RENDER_ALPHA,
+    voxel_clouds_to_geometry_flagged, voxel_clouds_to_geometry_styled, AtmosphereParams,
+    BiomeAtmosphereBlender, ChunkFadeTracker, CloudGeometryStyle, CLOUD_RENDER_ALPHA,
 };
 use crate::subworld_render::{
     box_mesh, quat_from_axis_angle, InstancedPartBatch, InstancedPartRecord, SubWorldRenderBank,
@@ -3684,6 +3684,7 @@ pub struct LiveSession {
     /// built. Retained so the lazily-spawned section mesh pool receives
     /// the same configuration as the synchronous world mesher.
     block_model_catalog: Option<Arc<VanillaBlockModelCatalog>>,
+    preloaded_block_model_catalog: Option<Arc<VanillaBlockModelCatalog>>,
     block_model_sprite_lookup: Option<Arc<BTreeMap<String, u32>>>,
     /// World-side coords whose CPU mesh copies were released after VRAM
     /// upload. A fresh renderer (device loss / surface re-create) owns no
@@ -5010,6 +5011,7 @@ impl LiveSession {
             unpacked_sections: HashMap::new(),
             shaped_terrain_revision: 0,
             block_model_catalog: None,
+            preloaded_block_model_catalog: None,
             block_model_sprite_lookup: None,
             external_sections_rev: 0,
             external_section_delta: ExternalSectionsDelta::default(),
@@ -5440,7 +5442,10 @@ impl LiveSession {
     /// `underwater_lowpass`, so the real-time audio path applies the
     /// same submersion muffle the synchronous mixer already had.
     pub fn set_listener_submerged(&mut self, submerged: bool) {
-        self.listener_submerged = submerged;
+        if self.listener_submerged != submerged {
+            self.listener_submerged = submerged;
+            self.update_audio_listener();
+        }
     }
 
     /// Environment values currently affecting spatial DSP.
@@ -6523,6 +6528,7 @@ impl LiveSession {
     /// records released world coords so a renderer recreation can
     /// requeue them for re-meshing.
     pub fn release_uploaded_cpu_copies(&mut self, renderer: &mut GpuRenderer) {
+        let mut released_shaped = false;
         for coord in renderer.take_uploaded_section_coords() {
             self.world.release_uploaded_section_cpu_copies(coord);
             if self.world.released_mesh_meta(coord).is_some() {
@@ -6532,6 +6538,23 @@ impl LiveSession {
             }
             if let Some(external) = self.external_sections.get_mut(&coord) {
                 external.release_cpu_payload();
+            }
+            if self.baked_sections.remove(&coord).is_some()
+                | self.unpacked_sections.remove(&coord).is_some()
+            {
+                released_shaped = true;
+            }
+        }
+        if released_shaped {
+            if self.baked_sections.len() * 4 < self.baked_sections.capacity()
+                && self.baked_sections.capacity() > 64
+            {
+                self.baked_sections.shrink_to_fit();
+            }
+            if self.unpacked_sections.len() * 4 < self.unpacked_sections.capacity()
+                && self.unpacked_sections.capacity() > 64
+            {
+                self.unpacked_sections.shrink_to_fit();
             }
         }
     }
@@ -11136,6 +11159,16 @@ impl LiveSession {
         self.kinetic_jar_template_misses.clear();
     }
 
+    /// Provide a pre-parsed vanilla+pack [`VanillaBlockModelCatalog`] (shared
+    /// from the window layer's runtime asset load) so [`Self::ensure_asset_bundle`]
+    /// avoids parsing the vanilla client JAR twice and holding duplicate ASTs.
+    pub fn set_preloaded_block_model_catalog(
+        &mut self,
+        catalog: Option<Arc<VanillaBlockModelCatalog>>,
+    ) {
+        self.preloaded_block_model_catalog = catalog;
+    }
+
     fn ensure_asset_bundle(&mut self) {
         if self.asset_bundle_tried {
             return;
@@ -11163,7 +11196,19 @@ impl LiveSession {
         for dir in &cem_dirs {
             self.register_cem_models(dir);
         }
-        let block_model_catalog = block_model_catalog_from_layers(&layers);
+        let has_extra_model_layers = layers
+            .iter()
+            .skip(usize::from(self.asset_discovery.jar_path.is_some()))
+            .any(|layer| !layer.blockstates.is_empty() || !layer.models.is_empty());
+        let block_model_catalog = if !has_extra_model_layers {
+            self.preloaded_block_model_catalog
+                .take()
+                .filter(|catalog| catalog.loaded_blockstates() != 0)
+                .unwrap_or_else(|| Arc::new(block_model_catalog_from_layers(&layers)))
+        } else {
+            self.preloaded_block_model_catalog = None;
+            Arc::new(block_model_catalog_from_layers(&layers))
+        };
         match CompiledAssetBundle::build(&layers) {
             Ok(bundle) => {
                 if !bundle.skipped_errors.is_empty() {
@@ -11181,7 +11226,7 @@ impl LiveSession {
                             .map(|(index, name)| (name.clone(), index as u32))
                             .collect::<BTreeMap<_, _>>(),
                     );
-                    self.attach_block_model_catalog(Arc::new(block_model_catalog), sprite_lookup);
+                    self.attach_block_model_catalog(block_model_catalog, sprite_lookup);
                 }
                 self.atlas_meta = Some(meta);
                 self.pending_atlas_pixels = Some(pixels);
@@ -11509,9 +11554,35 @@ impl LiveSession {
                 self.cloud_deck_cache[deck] = CloudDeckCache::default();
                 continue;
             }
-            let material_flags = if hybrid { MAT_FLAG_CLOUD } else { 0 };
-            let (vertices, indices) =
-                voxel_clouds_to_geometry_flagged(&cells, &lighting, material_flags);
+            let (vertices, indices) = if hybrid {
+                let style = CloudGeometryStyle {
+                    layers: nature.effective_cloud_layers(),
+                    viewer_xz: [cam_x, cam_z],
+                    ..CloudGeometryStyle::default()
+                };
+                let batches = voxel_clouds_to_geometry_styled(&cells, &lighting, &style);
+                let total_verts: usize = batches.iter().map(|b| b.vertices.len()).sum();
+                let total_indices: usize = batches.iter().map(|b| b.indices.len()).sum();
+                let mut merged_verts = Vec::with_capacity(total_verts);
+                let mut merged_indices = Vec::with_capacity(total_indices);
+                let cloud_flag = u32::from(MAT_FLAG_CLOUD) << 24;
+                for batch in batches {
+                    let base = merged_verts.len() as u32;
+                    merged_verts.extend(batch.vertices.into_iter().map(|mut v| {
+                        v.packed_albedo |= cloud_flag;
+                        v
+                    }));
+                    merged_indices.extend(batch.indices.into_iter().map(|idx| idx + base));
+                }
+                (merged_verts, merged_indices)
+            } else {
+                voxel_clouds_to_geometry_flagged(&cells, &lighting, 0)
+            };
+            if vertices.is_empty() {
+                self.subworlds.remove(spec.id);
+                self.cloud_deck_cache[deck] = CloudDeckCache::default();
+                continue;
+            }
             let mut entry = SubWorldRenderEntry::new(spec.id, transform, vertices, indices);
             entry.alpha = if hybrid {
                 spec.alpha

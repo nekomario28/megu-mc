@@ -3000,6 +3000,12 @@ pub struct GpuApp {
     /// Bridge and manifest setters and sprite-atlas reloads invalidate
     /// the retained ModOverlay command stream.
     mod_overlay_layout: Option<ModOverlayLayout>,
+    /// Dirty-key hash for `Screen::InGameHud`: steady frames skip rebuilding
+    /// `ui_draw_list` and re-fingerprinting `UiLayer::Screen` when unchanged.
+    screen_ui_dirty_key: Option<u64>,
+    /// Font revision last folded into `UiLayer::Screen`'s fingerprint so font
+    /// reloads force a screen-layer bump even when HUD state is unchanged.
+    ui_screen_font_revision: Option<u64>,
     /// Decoded vanilla `widget/*` sprite atlas re-keyed to the contract
     /// `SpriteId` table — empty on clean-room installs (the
     /// `vanilla_widgets` vector chrome then draws everything). Uploaded
@@ -3008,6 +3014,11 @@ pub struct GpuApp {
     /// Complete decoded local 1.21.1 asset bundle, retained for retries,
     /// translations, player cosmetics and credits text.
     vanilla_runtime_assets: Option<crate::vanilla_assets_bridge::VanillaRuntimeAssets>,
+    /// Shared `VanillaBlockModelCatalog` moved out of `vanilla_runtime_assets`
+    /// so `LiveSession` reuses the already-parsed JAR catalog without parsing
+    /// the vanilla JAR twice or retaining duplicate ASTs.
+    shared_block_model_catalog:
+        Option<Arc<megu_client_mesh::vanilla_block_models::VanillaBlockModelCatalog>>,
     vanilla_official_extras: Option<VanillaOfficialExtras>,
     entity_appearance: Option<RuntimeEntityAppearanceAtlas>,
     /// `(uuid, content fingerprint)` of the arm-skin RGBA last pushed to
@@ -4322,8 +4333,11 @@ impl GpuApp {
             ui_overlay_list: UiDrawList::new(),
             ui_modoverlay_list: UiDrawList::new(),
             mod_overlay_layout: None,
+            screen_ui_dirty_key: None,
+            ui_screen_font_revision: None,
             gui_sprite_atlas: megu_ui::draw::GuiSpriteAtlas::default(),
             vanilla_runtime_assets: None,
+            shared_block_model_catalog: None,
             vanilla_official_extras: None,
             entity_appearance: None,
             viewmodel_arm_skin_uploaded: None,
@@ -4666,14 +4680,21 @@ impl GpuApp {
             .filter(|path| path.is_dir())
             .cloned();
         let packs = self.runtime_resource_pack_paths();
-        let runtime = crate::vanilla_assets_bridge::load_runtime_assets(
+        let mut runtime = crate::vanilla_assets_bridge::load_runtime_assets(
             Some(&jar),
             assets_dir.as_deref(),
             self.session_paths.asset_index.as_deref(),
             &packs,
             self.ui.settings.locale.code(),
         );
+        // Move the parsed block-model catalog out of `VanillaRuntimeAssets`
+        // into a shared `Arc` so `LiveSession` reuses it without re-parsing
+        // the vanilla JAR or retaining two resident copies.
+        let block_models = std::mem::take(&mut runtime.block_models);
+        self.shared_block_model_catalog =
+            (block_models.loaded_blockstates() != 0).then(|| Arc::new(block_models));
         self.mod_overlay_layout = None;
+        self.screen_ui_dirty_key = None;
         self.gui_sprite_atlas = runtime.gui_atlas.clone();
         install_logical_gui_sprite_bindings(&mut self.gui_sprite_atlas, &runtime.gui_textures);
         self.gui_sprites_loaded = true;
@@ -4695,6 +4716,9 @@ impl GpuApp {
         self.apply_official_window_icon();
         if let Some(live) = self.live.as_mut() {
             live.apply_biome_colormaps(&runtime.world_assets);
+            if let Some(catalog) = self.shared_block_model_catalog.as_ref() {
+                live.set_preloaded_block_model_catalog(Some(Arc::clone(catalog)));
+            }
         }
         let skin_dir = assets_dir.clone().or_else(|| {
             self.session_paths
@@ -4779,6 +4803,8 @@ impl GpuApp {
     /// deliberately untouched: this is the asset half of soft reload.
     fn invalidate_vanilla_runtime_assets(&mut self) {
         self.vanilla_runtime_assets = None;
+        self.shared_block_model_catalog = None;
+        self.screen_ui_dirty_key = None;
         self.entity_appearance = None;
         self.gui_sprites_loaded = false;
     }
@@ -4795,6 +4821,7 @@ impl GpuApp {
         if let Some(live) = &mut self.live {
             // Re-arm asset discovery (a JAR/pack that appeared after the
             // first pass) and the block-atlas rebuild.
+            live.set_preloaded_block_model_catalog(None);
             live.refresh_asset_layers();
             live.request_atlas_reload();
         }
@@ -5605,8 +5632,10 @@ impl GpuApp {
         self.live_hud_metadata = None;
         self.live_ui_locale = None;
         self.inspector_hud_cache = None;
+        self.screen_ui_dirty_key = None;
         self.live_strategy_pending = true;
         let audio_settings = self.ui.settings.audio.clone();
+        let shared_block_models = self.shared_block_model_catalog.clone();
         let world_assets = self
             .vanilla_runtime_assets
             .as_ref()
@@ -5616,6 +5645,9 @@ impl GpuApp {
         };
         if let Some(world_assets) = world_assets {
             live.apply_biome_colormaps(world_assets);
+        }
+        if let Some(catalog) = shared_block_models {
+            live.set_preloaded_block_model_catalog(Some(catalog));
         }
         // The session spawns its own mixer — seed the persisted volume
         // sliders before the first packet can start a voice.
@@ -12977,14 +13009,14 @@ impl GpuApp {
         self.sync_entity_nametags(viewport, &render_camera);
         self.sync_held_map_overlay(viewport);
         let font_revision = crate::vanilla_font::font_revision();
-        self.build_frame_ui(
+        let screen_rebuilt = self.build_frame_ui(
             viewport,
             font_revision,
             live_hud_metadata.as_ref(),
             goggles_draw,
         );
         let mod_overlay_rebuilt = self.refresh_mod_overlay(viewport, font_revision);
-        self.upload_retained_ui(viewport, font_revision, mod_overlay_rebuilt);
+        self.upload_retained_ui(viewport, font_revision, screen_rebuilt, mod_overlay_rebuilt);
 
         self.submit_surface_frame(viewport, &render_camera, rain_wetness);
         self.observe_frame_budget(frame_begin);
@@ -14129,14 +14161,177 @@ impl GpuApp {
         font_revision: u64,
         live_hud_metadata: Option<&LiveHudMetadata>,
         goggles_draw: Option<UiDrawList>,
-    ) {
-        self.build_screen_ui(viewport, live_hud_metadata);
+    ) -> bool {
+        let screen_rebuilt = self.build_screen_ui(viewport, live_hud_metadata);
         self.update_frame_title_branding(viewport, font_revision);
         self.build_mod_hud(goggles_draw);
         self.build_gameplay_overlay(viewport);
+        screen_rebuilt
     }
 
-    fn build_screen_ui(&mut self, [w, h]: [u32; 2], metadata: Option<&LiveHudMetadata>) {
+    /// Compute a compact dirty-key hash for steady `Screen::InGameHud` frames
+    /// so unchanged gameplay frames skip rebuilding `self.ui_draw_list` and
+    /// re-fingerprinting `UiLayer::Screen`. Returns `None` on menus or while
+    /// any animated/transient overlay is active so those frames always rebuild.
+    fn screen_ui_dirty_key(
+        &self,
+        [w, h]: [u32; 2],
+        metadata: Option<&LiveHudMetadata>,
+    ) -> Option<u64> {
+        if self.ui.screen != Screen::InGameHud
+            || self.ui.modal.is_some()
+            || self.ui.sign_editor.is_some()
+            || self.ui.claims_ui.is_some()
+            || self.ui.bed_sleep_overlay.is_some()
+            || self.ui.book_editor.is_some()
+            || self.ui.end_credits.is_some()
+            || !self.ui.toasts.is_empty()
+        {
+            return None;
+        }
+        let hud = &self.ui.hud;
+        if hud.title_overlay.is_active()
+            || !hud.subtitle_hud.is_empty()
+            || !hud.subtitles.is_empty()
+            || hud.debug_overlay.enabled
+            || hud.show_player_list
+            || hud.chat_input.open
+            || !hud.entity_nametags.is_empty()
+            || hud.held_map.is_some()
+            || hud.crafting_conflict.is_active()
+            || !hud.magic.is_empty()
+            || hud.combat.in_combat
+            || self.ui.settings.qol.compact_debug_hud.enabled
+            || hud.looking_at.enabled
+        {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        w.hash(&mut hasher);
+        h.hash(&mut hasher);
+        self.ui.effective_scale(h).hash(&mut hasher);
+        self.gui_sprites_loaded.hash(&mut hasher);
+        self.ui.settings.locale.code().hash(&mut hasher);
+        self.ui.settings.vanilla.main_hand_right.hash(&mut hasher);
+        self.ui.settings.qol.show_subtitles.hash(&mut hasher);
+        hud.hud_hidden.hash(&mut hasher);
+        if hud.hud_hidden {
+            return Some(hasher.finish());
+        }
+        hud.game_mode.hash(&mut hasher);
+        hud.health.to_bits().hash(&mut hasher);
+        hud.max_health.to_bits().hash(&mut hasher);
+        std::mem::discriminant(&hud.heart_style).hash(&mut hasher);
+        hud.hardcore.hash(&mut hasher);
+        hud.fully_frozen.hash(&mut hasher);
+        hud.absorption.to_bits().hash(&mut hasher);
+        hud.armor.hash(&mut hasher);
+        hud.hunger.hash(&mut hasher);
+        if let Some(preview) = &hud.food_saturation_preview {
+            true.hash(&mut hasher);
+            preview.food_level.hash(&mut hasher);
+            preview.saturation.to_bits().hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+        hud.xp_level.hash(&mut hasher);
+        hud.xp_progress.to_bits().hash(&mut hasher);
+        hud.air.hash(&mut hasher);
+        hud.attack_cooldown.to_bits().hash(&mut hasher);
+        if let Some((cur, max)) = hud.mount_health {
+            true.hash(&mut hasher);
+            cur.to_bits().hash(&mut hasher);
+            max.to_bits().hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+        hud.mount_jump_charge.map(f32::to_bits).hash(&mut hasher);
+        hud.selected_slot.hash(&mut hasher);
+        hud.actionbar.hash(&mut hasher);
+        hud.world_border_warning_intensity
+            .to_bits()
+            .hash(&mut hasher);
+        hud.world_border_distance_blocks
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        hud.spawn_compass_bearing_deg
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        let ov = &hud.screen_overlay;
+        ov.hurt_alpha.to_bits().hash(&mut hasher);
+        ov.fire_alpha.to_bits().hash(&mut hasher);
+        ov.underwater_alpha.to_bits().hash(&mut hasher);
+        ov.portal_alpha.to_bits().hash(&mut hasher);
+        ov.freezing_alpha.to_bits().hash(&mut hasher);
+        ov.pumpkin_blur.hash(&mut hasher);
+        ov.vignette_alpha.to_bits().hash(&mut hasher);
+        ov.confusion_alpha.to_bits().hash(&mut hasher);
+        hud.hotbar.hash(&mut hasher);
+        hud.offhand.hash(&mut hasher);
+        hud.item_cooldowns.len().hash(&mut hasher);
+        for (item, frac) in &hud.item_cooldowns {
+            item.hash(&mut hasher);
+            frac.to_bits().hash(&mut hasher);
+        }
+        hud.status_effects.len().hash(&mut hasher);
+        for eff in &hud.status_effects {
+            eff.effect_id.hash(&mut hasher);
+            eff.amplifier.hash(&mut hasher);
+            eff.duration_ticks.hash(&mut hasher);
+            eff.ambient.hash(&mut hasher);
+            eff.name.hash(&mut hasher);
+        }
+        hud.bossbars.len().hash(&mut hasher);
+        for (title, frac) in &hud.bossbars {
+            title.hash(&mut hasher);
+            frac.to_bits().hash(&mut hasher);
+        }
+        hud.bossbar_colors.len().hash(&mut hasher);
+        for color in &hud.bossbar_colors {
+            std::mem::discriminant(color).hash(&mut hasher);
+        }
+        hud.chat_lines.len().hash(&mut hasher);
+        self.ui.chat_scroll.scrolled_up.hash(&mut hasher);
+        self.ui.chat_scroll.scroll_offset.hash(&mut hasher);
+        self.ui.chat_scroll.unread_while_scrolled.hash(&mut hasher);
+        let chat_start = hud.chat_lines.len().saturating_sub(24);
+        for line in &hud.chat_lines[chat_start..] {
+            line.hash(&mut hasher);
+        }
+        hud.scoreboard.visible.hash(&mut hasher);
+        if hud.scoreboard.visible {
+            hud.scoreboard.objective_title.hash(&mut hasher);
+            hud.scoreboard.entries.len().hash(&mut hasher);
+            for entry in &hud.scoreboard.entries {
+                entry.label.hash(&mut hasher);
+                entry.score.hash(&mut hasher);
+            }
+        }
+        if let Some((hotbar, offhand, bossbars)) = metadata {
+            true.hash(&mut hasher);
+            for slot in hotbar {
+                slot.map(|m| (m.count, m.damage, m.max_damage))
+                    .hash(&mut hasher);
+            }
+            offhand
+                .map(|m| (m.count, m.damage, m.max_damage))
+                .hash(&mut hasher);
+            for bar in bossbars {
+                bar.map(|b| (b.color, b.divisions)).hash(&mut hasher);
+            }
+        } else {
+            false.hash(&mut hasher);
+        }
+        Some(hasher.finish())
+    }
+
+    fn build_screen_ui(&mut self, [w, h]: [u32; 2], metadata: Option<&LiveHudMetadata>) -> bool {
+        let dirty_key = self.screen_ui_dirty_key([w, h], metadata);
+        if dirty_key.is_some() && self.screen_ui_dirty_key == dirty_key {
+            return false;
+        }
+        self.screen_ui_dirty_key = dirty_key;
         // Pooled draw list (C4): `render_into` clears + refills
         // `self.ui_draw_list` in place so steady frames allocate
         // nothing (text payloads recycle inside the list). The command
@@ -14163,6 +14358,7 @@ impl GpuApp {
                 apply_live_bossbar_metadata(w, bossbars, &mut self.ui_draw_list);
             }
         }
+        true
     }
 
     fn update_frame_title_branding(&mut self, viewport: [u32; 2], font_revision: u64) {
@@ -14392,6 +14588,7 @@ impl GpuApp {
         &mut self,
         [w, h]: [u32; 2],
         font_revision: u64,
+        screen_rebuilt: bool,
         mod_overlay_rebuilt: bool,
     ) {
         // Retained per-layer upload: fingerprint each layer's list and
@@ -14400,6 +14597,10 @@ impl GpuApp {
         // warm buffers and uploads the single merged batch only when the
         // composite actually differs (`renderer.ui_cpu_raster_uploads`
         // stays at zero either way).
+        let screen_font_changed = self.ui_screen_font_revision != Some(font_revision);
+        if screen_font_changed {
+            self.ui_screen_font_revision = Some(font_revision);
+        }
         let layer_lists: [(UiLayer, &UiDrawList); 4] = [
             (UiLayer::Screen, &self.ui_draw_list),
             (UiLayer::ModHud, &self.ui_modhud_list),
@@ -14408,6 +14609,9 @@ impl GpuApp {
         ];
         for (layer, list) in layer_lists {
             if layer == UiLayer::ModOverlay && !mod_overlay_rebuilt {
+                continue;
+            }
+            if layer == UiLayer::Screen && !screen_rebuilt && !screen_font_changed {
                 continue;
             }
             let mut fp = fingerprint_draw_list(w, h, list);

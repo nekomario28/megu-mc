@@ -172,8 +172,13 @@ fn every_production_shadow_shader_compiles_with_naga() {
         ),
     ] {
         let compiled = composed_shadow_wgsl(source, terrain);
+        let expected_call = if terrain {
+            "shadow_visibility_open(in.world, n, sky_openness(in.sky_light))"
+        } else {
+            "shadow_visibility(in.world, n)"
+        };
         assert!(
-            compiled.contains("shadow_visibility(in.world, n)"),
+            compiled.contains(expected_call),
             "{name} must sample shadows"
         );
         let module = compile_and_validate(name, &compiled);

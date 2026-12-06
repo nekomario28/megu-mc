@@ -2989,7 +2989,8 @@ impl AudioRuntime {
             yaw_deg: -self.listener_yaw,
             pitch_deg: -self.listener_pitch,
             velocity,
-            submerged: false,
+            submerged: self.spatial_preset.enabled()
+                && self.mixer.environment_hint().underwater_lowpass > 0.3,
         });
     }
 

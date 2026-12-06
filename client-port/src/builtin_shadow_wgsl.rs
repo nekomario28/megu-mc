@@ -2089,7 +2089,11 @@ fn shadow_visibility_open(world: vec3<f32>, n: vec3<f32>, sky_open: f32) -> f32 
     // per fragment, even when a cascade blend needs two PCF evaluations.
     // Include world.y so vertical walls vary across height, and mask with
     // `& 7u` so floating-point rounding near 1.0 can never index OOB `8u`.
-    let hash = fract(52.9829189 * fract(dot(world,
+    // `hash_world` stays in absolute world space (rewritten to
+    // `world + shadow.camera_position.xyz` for camera-relative terrain) so
+    // the PCF disk never swims when the camera moves.
+    let hash_world = world;
+    let hash = fract(52.9829189 * fract(dot(hash_world,
                                           vec3<f32>(0.06711056, 0.04393123, 0.00583715))));
     let axis = SHADOW_ROTATIONS[u32(hash * 8.0) & 7u];
     let disk_rot = mat2x2<f32>(axis, vec2<f32>(-axis.y, axis.x));
@@ -3060,8 +3064,35 @@ fn fs_main(input: WaterOutput) -> @location(0) vec4<f32> {
         suigetsu = vec3<f32>(0.36, 0.45, 0.62) * lunar_path * ripple
             * rise * shadow.moon_color.w;
     }
+    // Distance fog: match the terrain horizon fog when the water UBO carries
+    // linear fog RGB in `camera_up` (`w >= 0.5`) and `(fog_start, fog_end,
+    // cylindrical)` in `cascade_splits`, falling back to `render_params.z`
+    // exponential fog density for standalone water packs.
+    let fog_dist = select(
+        length(to_camera),
+        max(length(to_camera.xz), abs(to_camera.y)),
+        shadow.cascade_splits.z >= 0.5,
+    );
+    var fog_factor = 0.0;
+    var fog_color = mix(
+        vec3<f32>(0.075, 0.095, 0.17),
+        vec3<f32>(0.50, 0.59, 0.68),
+        day,
+    );
+    if (shadow.camera_up.w >= 0.5 && shadow.cascade_splits.y > shadow.cascade_splits.x) {
+        let raw_fog = clamp(
+            smoothstep(shadow.cascade_splits.x, shadow.cascade_splits.y, fog_dist),
+            0.0,
+            1.0,
+        );
+        fog_factor = raw_fog * raw_fog * (3.0 - 2.0 * raw_fog);
+        fog_color = shadow.camera_up.xyz;
+    } else if (shadow.render_params.z > 0.0) {
+        fog_factor = clamp(1.0 - exp(-fog_dist * shadow.render_params.z), 0.0, 0.92);
+    }
     if (quality <= 1.0) {
-        return vec4<f32>(color + suigetsu, 0.88);
+        let low_color = mix(color + suigetsu, fog_color, fog_factor);
+        return vec4<f32>(low_color, 0.88 * (1.0 - 0.35 * fog_factor));
     }
     // Schlick dielectric Fresnel retains low reflectance face-on and a
     // strong sky reflection at grazing angles (water F0 = 0.0204).
@@ -3128,8 +3159,9 @@ fn fs_main(input: WaterOutput) -> @location(0) vec4<f32> {
         spec = spec / (vec3<f32>(1.0) + spec * 0.85);
         color = mix(color, sky_reflection, fresnel) + spec;
     }
+    color = mix(color, fog_color, fog_factor);
     return vec4<f32>(pow(max(color, vec3<f32>(0.0)),
-                         vec3<f32>(1.0 / 2.2)), 0.93);
+                         vec3<f32>(1.0 / 2.2)), 0.93 * (1.0 - 0.35 * fog_factor));
 }
 "#;
 

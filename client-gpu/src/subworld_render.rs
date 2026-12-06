@@ -3024,10 +3024,15 @@ fn filmic(color: vec3<f32>) -> vec3<f32> {
 // `render_params.x`, the value `MEGU_SKY_ATMOSPHERE_WGSL` and
 // `MEGU_TERRAIN_LIT_WGSL` grade against). Tier 0 is `Shadows: Off` — vanilla
 // parity — and the fragment must emit exactly what it computed, because
-// 1.21.1 has no tone map at all. Every `f16` fragment twin is spliced after
+// 1.21.1 has no tone map at all. When `env.tone.z >= 0.5`, the HDR post-FX
+// chain owns AgX tonemapping for this frame so `filmic()` is bypassed to
+// avoid double-tonemapping. Every `f16` fragment twin is spliced after
 // this prefix and calls the same helper, so the two paths cannot drift.
 fn grade(color: vec3<f32>) -> vec3<f32> {
     if (env.tone.x < 1.0) {
+        return color;
+    }
+    if (env.tone.z >= 0.5) {
         return color;
     }
     return filmic(color);
@@ -3702,11 +3707,15 @@ fn filmic(color: vec3<f32>) -> vec3<f32> {
 }
 
 // Same display grade as the terrain module's: the sky tier decides whether a
-// curve runs at all (`env.tone.x` = `render_params.x`; `0` = vanilla parity).
-// Entities, particles and clouds sit in the same frame as the dome, so they
-// have to take the same rung.
+// curve runs at all (`env.tone.x` = `render_params.x`; `0` = vanilla parity),
+// and `env.tone.z >= 0.5` bypasses `filmic()` while the HDR post-FX chain owns
+// AgX tonemapping for the frame. Entities, particles and clouds sit in the
+// same frame as the dome, so they have to take the same rung.
 fn grade(color: vec3<f32>) -> vec3<f32> {
     if (env.tone.x < 1.0) {
+        return color;
+    }
+    if (env.tone.z >= 0.5) {
         return color;
     }
     return filmic(color);
