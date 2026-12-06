@@ -4,6 +4,7 @@
 Never connects to a live Minecraft service. Uses temporary working files and
 disposable random ports. All sockets/processes are cleaned up.
 """
+import json
 import os
 import socket
 import struct
@@ -38,6 +39,24 @@ def write_synthetic_vanilla_jar(path: Path) -> None:
         for entry in SYNTHETIC_REGISTRY_ENTRIES:
             info = zipfile.ZipInfo(entry, date_time=(2020, 1, 1, 0, 0, 0))
             jar.writestr(info, b"{}")
+
+
+SYNTHETIC_BLOCKS_1211 = [
+    {"id": 0, "name": "air", "minStateId": 0, "maxStateId": 0, "defaultState": 0, "boundingBox": "empty", "transparent": True},
+    {"id": 1, "name": "bedrock", "minStateId": 1, "maxStateId": 1, "defaultState": 1, "boundingBox": "block", "transparent": False},
+    {"id": 2, "name": "stone", "minStateId": 2, "maxStateId": 2, "defaultState": 2, "boundingBox": "block", "transparent": False},
+    {"id": 3, "name": "dirt", "minStateId": 3, "maxStateId": 3, "defaultState": 3, "boundingBox": "block", "transparent": False},
+    {"id": 4, "name": "grass_block", "minStateId": 4, "maxStateId": 4, "defaultState": 4, "boundingBox": "block", "transparent": False},
+]
+
+
+def write_synthetic_blocks_asset(assets_dir: Path) -> None:
+    """Create a minimal clean-room blocks_1211.json so BReg synthesizes cleanly without Mojang assets."""
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / "blocks_1211.json").write_text(
+        json.dumps(SYNTHETIC_BLOCKS_1211),
+        encoding="utf-8",
+    )
 
 
 def port():
@@ -163,11 +182,18 @@ def main():
         # 2. Clean-room synthetic registry JAR satisfies pre-bind validation
         #    so status, malformed handshake, and RCON smoke checks run without
         #    Mojang assets in the repository. Mount the repo's generated assets
-        #    when present so `validate_vanilla_content_ready` sees the block
-        #    registry.
+        #    when present; otherwise synthesize a minimal clean-room
+        #    `assets/blocks_1211.json` so `validate_vanilla_content_ready` passes
+        #    on public CI checkouts without weakening the server gate.
         repo_assets = Path(__file__).resolve().parents[1] / "assets"
-        if repo_assets.is_dir() and not (work / "assets").exists():
+        use_repo_assets = (
+            os.environ.get("MEGU_WIRE_SMOKE_CLEANROOM") != "1"
+            and (repo_assets / "blocks_1211.json").is_file()
+        )
+        if use_repo_assets and not (work / "assets").exists():
             (work / "assets").symlink_to(repo_assets, target_is_directory=True)
+        else:
+            write_synthetic_blocks_asset(work / "assets")
         synthetic_jar = work / "synthetic-vanilla.jar"
         write_synthetic_vanilla_jar(synthetic_jar)
         env = base_env.copy()
