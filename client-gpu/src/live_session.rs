@@ -26355,18 +26355,26 @@ mod tests {
         let break_sound = |name: &str| {
             block_sound_group_fact(name).map(|g| format!("minecraft:{}", g.break_sound))
         };
-        assert_eq!(
-            break_sound("minecraft:oak_log").as_deref(),
-            Some("minecraft:block.wood.break")
-        );
-        assert_eq!(
-            break_sound("minecraft:glass").as_deref(),
-            Some("minecraft:block.glass.break")
-        );
-        assert_eq!(
-            break_sound("minecraft:stone").as_deref(),
-            Some("minecraft:block.stone.break")
-        );
+        if crate::block_sound_facts::active().is_some() {
+            assert_eq!(
+                break_sound("minecraft:oak_log").as_deref(),
+                Some("minecraft:block.wood.break")
+            );
+            assert_eq!(
+                break_sound("minecraft:glass").as_deref(),
+                Some("minecraft:block.glass.break")
+            );
+            assert_eq!(
+                break_sound("minecraft:stone").as_deref(),
+                Some("minecraft:block.stone.break")
+            );
+        } else {
+            // Public clean-room checkouts omit the local jar-extracted
+            // `assets/block_sound_facts_1211.json`; verify the reader fails
+            // closed with a diagnostic instead of falling back to a hardcoded table.
+            assert_eq!(break_sound("minecraft:oak_log"), None);
+            assert!(crate::block_sound_facts::missing_reason().is_some());
+        }
 
         assert!(demo_hint_line(103).is_some());
         assert!(demo_hint_line(104).is_some());
