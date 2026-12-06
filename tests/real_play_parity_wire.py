@@ -230,8 +230,11 @@ class ProbeClient(Client):
             window = r.number("B")
             self.window_state[window] = r.varint()
             slots = [read_stack(r) for _ in range(r.varint())]
-            read_stack(r)  # carried item
+            carried = read_stack(r)  # carried item
             self.window_contents[window] = slots
+            self.slot_updates[(255, -1)] = carried
+            for idx, st in enumerate(slots):
+                self.slot_updates[(window, idx)] = st
         elif pid == S2C_OPEN_SCREEN:
             r = Reader(body)
             window_id = r.varint()
@@ -257,14 +260,24 @@ class ProbeClient(Client):
 
     def command(self, text: str, settle: float = 0.15):
         # Pace commands within vanilla's chat-spam bucket (+20/msg, -20/s, kick >200).
+        # Drain incoming packets only BEFORE sending so chunk batch acks/keepalives
+        # are serviced without consuming packets triggered by this command.
         now = time.monotonic()
         last = getattr(self, "_cmd_last", now)
-        score = max(0.0, getattr(self, "_cmd_score", 0.0) - (now - last) * 20.0)
-        if score + 20.0 > 160.0:
-            wait = (score + 20.0 - 160.0) / 20.0
-            time.sleep(wait)
+        score = max(0.0, getattr(self, "_cmd_score", 0.0) - (now - last) * 18.0)
+        if score + 20.0 > 120.0:
+            wait = (score + 20.0 - 120.0) / 18.0
+            end = time.monotonic() + wait
+            while True:
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    self.read(min(rem, 0.05))
+                except TimeoutError:
+                    continue
             now = time.monotonic()
-            score = max(0.0, score - wait * 20.0)
+            score = max(0.0, score - (now - last) * 18.0)
         self._cmd_score = score + 20.0
         self._cmd_last = now
         self.send(C2S_CHAT_COMMAND, string(text.lstrip("/")))
