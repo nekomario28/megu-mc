@@ -15,7 +15,7 @@ Catches whole classes of silent client regressions without manual audits:
      in `client-ui/src/layout.rs` is checked for non-test runtime reads across
      `client-gpu/src/`, `client-app/src/`, and `client-ui/src/` (excluding
      serialization/layout definitions). Enforces a strict ratchet ceiling on
-     unwired exposed options (default: 24).
+     unwired exposed options (default: 15).
   3. `player_skin_and_model_propagation`:
      - `set_arm_model(` must have a non-test caller in `client-gpu/src/`.
      - `entity_rig_pose` (`client-gpu/src/window.rs`) must not derive
@@ -35,7 +35,7 @@ import re
 import sys
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VANILLA_UNWIRED_RATCHET = 24
+DEFAULT_VANILLA_UNWIRED_RATCHET = 15
 
 # Explicitly non-persisted fields (nested containers whose leaf fields are
 # checked separately, runtime-only UI mirrors, or legacy aliases).
