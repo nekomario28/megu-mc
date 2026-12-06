@@ -2700,6 +2700,13 @@ fn anvil_result_with_cost(
             }
             right_consumed = right.1;
         }
+        // `AnvilMenu.createResult` (`cpw.m()`, bc 715-725):
+        // `if (itemstack.getCount() > 1) { i = 40; }` forces "Too Expensive!"
+        // in survival when enchanting or combining a stacked left-slot item,
+        // while creative and pure stack renames remain allowed.
+        if left.1 > 1 && operation_cost > 0 {
+            operation_cost = 40;
+        }
     }
 
     let mut rename_cost = 0;
@@ -4053,6 +4060,38 @@ mod player_mechanisms_tests {
             false,
         );
         assert_eq!(merged.unwrap().level_cost, 3 + 2);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn anvil_stacked_left_enchant_is_too_expensive_in_survival_but_rename_works() {
+        let book = enchanted_stack("enchanted_book", &[("mending", 1)]);
+
+        // Stacked left-slot + enchanted book is refused as Too Expensive (cost >= 40) in survival.
+        let stacked_sword = stack("diamond_sword", 2);
+        let (cost, survival) = anvil_result_with_cost(&stacked_sword, Some(&book), None, false);
+        assert!(cost >= 40, "stacked left enchant must report cost >= 40, got {cost}");
+        assert_eq!(survival, Err(AnvilError::TooExpensive(cost)));
+
+        // Creative bypasses the >= 40 survival cap.
+        let (creative_cost, creative) =
+            anvil_result_with_cost(&stacked_sword, Some(&book), None, true);
+        assert!(creative_cost >= 40);
+        assert!(creative.is_ok());
+
+        // Single left-slot + enchanted book succeeds normally in survival.
+        let single_sword = stack("diamond_sword", 1);
+        let single = anvil_result(&single_sword, Some(&book), None, false)
+            .expect("single left-slot enchant must succeed");
+        assert_eq!(single.level_cost, 2);
+
+        // Pure rename of a stacked item still succeeds normally in survival.
+        let stacked_gems = stack("diamond", 64);
+        let renamed = anvil_result(&stacked_gems, None, Some("Shiny Stack"), false)
+            .expect("pure rename of a stacked item must succeed");
+        assert_eq!(renamed.level_cost, 1);
+        assert_eq!(renamed.right_consumed, 0);
+        assert_eq!(renamed.stack.1, 64);
     }
 
     #[test]

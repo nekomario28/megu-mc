@@ -13650,6 +13650,31 @@ fn live_block_entity_event((dim, x, y, z): DimBlockPos, event: i32, data: i32) {
     broadcast_chunk_dim(dim, x >> 4, z >> 4, |_| (0x28, packet.clone()));
 }
 
+/// `ClientboundUpdateMobEffectPacket` (`0x76`) for beacon pulses: sets
+/// `FLAG_AMBIENT (0x01)` alongside `FLAG_VISIBLE (0x02)` and
+/// `FLAG_SHOW_ICON (0x04)` (`0x07`), matching `BeaconBlockEntity.applyEffects`
+/// (`new MobEffectInstance(..., ambient = true, visible = true)`).
+fn beacon_entity_effect_pkt(eid: i32, id: i32, amp: i32, ticks: i32) -> Vec<u8> {
+    let mut p = entity_effect_pkt(eid, id, amp, ticks);
+    if let Some(flags) = p.last_mut() {
+        *flags |= 0x01;
+    }
+    p
+}
+
+/// `BeaconBlockEntity.applyEffects`:
+/// `new AABB(pos).inflate(range).expandTowards(0.0, level.getHeight(), 0.0)`.
+fn beacon_effect_box_contains(
+    (x, y, z): BlockPos,
+    range: f64,
+    dim_height: i32,
+    (px, py, pz): (f64, f64, f64),
+) -> bool {
+    (x as f64 - range..x as f64 + 1.0 + range).contains(&px)
+        && (z as f64 - range..z as f64 + 1.0 + range).contains(&pz)
+        && (y as f64 - range..y as f64 + 1.0 + range + f64::from(dim_height)).contains(&py)
+}
+
 fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &[Arc<Client>]) {
     let range = f64::from(pulse.range);
     for player in players {
@@ -13657,10 +13682,7 @@ fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &
             continue;
         }
         let (px, py, pz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if !(x as f64 - range..x as f64 + 1.0 + range).contains(&px)
-            || !(z as f64 - range..z as f64 + 1.0 + range).contains(&pz)
-            || !(y as f64 - range..(dim.min_y() + dim.height()) as f64 + range).contains(&py)
-        {
+        if !beacon_effect_box_contains((x, y, z), range, dim.height(), (px, py, pz)) {
             continue;
         }
         for (effect, amp) in [(Some(pulse.primary), pulse.amplifier), (pulse.secondary, 0)] {
@@ -13684,7 +13706,7 @@ fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &
                 effects.retain(|e| e.id != id);
                 effects.push(Eff { id, amp, left });
             }
-            let packet = entity_effect_pkt(player.eid, id, amp, pulse.duration);
+            let packet = beacon_entity_effect_pkt(player.eid, id, amp, pulse.duration);
             let _ = send_packet(&mut player.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, packet.clone());
             broadcast_seen_ex(player.eid, player.eid, |_| (0x76, packet.clone()));
         }
@@ -18172,13 +18194,19 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
     }
 }
 
+/// `EnchantingTableBlock.isValidBookShelf`: matches
+/// `BlockTags.ENCHANTMENT_POWER_PROVIDER`.
+fn is_enchantment_power_provider(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    reg.in_tag(state, "minecraft:enchantment_power_provider")
+}
+
 fn refresh_live_enchanting(connection: &LiveMenuConnection, session: &mut LiveMenuSession) {
     if let (LiveMenu::Enchanting(menu), Some((dim, x, y, z)), Some(reg)) =
         (&mut session.menu, session.anchor, breg())
     {
         let shelves = count_enchanting_bookshelves(
             (x, y, z),
-            |x, y, z| reg.name_of(block_at_dim(dim, x, y, z)) == "minecraft:bookshelf",
+            |x, y, z| is_enchantment_power_provider(reg, block_at_dim(dim, x, y, z)),
             |x, y, z| {
                 reg.in_tag(
                     block_at_dim(dim, x, y, z),
@@ -35574,5 +35602,47 @@ mod container_wire_oracle_tests {
             .map(|kind| kind.to_string())
             .collect();
         assert_eq!(kinds, expected, "the artifact does not cover every body");
+    }
+}
+
+#[cfg(test)]
+mod w12_enchant_beacon_parity_tests {
+    use super::*;
+
+    #[test]
+    fn beacon_effect_packet_sets_ambient_flag() {
+        let base = entity_effect_pkt(7, 0, 1, 220);
+        let beacon = beacon_entity_effect_pkt(7, 0, 1, 220);
+        assert_eq!(base.len(), beacon.len());
+        assert_eq!(&base[..base.len() - 1], &beacon[..beacon.len() - 1]);
+        assert_eq!(base.last().copied(), Some(0x06));
+        assert_eq!(
+            beacon.last().copied(),
+            Some(0x07),
+            "beacon pulses must set FLAG_AMBIENT (0x01) | FLAG_VISIBLE (0x02) | FLAG_SHOW_ICON (0x04)"
+        );
+    }
+
+    #[test]
+    fn beacon_effect_box_expands_upward_by_level_height() {
+        // Beacon at y = 200, tier 1 range = 20, Overworld height = 384:
+        // upper Y bound is 200 + 1 + 20 + 384 = 605.0 (not min_y + height + 20 = 340.0).
+        let pos = (10, 200, -5);
+        assert!(beacon_effect_box_contains(pos, 20.0, 384, (10.5, 400.0, -4.5)));
+        assert!(beacon_effect_box_contains(pos, 20.0, 384, (10.5, 180.0, -4.5)));
+        assert!(beacon_effect_box_contains(pos, 20.0, 384, (10.5, 604.9, -4.5)));
+        assert!(!beacon_effect_box_contains(pos, 20.0, 384, (10.5, 605.0, -4.5)));
+        assert!(!beacon_effect_box_contains(pos, 20.0, 384, (10.5, 179.9, -4.5)));
+        assert!(!beacon_effect_box_contains(pos, 20.0, 384, (31.0, 200.0, -4.5)));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn enchanting_bookshelf_uses_power_provider_tag() {
+        let reg = breg().expect("vanilla block registry");
+        let shelf = reg.state_of("minecraft:bookshelf", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        assert!(is_enchantment_power_provider(reg, shelf));
+        assert!(!is_enchantment_power_provider(reg, stone));
     }
 }

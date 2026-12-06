@@ -3579,8 +3579,8 @@ check "a terrain round claims every chunk of the group" \
   worldgen::wg_tests::terrain_prefetch_fills_more_than_one_chunk_at_a_time
 
 check "a prefetched section is consumed by its own section key" \
-  src/worldgen.rs '        let mut arr: Box<[u32; 4096]> = match self.terr_c.get(&(cx, sy, cz)) {' \
-  '        let mut arr: Box<[u32; 4096]> = match self.terr_c.get(&(cx, sy + 16, cz)) {' \
+  src/worldgen.rs '        let rows = match self.terr_c.get(&(cx, sy, cz)) {' \
+  '        let rows = match self.terr_c.get(&(cx, sy + 16, cz)) {' \
   worldgen::wg_tests::a_prefetched_section_is_identical_to_the_serial_section_with_features
 
 # `ClampedNormalInt` (`bpr`) is `(int) Mth.clamp(Mth.nextGaussian(random, mean, deviation),
@@ -4071,8 +4071,8 @@ check "p2_3_s4_spawn_info_uses_wire_id" \
   tick_tests::p2_3_s4_join_game_declares_all_three_dimensions_and_names_spawn_dim
 
 check "p2_3_s4_switch_clears_the_old_window" \
-  src/play_protocol.rs '        me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();' \
-  '        me.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((9999, 9999));' \
+  src/play_protocol.rs '    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();' \
+  '    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((9999, 9999));' \
   tick_tests::p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_position
 
 check "p2_3_s4_respawn_names_the_destination" \

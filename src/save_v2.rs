@@ -13720,3 +13720,110 @@ mod a1_p0_world_config_tests {
         );
     }
 }
+
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w12_p0_container_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn cold_restart_round_trip_preserves_container_blocks_and_contents() {
+        let _guard = crate::test_support::global_world_test_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+
+        let chest_pos = (DimId::Overworld, 1234, 70, -1234);
+        let barrel_pos = (DimId::Nether, 1235, 70, -1234);
+        let furnace_pos = (DimId::Overworld, 1236, 70, -1234);
+
+        let chest_st = reg.state_of("minecraft:chest", None);
+        let barrel_st = reg.state_of("minecraft:barrel", None);
+        let furnace_st = reg.state_of("minecraft:furnace", None);
+
+        set_block_dim(chest_pos.0, chest_pos.1, chest_pos.2, chest_pos.3, chest_st);
+        set_block_dim(barrel_pos.0, barrel_pos.1, barrel_pos.2, barrel_pos.3, barrel_st);
+        set_block_dim(furnace_pos.0, furnace_pos.1, furnace_pos.2, furnace_pos.3, furnace_st);
+
+        let log_item = name_to_item("oak_log").expect("oak_log item");
+        let iron_item = name_to_item("iron_ingot").expect("iron_ingot item");
+
+        {
+            let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
+            ch.insert(
+                ContainerKey::Block(chest_pos),
+                HashMap::from([(0i16, (log_item, 3u8, Vec::new()))]),
+            );
+            ch.insert(
+                ContainerKey::Block(barrel_pos),
+                HashMap::from([(1i16, (iron_item, 5u8, Vec::new()))]),
+            );
+        }
+        {
+            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            fs.insert(
+                furnace_pos,
+                Furnace {
+                    input: (0, 0, Vec::new()),
+                    fuel: (0, 0, Vec::new()),
+                    output: (iron_item, 1, Vec::new()),
+                    burn_left: 0,
+                    lit_duration: 0,
+                    cook_total: 0,
+                    progress: 0,
+                    dirty: false,
+                    xp: 0.0,
+                    recipe_cache: CachedLookup::default(),
+                    fuel_cache: CachedLookup::default(),
+                },
+            );
+        }
+
+        let mut payload = Vec::new();
+        save_world_into(&mut payload);
+
+        // Simulate cold restart by clearing in-memory container stores and reloading.
+        chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        load_world_from(&payload).expect("cold-restart load_world_from");
+
+        assert_eq!(
+            block_at_dim(chest_pos.0, chest_pos.1, chest_pos.2, chest_pos.3),
+            chest_st,
+            "chest block state survives cold restart"
+        );
+        assert_eq!(
+            container_kind(block_at_dim(chest_pos.0, chest_pos.1, chest_pos.2, chest_pos.3)),
+            Some("Chest"),
+            "restored chest block remains openable via try_open_storage"
+        );
+        assert_eq!(
+            chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ContainerKey::Block(chest_pos))
+                .and_then(|slots| slots.get(&0))
+                .map(|s| (s.0, s.1)),
+            Some((log_item, 3)),
+            "Overworld chest contents survive cold restart"
+        );
+        assert_eq!(
+            chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ContainerKey::Block(barrel_pos))
+                .and_then(|slots| slots.get(&1))
+                .map(|s| (s.0, s.1)),
+            Some((iron_item, 5)),
+            "Nether barrel contents survive cold restart via DIM2"
+        );
+        assert_eq!(
+            furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&furnace_pos)
+                .map(|f| (f.output.0, f.output.1)),
+            Some((iron_item, 1)),
+            "furnace output survives cold restart"
+        );
+    }
+}

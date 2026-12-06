@@ -1940,7 +1940,7 @@ const HOSTILE_CHUNKS_PER_TICK: usize = 16;
 
 fn spawn_nightly_hostile(tick: u64) {
     with_spawn_scratch(|scratch| {
-        spawn_nightly_hostile_scratch_bounded(tick, DimId::Overworld, scratch, None)
+        spawn_nightly_hostile_scratch(tick, DimId::Overworld, scratch);
     });
 }
 
@@ -1982,7 +1982,6 @@ fn nightly_spawn_origin_y(dim: DimId, surface: f64, rng: &mut Lcg) -> Option<i32
     (oy > dim.min_y()).then_some(oy)
 }
 
-#[cfg(test)]
 fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickScratch) {
     spawn_nightly_hostile_scratch_bounded(tick, dim, scratch, None);
 }

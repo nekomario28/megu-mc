@@ -1774,7 +1774,7 @@ impl Villager {
         position: BlockPos,
         world_time: u64,
     ) -> (VillagerActivity, Option<BlockPos>) {
-        self.tick_brain(pois, position, world_time, false, false)
+        self.tick_brain(pois, position, world_time, world_time, false, false)
     }
 
     fn tick_brain(
@@ -1782,19 +1782,20 @@ impl Villager {
         pois: &PoiRegistry,
         position: BlockPos,
         world_time: u64,
+        day_time: u64,
         baby: bool,
         panicking: bool,
     ) -> (VillagerActivity, Option<BlockPos>) {
         self.refresh_pois(pois);
-        self.roll_day(world_time);
+        self.roll_day(day_time);
 
-        let activity = VillagerActivity::brain_at(world_time, baby, panicking);
+        let activity = VillagerActivity::brain_at(day_time, baby, panicking);
         let target = match activity {
             VillagerActivity::Idle | VillagerActivity::Play => None,
             VillagerActivity::Meet => self.meeting_point,
             VillagerActivity::Rest | VillagerActivity::Panic => self.home,
             VillagerActivity::Work => {
-                self.restock_at_job_site(position, world_time, world_time);
+                self.restock_at_job_site(position, world_time, day_time);
                 self.job_site
             }
         };
@@ -2075,6 +2076,7 @@ struct ZombieVillagerCure {
     mod_profession: Option<String>,
     villager_xp: i32,
     offers: Vec<MerchantOffer>,
+    age_ticks: i32,
     ticks_left: u16,
     accelerant_scan_progress: u16,
 }
@@ -2094,9 +2096,19 @@ impl ZombieVillagerCure {
             mod_profession,
             villager_xp,
             offers,
+            age_ticks: 0,
             ticks_left: ZOMBIE_VILLAGER_CURE_MIN_TICKS + random_roll % (ZOMBIE_VILLAGER_CURE_RANDOM_TICKS + 1),
             accelerant_scan_progress: 1,
         }
+    }
+
+    fn with_age_ticks(mut self, age_ticks: i32) -> Self {
+        self.age_ticks = age_ticks;
+        self
+    }
+
+    fn age_ticks(&self) -> i32 {
+        self.age_ticks
     }
 
     /// One server tick. `accelerants` is the count of beds and iron bars in the
@@ -3216,11 +3228,11 @@ pub(crate) fn villager_raid_interact_mob(
                 .into_iter()
                 .find(|client| client.eid == player_eid)
                 .map(|client| client.uuid)?;
-            let (profession, mod_profession, xp, offers) = live_zombie_villager_data()
+            let (profession, mod_profession, xp, offers, age_ticks) = live_zombie_villager_data()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&mob_eid)
-                .unwrap_or((VillagerProfession::None, None, 0, Vec::new()));
+                .unwrap_or((VillagerProfession::None, None, 0, Vec::new(), 0));
             live_zombie_villager_cures().lock().unwrap_or_else(|e| e.into_inner()).insert(
                 mob_eid,
                 ZombieVillagerCure::start(
@@ -3230,7 +3242,8 @@ pub(crate) fn villager_raid_interact_mob(
                     xp,
                     offers,
                     world_rng::next_below(2401) as u16,
-                ),
+                )
+                .with_age_ticks(age_ticks),
             );
             if let Some(state) = live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&mob_eid) {
                 state.potions.retain(|(effect, _)| *effect != WitchPotion::Weakness);
@@ -5981,9 +5994,15 @@ struct LiveWanderingTrader {
     customer: Option<VillageUuid>,
 }
 
-/// Profession, optional mod profession id, XP and offers preserved while a
-/// villager is a zombie villager awaiting cure.
-type ZombieVillagerData = (VillagerProfession, Option<String>, i32, Vec<MerchantOffer>);
+/// Profession, optional mod profession id, XP, offers and baby age preserved
+/// while a villager is a zombie villager awaiting cure.
+type ZombieVillagerData = (
+    VillagerProfession,
+    Option<String>,
+    i32,
+    Vec<MerchantOffer>,
+    i32,
+);
 
 const MAX_LIVE_VILLAGER_REGISTRY_ENTRIES: usize = 4_096;
 
@@ -6142,16 +6161,21 @@ fn convert_dead_villagers(
         if percent == 0 || world_rng::next_below(100) >= u32::from(percent) || !can_spawn {
             continue;
         }
-        let data = village_lock(live_villagers()).get(&eid)
+        let age_ticks = village_lock(live_villager_family_states())
+            .get(&eid)
+            .map_or(0, |state| state.age_ticks);
+        let data = village_lock(live_villagers())
+            .get(&eid)
             .map(|villager| {
                 (
                     villager.profession,
                     villager.mod_profession_id(),
                     villager.villager_xp,
                     villager.offers.clone(),
+                    age_ticks,
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or((VillagerProfession::None, None, 0, Vec::new(), age_ticks));
         let (x, y, z) = position;
         if let Some(zombie) = live_spawn_named(dim, "zombie_villager", (
             f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0,
@@ -6218,7 +6242,8 @@ fn live_villager_tick(tick: u64) {
     if live.is_empty() {
         return;
     }
-    let world_time = WORLD_TIME.load(Ordering::Relaxed);
+    let world_time = TICK_IDX.load(Ordering::Relaxed);
+    let day_time = WORLD_TIME.load(Ordering::Relaxed);
     let rescan = tick.is_multiple_of(server_ticks(LIVE_POI_RESCAN_GT));
     let clients = client_snapshot();
     let hero_effect = live_effect_id("hero_of_the_village");
@@ -6270,7 +6295,7 @@ fn live_villager_tick(tick: u64) {
         let panicking = hostile_seen || raid_panicking;
         panic_states.insert(eid, panicking);
         let (activity, brain_target) = with_village_pois(dim, |pois| {
-            villager.tick_brain(pois, position, world_time, baby, panicking)
+            villager.tick_brain(pois, position, world_time, day_time, baby, panicking)
         });
         if let Some(target_pos) = brain_target {
             if target_pos != position {
@@ -6494,7 +6519,10 @@ fn live_villager_breeding(live: &[VillagerLocation]) {
                 });
                 for parent in [aeid, beid] {
                     if let Some(state) = family.get_mut(&parent) {
-                        state.food_points = 0;
+                        // Vanilla `Villager.eatAndDigestFood` (`cmk.gB`):
+                        // breeding consumes 12 food points rather than clearing
+                        // the villager's entire food buffer.
+                        state.food_points = state.food_points.saturating_sub(12);
                         // `AgeableMob.setAge(6000)`: five minutes before
                         // either parent can breed again.
                         state.age_ticks = VILLAGER_BREEDING_COOLDOWN_TICKS;
@@ -6536,12 +6564,32 @@ fn live_zombie_villager_cure_tick() {
             finished.push((eid, dim, pos));
         }
     }
+    let mut completed = Vec::with_capacity(finished.len());
     for (eid, dim, pos) in finished {
-        let Some(cure) = cures.remove(&eid) else { continue };
-        let (curer, profession, mod_profession, xp, offers) = cure.finish();
-        if let Some(zombie) = village_lock(mobs()).iter().find(|mob| mob.eid == eid) {
-            *zombie.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        if let Some(cure) = cures.remove(&eid) {
+            completed.push((eid, dim, pos, cure));
         }
+    }
+    drop(cures);
+
+    let mut discarded: HashMap<i32, Arc<Mob>> = HashMap::new();
+    {
+        let live_mobs = village_lock(mobs());
+        for (eid, ..) in &completed {
+            if let Some(zombie) = live_mobs.iter().find(|mob| mob.eid == *eid) {
+                discarded.insert(*eid, zombie.clone());
+            }
+        }
+    }
+    // `ZombieVillager.finishConversion`: discard the zombie villager cleanly
+    // in place without triggering death loot or XP orbs.
+    discard_natural_hostiles(&discarded);
+
+    let nausea_id = live_effect_id("nausea");
+    let nausea_ticks = server_ticks(200) as i32;
+    for (_eid, dim, pos, cure) in completed {
+        let age_ticks = cure.age_ticks();
+        let (curer, profession, mod_profession, xp, offers) = cure.finish();
         if let Some(mob) = live_spawn_named(dim, "villager", (
             pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5, 0.0, 0.0,
         )) {
@@ -6551,6 +6599,30 @@ fn live_zombie_villager_cure_tick() {
             villager.gossip.cure(curer);
             set_mod_villager_profession(mob.uuid, mod_profession);
             village_lock(live_villagers()).insert(mob.eid, villager);
+            if age_ticks < 0 {
+                village_lock(live_villager_family_states()).insert(
+                    mob.eid,
+                    VillagerFamilyState {
+                        age_ticks,
+                        ..VillagerFamilyState::default()
+                    },
+                );
+            }
+            // Vanilla `ZombieVillager.finishConversion`: apply Nausea
+            // (`MobEffects.CONFUSION`, 200 ticks, amp 0) and broadcast level
+            // event 1027 (`ZOMBIE_VILLAGER_CURED`).
+            if let Some(effect_id) = nausea_id {
+                let mut effects = lk(mob_effects());
+                let entry = effects.entry(mob.eid).or_default();
+                entry.retain(|eff| eff.id != effect_id);
+                entry.push(Eff {
+                    id: effect_id,
+                    amp: 0,
+                    left: nausea_ticks,
+                });
+                bound_mob_effects(&mut effects);
+            }
+            sync_world_event(dim, pos.0, pos.1, pos.2, 1027, 0);
         }
     }
 }
@@ -9037,9 +9109,9 @@ mod villager_raid_tests {
     const PLAYER: VillageUuid = [1; 16];
     const OTHER_PLAYER: VillageUuid = [2; 16];
     const BED: BlockPos = (0, 64, 0);
-    const JOB_SITE: BlockPos = (3, 64, 0);
+    pub(super) const JOB_SITE: BlockPos = (3, 64, 0);
     const BELL: BlockPos = (5, 64, 0);
-    const AT_WORK: BlockPos = (3, 64, 1);
+    pub(super) const AT_WORK: BlockPos = (3, 64, 1);
     const WHEAT: i64 = 854;
     const BOOK: i64 = 925;
     const EMERALD: i64 = 806;
@@ -9477,7 +9549,7 @@ mod villager_raid_tests {
         MerchantItems(&prototype)
     }
 
-    fn offer() -> MerchantOffer {
+    pub(super) fn offer() -> MerchantOffer {
         MerchantOffer {
             cost_a: ItemCost {
                 item: WHEAT,
@@ -9499,7 +9571,7 @@ mod villager_raid_tests {
         }
     }
 
-    fn village() -> (PoiRegistry, Villager) {
+    pub(super) fn village() -> (PoiRegistry, Villager) {
         let mut pois = PoiRegistry::default();
         pois.register(BED, PoiKind::Bed);
         pois.register(JOB_SITE, PoiKind::JobSite(VillagerProfession::Librarian));
@@ -11900,10 +11972,10 @@ mod poi_store_tests {
     /// The registry is a process global: snapshot and restore it around a test
     /// so a parallel suite that also reads `live_pois` never sees this one's
     /// records.
-    struct PoiRegistryFixture(HashMap<DimId, PoiRegistry>);
+    pub(super) struct PoiRegistryFixture(HashMap<DimId, PoiRegistry>);
 
     impl PoiRegistryFixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut registries = village_lock(live_pois());
             let saved = std::mem::take(&mut *registries);
             Self(saved)
@@ -14563,6 +14635,180 @@ mod villager_raid_interact_dispatch_tests {
         place_upright_wither_x(&mut missing_soul, (0, 60, 0), "minecraft:soul_sand");
         missing_soul.insert((1, 60, 0), "minecraft:air");
         assert_eq!(detect_wither_pattern(wither_lookup(&missing_soul), (1, 62, 0)), None);
+    }
+
+    #[test]
+    fn w12_tick_brain_uses_day_time_for_schedule_and_restock() {
+        use super::villager_raid_tests::{offer, village, AT_WORK, JOB_SITE};
+        let (pois, mut villager) = village();
+        villager.last_restock = Some(17_000);
+        villager.offers.push(MerchantOffer {
+            uses: 4,
+            ..offer()
+        });
+
+        // `world_time` is in the night window (18_000), while `day_time` is
+        // morning work hours (3_000): schedule and restock must follow `day_time`.
+        let (activity, target) =
+            villager.tick_brain(&pois, AT_WORK, 18_000, 3_000, false, false);
+        assert_eq!(activity, VillagerActivity::Work);
+        assert_eq!(target, Some(JOB_SITE));
+        assert_eq!(villager.offers[0].uses, 0, "work-hour day_time must restock");
+        assert_eq!(villager.restocks_today, 1);
+
+        // Next day via `day_time` rollover (27_000) while `world_time` is only
+        // 2_500 ticks later: day rollover opens the catch-up window on `day_time`,
+        // resetting `uses` and `restocks_today` back to 0.
+        villager.offers[0].uses = 4;
+        let (activity2, _) =
+            villager.tick_brain(&pois, AT_WORK, 20_500, 27_000, false, false);
+        assert_eq!(activity2, VillagerActivity::Work);
+        assert_eq!(villager.offers[0].uses, 0);
+        assert_eq!(villager.restocks_today, 0, "new day_time resets daily count");
+    }
+
+    #[test]
+    fn w12_breeding_consumes_12_food_points_not_all() {
+        use super::poi_store_tests::PoiRegistryFixture;
+        let _guard = crate::world_guard();
+        let _poi_guard = PoiRegistryFixture::new();
+        let pos_a = (4200, 70, 4200);
+        let pos_b = (4201, 70, 4200);
+        let bed_pos = (4202, 70, 4200);
+
+        let mob_a = live_spawn_named(
+            DimId::Overworld,
+            "villager",
+            (f64::from(pos_a.0) + 0.5, f64::from(pos_a.1), f64::from(pos_a.2) + 0.5, 0.0, 0.0),
+        )
+        .expect("spawn parent a");
+        let mob_b = live_spawn_named(
+            DimId::Overworld,
+            "villager",
+            (f64::from(pos_b.0) + 0.5, f64::from(pos_b.1), f64::from(pos_b.2) + 0.5, 0.0, 0.0),
+        )
+        .expect("spawn parent b");
+
+        village_lock(live_pois())
+            .entry(DimId::Overworld)
+            .or_default()
+            .register(bed_pos, PoiKind::Bed);
+        {
+            let mut family = village_lock(live_villager_family_states());
+            family.insert(
+                mob_a.eid,
+                VillagerFamilyState {
+                    age_ticks: 0,
+                    food_points: 20,
+                    gift_cooldown: 0,
+                },
+            );
+            family.insert(
+                mob_b.eid,
+                VillagerFamilyState {
+                    age_ticks: 0,
+                    food_points: 15,
+                    gift_cooldown: 0,
+                },
+            );
+        }
+
+        let live = vec![
+            (mob_a.eid, mob_a.uuid, DimId::Overworld, pos_a),
+            (mob_b.eid, mob_b.uuid, DimId::Overworld, pos_b),
+        ];
+        live_villager_breeding(&live);
+
+        let (food_a, food_b, age_a, age_b) = {
+            let family = village_lock(live_villager_family_states());
+            let sa = family.get(&mob_a.eid).copied().unwrap_or_default();
+            let sb = family.get(&mob_b.eid).copied().unwrap_or_default();
+            (sa.food_points, sb.food_points, sa.age_ticks, sb.age_ticks)
+        };
+        assert_eq!(food_a, 8, "20 - 12 must leave 8 food points");
+        assert_eq!(food_b, 3, "15 - 12 must leave 3 food points");
+        assert_eq!(age_a, VILLAGER_BREEDING_COOLDOWN_TICKS);
+        assert_eq!(age_b, VILLAGER_BREEDING_COOLDOWN_TICKS);
+
+        let mut to_remove = HashMap::new();
+        for mob in village_lock(mobs()).iter() {
+            let bp = village_mob_block_pos(mob);
+            if mob.eid == mob_a.eid || mob.eid == mob_b.eid || bp == pos_a || bp == pos_b {
+                to_remove.insert(mob.eid, mob.clone());
+            }
+        }
+        discard_natural_hostiles(&to_remove);
+        let mut family = village_lock(live_villager_family_states());
+        for eid in to_remove.keys() {
+            family.remove(eid);
+        }
+    }
+
+    #[test]
+    fn w12_zombie_villager_cure_discards_cleanly_preserves_baby_applies_nausea() {
+        let _guard = crate::world_guard();
+        let pos = (4300, 70, 4300);
+        let zombie = live_spawn_named(
+            DimId::Overworld,
+            "zombie_villager",
+            (f64::from(pos.0) + 0.5, f64::from(pos.1), f64::from(pos.2) + 0.5, 0.0, 0.0),
+        )
+        .expect("spawn zombie villager");
+        let zombie_eid = zombie.eid;
+
+        let mut cure = ZombieVillagerCure::start(
+            [9u8; 16],
+            VillagerProfession::Cleric,
+            None,
+            42,
+            Vec::new(),
+            0,
+        )
+        .with_age_ticks(-12_000);
+        cure.ticks_left = 1;
+        village_lock(live_zombie_villager_cures()).insert(zombie_eid, cure);
+
+        live_zombie_villager_cure_tick();
+
+        let zombie_still_present = village_lock(mobs())
+            .iter()
+            .any(|mob| mob.eid == zombie_eid);
+        assert!(!zombie_still_present, "cured zombie villager must be removed cleanly");
+        assert!(
+            *zombie.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+            "clean discard must not set hp = 0.0"
+        );
+
+        let villager_type = name_to_etype("villager");
+        let cured = village_lock(mobs())
+            .iter()
+            .find(|mob| {
+                Some(mob.etype) == villager_type && village_mob_block_pos(mob) == pos
+            })
+            .cloned()
+            .expect("cured villager spawned at zombie position");
+
+        let cured_age = village_lock(live_villager_family_states())
+            .get(&cured.eid)
+            .map_or(0, |s| s.age_ticks);
+        assert_eq!(cured_age, -12_000, "baby age_ticks must be preserved on cure");
+
+        if let Some(nausea_id) = live_effect_id("nausea") {
+            let effects = lk(mob_effects());
+            let nausea = effects
+                .get(&cured.eid)
+                .and_then(|list| list.iter().find(|eff| eff.id == nausea_id));
+            let eff = nausea.expect("cured villager must receive Nausea");
+            assert_eq!(eff.amp, 0);
+            assert_eq!(eff.left, server_ticks(200) as i32);
+        }
+
+        let mut to_remove = HashMap::new();
+        to_remove.insert(cured.eid, cured.clone());
+        discard_natural_hostiles(&to_remove);
+        village_lock(live_villagers()).remove(&cured.eid);
+        village_lock(live_villager_family_states()).remove(&cured.eid);
+        lk(mob_effects()).remove(&cured.eid);
     }
 
 }

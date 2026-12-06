@@ -2340,20 +2340,21 @@ struct PendingDig {
     state: u32,
     start_tick: u64,
     seconds: f32,
+    held_item: i64,
     /// The last crack stage broadcast to viewers (`-1` = none yet) —
     /// vanilla `destroyBlockProgress` emits only on stage changes.
     last_stage: i8,
 }
 
 /// Mining acceptance follows simulated server ticks, even if wall-clock time
-/// advances while the server is stalled. The 70% tolerance is for early client
+/// advances while the server is stalled. The 90% tolerance is for early client
 /// FINISH packets, while server-driven completion uses the full duration.
 fn dig_required_ticks(seconds: f32, fraction: f64) -> u64 {
     (f64::from(seconds.max(0.0)) * 20.0 * fraction).ceil() as u64
 }
 
 fn dig_min_ticks(seconds: f32) -> u64 {
-    dig_required_ticks(seconds, 0.7)
+    dig_required_ticks(seconds, 0.9)
 }
 
 /// The one canonical pose-aware eye Y for every dig/place/attack reach and
@@ -4722,7 +4723,21 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
             continue;
         };
         let (dim, x, y, z) = dig.pos;
-        if c.is_spectator() {
+        if c.is_spectator() || *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
+            continue;
+        }
+        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let gm_creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+        let reach = DIG_REACH_POLICY.server_block_acceptance(gm_creative);
+        let eye_y = client_eye_y(c, dim, px, py, pz);
+        let (ddx, ddy, ddz) = (
+            x as f64 + 0.5 - px,
+            y as f64 + 0.5 - eye_y,
+            z as f64 + 0.5 - pz,
+        );
+        if ddx * ddx + ddy * ddy + ddz * ddz > reach * reach {
             *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
@@ -18912,6 +18927,26 @@ fn place_ingredient_accepts(ingredient: &RbsIngredient, item: i64) -> bool {
         .any(|slot| i64::from(slot.item_id) == item)
 }
 
+/// Pick one matching ingredient stack strictly from player inventory slots
+/// `9..=44` (never equipped armor `5..=8` or offhand `45`). When the target
+/// crafting slot already holds a stack, the pulled stack must match both item
+/// id and data components so `PlaceRecipe` cannot transmute items or duplicate
+/// custom components.
+fn place_recipe_pick_slot(
+    inv: &HashMap<i16, Stack>,
+    existing: Option<&Stack>,
+    ingredient: &RbsIngredient,
+) -> Option<(i16, i64, Comps)> {
+    inv.iter()
+        .find(|(&islot, st)| {
+            (9..=44).contains(&islot)
+                && st.1 > 0
+                && place_ingredient_accepts(ingredient, st.0)
+                && existing.is_none_or(|ex| st.0 == ex.0 && st.2 == ex.2)
+        })
+        .map(|(&islot, st)| (islot, st.0, st.2.clone()))
+}
+
 /// `ServerGamePacketListenerImpl.handlePlaceRecipe`: the client asks the server
 /// to lay an unlocked recipe out over its craft grid, one or (`makeAll`) as
 /// many sets as the inventory feeds. Unknown or locked recipes are ignored the
@@ -18962,16 +18997,13 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
             let mut try_grid = grid.clone();
             let mut fits = true;
             for (slot, ingredient) in &wants {
-                let takes = try_grid.get(slot).is_none_or(|st| st.1 == 0)
-                    || try_grid.get(slot).is_some_and(|st| {
-                        place_ingredient_accepts(ingredient, st.0)
-                            && i64::from(st.1) < item_stack_max(st.0, &st.2)
-                    });
+                let existing = try_grid.get(slot).filter(|st| st.1 > 0).cloned();
+                let takes = existing.as_ref().is_none_or(|st| {
+                    place_ingredient_accepts(ingredient, st.0)
+                        && i64::from(st.1) < item_stack_max(st.0, &st.2)
+                });
                 let pick = if takes {
-                    try_inv
-                        .iter()
-                        .find(|(_, st)| st.1 > 0 && place_ingredient_accepts(ingredient, st.0))
-                        .map(|(&islot, st)| (islot, st.0, st.2.clone()))
+                    place_recipe_pick_slot(&try_inv, existing.as_ref(), ingredient)
                 } else {
                     None
                 };
@@ -22010,11 +22042,15 @@ fn play_c2s_world_interaction(
                                 state: old,
                                 start_tick: TICK_IDX.load(Ordering::Relaxed),
                                 seconds: t,
+                                held_item: held.0,
                                 last_stage: -1,
                             });
                         } else {
                             let started = me.dig.lock().unwrap_or_else(|e| e.into_inner()).and_then(|d| {
-                                if d.pos == (dim, x, y, z) && d.state == old {
+                                if d.pos == (dim, x, y, z)
+                                    && d.state == old
+                                    && d.held_item == held.0
+                                {
                                     Some((d.start_tick, d.seconds))
                                 } else {
                                     None
@@ -22023,7 +22059,7 @@ fn play_c2s_world_interaction(
                             if started
                                 .map(|(tick, start_seconds)| {
                                     TICK_IDX.load(Ordering::Relaxed).saturating_sub(tick)
-                                        >= dig_min_ticks(start_seconds.min(t))
+                                        >= dig_min_ticks(start_seconds.max(t))
                                 })
                                 .unwrap_or(false)
                             {
@@ -22303,6 +22339,12 @@ fn play_c2s_world_interaction(
                     }
                 }
                 if !ac_check_place(&me, dim, (x, y, z), clicked, pos) {
+                    ac_resync_block(&me, dim, pos);
+                    return false;
+                }
+                if block_registry::breg()
+                    .is_some_and(|reg| placement_intersects_entity(reg, dim, &[(pos, state)]))
+                {
                     ac_resync_block(&me, dim, pos);
                     return false;
                 }
@@ -29469,8 +29511,8 @@ mod p5c_live_tests {
 
     #[test]
     fn dig_min_ticks_are_derived_from_server_tick_time() {
-        assert_eq!(dig_min_ticks(1.0), 14);
-        assert_eq!(dig_min_ticks(0.51), 8);
+        assert_eq!(dig_min_ticks(1.0), 18);
+        assert_eq!(dig_min_ticks(0.51), 10);
         assert_eq!(dig_required_ticks(1.0, 1.0), 20);
         assert_eq!(dig_min_ticks(0.0), 0);
     }
@@ -40865,5 +40907,47 @@ mod entity_metadata_wire_oracle_tests {
                  class tree declares"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod w11_ac_place_mining_tests {
+    use super::*;
+
+    #[test]
+    fn place_recipe_pick_slot_ignores_armor_and_blocks_transmutation() {
+        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        // Equipped armor slot 5 must never be pulled.
+        inv.insert(5, (36, 1, Vec::new()));
+        // Offhand slot 45 must never be pulled.
+        inv.insert(45, (36, 1, Vec::new()));
+        let ingredient: RbsIngredient = vec![
+            RbsSlot { count: 1, item_id: 36, added: Vec::new(), removed: Vec::new() },
+            RbsSlot { count: 1, item_id: 37, added: Vec::new(), removed: Vec::new() },
+        ];
+        assert!(
+            place_recipe_pick_slot(&inv, None, &ingredient).is_none(),
+            "armor and offhand slots must be excluded from recipe pulls"
+        );
+
+        // Slot 9 has a different plank variant (37) and slot 10 has plain item 36.
+        inv.insert(9, (37, 4, Vec::new()));
+        inv.insert(10, (36, 4, Vec::new()));
+        // Existing grid stack holds item 36 with custom components; plain item 36
+        // or variant 37 must NOT match it.
+        let existing_custom: Stack = (36, 1, vec![(1, vec![0xAA])]);
+        assert!(
+            place_recipe_pick_slot(&inv, Some(&existing_custom), &ingredient).is_none(),
+            "mismatched item or components must not merge into an existing grid stack"
+        );
+
+        // Matching exact item + components in slot 11 succeeds.
+        inv.insert(11, (36, 2, vec![(1, vec![0xAA])]));
+        let picked = place_recipe_pick_slot(&inv, Some(&existing_custom), &ingredient)
+            .expect("exact item + component match in inventory slot 9..=44");
+        assert_eq!(picked.0, 11);
+        assert_eq!(picked.1, 36);
+        assert_eq!(picked.2, vec![(1, vec![0xAA])]);
     }
 }
