@@ -80,7 +80,11 @@ jobs:
         run: |
           for d in core proto state-store server-files mod-offload mod-adapter-core create-adapter client-kernel client-port client-ui client-app; do
             echo "=== $d ==="
-            cargo test --manifest-path "$d/Cargo.toml" --locked
+            if [ "$d" = "client-ui" ]; then
+              cargo test --manifest-path "$d/Cargo.toml" --locked -- --test-threads=1
+            else
+              cargo test --manifest-path "$d/Cargo.toml" --locked
+            fi
           done
           echo "=== client-gpu (check) ==="
           cargo check --manifest-path client-gpu/Cargo.toml --all-targets --locked
@@ -103,3 +107,4 @@ jobs:
           "$PY" tests/installer_cross_os_test.py
           "$PY" tests/release_workflow_test.py
           "$PY" website/check_site.py
+          "$PY" tools/run_ci_gates.py --phase static --skip-shell

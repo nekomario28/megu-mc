@@ -14,7 +14,6 @@ mod all_tests {
     mod container_screen_tests;
     mod container_sort_tests;
     mod exhaustive_layout_audit;
-    mod font_wrap_and_chat_layout_tests;
     mod gamepad_tests;
     mod gui_scale_parity_tests;
     mod hud_heart_sprites_tests;

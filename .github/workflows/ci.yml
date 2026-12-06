@@ -104,6 +104,7 @@ jobs:
           # python3 tests/tick_spike_gate_test.py
           # python3 tools/license_spdx_audit.py
           # python3 tests/license_spdx_audit_test.py
+          python3 tools/run_ci_gates.py --phase static
           python3 tools/run_fast_gates.py
           node website/test_functions.mjs
       - name: Install the required dependency inspector from an immutable revision
@@ -161,7 +162,11 @@ jobs:
         run: |
           for d in core proto state-store server-files mod-offload mod-adapter-core create-adapter wasm-mod-runtime client-kernel client-port client-ui client-app; do
             echo "=== $d ==="
-            cargo test --manifest-path "$d/Cargo.toml" --locked
+            if [ "$d" = "client-ui" ]; then
+              cargo test --manifest-path "$d/Cargo.toml" --locked -- --test-threads=1
+            else
+              cargo test --manifest-path "$d/Cargo.toml" --locked
+            fi
           done
           echo "=== client-gpu (test) ==="
           cargo test --manifest-path client-gpu/Cargo.toml --locked
