@@ -22913,6 +22913,17 @@ fn pack_section(states: &[u32; 4096]) -> PalettedSection {
     PalettedSection::pack(states, &is_opaque, &is_hid)
 }
 
+const SECTION_STORE_CAP: usize = 128;
+
+#[inline]
+fn section_store_cap() -> usize {
+    if connection_limits::low_memory_mode() {
+        SECTION_STORE_CAP / 2
+    } else {
+        SECTION_STORE_CAP
+    }
+}
+
 fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<PalettedSection>) {
     let Some(idx) = section_index_dim(dim, sy) else {
         return;
@@ -22936,7 +22947,8 @@ fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<Pa
             sections[idx] = Some(sec);
         }
     }
-    while order.len() > 256 {
+    let limit = section_store_cap();
+    while order.len() > limit {
         if let Some(old) = order.pop_front() {
             store.map.write(&old).remove(&old);
         }
@@ -23534,7 +23546,8 @@ fn cached_chunk_biomes(
             .is_none()
     {
         guard.order.push_back((dim, cx, cz));
-        while guard.order.len() > MAP_CHUNK_CACHE_CAP {
+        let limit = map_chunk_cache_cap();
+        while guard.order.len() > limit {
             if let Some(old) = guard.order.pop_front() {
                 guard.map.remove(&old);
             }
@@ -24760,7 +24773,7 @@ struct MapChunkEntry {
     sig: u64,
     own_emitters: Vec<((i32, i32, i32), u8)>,
     #[cfg(not(feature = "mod-suite"))]
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
 }
 
 #[derive(Default)]
@@ -24784,8 +24797,17 @@ impl MapChunkCache {
 
 static MAP_CHUNK_CACHE: OnceLock<Mutex<MapChunkCache>> = OnceLock::new();
 
-/// Entries retained in the `map_chunk` cache; each payload is a full chunk packet.
-const MAP_CHUNK_CACHE_CAP: usize = 512;
+/// Entries retained in the `map_chunk` metadata cache; scaled down on <= 2.5 GiB hosts.
+const MAP_CHUNK_CACHE_CAP: usize = 128;
+
+#[inline]
+fn map_chunk_cache_cap() -> usize {
+    if connection_limits::low_memory_mode() {
+        MAP_CHUNK_CACHE_CAP / 2
+    } else {
+        MAP_CHUNK_CACHE_CAP
+    }
+}
 
 fn map_chunk_cache() -> &'static Mutex<MapChunkCache> {
     MAP_CHUNK_CACHE.get_or_init(|| Mutex::new(MapChunkCache::default()))
@@ -24803,9 +24825,14 @@ fn state_chunk_packet_cache() -> &'static Mutex<megu_state_store::chunk_packet_c
     static CACHE: OnceLock<Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache>> =
         OnceLock::new();
     CACHE.get_or_init(|| {
+        let (max_entries, max_bytes) = if connection_limits::low_memory_mode() {
+            (64, 4 * 1024 * 1024)
+        } else {
+            (256, 16 * 1024 * 1024)
+        };
         Mutex::new(megu_state_store::chunk_packet_cache::ChunkPacketCache::new(
-            1024,
-            128 * 1024 * 1024,
+            max_entries,
+            max_bytes,
         ))
     })
 }
@@ -24990,11 +25017,11 @@ fn state_chunk_packet_get_or_build(
     // -> `state_chunk_packet_cache()`. Releasing the lock here removes the AB-BA
     // deadlock and lets chunk-delivery workers encode in parallel.
     let built = build();
-    state_chunk_packet_cache()
+    let _ = state_chunk_packet_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert_if_generation(packet_key, expected_gen, built)
-        .to_vec()
+        .insert_if_generation(packet_key, expected_gen, built.as_slice());
+    built
 }
 
 fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: bool) -> Vec<u8> {
@@ -25042,10 +25069,13 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
                 }
                 #[cfg(not(feature = "mod-suite"))]
                 {
-                    let cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = cache.map.get(&key) {
+                    let payload = {
+                        let cache = map_chunk_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        cache.map.get(&key).map(|entry| Arc::clone(&entry.payload))
+                    };
+                    if let Some(payload) = payload {
                         gen.insert((cx, cz), stored_emitters);
-                        return entry.payload.clone();
+                        return payload.to_vec();
                     }
                 }
             }
@@ -25064,11 +25094,11 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
             .unwrap_or_else(|e| e.into_inner())
             .bump_chunk(dim.raw(), cx, cz);
         let built = build_map_chunk_lane(cx, cz, dim, gen, occluded);
-        state_chunk_packet_cache()
+        let _ = state_chunk_packet_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert_if_generation(packet_key, expected_gen, built)
-            .to_vec()
+            .insert_if_generation(packet_key, expected_gen, built.as_slice());
+        built
     };
     #[cfg(not(feature = "mod-suite"))]
     let payload = build_map_chunk_lane(cx, cz, dim, gen, occluded);
@@ -25086,14 +25116,15 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
                     sig,
                     own_emitters,
                     #[cfg(not(feature = "mod-suite"))]
-                    payload: payload.clone(),
+                    payload: Arc::from(payload.as_slice()),
                 },
             )
             .is_none()
         {
             cache.order.push_back(key);
         }
-        while cache.order.len() > MAP_CHUNK_CACHE_CAP {
+        let limit = map_chunk_cache_cap();
+        while cache.order.len() > limit {
             if let Some(old) = cache.order.pop_front() {
                 cache.map.remove(&old);
             }
@@ -25926,6 +25957,18 @@ struct LiveLightCache {
     order: VecDeque<DimChunkKey>,
 }
 
+/// Settled live-light entries retained; each holds sky + block section arrays.
+const LIVE_LIGHT_CACHE_CAP: usize = 128;
+
+#[inline]
+fn live_light_cache_cap() -> usize {
+    if connection_limits::low_memory_mode() {
+        LIVE_LIGHT_CACHE_CAP / 2
+    } else {
+        LIVE_LIGHT_CACHE_CAP
+    }
+}
+
 fn live_light_cache() -> &'static Mutex<LiveLightCache> {
     static LIGHT: OnceLock<Mutex<LiveLightCache>> = OnceLock::new();
     LIGHT.get_or_init(Mutex::default)
@@ -26017,7 +26060,16 @@ struct GenLightCache {
 }
 
 /// Stored light entries retained; each holds up to two full section vectors.
-const GEN_LIGHT_CACHE_CAP: usize = 256;
+const GEN_LIGHT_CACHE_CAP: usize = 64;
+
+#[inline]
+fn gen_light_cache_cap() -> usize {
+    if connection_limits::low_memory_mode() {
+        GEN_LIGHT_CACHE_CAP / 2
+    } else {
+        GEN_LIGHT_CACHE_CAP
+    }
+}
 
 fn gen_light_cache() -> &'static Mutex<GenLightCache> {
     static LIGHT: OnceLock<Mutex<GenLightCache>> = OnceLock::new();
@@ -26138,7 +26190,8 @@ fn store_gen_light(
     if is_new {
         cache.order.push_back(key);
     }
-    while cache.order.len() > GEN_LIGHT_CACHE_CAP {
+    let limit = gen_light_cache_cap();
+    while cache.order.len() > limit {
         if let Some(old) = cache.order.pop_front() {
             cache.chunks.remove(&old);
         }
@@ -26640,6 +26693,7 @@ fn light_pass_once() {
         }
         let held_targets = targets.clone();
         let updates = entry.engine.edit_batch(new, targets);
+        let mut settled_keys: Vec<DimChunkKey> = Vec::new();
         {
             let mut cache = live_light_cache().lock().unwrap_or_else(|e| e.into_inner());
             if cache.generation != generation {
@@ -26664,11 +26718,28 @@ fn light_pass_once() {
                 if cache.chunks.insert(key, Arc::new(light)).is_none() {
                     cache.order.push_back(key);
                 }
+                settled_keys.push(key);
             }
-            while cache.order.len() > MAP_CHUNK_CACHE_CAP {
+            let limit = live_light_cache_cap();
+            while cache.order.len() > limit {
                 if let Some(chunk) = cache.order.pop_front() {
                     cache.chunks.remove(&chunk);
                 }
+            }
+        }
+        // Once a chunk's light settles into `LiveLightCache`, any generation-fallback
+        // entry in `GenLightCache` is shadowed and redundant; evict it immediately.
+        if !settled_keys.is_empty() {
+            let mut gen_cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = false;
+            for key in &settled_keys {
+                if gen_cache.chunks.remove(key).is_some() {
+                    removed = true;
+                }
+            }
+            if removed {
+                let gc = &mut *gen_cache;
+                gc.order.retain(|k| gc.chunks.contains_key(k));
             }
         }
         for mut update in updates.chunks {
@@ -29883,6 +29954,53 @@ fn broadcast_seen_net_budget<F: Fn(&Client) -> (i64, Vec<u8>)>(
     }
 }
 
+/// True when 0 players are online and no forced chunk tickets, actors, or
+/// queued block/light edits require running the full per-tick world/entity
+/// loops. Disabled under `#[cfg(test)]` so unit tests driving `game_tick`
+/// directly observe every Vanilla stage, and opt-out via
+/// `MEGU_IDLE_TICK_SHORT_CIRCUIT=0`.
+fn can_short_circuit_idle_tick(online_players: usize) -> bool {
+    if cfg!(test) || online_players > 0 {
+        return false;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("MEGU_IDLE_TICK_SHORT_CIRCUIT").as_deref(),
+            Ok("0") | Ok("false") | Ok("no")
+        )
+    });
+    if !enabled {
+        return false;
+    }
+    if !forceloaded()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return false;
+    }
+    if !actors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return false;
+    }
+    if !pending_blocks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return false;
+    }
+    pending_light_edits()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .all(|edits| edits.is_empty())
+}
+
 fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     // §5.2③: drain leftover coalesced WAL frames even when this tick is
     // frozen, so `/tick freeze` (or a skipped tick) cannot strand journaled
@@ -29957,88 +30075,98 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     run("environment", environment_time_tick);
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     run("restart_countdown", restart_countdown_tick);
-    run("hot_regions", refresh_hot);
-    run("quiescent_chunks", quiescent_chunk_tick);
-    // Vanilla 1.21.1 `ServerLevel.tick` phase order: scheduled block ticks,
-    // fluid ticks, raids, then the chunk-source pass (entities, block entities,
-    // `tickChunk` random ticks), then pending block events. The subsystem
-    // buckets below follow that layout.
-    run("scheduled_blocks", scheduled_block_tick);
-    run("redstone", live_redstone_tick);
-    run("generated_fluids", generated_fluid_tick);
-    run("water", water_tick);
-    let lava_period = server_ticks(FLUID_TICK_GT);
-    if TICK_IDX.load(Ordering::Relaxed).is_multiple_of(lava_period) {
-        run("lava", lava_tick);
+    if can_short_circuit_idle_tick(online_players) {
+        // 0-player quiescent fast path: skip expensive world/mob/entity/fluid/
+        // light/random-tick loops so idle CPU drops near 0%, while still
+        // servicing chunk unloads, plugin timers, autosaves, and gamerules.
+        run("auto_unload", auto_unload_tick);
+        run("plugins", plugin_tick);
+        run("anvil_save_tick", live_anvil_save_tick_if_enabled);
+        run("gamerules", gamerule_watch_tick);
+    } else {
+        run("hot_regions", refresh_hot);
+        run("quiescent_chunks", quiescent_chunk_tick);
+        // Vanilla 1.21.1 `ServerLevel.tick` phase order: scheduled block ticks,
+        // fluid ticks, raids, then the chunk-source pass (entities, block entities,
+        // `tickChunk` random ticks), then pending block events. The subsystem
+        // buckets below follow that layout.
+        run("scheduled_blocks", scheduled_block_tick);
+        run("redstone", live_redstone_tick);
+        run("generated_fluids", generated_fluid_tick);
+        run("water", water_tick);
+        let lava_period = server_ticks(FLUID_TICK_GT);
+        if TICK_IDX.load(Ordering::Relaxed).is_multiple_of(lava_period) {
+            run("lava", lava_tick);
+        }
+        run("villager_raid", villager_raid_tick);
+        run("generated_content", materialize_pending_generation);
+        run("interest", interest_tick);
+        // Vanilla `MinecraftServer.tickChildren` "send chunks": every player's
+        // `PlayerChunkSender.sendNextChunks` runs once per tick, right after the
+        // interest sweep has refreshed the entity pairing snapshot.
+        run("chunk_send", chunk_send_tick);
+        // Vanilla `ChunkMap.tick` evicts chunks whose tickets lapsed; the sweep is
+        // opt-in (`MEGU_AUTO_UNLOAD_TICKS`), so the default stage is a no-op.
+        run("auto_unload", auto_unload_tick);
+        run("drops", stage_drops);
+        run("arrows", w1_arrow_tick);
+        run("tnt", primed_tick);
+        run("carts", cart_tick);
+        run("vehicles", w1_vehicle_tick);
+        run("falling", falling_tick);
+        run("mobs", mob_tick);
+        run("end_dragon_fight", end_dragon_fight_tick);
+        #[cfg(feature = "create-offload")]
+        run("aeronautics_tick", aeronautics_game_tick);
+        #[cfg(feature = "create-offload")]
+        run("aeronautics_sync", aeronautics_sync_tick);
+        run("fox_mouth_equipment", fox_mouth_equipment_tick);
+        // `Leashable.tickLeash` runs inside `Entity.tick`; an empty tether table
+        // makes the stage a one-lock no-op.
+        run("tethers", tether_tick);
+        run("furnaces", stage_furnaces);
+        run("hoppers", stage_hoppers);
+        // Nether/End hoppers, water and lava ride the same event-driven cadence
+        // on their own dimension-keyed registries (MEGA-W2 §3.3); an empty set
+        // makes the stage a one-lock no-op per registered dimension.
+        run("dim_fluids_hoppers", dim_fluid_hopper_tick);
+        run("brewing", stage_brewing);
+        run("spawners", spawner_tick);
+        // The chunk-source pass' block entities: campfire cooks, brewing timers,
+        // spawner attempts, jukebox bookkeeping, beacon pulses. The stage itself
+        // short-circuits on an empty W-BE registry, so an untouched world pays
+        // nothing and keeps the saved payload bit-identical.
+        run("block_entities", world_block_entity_tick);
+        // Command blocks tick like block entities: repeating every tick while
+        // powered, impulse on the edge; chain propagation happens off the
+        // triggering block. Minecarts ride the same cadence pass.
+        run("command_blocks", stage_command_blocks);
+        run("command_minecarts", stage_command_minecarts);
+        run("random_ticks", random_tick_pass);
+        run("player_menus", stage_player_menus);
+        run("plugins", plugin_tick);
+        run("actors", actor_tick);
+        #[cfg(feature = "mod-suite")]
+        run("live_cap_bus", live_cap_bus_step);
+        #[cfg(feature = "neoforge-events")]
+        run("neoforge_player_tick", neoforge_player_tick);
+        run("block_updates", apply_queued_block_updates);
+        run("chest_viewers", stage_chest_viewers);
+        // `megu:claims_v1`: the claim store's drained revision deltas reach the
+        // client overlays (Xaero's, OpenPAC, FTB Chunks bridges) here. Empty on a
+        // tick whose claims did not change, so an unclaimed world pays one lock.
+        run("claims_sync", stage_claims_sync);
+        #[cfg(feature = "create-offload")]
+        run("mod_offload", mod_offload_tick);
+        run("live_mods", live_mod_tick);
+        // `megu_on_tick` for every loaded zero-JVM Tier-2 mod. One relaxed atomic
+        // load when none is loaded, so a vanilla server pays a single branch.
+        #[cfg(feature = "mod-suite")]
+        run("tier2_wasm", wasm_host_bridge::tick);
+        run("live_create", live_create_tick);
+        run("anvil_save_tick", live_anvil_save_tick_if_enabled);
+        run("gamerules", gamerule_watch_tick);
     }
-    run("villager_raid", villager_raid_tick);
-    run("generated_content", materialize_pending_generation);
-    run("interest", interest_tick);
-    // Vanilla `MinecraftServer.tickChildren` "send chunks": every player's
-    // `PlayerChunkSender.sendNextChunks` runs once per tick, right after the
-    // interest sweep has refreshed the entity pairing snapshot.
-    run("chunk_send", chunk_send_tick);
-    // Vanilla `ChunkMap.tick` evicts chunks whose tickets lapsed; the sweep is
-    // opt-in (`MEGU_AUTO_UNLOAD_TICKS`), so the default stage is a no-op.
-    run("auto_unload", auto_unload_tick);
-    run("drops", stage_drops);
-    run("arrows", w1_arrow_tick);
-    run("tnt", primed_tick);
-    run("carts", cart_tick);
-    run("vehicles", w1_vehicle_tick);
-    run("falling", falling_tick);
-    run("mobs", mob_tick);
-    run("end_dragon_fight", end_dragon_fight_tick);
-    #[cfg(feature = "create-offload")]
-    run("aeronautics_tick", aeronautics_game_tick);
-    #[cfg(feature = "create-offload")]
-    run("aeronautics_sync", aeronautics_sync_tick);
-    run("fox_mouth_equipment", fox_mouth_equipment_tick);
-    // `Leashable.tickLeash` runs inside `Entity.tick`; an empty tether table
-    // makes the stage a one-lock no-op.
-    run("tethers", tether_tick);
-    run("furnaces", stage_furnaces);
-    run("hoppers", stage_hoppers);
-    // Nether/End hoppers, water and lava ride the same event-driven cadence
-    // on their own dimension-keyed registries (MEGA-W2 §3.3); an empty set
-    // makes the stage a one-lock no-op per registered dimension.
-    run("dim_fluids_hoppers", dim_fluid_hopper_tick);
-    run("brewing", stage_brewing);
-    run("spawners", spawner_tick);
-    // The chunk-source pass' block entities: campfire cooks, brewing timers,
-    // spawner attempts, jukebox bookkeeping, beacon pulses. The stage itself
-    // short-circuits on an empty W-BE registry, so an untouched world pays
-    // nothing and keeps the saved payload bit-identical.
-    run("block_entities", world_block_entity_tick);
-    // Command blocks tick like block entities: repeating every tick while
-    // powered, impulse on the edge; chain propagation happens off the
-    // triggering block. Minecarts ride the same cadence pass.
-    run("command_blocks", stage_command_blocks);
-    run("command_minecarts", stage_command_minecarts);
-    run("random_ticks", random_tick_pass);
-    run("player_menus", stage_player_menus);
-    run("plugins", plugin_tick);
-    run("actors", actor_tick);
-    #[cfg(feature = "mod-suite")]
-    run("live_cap_bus", live_cap_bus_step);
-    #[cfg(feature = "neoforge-events")]
-    run("neoforge_player_tick", neoforge_player_tick);
-    run("block_updates", apply_queued_block_updates);
-    run("chest_viewers", stage_chest_viewers);
-    // `megu:claims_v1`: the claim store's drained revision deltas reach the
-    // client overlays (Xaero's, OpenPAC, FTB Chunks bridges) here. Empty on a
-    // tick whose claims did not change, so an unclaimed world pays one lock.
-    run("claims_sync", stage_claims_sync);
-    #[cfg(feature = "create-offload")]
-    run("mod_offload", mod_offload_tick);
-    run("live_mods", live_mod_tick);
-    // `megu_on_tick` for every loaded zero-JVM Tier-2 mod. One relaxed atomic
-    // load when none is loaded, so a vanilla server pays a single branch.
-    #[cfg(feature = "mod-suite")]
-    run("tier2_wasm", wasm_host_bridge::tick);
-    run("live_create", live_create_tick);
-    run("anvil_save_tick", live_anvil_save_tick_if_enabled);
-    run("gamerules", gamerule_watch_tick);
     let wire_us = wire_tick_start
         .elapsed()
         .as_micros()

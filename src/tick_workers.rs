@@ -57,10 +57,11 @@ use crate::block_registry::{breg, BReg};
 use crate::worldgen::DimId;
 use crate::{
     block_at_cached_dim, block_at_dim, drowned_should_hide_in_water, enderman_stared_at,
-    entity_distance_sq, entity_spec_by_id, height_at_dim, item_to_name, live_mob_block_hit,
-    live_mob_states, mob_drowning_submerged_dim, mob_in_lava_dim, mob_in_water_dim, mob_passable,
-    pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client, EntityMobCategory,
-    LiveMobPlayer, Mob, MobBehaviorState, CHUNK_VERSION_SEQ,
+    entity_distance_sq, entity_spec_by_id, height_at_dim, item_in_tag, item_to_name,
+    live_mob_block_hit, live_mob_states, mob_drowning_submerged_dim, mob_in_lava_dim,
+    mob_in_water_dim, mob_passable, pet_follow_teleport_step, spider_is_hostile,
+    AiEntityPerception, Client, EntityMobCategory, LiveMobPlayer, Mob, MobBehaviorState,
+    PiglinBehavior, CHUNK_VERSION_SEQ,
 };
 
 // ---------------------------------------------------------------------------
@@ -452,6 +453,32 @@ pub(crate) struct MobTargeting {
     spectators: Vec<(usize, bool)>,
     /// Every live read the enderman stare scan performed, in order.
     stare: Vec<StareRead>,
+    /// `(players index, wearing_gold_armor)` for every live piglin armor read.
+    gold_armor: Vec<(usize, bool)>,
+}
+
+/// Vanilla 1.21.1 `PiglinAi.isWearingGold`: true when any equipped armor slot
+/// (`5..=8`) holds an item in the data-driven `#minecraft:piglin_loved` item
+/// tag (falling back to `PiglinBehavior::hostile_to` when datapack tags are
+/// not mounted).
+fn player_wearing_gold_armor(client: &Client) -> bool {
+    let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names: Vec<&str> = Vec::with_capacity(4);
+    for slot in 5i16..=8 {
+        let Some(stack) = inv.get(&slot) else {
+            continue;
+        };
+        if stack.1 == 0 {
+            continue;
+        }
+        if item_in_tag(stack.0, "piglin_loved") {
+            return true;
+        }
+        if let Some(name) = item_to_name(stack.0) {
+            names.push(name);
+        }
+    }
+    !names.is_empty() && !PiglinBehavior::default().hostile_to(client.eid, &names)
 }
 
 impl MobTargeting {
@@ -462,6 +489,11 @@ impl MobTargeting {
     fn inputs_live(&self, players: &[TargetPlayer]) -> bool {
         for &(i, recorded) in &self.spectators {
             if players[i].client.is_spectator() != recorded {
+                return false;
+            }
+        }
+        for &(i, recorded) in &self.gold_armor {
+            if player_wearing_gold_armor(&players[i].client) != recorded {
                 return false;
             }
         }
@@ -638,6 +670,7 @@ fn compute_targeting(
         None
     };
     let mut stare = Vec::new();
+    let mut gold_armor = Vec::new();
     let target = if provoked {
         target
     } else {
@@ -653,6 +686,23 @@ fn compute_targeting(
             }
             Some("minecraft:drowned") if drowned_should_hide_in_water(day, in_water) => None,
             Some("minecraft:zombified_piglin") => None,
+            Some("minecraft:piglin") => players
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    if !(p.dim == dim
+                        && p.attackable
+                        && hostile
+                        && distance(p) <= 64.0f64.powi(2))
+                    {
+                        return false;
+                    }
+                    let wearing_gold = player_wearing_gold_armor(&p.client);
+                    gold_armor.push((*i, wearing_gold));
+                    !wearing_gold
+                })
+                .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+                .map(|(i, _)| i),
             Some("minecraft:enderman") => {
                 let enderman_eye = [pos[0], pos[1] + f64::from(eye_height), pos[2]];
                 let mut stared = false;
@@ -755,6 +805,7 @@ fn compute_targeting(
         look,
         spectators,
         stare,
+        gold_armor,
     }
 }
 
@@ -2060,6 +2111,7 @@ mod tests {
                 pos5: *client.pos.lock().unwrap_or_else(|e| e.into_inner()),
                 helmet: None,
             }],
+            gold_armor: Vec::new(),
         };
         assert!(t.inputs_live(&players));
         // A spectator-flag flip invalidates the recorded reads.

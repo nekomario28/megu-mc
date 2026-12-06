@@ -14,8 +14,8 @@ use megu_core::bounded::{BoundedMap, MustConsume};
 use megu_core::coords::{ChunkKey as WireChunkKey, DimIndex};
 use megu_core::net_budget::EncodeOnceFrameCache;
 
-pub const DEFAULT_MAX_ENTRIES: usize = 2048;
-pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_ENTRIES: usize = 512;
+pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 type ChunkId = (u32, i32, i32);
 
@@ -67,8 +67,8 @@ pub struct ChunkPacketCache {
     max_bytes: usize,
     entries: HashMap<ChunkPacketKey, Entry>,
     keys_by_chunk: HashMap<ChunkId, HashSet<ChunkPacketKey>>,
-    generations: BoundedMap<ChunkId, u64, 16_384>,
-    encode_once: EncodeOnceFrameCache<4_096>,
+    generations: BoundedMap<ChunkId, u64, 4_096>,
+    encode_once: EncodeOnceFrameCache<256>,
     lru: BTreeSet<(u64, ChunkPacketKey)>,
     touch_counter: u64,
     stats: ChunkPacketCacheStats,
@@ -192,7 +192,10 @@ impl ChunkPacketCache {
         if current_generation != expected_generation {
             return frame;
         }
-        if key.compression_threshold == -1 {
+        if key.compression_threshold == -1
+            && self.max_entries > 0
+            && frame.len() <= self.max_bytes
+        {
             let wire_key = WireChunkKey {
                 dim: DimIndex(key.dim),
                 cx: key.cx,

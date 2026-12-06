@@ -6950,6 +6950,96 @@ fn live_wither_bossbar_tick() {
     }
 }
 
+/// Vanilla 1.21.1 `EndDragonFight`'s `ServerBossEvent`: one stable PINK/PROGRESS
+/// bar (`"Ender Dragon"`, `play_boss_music = true`, `create_world_fog = true`)
+/// keyed at `"megu:ender-dragon"`. Broadcasts `add` on entry, `update` only
+/// when quantized progress changes (no redundant per-tick flicker), and
+/// `remove` when a player leaves the 192-block End arena or the dragon dies.
+fn live_ender_dragon_bossbar_tick() {
+    const DRAGON_BAR_ID: &str = "megu:ender-dragon";
+    const DRAGON_AUDIENCE_RADIUS_SQ: f64 = 192.0 * 192.0;
+    let dragon_etype = name_to_etype("ender_dragon");
+    let clients = client_snapshot();
+    let live_progress: Option<f32> = dragon_etype.and_then(|etype| {
+        let mob_list = village_lock(mobs());
+        let max_hp = default_mob_hp("ender_dragon").max(1.0);
+        mob_list
+            .iter()
+            .filter(|mob| mob.dim == DimId::End && mob.etype == etype)
+            .filter_map(|mob| {
+                let hp = *village_lock(&mob.hp);
+                (hp > 0.0).then_some((hp / max_hp).clamp(0.0, 1.0))
+            })
+            .next()
+    });
+    let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(progress) = live_progress else {
+        if let Some(bar) = bars.remove(DRAGON_BAR_ID) {
+            let pkt = bossbar_pkt(DRAGON_BAR_ID, 1, Some(&bar));
+            for client in clients
+                .iter()
+                .filter(|client| bar.players.contains(&client.uuid))
+            {
+                if let Ok(mut sock) = client.sock.lock() {
+                    let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+                }
+            }
+        }
+        return;
+    };
+    let audience: Vec<Arc<Client>> = clients
+        .iter()
+        .filter(|client| {
+            let (cdim, x, y, z, ..) = client_dim_pos(client);
+            cdim == DimId::End
+                && x.powi(2) + (y - 128.0).powi(2) + z.powi(2) <= DRAGON_AUDIENCE_RADIUS_SQ
+        })
+        .cloned()
+        .collect();
+    let bar = bars.entry(DRAGON_BAR_ID.to_owned()).or_insert_with(|| Bossbar {
+        name: "Ender Dragon".into(),
+        // `BossBarColor.PINK` (0) + `BossBarOverlay.PROGRESS` (0).
+        color: 0,
+        style: 0,
+        value: 1000,
+        max: 1000,
+        visible: true,
+        darken_screen: false,
+        play_boss_music: true,
+        create_world_fog: true,
+        players: HashSet::new(),
+    });
+    let previous_players = bar.players.clone();
+    let audience_uuids: HashSet<_> = audience.iter().map(|client| client.uuid).collect();
+    let entered: HashSet<_> = audience_uuids.difference(&previous_players).copied().collect();
+    let left: HashSet<_> = previous_players.difference(&audience_uuids).copied().collect();
+    bar.players = audience_uuids;
+    let new_value = ((progress * 1000.0).round() as i32).clamp(0, 1000);
+    let progress_changed = bar.max != 1000 || bar.value != new_value;
+    bar.max = 1000;
+    bar.value = new_value;
+    let add = (!entered.is_empty()).then(|| bossbar_pkt(DRAGON_BAR_ID, 0, Some(bar)));
+    let update = progress_changed.then(|| bossbar_pkt(DRAGON_BAR_ID, 2, Some(bar)));
+    let remove = (!left.is_empty()).then(|| bossbar_pkt(DRAGON_BAR_ID, 1, Some(bar)));
+    drop(bars);
+    for client in &audience {
+        if entered.contains(&client.uuid) {
+            if let (Some(pkt), Ok(mut sock)) = (&add, client.sock.lock()) {
+                let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+            }
+        } else if let (Some(pkt), Ok(mut sock)) = (&update, client.sock.lock()) {
+            let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+        }
+    }
+    if let Some(pkt) = &remove {
+        for client in clients.iter().filter(|client| left.contains(&client.uuid)) {
+            if let Ok(mut sock) = client.sock.lock() {
+                let _ = send_packet(&mut sock, 0x0a, pkt.clone());
+            }
+        }
+    }
+}
+
 fn live_raid_bar_id(dim: DimId, center: BlockPos) -> String {
     format!(
         "megu:raid-{}-{}-{}-{}",
@@ -8932,6 +9022,7 @@ fn villager_raid_tick() {
     // gate them individually inside the special-spawn tick.
     live_special_spawn_tick(&client_snapshot());
     live_wither_bossbar_tick();
+    live_ender_dragon_bossbar_tick();
     // `disableRaids` reads the same atomic `/gamerule` writes.
     if gr_disable_raids() {
         return;

@@ -2439,15 +2439,21 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
     let scaled_damage = |distance: f64| {
         base_power * ((5.0 - distance) / 5.0).max(0.0).sqrt() as f32
     };
-    for cl in client_snapshot() {
+    let cls = client_snapshot();
+    let owner_is_player = owner >= 0 && cls.iter().any(|p| p.eid == owner);
+    let pvp_allowed = !owner_is_player || effective_pvp_enabled(dim.dimension_id());
+    for cl in &cls {
         if *lk(&cl.dim) != dim {
+            continue;
+        }
+        let direct_owner = cl.eid == owner;
+        if !direct_owner && !pvp_allowed {
             continue;
         }
         let (px, py, pz, ..) = *lk(&cl.pos);
         let dd = ((px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2)).sqrt();
         // Vanilla hurts the shooter for the unscaled star damage first, then
         // excludes that entity from the nearby-entity sweep.
-        let direct_owner = cl.eid == owner;
         if (direct_owner
             || (dd < 5.0 && firework_visible([px, py, pz], 1.8)))
             && !matches!(*lk(&cl.gm), 1 | 3)
@@ -2458,7 +2464,7 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             let Some(raw) = live_mod_entity_damage_pre(raw) else {
                 continue;
             };
-            let Some((accepted, _)) = damage_after_invulnerability(&cl, raw) else {
+            let Some((accepted, _)) = damage_after_invulnerability(cl, raw) else {
                 continue;
             };
             let source = if owner >= 0 {
@@ -2466,7 +2472,7 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             } else {
                 DamageSource::new("fireworks")
             };
-            player_hurt_apply(&cl, accepted, &source, Some(raw));
+            player_hurt_apply(cl, accepted, &source, Some(raw));
         }
     }
     for mob in lk(mobs()).iter() {
@@ -2563,7 +2569,12 @@ fn wind_charge_strike_entity(
         }
         return true;
     }
-    for c in client_snapshot() {
+    let cls = client_snapshot();
+    let thrower_is_player = thrower_eid >= 0 && cls.iter().any(|p| p.eid == thrower_eid);
+    if thrower_is_player && !effective_pvp_enabled(dim.dimension_id()) {
+        return false;
+    }
+    for c in &cls {
         if *lk(&c.dim) != dim || matches!(*lk(&c.gm), 1 | 3) || c.eid == thrower_eid {
             continue;
         }
@@ -2585,11 +2596,26 @@ fn wind_charge_strike_entity(
         let Some(raw) = live_mod_entity_damage_pre(WIND_CHARGE_DIRECT_HIT_DAMAGE) else {
             continue;
         };
-        let Some((accepted, _)) = damage_after_invulnerability(&c, raw) else {
+        let eval = evaluate_shield_block(&shield_hit_ctx(c, at, raw));
+        if eval.blocked && *lk(&c.blocking) {
+            damage_shield_attempts(c, eval.durability_attempts);
+            play_world_sound(
+                dim,
+                "item.shield.block",
+                SOUND_SOURCE_PLAYERS,
+                px,
+                py,
+                pz,
+                1.0,
+                0.9,
+            );
+            return true;
+        }
+        let Some((accepted, _)) = damage_after_invulnerability(c, raw) else {
             continue;
         };
         player_hurt_apply(
-            &c,
+            c,
             accepted,
             &DamageSource::new("wind_charge"),
             Some(accepted),
@@ -5310,6 +5336,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
         owner: owner_eid,
         kind: proj_kind,
         weapon: proj_weapon,
+        pierce: proj_pierce,
         ..
     } = hit;
     let cls: Vec<Arc<Client>> = client_snapshot();
@@ -5333,6 +5360,16 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     if *lk(&c.gm) == 1 {
         return failed();
     }
+    // Vanilla `ServerPlayer.canHarmPlayer`: when PvP is disabled for this
+    // dimension, projectiles fired by another player cannot harm the victim.
+    // Self-shots (`owner_eid == veid`) stay allowed (e.g. punch-bow boosting).
+    if owner_eid >= 0
+        && owner_eid != veid
+        && cls.iter().any(|p| p.eid == owner_eid)
+        && !effective_pvp_enabled(dim.dimension_id())
+    {
+        return failed();
+    }
     // Mod-suite `EntityDamagePre` for the struck player: a cancelled
     // hit counts as a failed `hurt`.
     let Some(admg) = live_mod_entity_damage_pre(admg) else {
@@ -5340,18 +5377,30 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     };
     // `isDamageSourceBlocked` itself has no raise-time term, so the `blocking`
     // flag ANDs the evaluator's answer: a lowered shield blocks nothing.
-    let eval = evaluate_shield_block(&shield_hit_ctx(c, [ax, 0.0, az], admg));
+    // Piercing arrows (`AbstractArrow.getPierceLevel() > 0`) bypass shields.
+    let mut shield_ctx = shield_hit_ctx(c, [ax, 0.0, az], admg);
+    shield_ctx.unblockable = proj_pierce > 0;
+    let eval = evaluate_shield_block(&shield_ctx);
     let blocked_ar = eval.blocked && *lk(&c.blocking);
     // Vanilla `LivingEntity.hurt` spends the shield before the invulnerability
-    // differential: `hurtCurrentlyUsedShield` charges `1 + floor(amount)` off
-    // the raw hit, so a blocked hit inside the window still wears the shield.
+    // differential and returns `false` (no damage, no hurt anim/sound), so
+    // `AbstractArrow.onHitEntity` takes the deflection branch (`failed()`).
     if blocked_ar {
         damage_shield_attempts(c, eval.durability_attempts);
+        let (vx, vy, vz, ..) = *lk(&c.pos);
+        play_world_sound(
+            dim,
+            "item.shield.block",
+            SOUND_SOURCE_PLAYERS,
+            vx,
+            vy,
+            vz,
+            1.0,
+            0.9,
+        );
+        return failed();
     }
-    // The blocked amount is zeroed for the differential, so it neither
-    // refreshes the 20-tick window nor seeds `lastHurt`.
-    let Some((ad, _)) = damage_after_invulnerability(c, if blocked_ar { 0.0 } else { admg })
-    else {
+    let Some((ad, _)) = damage_after_invulnerability(c, admg) else {
         // `invulnerableTime > 10 && amount <= lastHurt`: `hurt` returns
         // false, so the projectile takes the deflect branch.
         return failed();
@@ -7680,6 +7729,18 @@ fn live_mob_damage_player_typed(
         let eval = evaluate_shield_block(&shield_hit_ctx(player, origin, damage));
         if eval.blocked && *lk(&player.blocking) {
             damage_shield_attempts(player, eval.durability_attempts);
+            let (px, py, pz, ..) = *lk(&player.pos);
+            let pdim = *lk(&player.dim);
+            play_world_sound(
+                pdim,
+                "item.shield.block",
+                SOUND_SOURCE_PLAYERS,
+                px,
+                py,
+                pz,
+                1.0,
+                0.9,
+            );
             return false;
         }
     }
@@ -7736,6 +7797,18 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         let eval = evaluate_shield_block(&ctx);
         if eval.blocked && *lk(&player.blocking) {
             damage_shield_attempts(player, eval.durability_attempts);
+            let (px, py, pz, ..) = *lk(&player.pos);
+            let pdim = *lk(&player.dim);
+            play_world_sound(
+                pdim,
+                "item.shield.block",
+                SOUND_SOURCE_PLAYERS,
+                px,
+                py,
+                pz,
+                1.0,
+                0.9,
+            );
             if eval.disable_ticks.is_some() {
                 apply_shield_disable(player);
             }

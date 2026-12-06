@@ -3103,8 +3103,27 @@ impl SC {
     }
 }
 
-// bound on the shared quart -> biome cache
-const BIO_CAP: usize = 1 << 18;
+// bound on the shared quart -> biome cache (scaled down on <= 2.5 GiB hosts)
+const BIO_CAP: usize = 1 << 15;
+const BIO_NONE_CAP: usize = 1 << 14;
+
+#[inline]
+fn bio_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        BIO_CAP / 2
+    } else {
+        BIO_CAP
+    }
+}
+
+#[inline]
+fn bio_none_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        BIO_NONE_CAP / 2
+    } else {
+        BIO_NONE_CAP
+    }
+}
 
 /// One router entry: either a resource name or an inline density-function object.
 fn router_df(g: &mut Gen, files: &HashMap<String, Vec<u8>>, j: &J) -> Option<usize> {
@@ -4435,19 +4454,56 @@ fn share_nofeat() -> bool {
     *NOFEAT.get_or_init(|| env_flag!("MEGU_NOFEAT"))
 }
 
-const BASE_CACHE_CAP: usize = 384;
-const BEARD_CACHE_CAP: usize = 512;
-const COL_CACHE_CAP: usize = 512;
+const BASE_CACHE_CAP: usize = 64;
+const BEARD_CACHE_CAP: usize = 128;
+const COL_CACHE_CAP: usize = 128;
+const PRELIM_CACHE_CAP: usize = 512;
+
+#[inline]
+fn base_cache_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        BASE_CACHE_CAP / 2
+    } else {
+        BASE_CACHE_CAP
+    }
+}
+
+#[inline]
+fn beard_cache_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        BEARD_CACHE_CAP / 2
+    } else {
+        BEARD_CACHE_CAP
+    }
+}
+
+#[inline]
+fn col_cache_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        COL_CACHE_CAP / 2
+    } else {
+        COL_CACHE_CAP
+    }
+}
+
+#[inline]
+fn prelim_cache_cap() -> usize {
+    if crate::connection_limits::low_memory_mode() {
+        PRELIM_CACHE_CAP / 2
+    } else {
+        PRELIM_CACHE_CAP
+    }
+}
 
 impl TerrainShare {
     fn new() -> Self {
         TerrainShare {
-            bases: FlightCache::new(Some(BASE_CACHE_CAP)),
-            beards: FlightCache::new(Some(BEARD_CACHE_CAP)),
-            cols: FlightCache::new(Some(COL_CACHE_CAP)),
-            // A chunk's surface pass touches a 5x5 quart window; the bound keeps one
-            // round's worth (~2k) resident the way the column caps do.
-            prelims: FlightCache::new(Some(4096)),
+            bases: FlightCache::new(Some(base_cache_cap())),
+            beards: FlightCache::new(Some(beard_cache_cap())),
+            cols: FlightCache::new(Some(col_cache_cap())),
+            // A chunk's surface pass touches a 5x5 quart window; the bound keeps
+            // the active neighborhood resident without holding thousands of stale entries.
+            prelims: FlightCache::new(Some(prelim_cache_cap())),
             base_surf: Mutex::new(HashMap::default()),
         }
     }
@@ -11371,7 +11427,8 @@ impl Gen {
                 }
             }
         }
-        while self.bioq_ord.len() > BIO_CAP {
+        let bio_limit = bio_cap();
+        while self.bioq_ord.len() > bio_limit {
             if let Some(old) = self.bioq_ord.pop_front() {
                 self.bioq.remove(&old);
             }
@@ -13472,7 +13529,7 @@ impl Gen {
                 continue;
             }
             self.col_ord.push_back((cx, cz));
-            if self.col_ord.len() > COL_CACHE_CAP {
+            if self.col_ord.len() > col_cache_cap() {
                 let old = self.col_ord.pop_front().unwrap();
                 self.col_c.remove(&old);
             }
@@ -13903,7 +13960,7 @@ impl Gen {
             return Some(v.clone());
         }
         self.beard_ord.push_back((cx, cz));
-        if self.beard_ord.len() > BEARD_CACHE_CAP {
+        if self.beard_ord.len() > beard_cache_cap() {
             if let Some(old) = self.beard_ord.pop_front() {
                 self.beard_c.remove(&old);
             }
@@ -14038,7 +14095,7 @@ impl Gen {
         // final columns need the structure data this build could not ask for.
         if self.beard_depth == 0 {
             self.col_ord.push_back((cx, cz));
-            if self.col_ord.len() > COL_CACHE_CAP {
+            if self.col_ord.len() > col_cache_cap() {
                 let old = self.col_ord.pop_front().unwrap();
                 self.col_c.remove(&old);
             }
@@ -14086,7 +14143,7 @@ impl Gen {
             None => self.build_cols(cx, cz, false).map(std::sync::Arc::new),
         }?;
         self.base_ord.push_back((cx, cz));
-        if self.base_ord.len() > BASE_CACHE_CAP {
+        if self.base_ord.len() > base_cache_cap() {
             if let Some(old) = self.base_ord.pop_front() {
                 self.base_c.remove(&old);
             }
@@ -19478,7 +19535,7 @@ impl Gen {
         if last.is_none() {
             self.bioq_none.insert((qx, qy, qz), best.1);
             self.bioq_none_ord.push_back((qx, qy, qz));
-            if self.bioq_none_ord.len() > 65536 {
+            if self.bioq_none_ord.len() > bio_none_cap() {
                 if let Some(old) = self.bioq_none_ord.pop_front() {
                     self.bioq_none.remove(&old);
                 }

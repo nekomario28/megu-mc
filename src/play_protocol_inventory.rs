@@ -396,6 +396,54 @@ fn open_shulker_window_rows(open: (ContainerKey, Option<ContainerKey>)) -> Optio
         .then_some(27)
 }
 
+/// Vanilla 1.21.1 `AbstractFurnaceMenu.stillValid` -> `Container.stillValidBlockEntity`
+/// (`Player.canInteractWithBlock(pos, 4.0)`): same dimension, block is still a
+/// furnace/blast_furnace/smoker in the block registry, and within reach.
+fn furnace_still_valid(c: &Client, fp: DimBlockPos) -> bool {
+    if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != fp.0 {
+        return false;
+    }
+    let block_ok = breg().is_some_and(|reg| {
+        furnace_kind_name(reg.name_of(block_at_dim(fp.0, fp.1, fp.2, fp.3))).is_some()
+    });
+    block_ok && can_interact_with_block(c, (fp.1, fp.2, fp.3), 4.0)
+}
+
+/// Close a client's open furnace window (id 2) cleanly by clearing server state
+/// and emitting `ClientboundContainerClosePacket` (`0x12`).
+fn close_furnace_window(c: &Client) {
+    *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(mut sock) = c.sock.lock() {
+        let _ = send_packet(&mut sock, 0x12, vec![2u8]);
+    }
+}
+
+/// Broadcast furnace slot and property updates to every other live viewer of
+/// `fp`, and close any viewer whose open menu no longer passes `stillValid`.
+fn sync_furnace_viewers(
+    fp: DimBlockPos,
+    exclude_eid: i32,
+    slots: &[Stack; 3],
+    props: (i32, i32, i32, i32),
+) {
+    for viewer in client_snapshot() {
+        if *viewer.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) != Some(fp) {
+            continue;
+        }
+        if !furnace_still_valid(&viewer, fp) {
+            close_furnace_window(&viewer);
+            continue;
+        }
+        if viewer.eid == exclude_eid {
+            continue;
+        }
+        for (wsl, st) in slots.iter().enumerate() {
+            resync_slot(&viewer, 2, wsl as i16, st);
+        }
+        send_furnace_progress(&viewer, props.0, props.1, props.2, props.3);
+    }
+}
+
 fn play_c2s_window_click_mode0(
     me: &Arc<Client>,
     slot: i16,
@@ -495,6 +543,10 @@ fn play_c2s_window_click_mode0(
     }
     let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(fp) = furnace_pos {
+        if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
+            close_furnace_window(me);
+            return PlayPacketControl::Skip;
+        }
         let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
         let f = fs.entry(fp).or_insert_with(Furnace::empty);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -665,8 +717,9 @@ fn play_c2s_window_click_mode0(
                 *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
             }
         }
-        // Snapshot the changed slots before acquiring the socket mutex.
+        // Snapshot the changed slots and properties before acquiring the socket mutex.
         let slots = [f.input.clone(), f.fuel.clone(), f.output.clone()];
+        let props = (f.burn_left, f.lit_duration, f.progress, f.cook_total);
         let player_slot = (3..39).contains(&slot).then(|| {
             (
                 slot,
@@ -696,6 +749,9 @@ fn play_c2s_window_click_mode0(
         }
         if slot == -999 || (0..39).contains(&slot) {
             resync_slot(me, 255, -1, &cursor);
+        }
+        if (0..3).contains(&slot) {
+            sync_furnace_viewers(fp, me.eid, &slots, props);
         }
         wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
         return PlayPacketControl::Skip;
@@ -1102,6 +1158,10 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
 
     let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(fp) = furnace_pos {
+        if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
+            close_furnace_window(me);
+            return PlayPacketControl::Skip;
+        }
         if !(0..39).contains(&slot) {
             return PlayPacketControl::Skip;
         }
@@ -1143,6 +1203,18 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             }
         };
         let hand = inv.get(&hand_slot).cloned().unwrap_or_default();
+        let sync_snap = (slot < 3).then(|| {
+            let f = fs.get(&fp);
+            let slots = [
+                f.map(|f| f.input.clone()).unwrap_or_default(),
+                f.map(|f| f.fuel.clone()).unwrap_or_default(),
+                f.map(|f| f.output.clone()).unwrap_or_default(),
+            ];
+            let props = f.map_or((0, 0, 0, 0), |f| {
+                (f.burn_left, f.lit_duration, f.progress, f.cook_total)
+            });
+            (slots, props)
+        });
         drop(inv);
         drop(fs);
         resync_slot(me, 2, slot, &clicked);
@@ -1150,6 +1222,9 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             resync_slot(me, 0, hand_slot, &hand);
         } else if slot != hand_slot - 6 {
             resync_slot(me, 2, hand_slot - 6, &hand);
+        }
+        if let Some((slots, props)) = sync_snap {
+            sync_furnace_viewers(fp, me.eid, &slots, props);
         }
         wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
         return PlayPacketControl::Handled;
@@ -1372,6 +1447,12 @@ fn play_c2s_window_click_mode6(
         }
     }
     let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(fp) = furnace_pos {
+        if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
+            close_furnace_window(me);
+            return PlayPacketControl::Skip;
+        }
+    }
     let table_open = *me.open_table.lock().unwrap_or_else(|e| e.into_inner());
     let forward = button == 0;
 
@@ -1569,6 +1650,24 @@ fn play_c2s_window_click_mode6(
     if let Ok(mut w) = me.sock.lock() {
         let _ = send_packet(&mut w, 0x15, pc);
     }
+    if let Some(fp) = furnace_pos {
+        let (slots, props) = {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.get(&fp);
+            (
+                [
+                    f.map(|f| f.input.clone()).unwrap_or_default(),
+                    f.map(|f| f.fuel.clone()).unwrap_or_default(),
+                    f.map(|f| f.output.clone()).unwrap_or_default(),
+                ],
+                f.map_or((0, 0, 0, 0), |f| {
+                    (f.burn_left, f.lit_duration, f.progress, f.cook_total)
+                }),
+            )
+        };
+        sync_furnace_viewers(fp, me.eid, &slots, props);
+        wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
+    }
     PlayPacketControl::Handled
 }
 
@@ -1717,6 +1816,10 @@ fn play_c2s_window_click_mode14(
         return PlayPacketControl::Skip;
     }
     if let Some(fp) = furnace_pos {
+        if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
+            close_furnace_window(me);
+            return PlayPacketControl::Skip;
+        }
         // window: 0 input,1 fuel,2 output | 3..38 inv(key=slot+6)
         let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -1921,7 +2024,18 @@ fn play_c2s_window_click_mode14(
             } else {
                 (0, 0, Vec::new())
             };
+            let slots = [
+                fs.get(&fp).map(|f| f.input.clone()).unwrap_or_default(),
+                fs.get(&fp).map(|f| f.fuel.clone()).unwrap_or_default(),
+                fs.get(&fp).map(|f| f.output.clone()).unwrap_or_default(),
+            ];
+            let props = fs.get(&fp).map_or((0, 0, 0, 0), |f| {
+                (f.burn_left, f.lit_duration, f.progress, f.cook_total)
+            });
+            drop(inv);
+            drop(fs);
             resync_slot(me, 2, slot, &cur_st);
+            sync_furnace_viewers(fp, me.eid, &slots, props);
             wake_furnace_at(fp.0, fp.1, fp.2, fp.3);
         }
         return PlayPacketControl::Skip;

@@ -164,6 +164,7 @@ const META_INDEX_CAT_COLLAR: u8 = 22;
 const POSE_STANDING: i32 = 0;
 const POSE_FALL_FLYING: i32 = 1;
 const POSE_SLEEPING: i32 = 2;
+const POSE_SWIMMING: i32 = 3;
 const POSE_CROUCHING: i32 = 5;
 
 /// One metadata payload, typed by the serializer that owns its layout: the wire
@@ -467,17 +468,117 @@ fn encode_set_entity_data_checked(eid: i32, entries: &[MetaEntry]) -> Vec<u8> {
     encode_set_entity_data(eid, entries)
 }
 
-/// `Entity.DATA_SHARED_FLAGS` (sneak `0x02`, sprint `0x08`, gliding `0x80`)
-/// plus the pose it implies — the body vanilla's entity-action writer
-/// broadcasts after a sneak, sprint or glide edge.
-fn encode_player_pose_metadata(eid: i32, sneak: bool, sprint: bool, glide: bool) -> Vec<u8> {
-    let flags = (u8::from(sneak) * 0x02) | (u8::from(sprint) * 0x08) | (u8::from(glide) * 0x80);
+/// Pack vanilla 1.21.1 `Entity.DATA_SHARED_FLAGS` (sneak `0x02`, sprint `0x08`,
+/// swimming `0x10`, invisible `0x20`, glowing `0x40`, gliding `0x80`) and
+/// derive the matching `Pose` ordinal (`Player.updatePlayerPose`).
+fn player_pose_and_flags(
+    sneak: bool,
+    sprint: bool,
+    swimming: bool,
+    invisible: bool,
+    glowing: bool,
+    glide: bool,
+    sleeping: bool,
+) -> (u8, i32) {
+    let flags = (u8::from(sneak) * 0x02)
+        | (u8::from(sprint) * 0x08)
+        | (u8::from(swimming) * 0x10)
+        | (u8::from(invisible) * 0x20)
+        | (u8::from(glowing) * 0x40)
+        | (u8::from(glide) * 0x80);
     let pose = if glide {
         POSE_FALL_FLYING
+    } else if sleeping {
+        POSE_SLEEPING
+    } else if swimming {
+        POSE_SWIMMING
     } else if sneak {
         POSE_CROUCHING
     } else {
         POSE_STANDING
+    };
+    (flags, pose)
+}
+
+/// Snapshot a live player's shared entity flags, pose, and optional sleeping
+/// bed coordinate (`Player.updateSwimming` + active status effects).
+fn player_client_shared_state(
+    player: &Client,
+    sneak: bool,
+    sprint: bool,
+    glide: bool,
+) -> (u8, i32, Option<(i32, i32, i32)>) {
+    let (px, py, pz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *player.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let swimming =
+        sprint && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
+    let (invisible, glowing) = {
+        let effs = player.effs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            effs.iter().any(|e| e.id == 13 && e.left > 0),
+            effs.iter().any(|e| e.id == 23 && e.left > 0),
+        )
+    };
+    let sleeping_bed = player
+        .sleeping
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.bed);
+    let (flags, pose) = player_pose_and_flags(
+        sneak,
+        sprint,
+        swimming,
+        invisible,
+        glowing,
+        glide,
+        sleeping_bed.is_some(),
+    );
+    (flags, pose, sleeping_bed)
+}
+
+/// Full initial `set_entity_data` (`0x58`) payload sent when a remote player
+/// enters another client's tracking set (`ServerEntity.sendPairingData`):
+/// shared flags, pose, optional sleeping position, skin customisation layers,
+/// and main hand.
+fn player_spawn_metadata_packet(player: &Client) -> Vec<u8> {
+    let sneak = *player.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sprint = *player.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let glide = *player.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let (flags, pose, sleeping_bed) = player_client_shared_state(player, sneak, sprint, glide);
+    let info = player_client_information(player);
+    let mut entries = vec![
+        MetaEntry::new(META_INDEX_SHARED_FLAGS, MetaValue::Byte(flags)),
+        MetaEntry::new(META_INDEX_POSE, MetaValue::Pose(pose)),
+        MetaEntry::new(
+            META_INDEX_MODEL_CUSTOMISATION,
+            MetaValue::Byte(info.model_customisation),
+        ),
+        MetaEntry::new(
+            META_INDEX_MAIN_HAND,
+            MetaValue::Byte(info.main_hand.wire_id()),
+        ),
+    ];
+    if let Some(bed) = sleeping_bed {
+        entries.push(MetaEntry::new(
+            META_INDEX_SLEEPING_POS,
+            MetaValue::OptionalBlockPos(Some(bed)),
+        ));
+    }
+    encode_set_entity_data_checked(player.eid, &entries)
+}
+
+/// `Entity.DATA_SHARED_FLAGS` (sneak `0x02`, sprint `0x08`, swimming `0x10`,
+/// invisible `0x20`, glowing `0x40`, gliding `0x80`) plus the pose it implies —
+/// the body vanilla's entity-action writer broadcasts after a sneak, sprint or
+/// glide edge, merging live swimming/glowing/invisibility/sleeping state when
+/// the player is registered.
+fn encode_player_pose_metadata(eid: i32, sneak: bool, sprint: bool, glide: bool) -> Vec<u8> {
+    let (flags, pose) = if let Some(player) = client_snapshot().into_iter().find(|c| c.eid == eid) {
+        let (flags, pose, _) = player_client_shared_state(&player, sneak, sprint, glide);
+        (flags, pose)
+    } else {
+        player_pose_and_flags(sneak, sprint, false, false, false, glide, false)
     };
     encode_set_entity_data_checked(
         eid,
@@ -4022,7 +4123,10 @@ impl SpawnDescriptor {
                 packets
             }
             Self::Player(player) => {
-                let mut packets = vec![(0x01, spawn_player(player))];
+                let mut packets = vec![
+                    (0x01, spawn_player(player)),
+                    (0x58, player_spawn_metadata_packet(player)),
+                ];
                 // SetEquipment trails the spawn so an observer sees the
                 // player's held item and armor from the first frame.
                 if let Some(equipment) = player_equipment_packet(player) {
@@ -12968,12 +13072,28 @@ fn aeronautics_portal_remember_endpoint(
 #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
 fn aeronautics_portal_gate_spec(
     gate: &mod_offload::portal_link::PortalGateLink,
+    reverse: bool,
 ) -> Result<megu_proto::seamless_portal::SeamlessGateSpec, String> {
-    let source_raw = u32::try_from(gate.source_dim).map_err(|_| "negative source dimension".to_string())?;
-    let target_raw = u32::try_from(gate.target_dim).map_err(|_| "negative target dimension".to_string())?;
+    let (src_dim_i32, dst_dim_i32, src_frame, dst_frame) = if reverse {
+        (
+            gate.target_dim,
+            gate.source_dim,
+            &gate.target_frame,
+            &gate.source_frame,
+        )
+    } else {
+        (
+            gate.source_dim,
+            gate.target_dim,
+            &gate.source_frame,
+            &gate.target_frame,
+        )
+    };
+    let source_raw = u32::try_from(src_dim_i32).map_err(|_| "negative source dimension".to_string())?;
+    let target_raw = u32::try_from(dst_dim_i32).map_err(|_| "negative target dimension".to_string())?;
     let source_dim = DimId::from_raw(source_raw);
     let target_dim = DimId::from_raw(target_raw);
-    for frame in [&gate.source_frame, &gate.target_frame] {
+    for frame in [src_frame, dst_frame] {
         if frame.u[1].abs() > 1.0e-6
             || frame.u[0].hypot(frame.u[2]) < 1.0 - 1.0e-6
             || (frame.v[1] - 1.0).abs() > 1.0e-6
@@ -12981,25 +13101,30 @@ fn aeronautics_portal_gate_spec(
             return Err("gate aperture is not a vertical portal frame".to_string());
         }
     }
-    let (su, tu) = (gate.source_frame.u, gate.target_frame.u);
+    let (su, tu) = (src_frame.u, dst_frame.u);
     let dot = (su[0] * tu[0] + su[2] * tu[2]).clamp(-1.0, 1.0);
     let cross_y = su[0] * tu[2] - su[2] * tu[0];
     let yaw_delta_deg = (-cross_y.atan2(dot).to_degrees()) as f32;
+    let scale_ratio = if reverse && gate.scale > 0.0 {
+        (1.0 / gate.scale) as f32
+    } else {
+        gate.scale as f32
+    };
     let f32x3 = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
     let spec = megu_proto::seamless_portal::SeamlessGateSpec {
         gate_id: gate.gate_id,
         source_dim: seamless_dimension_wire_id(source_dim),
         target_dim: seamless_dimension_wire_id(target_dim),
-        source_center: gate.source_frame.origin,
-        source_normal: f32x3(gate.source_frame.n),
-        source_right: f32x3(gate.source_frame.u),
-        source_up: f32x3(gate.source_frame.v),
-        half_width: gate.source_frame.half_u as f32,
-        half_height: gate.source_frame.half_v as f32,
-        target_center: gate.target_frame.origin,
-        target_normal: f32x3(gate.target_frame.n),
+        source_center: src_frame.origin,
+        source_normal: f32x3(src_frame.n),
+        source_right: f32x3(src_frame.u),
+        source_up: f32x3(src_frame.v),
+        half_width: src_frame.half_u as f32,
+        half_height: src_frame.half_v as f32,
+        target_center: dst_frame.origin,
+        target_normal: f32x3(dst_frame.n),
         yaw_delta_deg,
-        scale_ratio: gate.scale as f32,
+        scale_ratio,
         max_recursion: megu_proto::seamless_portal::DEFAULT_GATE_MAX_RECURSION,
     };
     spec.validate().map_err(|error| format!("MSP1 gate rejected: {error}"))?;
@@ -13083,9 +13208,25 @@ fn register_aeronautics_portal_gate_pair(
         aeronautics_portal_remember_endpoint(&mut endpoints, target_dim, target_frame, gate_id);
     }
     broadcast_aeronautics_portal_link_table();
-    match aeronautics_portal_gate_spec(&link) {
-        Ok(spec) => broadcast_aeronautics_portal_packet(&SeamlessPortalPacket::RegisterGate(spec)),
-        Err(error) => eprintln!("[aero] portal gate {gate_id} visual sync skipped: {error}"),
+    let forward_spec = aeronautics_portal_gate_spec(&link, false);
+    let reverse_spec = aeronautics_portal_gate_spec(&link, true);
+    for client in client_snapshot() {
+        let cdim = (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+        if link.source_dim != cdim && link.target_dim != cdim {
+            continue;
+        }
+        let oriented = if link.target_dim == cdim && link.source_dim != cdim {
+            &reverse_spec
+        } else {
+            &forward_spec
+        };
+        match oriented {
+            Ok(spec) => send_seamless_portal_packet(
+                &client,
+                &SeamlessPortalPacket::RegisterGate(spec.clone()),
+            ),
+            Err(error) => eprintln!("[aero] portal gate {gate_id} visual sync skipped: {error}"),
+        }
     }
 }
 
@@ -13185,7 +13326,8 @@ fn aeronautics_portal_sync_for_client(me: &Client) {
         if gate.source_dim != dim && gate.target_dim != dim {
             continue;
         }
-        match aeronautics_portal_gate_spec(gate) {
+        let reverse = gate.target_dim == dim && gate.source_dim != dim;
+        match aeronautics_portal_gate_spec(gate, reverse) {
             Ok(spec) => send_seamless_portal_packet(me, &SeamlessPortalPacket::RegisterGate(spec)),
             Err(error) => eprintln!("[aero] portal gate {} visual sync skipped: {error}", gate.gate_id),
         }

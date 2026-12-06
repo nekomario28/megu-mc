@@ -4290,6 +4290,40 @@ fn dispense_shulker_box(dim: DimId, pos: BlockPos, item_name: &str, stack: &Stac
     true
 }
 
+/// `BucketItem.emptyContents` ultrawarm evaporation: water placed in an
+/// ultrawarm dimension (`dimension_type.ultrawarm`, e.g. the Nether)
+/// evaporates immediately with `block.fire.extinguish` and `large_smoke`
+/// particles instead of placing a water source block.
+fn evaporate_water_in_ultrawarm(dim: DimId, pos: BlockPos) {
+    let (cx, cy, cz) = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+    let rand_unit = || ((world_rng::next_u64() & 0xffff) as f32) / 65536.0;
+    let pitch = 2.6 + (rand_unit() - rand_unit()) * 0.8;
+    play_world_sound(
+        dim,
+        "block.fire.extinguish",
+        SOUND_SOURCE_BLOCKS,
+        cx,
+        cy,
+        cz,
+        0.5,
+        pitch,
+    );
+    if let Some(pid) = particle_id("large_smoke") {
+        let mut packet = Vec::with_capacity(48);
+        packet.push(0u8); // longDistance = false (32-block radius)
+        packet.extend_from_slice(&cx.to_be_bytes());
+        packet.extend_from_slice(&cy.to_be_bytes());
+        packet.extend_from_slice(&cz.to_be_bytes());
+        packet.extend_from_slice(&0.35f32.to_be_bytes());
+        packet.extend_from_slice(&0.35f32.to_be_bytes());
+        packet.extend_from_slice(&0.35f32.to_be_bytes());
+        packet.extend_from_slice(&0.0f32.to_be_bytes());
+        packet.extend_from_slice(&8i32.to_be_bytes());
+        write_varint(&mut packet, i64::from(pid));
+        broadcast_near(dim, cx, cy, cz, -1, |_c| (0x29, packet.clone()));
+    }
+}
+
 /// `BucketDispenseItemBehavior`/`EmptyBucketDispenseItemBehavior`: filled
 /// fluid buckets place a source block and leave an empty bucket; an empty
 /// bucket scoops a matching source and leaves the filled bucket. Vanilla
@@ -4310,6 +4344,10 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         if !(reg.is_air(target) || reg.is_replaceable(target)) {
             return None;
         }
+        if fluid_name == "minecraft:water" && dim_ultrawarm(dim) {
+            evaporate_water_in_ultrawarm(dim, pos);
+            return name_to_item("bucket");
+        }
         let base = name_to_state(fluid_name.strip_prefix("minecraft:").unwrap_or(fluid_name))?;
         let source = if fluid_name == "minecraft:powder_snow" {
             base
@@ -4320,13 +4358,14 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         note_block_update_dim(dim, pos.0, pos.1, pos.2, source);
         return name_to_item("bucket");
     }
-    // Empty bucket: scoop a source fluid.
+    // Empty bucket: scoop a source fluid or powder snow.
     let is_source = reg.get_prop(target, "level").as_deref() == Some("0")
         || matches!(target_name, "minecraft:water" | "minecraft:lava")
             && reg.get_prop(target, "level").is_none();
     let filled = match target_name {
         "minecraft:water" if is_source => "water_bucket",
         "minecraft:lava" if is_source => "lava_bucket",
+        "minecraft:powder_snow" => "powder_snow_bucket",
         _ => return None,
     };
     set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -19309,14 +19348,17 @@ const POTION_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
 const POTION_FACTS_GENERATOR: &str = "tools/vanilla_data/gen_vanilla_data.sh";
 const POTION_FACTS_EXTRACTOR: &str = "tools/vanilla_data/Extract.java";
 
-/// One `BuiltInRegistries.MOB_EFFECT` row: the bare registry path and
+/// One `BuiltInRegistries.MOB_EFFECT` row: the bare registry path,
 /// `StatusEffect.isInstant()` (the `MobEffect.isInstantenous()` the potion codec
 /// and `/effect` speak of), which decides whether an effect applies once on
-/// grant or becomes a timed instance.
+/// grant or becomes a timed instance, and whether `StatusEffect.getCategory()`
+/// is `HARMFUL` (used for PvP filtering on player-thrown splash/lingering
+/// potions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MobEffectFact {
     name: &'static str,
     is_instantenous: bool,
+    is_harmful: bool,
 }
 
 /// One `BuiltInRegistries.POTION` row. `effects` is `Potion.getEffects()` in
@@ -19449,9 +19491,21 @@ fn parse_potion_facts(bytes: &[u8]) -> Result<PotionFactsTable, String> {
         if js(row, "is_instantenous").is_none() {
             return Err(format!("mob effect {name} has no is_instantenous column"));
         }
+        let category = jstr(row, "category")
+            .ok_or_else(|| format!("mob effect {name} has no category column"))?;
+        let is_harmful = match category.as_str() {
+            "harmful" => true,
+            "beneficial" | "neutral" => false,
+            other => {
+                return Err(format!(
+                    "mob effect {name} has unknown category {other:?}"
+                ));
+            }
+        };
         mob_effects.push(MobEffectFact {
             name: leak_potion_name(path),
             is_instantenous: jbool(row, "is_instantenous", false),
+            is_harmful,
         });
     }
 
@@ -19934,6 +19988,7 @@ fn potion_apply_effect(
     effect: &CustomPotionEffect,
     duration_scale: f32,
     instant_scale: f32,
+    skip_harmful: bool,
 ) {
     let facts = potion_facts();
     let row = usize::try_from(effect.effect)
@@ -19943,6 +19998,9 @@ fn potion_apply_effect(
         note_unresolved_potion_effect(effect.effect, facts.mob_effects.len());
         return;
     };
+    if skip_harmful && row.is_harmful {
+        return;
+    }
     if row.is_instantenous {
         if !apply_instant_potion_effect(c, row.name, effect.amplifier, instant_scale) {
             note_unported_instant_effect(row.name);
@@ -19964,16 +20022,26 @@ fn potion_apply_to_player(
     duration_scale: f32,
     instant_scale: f32,
 ) {
+    potion_apply_to_player_filtered(c, contents, duration_scale, instant_scale, false);
+}
+
+fn potion_apply_to_player_filtered(
+    c: &Client,
+    contents: &LivePotionContents,
+    duration_scale: f32,
+    instant_scale: f32,
+    skip_harmful: bool,
+) {
     // `PotionContents.forEachEffect` yields the base potion's
     // `Potion.getEffects()` rows and then the component's `custom_effects`; both
     // are `MobEffectInstance`s, so both take the same apply path.
     if let Some(kind) = contents.kind {
         for effect in potion_effect_specs(kind) {
-            potion_apply_effect(c, effect, duration_scale, instant_scale);
+            potion_apply_effect(c, effect, duration_scale, instant_scale, skip_harmful);
         }
     }
     for effect in &contents.custom_effects {
-        potion_apply_effect(c, effect, duration_scale, instant_scale);
+        potion_apply_effect(c, effect, duration_scale, instant_scale, skip_harmful);
     }
 }
 
@@ -20070,6 +20138,7 @@ fn live_potion_projectiles() -> &'static Mutex<Vec<LivePotionProjectile>> {
 #[derive(Clone, Debug)]
 struct LivePotionCloud {
     eid: i32,
+    owner: i32,
     dim: DimId,
     /// The lingering cloud's `PotionContents` (`AreaEffectCloud` keeps the
     /// potion component, custom effects included).
@@ -20151,11 +20220,13 @@ fn spawn_brewed_potion_projectile(
 
 fn potion_effect_area_apply(
     dim: DimId,
+    owner: Option<i32>,
     pos: [f64; 3],
     contents: &LivePotionContents,
     lingering: bool,
     players: &[Arc<Client>],
 ) {
+    let pvp_enabled = effective_pvp_enabled(dim.dimension_id());
     for player in players.iter().filter(|player| {
         *player.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim && !player.is_spectator()
     }) {
@@ -20168,17 +20239,25 @@ fn potion_effect_area_apply(
         }
         let scale = if direct { 1.0 } else { (1.0 - distance / 4.0).max(0.0) };
         let duration_scale = scale * if lingering { 0.25 } else { 1.0 };
-        potion_apply_to_player(player, contents, duration_scale as f32, scale as f32);
+        let skip_harmful = !pvp_enabled && owner.is_some_and(|thrower| thrower != player.eid);
+        potion_apply_to_player_filtered(
+            player,
+            contents,
+            duration_scale as f32,
+            scale as f32,
+            skip_harmful,
+        );
     }
 }
 
-fn spawn_brewed_potion_cloud(dim: DimId, pos: [f64; 3], contents: LivePotionContents) {
+fn spawn_brewed_potion_cloud(dim: DimId, owner: i32, pos: [f64; 3], contents: LivePotionContents) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     live_potion_clouds()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(LivePotionCloud {
             eid,
+            owner,
             dim,
             contents,
             x: pos[0],
@@ -20243,12 +20322,20 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
     }
     for impact in impacts {
         let pos = [impact.x, impact.y, impact.z];
-        potion_effect_area_apply(impact.dim, pos, &impact.contents, impact.lingering, players);
+        potion_effect_area_apply(
+            impact.dim,
+            Some(impact.owner),
+            pos,
+            &impact.contents,
+            impact.lingering,
+            players,
+        );
         if impact.lingering {
-            spawn_brewed_potion_cloud(impact.dim, pos, impact.contents);
+            spawn_brewed_potion_cloud(impact.dim, impact.owner, pos, impact.contents);
         }
     }
     let mut expired = Vec::new();
+    let mut pulses = Vec::new();
     {
         let mut clouds = live_potion_clouds()
             .lock()
@@ -20260,16 +20347,18 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
                 return false;
             }
             if cloud.left % server_ticks(5).max(1) as u16 == 0 {
-                potion_effect_area_apply(
+                pulses.push((
                     cloud.dim,
+                    cloud.owner,
                     [cloud.x, cloud.y, cloud.z],
-                    &cloud.contents,
-                    true,
-                    players,
-                );
+                    cloud.contents.clone(),
+                ));
             }
             true
         });
+    }
+    for (dim, owner, pos, contents) in pulses {
+        potion_effect_area_apply(dim, Some(owner), pos, &contents, true, players);
     }
     for eid in expired {
         broadcast_seen_destroy(eid);
@@ -33512,6 +33601,158 @@ mod vp2_potion_and_entity_item_tests {
                 .is_empty(),
             "an instantaneous effect never enters the live effect store"
         );
+    }
+
+    /// Splash and lingering potions thrown by another player skip harmful
+    /// effects (including instant damage) when `effective_pvp_enabled(dim)` is
+    /// false, while still allowing beneficial effects, self-throw, and all
+    /// effects when PvP is enabled.
+    #[test]
+    fn splash_and_lingering_potions_respect_effective_pvp_enabled() {
+        if !potion_facts_test_ready() {
+            return;
+        }
+        let _guard = crate::world_guard();
+        struct ResetPvp;
+        impl std::ops::Drop for ResetPvp {
+            fn drop(&mut self) {
+                apply_runtime_server_config(None, None, None, Some(true), None, None);
+            }
+        }
+        let _reset_pvp = ResetPvp;
+        let (thrower, _p1) = crate::effect_tests::client_pair_with_eid(42_911);
+        let (target, _p2) = crate::effect_tests::client_pair_with_eid(42_912);
+        let thrower = Arc::new(thrower);
+        let target = Arc::new(target);
+        let pos = [10.0, 64.0, 10.0];
+        *thrower.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *target.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *thrower.pos.lock().unwrap_or_else(|e| e.into_inner()) = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *target.pos.lock().unwrap_or_else(|e| e.into_inner()) = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *thrower.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+
+        let make_contents = |item_id_str: &str, json: &str| {
+            let item = with_component(loot_item(item_id_str, 1), "minecraft:potion_contents", json);
+            let (item_id, _, comps) = loot_item_to_stack(&item, None).expect("component encodes");
+            live_potion_contents(&(item_id, 1, comps)).expect("decodes")
+        };
+
+        let harming = make_contents("minecraft:splash_potion", r#"{"potion":"minecraft:harming"}"#);
+        let poison = make_contents("minecraft:lingering_potion", r#"{"potion":"minecraft:poison"}"#);
+        let turtle = make_contents("minecraft:splash_potion", r#"{"potion":"minecraft:turtle_master"}"#);
+        let healing = make_contents("minecraft:splash_potion", r#"{"potion":"minecraft:healing"}"#);
+
+        let players = vec![Arc::clone(&thrower), Arc::clone(&target)];
+        let poison_id =
+            effects::effect_internal_id(effects::effect_registry_id("poison").unwrap()).unwrap();
+        let slowness_id =
+            effects::effect_internal_id(effects::effect_registry_id("slowness").unwrap()).unwrap();
+        let resistance_id =
+            effects::effect_internal_id(effects::effect_registry_id("resistance").unwrap()).unwrap();
+
+        apply_runtime_server_config(None, None, None, Some(false), None, None);
+
+        // Harmful instant damage: target spared, self-throw still hurts thrower.
+        potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
+        assert_eq!(
+            *target.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            20.0,
+            "harmful splash potion must not damage another player when PvP is disabled"
+        );
+        assert!(
+            *thrower.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            "self-thrown harmful splash potion still damages the thrower when PvP is disabled"
+        );
+
+        // Harmful lingering potion: target spared, self-throw still applies poison.
+        potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &poison, true, &players);
+        assert!(
+            !target
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.id == poison_id),
+            "harmful lingering potion must not poison another player when PvP is disabled"
+        );
+        assert!(
+            thrower
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.id == poison_id),
+            "self-thrown lingering poison still applies to the thrower"
+        );
+
+        // Mixed potion (Turtle Master = Slowness [harmful] + Resistance [beneficial]):
+        // target receives Resistance but not Slowness.
+        potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &turtle, false, &players);
+        {
+            let effs = target.effs.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !effs.iter().any(|e| e.id == slowness_id),
+                "harmful Slowness component is skipped on another player when PvP is disabled"
+            );
+            assert!(
+                effs.iter().any(|e| e.id == resistance_id),
+                "beneficial Resistance component still applies when PvP is disabled"
+            );
+        }
+
+        // Beneficial instant healing still heals another player when PvP is disabled.
+        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &healing, false, &players);
+        assert!(
+            *target.hp.lock().unwrap_or_else(|e| e.into_inner()) > 10.0,
+            "beneficial splash healing still heals another player when PvP is disabled"
+        );
+
+        // Re-enable PvP: harmful splash now damages target.
+        apply_runtime_server_config(None, None, None, Some(true), None, None);
+        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
+        assert!(
+            *target.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            "harmful splash damages another player once PvP is enabled"
+        );
+    }
+
+    /// `dispense_bucket` in an ultrawarm dimension (the Nether) evaporates water
+    /// immediately without placing a water source block and still returns an
+    /// empty bucket, while lava places normally.
+    #[test]
+    fn dispense_water_bucket_evaporates_in_ultrawarm_nether() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else {
+            return;
+        };
+        let pos = (20, 70, 20);
+        set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, 0);
+        let empty_bucket = name_to_item("bucket").expect("empty bucket item");
+        assert_eq!(
+            dispense_bucket(DimId::Nether, pos, "water_bucket"),
+            Some(empty_bucket),
+            "water bucket returns empty bucket on ultrawarm evaporation"
+        );
+        assert_eq!(
+            block_at_dim(DimId::Nether, pos.0, pos.1, pos.2),
+            0,
+            "water must evaporate in the Nether instead of placing a water source"
+        );
+
+        let lava_source = reg.with_prop(reg.state_of("minecraft:lava", None), "level", "0");
+        assert_eq!(
+            dispense_bucket(DimId::Nether, pos, "lava_bucket"),
+            Some(empty_bucket),
+            "lava bucket places normally in the Nether"
+        );
+        assert_eq!(
+            block_at_dim(DimId::Nether, pos.0, pos.1, pos.2),
+            lava_source
+        );
+        set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, 0);
     }
 
     /// The two item→entity derivations are complete and exclusive over the
