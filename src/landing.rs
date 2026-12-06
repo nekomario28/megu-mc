@@ -878,6 +878,147 @@ struct MoveStep {
     sneaking: bool,
 }
 
+/// Vanilla 1.21.1 `BigDripleafBlock` tilt progression (`none -> unstable ->
+/// partial -> full -> none`) with scheduled delay ticks `(next_tilt, delay_gt)`.
+/// Returns `None` when redstone-powered (powered big dripleaves never tilt).
+pub fn big_dripleaf_next_tilt(current_tilt: &str, powered: bool) -> Option<(&'static str, u64)> {
+    if powered {
+        return None;
+    }
+    match current_tilt {
+        "none" => Some(("unstable", 10)),
+        "unstable" => Some(("partial", 10)),
+        "partial" => Some(("full", 100)),
+        "full" => Some(("none", 0)),
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 `EndPortalBlock.entityInside`: an unmounted entity with no
+/// passengers transits from the End back to the Overworld, or from any other
+/// dimension into the End.
+pub fn end_portal_inside_target_dim(
+    current_dim: DimId,
+    has_passengers: bool,
+    is_passenger: bool,
+) -> Option<DimId> {
+    if has_passengers || is_passenger {
+        return None;
+    }
+    Some(if current_dim == DimId::End {
+        DimId::Overworld
+    } else {
+        DimId::End
+    })
+}
+
+/// Vanilla 1.21.1 `WaterlilyBlock.entityInside`: boats destroy lily pads on contact.
+pub fn waterlily_breaks_on_entity(entity_id: &str) -> bool {
+    matches!(
+        entity_id,
+        "minecraft:boat" | "minecraft:chest_boat" | "boat" | "chest_boat"
+    )
+}
+
+/// Vanilla 1.21.1 `ButtonBlock.entityInside` (`checkPressed`): wooden buttons
+/// depress when an arrow is inside them.
+pub fn button_pressed_by_entity(
+    is_wooden_button: bool,
+    entity_id: &str,
+    already_powered: bool,
+) -> bool {
+    is_wooden_button
+        && !already_powered
+        && matches!(
+            entity_id,
+            "minecraft:arrow" | "minecraft:spectral_arrow" | "arrow" | "spectral_arrow"
+        )
+}
+
+/// Vanilla 1.21.1 `CropBlock.entityInside` / `PitcherCropBlock.entityInside`:
+/// a ravager breaks crops on contact when `mobGriefing` is enabled.
+pub fn crop_breaks_on_entity(is_crop: bool, entity_id: &str, mob_griefing: bool) -> bool {
+    is_crop && mob_griefing && matches!(entity_id, "minecraft:ravager" | "ravager")
+}
+
+/// Vanilla 1.21.1 `FrogspawnBlock.entityInside`: a falling block destroys frogspawn.
+pub fn frogspawn_breaks_on_entity(block_name: &str, entity_id: &str) -> bool {
+    block_name == "minecraft:frogspawn"
+        && matches!(entity_id, "minecraft:falling_block" | "falling_block")
+}
+
+/// Vanilla 1.21.1 `BlockBehaviour.entityInside` dispatcher for non-player
+/// entities (`WaterlilyBlock`, `ButtonBlock`, `CropBlock`/`PitcherCropBlock`,
+/// `FrogspawnBlock`, and `BigDripleafBlock`). Uses block tags from `BReg` for
+/// wooden buttons and crops (data-driven). Returns `true` when the block state
+/// changed.
+pub fn dispatch_entity_inside_block(
+    dim: DimId,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    entity_id: &str,
+) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let Some(st) = block_at_loaded_dim(dim, bx, by, bz) else {
+        return false;
+    };
+    let name = reg.name_of(st);
+    if name == "minecraft:lily_pad" && waterlily_breaks_on_entity(entity_id) {
+        let air = reg.state_of("minecraft:air", None);
+        if set_block_if_dim(dim, bx, by, bz, air, Some(st)) {
+            note_block_update_dim(dim, bx, by, bz, air);
+            return true;
+        }
+        return false;
+    }
+    let is_wooden_button = reg.in_tag(st, "minecraft:wooden_buttons");
+    let already_powered = reg.get_prop(st, "powered").as_deref() == Some("true");
+    if button_pressed_by_entity(is_wooden_button, entity_id, already_powered) {
+        let next = reg.with_prop(st, "powered", "true");
+        if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
+            note_block_update_dim(dim, bx, by, bz, next);
+            return true;
+        }
+        return false;
+    }
+    let is_crop = reg.in_tag(st, "minecraft:crops") || name == "minecraft:pitcher_crop";
+    let mob_griefing = GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0;
+    if crop_breaks_on_entity(is_crop, entity_id, mob_griefing) {
+        let air = reg.state_of("minecraft:air", None);
+        if set_block_if_dim(dim, bx, by, bz, air, Some(st)) {
+            note_block_update_dim(dim, bx, by, bz, air);
+            return true;
+        }
+        return false;
+    }
+    if frogspawn_breaks_on_entity(name, entity_id) {
+        let air = reg.state_of("minecraft:air", None);
+        if set_block_if_dim(dim, bx, by, bz, air, Some(st)) {
+            note_block_update_dim(dim, bx, by, bz, air);
+            return true;
+        }
+        return false;
+    }
+    if name == "minecraft:big_dripleaf" {
+        let tilt = reg.get_prop(st, "tilt");
+        if let Some((next_tilt, _delay)) =
+            big_dripleaf_next_tilt(tilt.as_deref().unwrap_or("none"), false)
+        {
+            if tilt.as_deref() == Some("none") {
+                let next = reg.with_prop(st, "tilt", next_tilt);
+                if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
+                    note_block_update_dim(dim, bx, by, bz, next);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Vanilla 1.21.1 `BlockBehaviour.entityInside` dispatcher for player movement:
 /// covers `BubbleColumnBlock`, `HoneyBlock` wall-slide, `WebBlock`,
 /// `SweetBerryBushBlock`, `CampfireBlock`, `CactusBlock`, `WitherRoseBlock`,
@@ -1010,6 +1151,53 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
                     1.6,
                 );
             }
+        }
+        "minecraft:big_dripleaf" => {
+            let tilt = reg.get_prop(feet, "tilt");
+            if tilt.as_deref() == Some("none") {
+                if let Some((next_tilt, _delay)) = big_dripleaf_next_tilt("none", false) {
+                    let next = reg.with_prop(feet, "tilt", next_tilt);
+                    if next != feet && set_block_if_dim(dim, bx, by, bz, next, Some(feet)) {
+                        note_block_update_dim(dim, bx, by, bz, next);
+                        play_world_sound(
+                            dim,
+                            "block.big_dripleaf.tilt_down",
+                            SOUND_SOURCE_BLOCKS,
+                            x,
+                            y,
+                            z,
+                            0.8,
+                            1.0,
+                        );
+                    }
+                }
+            }
+        }
+        "minecraft:end_portal" if end_portal_inside_target_dim(dim, false, false).is_some() => {
+            let already_in = *me.in_portal.lock().unwrap_or_else(|e| e.into_inner());
+            if !already_in {
+                let client_arc = clients()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|c| c.eid == me.eid)
+                    .cloned();
+                if let Some(client_arc) = client_arc {
+                    let (_, _, _, yaw, pitch, _) =
+                        *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    enter_portal(
+                        &client_arc,
+                        feet,
+                        bx,
+                        by,
+                        bz,
+                        yaw,
+                        pitch,
+                        live_view_distance(),
+                    );
+                }
+            }
+            reset_fall = true;
         }
         _ => {}
     }
@@ -2175,6 +2363,113 @@ mod tests {
         assert!(reset, "bubble column must reset fall distance");
         assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
 
+        // BigDripleafBlock.entityInside tilts `none` -> `unstable`.
+        let dripleaf = reg.with_prop(reg.state_of("minecraft:big_dripleaf", None), "tilt", "none");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, dripleaf);
+        let _ = dispatch_entity_inside(&client, &step, dripleaf);
+        let after_leaf = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        assert_eq!(
+            reg.get_prop(after_leaf, "tilt").as_deref(),
+            Some("unstable"),
+            "stepping into big dripleaf must begin tilt transition"
+        );
+
+        // WaterlilyBlock: boat breaks lily pad.
+        let lily = reg.state_of("minecraft:lily_pad", None);
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, lily);
+        assert!(dispatch_entity_inside_block(
+            DimId::Overworld,
+            pos.0,
+            pos.1,
+            pos.2,
+            "minecraft:boat"
+        ));
+        assert!(reg.is_air(block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2)));
+
+        // ButtonBlock: arrow depresses wooden button.
+        let oak_btn = reg.with_prop(reg.state_of("minecraft:oak_button", None), "powered", "false");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, oak_btn);
+        assert!(dispatch_entity_inside_block(
+            DimId::Overworld,
+            pos.0,
+            pos.1,
+            pos.2,
+            "minecraft:arrow"
+        ));
+        let pressed = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(pressed, "powered").as_deref(), Some("true"));
+
+        // CropBlock & PitcherCropBlock: ravager breaks crop when mobGriefing=true.
+        let prev_grief = GR_MOB_GRIEFING.swap(1, Ordering::Relaxed);
+        let wheat = reg.state_of("minecraft:wheat", None);
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, wheat);
+        assert!(dispatch_entity_inside_block(
+            DimId::Overworld,
+            pos.0,
+            pos.1,
+            pos.2,
+            "minecraft:ravager"
+        ));
+        assert!(reg.is_air(block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2)));
+        GR_MOB_GRIEFING.store(0, Ordering::Relaxed);
+        let pitcher = reg.state_of("minecraft:pitcher_crop", None);
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, pitcher);
+        assert!(!dispatch_entity_inside_block(
+            DimId::Overworld,
+            pos.0,
+            pos.1,
+            pos.2,
+            "minecraft:ravager"
+        ));
+        GR_MOB_GRIEFING.store(prev_grief, Ordering::Relaxed);
+
+        // FrogspawnBlock: falling block breaks frogspawn.
+        let spawn = reg.state_of("minecraft:frogspawn", None);
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, spawn);
+        assert!(dispatch_entity_inside_block(
+            DimId::Overworld,
+            pos.0,
+            pos.1,
+            pos.2,
+            "minecraft:falling_block"
+        ));
+        assert!(reg.is_air(block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2)));
+
         set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, orig);
+    }
+
+    #[test]
+    fn remaining_entity_inside_pure_rules_match_vanilla_1_21_1() {
+        assert_eq!(big_dripleaf_next_tilt("none", false), Some(("unstable", 10)));
+        assert_eq!(big_dripleaf_next_tilt("unstable", false), Some(("partial", 10)));
+        assert_eq!(big_dripleaf_next_tilt("partial", false), Some(("full", 100)));
+        assert_eq!(big_dripleaf_next_tilt("full", false), Some(("none", 0)));
+        assert_eq!(big_dripleaf_next_tilt("none", true), None);
+
+        assert_eq!(
+            end_portal_inside_target_dim(DimId::Overworld, false, false),
+            Some(DimId::End)
+        );
+        assert_eq!(
+            end_portal_inside_target_dim(DimId::End, false, false),
+            Some(DimId::Overworld)
+        );
+        assert_eq!(end_portal_inside_target_dim(DimId::Overworld, true, false), None);
+        assert_eq!(end_portal_inside_target_dim(DimId::Overworld, false, true), None);
+
+        assert!(waterlily_breaks_on_entity("minecraft:boat"));
+        assert!(waterlily_breaks_on_entity("minecraft:chest_boat"));
+        assert!(!waterlily_breaks_on_entity("minecraft:player"));
+
+        assert!(button_pressed_by_entity(true, "minecraft:arrow", false));
+        assert!(!button_pressed_by_entity(false, "minecraft:arrow", false));
+        assert!(!button_pressed_by_entity(true, "minecraft:arrow", true));
+
+        assert!(crop_breaks_on_entity(true, "minecraft:ravager", true));
+        assert!(!crop_breaks_on_entity(true, "minecraft:ravager", false));
+        assert!(!crop_breaks_on_entity(true, "minecraft:zombie", true));
+
+        assert!(frogspawn_breaks_on_entity("minecraft:frogspawn", "minecraft:falling_block"));
+        assert!(!frogspawn_breaks_on_entity("minecraft:frogspawn", "minecraft:player"));
     }
 }

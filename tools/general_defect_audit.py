@@ -889,17 +889,21 @@ def file_list(root):
         ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
-    if probe.returncode == 0 and Path(probe.stdout.strip()).resolve() == root:
+    if probe.returncode == 0 and Path((probe.stdout or "").strip()).resolve() == root:
         listed = subprocess.run(
             ["git", "-C", str(root), "ls-files", "-z"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if listed.returncode == 0:
-            return sorted(root / name for name in listed.stdout.split("\0") if name)
+            return sorted(root / name for name in (listed.stdout or "").split("\0") if name)
     return sorted(
         path
         for path in root.rglob("*")
@@ -946,9 +950,11 @@ def is_git_root(root):
         ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
-    result = probe.returncode == 0 and Path(probe.stdout.strip()).resolve() == root
+    result = probe.returncode == 0 and Path((probe.stdout or "").strip()).resolve() == root
     _GIT_ROOT_CACHE[key] = result
     return result
 
@@ -967,11 +973,18 @@ def git_grep_files(root, pattern, pathspecs, fixed=False):
         command.append("-E")
     command.extend(["-e", pattern, "--"])
     command.extend(pathspecs)
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if completed.returncode not in (0, 1):
         result = None
     else:
-        result = set(filter(None, completed.stdout.splitlines()))
+        result = set(filter(None, (completed.stdout or "").splitlines()))
     _GIT_GREP_CACHE[key] = result
     return result
 
@@ -985,12 +998,14 @@ def git_static_rows(root):
         ["git", "-C", str(root), "grep", "-P", "-n", "-e", pattern, "--", "src/*.rs"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if completed.returncode not in (0, 1):
         return None
     rows = {}
-    for row in completed.stdout.splitlines():
+    for row in (completed.stdout or "").splitlines():
         pieces = row.split(":", 2)
         if len(pieces) != 3:
             continue
@@ -1597,11 +1612,13 @@ def guard_unwired_public_modules(root, files):
         ["git", "-C", str(root), "grep", "-P", "-n", "--column", "-e", pattern, "--", "*.rs"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     raw_rows = []
     if grep.returncode in (0, 1):
-        for row in grep.stdout.splitlines():
+        for row in (grep.stdout or "").splitlines():
             pieces = row.split(":", 3)
             if len(pieces) != 4:
                 continue
@@ -1704,6 +1721,9 @@ def audit(root):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", action="store_true", help="emit a machine-readable report")
     parser.add_argument("--strict", action="store_true", help="exit nonzero when any guard reports a finding")

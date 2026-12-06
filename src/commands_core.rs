@@ -1439,6 +1439,7 @@ fn reload_datapacks(
     {
         eprintln!("[spine] {error}");
     }
+    let _ = reload_worldgen_registries(base);
     if run_load_functions {
         for function in loads {
             run_function(&function, None, &mut None);

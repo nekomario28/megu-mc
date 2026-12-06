@@ -1536,6 +1536,23 @@ fn attack_click_window(clicks: &mut std::collections::VecDeque<Instant>, now: In
 
 /// Accumulate weak evidence across hits, cancelling only sustained anomalies.
 /// This lets lag spikes and legitimate fast turns pass without an immediate setback.
+/// Vanilla `Player.canInteractWithEntity` reach ceiling for anti-cheat:
+/// `player.entity_interaction_range` (5.0 floor in Creative) + 1.0 tolerance.
+fn ac_entity_interaction_reach_for(creative: bool, base_range: f64) -> f64 {
+    let base = if base_range.is_finite() && base_range > 0.0 {
+        base_range
+    } else {
+        3.0
+    };
+    let range = if creative { base.max(5.0) } else { base }.clamp(0.0, 64.0);
+    range + 1.0
+}
+
+fn ac_entity_interaction_reach(me: &Client) -> f64 {
+    let base_range = attr_of(&format!("p:{}", me.name), "player.entity_interaction_range");
+    ac_entity_interaction_reach_for(*lk(&me.gm) == 1, base_range)
+}
+
 fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -> bool {
     if ac_policy(AcCheckId::Attack, ac_checked_preset(me)).is_none() {
         return true;
@@ -1574,7 +1591,11 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
     }
     // v2 lag-compensated rewind: NaN-safely test the attack ray against
     // the victim's rewind-interpolated, RTT-fattened box — judged on the
-    // *pre-attack* history, then the new position is recorded.
+    // *pre-attack* history, then the new position is recorded. Uses the
+    // player's live `player.entity_interaction_range` (5.0 floor in Creative)
+    // plus 1.0 server tolerance so creative and attribute reach bonuses stay
+    // intact instead of tripping a hardcoded 3.6 cap.
+    let ac_max_reach = ac_entity_interaction_reach(me);
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let rewind_miss = {
         let map = ac_rewinds().lock().unwrap_or_else(|e| e.into_inner());
@@ -1589,7 +1610,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
                             target[1] - eye[1],
                             target[2] - eye[2],
                         ],
-                        3.6,
+                        ac_max_reach,
                         tick,
                         (ac_player_rtt_ms(me.eid) as f32 / 1000.0 * 3.0)
                             .clamp(0.05, 0.5),
@@ -3579,5 +3600,20 @@ mod anticheat_unit_tests {
         let r_op = ac_sanitize_creative_item(&mut op_st, 2);
         assert!(!r_op.was_sanitized);
         assert_eq!(op_st.2[0].1, payload);
+    }
+
+    #[test]
+    fn ac_entity_interaction_reach_honors_creative_and_attribute_bonuses() {
+        // Survival default 3.0 + 1.0 tolerance = 4.0.
+        assert_eq!(ac_entity_interaction_reach_for(false, 3.0), 4.0);
+        // Survival with attribute bonus (e.g. reach 5.5) + 1.0 = 6.5.
+        assert_eq!(ac_entity_interaction_reach_for(false, 5.5), 6.5);
+        // Creative floor 5.0 + 1.0 = 6.0 even when base attribute is 3.0.
+        assert_eq!(ac_entity_interaction_reach_for(true, 3.0), 6.0);
+        // Creative with higher attribute bonus (8.0) + 1.0 = 9.0.
+        assert_eq!(ac_entity_interaction_reach_for(true, 8.0), 9.0);
+        // Non-finite or zero attribute falls back safely to 3.0 + 1.0 = 4.0.
+        assert_eq!(ac_entity_interaction_reach_for(false, f64::NAN), 4.0);
+        assert_eq!(ac_entity_interaction_reach_for(false, 0.0), 4.0);
     }
 }

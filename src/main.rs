@@ -8178,6 +8178,16 @@ fn mob_tick() {
             let vocal_mobs = entity_ticking_mobs(&window);
             for mob in &vocal_mobs {
                 mob_vocalize_tick(mob);
+                if let Some(spec) = entity_spec_by_id(mob.etype) {
+                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = landing::dispatch_entity_inside_block(
+                        mob.dim,
+                        mx.floor() as i32,
+                        my.floor() as i32,
+                        mz.floor() as i32,
+                        spec.name,
+                    );
+                }
             }
             mob_sound_state_prune();
         }

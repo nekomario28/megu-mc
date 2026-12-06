@@ -1918,7 +1918,9 @@ use crate::worldgen::BIOME64 as VANILLA_BIOMES;
 /// datapack `worldgen/biome` file (any namespace). `/fillbiome` fails closed on `false`.
 fn known_biome(id: &str) -> bool {
     let path = id.rsplit(':').next().unwrap_or(id);
-    worldgen::BIOME64.contains(&path) || worldgen::Gen::dp_files("biome").contains_key(id)
+    worldgen::BIOME64.contains(&path)
+        || worldgen::Gen::dp_files("biome").contains_key(id)
+        || datapack_worldgen_entry(WorldgenRegistryKind::Biome, id).is_some()
 }
 
 /// `/fillbiome` writes: per-dimension quart-position overrides, consulted by
@@ -3940,6 +3942,495 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Unified Datapack Worldgen Registries (Vanilla 1.21.1):
+// Covers all 16 worldgen & dimension datapack directories with full
+// `pack.mcmeta` `overlays` (format 48) + `filter.block` hiding + explicit
+// pack-order merge + fail-closed codec-floor structural validation.
+// ---------------------------------------------------------------------------
+
+/// Canonical Minecraft 1.21.1 datapack worldgen & dimension registries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum WorldgenRegistryKind {
+    Biome,
+    Noise,
+    DensityFunction,
+    NoiseSettings,
+    ConfiguredFeature,
+    PlacedFeature,
+    ConfiguredCarver,
+    Structure,
+    StructureSet,
+    TemplatePool,
+    ProcessorList,
+    WorldPreset,
+    FlatLevelGeneratorPreset,
+    MultiNoiseBiomeSourceParameterList,
+    DimensionType,
+    Dimension,
+}
+
+impl WorldgenRegistryKind {
+    pub(crate) const ALL: [Self; 16] = [
+        Self::Biome,
+        Self::Noise,
+        Self::DensityFunction,
+        Self::NoiseSettings,
+        Self::ConfiguredFeature,
+        Self::PlacedFeature,
+        Self::ConfiguredCarver,
+        Self::Structure,
+        Self::StructureSet,
+        Self::TemplatePool,
+        Self::ProcessorList,
+        Self::WorldPreset,
+        Self::FlatLevelGeneratorPreset,
+        Self::MultiNoiseBiomeSourceParameterList,
+        Self::DimensionType,
+        Self::Dimension,
+    ];
+
+    /// Canonical pack-relative directory under `data/<ns>/`.
+    pub(crate) fn dir_name(self) -> &'static str {
+        match self {
+            Self::Biome => "worldgen/biome",
+            Self::Noise => "worldgen/noise",
+            Self::DensityFunction => "worldgen/density_function",
+            Self::NoiseSettings => "worldgen/noise_settings",
+            Self::ConfiguredFeature => "worldgen/configured_feature",
+            Self::PlacedFeature => "worldgen/placed_feature",
+            Self::ConfiguredCarver => "worldgen/configured_carver",
+            Self::Structure => "worldgen/structure",
+            Self::StructureSet => "worldgen/structure_set",
+            Self::TemplatePool => "worldgen/template_pool",
+            Self::ProcessorList => "worldgen/processor_list",
+            Self::WorldPreset => "worldgen/world_preset",
+            Self::FlatLevelGeneratorPreset => "worldgen/flat_level_generator_preset",
+            Self::MultiNoiseBiomeSourceParameterList => {
+                "worldgen/multi_noise_biome_source_parameter_list"
+            }
+            Self::DimensionType => "dimension_type",
+            Self::Dimension => "dimension",
+        }
+    }
+
+    fn parse_data_path(path: &str) -> Option<(Self, String)> {
+        let (ns, rest) = path.strip_prefix("data/")?.split_once('/')?;
+        let rel_no_ext = rest.strip_suffix(".json")?;
+        if ns.is_empty() || rel_no_ext.is_empty() {
+            return None;
+        }
+        let (kind, sub) = if let Some(after_wg) = rel_no_ext.strip_prefix("worldgen/") {
+            let (dir, sub) = after_wg.split_once('/')?;
+            let kind = match dir {
+                "biome" => Self::Biome,
+                "noise" => Self::Noise,
+                "density_function" => Self::DensityFunction,
+                "noise_settings" => Self::NoiseSettings,
+                "configured_feature" | "feature" => Self::ConfiguredFeature,
+                "placed_feature" => Self::PlacedFeature,
+                "configured_carver" => Self::ConfiguredCarver,
+                "structure" => Self::Structure,
+                "structure_set" => Self::StructureSet,
+                "template_pool" => Self::TemplatePool,
+                "processor_list" => Self::ProcessorList,
+                "world_preset" => Self::WorldPreset,
+                "flat_level_generator_preset" => Self::FlatLevelGeneratorPreset,
+                "multi_noise_biome_source_parameter_list" => {
+                    Self::MultiNoiseBiomeSourceParameterList
+                }
+                _ => return None,
+            };
+            (kind, sub)
+        } else if let Some(sub) = rel_no_ext.strip_prefix("dimension_type/") {
+            (Self::DimensionType, sub)
+        } else {
+            (Self::Dimension, rel_no_ext.strip_prefix("dimension/")?)
+        };
+        if sub.is_empty() {
+            return None;
+        }
+        Some((kind, format!("{ns}:{sub}")))
+    }
+
+    /// Fail-closed structural codec floor mirroring Vanilla 1.21.1 codecs.
+    fn validate_json(self, j: &J) -> bool {
+        match self {
+            Self::Biome => {
+                matches!(j, J::Obj(_))
+                    && dpj_f64(j, "temperature").is_finite()
+                    && dpj_f64(j, "downfall").is_finite()
+                    && matches!(j.get("effects"), Some(J::Obj(_)))
+            }
+            Self::Noise => {
+                matches!(j, J::Obj(_))
+                    && matches!(j.get("firstOctave"), Some(J::Num(n)) if n.is_finite())
+                    && matches!(
+                        j.get("amplitudes"),
+                        Some(J::Arr(a)) if !a.is_empty() && a.iter().all(|v| matches!(v, J::Num(n) if n.is_finite()))
+                    )
+            }
+            Self::DensityFunction => match j {
+                J::Num(n) => n.is_finite(),
+                J::Str(s) => !s.is_empty(),
+                J::Obj(_) => !dpj_str(j, "type").is_empty(),
+                _ => false,
+            },
+            Self::NoiseSettings => {
+                let noise_ok = j.get("noise").is_some_and(|n| {
+                    matches!(n, J::Obj(_))
+                        && dpj_i32(n, "height") > 0
+                        && dpj_i32(n, "size_horizontal") > 0
+                        && dpj_i32(n, "size_vertical") > 0
+                });
+                matches!(j, J::Obj(_))
+                    && noise_ok
+                    && matches!(j.get("default_block"), Some(J::Obj(_)))
+                    && matches!(j.get("default_fluid"), Some(J::Obj(_)))
+                    && matches!(j.get("noise_router"), Some(J::Obj(_)))
+            }
+            Self::ConfiguredFeature | Self::ConfiguredCarver => {
+                matches!(j, J::Obj(_))
+                    && !dpj_str(j, "type").is_empty()
+                    && matches!(j.get("config"), Some(J::Obj(_)))
+            }
+            Self::PlacedFeature => {
+                let feature_ok = matches!(
+                    j.get("feature"),
+                    Some(J::Str(s)) if !s.is_empty()
+                ) || matches!(j.get("feature"), Some(J::Obj(_)));
+                matches!(j, J::Obj(_)) && feature_ok && matches!(j.get("placement"), Some(J::Arr(_)))
+            }
+            Self::Structure => {
+                let biomes_ok = matches!(j.get("biomes"), Some(J::Str(s)) if !s.is_empty())
+                    || matches!(j.get("biomes"), Some(J::Arr(_)));
+                matches!(j, J::Obj(_))
+                    && !dpj_str(j, "type").is_empty()
+                    && biomes_ok
+                    && !dpj_str(j, "step").is_empty()
+            }
+            Self::StructureSet => {
+                matches!(j, J::Obj(_))
+                    && matches!(j.get("structures"), Some(J::Arr(a)) if !a.is_empty())
+                    && matches!(j.get("placement"), Some(J::Obj(_)))
+            }
+            Self::TemplatePool => {
+                matches!(j, J::Obj(_))
+                    && !dpj_str(j, "fallback").is_empty()
+                    && matches!(j.get("elements"), Some(J::Arr(_)))
+            }
+            Self::ProcessorList => {
+                matches!(j, J::Arr(_))
+                    || (matches!(j, J::Obj(_)) && matches!(j.get("processors"), Some(J::Arr(_))))
+            }
+            Self::WorldPreset => {
+                matches!(j, J::Obj(_)) && matches!(j.get("dimensions"), Some(J::Obj(_)))
+            }
+            Self::FlatLevelGeneratorPreset => {
+                matches!(j, J::Obj(_))
+                    && !dpj_str(j, "display").is_empty()
+                    && matches!(j.get("settings"), Some(J::Obj(_)))
+            }
+            Self::MultiNoiseBiomeSourceParameterList => {
+                matches!(j, J::Obj(_)) && !dpj_str(j, "preset").is_empty()
+            }
+            Self::DimensionType => {
+                let min_y = dpj_i32(j, "min_y");
+                let height = dpj_i32(j, "height");
+                let logical_height = dpj_i32(j, "logical_height");
+                let scale = match j.get("coordinate_scale") {
+                    Some(J::Num(n)) => *n,
+                    _ => 1.0,
+                };
+                matches!(j, J::Obj(_))
+                    && min_y % 16 == 0
+                    && height > 0
+                    && height % 16 == 0
+                    && logical_height >= 0
+                    && logical_height <= height
+                    && scale.is_finite()
+                    && scale > 0.0
+            }
+            Self::Dimension => {
+                let dim_type_ok = matches!(j.get("type"), Some(J::Str(s)) if !s.is_empty())
+                    || matches!(j.get("type"), Some(J::Obj(_)));
+                let gen_ok = j
+                    .get("generator")
+                    .is_some_and(|g| matches!(g, J::Obj(_)) && !dpj_str(g, "type").is_empty());
+                matches!(j, J::Obj(_)) && dim_type_ok && gen_ok
+            }
+        }
+    }
+}
+
+/// One winning merged worldgen datapack entry (verbatim JSON + source pack).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DatapackWorldgenEntry {
+    pub(crate) raw: String,
+    pub(crate) source_pack: String,
+}
+
+/// Merged overlay-aware table of all 16 Minecraft 1.21.1 datapack worldgen &
+/// dimension registries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DatapackWorldgenRegistries {
+    tables: std::collections::BTreeMap<
+        WorldgenRegistryKind,
+        std::collections::BTreeMap<String, DatapackWorldgenEntry>,
+    >,
+}
+
+impl DatapackWorldgenRegistries {
+    pub(crate) fn read_entry(&mut self, pack_name: &str, path: &str, body: &str) -> bool {
+        let Some((kind, id)) = WorldgenRegistryKind::parse_data_path(path) else {
+            return false;
+        };
+        let Some(j) = jparse(body.as_bytes()) else {
+            return false;
+        };
+        if !kind.validate_json(&j) {
+            return false;
+        }
+        self.tables.entry(kind).or_default().insert(
+            id,
+            DatapackWorldgenEntry {
+                raw: body.to_owned(),
+                source_pack: pack_name.to_owned(),
+            },
+        );
+        true
+    }
+
+    /// Fold one pack's `(pack-relative path, body)` entries into the worldgen
+    /// registries with `pack.mcmeta` `filter.block` (hiding lower layers too)
+    /// and applicable `overlays` (declaration order over primary `data/`).
+    pub(crate) fn read_pack_entries(
+        &mut self,
+        pack_name: &str,
+        mcmeta: Option<&str>,
+        entries: &[(String, String)],
+    ) {
+        let rules = PackResourceRules::for_data_pack(mcmeta, DATAPACK_TARGET_PACK_FORMAT);
+        // Vanilla `MultiPackResourceManager`: a higher pack's `filter.block`
+        // hides matching resources from all lower packs.
+        for (&kind, map) in &mut self.tables {
+            let dir = kind.dir_name();
+            map.retain(|id, _| {
+                let (ns, sub) = id.split_once(':').unwrap_or(("minecraft", id.as_str()));
+                let canonical = format!("data/{ns}/{dir}/{sub}.json");
+                !rules.hides_data_path(&canonical)
+            });
+        }
+        let layers = std::iter::once(String::new()).chain(rules.overlays().iter().cloned());
+        for layer in layers {
+            let prefix = (!layer.is_empty()).then(|| format!("{layer}/"));
+            for (path, body) in entries {
+                let rel = match &prefix {
+                    Some(prefix) => match path.strip_prefix(prefix.as_str()) {
+                        Some(rel) => rel,
+                        None => continue,
+                    },
+                    None => path.as_str(),
+                };
+                if !rel.starts_with("data/") || rules.hides_data_path(rel) {
+                    continue;
+                }
+                let _ = self.read_entry(pack_name, rel, body);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, kind: WorldgenRegistryKind, id: &str) -> Option<&str> {
+        let norm = dp_norm_id(id);
+        self.tables
+            .get(&kind)
+            .and_then(|m| m.get(&norm))
+            .map(|entry| entry.raw.as_str())
+    }
+
+    pub(crate) fn entries_raw(
+        &self,
+        kind: WorldgenRegistryKind,
+    ) -> std::collections::BTreeMap<String, String> {
+        self.tables
+            .get(&kind)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.raw.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn total_entries(&self) -> usize {
+        self.tables.values().map(std::collections::BTreeMap::len).sum()
+    }
+
+    pub(crate) fn summary(&self) -> Vec<(&'static str, usize)> {
+        WorldgenRegistryKind::ALL
+            .iter()
+            .map(|&kind| {
+                let count = self
+                    .tables
+                    .get(&kind)
+                    .map_or(0, std::collections::BTreeMap::len);
+                (kind.dir_name(), count)
+            })
+            .collect()
+    }
+}
+
+fn worldgen_pack_dir_entries(pack: &std::path::Path, overlays: &[String]) -> Vec<(String, String)> {
+    let mut roots = vec![pack.join("data")];
+    for overlay in overlays {
+        if !overlay.is_empty() && !overlay.contains("..") {
+            roots.push(pack.join(overlay).join("data"));
+        }
+    }
+    let mut files = Vec::new();
+    while let Some(dir) = roots.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                roots.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+        .into_iter()
+        .filter_map(|file| {
+            let rel = file.strip_prefix(pack).ok()?.to_str()?.replace('\\', "/");
+            let body = std::fs::read_to_string(&file).ok()?;
+            Some((rel, body))
+        })
+        .collect()
+}
+
+fn worldgen_pack_zip_entries(path: &std::path::Path) -> Vec<(String, String)> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(ZIP_MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .ok()
+        .filter(|&len| len <= ZIP_MAX_BYTES)
+        .and_then(|_| zip_datapack_entries(&bytes))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(path, body)| {
+            let body = std::str::from_utf8(&body).ok()?.to_owned();
+            Some((path, body))
+        })
+        .collect()
+}
+
+/// Scan `base` (`datapacks/`) in explicit `datapack_order` rank, skipping
+/// `disabled_datapacks`, and merge all 16 worldgen & dimension registries with
+/// `pack.mcmeta` `overlays` and `filter.block`.
+pub(crate) fn load_worldgen_registries(base: &std::path::Path) -> DatapackWorldgenRegistries {
+    let mut regs = DatapackWorldgenRegistries::default();
+    let disabled = disabled_datapacks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut sources = datapack_sources(base);
+    {
+        let order = datapack_order()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rank: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        sources.sort_by_key(|(name, _, _)| {
+            (
+                rank.get(name.as_str()).copied().unwrap_or(usize::MAX),
+                name.clone(),
+            )
+        });
+    }
+    for (name, path, zip) in sources {
+        if disabled.contains(&name) {
+            continue;
+        }
+        let (mcmeta, entries) = if zip {
+            let entries = worldgen_pack_zip_entries(&path);
+            let mcmeta = entries
+                .iter()
+                .find(|(p, _)| p == "pack.mcmeta")
+                .map(|(_, body)| body.clone());
+            (mcmeta, entries)
+        } else {
+            let mcmeta = std::fs::read_to_string(path.join("pack.mcmeta")).ok();
+            let rules =
+                PackResourceRules::for_data_pack(mcmeta.as_deref(), DATAPACK_TARGET_PACK_FORMAT);
+            let entries = worldgen_pack_dir_entries(&path, rules.overlays());
+            (mcmeta, entries)
+        };
+        regs.read_pack_entries(&name, mcmeta.as_deref(), &entries);
+    }
+    regs
+}
+
+fn worldgen_registries_store() -> &'static Mutex<DatapackWorldgenRegistries> {
+    static STORE: OnceLock<Mutex<DatapackWorldgenRegistries>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(DatapackWorldgenRegistries::default()))
+}
+
+/// Reload and publish all 16 datapack worldgen & dimension registries from
+/// `base`. Returns the total number of validated merged entries.
+pub(crate) fn reload_worldgen_registries(base: &std::path::Path) -> usize {
+    let loaded = load_worldgen_registries(base);
+    let total = loaded.total_entries();
+    *worldgen_registries_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = loaded;
+    total
+}
+
+/// Look up one merged worldgen datapack entry's verbatim JSON by registry kind
+/// and canonical id (`namespace:path` or bare `minecraft:` path).
+pub(crate) fn datapack_worldgen_entry(kind: WorldgenRegistryKind, id: &str) -> Option<String> {
+    worldgen_registries_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(kind, id)
+        .map(str::to_owned)
+}
+
+/// Snapshot all merged `(id, raw_json)` entries for one worldgen registry kind.
+pub(crate) fn datapack_worldgen_entries(
+    kind: WorldgenRegistryKind,
+) -> std::collections::BTreeMap<String, String> {
+    worldgen_registries_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries_raw(kind)
+}
+
+/// Deterministic `(dir_name, count)` summary across all 16 worldgen registries.
+pub(crate) fn datapack_worldgen_summary() -> Vec<(&'static str, usize)> {
+    worldgen_registries_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .summary()
+}
+
+// Integrator-bound public entry-point pins (zero dead_code warnings before
+// `reload_datapacks` / `worldgen.rs` call-sites land).
+const _: fn(&std::path::Path) -> usize = reload_worldgen_registries;
+const _: fn(WorldgenRegistryKind) -> std::collections::BTreeMap<String, String> =
+    datapack_worldgen_entries;
+const _: fn() -> Vec<(&'static str, usize)> = datapack_worldgen_summary;
 
 // ------------------------------------------------------------ p3_parity ---
 
@@ -6622,5 +7113,205 @@ pub(crate) mod block_sound_facts_tests {
                 .parent(),
             "the artifact lives beside the block pack it is ordered like"
         );
+    }
+}
+
+#[cfg(test)]
+mod w23_datapack_worldgen_tests {
+    use super::*;
+
+    fn sample_entries_all_16() -> Vec<(String, String)> {
+        vec![
+            (
+                "data/w23/worldgen/biome/lavender.json".into(),
+                r#"{"temperature":0.7,"downfall":0.4,"effects":{"sky_color":7907327}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/noise/ridge.json".into(),
+                r#"{"firstOctave":-7,"amplitudes":[1.0,2.0]}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/density_function/flat.json".into(),
+                r#"{"type":"minecraft:constant","argument":0.5}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/noise_settings/custom.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/configured_feature/ore.json".into(),
+                r#"{"type":"minecraft:ore","config":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/feature/alias_tree.json".into(),
+                r#"{"type":"minecraft:tree","config":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/placed_feature/ore_placed.json".into(),
+                r#"{"feature":"w23:ore","placement":[]}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/configured_carver/cave.json".into(),
+                r#"{"type":"minecraft:cave","config":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/structure/shrine.json".into(),
+                r##"{"type":"minecraft:jigsaw","biomes":"#minecraft:is_overworld","step":"surface_structures"}"##.into(),
+            ),
+            (
+                "data/w23/worldgen/structure_set/shrines.json".into(),
+                r#"{"structures":[{"structure":"w23:shrine","weight":1}],"placement":{"type":"minecraft:random_spread"}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/template_pool/shrine_start.json".into(),
+                r#"{"fallback":"minecraft:empty","elements":[]}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/processor_list/mossify.json".into(),
+                r#"{"processors":[]}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/world_preset/sky.json".into(),
+                r#"{"dimensions":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/flat_level_generator_preset/stone.json".into(),
+                r#"{"display":"minecraft:stone","settings":{}}"#.into(),
+            ),
+            (
+                "data/w23/worldgen/multi_noise_biome_source_parameter_list/overworld.json".into(),
+                r#"{"preset":"minecraft:overworld"}"#.into(),
+            ),
+            (
+                "data/w23/dimension_type/sky_dim.json".into(),
+                r#"{"min_y":-64,"height":384,"logical_height":384,"coordinate_scale":1.0}"#.into(),
+            ),
+            (
+                "data/w23/dimension/sky_dim.json".into(),
+                r#"{"type":"w23:sky_dim","generator":{"type":"minecraft:noise"}}"#.into(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn all_16_worldgen_registries_load_and_validate() {
+        let mut regs = DatapackWorldgenRegistries::default();
+        regs.read_pack_entries("pack_a", None, &sample_entries_all_16());
+        assert_eq!(regs.total_entries(), 17);
+        for kind in WorldgenRegistryKind::ALL {
+            assert!(
+                !regs.entries_raw(kind).is_empty(),
+                "expected entries for {}",
+                kind.dir_name()
+            );
+        }
+        assert!(regs
+            .get(WorldgenRegistryKind::ConfiguredFeature, "w23:alias_tree")
+            .is_some());
+        assert!(regs
+            .get(WorldgenRegistryKind::DimensionType, "w23:sky_dim")
+            .is_some());
+    }
+
+    #[test]
+    fn pack_overlays_and_filter_block_apply_in_vanilla_order() {
+        let mut regs = DatapackWorldgenRegistries::default();
+        let low = vec![
+            (
+                "data/minecraft/worldgen/noise_settings/overworld.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{"v":1}}"#.into(),
+            ),
+            (
+                "data/minecraft/worldgen/noise_settings/hidden.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{}}"#.into(),
+            ),
+        ];
+        regs.read_pack_entries("low", None, &low);
+
+        let mcmeta = r#"{
+            "pack":{"pack_format":48,"description":"high"},
+            "overlays":{"entries":[
+                {"formats":48,"directory":"ovl48"},
+                {"formats":47,"directory":"ovl47"}
+            ]},
+            "filter":{"block":[{"namespace":"minecraft","path":"worldgen/noise_settings/hidden"}]}
+        }"#;
+        let high = vec![
+            (
+                "data/minecraft/worldgen/noise_settings/overworld.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{"v":2}}"#.into(),
+            ),
+            (
+                "ovl48/data/minecraft/worldgen/noise_settings/overworld.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{"v":48}}"#.into(),
+            ),
+            (
+                "ovl47/data/minecraft/worldgen/noise_settings/overworld.json".into(),
+                r#"{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2},"default_block":{"Name":"minecraft:stone"},"default_fluid":{"Name":"minecraft:water"},"noise_router":{"v":47}}"#.into(),
+            ),
+        ];
+        regs.read_pack_entries("high", Some(mcmeta), &high);
+
+        assert!(
+            regs.get(WorldgenRegistryKind::NoiseSettings, "minecraft:hidden")
+                .is_none(),
+            "filter.block must hide lower-pack worldgen entry"
+        );
+        let winning = regs
+            .get(WorldgenRegistryKind::NoiseSettings, "overworld")
+            .unwrap_or_default();
+        assert!(
+            winning.contains("\"v\":48"),
+            "format-48 overlay must override primary and ignore format-47 overlay: {winning}"
+        );
+    }
+
+    #[test]
+    fn invalid_worldgen_entries_fail_closed() {
+        let mut regs = DatapackWorldgenRegistries::default();
+        assert!(!regs.read_entry(
+            "bad",
+            "data/bad/dimension_type/misaligned.json",
+            r#"{"min_y":-64,"height":300,"logical_height":300,"coordinate_scale":1.0}"#
+        ));
+        assert!(!regs.read_entry(
+            "bad",
+            "data/bad/worldgen/noise_settings/zero_h.json",
+            r#"{"noise":{"min_y":0,"height":0,"size_horizontal":1,"size_vertical":1},"default_block":{},"default_fluid":{},"noise_router":{}}"#
+        ));
+        assert!(!regs.read_entry("bad", "data/bad/worldgen/biome/corrupt.json", "{not json"));
+        assert_eq!(regs.total_entries(), 0);
+    }
+
+    #[test]
+    fn reload_worldgen_registries_publishes_directory_pack() {
+        let _guard = crate::world_guard();
+        let root = std::env::temp_dir().join(format!(
+            "megu-w23-wg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pack_file = root.join("alpha/data/w23/worldgen/configured_carver/canyon.json");
+        if let Some(parent) = pack_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &pack_file,
+            r#"{"type":"minecraft:canyon","config":{}}"#,
+        );
+        let total = reload_worldgen_registries(&root);
+        assert_eq!(total, 1);
+        assert!(datapack_worldgen_entry(
+            WorldgenRegistryKind::ConfiguredCarver,
+            "w23:canyon"
+        )
+        .is_some());
+        assert_eq!(
+            datapack_worldgen_entries(WorldgenRegistryKind::ConfiguredCarver).len(),
+            1
+        );
+        assert_eq!(datapack_worldgen_summary().len(), 16);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = reload_worldgen_registries(&root);
     }
 }

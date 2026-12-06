@@ -6291,6 +6291,8 @@ pub(crate) fn tick_world_block_entities(
     for pos in beehive_sync.drain(..) {
         sync_beehive_honey_level(dim, pos);
     }
+    tick_bell_block_entities(dim, &scratch.live_mobs);
+    tick_sculk_catalyst_block_entities(reg, dim);
     // Crafter powered-state poll: the redstone pass computes the neighbor
     // signal lazily, so the stored `triggered` flag tracks the last applied
     // value. A changed signal goes through `interact_world_block_entity`,
@@ -8820,6 +8822,23 @@ fn p2_plant_random_tick(
         "minecraft:turtle_egg" | "minecraft:sniffer_egg" => {
             egg_random_tick(reg, dim, x, y, z, st);
         }
+        "minecraft:budding_amethyst" => budding_amethyst_random_tick(reg, dim, x, y, z),
+        "minecraft:chorus_flower" => chorus_flower_random_tick(reg, dim, x, y, z, st),
+        "minecraft:cave_vines" | "minecraft:weeping_vines" | "minecraft:twisting_vines" => {
+            growing_plant_head_random_tick(reg, dim, x, y, z, st)
+        }
+        "minecraft:mangrove_propagule" => mangrove_propagule_random_tick(reg, dim, x, y, z, st),
+        "minecraft:brown_mushroom" | "minecraft:red_mushroom" => {
+            mushroom_random_tick(reg, dim, x, y, z, st)
+        }
+        "minecraft:nether_portal" => nether_portal_random_tick(reg, dim, x, y, z),
+        "minecraft:crimson_nylium" | "minecraft:warped_nylium" => {
+            nylium_random_tick(reg, dim, x, y, z)
+        }
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
+            redstone_ore_random_tick(reg, dim, x, y, z, st)
+        }
+        "minecraft:lava" => lava_random_tick(reg, dim, x, y, z),
         _ => return false,
     }
     true
@@ -9013,6 +9032,717 @@ fn wbe_reconcile_at(
             entry.remove();
         }
         _ => {}
+    }
+    drop(store);
+    let block_name = reg.name_of(st);
+    {
+        let mut bells = bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if block_name == "minecraft:bell" {
+            bells.entry(key).or_default();
+        } else {
+            bells.remove(&key);
+        }
+    }
+    {
+        let mut catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if block_name == "minecraft:sculk_catalyst" {
+            catalysts.entry(key).or_default();
+        } else {
+            catalysts.remove(&key);
+        }
+    }
+}
+
+// ---- Vanilla 1.21.1 block_random_tick & block_entity_server_tick completions ----
+
+const AMETHYST_FACES: [(&str, (i32, i32, i32)); 6] = [
+    ("down", (0, -1, 0)),
+    ("up", (0, 1, 0)),
+    ("north", (0, 0, -1)),
+    ("south", (0, 0, 1)),
+    ("west", (-1, 0, 0)),
+    ("east", (1, 0, 0)),
+];
+
+fn eval_budding_amethyst_next_stage(
+    neighbor_name: &str,
+    neighbor_is_air: bool,
+    neighbor_is_water_source: bool,
+    facing_matches: bool,
+) -> Option<&'static str> {
+    if neighbor_is_air || neighbor_is_water_source {
+        Some("minecraft:small_amethyst_bud")
+    } else if !facing_matches {
+        None
+    } else {
+        match neighbor_name {
+            "minecraft:small_amethyst_bud" => Some("minecraft:medium_amethyst_bud"),
+            "minecraft:medium_amethyst_bud" => Some("minecraft:large_amethyst_bud"),
+            "minecraft:large_amethyst_bud" => Some("minecraft:amethyst_cluster"),
+            _ => None,
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `BuddingAmethystBlock.randomTick`: 1-in-5 chance to grow or
+/// advance an amethyst bud on one random face adjacent to air or a water source.
+fn budding_amethyst_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if world_rng::next_below(5) != 0 {
+        return;
+    }
+    let idx = world_rng::next_below(AMETHYST_FACES.len() as u32) as usize;
+    let (face, (dx, dy, dz)) = AMETHYST_FACES[idx];
+    let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+    if ny < dim.min_y() || ny >= dim.min_y() + dim.height() {
+        return;
+    }
+    let neighbor = block_at_dim(dim, nx, ny, nz);
+    let neighbor_name = reg.name_of(neighbor);
+    let is_water_source = neighbor_name == "minecraft:water"
+        && reg.get_prop(neighbor, "level").as_deref() == Some("0");
+    let facing_matches = reg.get_prop(neighbor, "facing").as_deref() == Some(face);
+    let Some(next_name) = eval_budding_amethyst_next_stage(
+        neighbor_name,
+        reg.is_air(neighbor),
+        is_water_source,
+        facing_matches,
+    ) else {
+        return;
+    };
+    let waterlogged = is_water_source
+        || reg.get_prop(neighbor, "waterlogged").as_deref() == Some("true");
+    let mut next_state = reg.state_of(next_name, None);
+    next_state = reg.with_prop(next_state, "facing", face);
+    next_state = reg.with_prop(
+        next_state,
+        "waterlogged",
+        if waterlogged { "true" } else { "false" },
+    );
+    set_and_note_world_block(dim, (nx, ny, nz), next_state);
+}
+
+fn chorus_neighbors_empty(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    exclude: Option<(i32, i32)>,
+) -> bool {
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if exclude == Some((dx, dz)) {
+            continue;
+        }
+        if !reg.is_air(block_at_dim(dim, x + dx, y, z + dz)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Vanilla 1.21.1 `ChorusFlowerBlock.randomTick`: vertical stem growth,
+/// horizontal branching with age+1, and terminal dead age=5.
+fn chorus_flower_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    let age = reg
+        .get_prop(st, "age")
+        .and_then(|a| a.parse::<u8>().ok())
+        .unwrap_or(0);
+    if age >= 5 {
+        return;
+    }
+    let max_y = dim.min_y() + dim.height();
+    if y + 1 >= max_y || !reg.is_air(block_at_dim(dim, x, y + 1, z)) {
+        return;
+    }
+    let below = block_at_dim(dim, x, y - 1, z);
+    let below_name = reg.name_of(below);
+    let mut can_grow_up = false;
+    let mut rooted_on_end_stone = false;
+    if reg.is_air(below) || below_name == "minecraft:end_stone" {
+        can_grow_up = true;
+    } else if below_name == "minecraft:chorus_plant" {
+        let mut height = 1u32;
+        while height < 4 {
+            let under = block_at_dim(dim, x, y - 1 - height as i32, z);
+            if reg.name_of(under) == "minecraft:chorus_plant" {
+                height += 1;
+            } else {
+                if reg.name_of(under) == "minecraft:end_stone" {
+                    rooted_on_end_stone = true;
+                }
+                break;
+            }
+        }
+        let bound = if rooted_on_end_stone {
+            height + 1
+        } else {
+            height
+        };
+        if height < 2 || world_rng::next_below(bound) == 0 {
+            can_grow_up = true;
+        }
+    }
+    if can_grow_up
+        && y + 2 < max_y
+        && reg.is_air(block_at_dim(dim, x, y + 2, z))
+        && chorus_neighbors_empty(reg, dim, x, y + 1, z, None)
+    {
+        let mut plant = reg.state_of("minecraft:chorus_plant", None);
+        plant = reg.with_prop(plant, "up", "true");
+        if below_name == "minecraft:chorus_plant" || below_name == "minecraft:end_stone" {
+            plant = reg.with_prop(plant, "down", "true");
+        }
+        set_and_note_world_block(dim, (x, y, z), plant);
+        set_and_note_world_block(dim, (x, y + 1, z), st);
+        return;
+    }
+    if age < 4 {
+        let branches = 1 + world_rng::next_below(4) + u32::from(rooted_on_end_stone);
+        let mut placed_any = false;
+        let dirs = [
+            ("north", (0, -1)),
+            ("south", (0, 1)),
+            ("east", (1, 0)),
+            ("west", (-1, 0)),
+        ];
+        let mut plant = reg.state_of("minecraft:chorus_plant", None);
+        if below_name == "minecraft:chorus_plant" || below_name == "minecraft:end_stone" {
+            plant = reg.with_prop(plant, "down", "true");
+        }
+        let next_flower = reg.with_prop(st, "age", &(age + 1).to_string());
+        for _ in 0..branches {
+            let (dir_prop, (dx, dz)) = dirs[world_rng::next_below(4) as usize];
+            let (nx, nz) = (x + dx, z + dz);
+            if reg.is_air(block_at_dim(dim, nx, y, nz))
+                && reg.is_air(block_at_dim(dim, nx, y - 1, nz))
+                && chorus_neighbors_empty(reg, dim, nx, y, nz, Some((-dx, -dz)))
+            {
+                set_and_note_world_block(dim, (nx, y, nz), next_flower);
+                plant = reg.with_prop(plant, dir_prop, "true");
+                placed_any = true;
+            }
+        }
+        if placed_any {
+            set_and_note_world_block(dim, (x, y, z), plant);
+            return;
+        }
+    }
+    set_and_note_world_block(dim, (x, y, z), reg.with_prop(st, "age", "5"));
+}
+
+fn growing_plant_head_spec(name: &str) -> Option<(i32, &'static str)> {
+    match name {
+        "minecraft:cave_vines" => Some((-1, "minecraft:cave_vines_plant")),
+        "minecraft:weeping_vines" => Some((-1, "minecraft:weeping_vines_plant")),
+        "minecraft:twisting_vines" => Some((1, "minecraft:twisting_vines_plant")),
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 `GrowingPlantHeadBlock.randomTick`: `cave_vines`,
+/// `weeping_vines`, and `twisting_vines` advance age (0..25) and extend into air.
+fn growing_plant_head_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    let name = reg.name_of(st);
+    let Some((dy, body_name)) = growing_plant_head_spec(name) else {
+        return;
+    };
+    let age = reg
+        .get_prop(st, "age")
+        .and_then(|a| a.parse::<u8>().ok())
+        .unwrap_or(0);
+    if age >= 25 || world_rng::next_below(10) != 0 {
+        return;
+    }
+    let ny = y + dy;
+    if ny < dim.min_y() || ny >= dim.min_y() + dim.height() {
+        return;
+    }
+    if !reg.is_air(block_at_dim(dim, x, ny, z)) {
+        return;
+    }
+    let mut body = reg.state_of(body_name, None);
+    if name == "minecraft:cave_vines" {
+        if let Some(berries) = reg.get_prop(st, "berries") {
+            body = reg.with_prop(body, "berries", &berries);
+        }
+    }
+    let mut next_head = reg.with_prop(reg.state_of(name, None), "age", &(age + 1).to_string());
+    if name == "minecraft:cave_vines" {
+        let berries = if world_rng::next_below(100) < 11 {
+            "true"
+        } else {
+            "false"
+        };
+        next_head = reg.with_prop(next_head, "berries", berries);
+    }
+    set_and_note_world_block(dim, (x, y, z), body);
+    set_and_note_world_block(dim, (x, ny, z), next_head);
+}
+
+/// Vanilla 1.21.1 `MangrovePropaguleBlock.randomTick`: hanging propagules mature
+/// from `age=0..4`; planted propagules advance `stage` and grow into a tree.
+fn mangrove_propagule_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    if reg.get_prop(st, "hanging").as_deref() == Some("true") {
+        let age = reg
+            .get_prop(st, "age")
+            .and_then(|a| a.parse::<u8>().ok())
+            .unwrap_or(0);
+        if age < 4 && world_rng::next_below(7) == 0 {
+            let next = reg.with_prop(st, "age", &(age + 1).to_string());
+            set_and_note_world_block(dim, (x, y, z), next);
+        }
+        return;
+    }
+    sapling_random_tick(reg, dim, x, y, z, st);
+}
+
+fn mushroom_can_survive(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if y <= dim.min_y() || y >= dim.min_y() + dim.height() {
+        return false;
+    }
+    let below = block_at_dim(dim, x, y - 1, z);
+    if reg.in_tag(below, "minecraft:mushroom_grow_block") {
+        return true;
+    }
+    if !reg.is_collision_shape_full_block(below) {
+        return false;
+    }
+    let light = if random_tick_sky_exposed(dim, x, y, z) {
+        15
+    } else {
+        random_tick_block_light(reg, dim, x, y, z)
+    };
+    light < 13
+}
+
+/// Vanilla 1.21.1 `MushroomBlock.randomTick`: 1-in-25 spread to a nearby valid
+/// dark/mycelium cell when fewer than 5 matching mushrooms occupy the 9×3×9 box.
+fn mushroom_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    if world_rng::next_below(25) != 0 {
+        return;
+    }
+    let name = reg.name_of(st);
+    let mut count = 0u32;
+    for dx in -4..=4 {
+        for dz in -4..=4 {
+            for dy in -1..=1 {
+                if reg.name_of(block_at_dim(dim, x + dx, y + dy, z + dz)) == name {
+                    count += 1;
+                    if count >= 5 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let mut cx = x + world_rng::next_below(3) as i32 - 1;
+    let mut cy = y + world_rng::next_below(2) as i32 - world_rng::next_below(2) as i32;
+    let mut cz = z + world_rng::next_below(3) as i32 - 1;
+    for _ in 0..4 {
+        if reg.is_air(block_at_dim(dim, cx, cy, cz)) && mushroom_can_survive(reg, dim, cx, cy, cz) {
+            set_and_note_world_block(dim, (cx, cy, cz), reg.state_of(name, None));
+            return;
+        }
+        cx = x + world_rng::next_below(3) as i32 - 1;
+        cy = y + world_rng::next_below(2) as i32 - world_rng::next_below(2) as i32;
+        cz = z + world_rng::next_below(3) as i32 - 1;
+    }
+}
+
+/// Vanilla 1.21.1 `NetherPortalBlock.randomTick`: Overworld portal blocks roll
+/// `nextInt(2000) < difficulty.id` (when `doMobSpawning` is enabled and not
+/// Peaceful) to spawn a `zombified_piglin` on the base frame block.
+fn nether_portal_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    // Vanilla `NetherPortalBlock.randomTick` checks `level.dimensionType().natural()`.
+    let is_natural = worldgen::dimension_spec(dim)
+        .map_or_else(|| worldgen::dim_bed_works(dim), |spec| spec.natural);
+    if !is_natural || GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 {
+        return;
+    }
+    let difficulty = DIFFICULTY.load(Ordering::Relaxed);
+    if difficulty == 0 || world_rng::next_below(2000) >= u32::from(difficulty) {
+        return;
+    }
+    let mut base_y = y;
+    let min_y = dim.min_y();
+    while base_y > min_y
+        && reg.name_of(block_at_dim(dim, x, base_y - 1, z)) == "minecraft:nether_portal"
+    {
+        base_y -= 1;
+    }
+    if base_y <= min_y {
+        return;
+    }
+    let floor = block_at_dim(dim, x, base_y - 1, z);
+    if !reg.is_collision_shape_full_block(floor) {
+        return;
+    }
+    let _ = live_natural_spawn(
+        "zombified_piglin",
+        dim,
+        (f64::from(x) + 0.5, f64::from(base_y), f64::from(z) + 0.5, 0.0, 0.0),
+    );
+}
+
+/// Vanilla 1.21.1 `NyliumBlock.randomTick`: crimson/warped nylium decays to
+/// `minecraft:netherrack` when covered by a fully opaque block.
+fn nylium_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if y + 1 >= dim.min_y() + dim.height() {
+        return;
+    }
+    let above = block_at_dim(dim, x, y + 1, z);
+    if reg.opacity_of(above) >= 15 && reg.is_collision_shape_full_block(above) {
+        set_and_note_world_block(dim, (x, y, z), reg.state_of("minecraft:netherrack", None));
+    }
+}
+
+/// Vanilla 1.21.1 `RedStoneOreBlock.randomTick`: lit redstone ore extinguishes
+/// back to `lit=false`.
+fn redstone_ore_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    if reg.get_prop(st, "lit").as_deref() == Some("true") {
+        set_and_note_world_block(dim, (x, y, z), reg.with_prop(st, "lit", "false"));
+    }
+}
+
+fn lava_has_flammable_neighbor(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    for (dx, dy, dz) in [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ] {
+        if fire_flammable(reg, block_at_dim(dim, x + dx, y + dy, z + dz)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Vanilla 1.21.1 `LavaFluid.randomTick`: ignites nearby air cells adjacent to
+/// flammable blocks when `doFireTick` is enabled.
+fn lava_random_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if GR_DO_FIRE_TICK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let steps = world_rng::next_below(3);
+    let max_y = dim.min_y() + dim.height();
+    if steps > 0 {
+        let (mut cx, mut cy, mut cz) = (x, y, z);
+        for _ in 0..steps {
+            cx += world_rng::next_below(3) as i32 - 1;
+            cy += 1;
+            cz += world_rng::next_below(3) as i32 - 1;
+            if cy >= max_y {
+                return;
+            }
+            let cell = block_at_dim(dim, cx, cy, cz);
+            if reg.is_air(cell) {
+                if lava_has_flammable_neighbor(reg, dim, cx, cy, cz) {
+                    set_and_note_world_block(
+                        dim,
+                        (cx, cy, cz),
+                        reg.state_of("minecraft:fire", None),
+                    );
+                    return;
+                }
+            } else if reg.is_collision_shape_full_block(cell) {
+                return;
+            }
+        }
+    } else if y + 1 < max_y {
+        for _ in 0..3 {
+            let nx = x + world_rng::next_below(3) as i32 - 1;
+            let nz = z + world_rng::next_below(3) as i32 - 1;
+            if reg.is_air(block_at_dim(dim, nx, y + 1, nz))
+                && fire_flammable(reg, block_at_dim(dim, nx, y, nz))
+            {
+                set_and_note_world_block(
+                    dim,
+                    (nx, y + 1, nz),
+                    reg.state_of("minecraft:fire", None),
+                );
+            }
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `BellBlockEntity`: tracks ringing ticks (50-tick shake) and
+/// resonant raider-highlight timer (starts after 5 ticks, highlights at 40 ticks
+/// within 48 blocks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BellBlockEntity {
+    ticks: u32,
+    shaking: bool,
+    resonating: bool,
+    resonation_ticks: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BellTickOutcome {
+    Idle,
+    Ticking,
+    HighlightRaiders,
+}
+
+impl BellBlockEntity {
+    const SHAKE_TICKS: u32 = 50;
+    const RESONATE_START_TICK: u32 = 5;
+    const RESONATE_DURATION_TICKS: u32 = 40;
+    const RAIDER_SCAN_RADIUS_SQ: f64 = 48.0 * 48.0;
+
+    fn server_tick(&mut self, raider_nearby: bool) -> BellTickOutcome {
+        if !self.shaking && !self.resonating {
+            return BellTickOutcome::Idle;
+        }
+        if self.shaking {
+            self.ticks += 1;
+            if self.ticks >= Self::SHAKE_TICKS {
+                self.shaking = false;
+                self.ticks = 0;
+            }
+        }
+        if self.ticks == Self::RESONATE_START_TICK && !self.resonating && raider_nearby {
+            self.resonating = true;
+        }
+        if self.resonating {
+            self.resonation_ticks += 1;
+            if self.resonation_ticks >= Self::RESONATE_DURATION_TICKS {
+                self.resonating = false;
+                self.resonation_ticks = 0;
+                return BellTickOutcome::HighlightRaiders;
+            }
+        }
+        BellTickOutcome::Ticking
+    }
+}
+
+type BellEntityMap = HashMap<(DimId, i32, i32, i32), BellBlockEntity>;
+
+fn bell_block_entities() -> &'static Mutex<BellEntityMap> {
+    static BELLS: OnceLock<Mutex<BellEntityMap>> = OnceLock::new();
+    BELLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_raider_mob(etype: i64) -> bool {
+    entity_spec_by_id(etype).is_some_and(|spec| {
+        matches!(
+            spec.name,
+            "pillager" | "vindicator" | "evoker" | "ravager" | "witch" | "illusioner"
+        )
+    })
+}
+
+fn tick_bell_block_entities(dim: DimId, live_mobs: &[LiveMobSnapshot]) {
+    let mut bells = bell_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (&(bdim, x, y, z), bell) in bells.iter_mut() {
+        if bdim != dim || (!bell.shaking && !bell.resonating) {
+            continue;
+        }
+        let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
+        let raider_nearby = live_mobs.iter().any(|mob| {
+            mob.alive
+                && is_raider_mob(mob.etype)
+                && (mob.pos[0] - center[0]).powi(2)
+                    + (mob.pos[1] - center[1]).powi(2)
+                    + (mob.pos[2] - center[2]).powi(2)
+                    <= BellBlockEntity::RAIDER_SCAN_RADIUS_SQ
+        });
+        let _ = bell.server_tick(raider_nearby);
+    }
+}
+
+/// Vanilla 1.21.1 `SculkCatalystBlockEntity` + `SculkSpreader`: tracks bloom
+/// countdown and active charge cursors that spread sculk onto `#sculk_replaceable`
+/// blocks and decay when exhausted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SculkChargeCursor {
+    pos: BlockPos,
+    charge: u32,
+    update_delay: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SculkCatalystBlockEntity {
+    bloom_ticks: u32,
+    cursors: Vec<SculkChargeCursor>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SculkCatalystTickOutcome {
+    bloom_changed: Option<bool>,
+    spread_targets: Vec<BlockPos>,
+}
+
+impl SculkCatalystBlockEntity {
+    const MAX_CURSORS: usize = 32;
+
+    fn server_tick(&mut self) -> SculkCatalystTickOutcome {
+        let mut outcome = SculkCatalystTickOutcome::default();
+        if self.bloom_ticks > 0 {
+            self.bloom_ticks -= 1;
+            if self.bloom_ticks == 0 {
+                outcome.bloom_changed = Some(false);
+            }
+        }
+        let mut next_cursors = Vec::with_capacity(self.cursors.len());
+        for mut cursor in self.cursors.drain(..) {
+            if cursor.charge == 0 {
+                continue;
+            }
+            if cursor.update_delay > 0 {
+                cursor.update_delay -= 1;
+                next_cursors.push(cursor);
+                continue;
+            }
+            outcome.spread_targets.push(cursor.pos);
+            cursor.charge = cursor.charge.saturating_sub(1);
+            if cursor.charge > 0 && next_cursors.len() < Self::MAX_CURSORS {
+                cursor.update_delay = 1;
+                next_cursors.push(cursor);
+            }
+        }
+        self.cursors = next_cursors;
+        outcome
+    }
+}
+
+type SculkCatalystMap = HashMap<(DimId, i32, i32, i32), SculkCatalystBlockEntity>;
+
+fn sculk_catalyst_block_entities() -> &'static Mutex<SculkCatalystMap> {
+    static CATALYSTS: OnceLock<Mutex<SculkCatalystMap>> = OnceLock::new();
+    CATALYSTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tick_sculk_catalyst_block_entities(
+    reg: Option<&crate::block_registry::BReg>,
+    dim: DimId,
+) {
+    let mut bloom_updates: Vec<(BlockPos, bool)> = Vec::new();
+    let mut spread_origins: Vec<BlockPos> = Vec::new();
+    {
+        let mut catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&(cdim, x, y, z), catalyst) in catalysts.iter_mut() {
+            if cdim != dim || (catalyst.bloom_ticks == 0 && catalyst.cursors.is_empty()) {
+                continue;
+            }
+            let outcome = catalyst.server_tick();
+            if let Some(bloom) = outcome.bloom_changed {
+                bloom_updates.push(((x, y, z), bloom));
+            }
+            spread_origins.extend(outcome.spread_targets);
+        }
+    }
+    let Some(reg) = reg else {
+        return;
+    };
+    for ((x, y, z), bloom) in bloom_updates {
+        let cur = block_at_dim(dim, x, y, z);
+        if reg.name_of(cur) == "minecraft:sculk_catalyst" {
+            let next = reg.with_prop(cur, "bloom", if bloom { "true" } else { "false" });
+            set_and_note_world_block(dim, (x, y, z), next);
+        }
+    }
+    let sculk = reg.state_of("minecraft:sculk", None);
+    for (ox, oy, oz) in spread_origins {
+        for (dx, dy, dz) in [
+            (0, -1, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+            (0, 1, 0),
+        ] {
+            let (nx, ny, nz) = (ox + dx, oy + dy, oz + dz);
+            if ny < dim.min_y() || ny >= dim.min_y() + dim.height() {
+                continue;
+            }
+            let neighbor = block_at_dim(dim, nx, ny, nz);
+            if reg.in_tag(neighbor, "minecraft:sculk_replaceable") {
+                set_and_note_world_block(dim, (nx, ny, nz), sculk);
+                break;
+            }
+        }
     }
 }
 
@@ -16917,5 +17647,288 @@ mod w14_server_dedup_tags_tests {
         assert_eq!(sponge_dry_replacement(reg, dry_slab), None);
         assert_eq!(sponge_dry_replacement(reg, stone), None);
         assert_eq!(sponge_dry_replacement(reg, air), None);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w24_world_mechanisms_tests {
+    use super::*;
+
+    #[test]
+    fn budding_amethyst_advances_all_stages_and_respects_facing() {
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:air", true, false, false),
+            Some("minecraft:small_amethyst_bud")
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:water", false, true, false),
+            Some("minecraft:small_amethyst_bud")
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:small_amethyst_bud", false, false, true),
+            Some("minecraft:medium_amethyst_bud")
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:medium_amethyst_bud", false, false, true),
+            Some("minecraft:large_amethyst_bud")
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:large_amethyst_bud", false, false, true),
+            Some("minecraft:amethyst_cluster")
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:small_amethyst_bud", false, false, false),
+            None
+        );
+        assert_eq!(
+            eval_budding_amethyst_next_stage("minecraft:amethyst_cluster", false, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn chorus_flower_grows_upward_on_end_stone() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::End;
+        let (x, y, z) = (4100, 120, 4100);
+        let air = reg.state_of("minecraft:air", None);
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                for dy in -1..=3 {
+                    set_block_dim(dim, x + dx, y + dy, z + dz, air);
+                }
+            }
+        }
+        set_block_dim(dim, x, y - 1, z, reg.state_of("minecraft:end_stone", None));
+        let flower = reg.with_prop(reg.state_of("minecraft:chorus_flower", None), "age", "0");
+        set_block_dim(dim, x, y, z, flower);
+        assert!(p2_plant_random_tick(reg, dim, x, y, z, flower));
+        assert_eq!(reg.name_of(block_at_dim(dim, x, y, z)), "minecraft:chorus_plant");
+        assert_eq!(reg.name_of(block_at_dim(dim, x, y + 1, z)), "minecraft:chorus_flower");
+    }
+
+    #[test]
+    fn growing_plant_heads_dispatch_and_extend() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        assert_eq!(
+            growing_plant_head_spec("minecraft:cave_vines"),
+            Some((-1, "minecraft:cave_vines_plant"))
+        );
+        assert_eq!(
+            growing_plant_head_spec("minecraft:weeping_vines"),
+            Some((-1, "minecraft:weeping_vines_plant"))
+        );
+        assert_eq!(
+            growing_plant_head_spec("minecraft:twisting_vines"),
+            Some((1, "minecraft:twisting_vines_plant"))
+        );
+        let dim = DimId::Overworld;
+        let (x, y, z) = (4120, 180, 4120);
+        let air = reg.state_of("minecraft:air", None);
+        set_block_dim(dim, x, y + 1, z, air);
+        let twisting = reg.with_prop(reg.state_of("minecraft:twisting_vines", None), "age", "0");
+        set_block_dim(dim, x, y, z, twisting);
+        let mut grew = false;
+        for _ in 0..128 {
+            let cur = block_at_dim(dim, x, y, z);
+            assert!(p2_plant_random_tick(reg, dim, x, y, z, cur));
+            if reg.name_of(block_at_dim(dim, x, y + 1, z)) == "minecraft:twisting_vines" {
+                assert_eq!(
+                    reg.name_of(block_at_dim(dim, x, y, z)),
+                    "minecraft:twisting_vines_plant"
+                );
+                grew = true;
+                break;
+            }
+        }
+        assert!(grew, "twisting_vines must extend upward into air");
+    }
+
+    #[test]
+    fn mangrove_propagule_hanging_advances_age() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (x, y, z) = (4140, 180, 4140);
+        let mut prop = reg.state_of("minecraft:mangrove_propagule", None);
+        prop = reg.with_prop(prop, "hanging", "true");
+        prop = reg.with_prop(prop, "age", "0");
+        set_block_dim(dim, x, y, z, prop);
+        let mut advanced = false;
+        for _ in 0..128 {
+            let cur = block_at_dim(dim, x, y, z);
+            assert!(p2_plant_random_tick(reg, dim, x, y, z, cur));
+            if reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref() == Some("1") {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(advanced, "hanging mangrove_propagule must mature age");
+    }
+
+    #[test]
+    fn mushroom_spreads_on_mycelium_and_respects_density_cap() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (x, y, z) = (4160, 180, 4160);
+        let air = reg.state_of("minecraft:air", None);
+        let mycelium = reg.state_of("minecraft:mycelium", None);
+        let mushroom = reg.state_of("minecraft:red_mushroom", None);
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                set_block_dim(dim, x + dx, y - 1, z + dz, mycelium);
+                for dy in 0..=1 {
+                    set_block_dim(dim, x + dx, y + dy, z + dz, air);
+                }
+            }
+        }
+        set_block_dim(dim, x, y, z, mushroom);
+        let mut spread = false;
+        for _ in 0..512 {
+            assert!(p2_plant_random_tick(reg, dim, x, y, z, mushroom));
+            let count: usize = (-1..=1)
+                .flat_map(|dx| (-1..=1).map(move |dz| (dx, dz)))
+                .filter(|&(dx, dz)| {
+                    reg.name_of(block_at_dim(dim, x + dx, y, z + dz)) == "minecraft:red_mushroom"
+                })
+                .count();
+            if count > 1 {
+                spread = true;
+                break;
+            }
+        }
+        assert!(spread, "red_mushroom must spread onto adjacent mycelium");
+    }
+
+    #[test]
+    fn nether_portal_nylium_redstone_ore_and_lava_random_ticks() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (x, y, z) = (4180, 180, 4180);
+
+        // Nylium decays to netherrack under an opaque block.
+        let nylium = reg.state_of("minecraft:crimson_nylium", None);
+        set_block_dim(dim, x, y, z, nylium);
+        set_block_dim(dim, x, y + 1, z, reg.state_of("minecraft:stone", None));
+        assert!(p2_plant_random_tick(reg, dim, x, y, z, nylium));
+        assert_eq!(reg.name_of(block_at_dim(dim, x, y, z)), "minecraft:netherrack");
+
+        // Lit redstone ore extinguishes on random tick.
+        let lit_ore = reg.with_prop(reg.state_of("minecraft:redstone_ore", None), "lit", "true");
+        set_block_dim(dim, x + 2, y, z, lit_ore);
+        assert!(p2_plant_random_tick(reg, dim, x + 2, y, z, lit_ore));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, x + 2, y, z), "lit").as_deref(),
+            Some("false")
+        );
+
+        // Nether portal claims random-tick dispatch without panicking under Peaceful.
+        let prev_diff = DIFFICULTY.swap(0, Ordering::Relaxed);
+        let portal = reg.state_of("minecraft:nether_portal", None);
+        set_block_dim(dim, x + 4, y, z, portal);
+        assert!(p2_plant_random_tick(reg, dim, x + 4, y, z, portal));
+        DIFFICULTY.store(prev_diff, Ordering::Relaxed);
+
+        // Lava ignites adjacent flammable planks when doFireTick=1.
+        let prev_fire = GR_DO_FIRE_TICK.swap(1, Ordering::Relaxed);
+        let lava = reg.state_of("minecraft:lava", None);
+        let planks = reg.state_of("minecraft:oak_planks", None);
+        let air = reg.state_of("minecraft:air", None);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                set_block_dim(dim, x + 10 + dx, y, z + dz, planks);
+                set_block_dim(dim, x + 10 + dx, y + 1, z + dz, air);
+                set_block_dim(dim, x + 10 + dx, y + 2, z + dz, air);
+            }
+        }
+        set_block_dim(dim, x + 10, y, z, lava);
+        let mut ignited = false;
+        for _ in 0..128 {
+            assert!(p2_plant_random_tick(reg, dim, x + 10, y, z, lava));
+            if (-1..=1).any(|dx| {
+                (-1..=1).any(|dz| {
+                    (1..=2).any(|dy| {
+                        reg.name_of(block_at_dim(dim, x + 10 + dx, y + dy, z + dz))
+                            == "minecraft:fire"
+                    })
+                })
+            }) {
+                ignited = true;
+                break;
+            }
+        }
+        GR_DO_FIRE_TICK.store(prev_fire, Ordering::Relaxed);
+        assert!(ignited, "lava random tick must ignite nearby flammable planks");
+    }
+
+    #[test]
+    fn bell_and_sculk_catalyst_block_entity_server_ticks() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else { return };
+
+        // BellBlockEntity: 5-tick shake delay -> 40-tick resonation -> HighlightRaiders; stops shaking at 50 ticks.
+        let mut bell = BellBlockEntity {
+            ticks: 0,
+            shaking: true,
+            resonating: false,
+            resonation_ticks: 0,
+        };
+        let mut highlighted = false;
+        for _ in 0..55 {
+            if bell.server_tick(true) == BellTickOutcome::HighlightRaiders {
+                highlighted = true;
+            }
+        }
+        assert!(highlighted, "bell must emit HighlightRaiders after resonation");
+        assert!(!bell.shaking && !bell.resonating);
+        assert_eq!(bell.server_tick(true), BellTickOutcome::Idle);
+
+        // SculkCatalystBlockEntity: bloom decays bloom=true -> bloom=false and cursor converts sculk_replaceable stone to sculk.
+        let dim = DimId::Overworld;
+        let (x, y, z) = (4200, 180, 4200);
+        let cat = reg.with_prop(reg.state_of("minecraft:sculk_catalyst", None), "bloom", "true");
+        set_block_dim(dim, x, y, z, cat);
+        set_block_dim(dim, x, y - 1, z, reg.state_of("minecraft:stone", None));
+        {
+            let mut catalysts = sculk_catalyst_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            catalysts.insert(
+                (dim, x, y, z),
+                SculkCatalystBlockEntity {
+                    bloom_ticks: 2,
+                    cursors: vec![SculkChargeCursor {
+                        pos: (x, y, z),
+                        charge: 1,
+                        update_delay: 0,
+                    }],
+                },
+            );
+        }
+        tick_sculk_catalyst_block_entities(Some(reg), dim);
+        assert_eq!(reg.name_of(block_at_dim(dim, x, y - 1, z)), "minecraft:sculk");
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, x, y, z), "bloom").as_deref(),
+            Some("true")
+        );
+        tick_sculk_catalyst_block_entities(Some(reg), dim);
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, x, y, z), "bloom").as_deref(),
+            Some("false")
+        );
+        sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(dim, x, y, z));
     }
 }

@@ -2050,6 +2050,41 @@ fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCo
     control
 }
 
+/// Vanilla 1.21.1 `Player.DIMENSIONS` height for a pose: `0.6` when elytra
+/// flying, swimming, or forced to crawl under a 1-block ceiling; `1.5` when
+/// sneaking (or forced to crouch under a 1.5-block ceiling); `1.8` standing.
+fn player_hitbox_height_for_pose(
+    sneaking: bool,
+    fall_fly: bool,
+    swimming: bool,
+    fits_standing: bool,
+    fits_crouching: bool,
+) -> f64 {
+    if fall_fly || swimming {
+        0.6
+    } else if sneaking && fits_crouching {
+        1.5
+    } else if fits_standing {
+        1.8
+    } else if fits_crouching {
+        1.5
+    } else {
+        0.6
+    }
+}
+
+/// Posture-aware bounding-box height for a target [`Client`] at `(x, y, z)`.
+fn client_hitbox_height(v: &Client, dim: DimId, x: f64, y: f64, z: f64) -> f64 {
+    let sneaking = *v.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let fall_fly = *v.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let sprinting = *v.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let swimming =
+        sprinting && aabb_in_water_dim(dim, player_bounding_box(x, y, z, false, false));
+    let fits_standing = player_pose_fits(dim, x, y, z, 1.8);
+    let fits_crouching = player_pose_fits(dim, x, y, z, 1.5);
+    player_hitbox_height_for_pose(sneaking, fall_fly, swimming, fits_standing, fits_crouching)
+}
+
 fn play_c2s_use_entity_action(
     me: &Arc<Client>,
     held_slot: i16,
@@ -2083,7 +2118,8 @@ fn play_c2s_use_entity_action(
         let tp = vt
             .map(|v| {
                 let p = *v.pos.lock().unwrap_or_else(|e| e.into_inner());
-                (p.0, p.1, p.2, 0.3_f64, 1.8_f64)
+                let height = client_hitbox_height(&v, dim, p.0, p.1, p.2);
+                (p.0, p.1, p.2, 0.3_f64, height)
             })
             .or_else(|| {
                 let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
@@ -3575,5 +3611,16 @@ mod animal_interaction_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != horse.eid);
+    }
+
+    #[test]
+    fn player_hitbox_height_matches_vanilla_1_21_1_postures() {
+        assert_eq!(player_hitbox_height_for_pose(false, false, false, true, true), 1.8);
+        assert_eq!(player_hitbox_height_for_pose(true, false, false, true, true), 1.5);
+        assert_eq!(player_hitbox_height_for_pose(false, true, false, true, true), 0.6);
+        assert_eq!(player_hitbox_height_for_pose(false, false, true, true, true), 0.6);
+        // Forced crouch under a 1.5-block ceiling and forced crawl under a 1-block ceiling.
+        assert_eq!(player_hitbox_height_for_pose(false, false, false, false, true), 1.5);
+        assert_eq!(player_hitbox_height_for_pose(false, false, false, false, false), 0.6);
     }
 }

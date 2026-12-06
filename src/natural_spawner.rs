@@ -1072,6 +1072,12 @@ impl OverworldSpawnRules {
         let mob_rules = || world.is_valid_spawn(below);
         // Monster.checkAnyLightMonsterSpawnRules (`ckd.c`): difficulty only.
         let any_light_monster_rules = || !world.is_peaceful() && mob_rules();
+        // Monster.checkMonsterSpawnRules: non-peaceful, dark enough, and valid support.
+        let monster_rules = |draws: &mut dyn OverworldSpawnDraws| {
+            !world.is_peaceful()
+                && (world.ignores_light_requirements() || self.dark_enough(pos, world, draws))
+                && mob_rules()
+        };
         // Animal.checkAnimalSpawnRules (`cfe.b`): bright enough at the cell and
         // the per-type `#<mob>_spawnable_on` tag under it.
         let animal_rules = |tag: &str| {
@@ -1141,6 +1147,24 @@ impl OverworldSpawnRules {
                 any_light_monster_rules()
                     && !player_within(pos, players, PLAYER_EXCLUSION_DISTANCE)
             }
+            // Monster.checkMonsterSpawnRules rows for remaining SpawnPlacements.register entries.
+            "minecraft:cave_spider"
+            | "minecraft:evoker"
+            | "minecraft:giant"
+            | "minecraft:illusioner"
+            | "minecraft:ravager"
+            | "minecraft:vex"
+            | "minecraft:vindicator"
+            | "minecraft:wither" => monster_rules(draws),
+            // Mob.checkMobSpawnRules rows for remaining SpawnPlacements.register entries.
+            "minecraft:ender_dragon"
+            | "minecraft:iron_golem"
+            | "minecraft:phantom"
+            | "minecraft:shulker"
+            | "minecraft:snow_golem"
+            | "minecraft:villager"
+            | "minecraft:wandering_trader"
+            | "minecraft:warden" => mob_rules(),
             _ => return None,
         })
     }
@@ -1149,9 +1173,10 @@ impl OverworldSpawnRules {
 /// `SpawnPlacements` placement type for a spawner-table kind. The jar-extracted
 /// `spawn_placements` rows in `assets/vanilla_world_facts_1211.json` answer the
 /// kind's own `SpawnPlacements.register` placement — guardian/elder_guardian
-/// `in_water`, strider `in_lava`, fox/panda/trader_llama `no_restrictions`,
-/// everything else `on_ground`. Without that artifact the pinned `buk.<clinit>`
-/// registrations below answer the same rows by hand (documented debt, same as
+/// `in_water`, strider `in_lava`, fox/panda/trader_llama/evoker/illusioner/
+/// phantom/shulker/vex/vindicator/warden `no_restrictions`, everything else
+/// `on_ground`. Without that artifact the pinned `buk.<clinit>` registrations
+/// below answer the same rows by hand (documented debt, same as
 /// [`OverworldSpawnRules::table_rules`]); a kind with no registration keeps the
 /// category shape: the water tables need a water cell.
 pub(crate) fn table_placement(kind: &str, table_category: MobCategory) -> SpawnPlacementType {
@@ -1174,13 +1199,19 @@ pub(crate) fn table_placement(kind: &str, table_category: MobCategory) -> SpawnP
         _ => match kind {
             "minecraft:guardian" | "minecraft:elder_guardian" => SpawnPlacementType::InWater,
             "minecraft:strider" => SpawnPlacementType::InLava,
-            // `buk.<clinit>` registers FOX (row 1091), PANDA (row 1125) and
-            // TRADER_LLAMA (row 1159) against NO_RESTRICTIONS so snow/non-full
-            // `#*_spawnable_on` surfaces are not rejected by ON_GROUND's
-            // sturdy-face test.
-            "minecraft:fox" | "minecraft:panda" | "minecraft:trader_llama" => {
-                SpawnPlacementType::NoRestrictions
-            }
+            // `buk.<clinit>` registers FOX, PANDA, TRADER_LLAMA, and the
+            // aerial/illager/shulker/warden rows against NO_RESTRICTIONS so
+            // non-full surfaces are not rejected by ON_GROUND's sturdy-face test.
+            "minecraft:evoker"
+            | "minecraft:fox"
+            | "minecraft:illusioner"
+            | "minecraft:panda"
+            | "minecraft:phantom"
+            | "minecraft:shulker"
+            | "minecraft:trader_llama"
+            | "minecraft:vex"
+            | "minecraft:vindicator"
+            | "minecraft:warden" => SpawnPlacementType::NoRestrictions,
             _ => SpawnPlacementType::OnGround,
         },
     }
@@ -1326,8 +1357,8 @@ fn natural_spawn_placement_allows(
         clear_here: clear(block_at_dim(dim, x, y, z)),
         clear_above: clear(block_at_dim(dim, x, y + 1, z)),
         water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
+        lava_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:lava",
         above_redstone_conductor: reg.is_redstone_conductor(block_at_dim(dim, x, y + 1, z)),
-        ..SpawnPlacementContext::default()
     };
     mob.placement().0.allows(site)
 }
@@ -1596,6 +1627,41 @@ fn mobs_at<'a>(
     }
     biome.and_then(|biome| feature::spawners_for(biome, category))
         .unwrap_or_default()
+}
+
+/// `NaturalSpawner.mobsAt` for Nether dimensions:
+/// 1. `isInNetherFortressBounds`: for `Monster` standing on
+///    `minecraft:nether_bricks` inside `minecraft:fortress`'s full bounding
+///    box, delegate to `NetherSpawnRules::spawners_at` so `fortress.json`'s
+///    data-driven `spawn_overrides.monster` applies even between pieces.
+/// 2. Otherwise, `ChunkGenerator.getMobsAt`: any structure's data-driven
+///    `spawn_overrides` entry (piece or full bounding box, including
+///    `Some(&[])` suppression) replaces the biome table.
+/// 3. Otherwise, delegate to `NetherSpawnRules::spawners_at` for the biome's
+///    own spawner table.
+fn nether_mobs_at<'a>(
+    rules: &'a NetherSpawnRules,
+    category: MobCategory,
+    pos: NaturalSpawnPos,
+    structure_override: Option<&'a [feature::SpawnerData]>,
+    biome: Option<&str>,
+    below_is_nether_bricks: impl FnOnce(NaturalSpawnPos) -> bool,
+    in_fortress: &mut impl FnMut(NaturalSpawnPos, NetherFortressBounds) -> bool,
+) -> &'a [feature::SpawnerData] {
+    let below = NaturalSpawnPos { y: pos.y - 1, ..pos };
+    if category == MobCategory::Monster
+        && below_is_nether_bricks(below)
+        && in_fortress(pos, NetherFortressBounds::Structure)
+    {
+        return rules.spawners_at(biome.unwrap_or(""), category, pos, |_| true, in_fortress);
+    }
+    if let Some(list) = structure_override {
+        return list;
+    }
+    let Some(biome) = biome else {
+        return &[];
+    };
+    rules.spawners_at(biome, category, pos, |_| false, in_fortress)
 }
 
 /// The biome and structure override at one position, resolved together because both
@@ -2521,8 +2587,8 @@ where
         clear_here: clear(block_at_dim(dim, x, y, z)),
         clear_above: clear(block_at_dim(dim, x, y + 1, z)),
         water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
+        lava_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:lava",
         above_redstone_conductor: reg.is_redstone_conductor(block_at_dim(dim, x, y + 1, z)),
-        ..SpawnPlacementContext::default()
     };
     if !table_placement_allows(kind, table_category, site)
         || (table_placement(kind, table_category) == SpawnPlacementType::NoRestrictions
@@ -2611,8 +2677,8 @@ fn nightly_table_spawn_attempt(
         clear_here: clear(block_at_dim(dim, x, y, z)),
         clear_above: clear(block_at_dim(dim, x, y + 1, z)),
         water_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:water",
+        lava_here: reg.fluid_name(block_at_dim(dim, x, y, z)) == "minecraft:lava",
         above_redstone_conductor: reg.is_redstone_conductor(block_at_dim(dim, x, y + 1, z)),
-        ..SpawnPlacementContext::default()
     };
     if !table_placement_allows(kind, MobCategory::Monster, site)
         || (table_placement(kind, MobCategory::Monster) == SpawnPlacementType::NoRestrictions
@@ -4511,6 +4577,153 @@ fn try_spawn_mob_group(
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
+    fn structure_spawn_overrides_cover_monument_swamp_hut_outpost_fortress_and_suppression() {
+        // Ocean Monument: monster -> [guardian], axolotls & underground_water_creature -> [].
+        let monument_monster = feature::structure_spawn_override("minecraft:monument", "monster");
+        assert!(monument_monster.is_some(), "monument declares monster override");
+        let entries = mobs_at(monument_monster, Some("minecraft:deep_ocean"), "monster");
+        assert_eq!(
+            entries.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["minecraft:guardian"]
+        );
+        for cat in ["axolotls", "underground_water_creature"] {
+            let suppressed = feature::structure_spawn_override("minecraft:monument", cat);
+            assert_eq!(suppressed, Some(&[][..]), "monument suppresses {cat}");
+            assert!(
+                mobs_at(suppressed, Some("minecraft:lush_caves"), cat).is_empty(),
+                "monument empty override must not fall through for {cat}"
+            );
+        }
+
+        // Swamp Hut: monster -> [witch], creature -> [cat].
+        let hut_monster = feature::structure_spawn_override("minecraft:swamp_hut", "monster");
+        let hut_creature = feature::structure_spawn_override("minecraft:swamp_hut", "creature");
+        assert_eq!(
+            mobs_at(hut_monster, Some("minecraft:swamp"), "monster")
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:witch"]
+        );
+        assert_eq!(
+            mobs_at(hut_creature, Some("minecraft:swamp"), "creature")
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:cat"]
+        );
+
+        // Pillager Outpost: monster -> [pillager].
+        let outpost_monster =
+            feature::structure_spawn_override("minecraft:pillager_outpost", "monster");
+        assert_eq!(
+            mobs_at(outpost_monster, Some("minecraft:plains"), "monster")
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:pillager"]
+        );
+
+        // Ancient City & Trial Chambers: empty overrides suppress every mob category.
+        for structure in ["minecraft:ancient_city", "minecraft:trial_chambers"] {
+            for cat in ["monster", "creature", "ambient", "water_creature"] {
+                let suppressed = feature::structure_spawn_override(structure, cat);
+                assert_eq!(suppressed, Some(&[][..]), "{structure} suppresses {cat}");
+                assert!(
+                    mobs_at(suppressed, Some("minecraft:plains"), cat).is_empty(),
+                    "{structure} must suppress {cat}"
+                );
+            }
+        }
+
+        // Nether Fortress + Nether `nether_mobs_at` precedence:
+        let rules = NetherSpawnRules::vanilla();
+        let pos = NaturalSpawnPos { x: 0, y: 64, z: 0 };
+        let fortress_override =
+            feature::structure_spawn_override("minecraft:fortress", "monster");
+        assert!(fortress_override.is_some(), "fortress declares monster override");
+        let expected_fortress: Vec<&str> = fortress_override
+            .unwrap()
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect();
+        for mob in [
+            "minecraft:blaze",
+            "minecraft:wither_skeleton",
+            "minecraft:skeleton",
+            "minecraft:zombified_piglin",
+            "minecraft:magma_cube",
+        ] {
+            assert!(
+                expected_fortress.contains(&mob),
+                "fortress override must include {mob}: {expected_fortress:?}"
+            );
+        }
+
+        // 1) Inside fortress piece BB via `structure_spawn_override_at`.
+        let piece_entries = nether_mobs_at(
+            &rules,
+            MobCategory::Monster,
+            pos,
+            fortress_override,
+            Some("minecraft:nether_wastes"),
+            |_| false,
+            &mut |_, _| false,
+        );
+        assert_eq!(
+            piece_entries.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            expected_fortress
+        );
+
+        // 2) Standing on `minecraft:nether_bricks` inside fortress full BB (between pieces).
+        let bricks_entries = nether_mobs_at(
+            &rules,
+            MobCategory::Monster,
+            pos,
+            None,
+            Some("minecraft:nether_wastes"),
+            |_| true,
+            &mut |_, check| check == NetherFortressBounds::Structure,
+        );
+        assert_eq!(
+            bricks_entries.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            expected_fortress
+        );
+
+        // 3) Empty-list structure override in the Nether suppresses biome spawns.
+        let suppressed_nether = nether_mobs_at(
+            &rules,
+            MobCategory::Monster,
+            pos,
+            Some(&[]),
+            Some("minecraft:nether_wastes"),
+            |_| false,
+            &mut |_, _| false,
+        );
+        assert!(
+            suppressed_nether.is_empty(),
+            "empty Nether structure override must suppress biome spawns: {suppressed_nether:?}"
+        );
+
+        // 4) Outside fortress and overrides: falls back to biome spawners.
+        let biome_nether = nether_mobs_at(
+            &rules,
+            MobCategory::Monster,
+            pos,
+            None,
+            Some("minecraft:nether_wastes"),
+            |_| false,
+            &mut |_, _| false,
+        );
+        assert!(
+            !biome_nether.is_empty()
+                && biome_nether.iter().all(|e| e.kind != "minecraft:blaze"),
+            "nether_wastes biome table should not contain blaze: {biome_nether:?}"
+        );
+    }
+
+    #[test]
     fn overworld_placements_match_spawn_placements_registrations() {
         for mob in [
             OverworldSpawnMob::Axolotl,
@@ -4986,6 +5199,103 @@ fn try_spawn_mob_group(
             ("minecraft:sheep", MobCategory::Creature, SpawnPlacementType::OnGround),
         ] {
             assert_eq!(table_placement(kind, category), expected, "{kind}");
+        }
+    }
+
+    /// All 23 remaining `SpawnPlacements.register` entities resolve through
+    /// `table_placement` and `table_rules` with their exact vanilla placement
+    /// types and predicate classes (Monster, Mob, Guardian, Animal, Silverfish).
+    #[test]
+    fn remaining_23_spawn_placements_are_wired_in_table_rules_and_placement() {
+        let p = pos(0, 64, 0);
+        let mut dark = dark_world();
+        support_below(&mut dark, p);
+        let mut lit = dark_world();
+        support_below(&mut lit, p);
+        lit.light = 15;
+        lit.sky = 15;
+        let mut peaceful = dark_world();
+        support_below(&mut peaceful, p);
+        peaceful.peaceful = true;
+        let no_support = dark_world();
+
+        let monster_mobs = [
+            ("minecraft:cave_spider", SpawnPlacementType::OnGround),
+            ("minecraft:evoker", SpawnPlacementType::NoRestrictions),
+            ("minecraft:giant", SpawnPlacementType::OnGround),
+            ("minecraft:illusioner", SpawnPlacementType::NoRestrictions),
+            ("minecraft:ravager", SpawnPlacementType::OnGround),
+            ("minecraft:vex", SpawnPlacementType::NoRestrictions),
+            ("minecraft:vindicator", SpawnPlacementType::NoRestrictions),
+            ("minecraft:wither", SpawnPlacementType::OnGround),
+        ];
+        for (kind, expected_placement) in monster_mobs {
+            assert_eq!(
+                table_placement(kind, MobCategory::Monster),
+                expected_placement,
+                "{kind}"
+            );
+            assert_eq!(
+                rules().table_rules(kind, p, &dark, &mut TestRng::default(), &[]),
+                Some(true),
+                "{kind} in dark"
+            );
+            assert_eq!(
+                rules().table_rules(kind, p, &lit, &mut TestRng::default(), &[]),
+                Some(false),
+                "{kind} in light"
+            );
+            assert_eq!(
+                rules().table_rules(kind, p, &peaceful, &mut TestRng::default(), &[]),
+                Some(false),
+                "{kind} in peaceful"
+            );
+        }
+
+        let mob_rule_mobs = [
+            ("minecraft:ender_dragon", SpawnPlacementType::OnGround),
+            ("minecraft:iron_golem", SpawnPlacementType::OnGround),
+            ("minecraft:phantom", SpawnPlacementType::NoRestrictions),
+            ("minecraft:shulker", SpawnPlacementType::NoRestrictions),
+            ("minecraft:snow_golem", SpawnPlacementType::OnGround),
+            ("minecraft:villager", SpawnPlacementType::OnGround),
+            ("minecraft:wandering_trader", SpawnPlacementType::OnGround),
+            ("minecraft:warden", SpawnPlacementType::NoRestrictions),
+        ];
+        for (kind, expected_placement) in mob_rule_mobs {
+            assert_eq!(
+                table_placement(kind, MobCategory::Creature),
+                expected_placement,
+                "{kind}"
+            );
+            assert_eq!(
+                rules().table_rules(kind, p, &lit, &mut TestRng::default(), &[]),
+                Some(true),
+                "{kind} with valid support"
+            );
+            assert_eq!(
+                rules().table_rules(kind, p, &no_support, &mut TestRng::default(), &[]),
+                Some(false),
+                "{kind} without support"
+            );
+        }
+
+        for (kind, cat, expected_placement) in [
+            ("minecraft:elder_guardian", MobCategory::Monster, SpawnPlacementType::InWater),
+            ("minecraft:endermite", MobCategory::Monster, SpawnPlacementType::OnGround),
+            ("minecraft:mule", MobCategory::Creature, SpawnPlacementType::OnGround),
+            ("minecraft:silverfish", MobCategory::Monster, SpawnPlacementType::OnGround),
+            ("minecraft:skeleton_horse", MobCategory::Creature, SpawnPlacementType::OnGround),
+            ("minecraft:trader_llama", MobCategory::Creature, SpawnPlacementType::NoRestrictions),
+            ("minecraft:zombie_horse", MobCategory::Creature, SpawnPlacementType::OnGround),
+        ] {
+            assert_eq!(table_placement(kind, cat), expected_placement, "{kind}");
+            assert!(
+                rules()
+                    .table_rules(kind, p, &dark, &mut TestRng::default(), &[])
+                    .is_some(),
+                "{kind} must be handled by table_rules"
+            );
         }
     }
 
@@ -5756,37 +6066,38 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                 {
                     continue;
                 }
-                let Some(biome) = worldgen::try_with_gen_dim(dim, |gen| {
-                    let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
-                    gen.biome_name_of_leaf(leaf)
-                })
-                .flatten() else {
+                let Some((structure_override, biome)) =
+                    spawn_source_at(dim, pos, mob_category_key(category))
+                else {
                     return;
                 };
-                let entries = rules.spawners_at(
-                    &biome,
+                let mut in_fortress = |pos, check| {
+                    let bounds = fortresses.entry(chunk).or_insert_with(|| {
+                        let query = |gen: &mut worldgen::Gen| {
+                            feature::fortress_spawn_bounds(gen, chunk.0, chunk.1)
+                        };
+                        if worldgen::on_tick_thread() {
+                            worldgen::try_with_gen_dim(dim, query)
+                        } else {
+                            worldgen::with_gen_dim(dim, query)
+                        }
+                        .unwrap_or_default()
+                    });
+                    bounds.iter().any(|(structure, pieces)| match check {
+                        NetherFortressBounds::Structure => inside(structure, pos),
+                        NetherFortressBounds::Piece => {
+                            pieces.iter().any(|piece| inside(piece, pos))
+                        }
+                    })
+                };
+                let entries = nether_mobs_at(
+                    rules,
                     category,
                     pos,
+                    structure_override,
+                    biome.as_deref(),
                     |below| query.block_id(below) == "minecraft:nether_bricks",
-                    |pos, check| {
-                        let bounds = fortresses.entry(chunk).or_insert_with(|| {
-                            let query = |gen: &mut worldgen::Gen| {
-                                feature::fortress_spawn_bounds(gen, chunk.0, chunk.1)
-                            };
-                            if worldgen::on_tick_thread() {
-                                worldgen::try_with_gen_dim(dim, query)
-                            } else {
-                                worldgen::with_gen_dim(dim, query)
-                            }
-                            .unwrap_or_default()
-                        });
-                        bounds.iter().any(|(structure, pieces)| match check {
-                            NetherFortressBounds::Structure => inside(structure, pos),
-                            NetherFortressBounds::Piece => {
-                                pieces.iter().any(|piece| inside(piece, pos))
-                            }
-                        })
-                    },
+                    &mut in_fortress,
                 );
                 let entry = match selected {
                     Some(entry) => entry,
@@ -5812,7 +6123,9 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                 {
                     continue;
                 }
-                let spec = entity_spec_by_name(&entry.kind).expect("registered Nether spawn type");
+                let Some(spec) = entity_spec_by_name(&entry.kind) else {
+                    continue;
+                };
                 let bounds = EntityAabb::from_dimensions(x, y, z, spec.width, spec.height);
                 let yaw = rng.next_f32() * 360.0;
                 let inserted = with_save_guard(|| {

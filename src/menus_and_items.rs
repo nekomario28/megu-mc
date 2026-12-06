@@ -17234,9 +17234,8 @@ fn live_villagers() -> &'static LockedMap<i32, Villager> {
     VILLAGERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn farmer_merchant(mob: &Mob) -> Villager {
-    let mut villager = Villager::new(mob.uuid, VillagerProfession::Farmer);
-    villager.offers = [
+fn farmer_merchant_offers() -> Vec<MerchantOffer> {
+    [
         ("wheat", 20, "emerald", 1, 2),
         ("emerald", 1, "bread", 6, 1),
     ]
@@ -17258,7 +17257,12 @@ fn farmer_merchant(mob: &Mob) -> Villager {
             special_price_diff: 0,
         })
     })
-    .collect();
+    .collect()
+}
+
+fn farmer_merchant(mob: &Mob) -> Villager {
+    let mut villager = Villager::new(mob.uuid, VillagerProfession::Farmer);
+    villager.offers = farmer_merchant_offers();
     villager
 }
 
@@ -17299,6 +17303,25 @@ fn live_merchant_offers(id: i32, window: u8) -> Option<MerchantOffersPacket> {
     })
 }
 
+/// Resolve a villager's merchant offers from its actual profession and level.
+/// Returns `false` for unemployed (`None`) or `Nitwit` villagers so no trade
+/// window opens, rather than falling back to a hardcoded farmer table.
+fn resolve_villager_merchant_offers(villager: &mut Villager) -> bool {
+    let key = villager.profession_key();
+    if key.is_none_or_nitwit() {
+        return false;
+    }
+    if villager.offers.is_empty() {
+        villager.offers = profession_offers(&key);
+        if villager.offers.is_empty()
+            && matches!(villager.profession, VillagerProfession::Farmer)
+        {
+            villager.offers = farmer_merchant_offers();
+        }
+    }
+    !villager.offers.is_empty()
+}
+
 fn open_live_merchant(c: &Client, mob: &Mob) {
     let (dim, x, y, z, ..) = client_dim_pos(c);
     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -17335,9 +17358,9 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
         return;
     }
     // Bind a nearby workstation before the table opens: claiming it assigns
-    // the site profession and its real trade rows. Only a villager with no
-    // workstation nearby keeps the historical farmer fallback.
-    {
+    // the site profession and its real trade rows. Unemployed and nitwit
+    // villagers refuse to open a trade window (vanilla 1.21.1).
+    let has_trades = {
         let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
         let villager = villagers
             .entry(mob.eid)
@@ -17350,9 +17373,17 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
                 villager,
             );
         }
-        if matches!(villager.profession, VillagerProfession::None) {
-            *villager = farmer_merchant(mob);
+        if resolve_villager_merchant_offers(villager) {
+            true
+        } else if matches!(villager.profession, VillagerProfession::Farmer) {
+            villager.offers = farmer_merchant(mob).offers;
+            !villager.offers.is_empty()
+        } else {
+            false
         }
+    };
+    if !has_trades {
+        return;
     }
     let opened = {
         let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
@@ -20852,6 +20883,98 @@ fn find_chorus_teleport_spot_dim(
 }
 
 // air-use of the held item — shared by use_item (0x39) and the 1.21+
+/// Vanilla 1.21.1 `BundleItem.dropContents`: empties `minecraft:bundle_contents`
+/// from `stack` and returns the contained stacks to drop into the world.
+fn bundle_air_drop_contents(stack: &mut Stack) -> Vec<Stack> {
+    let contents = bundle_contents_of(stack).unwrap_or_default();
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    stack.2.retain(|(id, _)| *id != COMP_BUNDLE_CONTENTS);
+    contents
+}
+
+/// Vanilla 1.21.1 `EmptyMapItem.use` -> `MapItem.create`: allocates a fresh map
+/// ID, registers `MapState::fresh` centered at `(bx, bz)` in `dim`, and returns
+/// the `filled_map` stack carrying `COMP_MAP_ID`.
+fn create_filled_map_stack(dim: DimId, bx: i32, bz: i32) -> Option<Stack> {
+    let filled = name_to_item("filled_map")?;
+    let map_id = live_next_map_id();
+    live_map_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(map_id, MapState::fresh(map_id, dim, bx, bz));
+    let mut comps = Vec::new();
+    comp_set_varint(&mut comps, COMP_MAP_ID, map_id);
+    Some((filled, 1, comps))
+}
+
+/// Vanilla 1.21.1 `ThrownExperienceBottle.onHit`: `3 + nextInt(5) + nextInt(5)`
+/// (triangular distribution in `3..=11`).
+fn experience_bottle_xp_roll(roll_a: u64, roll_b: u64) -> i32 {
+    3 + (roll_a % 5) as i32 + (roll_b % 5) as i32
+}
+
+/// Vanilla 1.21.1 `FoodOnAStickItem`: maps the two steerable-boost items to
+/// their required mount kind and per-boost durability cost (`7` for pig, `1` for
+/// strider).
+fn food_on_a_stick_spec(item_name: &str) -> Option<(VehicleKind, i64)> {
+    match item_name {
+        "carrot_on_a_stick" => Some((VehicleKind::Pig, 7)),
+        "warped_fungus_on_a_stick" => Some((VehicleKind::Strider, 1)),
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 `FoodOnAStickItem.use`: applies `cost` durability damage and
+/// converts the broken stick into a `fishing_rod` (preserving non-damage
+/// components). Returns `true` when converted to `fishing_rod`.
+fn damage_food_on_a_stick(stack: &mut Stack, cost: i64) -> bool {
+    if comp_get(&stack.2, COMP_UNBREAKABLE).is_some() {
+        return false;
+    }
+    let fallback_max = match item_to_name(stack.0) {
+        Some("carrot_on_a_stick") => 25,
+        Some("warped_fungus_on_a_stick") => 100,
+        _ => 25,
+    };
+    let maxd = comp_varint(&stack.2, COMP_MAX_DAMAGE)
+        .or_else(|| item_to_name(stack.0).and_then(item_max_durability).map(i64::from))
+        .unwrap_or(fallback_max);
+    let next = comp_varint(&stack.2, COMP_DAMAGE).unwrap_or(0) + cost.max(1);
+    if next >= maxd {
+        if let Some(rod) = name_to_item("fishing_rod") {
+            let mut comps = stack.2.clone();
+            comps.retain(|(id, _)| *id != COMP_DAMAGE && *id != COMP_MAX_DAMAGE);
+            *stack = (rod, 1, comps);
+        } else {
+            *stack = (0, 0, Vec::new());
+        }
+        true
+    } else {
+        comp_set_varint(&mut stack.2, COMP_DAMAGE, next);
+        false
+    }
+}
+
+/// Vanilla 1.21.1 `PlaceOnWaterBlockItem`: items that raycast fluid `SOURCE_ONLY`
+/// and place one block above the hit water source.
+fn place_on_water_block_name(item_name: &str) -> Option<&'static str> {
+    match item_name {
+        "lily_pad" => Some("minecraft:lily_pad"),
+        "frogspawn" => Some("minecraft:frogspawn"),
+        _ => None,
+    }
+}
+
+/// Vanilla `PlaceOnWaterBlockItem` placement validity: water source (`level=0`)
+/// directly beneath an air target cell.
+fn is_water_source_for_surface_place(reg: &BReg, below_state: u32, target_state: u32) -> bool {
+    reg.name_of(below_state) == "minecraft:water"
+        && reg.get_prop(below_state, "level").as_deref() == Some("0")
+        && reg.is_air(target_state)
+}
+
 // block_place form ({-1,255,-1}, face -1) that the protocol emits when a
 // usable item is activated in the air (bow draw, crossbow load, throws,
 // food, shield). seq is acked here; callers must not ack again.
@@ -21068,6 +21191,226 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // no-op — the book editor opens on the client's own successful
             // prediction, so the server only notes the use.
             ac_v2_note_use_item(me);
+            return;
+        }
+        if item_to_name(used_item) == Some("bundle") {
+            // `BundleItem.use`: empty `bundle_contents` into world drops and
+            // play `item.bundle.drop_contents`.
+            drop(inv);
+            let dropped = {
+                let mut inv2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                inv2.get_mut(&use_slot)
+                    .map(bundle_air_drop_contents)
+                    .unwrap_or_default()
+            };
+            if !dropped.is_empty() {
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                for item_stack in dropped {
+                    if item_stack.0 != 0 && item_stack.1 > 0 {
+                        drop_spawn_in_dim(
+                            dim,
+                            DropSpawn {
+                                x,
+                                y: y + 1.3,
+                                z,
+                                item: item_stack.0,
+                                cnt: item_stack.1,
+                                comps: item_stack.2,
+                                age: 0,
+                                target: None,
+                                thrower: Some(me.uuid),
+                            },
+                        );
+                    }
+                }
+                play_world_sound(
+                    dim,
+                    "item.bundle.drop_contents",
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    0.8,
+                    0.8,
+                );
+                inventory_slot_resync(me, use_slot);
+            }
+            return;
+        }
+        if item_to_name(used_item) == Some("map") {
+            // `EmptyMapItem.use`: consume 1 empty map in survival, allocate a
+            // `filled_map` centered at the player's position, and play
+            // `ui.cartography_table.take_result`.
+            drop(inv);
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(filled) = create_filled_map_stack(dim, x.floor() as i32, z.floor() as i32) {
+                consume_exact_hand_stack(me, use_slot, used_item);
+                give_stack_or_drop(me, filled);
+                play_world_sound(
+                    dim,
+                    "ui.cartography_table.take_result",
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    1.0,
+                    1.0,
+                );
+                inventory_slot_resync(me, use_slot);
+            }
+            return;
+        }
+        if item_to_name(used_item) == Some("experience_bottle") {
+            // `ExperienceBottleItem.use`: consume 1 bottle in survival, play
+            // throw/shatter sounds, and award 3..=11 XP (`3 + nextInt(5) + nextInt(5)`).
+            drop(inv);
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let xp = experience_bottle_xp_roll(world_rng::next_u64(), world_rng::next_u64());
+            let _ = send_player_xp(me, |xp_state| {
+                let _ = add_player_xp_points(xp_state, xp);
+                Ok(())
+            });
+            play_world_sound(
+                dim,
+                "entity.experience_bottle.throw",
+                SOUND_SOURCE_NEUTRAL,
+                x,
+                y,
+                z,
+                0.5,
+                0.5,
+            );
+            play_world_sound(
+                dim,
+                "entity.experience_orb.pickup",
+                SOUND_SOURCE_PLAYERS,
+                x,
+                y,
+                z,
+                0.1,
+                1.0,
+            );
+            consume_exact_hand_stack(me, use_slot, used_item);
+            inventory_slot_resync(me, use_slot);
+            return;
+        }
+        if let Some((required_kind, cost)) = item_to_name(used_item).and_then(food_on_a_stick_spec) {
+            // `FoodOnAStickItem.use`: boost the ridden pig/strider and damage
+            // durability by 7 (pig) or 1 (strider), converting to `fishing_rod`
+            // on break.
+            drop(inv);
+            if let Some(vehicle_eid) = vehicle_of(me.eid) {
+                let mount = {
+                    let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    ms.iter().find(|m| m.eid == vehicle_eid).cloned()
+                };
+                if let Some(mob) = mount {
+                    if vehicle_kind_of(mob.etype) == Some(required_kind) {
+                        let (_, _, _, yaw, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let yr = f64::from(yaw).to_radians();
+                        {
+                            let mut vel = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+                            vel[0] = -yr.sin() * 0.45;
+                            vel[2] = yr.cos() * 0.45;
+                        }
+                        let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                        if !creative {
+                            let mut inv2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(st) = inv2.get_mut(&use_slot) {
+                                let _ = damage_food_on_a_stick(st, cost);
+                            }
+                            drop(inv2);
+                            inventory_slot_resync(me, use_slot);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(block_name) = item_to_name(used_item).and_then(place_on_water_block_name) {
+            // `PlaceOnWaterBlockItem.use`: raycast fluid `SOURCE_ONLY` and place
+            // `lily_pad` / `frogspawn` one block above the hit water source.
+            drop(inv);
+            if let Some(reg) = breg() {
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let yr = f64::from(yaw).to_radians();
+                let pr = f64::from(pitch).to_radians();
+                let (dx, dy, dz) = (-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos());
+                let eye_y = y + 1.62;
+                let mut hit = None;
+                for step in 1..=18 {
+                    let dist = f64::from(step) * 0.25;
+                    let wx = (x + dx * dist).floor() as i32;
+                    let wy = (eye_y + dy * dist).floor() as i32;
+                    let wz = (z + dz * dist).floor() as i32;
+                    let st = block_at_loaded_dim(dim, wx, wy, wz).unwrap_or(0);
+                    let above = block_at_loaded_dim(dim, wx, wy + 1, wz).unwrap_or(0);
+                    if is_water_source_for_surface_place(reg, st, above) {
+                        hit = Some((wx, wy + 1, wz));
+                        break;
+                    }
+                    if !reg.is_air(st) && reg.name_of(st) != "minecraft:water" {
+                        break;
+                    }
+                }
+                if let Some((px, py, pz)) = hit {
+                    if can_player_modify_block(dim, px, pz, &me.name, client_permission_level(me)) {
+                        let place_st = reg.state_of(block_name, None);
+                        if place_st != 0 {
+                            set_block_dim(dim, px, py, pz, place_st);
+                            note_block_update_dim(dim, px, py, pz, place_st);
+                            play_world_sound(
+                                dim,
+                                "block.lily_pad.place",
+                                SOUND_SOURCE_BLOCKS,
+                                f64::from(px) + 0.5,
+                                f64::from(py) + 0.5,
+                                f64::from(pz) + 0.5,
+                                1.0,
+                                1.0,
+                            );
+                            consume_exact_hand_stack(me, use_slot, used_item);
+                            inventory_slot_resync(me, use_slot);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if item_to_name(used_item) == Some("spyglass") {
+            // `SpyglassItem.use`: track active use-hand and play zoom sound.
+            drop(inv);
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            if !eat_release {
+                remember_use_item_hand(me, use_hand);
+                ac_v2_note_use_item(me);
+                play_world_sound(
+                    dim,
+                    "item.spyglass.use",
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    1.0,
+                    1.0,
+                );
+            } else {
+                play_world_sound(
+                    dim,
+                    "item.spyglass.stop_using",
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    1.0,
+                    1.0,
+                );
+            }
             return;
         }
         // `PotionItem.finishUsingItem` and `ThrownPotion` both read the whole
@@ -35635,5 +35978,101 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(item_tool_kind(name_to_item("stone_axe").unwrap()), Some(3));
         assert_eq!(item_tool_kind(name_to_item("golden_hoe").unwrap()), Some(4));
         assert_eq!(item_tool_kind(name_to_item("stick").unwrap()), None);
+    }
+
+    #[test]
+    fn w24_villager_profession_resolution_rejects_unemployed_and_nitwit() {
+        let uuid = [0x42u8; 16];
+        for non_trading in [VillagerProfession::None, VillagerProfession::Nitwit] {
+            let mut v = Villager::new(uuid, non_trading);
+            assert!(
+                !resolve_villager_merchant_offers(&mut v),
+                "{non_trading:?} must not fall back to farmer trades"
+            );
+            assert!(v.offers.is_empty());
+        }
+        for prof in [
+            VillagerProfession::Armorer,
+            VillagerProfession::Butcher,
+            VillagerProfession::Cartographer,
+            VillagerProfession::Cleric,
+            VillagerProfession::Farmer,
+            VillagerProfession::Fisherman,
+            VillagerProfession::Fletcher,
+            VillagerProfession::Leatherworker,
+            VillagerProfession::Librarian,
+            VillagerProfession::Mason,
+            VillagerProfession::Shepherd,
+            VillagerProfession::Toolsmith,
+            VillagerProfession::Weaponsmith,
+        ] {
+            let mut v = Villager::new(uuid, prof);
+            assert!(
+                resolve_villager_merchant_offers(&mut v),
+                "{prof:?} must resolve live profession offers"
+            );
+            assert!(!v.offers.is_empty(), "{prof:?} offers must be non-empty");
+        }
+    }
+
+    #[test]
+    fn w24_item_use_handlers_cover_bundle_map_xp_stick_water_and_spyglass() {
+        // BundleItem: drops all contained stacks and clears bundle_contents.
+        let apple = name_to_item("apple").expect("apple item");
+        let bundle_id = name_to_item("bundle").expect("bundle item");
+        let payload = encode_stack_list(&[(apple, 3, Vec::new())]);
+        let mut bundle: Stack = (bundle_id, 1, vec![(COMP_BUNDLE_CONTENTS, payload)]);
+        let dropped = bundle_air_drop_contents(&mut bundle);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!((dropped[0].0, dropped[0].1), (apple, 3));
+        assert!(bundle_contents_of(&bundle).is_none());
+        assert!(bundle_air_drop_contents(&mut bundle).is_empty());
+
+        // EmptyMapItem: allocates unique map_id and registers MapState.
+        let map_a = create_filled_map_stack(DimId::Overworld, 12, -34).expect("filled_map");
+        let map_b = create_filled_map_stack(DimId::Overworld, 56, 78).expect("filled_map");
+        let id_a = comp_varint(&map_a.2, COMP_MAP_ID).expect("map_id a");
+        let id_b = comp_varint(&map_b.2, COMP_MAP_ID).expect("map_id b");
+        assert_ne!(id_a, id_b);
+        assert_eq!(item_to_name(map_a.0), Some("filled_map"));
+
+        // ExperienceBottleItem: exact vanilla 3..=11 range.
+        assert_eq!(experience_bottle_xp_roll(0, 0), 3);
+        assert_eq!(experience_bottle_xp_roll(4, 4), 11);
+        assert_eq!(experience_bottle_xp_roll(2, 3), 8);
+
+        // FoodOnAStickItem: pig=7, strider=1, converts to fishing_rod on break.
+        assert_eq!(food_on_a_stick_spec("carrot_on_a_stick"), Some((VehicleKind::Pig, 7)));
+        assert_eq!(
+            food_on_a_stick_spec("warped_fungus_on_a_stick"),
+            Some((VehicleKind::Strider, 1))
+        );
+        assert_eq!(food_on_a_stick_spec("fishing_rod"), None);
+        let carrot_stick = name_to_item("carrot_on_a_stick").expect("carrot_on_a_stick");
+        let mut stick: Stack = (carrot_stick, 1, Vec::new());
+        assert!(!damage_food_on_a_stick(&mut stick, 7));
+        assert_eq!(comp_varint(&stick.2, COMP_DAMAGE), Some(7));
+        assert!(damage_food_on_a_stick(&mut stick, 20));
+        assert_eq!(item_to_name(stick.0), Some("fishing_rod"));
+        assert_eq!(comp_varint(&stick.2, COMP_DAMAGE), None);
+
+        // PlaceOnWaterBlockItem: lily_pad & frogspawn names.
+        assert_eq!(place_on_water_block_name("lily_pad"), Some("minecraft:lily_pad"));
+        assert_eq!(place_on_water_block_name("frogspawn"), Some("minecraft:frogspawn"));
+        assert_eq!(place_on_water_block_name("stone"), None);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w24_place_on_water_requires_source_water_and_air_above() {
+        let reg = breg().expect("vanilla block registry");
+        let water_src = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        let water_flow = reg.with_prop(reg.state_of("minecraft:water", None), "level", "1");
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        assert!(is_water_source_for_surface_place(reg, water_src, air));
+        assert!(!is_water_source_for_surface_place(reg, water_flow, air));
+        assert!(!is_water_source_for_surface_place(reg, water_src, stone));
+        assert!(!is_water_source_for_surface_place(reg, stone, air));
     }
 }

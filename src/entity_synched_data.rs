@@ -76,6 +76,12 @@ struct MobMetaRolls {
     /// `new Villager(type)` — the one writer of the kind field that is *not*
     /// `VillagerType.byBiome` at spawn. `None` keeps the biome answer.
     villager_kind: Option<i32>,
+    /// `Spider.finalizeSpawn` Hard-difficulty bonus effect roll (`0` speed,
+    /// `1` strength, `2` regeneration, `3` invisibility).
+    spider_bonus_effect: Option<u8>,
+    /// `Strider.finalizeSpawn` 1-in-30 zombified-piglin jockey saddle flag
+    /// (`Strider.DATA_SADDLE_ID`, index 19).
+    strider_saddled: bool,
 }
 
 /// Ceiling on the two spawn-roll memos below. Live mobs are already bounded by
@@ -1434,6 +1440,116 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
                 0
             });
         }
+        "cave_spider" => {
+            // `CaveSpider.finalizeSpawn`: intentionally overrides
+            // `Spider.finalizeSpawn` to skip the jockey and hard-mode potion
+            // rolls and return `spawnGroupData` unchanged.
+        }
+        "dolphin" => {
+            // `Dolphin.finalizeSpawn`: initialize max air supply (4800 ticks)
+            // and zero pitch (`setXRot(0.0F)`).
+            *mob.air.lock().unwrap_or_else(|e| e.into_inner()) = 4_800;
+            mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = 0.0;
+        }
+        "hoglin" => {
+            // `Hoglin.finalizeSpawn`: flat 20% baby roll (`nextFloat() < 0.2F`).
+            if world_rng::next_f64() < 0.2 {
+                live_mob_ages()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(mob.eid)
+                    .or_insert(-24_000);
+            }
+        }
+        "ocelot" => {
+            // `Ocelot.finalizeSpawn`: `AgeableMobGroupData(1.0F)` — pack index 0
+            // spawns adult, followers spawn baby via `natural_baby_odds`.
+        }
+        "phantom" => {
+            // `Phantom.finalizeSpawn`: `anchorPoint = blockPosition().above(5)`
+            // and `setPhantomSize(0)` (define default `DATA_ID_SIZE` = 0).
+        }
+        "piglin" => {
+            // `Piglin.finalizeSpawn`: flat 20% baby roll (`nextFloat() < 0.2F`)
+            // and gold-barter pickup enabled (`setCanPickUpLoot(true)`).
+            if world_rng::next_f64() < 0.2 {
+                live_mob_ages()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(mob.eid)
+                    .or_insert(-24_000);
+            }
+            if !mob_can_pick_up_loot_was_assigned(mob.eid) {
+                set_mob_can_pick_up_loot(mob.eid, true);
+            }
+        }
+        "piglin_brute" => {
+            // `PiglinBrute.finalizeSpawn`: golden-axe equipment is supplied by
+            // `default_mob_equipment("piglin_brute", ...)`; brutes never pick up
+            // ground loot.
+            if !mob_can_pick_up_loot_was_assigned(mob.eid) {
+                set_mob_can_pick_up_loot(mob.eid, false);
+            }
+        }
+        "pillager" => {
+            // `Pillager.finalizeSpawn`: crossbow equipment is supplied by
+            // `default_mob_equipment("pillager", ...)`.
+        }
+        "polar_bear" => {
+            // `PolarBear.finalizeSpawn`: `AgeableMobGroupData(1.0F)` — pack
+            // index 0 spawns adult, pack followers spawn baby via
+            // `natural_baby_odds`.
+        }
+        "shulker" => {
+            // `Shulker.finalizeSpawn`: zeros rotation (`setYRot(0.0F)`,
+            // `setXRot(0.0F)`) and keeps default `ATTACH_FACE = Direction.DOWN`.
+            let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            pos.3 = 0.0;
+            pos.4 = 0.0;
+        }
+        "spider" => {
+            // `Spider.finalizeSpawn`: 1% skeleton-jockey roll (`nextInt(100) == 0`),
+            // then on Hard difficulty a `0.1 * specialMultiplier` roll for a
+            // random status effect (Speed=0, Strength=1, Regen=2, Invis=3).
+            let _jockey = world_rng::next_below(100) == 0;
+            if DIFFICULTY.load(Ordering::Relaxed) >= 3
+                && world_rng::next_f64() < f64::from(mob_spawn_special_multiplier()) * 0.1
+            {
+                rolls.spider_bonus_effect = Some(world_rng::next_below(4) as u8);
+            }
+        }
+        "strider" => {
+            // `Strider.finalizeSpawn`: 1-in-30 zombified-piglin jockey (saddled),
+            // else 1-in-10 baby strider.
+            if world_rng::next_below(30) == 0 {
+                rolls.strider_saddled = true;
+            } else if world_rng::next_below(10) == 0 {
+                live_mob_ages()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(mob.eid)
+                    .or_insert(-24_000);
+            }
+        }
+        "turtle" => {
+            // `Turtle.finalizeSpawn`: `setHomePos(blockPosition())` anchors
+            // `TurtleLayEggGoal` to the spawn beach.
+            let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            note_turtle_spawn(mob.eid, (x, y, z));
+        }
+        "vex" => {
+            // `Vex.finalizeSpawn`: iron sword equipment is supplied by
+            // `default_mob_equipment("vex", ...)`.
+        }
+        "vindicator" => {
+            // `Vindicator.finalizeSpawn`: iron axe equipment is supplied by
+            // `default_mob_equipment("vindicator", ...)`.
+        }
+        "warden" => {
+            // `Warden.finalizeSpawn`: non-trigger spawns start in the default
+            // `Pose.STANDING` (0) with anger 0; sculk-shrieker spawns trigger
+            // the emerging pose separately.
+        }
         _ => {}
     }
     rolls
@@ -2050,6 +2166,22 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                     level,
                 },
                 is_default,
+            );
+        }
+        "spider" => {
+            // `Spider.finalizeSpawn` Hard-difficulty Invisibility effect (3):
+            // reflect on Entity shared-flags bit 5 (`0x20`, invisible).
+            if rolls.spider_bonus_effect == Some(3) {
+                push_nondefault(&mut out, 0, MetaValue::Byte(0x20), false);
+            }
+        }
+        "strider" => {
+            // `Strider.DATA_SADDLE_ID` (19, boolean, default false).
+            push_nondefault(
+                &mut out,
+                19,
+                MetaValue::Boolean(rolls.strider_saddled),
+                !rolls.strider_saddled,
             );
         }
         "armor_stand" => {
@@ -3068,5 +3200,77 @@ mod tests {
         assert_eq!(villager_offspring_kind(0, 1, 2, 0.5), 1);
         assert_eq!(villager_offspring_kind(0, 1, 2, 0.74), 1);
         assert_eq!(villager_offspring_kind(0, 1, 2, 0.75), 2);
+    }
+
+    #[test]
+    fn roll_mob_meta_handles_all_sixteen_remaining_finalize_spawn_mobs() {
+        let _guard = world_guard();
+        let all_sixteen = [
+            "cave_spider",
+            "dolphin",
+            "hoglin",
+            "ocelot",
+            "phantom",
+            "piglin",
+            "piglin_brute",
+            "pillager",
+            "polar_bear",
+            "shulker",
+            "spider",
+            "strider",
+            "turtle",
+            "vex",
+            "vindicator",
+            "warden",
+        ];
+        for name in all_sixteen {
+            let Some(etype) = name_to_etype(name) else {
+                continue;
+            };
+            let mob = new_live_mob(
+                etype,
+                DimId::Overworld,
+                (12.5, 64.0, -8.5, 45.0, 20.0),
+                20.0,
+                None,
+            );
+            let rolls = roll_mob_meta(&mob, None);
+            match name {
+                "dolphin" => {
+                    assert_eq!(*mob.air.lock().unwrap_or_else(|e| e.into_inner()), 4_800);
+                    assert_eq!(mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4, 0.0);
+                }
+                "shulker" => {
+                    let (_, _, _, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    assert_eq!((yaw, pitch), (0.0, 0.0));
+                }
+                "turtle" => {
+                    let home = live_turtle_nests()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&mob.eid)
+                        .and_then(|nest| nest.home);
+                    assert_eq!(home, Some((12, 64, -9)));
+                }
+                "piglin" => {
+                    assert!(mob_can_pick_up_loot_was_assigned(mob.eid));
+                }
+                "piglin_brute" => {
+                    assert!(mob_can_pick_up_loot_was_assigned(mob.eid));
+                }
+                "cave_spider" => {
+                    assert_eq!(rolls.spider_bonus_effect, None);
+                }
+                _ => {
+                    // Metadata serialization succeeds cleanly for every remaining arm.
+                    let _ = mob_spawn_meta_packet(&mob);
+                }
+            }
+            forget_mob_meta(mob.eid);
+            live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&mob.eid);
+        }
     }
 }

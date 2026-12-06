@@ -20970,6 +20970,46 @@ fn try_use_block_family(
         }
         return true;
     }
+    // `RedStoneWireBlock.useWithoutItem`: `mayBuild` gate; an isolated wire
+    // toggles between dot (all four sides `none`) and cross (all four `side`)
+    // and notifies neighbors. Any partially connected wire returns PASS.
+    if name == "minecraft:redstone_wire" {
+        if !may_build {
+            return false;
+        }
+        let sides = ["north", "south", "east", "west"];
+        let is_dot = sides
+            .iter()
+            .all(|side| reg.get_prop(clicked, side).as_deref() == Some("none"));
+        let is_cross = sides
+            .iter()
+            .all(|side| reg.get_prop(clicked, side).as_deref() == Some("side"));
+        if !is_dot && !is_cross {
+            return false;
+        }
+        let target_mode = if is_dot { "side" } else { "none" };
+        let mut next = clicked;
+        for side in sides {
+            next = reg.with_prop(next, side, target_mode);
+        }
+        if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+            note_block_update_dim(dim, x, y, z, next);
+        }
+        return true;
+    }
+    // `JigsawBlock.useWithoutItem` / `StructureBlock.useWithoutItem`:
+    // `player.canUseGameMasterBlocks()` requires Creative mode and OP level 2+.
+    // Returning `true` acknowledges the client-side editor screen (saved via
+    // `set_jigsaw_block` / `jigsaw_generate` / `set_structure_block`); non-OP
+    // or non-creative clicks return PASS.
+    if name == "minecraft:jigsaw" || name == "minecraft:structure_block" {
+        return creative && client_permission_level(me) >= 2;
+    }
+    // `FletchingTableBlock.useWithoutItem`: explicitly overrides
+    // `CraftingTableBlock` to return `InteractionResult.PASS` (no UI).
+    if name == "minecraft:fletching_table" {
+        return false;
+    }
     // `BeehiveBlock.useItemOn`: shears or a glass bottle at honey level 5 run
     // the harvest inside `interact_world_block_entity_for` (honeycomb drops,
     // honey-level reset, and the non-sedated bee anger `CampfireBlock.
@@ -25118,8 +25158,10 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             broadcast_seen(target, move |_| (0x58, meta.clone()));
         }
         MobInteractOutcome::SnowGolemSheared => {
-            damage_inv_slot(me, slot);
-            held_slot_resync(me);
+            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                damage_inv_slot(me, slot);
+                inventory_slot_resync(me, slot);
+            }
             broadcast_entity_sound(target, "minecraft:entity.snow_golem.shear", 6);
             // `SnowGolem.DATA_PUMPKIN_ID` — entity data index 16, `Byte`. The
             // shear dropped it, so watchers see the bare golem.
@@ -25290,6 +25332,200 @@ mod bogged_shear_interact_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != eid);
         forget_mob_meta(eid);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w24_block_use_and_snow_golem_shear_tests {
+    use super::*;
+    use crate::animal_interaction_tests::{held_client, test_mob};
+
+    #[test]
+    fn snow_golem_shearing_drops_carved_pumpkin_and_respects_creative() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let slot = held_player_menu_slot(0);
+        let Some(shears) = name_to_item("shears") else {
+            return;
+        };
+        let Some(carved_pumpkin) = name_to_item("carved_pumpkin") else {
+            return;
+        };
+        let Some(golem_type) = name_to_etype("snow_golem") else {
+            return;
+        };
+        let me = held_client(941_001, slot, shears, 1);
+        let golem = test_mob(941_010, golem_type, DimId::Overworld);
+        let eid = golem.eid;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(golem);
+        let before: HashSet<i32> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|d| d.eid)
+            .collect();
+
+        assert!(utility_mob_interact(&me, eid, slot));
+        let spawned: Vec<i64> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|d| !before.contains(&d.eid))
+            .map(|d| d.item)
+            .collect();
+        assert!(spawned.contains(&carved_pumpkin));
+        let survival_hand = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        assert_eq!(comp_varint(&survival_hand.2, COMP_DAMAGE).unwrap_or(0), 1);
+        assert!(!utility_mob_interact(&me, eid, slot));
+
+        // Creative mode leaves shears undamaged on a fresh snow golem.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        let golem2 = test_mob(941_011, golem_type, DimId::Overworld);
+        let eid2 = golem2.eid;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(golem2);
+        assert!(utility_mob_interact(&me, eid2, slot));
+        let creative_hand = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        assert_eq!(comp_varint(&creative_hand.2, COMP_DAMAGE).unwrap_or(0), 1);
+
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != eid && m.eid != eid2);
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| before.contains(&d.eid));
+    }
+
+    #[test]
+    fn redstone_wire_toggles_isolated_dot_and_cross_only() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else {
+            return;
+        };
+        let me = held_client(941_002, held_player_menu_slot(0), 0, 0);
+        let pos = (420, 72, 420);
+        let mut dot = reg.state_of("minecraft:redstone_wire", None);
+        for side in ["north", "south", "east", "west"] {
+            dot = reg.with_prop(dot, side, "none");
+        }
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, dot);
+        assert!(try_use_block_family(&me, DimId::Overworld, pos, dot, 0, 1));
+        let after_first = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        for side in ["north", "south", "east", "west"] {
+            assert_eq!(reg.get_prop(after_first, side).as_deref(), Some("side"));
+        }
+
+        assert!(try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            after_first,
+            0,
+            1
+        ));
+        let after_second = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        for side in ["north", "south", "east", "west"] {
+            assert_eq!(reg.get_prop(after_second, side).as_deref(), Some("none"));
+        }
+
+        let partial = reg.with_prop(after_second, "north", "side");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, partial);
+        assert!(!try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            partial,
+            0,
+            1
+        ));
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, 0);
+    }
+
+    #[test]
+    fn cave_vines_harvests_berries_and_jigsaw_structure_enforce_op_creative_gate() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = breg() else {
+            return;
+        };
+        let me = held_client(941_003, held_player_menu_slot(0), 0, 0);
+        let pos = (421, 72, 421);
+
+        let vine_base = reg.state_of("minecraft:cave_vines_plant", None);
+        let vine_with_berries = reg.with_prop(vine_base, "berries", "true");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, vine_with_berries);
+        let before: HashSet<i32> = drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|d| d.eid)
+            .collect();
+        assert!(try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            vine_with_berries,
+            0,
+            1
+        ));
+        let vine_after = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(vine_after, "berries").as_deref(), Some("false"));
+        assert!(!try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            vine_after,
+            0,
+            1
+        ));
+
+        let jigsaw = reg.state_of("minecraft:jigsaw", None);
+        let structure = reg.state_of("minecraft:structure_block", None);
+        let fletching = reg.state_of("minecraft:fletching_table", None);
+        // Non-OP survival client is rejected on jigsaw/structure and PASS on fletching_table.
+        assert!(!try_use_block_family(&me, DimId::Overworld, pos, jigsaw, 0, 1));
+        assert!(!try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            structure,
+            0,
+            1
+        ));
+        assert!(!try_use_block_family(
+            &me,
+            DimId::Overworld,
+            pos,
+            fletching,
+            0,
+            1
+        ));
+
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, 0);
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| before.contains(&d.eid));
     }
 }
 

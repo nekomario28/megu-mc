@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -121,8 +122,20 @@ def run_static_gates(root: Path, skip_shell: bool = False) -> dict:
             )
             continue
         cmd = [PYTHON if kind == "python" else "bash", rel_script, *extra_args]
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         elapsed = round(time.monotonic() - t0, 3)
         ok = proc.returncode == 0
         if not ok:
@@ -135,7 +148,7 @@ def run_static_gates(root: Path, skip_shell: bool = False) -> dict:
             "elapsed_s": elapsed,
         }
         if not ok:
-            tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-15:]
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()[-15:]
             entry["output_tail"] = "\n".join(tail)
         results.append(entry)
 
@@ -149,6 +162,9 @@ def run_static_gates(root: Path, skip_shell: bool = False) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root")
     parser.add_argument(

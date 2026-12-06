@@ -509,6 +509,23 @@ pub(crate) enum CustomGeneratorKind {
     Void { biome_id: i64 },
 }
 
+/// Custom `minecraft:noise` settings and biome-source configuration for a
+/// datapack dimension that names a non-vanilla `worldgen/noise_settings/*.json`,
+/// embeds an inline noise-settings object, or overrides `biome_source`.
+#[derive(Clone, Debug)]
+pub(crate) struct CustomNoiseSettings {
+    /// Canonical `"namespace:path"` key for `worldgen/noise_settings/<path>.json`
+    /// (or the dimension's own key when `settings` is an inline JSON object).
+    pub settings_key: String,
+    /// Pre-parsed `noise_settings` JSON when supplied inline in `dimension/*.json`
+    /// or bundled in the scanned `DatapackDimensionSource` tree.
+    pub inline_json: Option<J>,
+    /// `multi_noise_biome_tree.json` branch key (`"overworld"`, `"nether"`, `"end"`).
+    pub biome_tree: String,
+    /// `minecraft:fixed` biome name when `biome_source.type == "minecraft:fixed"`.
+    pub fixed_biome: Option<String>,
+}
+
 /// The `dimension_type` facts the runtime asks for per block and per chunk, in a form
 /// that costs nothing to copy.
 ///
@@ -571,6 +588,11 @@ pub(crate) struct DimensionSpec {
     /// generators (their biomes come from the climate sampler) and for the
     /// vanilla dimensions, whose answers live elsewhere.
     pub default_biome: Option<String>,
+    /// Custom `minecraft:noise` settings/biome-source configuration when a
+    /// custom dimension names a non-vanilla `noise_settings` JSON, embeds an
+    /// inline settings object, or overrides `biome_source`. `None` for vanilla
+    /// dimensions and custom dimensions using an unmodified vanilla preset.
+    pub custom_noise_settings: Option<CustomNoiseSettings>,
 }
 
 impl DimensionSpec {
@@ -921,6 +943,7 @@ fn builtin_dimension_spec(dim: DimId) -> Option<DimensionSpec> {
             biome_id: PLAINS_BIOME_ID,
         },
         default_biome: None,
+        custom_noise_settings: None,
     })
 }
 
@@ -991,6 +1014,7 @@ fn parse_dimension_type(key: &str, j: &J) -> Result<DimensionSpec, String> {
             as i32,
         generator: CustomGeneratorKind::Void { biome_id: 39 },
         default_biome: None,
+        custom_noise_settings: None,
     })
 }
 
@@ -1019,29 +1043,105 @@ fn dimension_generator_biome(dim_j: &J) -> Option<String> {
     }
 }
 
-/// Parse the `generator` object of a `dimension/*.json` into a generator kind.
+/// Resolve `generator.biome_source` for a custom `minecraft:noise` dimension
+/// into `(base_preset, biome_tree_key, fixed_biome)`.
+fn parse_dimension_noise_biome_source(
+    generator: &J,
+    fallback_preset: NoisePreset,
+) -> (NoisePreset, String, Option<String>) {
+    let Some(bs) = generator.get("biome_source") else {
+        return (fallback_preset, fallback_preset.name().to_string(), None);
+    };
+    match bs.get("type").map(J::str) {
+        Some("minecraft:the_end") => (NoisePreset::End, "end".to_string(), None),
+        Some("minecraft:fixed") => {
+            let fixed = bs.get("biome").map(J::str).and_then(canonical_key);
+            (fallback_preset, fallback_preset.name().to_string(), fixed)
+        }
+        Some("minecraft:multi_noise") => {
+            let preset_path = bs
+                .get("preset")
+                .map(J::str)
+                .and_then(|p| p.rsplit(':').next())
+                .unwrap_or(fallback_preset.name());
+            let preset = NoisePreset::parse(preset_path).unwrap_or(fallback_preset);
+            (preset, preset_path.to_string(), None)
+        }
+        _ => (fallback_preset, fallback_preset.name().to_string(), None),
+    }
+}
+
+/// Parse the `generator` object of a `dimension/*.json` into a generator kind
+/// plus optional [`CustomNoiseSettings`] for non-vanilla `minecraft:noise`
+/// settings or biome-source overrides.
 fn parse_dimension_generator(
     key: &str,
     j: &J,
+    noise_settings: &std::collections::BTreeMap<(String, String), J>,
     res: fn(&str) -> Option<u32>,
-) -> Result<CustomGeneratorKind, String> {
+) -> Result<(CustomGeneratorKind, Option<CustomNoiseSettings>), String> {
     let bad = |why: &str| format!("dimension {key}: {why}");
     let generator = j.get("generator").ok_or_else(|| bad("missing generator"))?;
     match generator.get("type").map(J::str) {
-        Some("minecraft:noise") => {
-            let preset = generator
-                .get("settings")
-                .map(J::str)
-                .and_then(|name| NoisePreset::parse(name.rsplit(':').next().unwrap_or(name)));
-            Ok(match preset {
-                Some(preset) => CustomGeneratorKind::Noise { preset },
-                // Noise settings beyond the three vanilla presets cannot be loaded:
-                // fall back to a void world rather than refusing the dimension.
-                None => CustomGeneratorKind::Void {
+        Some("minecraft:noise") => match generator.get("settings") {
+            Some(settings_j @ J::Obj(_)) => {
+                let (preset, biome_tree, fixed_biome) =
+                    parse_dimension_noise_biome_source(generator, NoisePreset::Overworld);
+                Ok((
+                    CustomGeneratorKind::Noise { preset },
+                    Some(CustomNoiseSettings {
+                        settings_key: key.to_string(),
+                        inline_json: Some(settings_j.clone()),
+                        biome_tree,
+                        fixed_biome,
+                    }),
+                ))
+            }
+            Some(J::Str(raw_name)) => {
+                let Some(settings_key) = canonical_key(raw_name) else {
+                    return Ok((
+                        CustomGeneratorKind::Void {
+                            biome_id: generator_biome_id(generator),
+                        },
+                        None,
+                    ));
+                };
+                let (sns, spath) = settings_key
+                    .split_once(':')
+                    .unwrap_or(("minecraft", settings_key.as_str()));
+                let inline_json = noise_settings
+                    .get(&(sns.to_string(), spath.to_string()))
+                    .cloned();
+                let vanilla_preset = if sns == "minecraft" {
+                    NoisePreset::parse(spath)
+                } else {
+                    None
+                };
+                let fallback = vanilla_preset.unwrap_or(NoisePreset::Overworld);
+                let (preset, biome_tree, fixed_biome) =
+                    parse_dimension_noise_biome_source(generator, fallback);
+                let is_pure_vanilla = vanilla_preset.is_some_and(|vp| {
+                    inline_json.is_none() && fixed_biome.is_none() && biome_tree == vp.name()
+                });
+                let custom = if is_pure_vanilla {
+                    None
+                } else {
+                    Some(CustomNoiseSettings {
+                        settings_key,
+                        inline_json,
+                        biome_tree,
+                        fixed_biome,
+                    })
+                };
+                Ok((CustomGeneratorKind::Noise { preset }, custom))
+            }
+            _ => Ok((
+                CustomGeneratorKind::Void {
                     biome_id: generator_biome_id(generator),
                 },
-            })
-        }
+                None,
+            )),
+        },
         Some("minecraft:flat") => {
             let settings = generator
                 .get("settings")
@@ -1060,16 +1160,22 @@ fn parse_dimension_generator(
                     layers.push((state as u16, height as u32));
                 }
             }
-            Ok(CustomGeneratorKind::Flat {
-                layers,
-                biome_id: generator_biome_id(settings),
-            })
+            Ok((
+                CustomGeneratorKind::Flat {
+                    layers,
+                    biome_id: generator_biome_id(settings),
+                },
+                None,
+            ))
         }
         // `minecraft:debug` and every generator type this engine does not know:
         // a safe void world is the honest answer.
-        _ => Ok(CustomGeneratorKind::Void {
-            biome_id: generator_biome_id(generator),
-        }),
+        _ => Ok((
+            CustomGeneratorKind::Void {
+                biome_id: generator_biome_id(generator),
+            },
+            None,
+        )),
     }
 }
 
@@ -1097,6 +1203,7 @@ pub(crate) fn register_datapack_dimensions(
     *BLOCK_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     let mut types: std::collections::BTreeMap<(String, String), J> = Default::default();
     let mut dims: std::collections::BTreeMap<(String, String), J> = Default::default();
+    let mut noise_settings: std::collections::BTreeMap<(String, String), J> = Default::default();
     for source in sources {
         // Each source resolves its own `pack.mcmeta` rules. The pack's own
         // `data/` tree comes first and its applicable overlays follow in
@@ -1186,6 +1293,18 @@ pub(crate) fn register_datapack_dimensions(
             else {
                 continue;
             };
+            if let Some(ns_rest) = rest.strip_prefix("worldgen/noise_settings/") {
+                let Some(name) = ns_rest.strip_suffix(".json") else {
+                    continue;
+                };
+                match jparse(body.as_bytes()) {
+                    Some(j) => {
+                        noise_settings.insert((ns.to_string(), name.to_string()), j);
+                    }
+                    None => eprintln!("[spine] invalid noise_settings JSON {rel}"),
+                }
+                continue;
+            }
             let Some((kind, name)) = rest.split_once('/') else {
                 continue;
             };
@@ -1205,7 +1324,7 @@ pub(crate) fn register_datapack_dimensions(
             }
         }
     }
-    register_dimension_maps(&types, &dims, res)
+    register_dimension_maps(&types, &dims, &noise_settings, res)
 }
 
 /// The registration half of [`register_datapack_dimensions`], separated so the file
@@ -1213,6 +1332,7 @@ pub(crate) fn register_datapack_dimensions(
 fn register_dimension_maps(
     types: &std::collections::BTreeMap<(String, String), J>,
     dims: &std::collections::BTreeMap<(String, String), J>,
+    noise_settings: &std::collections::BTreeMap<(String, String), J>,
     res: fn(&str) -> Option<u32>,
 ) -> Result<usize, String> {
     let mut registered = 0usize;
@@ -1256,13 +1376,16 @@ fn register_dimension_maps(
                 continue;
             }
         };
-        spec.generator = match parse_dimension_generator(&key, dim_j, res) {
-            Ok(generator) => generator,
-            Err(error) => {
-                eprintln!("[spine] {error}");
-                continue;
-            }
-        };
+        let (generator, custom_noise) =
+            match parse_dimension_generator(&key, dim_j, noise_settings, res) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!("[spine] {error}");
+                    continue;
+                }
+            };
+        spec.generator = generator;
+        spec.custom_noise_settings = custom_noise;
         spec.default_biome = dimension_generator_biome(dim_j);
         spec.key = Box::leak(key.clone().into_boxed_str());
         spec.type_key = match dim_j.get("type") {
@@ -3484,6 +3607,7 @@ pub struct GenData {
     noise_cell_h: i32,
     noise_cell_w: i32,
     legacy_random_source: bool,
+    pub(crate) disable_mob_generation: bool,
     rules: Vec<Rule>,
     conds: Vec<Cond>,
     rule_ids: HashMap<String, usize>,
@@ -5266,7 +5390,18 @@ impl Gen {
 
     /// Read one resource with the same later-pack-wins ordering as JSON inventories.
     pub(crate) fn dp_resource(kind: &str, id: &str, extension: &str) -> Option<Vec<u8>> {
-        Self::dp_resource_wg(&Self::wg_packs(), kind, id, extension)
+        if let Some(bytes) = Self::dp_resource_wg(&Self::wg_packs(), kind, id, extension) {
+            return Some(bytes);
+        }
+        if extension == "json" {
+            if let Some(reg_kind) = crate::WorldgenRegistryKind::ALL
+                .into_iter()
+                .find(|k| k.dir_name() == kind)
+            {
+                return crate::datapack_worldgen_entry(reg_kind, id).map(String::into_bytes);
+            }
+        }
+        None
     }
 
     fn dp_resource_wg(
@@ -5522,7 +5657,7 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         preset: NoisePreset,
     ) -> Option<Gen> {
-        Self::load_preset_inner(seed, res, preset, true, None)
+        Self::load_preset_inner(seed, res, preset, true, None, None)
     }
 
     /// The Overworld `Gen` for a non-default world preset: same preset slot,
@@ -5533,7 +5668,31 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         sel: &OverworldNoiseSel,
     ) -> Option<Gen> {
-        Self::load_preset_inner(seed, res, NoisePreset::Overworld, true, Some(sel))
+        Self::load_preset_inner(seed, res, NoisePreset::Overworld, true, Some(sel), None)
+    }
+
+    /// Build a `Gen` for a custom datapack dimension carrying arbitrary
+    /// `worldgen/noise_settings/*.json` (external or inline) and an optional
+    /// `biome_source` override.
+    pub(crate) fn load_custom_noise(
+        seed: u64,
+        res: fn(&str) -> Option<u32>,
+        preset: NoisePreset,
+        custom: &CustomNoiseSettings,
+    ) -> Option<Gen> {
+        let sel = OverworldNoiseSel {
+            settings: custom.settings_key.clone(),
+            biome_tree: custom.biome_tree.clone(),
+            fixed_biome: custom.fixed_biome.clone(),
+        };
+        Self::load_preset_inner(
+            seed,
+            res,
+            preset,
+            true,
+            Some(&sel),
+            custom.inline_json.clone(),
+        )
     }
 
     /// The unfolded twin of [`Gen::load_preset_uncached`], for the
@@ -5546,7 +5705,7 @@ impl Gen {
         res: fn(&str) -> Option<u32>,
         preset: NoisePreset,
     ) -> Option<Gen> {
-        Self::load_preset_inner(seed, res, preset, false, None)
+        Self::load_preset_inner(seed, res, preset, false, None, None)
     }
 
     fn load_preset_inner(
@@ -5555,18 +5714,26 @@ impl Gen {
         preset: NoisePreset,
         fold_dfs: bool,
         sel: Option<&OverworldNoiseSel>,
+        inline_ns: Option<J>,
     ) -> Option<Gen> {
         let files = Self::df_files();
         let mut g = Self::new_preset(seed, res, preset);
+        let is_custom_settings = inline_ns.is_some()
+            || sel.is_some_and(|s| s.settings != format!("minecraft:{}", preset.name()));
         if let Some(sel) = sel {
             let d = std::sync::Arc::make_mut(&mut g.data);
             d.noise_settings_name = sel.settings.clone();
             d.biome_tree_key = sel.biome_tree.clone();
             d.fixed_biome = sel.fixed_biome.clone();
         }
-        let ns = g.load_noise_settings()?;
+        let ns = g.load_noise_settings(inline_ns)?;
         let router = ns.get("noise_router");
-        g.load_world_window();
+        if is_custom_settings {
+            g.world_min_y = g.min_y;
+            g.world_height = g.height;
+        } else {
+            g.load_world_window();
+        }
         g.load_density_router(&ns, router, &files, res)?;
         g.load_biomes()?;
         // A `minecraft:fixed` biome_source names one biome outright; resolve it
@@ -5618,6 +5785,7 @@ impl Gen {
             noise_cell_h: 8,
             noise_cell_w: 4,
             legacy_random_source: false,
+            disable_mob_generation: false,
             rules: vec![],
             conds: vec![],
             rule_ids: HashMap::default(),
@@ -5653,53 +5821,57 @@ impl Gen {
         }))
     }
 
-    fn load_noise_settings(&mut self) -> Option<J> {
-        let _preset = self.preset;
-        // `noise_settings_name` is the canonical `"namespace:path"` registry key;
-        // the vanilla presets all live under `minecraft`.
-        let settings_key = self.noise_settings_name.clone();
-        let (settings_ns, settings_path) = settings_key
-            .split_once(':')
-            .map(|(ns, p)| (ns.to_string(), p.to_string()))
-            .unwrap_or_else(|| ("minecraft".to_string(), settings_key.clone()));
-        let settings_display = format!("{settings_ns}:{settings_path}");
-        // noise settings (sea level, bounds, router names). Packs answer
-        // highest-priority first — the same later-pack-wins order every other
-        // `worldgen/*` read uses; iterating `packs()` forward used to hand the
-        // *lowest*-priority pack the win, so a datapack could never override
-        // vanilla noise settings.
-        let mut ns_json: Option<J> = None;
-        let mut sourced = false;
-        for pack in Gen::wg_packs().iter().rev() {
-            let rel = format!(
-                "data/{settings_ns}/worldgen/noise_settings/{settings_path}.json"
-            );
-            let Ok(Some(b)) = pack.read(&rel) else {
-                continue;
-            };
-            sourced = true;
-            ns_json = jparse(&b);
-            // `base` names the directory a companion file (the biome tree)
-            // can be read from; a zip winner has no directory, so the assets
-            // fallback answers exactly like the jar path does.
-            if let WgPack::Dir(root, _) = pack {
-                self.base = root.to_string_lossy().to_string();
-            }
-            break;
-        }
-        if !sourced && settings_ns == "minecraft" {
-            ns_json = read_vanilla_jar_resource(&format!(
-                "minecraft/worldgen/noise_settings/{settings_path}.json"
-            ))
-            .and_then(jparse);
-        }
-        let ns = match ns_json {
+    fn load_noise_settings(&mut self, inline_ns: Option<J>) -> Option<J> {
+        let ns = match inline_ns {
             Some(j) => j,
             None => {
-                Self::load_trace(&format!(
-                    "noise_settings/{settings_display}.json was not found or is not JSON"
-                ));
-                return None;
+                // `noise_settings_name` is the canonical `"namespace:path"` registry key;
+                // the vanilla presets all live under `minecraft`.
+                let settings_key = self.noise_settings_name.clone();
+                let (settings_ns, settings_path) = settings_key
+                    .split_once(':')
+                    .map(|(ns, p)| (ns.to_string(), p.to_string()))
+                    .unwrap_or_else(|| ("minecraft".to_string(), settings_key.clone()));
+                let settings_display = format!("{settings_ns}:{settings_path}");
+                // noise settings (sea level, bounds, router names). Packs answer
+                // highest-priority first — the same later-pack-wins order every other
+                // `worldgen/*` read uses; iterating `packs()` forward used to hand the
+                // *lowest*-priority pack the win, so a datapack could never override
+                // vanilla noise settings.
+                let mut ns_json: Option<J> = None;
+                let mut sourced = false;
+                for pack in Gen::wg_packs().iter().rev() {
+                    let rel = format!(
+                        "data/{settings_ns}/worldgen/noise_settings/{settings_path}.json"
+                    );
+                    let Ok(Some(b)) = pack.read(&rel) else {
+                        continue;
+                    };
+                    sourced = true;
+                    ns_json = jparse(&b);
+                    // `base` names the directory a companion file (the biome tree)
+                    // can be read from; a zip winner has no directory, so the assets
+                    // fallback answers exactly like the jar path does.
+                    if let WgPack::Dir(root, _) = pack {
+                        self.base = root.to_string_lossy().to_string();
+                    }
+                    break;
+                }
+                if !sourced && settings_ns == "minecraft" {
+                    ns_json = read_vanilla_jar_resource(&format!(
+                        "minecraft/worldgen/noise_settings/{settings_path}.json"
+                    ))
+                    .and_then(jparse);
+                }
+                match ns_json {
+                    Some(j) => j,
+                    None => {
+                        Self::load_trace(&format!(
+                            "noise_settings/{settings_display}.json was not found or is not JSON"
+                        ));
+                        return None;
+                    }
+                }
             }
         };
         self.sea = ns.get("sea_level").map(J::num).unwrap_or(63.0) as i32;
@@ -5711,13 +5883,14 @@ impl Gen {
             Some(None) => {
                 eprintln!(
                     "[wg] {} noise_settings spawn_target is malformed; the vanilla world spawn search is disabled",
-                    self.preset.name()
+                    self.noise_settings_name
                 );
                 None
             }
             None => Some(Vec::new()),
         };
         self.legacy_random_source = jbool(&ns, "legacy_random_source", false);
+        self.disable_mob_generation = jbool(&ns, "disable_mob_generation", false);
         if let Some(n) = ns.get("noise") {
             self.min_y = n.get("min_y").map(J::num).unwrap_or(-64.0) as i32;
             self.height = n.get("height").map(J::num).unwrap_or(384.0) as i32;
@@ -12480,23 +12653,31 @@ pub(crate) fn init_preset(seed: u64, res: fn(&str) -> Option<u32>, preset: Noise
 
 fn install(dimension: DimId, seed: u64, res: fn(&str) -> Option<u32>, activate: bool) -> bool {
     let preset = dimension.preset();
-    let generator = match preset {
-        // The overworld world preset's `noise` generator may name different
-        // noise settings / a biome source than `minecraft:overworld`; only the
-        // real overworld slot (no custom-dimension spec) takes that selector —
-        // a custom `Noise` dimension keeps its own preset's files.
-        NoisePreset::Overworld if dimension_spec(dimension).is_none() => {
-            let sel = OVERWORLD_NOISE_SEL
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            match sel {
-                Some(sel) => Gen::load_overworld_sel(seed, res, &sel),
-                None => Gen::load(seed, res),
+    let custom_spec = dimension_spec(dimension);
+    let generator = if let Some(custom) = custom_spec
+        .as_ref()
+        .and_then(|spec| spec.custom_noise_settings.as_ref())
+    {
+        Gen::load_custom_noise(seed, res, preset, custom)
+    } else {
+        match preset {
+            // The overworld world preset's `noise` generator may name different
+            // noise settings / a biome source than `minecraft:overworld`; only the
+            // real overworld slot (no custom-dimension spec) takes that selector —
+            // a custom `Noise` dimension keeps its own preset's files.
+            NoisePreset::Overworld if custom_spec.is_none() => {
+                let sel = OVERWORLD_NOISE_SEL
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match sel {
+                    Some(sel) => Gen::load_overworld_sel(seed, res, &sel),
+                    None => Gen::load(seed, res),
+                }
             }
-        }
-        NoisePreset::Overworld | NoisePreset::End | NoisePreset::Nether => {
-            Gen::load_preset(seed, res, preset)
+            NoisePreset::Overworld | NoisePreset::End | NoisePreset::Nether => {
+                Gen::load_preset(seed, res, preset)
+            }
         }
     };
     let Some(mut g) = generator else { return false };
@@ -28219,6 +28400,202 @@ let _gen = lock_gen_for_tests();
         assert!(!builtin_dimension_spec(DimId::Overworld).expect("row").ultrawarm);
         assert!(builtin_dimension_spec(DimId::Nether).expect("row").ultrawarm);
         assert!(!builtin_dimension_spec(DimId::End).expect("row").ultrawarm);
+    }
+
+    #[test]
+    fn custom_noise_settings_dim_registers_external_and_inline_json() {
+        let _guard = lock_gen_for_tests();
+        let dim_type = r##"{
+            "ultrawarm": false, "natural": true, "piglin_safe": false,
+            "respawn_anchor_works": false, "bed_works": true, "has_raids": true,
+            "has_skylight": true, "has_ceiling": false, "coordinate_scale": 1.0,
+            "ambient_light": 0.0, "min_y": 0, "height": 128, "logical_height": 128,
+            "infiniburn": "#minecraft:infiniburn_overworld",
+            "effects": "minecraft:overworld",
+            "monster_spawn_light_level": 0, "monster_spawn_block_light_limit": 0
+        }"##;
+        let custom_ns = r#"{
+            "sea_level": 48,
+            "disable_mob_generation": true,
+            "aquifers_enabled": false,
+            "ore_veins_enabled": false,
+            "legacy_random_source": true,
+            "default_block": {"Name": "minecraft:deepslate"},
+            "default_fluid": {"Name": "minecraft:water"},
+            "noise": {"min_y": 0, "height": 128, "size_horizontal": 1, "size_vertical": 2},
+            "noise_router": {
+                "final_density": {
+                    "type": "minecraft:y_clamped_gradient",
+                    "from_y": 0, "to_y": 64, "from_value": 1.0, "to_value": -1.0
+                }
+            },
+            "spawn_target": [],
+            "surface_rule": {
+                "type": "minecraft:block",
+                "result_state": {"Name": "minecraft:sandstone"}
+            }
+        }"#;
+        let sources = vec![DatapackDimensionSource::Entries(vec![
+            ("data/sky_ns/dimension_type/sky_t.json".to_string(), dim_type.to_string()),
+            (
+                "data/sky_ns/worldgen/noise_settings/islands.json".to_string(),
+                custom_ns.to_string(),
+            ),
+            (
+                "data/sky_ns/dimension/islands_ext.json".to_string(),
+                r#"{"type": "sky_ns:sky_t", "generator": {
+                    "type": "minecraft:noise",
+                    "settings": "sky_ns:islands",
+                    "biome_source": {"type": "minecraft:fixed", "biome": "minecraft:plains"}
+                }}"#
+                .to_string(),
+            ),
+            (
+                "data/sky_ns/dimension/islands_inline.json".to_string(),
+                format!(
+                    r#"{{"type": "sky_ns:sky_t", "generator": {{
+                        "type": "minecraft:noise",
+                        "settings": {custom_ns},
+                        "biome_source": {{"type": "minecraft:multi_noise", "preset": "minecraft:overworld"}}
+                    }}}}"#
+                ),
+            ),
+        ])];
+        assert!(
+            register_datapack_dimensions(&sources, |_| Some(1)).expect("pack scans") >= 2
+        );
+        let ext = DimId::parse_dimension_id("sky_ns:islands_ext").expect("ext dim");
+        let ext_spec = dimension_spec(ext).expect("ext spec");
+        assert!(matches!(
+            ext_spec.generator,
+            CustomGeneratorKind::Noise {
+                preset: NoisePreset::Overworld
+            }
+        ));
+        let ext_custom = ext_spec
+            .custom_noise_settings
+            .as_ref()
+            .expect("external custom noise settings captured");
+        assert_eq!(ext_custom.settings_key, "sky_ns:islands");
+        assert!(ext_custom.inline_json.is_some());
+        assert_eq!(ext_custom.fixed_biome.as_deref(), Some("minecraft:plains"));
+
+        let inl = DimId::parse_dimension_id("sky_ns:islands_inline").expect("inline dim");
+        let inl_spec = dimension_spec(inl).expect("inline spec");
+        assert!(matches!(
+            inl_spec.generator,
+            CustomGeneratorKind::Noise {
+                preset: NoisePreset::Overworld
+            }
+        ));
+        let inl_custom = inl_spec
+            .custom_noise_settings
+            .as_ref()
+            .expect("inline custom noise settings captured");
+        assert_eq!(inl_custom.settings_key, "sky_ns:islands_inline");
+        assert!(inl_custom.inline_json.is_some());
+        assert_eq!(inl_custom.fixed_biome, None);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn custom_noise_settings_generates_chunk_with_custom_sea_block_and_window() {
+        let _guard = lock_gen_for_tests();
+        let custom_ns = jparse(
+            br#"{
+                "sea_level": 48,
+                "disable_mob_generation": true,
+                "aquifers_enabled": false,
+                "ore_veins_enabled": false,
+                "legacy_random_source": true,
+                "default_block": {"Name": "minecraft:deepslate"},
+                "default_fluid": {"Name": "minecraft:water"},
+                "noise": {"min_y": 0, "height": 128, "size_horizontal": 1, "size_vertical": 2},
+                "noise_router": {
+                    "initial_density_without_jaggedness": {
+                        "type": "minecraft:y_clamped_gradient",
+                        "from_y": 0, "to_y": 64, "from_value": 1.0, "to_value": -1.0
+                    },
+                    "final_density": {
+                        "type": "minecraft:y_clamped_gradient",
+                        "from_y": 0, "to_y": 64, "from_value": 1.0, "to_value": -1.0
+                    }
+                },
+                "spawn_target": [],
+                "surface_rule": {
+                    "type": "minecraft:sequence",
+                    "sequence": [
+                        {
+                            "type": "minecraft:condition",
+                            "if_true": {
+                                "type": "minecraft:vertical_gradient",
+                                "random_name": "minecraft:bedrock_floor",
+                                "true_at_and_below": {"above_bottom": 0},
+                                "false_at_and_above": {"above_bottom": 1}
+                            },
+                            "then_run": {
+                                "type": "minecraft:block",
+                                "result_state": {"Name": "minecraft:bedrock"}
+                            }
+                        },
+                        {
+                            "type": "minecraft:condition",
+                            "if_true": {"type": "minecraft:stone_depth", "offset": 0, "add_surface_depth": false, "secondary_depth_range": 0, "surface_type": "floor"},
+                            "then_run": {
+                                "type": "minecraft:block",
+                                "result_state": {"Name": "minecraft:sandstone"}
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("custom noise_settings JSON parses");
+        let custom = CustomNoiseSettings {
+            settings_key: "sky_ns:custom_chunk".to_string(),
+            inline_json: Some(custom_ns),
+            biome_tree: "overworld".to_string(),
+            fixed_biome: Some("minecraft:plains".to_string()),
+        };
+        let mut g = Gen::load_custom_noise(42, crate::name_to_state, NoisePreset::Overworld, &custom)
+            .expect("custom noise settings load");
+        assert_eq!(g.min_y, 0);
+        assert_eq!(g.height, 128);
+        assert_eq!(g.world_min_y, 0);
+        assert_eq!(g.world_height, 128);
+        assert_eq!(g.sea, 48);
+        assert!(g.disable_mob_generation);
+        assert!(g.legacy_random_source);
+        let deepslate = crate::name_to_state("minecraft:deepslate").expect("deepslate");
+        let bedrock = crate::name_to_state("minecraft:bedrock").expect("bedrock");
+        let water = crate::name_to_state("minecraft:water").expect("water");
+        let sandstone = crate::name_to_state("minecraft:sandstone").expect("sandstone");
+        assert_eq!(g.def_st, deepslate);
+        assert_eq!(g.def_fl, water);
+
+        // Section y=0..16: y=0 is bedrock, y=10 is solid deepslate (density > 0 below y=32).
+        let sec0 = g.terrain_section_at(0, 0, 0, |_, _, _| {});
+        assert_eq!(sec0[0], bedrock);
+        assert_eq!(sec0[10 * 256], deepslate);
+
+        // Section y=32..48: density flips negative at y=32, surface gets sandstone,
+        // and y=40 (< sea_level 48) fills with default_fluid (water).
+        let sec2 = g.terrain_section_at(0, 32, 0, |_, _, _| {});
+        assert!(
+            sec2.contains(&water),
+            "below sea_level 48 should fill with default_fluid water"
+        );
+        assert!(
+            sec0.contains(&sandstone)
+                || sec2.contains(&sandstone)
+                || g.terrain_section_at(0, 16, 0, |_, _, _| {})
+                    .contains(&sandstone),
+            "surface_rule should place sandstone on the surface"
+        );
+
+        // Section y=64..80: well above sea_level 48 -> all air (0).
+        let sec4 = g.terrain_section_at(0, 64, 0, |_, _, _| {});
+        assert!(sec4.iter().all(|&st| st == 0), "above sea_level must be air");
     }
 }
 
