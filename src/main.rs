@@ -30242,6 +30242,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         run("anvil_save_tick", live_anvil_save_tick_if_enabled);
         run("gamerules", gamerule_watch_tick);
     } else {
+        live_mod_dispatch_server_tick_pre(TICK_IDX.load(Ordering::Relaxed));
         run("hot_regions", refresh_hot);
         run("quiescent_chunks", quiescent_chunk_tick);
         // Vanilla 1.21.1 `ServerLevel.tick` phase order: scheduled block ticks,
@@ -30324,6 +30325,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         run("live_create", live_create_tick);
         run("anvil_save_tick", live_anvil_save_tick_if_enabled);
         run("gamerules", gamerule_watch_tick);
+        live_mod_dispatch_server_tick_post(TICK_IDX.load(Ordering::Relaxed));
     }
     let wire_us = wire_tick_start
         .elapsed()

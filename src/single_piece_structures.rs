@@ -1400,8 +1400,8 @@ impl DesertPyramidPiece {
         let roof_z0 = z0 - 2;
         let roof_x1 = x0 + 2;
         let roof_z1 = z0 + 2;
-        for lx in roof_x0..=roof_x1 {
-            for lz in roof_z0..=roof_z1 {
+        for lz in roof_z0..=roof_z1 {
+            for lx in roof_x0..=roof_x1 {
                 let st = if level_rng.next_f32() < 0.33f32 {
                     sandstone
                 } else {

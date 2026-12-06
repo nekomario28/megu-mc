@@ -274,6 +274,7 @@ pub mod profile;
 pub mod provenance_diff;
 pub mod recipe_conflict_unify;
 pub mod season_primitives;
+pub mod selective_mixin;
 pub mod spine_bridge;
 pub mod structural_compat;
 pub mod tier2_arena_cache;
@@ -301,4 +302,8 @@ pub use dimension_mod::{
 pub use recipe_conflict_unify::{
     InputSignature, MaterialUnifier, MaterialUnifyConfig, RecipeCandidate, RecipeConflictIndex,
     ResolvedRecipeChoice, MATERIAL_TAG_FAMILIES,
+};
+pub use selective_mixin::{
+    MixinDispatchDecision, MixinDispatchEntry, MixinDispatchPlan, MixinDispatchPlanBuilder,
+    MixinHookMask, MixinHookRegistry, VanillaMixinSite,
 };

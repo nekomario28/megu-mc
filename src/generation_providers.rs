@@ -553,7 +553,7 @@ impl Bsp {
                 // `(int) Mth.map(slow, -1.0, 1.0, variety.min, variety.max + 1)`
                 let span = f64::from(variety.1 + 1 - variety.0);
                 let count = (f64::from(variety.0) + ((1.0 + slow_at((x, y, z))) / 2.0) * span)
-                    as i32;
+                    .trunc() as i32;
                 let mut list = Vec::with_capacity(count.clamp(0, 64) as usize);
                 for j in 0..count {
                     list.push(noise_state(

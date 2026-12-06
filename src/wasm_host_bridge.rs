@@ -319,6 +319,19 @@ impl LiveServerMeguHost {
         })
     }
 
+    /// Close one event context and return both the aggregate decision and the
+    /// final mutated context (e.g. rewritten damage amount).
+    pub fn finish_event_ctx(&mut self, handle: i32) -> Option<(Tier2EventOutcome, Tier2EventCtx)> {
+        self.events.remove(&handle).map(|event| {
+            (
+                Tier2EventOutcome {
+                    cancelled: event.cancelled,
+                },
+                event.ctx,
+            )
+        })
+    }
+
     /// The host-service counters, for the boot/shutdown census and tests.
     pub fn counters(&self) -> HostCounters {
         self.counters
@@ -1279,6 +1292,106 @@ pub fn dispatch_event(kind: StandardEventHook, ctx: Tier2EventCtx) -> bool {
     };
     deliver_chat(chat);
     cancelled
+}
+
+/// Dispatch `ServerTickPre` or `ServerTickPost` to subscribed zero-JVM plugins.
+/// Single relaxed atomic fast-path when no plugin subscribes to that phase.
+pub fn dispatch_server_tick_phase(pre: bool, tick: u64) {
+    let kind = if pre {
+        StandardEventHook::ServerTickPre
+    } else {
+        StandardEventHook::ServerTickPost
+    };
+    if TIER2_HOOK_MASK.load(Ordering::Relaxed) & hook_mask_bit(kind) == 0
+        || !TIER2_ACTIVE.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut ctx = Tier2EventCtx::global(DimId::Overworld);
+    ctx.game_time = tick as i32;
+    let _ = dispatch_event(kind, ctx);
+}
+
+/// Dispatch `EntityDamagePre` to subscribed zero-JVM plugins, returning `None`
+/// if cancelled or `Some(damage)` with any finite non-negative rewrite guests
+/// wrote via `host_event_set_f32(EVENT_FIELD_DAMAGE)`. Single relaxed atomic
+/// fast-path when no plugin subscribes.
+pub fn dispatch_damage_pre(entity_id: i32, amount: f32) -> Option<f32> {
+    if TIER2_HOOK_MASK.load(Ordering::Relaxed) & hook_mask_bit(StandardEventHook::EntityDamagePre)
+        == 0
+        || !TIER2_ACTIVE.load(Ordering::Relaxed)
+    {
+        return Some(amount);
+    }
+    let Some(_dispatch) = enter_dispatch() else {
+        return Some(amount);
+    };
+    TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    let mut ctx = Tier2EventCtx::global(DimId::Overworld);
+    ctx.entity = Some(entity_id);
+    ctx.damage = amount;
+    let (result, chat) = {
+        let mut guard = tier2_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match guard.as_mut() {
+            Some(runtime) => {
+                let Tier2Runtime {
+                    supervisor,
+                    host,
+                    census,
+                    ..
+                } = runtime;
+                let handle = host.begin_event(ctx);
+                if handle == 0 {
+                    (Some(amount), host.take_pending_chat())
+                } else {
+                    host.begin_transaction();
+                    let report = supervisor.dispatch_event(
+                        host,
+                        hook_id(StandardEventHook::EntityDamagePre),
+                        handle,
+                    );
+                    let mut cancelled = report.cancelled;
+                    for outcome in &report.outcomes {
+                        match &outcome.result {
+                            Ok(_) => host.commit_mod(&outcome.mod_id),
+                            Err(fault) => {
+                                let reverted = host.rollback_mod(&outcome.mod_id);
+                                census.hooks_quarantined += 1;
+                                eprintln!(
+                                    "[tier2-wasm] {} quarantined on EntityDamagePre: {fault} ({reverted} block write(s) rolled back)",
+                                    outcome.mod_id
+                                );
+                            }
+                        }
+                    }
+                    host.end_transaction();
+                    let final_damage = match host.finish_event_ctx(handle) {
+                        Some((outcome, final_ctx)) => {
+                            cancelled |= outcome.cancelled;
+                            if final_ctx.damage.is_finite() && final_ctx.damage >= 0.0 {
+                                final_ctx.damage
+                            } else {
+                                amount
+                            }
+                        }
+                        None => amount,
+                    };
+                    census.events_dispatched += 1;
+                    if cancelled {
+                        census.events_cancelled += 1;
+                        (None, host.take_pending_chat())
+                    } else {
+                        (Some(final_damage), host.take_pending_chat())
+                    }
+                }
+            }
+            None => (Some(amount), Vec::new()),
+        }
+    };
+    deliver_chat(chat);
+    result
 }
 
 fn dispatch_event_locked(

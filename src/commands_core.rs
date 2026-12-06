@@ -5363,7 +5363,7 @@ fn command_usage(name: &str) -> String {
         "pardon-ip" => "/pardon-ip <target>",
         "particle" => "/particle <particle> [<options>] [<x> <y> <z> [<dx> <dy> <dz> [<speed> [<count> [<mode> [<viewers>]]]]]]",
         "perf" => "/perf start|stop",
-        "place" => "/place feature|template <id> [<pos>]",
+        "place" => "/place feature <id> [<pos>] | /place jigsaw <pool> <target> <max_depth> [<pos>] | /place structure <id> [<pos>] | /place template <id> [<pos>] [<rotation>] [<mirror>] [<integrity>] [<seed>]",
         "player" => "/player <name> spawn|look|attack|use|stop|kill",
         "profile" => "/profile [<top_n>|reset]",
         "playsound" => "/playsound <sound> [<source>] [<target>] [<pos>] [<volume>] [<pitch>] [<minVolume>]",
@@ -6470,7 +6470,13 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
             shape("feature", &[shape_arg("feature", &[shape_arg("pos", &[])])]),
             shape(
                 "jigsaw",
-                &[shape_arg("pool", &[shape_arg("target", &[])])],
+                &[shape_arg(
+                    "pool",
+                    &[shape_arg(
+                        "target",
+                        &[shape_arg("max_depth", &[shape_arg("pos", &[])])],
+                    )],
+                )],
             ),
             shape(
                 "structure",
@@ -17041,5 +17047,198 @@ mod w15_server_tag_migration_tests {
         assert!(blocks["minecraft:planks"].iter().any(|m| m == "bamboo_planks"));
         assert!(blocks["minecraft:wool"].iter().any(|m| m == "white_wool"));
         assert!(blocks["minecraft:wool"].iter().any(|m| m == "red_wool"));
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w22_place_command_tests {
+    use super::*;
+
+    struct OpsStateGuard {
+        prev_registry: OpsRegistry,
+        prev_operators: std::collections::BTreeSet<String>,
+    }
+
+    impl OpsStateGuard {
+        fn capture() -> Self {
+            let prev_registry = ops_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let prev_operators = OPERATORS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            Self {
+                prev_registry,
+                prev_operators,
+            }
+        }
+    }
+
+    impl std::ops::Drop for OpsStateGuard {
+        fn drop(&mut self) {
+            *ops_registry().lock().unwrap_or_else(|e| e.into_inner()) = self.prev_registry.clone();
+            *OPERATORS.lock().unwrap_or_else(|e| e.into_inner()) = self.prev_operators.clone();
+        }
+    }
+
+    #[test]
+    fn place_command_permission_gate_rejects_non_op_and_allows_op_level_2() {
+        crate::test_support::require_vanilla_data();
+        let _world = world_guard();
+        let _ops = OpsStateGuard::capture();
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("w22_place_tester");
+        OPERATORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("w22_place_tester");
+
+        let (mut client, _rx) = crate::effect_tests::client_pair_with_eid(922_001);
+        client.name = "w22_place_tester".into();
+        let ctx = CmdCtx {
+            me: Some(Arc::new(client)),
+            x: 3010.5,
+            y: 90.0,
+            z: 3020.5,
+        };
+
+        // Level 0 (non-OP) is rejected on both /place and /help place.
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place feature minecraft:patch_taiga_grass ~ ~ ~",
+                &mut None,
+            ),
+            "You do not have permission to run that command"
+        );
+        assert_eq!(
+            run_command_ctx(&ctx, "/help place", &mut None),
+            "Unknown command or insufficient permissions"
+        );
+
+        // Level 1 is still below /place's OP level 2 requirement.
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set("w22_place_tester", 1, false);
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place structure minecraft:village_plains ~ ~ ~",
+                &mut None,
+            ),
+            "You do not have permission to run that command"
+        );
+
+        // Level 2 passes the gate, sees full usage, and resolves relative coords.
+        ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set("w22_place_tester", 2, false);
+        let usage = run_command_ctx(&ctx, "/help place", &mut None);
+        assert!(usage.contains("/place feature"), "{usage}");
+        assert!(usage.contains("/place structure"), "{usage}");
+        assert!(usage.contains("/place template"), "{usage}");
+        assert!(usage.contains("/place jigsaw"), "{usage}");
+
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place feature minecraft:patch_taiga_grass ~1 ~2 ~-1",
+                &mut None,
+            ),
+            "Placed \"minecraft:patch_taiga_grass\" at 3011, 92, 3019"
+        );
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place structure minecraft:village_plains ~ ~ ~",
+                &mut None,
+            ),
+            "Generated structure \"minecraft:village_plains\" at 3010, 90, 3020"
+        );
+    }
+
+    #[test]
+    fn place_command_rejects_invalid_subcommand_and_unknown_ids() {
+        crate::test_support::require_vanilla_data();
+        let _world = world_guard();
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.5,
+            y: 80.0,
+            z: 0.5,
+        };
+
+        assert!(run_command_ctx(&ctx, "/place", &mut None).starts_with("usage:"));
+        assert!(run_command_ctx(&ctx, "/place unknown minecraft:oak", &mut None).starts_with("usage:"));
+        assert!(
+            run_command_ctx(&ctx, "/place feature INVALID!ID 0 80 0", &mut None)
+                .contains("Invalid id")
+        );
+        assert_eq!(
+            run_command_ctx(&ctx, "/place feature minecraft:does_not_exist_w22 0 80 0", &mut None),
+            "There is no feature with type \"minecraft:does_not_exist_w22\""
+        );
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place structure minecraft:does_not_exist_w22 0 80 0",
+                &mut None,
+            ),
+            "There is no structure with type \"minecraft:does_not_exist_w22\""
+        );
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place template minecraft:does_not_exist_w22 0 80 0",
+                &mut None,
+            ),
+            "There is no template with id \"minecraft:does_not_exist_w22\""
+        );
+    }
+
+    #[test]
+    fn place_command_executes_template_and_default_and_relative_coords() {
+        crate::test_support::require_vanilla_data();
+        let _world = world_guard();
+        let ctx = CmdCtx {
+            me: None,
+            x: 5040.5,
+            y: 250.0,
+            z: 5040.5,
+        };
+        let dim = cmd_dim(&ctx);
+
+        // Default position uses executor feet.
+        assert_eq!(
+            run_command_ctx(&ctx, "/place feature minecraft:patch_taiga_grass", &mut None),
+            "Placed \"minecraft:patch_taiga_grass\" at 5040, 250, 5040"
+        );
+        // Relative coordinates offset from executor feet.
+        assert_eq!(
+            run_command_ctx(&ctx, "/place structure minecraft:village_plains ~5 ~ ~-5", &mut None),
+            "Generated structure \"minecraft:village_plains\" at 5045, 250, 5035"
+        );
+        // Template placement stamps blocks into the world via place_template_live.
+        assert_eq!(
+            run_command_ctx(
+                &ctx,
+                "/place template minecraft:woodland_mansion/carpet_north ~ ~ ~",
+                &mut None,
+            ),
+            "Loaded template \"minecraft:woodland_mansion/carpet_north\" at 5040, 250, 5040"
+        );
+        for dx in -2..8 {
+            for dz in -2..8 {
+                for dy in 0..4 {
+                    place_block_dim(dim, 5040 + dx, 250 + dy, 5040 + dz, 0);
+                }
+            }
+        }
     }
 }

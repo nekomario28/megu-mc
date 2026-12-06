@@ -1822,8 +1822,8 @@ impl OSimp {
         }
         if j > 0 {
             // negative-octave samplers come from a fresh LegacyRand seeded by
-            // s0.sample_3d(origin) * 2^63
-            let seed = (s0.get3(xo, yo, zo) * f64::from(9.223372E18f32)) as i64;
+            // `(long)(s0.sample_3d(origin) * 2^63)` (Java `d2l` truncation).
+            let seed = (s0.get3(xo, yo, zo) * f64::from(9.223372E18f32)).trunc() as i64;
             let mut r2 = Lcg::new(seed as u64);
             for o in (0..j).rev() {
                 let oi = j - o;

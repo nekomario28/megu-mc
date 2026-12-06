@@ -3053,7 +3053,7 @@ fn live_mod_entity_damage_pre(amount: f32) -> Option<f32> {
     // verified `onDamage` bytecode does, so a shim listener and a lifted
     // binding rewrite the hit in one order: bindings, then listeners.
     #[cfg(feature = "neoforge-events")]
-    let damage = live_mod_dispatch_living_damage_pre(damage)?;
+    let damage = live_mod_dispatch_neoforge_living_damage_pre(damage)?;
     Some(damage)
 }
 
@@ -3063,15 +3063,23 @@ fn live_mod_entity_damage_pre(amount: f32) -> Option<f32> {
 /// system message land exactly once, in tick order).
 ///
 /// Returns whether an adapter answered at all. A server with no adapter mounted
-/// pays one `OnceLock` probe; an adapter whose frozen listener census proved
-/// empty answers inside `NeoForgeRuntime::server_tick` with no JNI crossing.
-#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+/// or no tick listener registered pays one relaxed atomic load (~1 ns).
+#[cfg(feature = "neoforge-events")]
 fn live_mod_dispatch_server_tick(pre: bool) -> bool {
+    let bit = if pre {
+        java_compat::JAVA_EVENT_SERVER_TICK_PRE
+    } else {
+        java_compat::JAVA_EVENT_SERVER_TICK_POST
+    };
+    if !java_compat::has_event_bit(bit) {
+        return false;
+    }
     let Some(runtime) = java_compat::NEOFORGE.get() else {
         return false;
     };
     // First answered tick: the adapter is mounted, so its frozen registry
     // census is readable now and never changes again.
+    #[cfg(feature = "mod-suite")]
     live_mod_install_registration_census_once();
     let phase = if pre { "pre" } else { "post" };
     let outcome = match runtime.server_tick(pre, true) {
@@ -3101,8 +3109,11 @@ fn live_mod_dispatch_server_tick(pre: bool) -> bool {
 /// The hurt seam carries the reduced amount only, so the original and reduced
 /// damage the event reports are both that amount — the shim never invents an
 /// armour/enchantment split it cannot observe.
-#[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
-fn live_mod_dispatch_living_damage_pre(amount: f32) -> Option<f32> {
+#[cfg(feature = "neoforge-events")]
+fn live_mod_dispatch_neoforge_living_damage_pre(amount: f32) -> Option<f32> {
+    if !java_compat::has_event_bit(java_compat::JAVA_EVENT_LIVING_DAMAGE_PRE) {
+        return Some(amount);
+    }
     let Some(runtime) = java_compat::NEOFORGE.get() else {
         return Some(amount);
     };
@@ -11906,29 +11917,43 @@ pub(crate) fn live_mod_dispatch_block_break_pre(
     held_item: i64,
     player_eid: i32,
 ) -> u8 {
-    if !MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockBreak) {
-        return LIVE_HOOK_PASS;
-    }
-    let hooks: Vec<ModBlockBreakHook> = {
-        let mut registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        registry.last_dispatch = Some(LiveModHookContext {
-            dim,
-            pos: (x, y, z),
-            block_state,
-            held_item,
-            hand: 0,
-            player_eid,
-        });
-        registry.block_break.hooks().cloned().collect()
-    };
-    for hook in &hooks {
-        if !mod_block_selector_matches(block_state, &hook.target) {
-            continue;
+    if MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockBreak) {
+        let hooks: Vec<ModBlockBreakHook> = {
+            let mut registry = mod_block_lifecycle_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.last_dispatch = Some(LiveModHookContext {
+                dim,
+                pos: (x, y, z),
+                block_state,
+                held_item,
+                hand: 0,
+                player_eid,
+            });
+            registry.block_break.hooks().cloned().collect()
+        };
+        for hook in &hooks {
+            if !mod_block_selector_matches(block_state, &hook.target) {
+                continue;
+            }
+            mod_lifecycle_record_hook_fire(&hook.hook_id);
+            let verdict = mod_hook_write_verdict(hook.verdict);
+            if verdict != LIVE_HOOK_PASS {
+                return verdict;
+            }
+            break;
         }
-        mod_lifecycle_record_hook_fire(&hook.hook_id);
-        return mod_hook_write_verdict(hook.verdict);
+    }
+    #[cfg(feature = "mod-suite")]
+    if wasm_host_bridge::is_active() {
+        let mut ctx = wasm_host_bridge::Tier2EventCtx::at(dim, x, y, z);
+        ctx.player = Some(player_eid);
+        if wasm_host_bridge::dispatch_event(
+            mod_adapter_core::mixin_lifter::StandardEventHook::BlockBreakPre,
+            ctx,
+        ) {
+            return LIVE_HOOK_CANCEL;
+        }
     }
     LIVE_HOOK_PASS
 }
@@ -11984,31 +12009,210 @@ pub(crate) fn live_mod_dispatch_block_place_pre(
     held_item: i64,
     player_eid: i32,
 ) -> u8 {
-    if !MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockPlace) {
-        return LIVE_HOOK_PASS;
-    }
-    let hooks: Vec<ModBlockPlaceHook> = {
-        let mut registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        registry.last_dispatch = Some(LiveModHookContext {
-            dim,
-            pos: (x, y, z),
-            block_state: placed_block_state,
-            held_item,
-            hand: 0,
-            player_eid,
-        });
-        registry.block_place.hooks().cloned().collect()
-    };
-    for hook in &hooks {
-        if !mod_block_selector_matches(placed_block_state, &hook.target) {
-            continue;
+    if MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockPlace) {
+        let hooks: Vec<ModBlockPlaceHook> = {
+            let mut registry = mod_block_lifecycle_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.last_dispatch = Some(LiveModHookContext {
+                dim,
+                pos: (x, y, z),
+                block_state: placed_block_state,
+                held_item,
+                hand: 0,
+                player_eid,
+            });
+            registry.block_place.hooks().cloned().collect()
+        };
+        for hook in &hooks {
+            if !mod_block_selector_matches(placed_block_state, &hook.target) {
+                continue;
+            }
+            mod_lifecycle_record_hook_fire(&hook.hook_id);
+            let verdict = mod_hook_write_verdict(hook.verdict);
+            if verdict != LIVE_HOOK_PASS {
+                return verdict;
+            }
+            break;
         }
-        mod_lifecycle_record_hook_fire(&hook.hook_id);
-        return mod_hook_write_verdict(hook.verdict);
+    }
+    #[cfg(feature = "mod-suite")]
+    if wasm_host_bridge::is_active() {
+        let mut ctx = wasm_host_bridge::Tier2EventCtx::at(dim, x, y, z);
+        ctx.player = Some(player_eid);
+        if wasm_host_bridge::dispatch_event(
+            mod_adapter_core::mixin_lifter::StandardEventHook::BlockPlacePre,
+            ctx,
+        ) {
+            return LIVE_HOOK_CANCEL;
+        }
     }
     LIVE_HOOK_PASS
+}
+
+/// Unified production pre-tick dispatch for S2-S4 JVM (`ServerTickEvent.Pre`)
+/// and Tier-2 WASM (`ServerTickPre`) mods. Pure Vanilla / 0-mod servers pay
+/// only relaxed atomic checks (~1 ns, zero allocation, zero lock).
+pub(crate) fn live_mod_dispatch_server_tick_pre(tick: u64) {
+    let _ = tick;
+    #[cfg(feature = "neoforge-events")]
+    if java_compat::has_event_bit(java_compat::JAVA_EVENT_SERVER_TICK_PRE) {
+        let _ = live_mod_dispatch_server_tick(true);
+    }
+    #[cfg(feature = "mod-suite")]
+    if wasm_host_bridge::is_active() {
+        wasm_host_bridge::dispatch_server_tick_phase(true, tick);
+    }
+}
+
+/// Unified production post-tick dispatch for S2-S4 JVM (`ServerTickEvent.Post`
+/// plus S3 `DirectBatchBridge` player-tick flush) and Tier-2 WASM
+/// (`ServerTickPost`) mods. Pure Vanilla / 0-mod servers pay only relaxed
+/// atomic checks (~1 ns, zero allocation, zero lock).
+pub(crate) fn live_mod_dispatch_server_tick_post(tick: u64) {
+    let _ = tick;
+    #[cfg(feature = "neoforge-events")]
+    if java_compat::has_callbacks() {
+        if java_compat::has_event_bit(java_compat::JAVA_EVENT_PLAYER_TICKS) {
+            neoforge_player_tick();
+        }
+        if java_compat::has_event_bit(java_compat::JAVA_EVENT_SERVER_TICK_POST) {
+            let _ = live_mod_dispatch_server_tick(false);
+        }
+    }
+    #[cfg(feature = "mod-suite")]
+    if wasm_host_bridge::is_active() {
+        wasm_host_bridge::dispatch_server_tick_phase(false, tick);
+    }
+}
+
+/// Unified production pre-damage dispatch (`LivingDamageEvent.Pre` on JVM and
+/// `EntityDamagePre` on Tier-2 WASM). Returns `None` if cancelled or
+/// `Some(final_amount)` otherwise. Pure Vanilla / 0-mod servers pay only
+/// relaxed atomic checks (~1 ns, zero allocation, zero lock).
+pub(crate) fn live_mod_dispatch_living_damage_pre(
+    entity_id: i32,
+    source: &str,
+    amount: f32,
+) -> Option<f32> {
+    let _ = (entity_id, source);
+    let damage = amount;
+    #[cfg(feature = "mod-suite")]
+    let damage = if wasm_host_bridge::is_active() {
+        wasm_host_bridge::dispatch_damage_pre(entity_id, damage)?
+    } else {
+        damage
+    };
+    #[cfg(feature = "neoforge-events")]
+    let damage = if java_compat::has_event_bit(java_compat::JAVA_EVENT_LIVING_DAMAGE_PRE) {
+        live_mod_dispatch_neoforge_living_damage_pre(damage)?
+    } else {
+        damage
+    };
+    Some(damage)
+}
+
+/// Unified production S4 custom payload router (Play / Configuration C2S
+/// payloads to subscribed NeoForge handlers, forwarding any S2C `0x19` reply
+/// envelopes). Returns `true` if a mod handler accepted the payload, `false`
+/// on the 0-mod fast path (~1 ns relaxed atomic load) or unregistered channel.
+pub(crate) fn live_mod_dispatch_custom_payload(
+    player_id: i32,
+    channel: &str,
+    data: &[u8],
+) -> bool {
+    let _ = (player_id, channel, data);
+    #[cfg(feature = "neoforge-events")]
+    {
+        if !java_compat::has_event_bit(java_compat::JAVA_EVENT_PAYLOAD) {
+            return false;
+        }
+        if channel.is_empty()
+            || channel.len() > landing_types::S4_MAX_CHANNEL
+            || data.len() > landing_types::S4_MAX_PAYLOAD
+            || channel.starts_with("minecraft:")
+        {
+            return false;
+        }
+        let Some(runtime) = java_compat::NEOFORGE.get() else {
+            return false;
+        };
+        let audience = client_snapshot();
+        let sender_name = audience
+            .iter()
+            .find(|c| c.eid == player_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let Ok(outbound) = runtime.payload(
+            player_id,
+            sender_name,
+            landing_types::CustomPayloadEnvelope {
+                channel: channel.into(),
+                bytes: data.to_vec(),
+                target_eid: None,
+            },
+        ) else {
+            return false;
+        };
+        for envelope in outbound {
+            let mut packet = Vec::new();
+            write_str(&mut packet, &envelope.channel);
+            packet.extend_from_slice(&envelope.bytes);
+            for recipient in &audience {
+                if envelope.target_eid.is_none_or(|eid| eid == recipient.eid) {
+                    let _ = send_packet(
+                        &mut recipient.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+                        packet.clone(),
+                    );
+                }
+            }
+        }
+        return true;
+    }
+    #[cfg(not(feature = "neoforge-events"))]
+    false
+}
+
+/// Unified production S4 Configuration Registry Data (`0x07`) packet bodies
+/// for S2 custom blocks and items. Returns an empty `Vec` with zero allocation
+/// (~1 ns relaxed atomic load) when no custom registry entries exist.
+pub(crate) fn live_mod_config_registry_sync_packets() -> Vec<Vec<u8>> {
+    #[cfg(feature = "neoforge-events")]
+    {
+        if !java_compat::has_registry_entries() {
+            return Vec::new();
+        }
+        let Some(runtime) = java_compat::NEOFORGE.get() else {
+            return Vec::new();
+        };
+        match runtime.config_registry_sync_packets() {
+            Ok(packets) => packets,
+            Err(error) => {
+                eprintln!("[live-mods] S4 config registry sync encode failed: {error}");
+                Vec::new()
+            }
+        }
+    }
+    #[cfg(not(feature = "neoforge-events"))]
+    Vec::new()
+}
+
+/// Unified production `ServerChat` dispatch for Tier-2 WASM hooks alongside
+/// `java_compat`. Returns `true` if a mod cancelled the chat message; 0-mod
+/// servers pay one relaxed atomic load (~1 ns).
+pub(crate) fn live_mod_dispatch_server_chat(player_eid: i32, message: &str) -> bool {
+    let _ = (player_eid, message);
+    #[cfg(feature = "mod-suite")]
+    if wasm_host_bridge::is_active() {
+        let mut ctx = wasm_host_bridge::Tier2EventCtx::global(DimId::Overworld);
+        ctx.player = Some(player_eid);
+        return wasm_host_bridge::dispatch_event(
+            mod_adapter_core::mixin_lifter::StandardEventHook::ServerChat,
+            ctx,
+        );
+    }
+    false
 }
 
 /// Pre-use seam: the answer for one block right-click, as
@@ -20803,7 +21007,7 @@ mod live_mod_neoforge_dispatch_seam_tests {
         );
         assert!(!live_mod_dispatch_server_tick(true));
         assert!(!live_mod_dispatch_server_tick(false));
-        assert_eq!(live_mod_dispatch_living_damage_pre(7.0), Some(7.0));
+        assert_eq!(live_mod_dispatch_neoforge_living_damage_pre(7.0), Some(7.0));
         assert_eq!(live_mod_entity_damage_pre(7.0), Some(7.0));
         // No adapter means no census: the read answers None instead of
         // inventing a roster or panicking on the absent JVM.
@@ -20933,5 +21137,67 @@ mod live_wire_relay_tests {
             .unwrap_or_else(|e| e.into_inner())
             .offload
             .unregister_orbital_ship(0x0b17);
+    }
+}
+
+#[cfg(test)]
+mod w22_mod_s2_s4_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn zero_mod_unified_dispatch_fast_paths_are_noop() {
+        let _guard = crate::world_guard();
+        live_mod_dispatch_server_tick_pre(42);
+        live_mod_dispatch_server_tick_post(42);
+        assert_eq!(
+            live_mod_dispatch_living_damage_pre(7, "player_attack", 6.5),
+            Some(6.5)
+        );
+        assert!(!live_mod_dispatch_custom_payload(
+            7,
+            "example:sync",
+            b"hello"
+        ));
+        assert!(live_mod_config_registry_sync_packets().is_empty());
+        assert!(!live_mod_dispatch_server_chat(7, "hello"));
+        assert_eq!(
+            live_mod_dispatch_block_break_pre(DimId::Overworld, 0, 64, 0, 1, 0, 7),
+            LIVE_HOOK_PASS
+        );
+        assert_eq!(
+            live_mod_dispatch_block_place_pre(DimId::Overworld, 0, 64, 0, 1, 0, 7),
+            LIVE_HOOK_PASS
+        );
+    }
+
+    #[cfg(feature = "neoforge-events")]
+    #[test]
+    fn neoforge_zero_mod_atomic_probes_and_registry_encoder() {
+        let _guard = crate::world_guard();
+        assert!(!java_compat::has_callbacks());
+        assert!(!java_compat::has_registry_entries());
+        let empty = match landing_types::ModRegistrySnapshot::from_wire("S2\nend") {
+            Ok(snap) => snap,
+            Err(err) => panic!("empty snapshot wire must parse: {err}"),
+        };
+        let empty_packets = match java_compat::encode_config_registry_sync_packets(&empty) {
+            Ok(packets) => packets,
+            Err(err) => panic!("empty snapshot encode must succeed: {err}"),
+        };
+        assert!(empty_packets.is_empty());
+
+        let populated = match landing_types::ModRegistrySnapshot::from_wire(
+            "S2\nminecraft:block\t26684\tw22:custom_ore\nminecraft:item\t1333\tw22:custom_ingot\nend",
+        ) {
+            Ok(snap) => snap,
+            Err(err) => panic!("populated snapshot wire must parse: {err}"),
+        };
+        let packets = match java_compat::encode_config_registry_sync_packets(&populated) {
+            Ok(packets) => packets,
+            Err(err) => panic!("populated snapshot encode must succeed: {err}"),
+        };
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0][0], 0x07);
+        assert_eq!(packets[1][0], 0x07);
     }
 }

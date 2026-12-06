@@ -335,12 +335,12 @@ enum Cf {
     /// further than chebyshev 16 from the fixed start (8,8). The native sets
     /// `(x, y, z) = (zLoop, y, xLoop)` — transposed — which is the same square.
     VoidStartPlatform,
-    /// `minecraft:end_gateway` (`eca`), config `{exact}`: a 3x5x3 box where the origin
-    /// becomes `end_gateway`, the origin's whole y layer becomes air, the straight
-    /// above/below cells and the axis lines become bedrock, and the rest air. The
-    /// exit-position block entity is not modelled (no worldgen block entities yet),
-    /// so a placed gateway keeps its default exit.
-    EndGateway,
+    /// `minecraft:end_gateway` (`eca`), config `{exact, exit?}`: a 3x5x3 box where the
+    /// origin becomes `end_gateway` (carrying its `TheEndGatewayBlockEntity` NBT with
+    /// `Age`, optional `exit_portal`, and optional `ExactTeleport`), the origin's whole
+    /// y layer becomes air, the straight above/below cells and the axis lines become
+    /// bedrock, and the rest air.
+    EndGateway(EndGatewayCfg),
     /// `minecraft:huge_brown_mushroom` (`ecm` over `ebg`), config `{cap_provider,
     /// stem_provider, foliage_radius}`. Measured: the height is `nextInt(3) + 4`,
     /// doubled when the *following* `nextInt(12)` is 0; the origin's below must be in
@@ -817,8 +817,8 @@ fn drip_circle_is_stone(ctx: &mut FC, pos: (i32, i32, i32), radius: i32) -> bool
     let step = 6.0f32 / radius as f32;
     let mut a = 0.0f32;
     while a < (std::f64::consts::PI * 2.0) as f32 {
-        let dx = (mth_cos(a) * radius as f32) as i32;
-        let dz = (mth_sin(a) * radius as f32) as i32;
+        let dx = (mth_cos(a) * radius as f32).trunc() as i32;
+        let dz = (mth_sin(a) * radius as f32).trunc() as i32;
         if drip_is_empty_or_water_or_lava(ctx, (pos.0 + dx, pos.1, pos.2 + dz)) {
             return false;
         }
@@ -879,7 +879,8 @@ impl DripSpike {
             self.radius as f64,
             self.height_scale,
             self.bluntness,
-        ) as i32
+        )
+        .trunc() as i32
     }
     /// `isValid(eel)` (`ecu$a.a(eel)`): the wind only blows on big, blunt spikes.
     fn valid(&self, cfg: &LargeDripstoneCfg) -> bool {
@@ -929,7 +930,7 @@ impl DripSpike {
                     continue;
                 }
                 if rng.next_f32() < 0.2 {
-                    h = (h as f32 * mth_next_f32(rng, 0.8, 1.0)) as i32;
+                    h = (h as f32 * mth_next_f32(rng, 0.8, 1.0)).trunc() as i32;
                 }
                 let mut p = (self.pos.0 + dx, self.pos.1, self.pos.2 + dz);
                 let mut placed = false;
@@ -995,7 +996,7 @@ fn gen_large_dripstone(
     if height < 4 {
         return;
     }
-    let est = (height as f32 * cfg.ratio) as i32;
+    let est = (height as f32 * cfg.ratio).trunc() as i32;
     let est = est.clamp(cfg.radius.min_inclusive(), cfg.radius.max_inclusive());
     let radius = rng.next_inbetween(cfg.radius.min_inclusive(), est);
 
@@ -1275,7 +1276,7 @@ fn drip_height(
         max as f64 / 2.0,
         0.0,
     ) as f32;
-    fp_clamped_normal(rng, mean, cfg.height_deviation as f32, 0.0, max as f32) as i32
+    fp_clamped_normal(rng, mean, cfg.height_deviation as f32, 0.0, max as f32).trunc() as i32
 }
 
 /// `DripstoneClusterFeature.canBeAdjacentToWater` (`eby.a(dcx,jd)`): base stone, or a
@@ -2360,8 +2361,16 @@ fn safe_feature_set(ctx: &mut FC, p: (i32, i32, i32), st: u32, cannot_replace: &
     }
 }
 
+/// Parsed `EndGatewayConfiguration` (`eef`): optional fixed exit coordinates and
+/// whether teleportation lands on the exact exit block rather than searching nearby.
+#[derive(Clone, Copy, Debug)]
+struct EndGatewayCfg {
+    exit: Option<(i32, i32, i32)>,
+    exact: bool,
+}
+
 /// `EndGatewayFeature` (`eca`). See [`Cf::EndGateway`].
-fn gen_end_gateway(ctx: &mut FC, pos: (i32, i32, i32)) {
+fn gen_end_gateway(ctx: &mut FC, pos: (i32, i32, i32), cfg: EndGatewayCfg) {
     let Some(reg) = breg() else { return };
     let gateway = reg.state_of("minecraft:end_gateway", None);
     let bedrock = reg.state_of("minecraft:bedrock", None);
@@ -2384,6 +2393,40 @@ fn gen_end_gateway(ctx: &mut FC, pos: (i32, i32, i32)) {
                 // native `setBlock` refuses cells outside the build height
                 if !ctx.out_of_h(y) {
                     ctx.set(x, y, z, state);
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        let mut fields = std::collections::BTreeMap::new();
+                        fields.insert(
+                            crate::nbt::NbtString::text("id"),
+                            crate::nbt::Tag::String(crate::nbt::NbtString::text(
+                                "minecraft:end_gateway",
+                            )),
+                        );
+                        fields.insert(
+                            crate::nbt::NbtString::text("Age"),
+                            crate::nbt::Tag::Long(0),
+                        );
+                        if let Some((ex, ey, ez)) = cfg.exit {
+                            fields.insert(
+                                crate::nbt::NbtString::text("exit_portal"),
+                                crate::nbt::Tag::IntArray(vec![ex, ey, ez]),
+                            );
+                        }
+                        if cfg.exact {
+                            fields.insert(
+                                crate::nbt::NbtString::text("ExactTeleport"),
+                                crate::nbt::Tag::Byte(1),
+                            );
+                        }
+                        if let Ok(bytes) = crate::nbt::write_named(
+                            &crate::nbt::NbtString::text(""),
+                            &crate::nbt::Tag::Compound(fields),
+                        ) {
+                            ctx.payloads.push((
+                                (x, y, z),
+                                crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -3822,7 +3865,7 @@ fn spc_decrease_charge(pos: (i32, i32, i32), origin: (i32, i32, i32), charge: i3
     // Mth.h(int) is square(int); the ceil overloads take float/double.
     let denom = (24 - SPC_NO_GROWTH_RADIUS).pow(2) as f32;
     let ratio = 1.0f32.min(over / denom);
-    (1).max((charge as f32 * ratio * 0.5) as i32)
+    (1).max((charge as f32 * ratio * 0.5).trunc() as i32)
 }
 
 /// `SculkBlock.canPlaceGrowth` (`dmq.a(dcx,jd)`): the cell **above** the cursor is air
@@ -5229,8 +5272,8 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
         p.1 += 10 + rng.next_bound(30);
     }
 
-    for h in 0..height {
-        let f = (1.0 - h as f32 / height as f32) * radius_max as f32;
+    for dy in 0..height {
+        let f = (1.0 - dy as f32 / height as f32) * radius_max as f32;
         // `ecq` 166..171: `aoi.f(F)I` = `Mth.ceil(f)`. `floor` — which this used — is one
         // cell thinner for every `0 < f < 1`, i.e. at the tip of every spike and on the
         // whole of every `radius_max <= 1` spike, so the cone was too small exactly where
@@ -5257,8 +5300,8 @@ fn gen_ice_spike(ctx: &mut FC, rng: &mut Xor, pos: (i32, i32, i32)) {
                 if !edge && rng.next_f32() > 0.75 {
                     continue;
                 }
-                for (yy, sign) in [(h, 1), (h, -1)] {
-                    if sign < 0 && (h == 0 || r <= 1) {
+                for (yy, sign) in [(dy, 1), (dy, -1)] {
+                    if sign < 0 && (dy == 0 || r <= 1) {
                         continue;
                     }
                     let q = (p.0 + dx, p.1 + yy * sign, p.2 + dz);
@@ -5704,7 +5747,7 @@ fn p_cf(j: &J) -> Option<Cf> {
         "basalt_pillar" => Cf::BasaltPillar,
         "void_start_platform" => Cf::VoidStartPlatform,
         "end_platform" => Cf::EndPlatform,
-        "end_gateway" => Cf::EndGateway,
+        "end_gateway" => Cf::EndGateway(p_end_gateway(j)?),
         "coral_tree" => Cf::Coral(CoralShape::Tree),
         "coral_claw" => Cf::Coral(CoralShape::Claw),
         "coral_mushroom" => Cf::Coral(CoralShape::Mushroom),
@@ -6097,6 +6140,22 @@ fn p_end_spike(j: &J) -> Option<EndSpikeCfg> {
         crystal_invulnerable: jbool(j, "crystal_invulnerable", false),
         spikes,
         crystal_beam_target,
+    })
+}
+
+fn p_end_gateway(j: &J) -> Option<EndGatewayCfg> {
+    let exit = match js(j, "exit") {
+        None => None,
+        Some(v) => {
+            let [J::Num(x), J::Num(y), J::Num(z)] = v.as_arr()?.as_slice() else {
+                return None;
+            };
+            Some((x.trunc() as i32, y.trunc() as i32, z.trunc() as i32))
+        }
+    };
+    Some(EndGatewayCfg {
+        exit,
+        exact: jbool(j, "exact", false),
     })
 }
 
@@ -8476,7 +8535,7 @@ fn gen_cf(cf: &Cf, fr: &'static FReg, ctx: &mut FC, rng: &mut Xor, pos: (i32, i3
         Cf::BonusChest => gen_bonus_chest(ctx, rng, pos),
         Cf::VoidStartPlatform => gen_void_start_platform(ctx, pos),
         Cf::EndPlatform => gen_end_platform(ctx, pos),
-        Cf::EndGateway => gen_end_gateway(ctx, pos),
+        Cf::EndGateway(c) => gen_end_gateway(ctx, pos, *c),
         Cf::EndSpike(c) => gen_end_spike(ctx, rng, pos, c),
         Cf::HugeBrownMushroom { cap, stem, radius } => {
             gen_huge_mushroom(ctx, rng, pos, cap, stem, *radius, HugeMushroom::Brown)
@@ -10339,7 +10398,17 @@ impl DebugIds {
         let mut states = [0u32; 4];
         for (slot, body) in states.iter_mut().zip(bodies.iter()) {
             *slot = match body {
-                Some(j) => bs_state(j).unwrap_or(0),
+                Some(j) => match bs_state(j) {
+                    Some(st) => st,
+                    None => {
+                        let name = jstr(j, "Name");
+                        let name = name.as_deref().unwrap_or("<missing>");
+                        eprintln!(
+                            "CARVER debug_settings unknown block state '{name}'; falling back to default"
+                        );
+                        default
+                    }
+                },
                 None => default,
             };
         }
@@ -12485,7 +12554,7 @@ impl CarveRun<'_, '_> {
         let rotation = c.rotation.sample(r);
         let y_scale = c.y_scale.sample(r) as f64;
         let thickness = shape.thickness.sample(r);
-        let count = (CARVE_STEPS as f32 * shape.distance.sample(r)) as i32;
+        let count = (CARVE_STEPS as f32 * shape.distance.sample(r)).trunc() as i32;
         let seed = r.next_i64() as u64;
         self.canyon_tunnel(
             g, cc, c, seed, x, y, z, thickness, yaw, rotation, 0, count, y_scale,

@@ -489,8 +489,10 @@ fn custom_payload_c2s(client: &Client, body: &[u8]) {
         "minecraft:unregister" => lod_v1_unregister(client, payload),
         LOD_V1_CHANNEL => lod_v1_request(client, payload),
         _ => {
-            #[cfg(feature = "neoforge-events")]
-            if !channel.starts_with("minecraft:") {
+            if !channel.starts_with("minecraft:")
+                && !live_mod_dispatch_custom_payload(client.eid, channel, payload)
+            {
+                #[cfg(feature = "neoforge-events")]
                 neoforge_payload(client, body);
             }
         }

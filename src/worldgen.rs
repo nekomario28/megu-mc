@@ -11068,7 +11068,7 @@ impl Gen {
         } else {
             r.next_f64()
         };
-        (n * 2.75 + 3.0 + random * 0.25) as i32
+        (n * 2.75 + 3.0 + random * 0.25).trunc() as i32
     }
 
     fn sec_depth(&self, c: &mut SC) -> f64 {
@@ -11667,7 +11667,7 @@ impl Gen {
                 let range = if sec == 0 {
                     0
                 } else {
-                    lmap(self.sec_depth(c), -1.0, 1.0, 0.0, sec as f64) as i32
+                    lmap(self.sec_depth(c), -1.0, 1.0, 0.0, sec as f64).trunc() as i32
                 };
                 sd <= 1 + off + depth + range
             }
@@ -19131,7 +19131,7 @@ impl BT {
 /// answer to `float` and the scale is a `float` multiply, so the truncation
 /// runs on the narrowed product, not on the `double`.
 fn quantize_coord(value: f64) -> i64 {
-    ((value as f32) * 10000.0f32) as i64
+    ((value as f32) * 10000.0f32).trunc() as i64
 }
 
 /// `Climate.ParameterPoint`: the six quantized `[min, max]` spans in
@@ -19265,7 +19265,7 @@ impl Gen {
         let scale = 2500.0f64 * 2500.0;
         let sq = x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z));
         let ratio = f64::from(sq) / scale;
-        let penalty = (f64::from(10000.0f32 * 10000.0f32) * (ratio * ratio)) as i64;
+        let penalty = (f64::from(10000.0f32 * 10000.0f32) * (ratio * ratio)).trunc() as i64;
         let (c, _) = self.climate_col(x >> 2, z >> 2)?;
         let target = [c[0], c[1], c[2], c[3], 0, c[4]];
         let fitness = self
@@ -19290,8 +19290,8 @@ impl Gen {
         let mut angle = 0.0f32;
         let mut radius = step;
         while radius <= max_radius {
-            let x = cx + (f64::from(angle).sin() * f64::from(radius)) as i32;
-            let z = cz + (f64::from(angle).cos() * f64::from(radius)) as i32;
+            let x = cx + (f64::from(angle).sin() * f64::from(radius)).trunc() as i32;
+            let z = cz + (f64::from(angle).cos() * f64::from(radius)).trunc() as i32;
             let candidate = self.spawn_candidate(x, z)?;
             if candidate.2 < best.2 {
                 *best = candidate;

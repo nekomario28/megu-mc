@@ -7780,6 +7780,11 @@ fn live_mob_damage_player_typed(
     let Some(damage) = live_mod_entity_damage_pre(damage) else {
         return false;
     };
+    let Some(damage) =
+        live_mod_dispatch_living_damage_pre(player.eid, source.damage_type, damage)
+    else {
+        return false;
+    };
     if !flags.bypasses_shield {
         // Vanilla `isDamageSourceBlocked`: `isBlocking()`, the 180° attacker
         // arc and the running disable cooldown gate the block before durability

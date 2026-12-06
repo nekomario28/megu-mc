@@ -8792,6 +8792,11 @@ fn run_config_exchange(
             if !config_neo_run_frozen_sync(s, rx, compression, rate, link) {
                 return false;
             }
+            for sync_pkt in live_mod_config_registry_sync_packets() {
+                if write_frame(s, &sync_pkt, compression).is_err() {
+                    return false;
+                }
+            }
         }
         if write_frame(s, pkt, compression).is_err() {
             return false;
@@ -18223,6 +18228,12 @@ fn live_chat_message(
     } else {
         m
     };
+    if live_mod_dispatch_server_chat(me.eid, &m) {
+        if let Some(signature) = &env.signature {
+            broadcast_play_delete_chat(PlayChatDeletion::Signature(signature));
+        }
+        return Ok(());
+    }
     let verdict = live_chat_validate(me, &env).map_err(|reason| reason.disconnect_text())?;
     live_chat_relay(me, &env, &m, verdict);
     Ok(())

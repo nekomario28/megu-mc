@@ -554,6 +554,30 @@ ALLOW = (
     (RULE_AXIS, 'src/feature.rs', 'gen_basalt_pillar', r'for dx in -3i32\.\.=3',
      'BasaltPillarFeature (`ebj.a`) is an explicit `for dx { for dz {` over -3..=3 in the '
      'bytecode, so z fastest is the vanilla nesting here and not a `betweenClosed` walk'),
+    (RULE_AXIS, 'src/feature.rs', 'DripSpike::build', r'for dx in -self\.radius\.\.=self\.radius',
+     'LargeDripstoneFeature.LargeDripstone.placeBlocks (`ecq$a.a`) is an explicit '
+     '`for (dx = -r..=r) { for (dz = -r..=r) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'coral_mushroom', r'for lx in 0\.\.=xb',
+     'CoralMushroomFeature.placeFeature (`ebt.a`) is an explicit `for (x) { for (y) { for (z)` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'huge_fungus_stem', r'for dx in -r\.\.=r',
+     'HugeFungusFeature.placeStem (`ech.a`) is an explicit `for (x) { for (z) {` nest in '
+     '1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'gen_ice_spike', r'for dx in -bottom_r\.\.=bottom_r',
+     'IceSpikeFeature.place (`ecn.a`) bottom drill is an explicit `for (dx) { for (dz) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for dx in -xr\.\.=xr',
+     'VegetationPatchFeature.placeGroundPatch (`edu.a`) is an explicit `for (dx) { for (dz) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for x in 0\.\.16usize',
+     'LakeFeature.place (`eco.a`) barrier pass is an explicit `for (x = 0..16) { for (z = 0..16) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for dx in min_x\.\.=max_x',
+     'MonsterRoomFeature.place (`ecv.a`) is an explicit `for (dx) { for (dy) { for (dz) {` '
+     'nest in 1.21.1 bytecode, not `betweenClosed`'),
+    (RULE_AXIS, 'src/feature.rs', 'compute_carve_chunk', r'for ox in tx - 8\.\.=tx \+ 8',
+     'ChunkGenerator.applyCarvers (`dui.a`) scans neighbor chunks in explicit `for (ox) { for (oz) {` '
+     'order in 1.21.1 bytecode, not `betweenClosed`'),
     (RULE_TRUNC, 'src/generation_math.rs', 'mth_cos', r'sin_table\(\)\[',
      'vanilla `Mth.cos` is `COS[(int)(value * 10430.378F + 16384.0F) & 65535]`: the int '
      'cast *is* the table-index narrowing, so no floor is possible or wanted'),

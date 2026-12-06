@@ -467,7 +467,7 @@ impl PosRuleTest {
                 let dx = (world_pos.0.wrapping_sub(pivot.0)) as f32;
                 let dy = (world_pos.1.wrapping_sub(pivot.1)) as f32;
                 let dz = (world_pos.2.wrapping_sub(pivot.2)) as f32;
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt() as i32;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().floor() as i32;
                 rng.next_f32()
                     <= Self::clamped_chance(dist, min_dist, max_dist, min_chance, max_chance)
             }

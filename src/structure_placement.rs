@@ -296,7 +296,7 @@ impl FrequencyReduction {
                 let region = (x >> 4) ^ (z >> 4).wrapping_shl(4);
                 let mut random = Lcg::new((i64::from(region) as u64) ^ seed);
                 random.next_i32();
-                random.next_bound((1.0f32 / frequency) as i32) == 0
+                random.next_bound((1.0f32 / frequency).floor() as i32) == 0
             }
             Self::LegacyType2 => salted(seed, x, z, 10387320).next_f32() < frequency,
             Self::LegacyType3 => {

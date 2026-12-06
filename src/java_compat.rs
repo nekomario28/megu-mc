@@ -497,11 +497,11 @@ fn fetch_java_callbacks(env: &mut JNIEnv) -> Result<bool, String> {
 }
 
 #[cfg(feature = "neoforge-events")]
-const JAVA_EVENT_SERVER_TICK_PRE: u32 = 1 << 0;
+pub(crate) const JAVA_EVENT_SERVER_TICK_PRE: u32 = 1 << 0;
 #[cfg(feature = "neoforge-events")]
-const JAVA_EVENT_SERVER_TICK_POST: u32 = 1 << 1;
+pub(crate) const JAVA_EVENT_SERVER_TICK_POST: u32 = 1 << 1;
 #[cfg(feature = "neoforge-events")]
-const JAVA_EVENT_LIVING_DAMAGE_PRE: u32 = 1 << 2;
+pub(crate) const JAVA_EVENT_LIVING_DAMAGE_PRE: u32 = 1 << 2;
 #[cfg(feature = "neoforge-events")]
 const JAVA_EVENT_BLOCK_BREAK: u32 = 1 << 3;
 #[cfg(feature = "neoforge-events")]
@@ -515,9 +515,9 @@ const JAVA_EVENT_SERVER_CHAT: u32 = 1 << 7;
 #[cfg(feature = "neoforge-events")]
 const JAVA_EVENT_COMMAND: u32 = 1 << 8;
 #[cfg(feature = "neoforge-events")]
-const JAVA_EVENT_PLAYER_TICKS: u32 = 1 << 9;
+pub(crate) const JAVA_EVENT_PLAYER_TICKS: u32 = 1 << 9;
 #[cfg(feature = "neoforge-events")]
-const JAVA_EVENT_PAYLOAD: u32 = 1 << 10;
+pub(crate) const JAVA_EVENT_PAYLOAD: u32 = 1 << 10;
 #[cfg(feature = "neoforge-events")]
 const JAVA_EVENT_FARMLAND_TRAMPLE: u32 = 1 << 11;
 
@@ -1579,6 +1579,77 @@ pub(crate) struct NeoForgeRuntime {
 #[cfg(feature = "neoforge-events")]
 pub(crate) static NEOFORGE: OnceLock<NeoForgeRuntime> = OnceLock::new();
 
+/// Process-wide relaxed atomic mirror of `NeoForgeRuntime::event_mask`.
+/// Zero when no NeoForge runtime is mounted or no listeners registered, so
+/// Pure Vanilla / 0-mod hot paths return after one relaxed load (~1 ns).
+#[cfg(feature = "neoforge-events")]
+static NEOFORGE_EVENT_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Process-wide relaxed atomic flag set when `NeoForgeRuntime::registry`
+/// holds at least one S2 custom block or item entry.
+#[cfg(feature = "neoforge-events")]
+static NEOFORGE_HAS_REGISTRY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Single relaxed atomic check: `true` only when a NeoForge runtime is mounted
+/// with at least one subscribed callback bit.
+#[cfg(feature = "neoforge-events")]
+#[inline]
+pub(crate) fn has_callbacks() -> bool {
+    NEOFORGE_EVENT_MASK.load(Ordering::Relaxed) != 0
+}
+
+/// Single relaxed atomic check for a specific `JAVA_EVENT_*` subscriber bit.
+#[cfg(feature = "neoforge-events")]
+#[inline]
+pub(crate) fn has_event_bit(bit: u32) -> bool {
+    NEOFORGE_EVENT_MASK.load(Ordering::Relaxed) & bit != 0
+}
+
+/// Single relaxed atomic check: `true` only when S2 registered custom blocks or
+/// items that need Configuration Registry Data sync.
+#[cfg(feature = "neoforge-events")]
+#[inline]
+pub(crate) fn has_registry_entries() -> bool {
+    NEOFORGE_HAS_REGISTRY.load(Ordering::Relaxed)
+}
+
+/// Encode Protocol 767 Configuration Registry Data (`0x07`) packet bodies from
+/// a frozen S2 `ModRegistrySnapshot`, in runtime-ID order with absent optional
+/// NBT. Returns an empty `Vec` when no custom blocks or items exist.
+#[cfg(any(test, feature = "neoforge-events"))]
+pub(crate) fn encode_config_registry_sync_packets(
+    snapshot: &ModRegistrySnapshot,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    let entries = snapshot.entries();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let split = entries
+        .partition_point(|entry| entry.registry == crate::landing_types::ModRegistry::Block);
+    let (blocks, items) = entries.split_at(split);
+    [("minecraft:block", blocks), ("minecraft:item", items)]
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(registry, list)| {
+            let mut packet = vec![0x07];
+            megu_core::varint::write_mc_string(registry, &mut packet);
+            if list.len() > i32::MAX as usize {
+                return Err("too many Configuration Registry Data entries");
+            }
+            megu_core::varint::write_varlong_i64(list.len() as i64, &mut packet);
+            for entry in list {
+                if entry.name.len() > 32767 {
+                    return Err("oversized Configuration Registry Data entry name");
+                }
+                megu_core::varint::write_mc_string(&entry.name, &mut packet);
+                packet.push(0);
+            }
+            Ok(packet)
+        })
+        .collect()
+}
+
 #[cfg(feature = "neoforge-events")]
 impl NeoForgeRuntime {
     // Callers wait without holding world or socket locks. Java only stages
@@ -1622,11 +1693,15 @@ impl NeoForgeRuntime {
         &self.registration_census
     }
 
+    /// Protocol 767 Configuration Registry Data (`0x07`) packet bodies for the
+    /// frozen S2 custom block/item registries.
+    pub(crate) fn config_registry_sync_packets(&self) -> Result<Vec<Vec<u8>>, &'static str> {
+        encode_config_registry_sync_packets(&self.registry)
+    }
+
     /// Post `ServerTickEvent.Pre`/`Post` on the tick head/tail. The Rust tick
     /// owns the loop and the ordering; this only stages the listeners'
     /// mutations, which the caller applies through the shared S1 commit path.
-    /// The live bridge is the only driver, so the seam exists with it.
-    #[cfg(feature = "mod-suite")]
     pub(crate) fn server_tick(&self, pre: bool, has_time: bool) -> Result<S1EventOutcome, String> {
         let bit = if pre {
             JAVA_EVENT_SERVER_TICK_PRE
@@ -1654,7 +1729,6 @@ impl NeoForgeRuntime {
     /// Post `LivingDamageEvent.Pre` before the hurt pipeline absorbs the hit.
     /// Returns the amount the listeners settled on (already validated) plus the
     /// S1 batch they staged.
-    #[cfg(feature = "mod-suite")]
     pub(crate) fn living_damage_pre(
         &self,
         original_damage: f32,
@@ -2124,22 +2198,24 @@ pub(crate) struct DualLoaderCommit {
     pub(crate) chat_message: Option<String>,
 }
 
-/// Rust-mediated dual-loader host: a NeoForge bus and a Fabric bus mount onto
-/// the single authoritative Rust world, registry, and CAS event bus — the
-/// deterministic alternative to single-classloader bytecode remapping.
-/// Events fan out to every live bus in `Loader` rank order; outcomes merge
-/// into one batch committed atomically by `apply_s1_outcome`, so a stale CAS
-/// or a cancellation on either bus rolls back every host's staging. When the
-/// frozen census proves `total_callbacks() == 0`, dispatch answers the
-/// deterministic empty outcome with zero host invocations and zero JNI calls.
 #[cfg(test)]
-pub(crate) struct DualLoaderHost {
-    registry: DualLoaderRegistry,
-    hosts: Vec<Box<dyn DualLoaderBus>>,
-}
+mod dual_loader_host_support {
+    use super::*;
 
-#[cfg(test)]
-impl DualLoaderHost {
+    /// Rust-mediated dual-loader host: a NeoForge bus and a Fabric bus mount onto
+    /// the single authoritative Rust world, registry, and CAS event bus — the
+    /// deterministic alternative to single-classloader bytecode remapping.
+    /// Events fan out to every live bus in `Loader` rank order; outcomes merge
+    /// into one batch committed atomically by `apply_s1_outcome`, so a stale CAS
+    /// or a cancellation on either bus rolls back every host's staging. When the
+    /// frozen census proves `total_callbacks() == 0`, dispatch answers the
+    /// deterministic empty outcome with zero host invocations and zero JNI calls.
+    pub(crate) struct DualLoaderHost {
+        registry: DualLoaderRegistry,
+        hosts: Vec<Box<dyn DualLoaderBus>>,
+    }
+
+    impl DualLoaderHost {
     pub(crate) fn new(registry: DualLoaderRegistry) -> Self {
         Self {
             registry,
@@ -2220,6 +2296,7 @@ impl DualLoaderHost {
         };
         let report = apply_s1_outcome(merged)?;
         Ok(DualLoaderCommit { report, ..commit })
+    }
     }
 }
 
@@ -2305,6 +2382,7 @@ fn serve_neoforge(
                 }
             }
         })?;
+    let has_registry = !registry.entries().is_empty();
     NEOFORGE
         .set(NeoForgeRuntime {
             registry,
@@ -2316,6 +2394,8 @@ fn serve_neoforge(
             registration_census,
         })
         .map_err(|_| "NeoForge runtime already initialized")?;
+    NEOFORGE_HAS_REGISTRY.store(has_registry, Ordering::Release);
+    NEOFORGE_EVENT_MASK.store(event_mask, Ordering::Release);
     ready.send(Ok(())).map_err(|_| "Server startup abandoned")?;
     for job in receive {
         if !job(env, hooks, &mut batch) {
@@ -2346,6 +2426,7 @@ fn register_host(env: &mut JNIEnv, host: JObject) -> Result<(), jni::errors::Err
 
 #[cfg(test)]
 mod tests {
+    use super::dual_loader_host_support::DualLoaderHost;
     use super::*;
 
     /// A scratch directory shaped like the rest of the suite's temp fixtures
