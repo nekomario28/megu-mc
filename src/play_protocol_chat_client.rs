@@ -508,6 +508,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         // against the block that is really there — anchor, bed, or a forced
         // `/spawnpoint` cell — and a death respawn is the one that spends an
         // anchor charge and plays the deplete sound.
+        let had_respawn_target = player_respawn_target(&me).is_some();
         let stand = take_respawn_stand(&me, false);
         // P2-3-S4: respawn in the dimension the spawn point belongs to. A
         // death in the Nether returns to the Overworld bed/world spawn when that
@@ -532,11 +533,10 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 )
             }
             None => {
-                // `DimensionTransition.missingRespawnBlock`: the respawned
-                // player carries no respawn point, and the client is told to
-                // print `block.minecraft.spawn.not_valid` by GameEvent 0
-                // (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0) — the client owns
-                // that message, so the server sends no chat line for it.
+                // `DimensionTransition.missingRespawnBlock`: only when a bed or
+                // respawn anchor was actually set and is now missing/obstructed,
+                // tell the client to print `block.minecraft.spawn.not_valid` via
+                // GameEvent 0 (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0).
                 *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
                 if let Some(save) = saved_players()
@@ -546,13 +546,15 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 {
                     save.respawn = None;
                 }
-                let mut game_event = vec![0u8];
-                game_event.extend_from_slice(&0f32.to_be_bytes());
-                let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                    0x22,
-                    game_event,
-                );
+                if had_respawn_target {
+                    let mut game_event = vec![0u8];
+                    game_event.extend_from_slice(&0f32.to_be_bytes());
+                    let _ = send_packet(
+                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        0x22,
+                        game_event,
+                    );
+                }
                 // `spawnRadius`: a bedless respawn scatters onto safe ground
                 // inside the radius square around world spawn.
                 let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -562,13 +564,24 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 )
             }
         };
-        switch_client_dimension(&me, sdim, (rx, ry, rz, yaw, 0.0), view);
+        // Clear fire/freeze timers, active mob effects (sending RemoveMobEffect),
+        // air supply, absorption, and food before the dimension switch so stale
+        // pre-death effects are not re-sent across 0x47 Respawn.
+        player_fire_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        w1_frozen_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&me.eid);
+        reset_player_food(&me);
+        switch_client_dimension_with_data_kept(&me, sdim, (rx, ry, rz, yaw, 0.0), view, 0x00);
         // `PlayerList.respawn`'s tail: the anchor deplete sound, for a stand cell
         // that is itself a respawn anchor.
         if let Some(stand) = stand {
             send_respawn_deplete_sound(&me, stand, false);
         }
-        reset_player_food(&me);
         let _ = send_player_xp(&me, |_| Ok(()));
         {
             let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());

@@ -959,6 +959,7 @@ fn play_c2s_use_entity_interact(
                         // also makes the client's INTERACT_AT + INTERACT pair
                         // idempotent.
                         let mut consumed = false;
+                        let mut can_breed_age = true;
                         {
                             let mut ages = live_mob_ages()
                                 .lock()
@@ -967,10 +968,12 @@ fn play_c2s_use_entity_interact(
                                 if *age < 0 {
                                     *age += feeding_age_up_ticks(-*age);
                                     consumed = true;
+                                } else if *age > 0 {
+                                    can_breed_age = false;
                                 }
                             }
                         }
-                        if !consumed {
+                        if !consumed && can_breed_age {
                             let mut love =
                                 mob.love.lock().unwrap_or_else(|e| e.into_inner());
                             // `Turtle.canFallInLove` adds `&& !hasEgg()` on top of
@@ -1946,6 +1949,17 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
         };
         facts.burning = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
         facts.size = mob_state_size(&state);
+        // `EndCrystal.hurt`: a melee kill detonates the crystal at power 6.0
+        // (`Interaction.BLOCK`, no fire), matching `kill_mob_with_credit`.
+        if entity_spec_by_id(etype).is_some_and(|spec| spec.name == "minecraft:end_crystal") {
+            explode_level(&ExplosionSpec::new(
+                mob.dim,
+                [mx, my, mz],
+                6.0,
+                ExplosionInteraction::Block,
+                DamageSource::new("explosion"),
+            ));
+        }
         live_mob_death(&mob, state, [mx, my, mz]);
         broadcast_seen_destroy(deid);
         // A dead vehicle drops its riders, a dead rider leaves

@@ -2750,6 +2750,9 @@ fn tick_environment_bobbers(region: &Region, env_clients: &[Arc<Client>]) {
             // visibly bobs back.
             let mut tele_y = if b.dip > 0 {
                 b.dip -= 1;
+                if b.dip == 0 {
+                    b.bit = false;
+                }
                 Some(if b.dip == 0 { b.y } else { b.y - 0.25 })
             } else {
                 None
@@ -5333,10 +5336,8 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         .cloned();
     let Some(mob) = mob else { return false };
     let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
-    let item = inv
-        .get(&slot)
-        .and_then(|stack| item_to_name(stack.0))
-        .unwrap_or("");
+    let item_id = inv.get(&slot).map(|stack| stack.0).unwrap_or(0);
+    let item = item_to_name(item_id).unwrap_or("");
     let mut pet_update = None;
     let mut tame_status = None;
     let mut pet_hp = None;
@@ -5356,15 +5357,54 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                         pet_hp = Some(pet.hp);
                         pet_update = Some((pet.sitting, true));
                         tame_status = Some(7);
+                        true
                     }
-                    PetTameResult::Consumed => tame_status = Some(6),
+                    PetTameResult::Consumed => {
+                        tame_status = Some(6);
+                        true
+                    }
                     PetTameResult::Pass => {
-                        if let Some(sitting) = pet.toggle_sitting(client.uuid) {
-                            pet_update = Some((sitting, true));
+                        let is_pet_food = pet.owner.is_some()
+                            && animal_food_tag(mob.etype)
+                                .is_some_and(|tag| item_in_tag(item_id, &tag));
+                        if is_pet_food {
+                            let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                            let max_hp = pet.max_hp();
+                            let nutrition = food_value(item_id) as f32;
+                            let heal = if etype_is(mob.etype, "wolf") {
+                                2.0 * nutrition
+                            } else {
+                                nutrition
+                            };
+                            if cur_hp < max_hp && heal > 0.0 {
+                                let next_hp = (cur_hp + heal).min(max_hp);
+                                pet.hp = next_hp;
+                                pet_hp = Some(next_hp);
+                                true
+                            } else {
+                                let age = live_mob_ages()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&mob.eid)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let love = *mob.love.lock().unwrap_or_else(|e| e.into_inner());
+                                let can_feed = age < 0 || (age == 0 && love == 0);
+                                if !can_feed {
+                                    if let Some(sitting) = pet.toggle_sitting(client.uuid) {
+                                        pet_update = Some((sitting, true));
+                                    }
+                                }
+                                false
+                            }
+                        } else {
+                            if let Some(sitting) = pet.toggle_sitting(client.uuid) {
+                                pet_update = Some((sitting, true));
+                            }
+                            false
                         }
                     }
                 }
-                result != PetTameResult::Pass
             }
             _ => false,
         }
@@ -6722,7 +6762,7 @@ fn apply_live_mob_effects(
                 if let Some(id) =
                     name_to_item(item).filter(|_| GR_MOB_LOOT.load(Ordering::Relaxed) != 0)
                 {
-                    drop_live_stack((pos[0], pos[1], pos[2]), (id, count, Vec::new()));
+                    drop_live_stack_dim(dim, (pos[0], pos[1], pos[2]), (id, count, Vec::new()));
                 }
             }
             SpawnSplitChildren { etype, size, count } => {
@@ -6798,6 +6838,42 @@ fn apply_live_mob_effects(
                         note_block_update_dim(dim, x, y, z, state);
                     }
                 });
+                // Materialize the next bedrock-framed End Gateway on vanilla's
+                // 96-block ring (`EndDragonFight.spawnNewGateway`, capped at 20).
+                if let (Some(gateway), Some(bedrock), Some(air)) = (
+                    name_to_state("end_gateway"),
+                    name_to_state("bedrock"),
+                    name_to_state("air"),
+                ) {
+                    if let Some([gx, gy, gz]) = end_gateway_ring_positions(20, 75)
+                        .into_iter()
+                        .find(|&[gx, gy, gz]| block_at_dim(dim, gx, gy, gz) != gateway)
+                    {
+                        for dx in -1_i32..=1 {
+                            for dy in -2_i32..=2 {
+                                for dz in -1_i32..=1 {
+                                    let is_x = dx == 0;
+                                    let is_y = dy == 0;
+                                    let is_z = dz == 0;
+                                    let is_end = dy.abs() == 2;
+                                    let state = if is_x && is_y && is_z {
+                                        gateway
+                                    } else if is_y {
+                                        air
+                                    } else if (is_end && is_x && is_z)
+                                        || ((is_x || is_z) && !is_end)
+                                    {
+                                        bedrock
+                                    } else {
+                                        air
+                                    };
+                                    set_block_dim(dim, gx + dx, gy + dy, gz + dz, state);
+                                    note_block_update_dim(dim, gx + dx, gy + dy, gz + dz, state);
+                                }
+                            }
+                        }
+                    }
+                }
                 // The reward orbs belong to the End: a bare `xps()` push is an
                 // Overworld orb (the side table tags Overworld by default), which
                 // stranded the first-kill 12,000 XP in the wrong dimension.
@@ -6831,23 +6907,24 @@ fn apply_live_mob_effects(
             PiglinBarter { player_eid } => {
                 let target = player(player_eid).map(|p| p.client.uuid);
                 let stacks = piglin_barter_stacks(mob.etype);
-                let mut drops = drops().lock().unwrap_or_else(|e| e.into_inner());
                 for (item, cnt, comps) in stacks {
-                    if drops.len() >= DROP_CAP {
+                    if drops().lock().unwrap_or_else(|e| e.into_inner()).len() >= DROP_CAP {
                         break;
                     }
-                    drops.push(Drop {
-                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                        x: pos[0],
-                        y: pos[1] + 0.5,
-                        z: pos[2],
-                        item,
-                        cnt,
-                        comps,
-                        age: 0,
-                        target,
-                        thrower: None,
-                    });
+                    drop_spawn_in_dim(
+                        dim,
+                        DropSpawn {
+                            x: pos[0],
+                            y: pos[1] + 0.5,
+                            z: pos[2],
+                            item,
+                            cnt,
+                            comps,
+                            age: 0,
+                            target,
+                            thrower: None,
+                        },
+                    );
                 }
             }
             DragonFlameBreath => live_dragon_breath(dim, pos),
@@ -9995,12 +10072,7 @@ fn plant_bred_mule_stats(mob: &Mob, mate: &Mob, baby: &Mob) {
 }
 
 fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64, f64, f64)) {
-    let (x, z) = ((a.0 + b.0) / 2.0, (a.2 + b.2) / 2.0);
-    let y = if dim == DimId::Overworld {
-        surface_y(x.floor() as i32, z.floor() as i32)
-    } else {
-        a.1
-    };
+    let (x, y, z) = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, (a.2 + b.2) * 0.5);
     let Some(spec) = entity_spec_by_id(mob.etype) else {
         return;
     };
@@ -19246,13 +19318,41 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 return false;
             };
             let held_slot = 36 + *c.held.lock().unwrap_or_else(|e| e.into_inner());
-            let held_name = c
+            let held_stack = c
                 .inv
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&held_slot)
+                .cloned();
+            let held_name = held_stack
+                .as_ref()
                 .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
-            let Some(outcome) = cauldron_use(cauldron, held_name.as_deref().unwrap_or("")) else {
+            if held_name.as_deref() == Some("potion") {
+                let water_potion = held_stack.as_ref().is_some_and(|st| {
+                    match comp_get(&st.2, COMP_POTION_CONTENTS) {
+                        None => true,
+                        Some(_) => live_potion_contents(st).is_some_and(|contents| {
+                            contents.kind == Some(PotionKind::Water)
+                                && contents.custom_effects.is_empty()
+                        }),
+                    }
+                });
+                if !water_potion {
+                    return false;
+                }
+            }
+            let pattern_layers = held_stack
+                .as_ref()
+                .map_or(0, |stack| live_banner_layers(stack).len());
+            let has_dyed_color = held_stack
+                .as_ref()
+                .is_some_and(|stack| comp_get(&stack.2, COMP_DYED_COLOR).is_some());
+            let Some(outcome) = cauldron_use_stack(
+                cauldron,
+                held_name.as_deref().unwrap_or(""),
+                pattern_layers,
+                has_dyed_color,
+            ) else {
                 return false;
             };
             if !c.is_spectator() {
@@ -19265,34 +19365,86 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 // for a single held item; a stacked one shrinks and the filled
                 // item drops back into the inventory.
                 if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                    let filled = outcome.returns.as_deref().and_then(name_to_item);
-                    let held = inv.get(&held_slot).cloned().unwrap_or_default();
-                    if held.1 > 0 {
-                        if held.1 <= 1 {
-                            if let Some(id) = filled {
-                                inv.insert(held_slot, (id, 1, Vec::new()));
+                    let before = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut overflow: Option<Stack> = None;
+                    {
+                        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let filled = outcome.returns.as_deref().and_then(name_to_item);
+                        let held = inv.get(&held_slot).cloned().unwrap_or_default();
+                        if held.1 > 0 {
+                            let filled_comps = if outcome.returns.as_deref()
+                                == Some("minecraft:potion")
+                                && held_name.as_deref() == Some("glass_bottle")
+                            {
+                                vec![(COMP_POTION_CONTENTS, water_bottle_contents())]
+                            } else if has_dyed_color
+                                && outcome.returns.as_deref() == held_name.as_deref()
+                            {
+                                let mut comps = held.2.clone();
+                                comps.retain(|(ty, _)| *ty != COMP_DYED_COLOR);
+                                comps
+                            } else if pattern_layers > 0
+                                && held_name.as_deref().is_some_and(|n| n.ends_with("_banner"))
+                            {
+                                let layers = live_banner_layers(&held);
+                                let mut comps = held.2.clone();
+                                if layers.len() > 1 {
+                                    comp_set(
+                                        &mut comps,
+                                        COMP_BANNER_PATTERNS,
+                                        live_banner_patterns_data(&layers[..layers.len() - 1]),
+                                    );
+                                } else {
+                                    comps.retain(|(ty, _)| *ty != COMP_BANNER_PATTERNS);
+                                }
+                                comps
+                            } else if held_name
+                                .as_deref()
+                                .is_some_and(|n| n.ends_with("_shulker_box"))
+                            {
+                                held.2.clone()
                             } else {
-                                inv.remove(&held_slot);
-                            }
-                        } else {
-                            inv.insert(held_slot, (held.0, held.1 - 1, held.2));
-                            if let Some(id) = filled {
-                                let mut filled_stack = (id, 1, Vec::new());
-                                pickup_into_inventory(
-                                    &mut inv,
-                                    held_slot,
-                                    false,
-                                    &mut filled_stack,
-                                );
-                                drop(inv);
-                                if filled_stack.1 > 0 {
-                                    let (px, py, pz, ..) =
-                                        *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-                                    drop_live_stack((px, py + 1.3, pz), filled_stack);
+                                Vec::new()
+                            };
+                            if held.1 <= 1 {
+                                if let Some(id) = filled {
+                                    inv.insert(held_slot, (id, 1, filled_comps));
+                                } else {
+                                    inv.remove(&held_slot);
+                                }
+                            } else {
+                                inv.insert(held_slot, (held.0, held.1 - 1, held.2));
+                                if let Some(id) = filled {
+                                    let mut filled_stack = (id, 1, filled_comps);
+                                    pickup_into_inventory(
+                                        &mut inv,
+                                        held_slot,
+                                        false,
+                                        &mut filled_stack,
+                                    );
+                                    if filled_stack.1 > 0 {
+                                        overflow = Some(filled_stack);
+                                    }
                                 }
                             }
                         }
+                    }
+                    let after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    inventory_slot_resync(c, held_slot);
+                    for slot in before
+                        .keys()
+                        .chain(after.keys())
+                        .copied()
+                        .collect::<std::collections::BTreeSet<i16>>()
+                    {
+                        if slot != held_slot && before.get(&slot) != after.get(&slot) {
+                            inventory_slot_resync(c, slot);
+                        }
+                    }
+                    if let Some(filled_stack) = overflow {
+                        let (px, py, pz, ..) =
+                            *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
                     }
                 }
             }

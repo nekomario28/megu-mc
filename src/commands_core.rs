@@ -11166,22 +11166,47 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             for t in &targets {
                 if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
                 if let Some(item) = name_to_item(item_name) {
-                    let cnt = args.iter().rev().find_map(|a| a.parse::<u8>().ok()).unwrap_or(1);
+                    let cnt = args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1);
                     gave_names.push(c.name.clone());
-                    let st: Stack = (item, cnt, comps.clone());
-                    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                    // vanilla fills hotbar (36-44) before main inv (9-35), and
-                    // merges into a matching partial stack first
-                    let slot: i16 = (36..=44i16).chain(9..=35)
-                        .find(|sl| inv.get(sl).map(|(it, cn, cc)| *it == item
-                            && *cc == comps && (*cn as i64 + cnt as i64) <= item_stack_max(item, &comps) as i64).unwrap_or(false))
-                        .or_else(|| (36..=44).chain(9..=35).find(|sl| !inv.contains_key(sl)))
-                        .unwrap_or(36);
-                    let st = if let Some(st0) = inv.get_mut(&slot) { st0.1 = st0.1.saturating_add(cnt); st0.clone() } else { inv.insert(slot, st.clone()); st };
-                    let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
-                    p.extend_from_slice(&slot.to_be_bytes());
-                    p.extend_from_slice(&slot_wire(&st));
-                    if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x15, p); }
+                    let max_stack = item_stack_max(item, &comps).clamp(1, i64::from(u8::MAX)) as u8;
+                    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let selected = held_player_menu_slot(*c.held.lock().unwrap_or_else(|e| e.into_inner()));
+                    let before = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut remaining = cnt;
+                    let mut overflow: Vec<Stack> = Vec::new();
+                    {
+                        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        while remaining > 0 {
+                            let piece = remaining.min(u32::from(max_stack)) as u8;
+                            remaining -= u32::from(piece);
+                            let mut st: Stack = (item, piece, comps.clone());
+                            pickup_into_inventory(&mut inv, selected, false, &mut st);
+                            if st.1 > 0 {
+                                overflow.push(st);
+                            }
+                        }
+                    }
+                    let after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    sync_inventory_changes(c, &before, &after);
+                    if !overflow.is_empty() {
+                        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        for st in overflow {
+                            drop_spawn_in_dim(
+                                dim,
+                                DropSpawn {
+                                    x: px,
+                                    y: py + 0.5,
+                                    z: pz,
+                                    item: st.0,
+                                    cnt: st.1,
+                                    comps: st.2,
+                                    age: 0,
+                                    target: Some(c.uuid),
+                                    thrower: None,
+                                },
+                            );
+                        }
+                    }
                     gave += 1;
                 }
                 }
@@ -11190,7 +11215,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             for n in &gave_names { adv_event(n, "inventory_changed", None); }
             record_command_result(gave);
             format!("Gave {} x{} to {} target(s)", item_name,
-                args.iter().rev().find_map(|a| a.parse::<u8>().ok()).unwrap_or(1), gave)
+                args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1), gave)
             }
             }
         }

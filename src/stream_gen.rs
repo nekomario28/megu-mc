@@ -871,6 +871,14 @@ fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
 /// safer than queuing unbounded `PrefetchedTerrain` (~0.4 MiB per chunk).
 const STREAM_GEN_CAP: usize = 512;
 
+fn stream_gen_jobs_for_cores(cores: usize) -> usize {
+    if cores <= 2 {
+        1
+    } else {
+        cores.saturating_sub(2).clamp(1, 4)
+    }
+}
+
 fn stream_gen_jobs() -> usize {
     if let Some(v) = std::env::var("MEGU_STREAM_GEN_JOBS")
         .ok()
@@ -879,12 +887,12 @@ fn stream_gen_jobs() -> usize {
         return v.max(1);
     }
     // The committer serialises the lock half; workers only feed it, so the
-    // useful range is small — a couple keeps a prepared buffer ahead of the
-    // committer on a many-core host without crowding the connection threads.
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(2))
-        .unwrap_or(1)
-        .clamp(2, 4)
+    // useful range is small — clamp to 1 on <= 2-core hosts so Core 2 Duo
+    // CPUs don't thrash, and scale up to 4 on many-core hosts.
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    stream_gen_jobs_for_cores(cores)
 }
 
 fn stream_gen_enabled() -> bool {

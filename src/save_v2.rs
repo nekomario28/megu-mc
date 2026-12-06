@@ -3587,10 +3587,12 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     // MET4 = stacks carry component blobs and entity ages are server ticks.
     // MET2/MET3 stored those ages in milliseconds, which the loader converts.
     let mut drop_owners: Vec<DropOwnerRecord> = Vec::new();
+    let mut drop_dimensions: Vec<DimId> = Vec::new();
     // XPO1: the model fields the orb rows cannot carry, written only when an
     // orb holds more than one unit of its value. The XP section below always
     // runs, so it performs the single initializing assignment.
     let xp_orb_models: Vec<XpOrbModelRecord>;
+    let xp_dimensions: Vec<DimId>;
     // Non-Overworld signs and player dimensions ride in a footer (see `append_dim_footer`), so the
     // legacy sections below stay byte-for-byte identical for an Overworld-only save.
     let dim_signs: Vec<DimSignRecord>;
@@ -3750,13 +3752,14 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
         // observational: the conversion is written into the payload instead of
         // being applied to the live world, where it also lost the new drop because
         // the drop list had already been serialized.
-        let tridents: Vec<(f64, f64, f64, i64, Comps)> = arrows()
+        let tridents: Vec<(f64, f64, f64, i64, Comps, DimId)> = arrows()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|a| a.kind == 1 && a.ret_item > 0)
-            .map(|a| (a.x, a.y, a.z, a.ret_item, a.ret_comps.clone()))
+            .map(|a| (a.x, a.y, a.z, a.ret_item, a.ret_comps.clone(), entity_dim_of(a.eid)))
             .collect();
+        let drop_dim_index = drop_dims().lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut drop_ages: Vec<u32> = Vec::new();
         {
             let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -3773,11 +3776,12 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
                 // negative pickup-delay marker round-trips; only the load-side
                 // clamp used to destroy it.
                 drop_ages.push(d.age as u32); // server ticks, signed
+                drop_dimensions.push(drop_dim_in(&drop_dim_index, d.eid));
                 if d.target.is_some() || d.thrower.is_some() {
                     drop_owners.push((idx as u32, d.target, d.thrower));
                 }
             }
-            for (x, y, z, item, comps) in tridents.iter() {
+            for (x, y, z, item, comps, dim) in tridents.iter() {
                 // eid 0 is remapped on load and age 0 grants a full pickup delay.
                 (*f).extend_from_slice(&0i32.to_be_bytes());
                 (*f).extend_from_slice(&x.to_be_bytes());
@@ -3787,6 +3791,7 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
                 (*f).push(1);
                 write_comps(&mut *f, comps);
                 drop_ages.push(0);
+                drop_dimensions.push(*dim);
             }
         }
         // Furnaces are block entities — contents and smelting state are durable in vanilla. The
@@ -3875,6 +3880,7 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
             // `val` is the point total, which cannot tell 3 units of 17 from
             // one unit of 51.
             xp_orb_models = xp_orb_model_records(xs.as_slice());
+            xp_dimensions = xs.iter().map(|x| entity_dim_of(x.eid)).collect();
         }
         // drop despawn-budget residue: elapsed ms per drop, by order
         for a in drop_ages {
@@ -4185,6 +4191,8 @@ fn save_world_into_impl(f: &mut Vec<u8>, companion_sink: Option<&mut WorldCompan
     append_brewing_footer(f);
     collect_dxt_brewing(&mut dxt);
     append_mob_dimensions_footer(f, &mob_dimensions);
+    append_drop_dimensions_footer(f, &drop_dimensions);
+    append_xp_dimensions_footer(f, &xp_dimensions);
     // Everything a custom dimension owns, named by its canonical key so a
     // datapack added, removed or reordered between restarts cannot move it.
     for spec in &custom_specs {
@@ -4864,41 +4872,90 @@ fn resolve_world_seed(requested: Option<u64>, saved: Option<u64>) -> Result<u64,
     }
 }
 
-// One dimension byte per legacy mob record in the same ordinal order.
+// One dimension byte per legacy entity record in the same ordinal order.
 const MOB_DIM_MAGIC: &[u8; 4] = b"MDM1";
+const DROP_DIM_MAGIC: &[u8; 4] = b"DDM1";
+const XP_DIM_MAGIC: &[u8; 4] = b"XDM1";
 
-fn append_mob_dimensions_footer(out: &mut Vec<u8>, dimensions: &[DimId]) {
+fn append_entity_dimensions_footer(out: &mut Vec<u8>, dimensions: &[DimId], magic: &[u8; 4]) {
     if dimensions.iter().all(|dim| *dim == DimId::Overworld) {
         return;
     }
     out.extend(dimensions.iter().map(|dim| legacy_dim_byte(*dim)));
     out.extend_from_slice(&(dimensions.len() as u64).to_be_bytes());
-    out.extend_from_slice(MOB_DIM_MAGIC);
+    out.extend_from_slice(magic);
 }
 
-fn read_mob_dimensions_footer(payload: &[u8]) -> Result<(&[u8], Vec<DimId>), &'static str> {
-    if !payload.ends_with(MOB_DIM_MAGIC) {
+fn read_entity_dimensions_footer<'a>(
+    payload: &'a [u8],
+    magic: &[u8; 4],
+    max_count: usize,
+    truncated_err: &'static str,
+    size_err: &'static str,
+    dim_err: &'static str,
+) -> Result<(&'a [u8], Vec<DimId>), &'static str> {
+    if !payload.ends_with(magic) {
         return Ok((payload, Vec::new()));
     }
-    let end = payload
-        .len()
-        .checked_sub(12)
-        .ok_or("truncated mob dimension footer")?;
+    let end = payload.len().checked_sub(12).ok_or(truncated_err)?;
     let size = usize::try_from(u64::from_be_bytes(
         payload[end..end + 8].try_into().unwrap_or_default(),
     ))
-    .map_err(|_| "invalid mob dimension footer size")?;
-    if !(1..=MOB_CAP).contains(&size) {
-        return Err("invalid mob dimension footer size");
+    .map_err(|_| size_err)?;
+    if !(1..=max_count).contains(&size) {
+        return Err(size_err);
     }
-    let start = end
-        .checked_sub(size)
-        .ok_or("invalid mob dimension footer size")?;
+    let start = end.checked_sub(size).ok_or(size_err)?;
     let dimensions = payload[start..end]
         .iter()
-        .map(|byte| DimId::from_index(usize::from(*byte)).ok_or("invalid mob dimension"))
+        .map(|byte| DimId::from_index(usize::from(*byte)).ok_or(dim_err))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((&payload[..start], dimensions))
+}
+
+fn append_mob_dimensions_footer(out: &mut Vec<u8>, dimensions: &[DimId]) {
+    append_entity_dimensions_footer(out, dimensions, MOB_DIM_MAGIC);
+}
+
+fn read_mob_dimensions_footer(payload: &[u8]) -> Result<(&[u8], Vec<DimId>), &'static str> {
+    read_entity_dimensions_footer(
+        payload,
+        MOB_DIM_MAGIC,
+        MOB_CAP,
+        "truncated mob dimension footer",
+        "invalid mob dimension footer size",
+        "invalid mob dimension",
+    )
+}
+
+fn append_drop_dimensions_footer(out: &mut Vec<u8>, dimensions: &[DimId]) {
+    append_entity_dimensions_footer(out, dimensions, DROP_DIM_MAGIC);
+}
+
+fn read_drop_dimensions_footer(payload: &[u8]) -> Result<(&[u8], Vec<DimId>), &'static str> {
+    read_entity_dimensions_footer(
+        payload,
+        DROP_DIM_MAGIC,
+        SERIALIZED_DROP_CEILING,
+        "truncated drop dimension footer",
+        "invalid drop dimension footer size",
+        "invalid drop dimension",
+    )
+}
+
+fn append_xp_dimensions_footer(out: &mut Vec<u8>, dimensions: &[DimId]) {
+    append_entity_dimensions_footer(out, dimensions, XP_DIM_MAGIC);
+}
+
+fn read_xp_dimensions_footer(payload: &[u8]) -> Result<(&[u8], Vec<DimId>), &'static str> {
+    read_entity_dimensions_footer(
+        payload,
+        XP_DIM_MAGIC,
+        SERIALIZED_XP_ORB_CEILING,
+        "truncated xp dimension footer",
+        "invalid xp dimension footer size",
+        "invalid xp dimension",
+    )
 }
 
 // Non-Overworld signs and player dimensions. The body is `[sign count][signs][player count][players]`,
@@ -6419,7 +6476,9 @@ fn decode_legacy_meta(
     mob_dimension_count: usize,
     state: Option<&SaveState>,
     drop_owners: &[DropOwnerIndex],
+    drop_dimensions: &[DimId],
     xp_orb_models: &[XpOrbModelRecord],
+    xp_dimensions: &[DimId],
 ) -> Result<LegacyMetaSections, &'static str> {
     let b = payload;
     let rv = rv_varint;
@@ -6648,6 +6707,21 @@ fn decode_legacy_meta(
                     d.thrower = thrower;
                 }
             }
+            let restored_drop_dims: Vec<(i32, DimId)> = ds
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, d)| {
+                    drop_dimensions
+                        .get(idx)
+                        .copied()
+                        .filter(|&dim| dim != DimId::Overworld)
+                        .map(|dim| (d.eid, dim))
+                })
+                .collect();
+            drop(ds);
+            for (eid, dim) in restored_drop_dims {
+                note_drop_dim(eid, dim);
+            }
         }
         if p < payload.len() {
             let fn_ = rv(payload, &mut p);
@@ -6765,11 +6839,26 @@ fn decode_legacy_meta(
             // `readAdditionalSaveData`; a save written before XPO1 leaves every
             // orb one unit of its value, which is the same total.
             xp_orb_model_restore(xp_orb_models, xs.as_slice());
+            let restored_xp_dims: Vec<(i32, DimId)> = xs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, x)| {
+                    xp_dimensions
+                        .get(idx)
+                        .copied()
+                        .filter(|&dim| dim != DimId::Overworld)
+                        .map(|dim| (x.eid, dim))
+                })
+                .collect();
             if mx > 0 {
                 NEXT_EID.fetch_max(mx + 1, Ordering::SeqCst);
             }
             if !xs.is_empty() {
                 eprintln!("[spine] loaded {} xp orbs", xs.len());
+            }
+            drop(xs);
+            for (eid, dim) in restored_xp_dims {
+                set_entity_dim(eid, dim);
             }
         }
         if p < payload.len() {
@@ -7386,6 +7475,8 @@ struct WorldOwnedEntityState {
     // Side tables keyed by entity id (or player name for player tags and
     // attributes). The loader writes into these instead of replacing them, so
     // stale rows from a previous world would otherwise outlive the load.
+    drop_dims: HashMap<i32, DimId>,
+    entity_dims: HashMap<i32, DimId>,
     sheared: HashSet<i32>,
     tags: HashMap<String, HashSet<String>>,
     attributes: HashMap<String, HashMap<String, f64>>,
@@ -7412,6 +7503,9 @@ impl WorldOwnedEntityState {
         let pearls = std::mem::take(&mut *pearls().lock().unwrap_or_else(|e| e.into_inner()));
         let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
         let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
+        let entity_dims =
+            std::mem::take(&mut *entity_dims().write().unwrap_or_else(|e| e.into_inner()));
         let sheared = std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner()));
         let tags = std::mem::take(&mut *tags().lock().unwrap_or_else(|e| e.into_inner()));
         let attributes = std::mem::take(&mut *attrs().lock().unwrap_or_else(|e| e.into_inner()));
@@ -7438,6 +7532,8 @@ impl WorldOwnedEntityState {
             pearls,
             primed,
             mobs,
+            drop_dims,
+            entity_dims,
             sheared,
             tags,
             attributes,
@@ -7461,6 +7557,8 @@ impl WorldOwnedEntityState {
         *pearls().lock().unwrap_or_else(|e| e.into_inner()) = self.pearls;
         *primed().lock().unwrap_or_else(|e| e.into_inner()) = self.primed;
         *mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.mobs;
+        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = self.drop_dims;
+        *entity_dims().write().unwrap_or_else(|e| e.into_inner()) = self.entity_dims;
         *sheared().lock().unwrap_or_else(|e| e.into_inner()) = self.sheared;
         *tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
         *attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
@@ -7613,6 +7711,8 @@ fn decode_world_payload_into(payload: &[u8]) -> Result<(), &'static str> {
     let (payload, wbe_entries) = read_wbe_footer(payload)?;
     let (payload, sign_meta_records) = read_sign_meta_footer(payload)?;
     let (payload, dxt) = read_dxt_footer(payload)?;
+    let (payload, xp_dimensions) = read_xp_dimensions_footer(payload)?;
+    let (payload, drop_dimensions) = read_drop_dimensions_footer(payload)?;
     let (payload, mut mob_dimensions) = read_mob_dimensions_footer(payload)?;
     let (payload, mut brewing) = read_brewing_footer(payload)?;
     // A payload with no DIM2 footer is the legacy (or DIM1-only) form and parses exactly as before.
@@ -7671,7 +7771,9 @@ fn decode_world_payload_into(payload: &[u8]) -> Result<(), &'static str> {
         mob_dimensions.len(),
         state.as_ref(),
         &drop_owners,
+        &drop_dimensions,
         &xp_orb_models,
+        &xp_dimensions,
     )?;
     let mut p = meta.offset;
     let restored_mobs = meta.mobs;

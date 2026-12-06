@@ -12663,6 +12663,16 @@ fn switch_client_dimension(
     target: (f64, f64, f64, f32, f32),
     view: i32,
 ) {
+    switch_client_dimension_with_data_kept(me, new_dim, target, view, 0x03);
+}
+
+fn switch_client_dimension_with_data_kept(
+    me: &Arc<Client>,
+    new_dim: DimId,
+    target: (f64, f64, f64, f32, f32),
+    view: i32,
+    data_kept: u8,
+) {
     let old_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     close_live_menu(me, true, true);
     let had_furnace = me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
@@ -12704,8 +12714,16 @@ fn switch_client_dimension(
     connection_limits::set_chunk_feedback_window(&mut ack, window_batch(view));
     let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
     let mut rp = spawn_info_dim(new_dim, gm);
-    rp.push(0x03); // data_kept: keep inventory and attributes across the move
+    rp.push(data_kept);
     let abilities = sync_player_flying(me.eid, gm, None);
+    let active_effs: Vec<(i32, i32, i32)> = me
+        .effs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|e| e.left > 0)
+        .map(|e| (e.id, e.amp, e.left))
+        .collect();
     {
         let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = send_packet(&mut sock, 0x47, rp);
@@ -12719,7 +12737,38 @@ fn switch_client_dimension(
         if teleport.preparing(teleport_id) {
             send_prepared_teleport(&mut sock, &mut teleport, target, teleport_id);
         }
+        // Re-sync active status effects, world time, and destination weather
+        // after 0x47 Respawn clears client dimension-scoped state.
+        for &(eid2, amp, left) in &active_effs {
+            let pk = entity_effect_pkt(me.eid, eid2, amp, left);
+            let _ = send_packet(&mut sock, 0x76, pk);
+        }
+        let world_age = TICK_IDX.load(Ordering::Relaxed) as i64;
+        let raw_time = (WORLD_TIME.load(Ordering::Relaxed) % 24_000) as i64;
+        let day_time = if gamerule_live_value("doDaylightCycle") != 0 {
+            raw_time
+        } else {
+            -raw_time.max(1)
+        };
+        let mut tm = Vec::with_capacity(16);
+        tm.extend_from_slice(&world_age.to_be_bytes());
+        tm.extend_from_slice(&day_time.to_be_bytes());
+        let _ = send_packet(&mut sock, 0x64, tm);
+        if new_dim == DimId::Overworld && RAINING.load(Ordering::Relaxed) > 0 {
+            let mut rain_pkt = vec![1u8]; // BEGIN_RAINING
+            rain_pkt.extend_from_slice(&0f32.to_be_bytes());
+            let _ = send_packet(&mut sock, 0x22, rain_pkt);
+            let mut rl = vec![7u8]; // RAIN_LEVEL_CHANGE
+            rl.extend_from_slice(&1f32.to_be_bytes());
+            let _ = send_packet(&mut sock, 0x22, rl);
+            if THUNDERING.load(Ordering::Relaxed) > 0 {
+                let mut tp = vec![8u8]; // THUNDER_LEVEL_CHANGE
+                tp.extend_from_slice(&1f32.to_be_bytes());
+                let _ = send_packet(&mut sock, 0x22, tp);
+            }
+        }
     }
+    let _ = send_player_xp(me, |_| Ok(()));
     // The new level's border, before any destination chunk reaches the client.
     send_initialize_border(me);
     // The new level's chunks stream through the same per-tick sender every
@@ -14307,21 +14356,40 @@ fn find_safe_portal_site(
     let max_y = portal_floor_ceiling(dim);
     let obsidian = name_to_state("obsidian").unwrap_or(2354);
     let y0 = by.clamp(min_y, max_y);
+    let is_solid_floor = |st: u32| {
+        crate::block_registry::breg().map_or(st != 0, |reg| reg.is_solid(st) && !reg.is_liquid(st))
+    };
+    let is_replaceable_interior = |st: u32| {
+        crate::block_registry::breg()
+            .map_or(st == 0, |reg| reg.is_replaceable(st) && !reg.is_liquid(st))
+    };
     for ring in 0i32..=radius {
         for dz in -ring..=ring {
             for dx in -ring..=ring {
-                if dx.abs().max(dz.abs()) != ring { continue; }
+                if dx.abs().max(dz.abs()) != ring {
+                    continue;
+                }
                 let (x, z) = (bx + dx, bz + dz);
                 for dy in 0..=16 {
                     for y in [y0 - dy, y0 + dy] {
-                        if y < min_y || y > max_y { continue; }
-                        let floor_ok = (-1..=2).all(|ox| block_at_dim(dim, x + ox, y - 1, z) != 0);
-                        let clear = (0..=1).all(|ox| (0..=2).all(|oy| block_at_dim(dim, x + ox, y + oy, z) == 0));
-                        let frame_clear = [-1, 2].into_iter().all(|ox| (0..=2).all(|oy| {
-                            let state = block_at_dim(dim, x + ox, y + oy, z);
-                            state == 0 || state == obsidian
-                        }));
-                        if floor_ok && clear && frame_clear { return Some((x, y, z)); }
+                        if y < min_y || y > max_y {
+                            continue;
+                        }
+                        let floor_ok =
+                            (-1..=2).all(|ox| is_solid_floor(block_at_dim(dim, x + ox, y - 1, z)));
+                        let clear = (0..=1).all(|ox| {
+                            (0..=2)
+                                .all(|oy| is_replaceable_interior(block_at_dim(dim, x + ox, y + oy, z)))
+                        });
+                        let frame_clear = [-1, 2].into_iter().all(|ox| {
+                            (0..=2).all(|oy| {
+                                let state = block_at_dim(dim, x + ox, y + oy, z);
+                                is_replaceable_interior(state) || state == obsidian
+                            })
+                        });
+                        if floor_ok && clear && frame_clear {
+                            return Some((x, y, z));
+                        }
                     }
                 }
             }
@@ -14330,8 +14398,9 @@ fn find_safe_portal_site(
     None
 }
 
-/// Create a frame at a nearby safe site, preserving all non-air blocks in its
-/// surroundings. If none exists, use the clamped target as the last resort.
+/// Create a frame at a nearby safe site, or unconditionally carve a 4x5x3
+/// pocket with obsidian landing pads at the clamped target so players never
+/// suffocate in solid terrain or step out into open air or lava.
 fn materialize_nether_landing(
     dim: DimId,
     bx: i32,
@@ -14339,29 +14408,47 @@ fn materialize_nether_landing(
     bz: i32,
     policy: PortalSearchPolicy,
 ) -> (i32, i32, i32) {
-    let (bx, by, bz) = find_safe_portal_site(dim, bx, by, bz, policy).unwrap_or((bx, by, bz));
+    let min_y = crate::worldgen::min_y_dim(dim) + 1;
+    let max_y = portal_floor_ceiling(dim);
+    let (bx, by, bz) = find_safe_portal_site(dim, bx, by, bz, policy)
+        .unwrap_or((bx, by.clamp(min_y, max_y), bz));
+    let air = name_to_state("air").unwrap_or(0);
     let obsidian = name_to_state("obsidian").unwrap_or(2354);
-    for dx in -1..=2 {
-        for dy in [-1, 3] {
-            if block_at_dim(dim, bx + dx, by + dy, bz) == 0 {
-                set_block_dim(dim, bx + dx, by + dy, bz, obsidian);
-                note_block_update_dim(dim, bx + dx, by + dy, bz, obsidian);
+    let portal = nether_portal_state_for(true);
+    let is_solid_floor = |st: u32| {
+        crate::block_registry::breg().map_or(st != 0, |reg| reg.is_solid(st) && !reg.is_liquid(st))
+    };
+    // Carve the front and back of the 4x5x3 pocket and lay obsidian floor pads
+    // over open air or fluids at dz = +/-1.
+    for dz in [-1, 1] {
+        for dx in -1..=2 {
+            if !is_solid_floor(block_at_dim(dim, bx + dx, by - 1, bz + dz)) {
+                set_block_dim(dim, bx + dx, by - 1, bz + dz, obsidian);
+                note_block_update_dim(dim, bx + dx, by - 1, bz + dz, obsidian);
+            }
+            for dy in 0..=3 {
+                if block_at_dim(dim, bx + dx, by + dy, bz + dz) != air {
+                    set_block_dim(dim, bx + dx, by + dy, bz + dz, air);
+                    note_block_update_dim(dim, bx + dx, by + dy, bz + dz, air);
+                }
             }
         }
     }
-    let portal = nether_portal_state_for(true);
+    // Unconditionally materialize the 4x5 obsidian frame and 2x3 portal interior.
+    for dx in -1..=2 {
+        for dy in [-1, 3] {
+            set_block_dim(dim, bx + dx, by + dy, bz, obsidian);
+            note_block_update_dim(dim, bx + dx, by + dy, bz, obsidian);
+        }
+    }
     for dy in 0..3 {
         for dx in [-1, 2] {
-            if block_at_dim(dim, bx + dx, by + dy, bz) == 0 {
-                set_block_dim(dim, bx + dx, by + dy, bz, obsidian);
-                note_block_update_dim(dim, bx + dx, by + dy, bz, obsidian);
-            }
+            set_block_dim(dim, bx + dx, by + dy, bz, obsidian);
+            note_block_update_dim(dim, bx + dx, by + dy, bz, obsidian);
         }
         for dx in 0..=1 {
-            if block_at_dim(dim, bx + dx, by + dy, bz) == 0 {
-                set_block_dim(dim, bx + dx, by + dy, bz, portal);
-                note_block_update_dim(dim, bx + dx, by + dy, bz, portal);
-            }
+            set_block_dim(dim, bx + dx, by + dy, bz, portal);
+            note_block_update_dim(dim, bx + dx, by + dy, bz, portal);
         }
     }
     (bx, by, bz)
@@ -19101,9 +19188,9 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     let name = reg.name_of(state);
     if let Some(age) = reg.get_prop(state, "age").and_then(|value| value.parse::<u8>().ok()) {
         let max_age = match name.strip_prefix("minecraft:").unwrap_or(name) {
-            "beetroots" | "nether_wart" => 3,
+            "beetroots" | "sweet_berry_bush" => 3,
             "cocoa" | "torchflower_crop" | "pitcher_crop" => 2,
-            "wheat" | "carrots" | "potatoes" | "sweet_berry_bush" => 7,
+            "wheat" | "carrots" | "potatoes" => 7,
             _ => return false,
         };
         if age >= max_age {
@@ -19122,16 +19209,21 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         note_block_update_dim(dim, x, y, z, new_state);
         return true;
     }
-    if name.ends_with("_sapling") {
+    if name.ends_with("_sapling") && sapling_tree_blocks(name).is_some() {
         let stage = reg.get_prop(state, "stage").and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
-        if stage != 0 {
+        if stage == 0 {
+            let new_state = reg.with_prop(state, "stage", "1");
+            if !set_block_if_dim(dim, x, y, z, new_state, Some(state)) {
+                return false;
+            }
+            note_block_update_dim(dim, x, y, z, new_state);
+            return true;
+        }
+        let headroom = (2..=5).all(|dy| reg.is_air(block_at_dim(dim, x, y + dy, z)));
+        if !headroom {
             return false;
         }
-        let new_state = reg.with_prop(state, "stage", "1");
-        if !set_block_if_dim(dim, x, y, z, new_state, Some(state)) {
-            return false;
-        }
-        note_block_update_dim(dim, x, y, z, new_state);
+        grow_sapling_tree(reg, dim, x, y, z, name);
         return true;
     }
     false
@@ -21072,9 +21164,28 @@ fn play_c2s_world_interaction(
                 *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 let eat0 = me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(_t0) = eat0 {
-                    // Vanilla releases after the 32-tick use duration;
-                    // an earlier release cancels consumption cleanly.
-                    if take_item_use_ticks(&me).is_some_and(|ticks| ticks >= server_ticks(32)) {
+                    // Vanilla `FoodProperties.eatDurationTicks`: `(int)(eatSeconds * 20.0f)`
+                    // (e.g. dried_kelp = 16, honey_bottle = 40), defaulting to 32 ticks
+                    // for drinks/milk; an earlier release cancels consumption cleanly.
+                    let eat_hand = use_item_hand_store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&me.eid)
+                        .copied()
+                        .unwrap_or(0);
+                    let eat_slot = held_player_menu_slot(if eat_hand == 1 {
+                        OFFHAND_USE_INDEX
+                    } else {
+                        held_slot
+                    });
+                    let req_gt = {
+                        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        inv.get(&eat_slot)
+                            .and_then(stack_food)
+                            .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
+                            .unwrap_or(32)
+                    };
+                    if take_item_use_ticks(&me).is_some_and(|ticks| ticks >= server_ticks(req_gt)) {
                         air_use_item(&me, held_slot, seq, None, true);
                         return PlayPacketControl::Skip;
                     }
@@ -21539,10 +21650,16 @@ fn play_c2s_world_interaction(
                 let (req, instant) = if in_range {
                     let (haste, fatigue) = {
                         let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
-                        (
-                            effects.iter().find(|effect| effect.id == 2).map(|effect| effect.amp),
-                            effects.iter().find(|effect| effect.id == 3).map(|effect| effect.amp),
-                        )
+                        let haste = effects
+                            .iter()
+                            .filter(|effect| effect.id == 2 || effect.id == 28)
+                            .map(|effect| effect.amp)
+                            .max();
+                        let fatigue = effects
+                            .iter()
+                            .find(|effect| effect.id == 3)
+                            .map(|effect| effect.amp);
+                        (haste, fatigue)
                     };
                     let underwater = block_registry::breg().is_some_and(|registry| {
                         let (bx, by, bz) = (
@@ -21644,13 +21761,16 @@ fn play_c2s_world_interaction(
                         } else {
                             let started = me.dig.lock().unwrap_or_else(|e| e.into_inner()).and_then(|d| {
                                 if d.pos == (dim, x, y, z) && d.state == old {
-                                    Some(d.start_tick)
+                                    Some((d.start_tick, d.seconds))
                                 } else {
                                     None
                                 }
                             });
                             if started
-                                .map(|tick| TICK_IDX.load(Ordering::Relaxed).saturating_sub(tick) >= dig_min_ticks(t))
+                                .map(|(tick, start_seconds)| {
+                                    TICK_IDX.load(Ordering::Relaxed).saturating_sub(tick)
+                                        >= dig_min_ticks(start_seconds.min(t))
+                                })
                                 .unwrap_or(false)
                             {
                                 break_now = true;
@@ -22549,37 +22669,37 @@ fn play_c2s_world_interaction(
                 if try_tool_block_use(&me, dim, (x, y, z), held_slot, seq, &place) {
                     return PlayPacketControl::Skip;
                 }
-                // wheat seeds on farmland -> wheat age0 + consume seed
-                if item == 853
-                    && block_at_dim(dim, x, y, z) == name_to_state("farmland").unwrap_or(u32::MAX)
+                // Farmland crop seeds (`#minecraft:crops`) on any farmland
+                // moisture state -> place age-0 crop + register + consume seed.
+                if let Some((reg, item_name)) =
+                    crate::block_registry::breg().zip(item_to_name(item))
                 {
-                    if !place((tx, ty, tz), 4278) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                        return PlayPacketControl::Skip;
-                    }
-                    crops().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, tx, ty, tz), 0);
-                    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((it, c, _cc)) = inv.get(&held_player_menu_slot(held_slot)).cloned() {
-                            if c <= 1 {
-                                inv.remove(&held_player_menu_slot(held_slot));
-                            } else {
-                                inv.insert(held_player_menu_slot(held_slot), (it, c - 1, _cc));
+                    if reg.name_of(clicked) == "minecraft:farmland" {
+                        if let Some(crop_state) = placement_block_name(item_name, 1)
+                            .and_then(|crop_name| name_to_state(&crop_name))
+                            .filter(|&st| reg.in_tag(st, "minecraft:crops"))
+                        {
+                            if !place((tx, ty, tz), crop_state) {
+                                let _ = send_packet(
+                                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                    0x05,
+                                    ack(seq),
+                                );
+                                return PlayPacketControl::Skip;
                             }
+                            crops()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert((dim, tx, ty, tz), 0);
+                            consume_one_held_item(&me, held_slot);
+                            let _ = send_packet(
+                                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                0x05,
+                                ack(seq),
+                            );
+                            return PlayPacketControl::Skip;
                         }
-                        let (it, c, _cc) =
-                            inv.get(&held_player_menu_slot(held_slot))
-                                .cloned()
-                                .unwrap_or((0, 0, Vec::new()));
-                        drop(inv);
-                        let mut p = vec![0u8];
-                        write_varint(&mut p, i64::from(inv_state_next(&me)));
-                        p.extend_from_slice(&held_player_menu_slot(held_slot).to_be_bytes());
-                        p.extend_from_slice(&slot_wire(&(it, c, _cc)));
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
                     }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
                 }
             }
             if let Some(held_stack) = held.as_ref() {
@@ -22646,7 +22766,7 @@ fn play_c2s_world_interaction(
                 // Inside a complete obsidian frame the fire ignites the
                 // portal (soul fire does not). Block interactions above keep
                 // priority; the TNT special case is already handled.
-                if item == 798 || item == 1089 {
+                if let Some(igniter @ ("flint_and_steel" | "fire_charge")) = item_to_name(item) {
                     let soul = crate::block_registry::breg().is_some_and(|reg| {
                         matches!(
                             reg.name_of(clicked),
@@ -22664,7 +22784,9 @@ fn play_c2s_world_interaction(
                                 try_ignite_nether_portal(reg, dim, tx, ty, tz);
                             }
                         }
-                        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                        if igniter == "fire_charge" {
+                            consume_one_held_item(&me, held_slot);
+                        } else if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
                             damage_inv_slot(&me, held_player_menu_slot(held_slot));
                             inventory_slot_resync(&me, held_player_menu_slot(held_slot));
                         }

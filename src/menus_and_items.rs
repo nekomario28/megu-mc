@@ -20748,24 +20748,46 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if catch.is_empty() {
                         return;
                     }
+                    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let selected = held_player_menu_slot(held_slot);
+                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
                     for (fish, fcnt, fcomps) in catch {
-                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        let slot = (9..=44).find(|sl| !inv.contains_key(sl)).unwrap_or(9);
-                        inv.insert(slot, (fish, fcnt, fcomps.clone()));
-                        let mut p = vec![4u8];
-                        write_varint(&mut p, 0);
-                        p.extend_from_slice(&slot.to_be_bytes());
-                        p.extend_from_slice(&slot_wire(&(fish, fcnt, fcomps)));
-                        let _ =
-                            send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
+                        let mut stack: Stack = (fish, fcnt, fcomps);
+                        let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        {
+                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            pickup_into_inventory(&mut inv, selected, creative, &mut stack);
+                        }
+                        let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        sync_inventory_changes(me, &before, &after);
+                        if stack.1 > 0 {
+                            let (px, py, pz, ..) =
+                                *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            drop_spawn_in_dim(
+                                dim,
+                                DropSpawn {
+                                    x: px,
+                                    y: py + 0.5,
+                                    z: pz,
+                                    item: stack.0,
+                                    cnt: stack.1,
+                                    comps: stack.2,
+                                    age: 0,
+                                    target: None,
+                                    thrower: None,
+                                },
+                            );
+                        }
                     }
                     let xp = (world_rng::next_u64() % 6 + 1) as i32;
                     let _ = send_player_xp(me, |xp_state| {
                         let _ = add_player_xp_points(xp_state, xp);
                         Ok(())
                     });
-                    damage_held(me);
-                    inventory_slot_resync(me, use_slot);
+                    if !creative {
+                        damage_inv_slot(me, use_slot);
+                        inventory_slot_resync(me, use_slot);
+                    }
                 }
             } else {
                 let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -21104,6 +21126,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             );
             drop(st);
             drop(f);
+            let mut extra_convert = None;
             {
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                 let (nc, cc2) = inv
@@ -21121,7 +21144,13 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                 } else {
                     inv.insert(slot, (it, nc, cc2));
+                    if fc.converts_to.0 > 0 && fc.converts_to.1 > 0 {
+                        extra_convert = Some(fc.converts_to.clone());
+                    }
                 }
+            }
+            if let Some(conv) = extra_convert {
+                give_stack_or_drop(me, conv);
             }
             let st_now = me
                 .inv

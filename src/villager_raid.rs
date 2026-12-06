@@ -7663,7 +7663,9 @@ fn process_sculk_shrieker_warning(
     // Warning level four is persistent (subject only to the normal ten-minute
     // decay): vanilla does not reset it after a successful summon. The nearby
     // warden check below is therefore what suppresses duplicate spawns.
-    let spawn_warden = eval_warden_summon(true, level) && !warden_nearby && spawn_pos.is_some();
+    let spawn_warden = eval_warden_summon(gamerule_live_value("doWardenSpawning") != 0, level)
+        && !warden_nearby
+        && spawn_pos.is_some();
     ShriekerTriggerResult {
         warning_accepted: true,
         warning_level: level,

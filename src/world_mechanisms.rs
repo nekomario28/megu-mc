@@ -14303,6 +14303,7 @@ pub(crate) struct CauldronOutcome {
 /// assumes the decorated case (one banner pattern layer, a dyed stack) to keep
 /// the historical behaviour of callers that only hold an item id. Callers that
 /// hold the real stack should use [`cauldron_use_stack`].
+#[cfg(test)]
 pub(crate) fn cauldron_use(state: CauldronState, item_name: &str) -> Option<CauldronOutcome> {
     cauldron_use_stack(state, item_name, 1, true)
 }

@@ -19,7 +19,7 @@
 //!   capacity with pre-handshake sockets and a refusal costs no thread at all.
 //! - **Service is a fixed, reused pool.** Only a socket the reactor has seen
 //!   carry data reaches the `MEGU_NET_WORKERS` workers
-//!   (`clamp(available_parallelism, 4, 32)`), each running the caller's
+//!   (`clamp(available_parallelism, 1, 32)`), each running the caller's
 //!   blocking `handle(TcpStream)` under `catch_unwind`. A Protocol 767 session
 //!   is blocking by construction — login, configuration and play all read on
 //!   the session thread — so a *live* session holds one worker for its lifetime.
@@ -40,7 +40,7 @@
 //! | env | default | meaning |
 //! |---|---|---|
 //! | `MEGU_MAX_CONNECTIONS` | 256 | admitted connections (pre-handshake, queued and live), `1..=4096` |
-//! | `MEGU_NET_WORKERS` | `clamp(available_parallelism, 4, 32)` | worker threads, and so simultaneously served sessions |
+//! | `MEGU_NET_WORKERS` | `clamp(available_parallelism, 1, 32)` | worker threads, and so simultaneously served sessions |
 //! | `MEGU_NET_HANDSHAKE_TIMEOUT_SECS` | the login timeout | wall-clock budget before a silent socket is evicted |
 //! | `MEGU_NET_DISPATCH_TIMEOUT_SECS` | the handshake timeout | longest a ready socket may wait for a free worker |
 
@@ -59,10 +59,9 @@ const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Absolute ceiling for `MEGU_MAX_CONNECTIONS`; past this one reactor wakeup
 /// would have to poll more descriptors than a listener can usefully hold.
 const MAX_CONNECTIONS_CEILING: usize = 4096;
-/// Worker threads are only useful while they fit in the host's cores; the
-/// lower bound keeps a small host able to serve a status ping and a player at
-/// the same time.
-const MIN_WORKERS: usize = 4;
+/// Worker threads are only useful while they fit in the host's cores; a floor
+/// of 1 prevents 1-2 core hosts from spawning excess idle worker threads.
+const MIN_WORKERS: usize = 1;
 const MAX_WORKERS: usize = 32;
 /// The reactor's longest sleep. It bounds shutdown latency and the eviction
 /// resolution of the handshake deadlines.
