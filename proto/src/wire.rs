@@ -429,6 +429,15 @@ impl<'a> WireReader<'a> {
         Ok(value)
     }
 
+    /// Safe preallocation capacity for `count` items where each item consumes at
+    /// least `min_item_bytes` bytes on the wire. Caps `Vec::with_capacity` to
+    /// what the remaining buffer can actually hold so a truncated packet
+    /// declaring a huge count cannot force a large allocation before failing.
+    #[inline]
+    pub fn bounded_capacity(&self, count: usize, min_item_bytes: usize) -> usize {
+        count.min(self.remaining() / min_item_bytes.max(1))
+    }
+
     /// `VarInt(len)` + `len` raw bytes, bounded.
     pub fn read_bytes(&mut self, max: usize) -> Result<&'a [u8], ProtoError> {
         let len = self.read_count(max)?;
@@ -817,6 +826,18 @@ mod tests {
         let mut r = WireReader::new(w.as_slice());
         assert_eq!(r.read_varint().unwrap(), v);
         r.finish().unwrap();
+    }
+
+    #[test]
+    fn bounded_capacity_caps_preallocation_to_remaining_bytes() {
+        let empty = WireReader::new(&[]);
+        assert_eq!(empty.bounded_capacity(65_536, 8), 0);
+        assert_eq!(empty.bounded_capacity(100, 0), 0);
+
+        let small = WireReader::new(&[0u8; 20]);
+        assert_eq!(small.bounded_capacity(1000, 8), 2);
+        assert_eq!(small.bounded_capacity(1, 8), 1);
+        assert_eq!(small.bounded_capacity(1000, 1), 20);
     }
 
     #[test]

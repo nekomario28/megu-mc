@@ -229,7 +229,12 @@ fn decode_sw6d_v2(bytes: &[u8]) -> Result<SubworldSyncFrame, String> {
     let count = usize::from(u16::from_be_bytes(
         bytes[6..8].try_into().map_err(|_| "truncated SW6D count")?,
     ));
-    if count > MAX_SW6D_RECORDS {
+    const SW6D_V2_MIN_RECORD_LEN: usize = 8 + 4 + 8 + 24 + 16 + 12 + 12 + 12 + 1 + 4;
+    if count > MAX_SW6D_RECORDS
+        || count
+            .checked_mul(SW6D_V2_MIN_RECORD_LEN)
+            .is_none_or(|len| len > bytes.len() - SW6D_HEADER_LEN)
+    {
         return Err("SW6D record count exceeds limit".into());
     }
     let mut cursor = SW6D_HEADER_LEN;
@@ -489,5 +494,20 @@ pub fn legacy_dimension_id(name: &str) -> u32 {
             }
             0x8000_0000 | (hash & 0x7fff_ffff)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_sw6d_v2_rejects_impossible_record_count_before_allocating() {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&SW6D_MAGIC);
+        frame.push(SW6D_VERSION);
+        frame.push(0); // Delta
+        frame.extend_from_slice(&(MAX_SW6D_RECORDS as u16).to_be_bytes());
+        assert!(decode_sw6d_frame(&frame).is_err());
     }
 }

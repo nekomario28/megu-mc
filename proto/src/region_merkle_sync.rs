@@ -804,7 +804,7 @@ fn read_subtree(reader: &mut WireReader<'_>) -> Result<SubtreeFields, RegionMerk
             max: MAX_RMK1_SUBTREE_NODES,
         });
     }
-    let mut nodes = Vec::with_capacity(count);
+    let mut nodes = Vec::with_capacity(reader.bounded_capacity(count, 34));
     for _ in 0..count {
         let index = reader.read_u16()?;
         let hash_bytes = reader.take(32)?;
@@ -861,7 +861,7 @@ pub fn decode_region_merkle_packet(bytes: &[u8]) -> Result<RegionMerklePacket, R
                     max: MAX_RMK1_REGION_ROOTS,
                 });
             }
-            let mut regions = Vec::with_capacity(count);
+            let mut regions = Vec::with_capacity(reader.bounded_capacity(count, 40));
             for _ in 0..count {
                 let rx = reader.read_i32()?;
                 let rz = reader.read_i32()?;

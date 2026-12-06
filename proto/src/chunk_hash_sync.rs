@@ -373,6 +373,9 @@ struct Cursor<'a> {
     pos: usize,
 }
 impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], Ckh1Error> {
         let end = self.pos.checked_add(n).ok_or(Ckh1Error::Truncated)?;
         if end > self.bytes.len() {
@@ -420,6 +423,9 @@ impl<'a> Cursor<'a> {
         if count > MAX_CHUNKS_PER_HASH_FRAME {
             return Err(Ckh1Error::InvalidValue("chunk count"));
         }
+        if count > self.remaining() / 8 {
+            return Err(Ckh1Error::Truncated);
+        }
         let mut chunks = Vec::with_capacity(count);
         for _ in 0..count {
             chunks.push((self.i32()?, self.i32()?));
@@ -455,6 +461,9 @@ pub fn decode_ckh1(bytes: &[u8]) -> Result<ChunkHashSyncPacket, Ckh1Error> {
             if count > MAX_CHUNKS_PER_HASH_FRAME {
                 return Err(Ckh1Error::InvalidValue("chunk count"));
             }
+            if count > c.remaining() / 40 {
+                return Err(Ckh1Error::Truncated);
+            }
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 entries.push(ChunkHashEntry {
@@ -485,6 +494,9 @@ pub fn decode_ckh1(bytes: &[u8]) -> Result<ChunkHashSyncPacket, Ckh1Error> {
                 .map_err(|_| Ckh1Error::InvalidValue("delta edit count"))?;
             if count > MAX_DELTA_EDITS_PER_CHUNK {
                 return Err(Ckh1Error::InvalidValue("delta edit count"));
+            }
+            if count > c.remaining() / 8 {
+                return Err(Ckh1Error::Truncated);
             }
             let mut edits = Vec::with_capacity(count);
             for _ in 0..count {
@@ -700,4 +712,26 @@ pub fn apply_verified_chunk_delta(
     }
     *sections = next;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_ckh1_rejects_impossible_delta_count_before_allocating() {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&CKH1_MAGIC);
+        frame.extend_from_slice(&CKH1_SCHEMA_VERSION.to_be_bytes());
+        frame.push(2); // ServerChunkDelta
+        frame.extend_from_slice(&1u16.to_be_bytes());
+        frame.push(b'a');
+        frame.extend_from_slice(&0i32.to_be_bytes()); // dim_id
+        frame.extend_from_slice(&0i32.to_be_bytes()); // cx
+        frame.extend_from_slice(&0i32.to_be_bytes()); // cz
+        frame.extend_from_slice(&[0u8; 32]); // base_hash
+        frame.extend_from_slice(&[0u8; 32]); // new_hash
+        frame.extend_from_slice(&(MAX_DELTA_EDITS_PER_CHUNK as u32).to_be_bytes());
+        assert_eq!(decode_ckh1(&frame), Err(Ckh1Error::Truncated));
+    }
 }

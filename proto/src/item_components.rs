@@ -1537,7 +1537,7 @@ fn read_stack(r: &mut WireReader<'_>, depth: usize) -> Result<ItemStack, ProtoEr
     }
     let add = r.read_count(MAX_LIST_ENTRIES)?;
     let remove = r.read_count(MAX_LIST_ENTRIES)?;
-    let mut added = Vec::with_capacity(add);
+    let mut added = Vec::with_capacity(r.bounded_capacity(add, 2));
     let mut seen = HashSet::new();
     for _ in 0..add {
         let type_id = positive_id(r)?;
@@ -1549,7 +1549,7 @@ fn read_stack(r: &mut WireReader<'_>, depth: usize) -> Result<ItemStack, ProtoEr
         added.push(raw);
         bound(r.position() - start, MAX_STACK_COMPONENTS_BYTES)?;
     }
-    let mut removed = Vec::with_capacity(remove);
+    let mut removed = Vec::with_capacity(r.bounded_capacity(remove, 1));
     for _ in 0..remove {
         let id = positive_id(r)?;
         if id as usize >= V767_COMPONENTS.len() || !seen.insert(id) {
@@ -1609,18 +1609,18 @@ fn integer_size(n: u32) -> Result<usize, ProtoError> {
     if n > i32::MAX as u32 {
         return Err(invalid("component integer exceeds VarInt range"));
     }
-    Ok(varint_length(n))
+    Ok(crate::wire::varint_len(n as i32))
 }
 
 fn string_size(text: &str) -> Result<usize, ProtoError> {
     bound(text.len(), MAX_COMPONENT_BYTES)?;
     bound(text.encode_utf16().count(), MAX_COMPONENT_BYTES)?;
-    Ok(varint_length(text.len() as u32) + text.len())
+    Ok(crate::wire::varint_len(text.len() as i32) + text.len())
 }
 
 fn list_prefix(count: usize, limit: usize) -> Result<usize, ProtoError> {
     bound(count, limit)?;
-    Ok(varint_length(count as u32))
+    Ok(crate::wire::varint_len(count as i32))
 }
 
 fn effect_details_size(mut effect: &PotionEffectDetails) -> Result<usize, ProtoError> {
@@ -1732,7 +1732,7 @@ fn id_set_size(set: &IdSet) -> Result<usize, ProtoError> {
         IdSet::Ids(ids) => {
             bound(ids.len(), MAX_LIST_ENTRIES)?;
             // The encoded count is number of IDs + 1.
-            let mut size = varint_length(ids.len() as u32 + 1);
+            let mut size = crate::wire::varint_len((ids.len() + 1) as i32);
             for id in ids {
                 add_size(&mut size, integer_size(*id)?, MAX_COMPONENT_BYTES)?;
             }
@@ -2720,7 +2720,7 @@ fn decode_from_reader(
             // The page cap is the book's own (`MAX_BOOK_PAGES`), never the
             // shared `MAX_LIST_ENTRIES`: a 65..100 page vanilla book is legal.
             let count = r.read_count(MAX_BOOK_PAGES)?;
-            let mut pages = Vec::with_capacity(count);
+            let mut pages = Vec::with_capacity(r.bounded_capacity(count, 2));
             for _ in 0..count {
                 let text = read_book_string(r, MAX_WRITABLE_BOOK_PAGE_CHARS)?;
                 let filtered = if r.read_bool()? {
@@ -2744,7 +2744,7 @@ fn decode_from_reader(
             let author = read_book_string(r, MAX_WRITTEN_BOOK_AUTHOR_CHARS)?;
             let generation = read_enum(r, 3)?;
             let count = r.read_count(MAX_BOOK_PAGES)?;
-            let mut pages = Vec::with_capacity(count);
+            let mut pages = Vec::with_capacity(r.bounded_capacity(count, 2));
             for _ in 0..count {
                 let text = read_text(r)?;
                 let filtered = if r.read_bool()? {
@@ -2980,7 +2980,7 @@ fn decode_from_reader(
                 return Err(invalid("nested container forbidden"));
             }
             let count = r.read_count(MAX_CONTAINER_SLOTS)?;
-            let mut stacks = Vec::with_capacity(count);
+            let mut stacks = Vec::with_capacity(r.bounded_capacity(count, 1));
             for _ in 0..count {
                 stacks.push(read_stack(r, depth + 1)?);
             }
@@ -3011,7 +3011,7 @@ pub fn sanitize_and_roundtrip_components(raw: &[RawComponent]) -> SanitizedCompo
                 out.dropped_oversized += 1;
                 continue;
             }
-            let size = component.data.len() + varint_length(component.type_id);
+            let size = component.data.len() + crate::wire::varint_len(component.type_id as i32);
             if total + size > MAX_STACK_COMPONENTS_BYTES
                 || out.preserved_unknown.len() >= MAX_LIST_ENTRIES
             {
@@ -3033,7 +3033,7 @@ pub fn sanitize_and_roundtrip_components(raw: &[RawComponent]) -> SanitizedCompo
         let encoded = VerifiedComponent::decode(component).and_then(|c| c.to_raw());
         match encoded {
             Ok(encoded) => {
-                let size = encoded.data.len() + varint_length(encoded.type_id);
+                let size = encoded.data.len() + crate::wire::varint_len(encoded.type_id as i32);
                 if encoded.data.len() > MAX_COMPONENT_BYTES
                     || total + size > MAX_STACK_COMPONENTS_BYTES
                     || out.kept >= MAX_LIST_ENTRIES
@@ -3050,15 +3050,6 @@ pub fn sanitize_and_roundtrip_components(raw: &[RawComponent]) -> SanitizedCompo
         }
     }
     out
-}
-
-fn varint_length(mut id: u32) -> usize {
-    let mut count = 1;
-    while id >= 128 {
-        id >>= 7;
-        count += 1;
-    }
-    count
 }
 
 #[cfg(test)]

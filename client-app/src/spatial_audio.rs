@@ -165,7 +165,7 @@ fn norm3(v: [f32; 3]) -> f32 {
 
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let n = norm3(v);
-    if n > 1e-9 {
+    if n.is_finite() && n > 1e-9 {
         [v[0] / n, v[1] / n, v[2] / n]
     } else {
         [0.0, 0.0, 1.0]
@@ -329,6 +329,139 @@ impl MaterialClass {
     }
 }
 
+/// Ordered keyword rules mapping normalized block IDs (without namespace or
+/// `[properties]`) to their canonical [`MaterialClass`]. Stone-like compound
+/// guards run first so names like `bedrock` (`bed`), `sandstone` (`sand`), and
+/// `mud_bricks` (`mud`) never fall into softer classes.
+const MATERIAL_CLASS_RULES: &[(MaterialClass, &[&str])] = &[
+    (
+        MaterialClass::StoneLike,
+        &[
+            "bedrock",
+            "sandstone",
+            "mud_bricks",
+            "terracotta",
+            "tuff",
+            "calcite",
+            "deepslate",
+        ],
+    ),
+    (
+        MaterialClass::Liquid,
+        &["water", "lava", "bubble_column", "kelp", "seagrass"],
+    ),
+    (
+        MaterialClass::SoftAbsorber,
+        &[
+            "wool",
+            "carpet",
+            "moss",
+            "hay_block",
+            "leaves",
+            "sponge",
+            "cobweb",
+            "vine",
+        ],
+    ),
+    (
+        MaterialClass::Glass,
+        &["glass", "ice", "amethyst", "pane", "sea_lantern"],
+    ),
+    (
+        MaterialClass::Metal,
+        &[
+            "iron",
+            "copper",
+            "gold",
+            "anvil",
+            "chain",
+            "netherite",
+            "bell",
+            "lantern",
+            "cauldron",
+            "hopper",
+            "minecart",
+            "lodestone",
+            // Modded metal families: Create's brass, alloy steels, common
+            // ore metals. "casing" stays out — andesite_casing is stone.
+            "brass",
+            "bronze",
+            "steel",
+            "aluminum",
+            "aluminium",
+            "platinum",
+            "metal",
+        ],
+    ),
+    (
+        MaterialClass::Wood,
+        &[
+            // TODO(hardcode-guard): retire remaining vanilla non-keyword wood
+            // blocks once `AcousticMaterialLut` consumes `mineable/axe` from
+            // `blocks_1211.json`; this table remains the clean-room fallback.
+            "plank",
+            "log",
+            "stem",
+            "hyphae",
+            "wood",
+            "bamboo_mosaic",
+            "bamboo_block",
+            "bamboo_stairs",
+            "bamboo_slab",
+            "bookshelf",
+            "jukebox",
+            "note_block",
+            "chest",
+            "barrel",
+            "ladder",
+            "sign",
+            "door",
+            "trapdoor",
+            "fence",
+            "button",
+            "bed",
+            "banner",
+            "loom",
+            "lectern",
+            "composter",
+            "crafting_table",
+            "cartography_table",
+            "fletching_table",
+            "smithing_table",
+        ],
+    ),
+    (
+        MaterialClass::Earth,
+        &[
+            // TODO(hardcode-guard): retire remaining vanilla shovel blocks
+            // once `AcousticMaterialLut` consumes `mineable/shovel`.
+            "dirt",
+            "grass",
+            "gravel",
+            "snow",
+            "clay",
+            "mud",
+            "mycelium",
+            "podzol",
+            "farmland",
+            "soul_soil",
+            "sand",
+        ],
+    ),
+];
+
+fn classify_block_material(short: &str) -> MaterialClass {
+    if matches!(short, "air" | "cave_air" | "void_air") {
+        return MaterialClass::Air;
+    }
+    for &(class, keys) in MATERIAL_CLASS_RULES {
+        if keys.iter().any(|key| short.contains(key)) {
+            return class;
+        }
+    }
+    MaterialClass::StoneLike
+}
+
 /// Per-material acoustic coefficients. Absorption and scattering follow the
 /// Sabine convention (`0.0` = perfectly reflective, `1.0` = perfectly
 /// absorptive/diffuse); `transmission_loss_db` is the broadband loss a direct
@@ -431,122 +564,7 @@ impl AcousticMaterial {
     pub fn from_block_name(name: &str) -> Self {
         let short = name.rsplit(':').next().unwrap_or(name);
         let short = short.split('[').next().unwrap_or(short);
-
-        if matches!(short, "air" | "cave_air" | "void_air") {
-            return Self::AIR;
-        }
-        // Keyword guards that must win over generic family substrings:
-        // "bedrock" contains "bed" (wood/soft) and "sandstone" contains
-        // "sand" (earth), and both are unmistakably stone.
-        if short.contains("bedrock") || short.contains("sandstone") {
-            return Self::from_class(MaterialClass::StoneLike);
-        }
-        let has = |keys: &[&str]| keys.iter().any(|k| short.contains(k));
-        let class = if has(&["water", "lava", "bubble_column", "kelp", "seagrass"]) {
-            MaterialClass::Liquid
-        } else if has(&[
-            "wool",
-            "carpet",
-            "moss",
-            "hay_block",
-            "leaves",
-            "sponge",
-            "cobweb",
-            "vine",
-        ]) {
-            MaterialClass::SoftAbsorber
-        } else if has(&["glass", "ice", "amethyst", "pane", "sea_lantern"]) {
-            MaterialClass::Glass
-        } else if has(&[
-            "iron",
-            "copper",
-            "gold",
-            "anvil",
-            "chain",
-            "netherite",
-            "bell",
-            "lantern",
-            "cauldron",
-            "hopper",
-            "minecart",
-            "lodestone",
-            // Modded metal families: Create's brass, alloy steels, common
-            // ore metals. "casing" stays out — andesite_casing is stone.
-            "brass",
-            "bronze",
-            "steel",
-            "aluminum",
-            "aluminium",
-            "platinum",
-            "metal",
-        ]) {
-            MaterialClass::Metal
-        } else if has(&[
-            // TODO(hardcode-guard): the family keywords (`plank`, `log`,
-            // `sign`, `door`, ...) are attributes every wood id carries, but
-            // `bookshelf`…`smithing_table` are vanilla names no keyword
-            // reaches — vanilla decides them by harvest material
-            // (`mineable/axe` in `assets/blocks_1211.json`). That fact cannot
-            // reach `from_block_name`, which takes a bare name and whose
-            // name-only answers `spatial_audio_tests` pins. Retiring the names
-            // needs a material-aware `AcousticMaterialLut` constructor plus a
-            // `blocks_1211.json` material consumer in `world.rs` (the
-            // `decode_block_registry_names` visit hook is already there), after
-            // which this branch is the clean-room fallback for modded ids.
-            "plank",
-            "log",
-            "stem",
-            "hyphae",
-            "wood",
-            "bookshelf",
-            "jukebox",
-            "note_block",
-            "chest",
-            "barrel",
-            "ladder",
-            "sign",
-            "door",
-            "trapdoor",
-            "fence",
-            "button",
-            "bed",
-            "banner",
-            "loom",
-            "lectern",
-            "composter",
-            "crafting_table",
-            "cartography_table",
-            "fletching_table",
-            "smithing_table",
-        ]) {
-            MaterialClass::Wood
-        } else if has(&[
-            // TODO(hardcode-guard): same gap as the wood family above — every
-            // one of these is a `mineable/shovel` block in
-            // `assets/blocks_1211.json` (`snow` included), so the earth fact
-            // exists and only its consumer is missing. The keywords are also
-            // genuine attributes (`coarse_dirt`, `soul_soil`, `grass_block`
-            // all contain one), so what survives here is the modded-name
-            // fallback.
-            "dirt",
-            "grass",
-            "gravel",
-            "snow",
-            "clay",
-            "mud",
-            "mycelium",
-            "podzol",
-            "farmland",
-            "soul_sand",
-            "soul_soil",
-            "coarse_dirt",
-            "sand",
-        ]) {
-            MaterialClass::Earth
-        } else {
-            MaterialClass::StoneLike
-        };
-        Self::from_class(class)
+        Self::from_class(classify_block_material(short))
     }
 
     /// Absorption coefficient in one [`FreqBand`].
@@ -2237,7 +2255,11 @@ impl OnePoleLp {
 
     /// Slew destination for [`Self::settle`], clamped to the audible band.
     pub fn set_target(&mut self, cutoff_hz: f32) {
-        self.target = cutoff_hz.clamp(20.0, OCCLUSION_MAX_CUTOFF_HZ);
+        self.target = if cutoff_hz.is_finite() {
+            cutoff_hz.clamp(20.0, OCCLUSION_MAX_CUTOFF_HZ)
+        } else {
+            OCCLUSION_MAX_CUTOFF_HZ
+        };
     }
 
     /// Advance the cutoff toward the target; `rate` ~0..1 per frame.
@@ -2771,12 +2793,18 @@ fn precompute_spatial_tap(
     amp: f32,
     yaw_deg: f32,
 ) -> PrecomputedTap {
+    let safe_amp = if amp.is_finite() { amp.max(0.0) } else { 0.0 };
     let rel = rotate_yaw(direction, yaw_deg);
-    let pan = rel[0].atan2(rel[2]).clamp(-PI * 0.5, PI * 0.5) / (PI * 0.5);
+    let raw_pan = rel[0].atan2(rel[2]);
+    let pan = if raw_pan.is_finite() {
+        raw_pan.clamp(-PI * 0.5, PI * 0.5) / (PI * 0.5)
+    } else {
+        0.0
+    };
     PrecomputedTap {
         delay_off: delay_samples as f32,
-        gain_l: amp * ((1.0 - pan) * 0.5).sqrt(),
-        gain_r: amp * ((1.0 + pan) * 0.5).sqrt(),
+        gain_l: safe_amp * ((1.0 - pan) * 0.5).sqrt(),
+        gain_r: safe_amp * ((1.0 + pan) * 0.5).sqrt(),
     }
 }
 
@@ -3235,6 +3263,45 @@ impl SpatialAudioEngine {
         self.acoustic_class
     }
 
+    /// Clear all delay rings, FDN reverb tail, arrival FIFO, filter states,
+    /// and cached raytrace results — intended for dimension changes or
+    /// disconnect teardown so stale ambient/reverb energy cannot bleed across
+    /// worlds.
+    pub fn reset(&mut self) {
+        self.hist.fill(0.0);
+        self.wpos = 0;
+        self.terrain_hist.fill(0.0);
+        self.terrain_wpos = 0;
+        self.arrival_fifo.clear();
+        self.arrival_delay_samples = 0;
+        self.ray_cache = None;
+        self.ramp_primed = false;
+        self.prev_tap_count = 0;
+        self.prev_terrain_tap_count = 0;
+        self.terrain_tap_count = 0;
+        if let Some(fdn) = &mut self.fdn {
+            fdn.clear();
+        }
+        for f in [
+            &mut self.hs_l,
+            &mut self.hs_r,
+            &mut self.oc_l1,
+            &mut self.oc_l2,
+            &mut self.oc_r1,
+            &mut self.oc_r2,
+            &mut self.air_l,
+            &mut self.air_r,
+            &mut self.uw_l1,
+            &mut self.uw_l2,
+            &mut self.uw_r1,
+            &mut self.uw_r2,
+            &mut self.terrain_lp_l,
+            &mut self.terrain_lp_r,
+        ] {
+            f.reset_state();
+        }
+    }
+
     /// Azimuth/elevation of an arbitrary world-space direction in listener
     /// space. The vector need not be unit length; degenerate input maps to
     /// dead ahead.
@@ -3257,6 +3324,22 @@ impl SpatialAudioEngine {
     fn update_geometry(&mut self) {
         let source_delta = sub3(self.source.position, self.listener.position);
         let dist = norm3(source_delta);
+        if !dist.is_finite() {
+            self.az_rel = 0.0;
+            self.distance_m = 0.0;
+            self.itd_l = 0.0;
+            self.itd_r = 0.0;
+            self.gain_l = 1.0;
+            self.gain_r = 1.0;
+            self.direct_gain = 0.0;
+            self.wet_send = 0.0;
+            self.er_gain = 0.0;
+            self.doppler_ratio = 1.0;
+            self.arrival_delay_samples = 0;
+            self.arrival_fifo.clear();
+            self.terrain_tap_count = 0;
+            return;
+        }
         // Perceived arrival direction: when the direct path lost to a
         // diffraction detour, blend toward the aperture so headphones reveal
         // which doorway/cave mouth carries the sound. Distance and delay still
@@ -3480,11 +3563,12 @@ impl SpatialAudioEngine {
             [0.0, 0.0, 0.0]
         };
         let radial = dot3(rel_v, to_source);
-        let ratio = SPEED_OF_SOUND_M_S / (SPEED_OF_SOUND_M_S + radial);
-        self.doppler_ratio = if ratio.is_finite() {
-            ratio.clamp(0.5, 1.8)
-        } else {
+        self.doppler_ratio = if !radial.is_finite() {
             1.0
+        } else if SPEED_OF_SOUND_M_S + radial <= 1e-3 {
+            1.8
+        } else {
+            (SPEED_OF_SOUND_M_S / (SPEED_OF_SOUND_M_S + radial)).clamp(0.5, 1.8)
         };
         // Re-anchor the read offset near its geometric delay; the drift term
         // continues from wherever Doppler left it. The lower bound keeps the
@@ -3894,7 +3978,7 @@ impl SpatialAudioEngine {
 /// Rotate a world-space direction into the listener's yaw plane: returns the
 /// direction expressed with +Z = listener forward (used for tap panning).
 fn rotate_yaw(dir: [f32; 3], yaw_deg: f32) -> [f32; 3] {
-    let yaw = yaw_deg.to_radians();
+    let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 }.to_radians();
     let (sy, cy) = yaw.sin_cos();
     // Inverse of the forward/right basis used in `spherical` (pitch folded
     // away — panning is horizontal anyway).
@@ -3909,7 +3993,8 @@ fn rotate_yaw(dir: [f32; 3], yaw_deg: f32) -> [f32; 3] {
 /// degenerate straight-up/down fallback keeps the same yaw-plane right
 /// vector instead of mirroring the ears.
 fn listener_basis(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
-    let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
+    let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 }.to_radians();
+    let pitch = if pitch_deg.is_finite() { pitch_deg } else { 0.0 }.to_radians();
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
     let fwd = [cp * sy, sp, cp * cy];
@@ -3958,11 +4043,19 @@ pub fn vanilla_spatial_gains(
     max_range_m: f32,
     voice_gain: f32,
 ) -> (f32, f32) {
+    let base_gain = if voice_gain.is_finite() {
+        voice_gain.max(0.0)
+    } else {
+        0.0
+    };
     let d = sub3(source_pos, listener.position);
     let dist = norm3(d);
-    if !dist.is_finite() || dist < 1e-6 {
+    if !dist.is_finite() {
+        return (0.0, 0.0);
+    }
+    if dist < 1e-6 {
         // Coincident source: centered, no fade.
-        return (voice_gain.max(0.0), voice_gain.max(0.0));
+        return (base_gain, base_gain);
     }
     let u = [d[0] / dist, d[1] / dist, d[2] / dist];
     let (fwd, right, _) = listener_basis(listener.yaw_deg, listener.pitch_deg);
@@ -3976,7 +4069,7 @@ pub fn vanilla_spatial_gains(
     } else {
         1.0
     };
-    let g = voice_gain.max(0.0) * range_fade;
+    let g = base_gain * range_fade;
     (
         g * ((1.0 - pan) * 0.5).sqrt(),
         g * ((1.0 + pan) * 0.5).sqrt(),
@@ -4775,5 +4868,101 @@ mod dsp_root_cause_tests {
                 "Off right channel must be bit-exact at sample {i}"
             );
         }
+    }
+
+    #[test]
+    fn acoustic_material_classifies_vanilla_and_compound_blocks() {
+        for stone in [
+            "minecraft:terracotta",
+            "minecraft:tuff",
+            "minecraft:calcite",
+            "minecraft:deepslate",
+            "minecraft:mud_bricks",
+            "minecraft:sandstone",
+            "minecraft:bedrock",
+        ] {
+            assert_eq!(
+                AcousticMaterial::from_block_name(stone).class,
+                MaterialClass::StoneLike,
+                "{stone} must classify as StoneLike"
+            );
+        }
+        assert_eq!(
+            AcousticMaterial::from_block_name("minecraft:amethyst_block").class,
+            MaterialClass::Glass
+        );
+        assert_eq!(
+            AcousticMaterial::from_block_name("minecraft:bamboo_mosaic").class,
+            MaterialClass::Wood
+        );
+        assert_eq!(
+            AcousticMaterial::from_block_name("minecraft:mud").class,
+            MaterialClass::Earth
+        );
+    }
+
+    #[test]
+    fn vanilla_spatial_gains_handles_coincident_and_non_finite_inputs() {
+        let listener = ListenerPose {
+            position: [1.0, 64.0, 2.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            ..ListenerPose::default()
+        };
+        assert_eq!(
+            vanilla_spatial_gains(&listener, [1.0, 64.0, 2.0], 16.0, 0.75),
+            (0.75, 0.75)
+        );
+        assert_eq!(
+            vanilla_spatial_gains(&listener, [f32::NAN, 64.0, 2.0], 16.0, 1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            vanilla_spatial_gains(&listener, [f32::INFINITY, 64.0, 2.0], 16.0, 1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            vanilla_spatial_gains(&listener, [1.0, 64.0, 2.0], 16.0, f32::INFINITY),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            vanilla_spatial_gains(&listener, [1.0, 64.0, 2.0], 16.0, f32::NAN),
+            (0.0, 0.0)
+        );
+        let nan_pose = ListenerPose {
+            position: [0.0, 64.0, 0.0],
+            yaw_deg: f32::NAN,
+            pitch_deg: f32::INFINITY,
+            ..ListenerPose::default()
+        };
+        let (l, r) = vanilla_spatial_gains(&nan_pose, [4.0, 64.0, 0.0], 16.0, 1.0);
+        assert!(l.is_finite() && r.is_finite() && l >= 0.0 && r >= 0.0);
+    }
+
+    #[test]
+    fn engine_update_geometry_and_reset_stay_finite_on_nan_and_inf() {
+        let mut engine = SpatialAudioEngine::new(48_000, SpatialAudioPreset::Realistic);
+        engine.set_listener(ListenerPose {
+            position: [0.0, 64.0, 0.0],
+            yaw_deg: f32::NAN,
+            pitch_deg: f32::INFINITY,
+            velocity: [f32::NAN, 0.0, 0.0],
+            submerged: false,
+        });
+        engine.set_source(SoundSource {
+            position: [f32::INFINITY, 64.0, 0.0],
+            velocity: [0.0, f32::NAN, 0.0],
+        });
+        let input = [0.25f32; 64];
+        let mut out = Vec::new();
+        engine.process(&input, &mut out);
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "engine output must stay finite on NaN/Inf pose/source"
+        );
+        engine.reset();
+        out.clear();
+        engine.process(&[0.0f32; 64], &mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1e-6));
     }
 }

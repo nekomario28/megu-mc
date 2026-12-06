@@ -426,28 +426,48 @@ pub fn encode_mrs1_frame_v2(registry: &Mrs1Registry) -> Result<Vec<u8>, String> 
     encode_mrs1_frame(registry, MRS1_VERSION_V2)
 }
 
-struct Mrs1Reader<'a> {
+/// Shared bounded big-endian slice reader for `MRS1`, `MSY1`, and `MMT1` frames.
+struct FrameReader<'a> {
     bytes: &'a [u8],
     cursor: usize,
+    tag: &'static str,
+    eof_noun: &'static str,
 }
 
-impl<'a> Mrs1Reader<'a> {
+impl<'a> FrameReader<'a> {
+    fn new(bytes: &'a [u8], cursor: usize, tag: &'static str, eof_noun: &'static str) -> Self {
+        Self {
+            bytes,
+            cursor,
+            tag,
+            eof_noun,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.cursor)
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
         let end = self
             .cursor
             .checked_add(len)
             .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| err("truncated MRS1 frame"))?;
+            .ok_or_else(|| format!("truncated {} {}", self.tag, self.eof_noun))?;
         let out = &self.bytes[self.cursor..end];
         self.cursor = end;
         Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_be_bytes(
             self.take(2)?
                 .try_into()
-                .map_err(|_| err("truncated MRS1 u16"))?,
+                .map_err(|_| format!("truncated {} u16", self.tag))?,
         ))
     }
 
@@ -455,16 +475,37 @@ impl<'a> Mrs1Reader<'a> {
         Ok(u32::from_be_bytes(
             self.take(4)?
                 .try_into()
-                .map_err(|_| err("truncated MRS1 u32"))?,
+                .map_err(|_| format!("truncated {} u32", self.tag))?,
         ))
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| format!("truncated {} u64", self.tag))?,
+        ))
+    }
+
+    fn mrs1_string(&mut self) -> Result<String, String> {
         let len = usize::from(self.u16()?);
         if len == 0 || len > MAX_MRS1_STRING_BYTES {
             return Err(err("invalid MRS1 string length"));
         }
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| err("invalid MRS1 UTF-8"))
+    }
+
+    fn bounded_string(&mut self, len: usize, cap: usize, what: &str) -> Result<String, String> {
+        if len > cap {
+            return Err(format!("{} {what} length exceeds cap", self.tag));
+        }
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| format!("invalid {} {what} UTF-8", self.tag))
+    }
+
+    fn string(&mut self, cap: usize, what: &str) -> Result<String, String> {
+        let len = usize::from(self.u16()?);
+        self.bounded_string(len, cap, what)
     }
 }
 
@@ -486,10 +527,7 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
     if megu_core::hash::crc32_ieee(&bytes[..payload_len]) != expected_crc {
         return Err(err("MRS1 crc32 mismatch"));
     }
-    let mut reader = Mrs1Reader {
-        bytes: &bytes[..payload_len],
-        cursor: 0,
-    };
+    let mut reader = FrameReader::new(&bytes[..payload_len], 0, "MRS1", "frame");
     if reader.take(4)? != MRS1_MAGIC {
         return Err(err("invalid MRS1 magic"));
     }
@@ -504,6 +542,12 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
     if state_count > MAX_MRS1_BLOCK_STATES {
         return Err(err("MRS1 block state count exceeds canonical cap"));
     }
+    // Each MRS1 block state consumes at least: state_id (4) + block_id len (2)
+    // + block_id (>=1) + property_count (2) + optional v2 facts byte (1).
+    let min_state_bytes = 9 + usize::from(has_wire_facts);
+    if state_count > reader.remaining() / min_state_bytes {
+        return Err(err("MRS1 declared block state count exceeds remaining body"));
+    }
     let mut block_states = Vec::with_capacity(state_count);
     let mut facts_bytes = Vec::with_capacity(state_count);
     let mut previous_state = None;
@@ -515,15 +559,15 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
             return Err(err("non-monotonic MRS1 block state id"));
         }
         previous_state = Some(state_id);
-        let block_id = reader.string()?;
+        let block_id = reader.mrs1_string()?;
         let property_count = usize::from(reader.u16()?);
         if property_count > MAX_MRS1_PROPERTIES_PER_STATE {
             return Err(err("MRS1 property count exceeds canonical cap"));
         }
-        let mut properties = Vec::with_capacity(property_count);
+        let mut properties = Vec::with_capacity(property_count.min(reader.remaining() / 6));
         let mut previous_key: Option<String> = None;
         for _ in 0..property_count {
-            let key = reader.string()?;
+            let key = reader.mrs1_string()?;
             if previous_key
                 .as_ref()
                 .is_some_and(|previous| key <= *previous)
@@ -531,7 +575,7 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
                 return Err(err("MRS1 property keys must be strictly ascending"));
             }
             previous_key = Some(key.clone());
-            properties.push((key, reader.string()?));
+            properties.push((key, reader.mrs1_string()?));
         }
         let facts_byte = if has_wire_facts {
             reader.take(1)?[0]
@@ -557,7 +601,7 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
             return Err(err("non-monotonic MRS1 item id"));
         }
         previous_item = Some(id);
-        items.insert(id, reader.string()?);
+        items.insert(id, reader.mrs1_string()?);
     }
     if reader.cursor != reader.bytes.len() {
         return Err(err("trailing bytes in MRS1 frame"));
@@ -792,51 +836,7 @@ pub fn encode_msy1_manifest(manifest: &Msy1Manifest) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
-struct Msy1Reader<'a> {
-    bytes: &'a [u8],
-    cursor: usize,
-}
 
-impl<'a> Msy1Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .cursor
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| err("truncated MSY1 body"))?;
-        let out = &self.bytes[self.cursor..end];
-        self.cursor = end;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_be_bytes(
-            self.take(2)?
-                .try_into()
-                .map_err(|_| err("truncated MSY1 u16"))?,
-        ))
-    }
-
-    fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_be_bytes(
-            self.take(8)?
-                .try_into()
-                .map_err(|_| err("truncated MSY1 u64"))?,
-        ))
-    }
-
-    fn string(&mut self, len: usize, cap: usize, what: &str) -> Result<String, String> {
-        if len > cap {
-            return Err(format!("MSY1 {what} length exceeds cap"));
-        }
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| format!("invalid MSY1 {what} UTF-8"))
-    }
-}
 
 /// Decode and structurally validate one `MSY1` manifest. Bad magic, over-cap
 /// or provably impossible counts, truncation, unsafe entry data, malformed URL
@@ -855,15 +855,15 @@ pub fn decode_msy1_manifest(bytes: &[u8]) -> Result<Msy1Manifest, String> {
     if count > (bytes.len() - 6) / MIN_MSY1_ENTRY_WIRE_BYTES {
         return Err(err("MSY1 declared count exceeds remaining body"));
     }
-    let mut reader = Msy1Reader { bytes, cursor: 6 };
+    let mut reader = FrameReader::new(bytes, 6, "MSY1", "body");
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let id_len = usize::from(reader.u8()?);
-        let mod_id = reader.string(id_len, MAX_MSY1_MOD_ID_LEN, "mod id")?;
+        let mod_id = reader.bounded_string(id_len, MAX_MSY1_MOD_ID_LEN, "mod id")?;
         let file_len = usize::from(reader.u8()?);
-        let file_name = reader.string(file_len, MAX_MSY1_FILE_NAME_LEN, "file name")?;
+        let file_name = reader.bounded_string(file_len, MAX_MSY1_FILE_NAME_LEN, "file name")?;
         let url_len = usize::from(reader.u16()?);
-        let download_url = reader.string(url_len, MAX_MSY1_URL_LEN, "download URL")?;
+        let download_url = reader.bounded_string(url_len, MAX_MSY1_URL_LEN, "download URL")?;
         let size_bytes = reader.u64()?;
         let digest_bytes = reader.take(32)?;
         let mut digest = [0u8; 32];
@@ -1143,44 +1143,7 @@ pub fn encode_mod_manifest(manifest: &ModManifest) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-struct Mmt1Reader<'a> {
-    bytes: &'a [u8],
-    cursor: usize,
-}
 
-impl<'a> Mmt1Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .cursor
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| err("truncated MMT1 body"))?;
-        let out = &self.bytes[self.cursor..end];
-        self.cursor = end;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_be_bytes(
-            self.take(2)?
-                .try_into()
-                .map_err(|_| err("truncated MMT1 u16"))?,
-        ))
-    }
-
-    fn string(&mut self, cap: usize, what: &str) -> Result<String, String> {
-        let len = usize::from(self.u16()?);
-        if len > cap {
-            return Err(err(format!("MMT1 {what} length exceeds cap")));
-        }
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| err(format!("invalid MMT1 {what} UTF-8")))
-    }
-}
 
 /// Decode one `MMT1` manifest fail-closed: bad magic, over-cap or
 /// provably impossible counts, unknown source/fallback tags, unsafe fields,
@@ -1202,13 +1165,15 @@ pub fn decode_mod_manifest(bytes: &[u8]) -> Result<ModManifest, String> {
     if count > (bytes.len() - 6) / MIN_MMT1_ENTRY_WIRE_BYTES {
         return Err(err("MMT1 declared count exceeds remaining body"));
     }
-    let mut reader = Mmt1Reader { bytes, cursor: 6 };
+    let mut reader = FrameReader::new(bytes, 6, "MMT1", "body");
     let mut entries = Vec::with_capacity(count);
     let mut seen_mod_ids = std::collections::BTreeSet::new();
     for _ in 0..count {
         let source_tag = reader.u8()?;
-        let mod_id = reader.string(MAX_MMT1_ID_LEN, "mod id")?;
-        let version = reader.string(MAX_MMT1_VERSION_LEN, "version")?;
+        let mod_id_len = usize::from(reader.u16()?);
+        let mod_id = reader.bounded_string(mod_id_len, MAX_MMT1_ID_LEN, "mod id")?;
+        let version_len = usize::from(reader.u16()?);
+        let version = reader.bounded_string(version_len, MAX_MMT1_VERSION_LEN, "version")?;
         let digest_bytes = reader.take(32)?;
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(digest_bytes);
@@ -1725,5 +1690,20 @@ mod tests {
         let mut unknown_fallback = good.clone();
         unknown_fallback[fallback_off] = 7;
         assert!(decode_mod_manifest(&unknown_fallback).is_err());
+    }
+
+    #[test]
+    fn decode_mrs1_rejects_impossible_state_count_before_allocating() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&MRS1_MAGIC);
+        payload.extend_from_slice(&MRS1_VERSION_V2.to_be_bytes());
+        payload.extend_from_slice(&30_000u32.to_be_bytes());
+        payload.extend_from_slice(&2_000u32.to_be_bytes());
+        payload.extend_from_slice(&(MAX_MRS1_BLOCK_STATES as u32).to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let crc = megu_core::hash::crc32_ieee(&payload);
+        payload.extend_from_slice(&crc.to_be_bytes());
+        let err = decode_mrs1_frame(&payload).unwrap_err();
+        assert!(err.contains("exceeds remaining body"), "unexpected err: {err}");
     }
 }

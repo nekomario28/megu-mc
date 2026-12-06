@@ -492,7 +492,7 @@ impl CommonVersionPayload {
 
     pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
         let count = reader.read_count(MAX_COMMON_VERSION_ENTRIES)?;
-        let mut versions = Vec::with_capacity(count);
+        let mut versions = Vec::with_capacity(reader.bounded_capacity(count, 1));
         for _ in 0..count {
             versions.push(reader.read_varint()?);
         }
@@ -579,7 +579,7 @@ impl CommonRegisterPayload {
             return Err(LoaderCodecError::UnknownCommonProtocol(protocol));
         }
         let count = reader.read_count(MAX_REGISTERED_CHANNELS_PER_PEER)?;
-        let mut channels = Vec::with_capacity(count);
+        let mut channels = Vec::with_capacity(reader.bounded_capacity(count, 2));
         let mut seen = BTreeSet::new();
         for _ in 0..count {
             let channel = read_rl(reader)?;
@@ -730,7 +730,7 @@ impl ModdedNetworkQueryPayload {
 
     pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
         let group_count = reader.read_count(MAX_NEGOTIATION_GROUPS)?;
-        let mut groups = Vec::with_capacity(group_count);
+        let mut groups = Vec::with_capacity(reader.bounded_capacity(group_count, 2));
         let mut protocols = BTreeSet::new();
         for _ in 0..group_count {
             let protocol_id = reader.read_varint()?;
@@ -740,7 +740,7 @@ impl ModdedNetworkQueryPayload {
                 return Err(LoaderCodecError::DuplicateEntry("query protocol group"));
             }
             let component_count = reader.read_count(MAX_REGISTERED_CHANNELS_PER_PEER)?;
-            let mut components = Vec::with_capacity(component_count);
+            let mut components = Vec::with_capacity(reader.bounded_capacity(component_count, 4));
             let mut seen = BTreeSet::new();
             for _ in 0..component_count {
                 let component = ModdedNetworkQueryComponent::read(reader)?;
@@ -843,7 +843,7 @@ impl ModdedNetworkPayload {
 
     pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
         let group_count = reader.read_count(MAX_NEGOTIATION_GROUPS)?;
-        let mut groups = Vec::with_capacity(group_count);
+        let mut groups = Vec::with_capacity(reader.bounded_capacity(group_count, 2));
         let mut protocols = BTreeSet::new();
         for _ in 0..group_count {
             let protocol_id = reader.read_varint()?;
@@ -853,7 +853,7 @@ impl ModdedNetworkPayload {
                 return Err(LoaderCodecError::DuplicateEntry("setup protocol group"));
             }
             let channel_count = reader.read_count(MAX_REGISTERED_CHANNELS_PER_PEER)?;
-            let mut channels = Vec::with_capacity(channel_count);
+            let mut channels = Vec::with_capacity(reader.bounded_capacity(channel_count, 3));
             let mut seen = BTreeSet::new();
             for _ in 0..channel_count {
                 let id = read_rl(reader)?;
@@ -967,7 +967,7 @@ impl ModdedNetworkSetupFailedPayload {
 
     pub fn read(reader: &mut WireReader<'_>) -> Result<Self, LoaderCodecError> {
         let count = reader.read_count(MAX_NEGOTIATION_FAILURES)?;
-        let mut failures = Vec::with_capacity(count);
+        let mut failures = Vec::with_capacity(reader.bounded_capacity(count, 3));
         let mut seen = BTreeSet::new();
         for _ in 0..count {
             let id = read_rl(reader)?;
