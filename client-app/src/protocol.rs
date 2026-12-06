@@ -4422,7 +4422,7 @@ pub fn decode_update_recipes(body: &[u8]) -> Result<Vec<WireRecipeEntry>, String
 /// | id | serializer | payload |
 /// |---|---|---|
 /// | 0 | `crafting_shaped` | group, category, width, height, `width*height` ingredients, result, `show_notification` |
-/// | 1 | `crafting_shapeless` | group, category, ingredient count, ingredients, result, `show_notification` |
+/// | 1 | `crafting_shapeless` | group, category, ingredient count, ingredients, result |
 /// | 2–14 | `crafting_special_*` | one `CraftingBookCategory` |
 /// | 15 | `smelting` | group, cooking category, ingredient, result, experience, cooking time |
 /// | 16 | `blasting` | as `smelting` |
@@ -4459,7 +4459,6 @@ fn read_recipe_serializer_payload(r: &mut WireReader<'_>, serializer: i32) -> Re
                 read_recipe_ingredient(r)?;
             }
             read_recipe_item_stack(r)?;
-            let _show_notification = r.read_bool()?;
         }
         // `crafting_special_*` (`czn`: `SimpleCraftingRecipeSerializer`) and
         // `crafting_decorated_pot` share the lone-category shape.

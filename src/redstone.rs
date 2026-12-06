@@ -2876,10 +2876,13 @@ fn rs_update_device(world: &mut impl RedstoneUpdates, pos: RsPos, block: RsBlock
             None => block,
         },
         RsBlock::Piston { .. } => rs_update_piston(world, pos, block),
-        // `DoorBlock.neighborChanged`: the flag is `hasNeighborSignal` at the
-        // own cell OR at the paired half — power wired to either half opens
-        // the whole door. `POWERED` is the latch; `OPEN` follows it, and the
-        // flip plays the door's open/close sound (and game event).
+        // `DoorBlock.neighborChanged` + `DoorBlock.updateShape`: the flag is
+        // `hasNeighborSignal` at the own cell OR at the paired half — power
+        // wired to either half opens the whole door. `POWERED` is the latch;
+        // `OPEN` follows it, the flip plays the door's open/close sound once,
+        // and the paired half mirrors `OPEN`/`POWERED` immediately so vertical
+        // carried power (where the far half sits 3 cells from the source,
+        // outside `rs_extend_neighborhood`'s ±2 scan) never splits the door.
         RsBlock::Door {
             block_id,
             facing,
@@ -2899,6 +2902,32 @@ fn rs_update_device(world: &mut impl RedstoneUpdates, pos: RsPos, block: RsBlock
             } else {
                 if open != flag {
                     world.powerable_sound(pos, flag);
+                }
+                if let RsBlock::Door {
+                    block_id: other_id,
+                    facing: other_facing,
+                    half: other_half,
+                    hinge: other_hinge,
+                    open: other_open,
+                    powered: other_powered,
+                } = world.redstone_block(other)
+                {
+                    if other_id == block_id
+                        && other_half != half
+                        && (other_open != flag || other_powered != flag)
+                    {
+                        world.set_component(
+                            other,
+                            RsBlock::Door {
+                                block_id: other_id,
+                                facing: other_facing,
+                                half: other_half,
+                                hinge: other_hinge,
+                                open: flag,
+                                powered: flag,
+                            },
+                        );
+                    }
                 }
                 RsBlock::Door {
                     block_id,
@@ -4146,9 +4175,9 @@ mod redstone_tests {
         );
         assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, true, true));
         assert_eq!(grid.redstone_block(upper), door(RsDoorHalf::Upper, true, true));
-        let mut sounds = grid.take_powerable_sounds();
-        sounds.sort();
-        assert_eq!(sounds, [(lower, true), (upper, true)]);
+        // Syncing the paired half in `rs_update_device` mirrors `DoorBlock.updateShape`,
+        // so the door emits a single open sound per flip instead of one per half.
+        assert_eq!(grid.take_powerable_sounds(), [(lower, true)]);
 
         // A second settle with the signal held replays no sound and rewrites
         // no state — `POWERED` is the latch, not the open flag.
@@ -4159,9 +4188,7 @@ mod redstone_tests {
         grid.set_block(source, RsBlock::Air);
         assert_eq!(grid.redstone_block(lower), door(RsDoorHalf::Lower, false, false));
         assert_eq!(grid.redstone_block(upper), door(RsDoorHalf::Upper, false, false));
-        let mut sounds = grid.take_powerable_sounds();
-        sounds.sort();
-        assert_eq!(sounds, [(lower, false), (upper, false)]);
+        assert_eq!(grid.take_powerable_sounds(), [(lower, false)]);
     }
 
     /// Power applied only next to the UPPER half still opens the whole door —
@@ -4253,6 +4280,72 @@ mod redstone_tests {
         let mut sounds = grid.take_powerable_sounds();
         sounds.sort();
         assert_eq!(sounds, [(trapdoor, false), (gate, true)]);
+    }
+
+    /// Strong power carried through a solid conductor opens both a trapdoor
+    /// and a fence gate on the far side, while weak-only power stops at the
+    /// conductor (vanilla `SignalGetter.hasNeighborSignal`).
+    #[test]
+    fn trapdoor_and_fence_gate_respond_to_carried_conductor_power() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let source = RsPos(0, 0, 0);
+        let conductor = RsPos(1, 0, 0);
+        let trapdoor = RsPos(2, 0, 0);
+        let gate = RsPos(1, 1, 0);
+        let trapdoor_block = |open, powered| RsBlock::TrapDoor {
+            block_id: 0,
+            facing: RsDir::North,
+            half: RsTrapdoorHalf::Bottom,
+            open,
+            powered,
+            waterlogged: false,
+        };
+        let gate_block = |open, powered| RsBlock::FenceGate {
+            block_id: 0,
+            facing: RsDir::South,
+            in_wall: false,
+            open,
+            powered,
+        };
+        grid.set_block(conductor, RsBlock::Solid);
+        grid.set_block(trapdoor, trapdoor_block(false, false));
+        grid.set_block(gate, gate_block(false, false));
+
+        // Weak-only power cannot carry through a solid conductor.
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 15,
+                strong: 0,
+            },
+        );
+        assert_eq!(grid.redstone_block(trapdoor), trapdoor_block(false, false));
+        assert_eq!(grid.redstone_block(gate), gate_block(false, false));
+        assert!(grid.take_powerable_sounds().is_empty());
+
+        // Strong power turns the solid block into a weak source for both.
+        grid.set_block(
+            source,
+            RsBlock::Source {
+                weak: 0,
+                strong: 15,
+            },
+        );
+        assert_eq!(grid.redstone_block(trapdoor), trapdoor_block(true, true));
+        assert_eq!(grid.redstone_block(gate), gate_block(true, true));
+        let mut sounds = grid.take_powerable_sounds();
+        sounds.sort();
+        assert_eq!(sounds, [(gate, true), (trapdoor, true)]);
+
+        // Removing the strong source closes both halves of the circuit.
+        grid.set_block(source, RsBlock::Air);
+        assert_eq!(grid.redstone_block(trapdoor), trapdoor_block(false, false));
+        assert_eq!(grid.redstone_block(gate), gate_block(false, false));
+        let mut sounds = grid.take_powerable_sounds();
+        sounds.sort();
+        assert_eq!(sounds, [(gate, false), (trapdoor, false)]);
     }
 
     /// `NoteBlock.neighborChanged`: `POWERED` is the rising-edge latch — the
@@ -4859,14 +4952,11 @@ mod redstone_tests {
         assert_eq!(world.state_at(upper), door_id("upper", "true", "true"));
 
         if crate::block_behaviour_facts_test_ready() {
-            let mut sounds = world.sounds.clone();
-            sounds.sort();
+            // Syncing the paired half in `rs_update_device` mirrors `DoorBlock.updateShape`,
+            // so the door emits a single open sound per flip instead of one per half.
             assert_eq!(
-                sounds,
-                [
-                    (lower, "block.iron_door.open".to_string()),
-                    (upper, "block.iron_door.open".to_string()),
-                ]
+                world.sounds,
+                [(upper, "block.iron_door.open".to_string())]
             );
         }
 
@@ -4965,6 +5055,285 @@ mod redstone_tests {
             assert_eq!(
                 world.sounds,
                 [(trapdoor, "block.wooden_trapdoor.open".to_string())]
+            );
+        }
+    }
+
+    /// Vertical carried power through a solid block below `lower` (or above
+    /// `upper`) places the far half 3 cells from the source — outside
+    /// `rs_extend_neighborhood`'s ±2 scan. Mirroring `OPEN`/`POWERED` onto the
+    /// paired half keeps both wooden and iron doors synchronized on rising and
+    /// falling edges with a single facts-driven sound per flip.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn doors_sync_both_halves_on_vertical_carried_power_through_solid_block() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let stone = registered(reg, "stone", &[]);
+        let air = registered(reg, "air", &[]);
+        let door_id = |name, half, open, powered| {
+            registered(
+                reg,
+                name,
+                &[
+                    ("facing", "north"),
+                    ("half", half),
+                    ("hinge", "left"),
+                    ("open", open),
+                    ("powered", powered),
+                ],
+            )
+        };
+
+        // Wooden door powered from below: redstone_torch (y-2) -> stone (y-1)
+        // -> oak_door lower (y) & upper (y+1, dy = +3 from torch).
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let torch_pos = RsPos(0, -2, 0);
+        let floor_block = RsPos(0, -1, 0);
+        let lower = RsPos(0, 0, 0);
+        let upper = RsPos(0, 1, 0);
+        world.states.insert(floor_block, stone);
+        world
+            .states
+            .insert(lower, door_id("oak_door", "lower", "false", "false"));
+        world
+            .states
+            .insert(upper, door_id("oak_door", "upper", "false", "false"));
+        world.states.insert(
+            torch_pos,
+            registered(reg, "redstone_torch", &[("lit", "true")]),
+        );
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[torch_pos]);
+        assert_eq!(
+            world.state_at(lower),
+            door_id("oak_door", "lower", "true", "true")
+        );
+        assert_eq!(
+            world.state_at(upper),
+            door_id("oak_door", "upper", "true", "true"),
+            "upper half at dy=+3 must sync with lower half"
+        );
+        if crate::block_behaviour_facts_test_ready() {
+            assert_eq!(
+                world.sounds,
+                [(lower, "block.wooden_door.open".to_string())]
+            );
+        }
+
+        world.sounds.clear();
+        world.states.insert(torch_pos, air);
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[torch_pos]);
+        assert_eq!(
+            world.state_at(lower),
+            door_id("oak_door", "lower", "false", "false")
+        );
+        assert_eq!(
+            world.state_at(upper),
+            door_id("oak_door", "upper", "false", "false")
+        );
+        if crate::block_behaviour_facts_test_ready() {
+            assert_eq!(
+                world.sounds,
+                [(lower, "block.wooden_door.close".to_string())]
+            );
+        }
+
+        // Iron door powered from above: floor lever (y+3) -> stone (y+2)
+        // -> iron_door upper (y+1) & lower (y, dy = -3 from lever).
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let lever_pos = RsPos(4, 3, 0);
+        let ceiling_block = RsPos(4, 2, 0);
+        let upper = RsPos(4, 1, 0);
+        let lower = RsPos(4, 0, 0);
+        world.states.insert(ceiling_block, stone);
+        world
+            .states
+            .insert(lower, door_id("iron_door", "lower", "false", "false"));
+        world
+            .states
+            .insert(upper, door_id("iron_door", "upper", "false", "false"));
+        world.states.insert(
+            lever_pos,
+            registered(
+                reg,
+                "lever",
+                &[("face", "floor"), ("facing", "north"), ("powered", "true")],
+            ),
+        );
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[lever_pos]);
+        assert_eq!(
+            world.state_at(upper),
+            door_id("iron_door", "upper", "true", "true")
+        );
+        assert_eq!(
+            world.state_at(lower),
+            door_id("iron_door", "lower", "true", "true"),
+            "lower half at dy=-3 must sync with upper half"
+        );
+        if crate::block_behaviour_facts_test_ready() {
+            assert_eq!(
+                world.sounds,
+                [(upper, "block.iron_door.open".to_string())]
+            );
+        }
+
+        world.sounds.clear();
+        world.states.insert(
+            lever_pos,
+            registered(
+                reg,
+                "lever",
+                &[("face", "floor"), ("facing", "north"), ("powered", "false")],
+            ),
+        );
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[lever_pos]);
+        assert_eq!(
+            world.state_at(upper),
+            door_id("iron_door", "upper", "false", "false")
+        );
+        assert_eq!(
+            world.state_at(lower),
+            door_id("iron_door", "lower", "false", "false")
+        );
+        if crate::block_behaviour_facts_test_ready() {
+            assert_eq!(
+                world.sounds,
+                [(upper, "block.iron_door.close".to_string())]
+            );
+        }
+    }
+
+    /// Registry-backed trapdoors (wood + iron) and fence gates open and close
+    /// on strong power carried through a solid stone conductor via
+    /// `RedstoneWorldAdapter::propagate`, ignore weak-only power behind stone,
+    /// and emit their facts-driven sounds.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn trapdoors_and_fence_gate_carried_power_through_solid_block() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let stone = registered(reg, "stone", &[]);
+        let trapdoor_id = |name, open, powered| {
+            registered(
+                reg,
+                name,
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("open", open),
+                    ("powered", powered),
+                    ("waterlogged", "false"),
+                ],
+            )
+        };
+        let gate_id = |open, powered| {
+            registered(
+                reg,
+                "oak_fence_gate",
+                &[
+                    ("facing", "north"),
+                    ("in_wall", "false"),
+                    ("open", open),
+                    ("powered", powered),
+                ],
+            )
+        };
+
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let source = RsPos(-1, 0, 0);
+        let conductor = RsPos(0, 0, 0);
+        let iron_trapdoor = RsPos(1, 0, 0);
+        let oak_trapdoor = RsPos(0, 0, 1);
+        let fence_gate = RsPos(0, 1, 0);
+
+        world.states.insert(conductor, stone);
+        world.states.insert(
+            iron_trapdoor,
+            trapdoor_id("iron_trapdoor", "false", "false"),
+        );
+        world
+            .states
+            .insert(oak_trapdoor, trapdoor_id("oak_trapdoor", "false", "false"));
+        world.states.insert(fence_gate, gate_id("false", "false"));
+
+        // A redstone block emits only weak power, so it does not carry through stone.
+        world
+            .states
+            .insert(source, registered(reg, "redstone_block", &[]));
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[source]);
+        assert_eq!(
+            world.state_at(iron_trapdoor),
+            trapdoor_id("iron_trapdoor", "false", "false")
+        );
+        assert_eq!(
+            world.state_at(oak_trapdoor),
+            trapdoor_id("oak_trapdoor", "false", "false")
+        );
+        assert_eq!(world.state_at(fence_gate), gate_id("false", "false"));
+        assert!(world.sounds.is_empty());
+
+        // A wall lever mounted on the west face of `conductor` (facing west)
+        // strongly powers `conductor`, opening all three on its far faces.
+        let lever_on = registered(
+            reg,
+            "lever",
+            &[("face", "wall"), ("facing", "west"), ("powered", "true")],
+        );
+        world.states.insert(source, lever_on);
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[source]);
+        assert_eq!(
+            world.state_at(iron_trapdoor),
+            trapdoor_id("iron_trapdoor", "true", "true")
+        );
+        assert_eq!(
+            world.state_at(oak_trapdoor),
+            trapdoor_id("oak_trapdoor", "true", "true")
+        );
+        assert_eq!(world.state_at(fence_gate), gate_id("true", "true"));
+        if crate::block_behaviour_facts_test_ready() {
+            let mut sounds = std::mem::take(&mut world.sounds);
+            sounds.sort();
+            assert_eq!(
+                sounds,
+                [
+                    (oak_trapdoor, "block.wooden_trapdoor.open".to_string()),
+                    (fence_gate, "block.fence_gate.open".to_string()),
+                    (iron_trapdoor, "block.iron_trapdoor.open".to_string()),
+                ]
+            );
+        }
+
+        // Turning the lever off closes all three through the same conductor.
+        world.sounds.clear();
+        let lever_off = registered(
+            reg,
+            "lever",
+            &[("face", "wall"), ("facing", "west"), ("powered", "false")],
+        );
+        world.states.insert(source, lever_off);
+        RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[source]);
+        assert_eq!(
+            world.state_at(iron_trapdoor),
+            trapdoor_id("iron_trapdoor", "false", "false")
+        );
+        assert_eq!(
+            world.state_at(oak_trapdoor),
+            trapdoor_id("oak_trapdoor", "false", "false")
+        );
+        assert_eq!(world.state_at(fence_gate), gate_id("false", "false"));
+        if crate::block_behaviour_facts_test_ready() {
+            let mut sounds = std::mem::take(&mut world.sounds);
+            sounds.sort();
+            assert_eq!(
+                sounds,
+                [
+                    (oak_trapdoor, "block.wooden_trapdoor.close".to_string()),
+                    (fence_gate, "block.fence_gate.close".to_string()),
+                    (iron_trapdoor, "block.iron_trapdoor.close".to_string()),
+                ]
             );
         }
     }

@@ -1337,7 +1337,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),
         pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         seen: Mutex::new(HashSet::new()),
-        chunks: Mutex::new(HashSet::new()),
+        chunks: Mutex::new(sent),
         chunk_ack: Mutex::new(chunk_ack),
         gen_sources: Mutex::new(gen),
         xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
@@ -1391,11 +1391,16 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     if authenticated {
         mark_authenticated(me.eid);
     }
-    let retry_chunks = me
-        .chunk_ack
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .has_pending();
+    // Seed `retry_chunks` with the same condition `chunk_send_pass_locked`
+    // returns: the initial 3x3 batch drains `chunk_ack.pending` to empty, so
+    // checking only `has_pending()` would leave outer rings of `view` unpumped
+    // until a 2s idle timeout or a subsequent ack. Lock order: `chunk_ack -> chunks`.
+    let full_window = ChunkWindow::at(sx, sz, view);
+    let retry_chunks = {
+        let ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+        let chunks = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        ack.has_pending() || full_window.unsent(&chunks).next().is_some()
+    };
     if !me.enter_play_wire(compression, chunk_delivery) {
         return None;
     }
@@ -1453,8 +1458,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         // never park the locks login admission and the tick's block-entity
         // path need — the W12 deadlock was exactly this edge (`clients()` held
         // across a blocking `sock` write while the tick held `SAVE_LOCK`
-        // waiting on `clients()`).
-        *me.chunks.lock().unwrap_or_else(|e| e.into_inner()) = sent;
+        // waiting on `clients()`). Registration also stays after the initial
+        // `stream_chunks` + `enter_play_wire` + `PlayerLogin` handoff so the
+        // main tick thread's `chunk_send_tick()` never races with raw-socket
+        // streaming or blocks on `me.chunk_ack` during initial worldgen.
         let others: Vec<Arc<Client>> = {
             let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
             cls.iter().cloned().collect()

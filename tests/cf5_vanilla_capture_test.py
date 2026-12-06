@@ -554,11 +554,24 @@ class VanillaCorpusComparisonTest(PinnedJarFixture):
         corpus = self.write_corpus()
         receipt, verdict, codes = self.verify(corpus)
         self.assertEqual(verdict, "PASS", receipt["findings"])
+        self.assertEqual(receipt["repeat_parity_verdict"], "PASS")
+        self.assertEqual(receipt["vanilla_parity_verdict"], "PASS")
         block = receipt["vanilla_corpus_comparison"]
         self.assertTrue(block["ok"])
+        self.assertEqual(block["verdict"], "PASS")
+        self.assertEqual(
+            block["thresholds"],
+            {
+                "tolerance": cf5.DEFAULT_VANILLA_TOLERANCE,
+                "min_psnr": cf5.DEFAULT_VANILLA_MIN_PSNR,
+                "min_within_tolerance_percent": cf5.DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT,
+            },
+        )
         self.assertEqual(set(block["frames"]), set(self.CORPUS_FRAMES))
         for name in self.CORPUS_FRAMES:
             metrics = block["frames"][name]
+            self.assertTrue(metrics["passed"], metrics)
+            self.assertEqual(metrics["failures"], [])
             self.assertTrue(math.isinf(metrics["psnr"]), metrics)
             for channel in "rgba":
                 self.assertEqual(metrics["mae"][channel], 0.0)
@@ -616,6 +629,63 @@ class VanillaCorpusComparisonTest(PinnedJarFixture):
         self.assertTrue(any("03_megu_natural_cave_skylight.png" in f["detail"]
                             for f in receipt["findings"]
                             if f["code"] == "vanilla_corpus_frame_absent"))
+        gaps = receipt["vanilla_corpus_comparison"]["coverage_gap"]
+        gap_frames = {entry["frame"] for entry in gaps}
+        self.assertIn("03_megu_natural_cave_skylight.png", gap_frames)
+        for entry in gaps:
+            self.assertEqual(entry["status"], "coverage_gap")
+            self.assertNotIn(entry["frame"], self.CORPUS_FRAMES)
+
+    def test_divergent_vanilla_frame_fails_vanilla_parity_without_false_green(self):
+        # Deterministic Megu-vs-Megu repeat parity passes, while the vanilla
+        # corpus frame has severe pixel divergence (PSNR ~9 dB, 0% within tol 2).
+        divergent = gradient(seed=90)
+        corpus = self.write_corpus({DAY_FRAME: divergent, GUI_FRAME: self.megu_rgba})
+        receipt, verdict, codes = self.verify(corpus)
+        self.assertEqual(receipt["repeat_parity_verdict"], "PASS")
+        self.assertEqual(receipt["vanilla_parity_verdict"], "FAIL")
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("vanilla_parity_threshold", codes)
+        block = receipt["vanilla_corpus_comparison"]
+        self.assertFalse(block["ok"])
+        self.assertEqual(block["verdict"], "FAIL")
+        self.assertFalse(block["frames"][DAY_FRAME]["passed"])
+        self.assertTrue(block["frames"][DAY_FRAME]["failures"])
+        self.assertLess(block["frames"][DAY_FRAME]["psnr"], cf5.DEFAULT_VANILLA_MIN_PSNR)
+        self.assertTrue(block["frames"][GUI_FRAME]["passed"])
+
+        # CLI must also exit non-zero and report separated verdicts.
+        receipt_path = self.root / "divergent-receipt.json"
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cf5.main([
+                "--compare", "--run1", str(self.run1), "--run2", str(self.run2),
+                "--vanilla-corpus", str(corpus), "--out", str(receipt_path),
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("repeat_parity=PASS", out.getvalue())
+        self.assertIn("vanilla_parity=FAIL", out.getvalue())
+        self.assertIn("ERROR vanilla_parity_threshold", err.getvalue())
+
+    def test_custom_vanilla_thresholds_fail_when_strict_and_pass_when_relaxed(self):
+        shifted_rgba = shifted(self.megu_rgba, [(x, 0) for x in range(16)], delta=10)
+        corpus = self.write_corpus({DAY_FRAME: shifted_rgba, GUI_FRAME: self.megu_rgba})
+        receipt, verdict, codes = self.verify(
+            corpus, vanilla_min_psnr=40.0, vanilla_min_within_tolerance_percent=99.0
+        )
+        self.assertEqual(verdict, "FAIL")
+        self.assertEqual(receipt["repeat_parity_verdict"], "PASS")
+        self.assertEqual(receipt["vanilla_parity_verdict"], "FAIL")
+        self.assertFalse(receipt["vanilla_corpus_comparison"]["ok"])
+        self.assertIn("vanilla_parity_threshold", codes)
+
+        relaxed, verdict, codes = self.verify(
+            corpus, vanilla_min_psnr=10.0, vanilla_min_within_tolerance_percent=50.0
+        )
+        self.assertEqual(verdict, "PASS", relaxed["findings"])
+        self.assertEqual(relaxed["vanilla_parity_verdict"], "PASS")
+        self.assertTrue(relaxed["vanilla_corpus_comparison"]["ok"])
+        self.assertNotIn("vanilla_parity_threshold", codes)
 
     def test_blank_vanilla_frame_fails_closed(self):
         corpus = self.write_corpus({DAY_FRAME: bytes(VIEW_W * VIEW_H * 4),

@@ -54,7 +54,10 @@ also exists in the Megu run is compared with per-channel MAE/RMSE, PSNR,
 mean luminance delta and within-tolerance percentage, after both sides pass
 provenance and non-blank verification. Results land under
 `vanilla_corpus_comparison` in the receipt; a missing corpus frame, stale
-provenance, or an unreadable corpus fails the proof closed.
+provenance, an unreadable corpus, or a frame that misses the PSNR /
+within-tolerance thresholds fails `vanilla_parity_verdict` closed (without
+masking `repeat_parity_verdict`), and Megu-only scenes with no vanilla
+counterpart are recorded explicitly under `coverage_gap`.
 
 Exit: 0 PASS, 1 FAIL, 2 unreadable input / bad usage.
 
@@ -98,6 +101,13 @@ ANCHOR_FRAMES = (
     "04_menu_blur_and_outline.png",
 )
 MIN_GALLERY_FRAMES = 7
+
+# Explicit cross-engine vanilla corpus parity thresholds. A vanilla corpus
+# comparison only reports `ok: true` / `vanilla_parity_verdict: "PASS"` when
+# every compared frame satisfies both thresholds.
+DEFAULT_VANILLA_TOLERANCE = 2
+DEFAULT_VANILLA_MIN_PSNR = 30.0
+DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT = 95.0
 
 # Sidecar fields copied into the receipt: the pixel evidence a reviewer reads
 # without opening the sidecar itself.
@@ -289,14 +299,22 @@ def compare_pair(label, base, current, profile, findings, strict=True):
     }
 
 
-def compare_vanilla_corpus(run_dir, corpus_dir, findings, tolerance=2):
+def compare_vanilla_corpus(
+    run_dir,
+    corpus_dir,
+    findings,
+    tolerance=DEFAULT_VANILLA_TOLERANCE,
+    min_psnr=DEFAULT_VANILLA_MIN_PSNR,
+    min_within_tolerance_percent=DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT,
+):
     """Compare each vanilla-client corpus frame against the Megu run.
 
-    Only matching frame names are compared; a Megu frame the corpus does not
-    carry is optional evidence (a Megu-only scene) and stays a warning. The
-    corpus is the reference side, so a corpus frame with no Megu counterpart,
-    an unreadable corpus directory, or missing/stale provenance on either
-    side is an error — the comparison fails closed rather than skipping.
+    Only matching frame names are compared; Megu frames that the corpus does
+    not carry are recorded explicitly under ``coverage_gap`` (and logged as
+    warnings) rather than silently skipped. The corpus is the reference side,
+    so a corpus frame with no Megu counterpart, an unreadable corpus directory,
+    missing/stale provenance on either side, or a frame failing the explicit
+    PSNR / within-tolerance thresholds fails closed with ``ok: False``.
     Metrics come from `cf5_vanilla_capture.compare_frames_rgba`; both sides
     must additionally pass the non-blank health bar before their pixels are
     measured.
@@ -304,7 +322,14 @@ def compare_vanilla_corpus(run_dir, corpus_dir, findings, tolerance=2):
     block = {
         "corpus": str(corpus_dir),
         "tolerance": tolerance,
+        "thresholds": {
+            "tolerance": tolerance,
+            "min_psnr": min_psnr,
+            "min_within_tolerance_percent": min_within_tolerance_percent,
+        },
         "frames": {},
+        "coverage_gap": [],
+        "verdict": "FAIL",
         "ok": False,
     }
     try:
@@ -317,9 +342,11 @@ def compare_vanilla_corpus(run_dir, corpus_dir, findings, tolerance=2):
     except parity.FrameError as failure:
         error(findings, "vanilla_corpus_run_unreadable", str(failure))
         return block
-    errors_before = sum(1 for f in findings if f["severity"] == "error")
+    findings_start = len(findings)
+    megu_name_set = set(megu_names)
+    corpus_name_set = set(corpus_names)
     for name in corpus_names:
-        if name not in set(megu_names):
+        if name not in megu_name_set:
             error(findings, "vanilla_corpus_missing_frame",
                   f"{corpus_dir}: vanilla corpus frame {name} has no Megu "
                   f"counterpart in {run_dir}")
@@ -339,31 +366,67 @@ def compare_vanilla_corpus(run_dir, corpus_dir, findings, tolerance=2):
                   f"{name}: Megu {megu.width}x{megu.height} != vanilla "
                   f"{vanilla.width}x{vanilla.height}")
             continue
+        frame_errors_start = len(findings)
         for side, frame in (("megu", megu), ("vanilla", vanilla)):
             failures = vanilla_capture.frame_health_failures(
                 f"{name}[{side}]", frame.width, frame.height, frame.rgba
             )
             for failure in failures:
                 error(findings, "vanilla_corpus_blank_frame", failure)
-        if any(f["severity"] == "error" and name in f["detail"]
-               for f in findings[errors_before:]):
+        if any(f["severity"] == "error" for f in findings[frame_errors_start:]):
             continue
-        block["frames"][name] = vanilla_capture.compare_frames_rgba(
+        metrics = vanilla_capture.compare_frames_rgba(
             name, megu.width, megu.height, megu.rgba, vanilla.rgba, tolerance
         )
+        frame_failures = []
+        if metrics["psnr"] < min_psnr:
+            frame_failures.append(
+                f"PSNR {metrics['psnr']:.2f} dB < {min_psnr:.2f} dB"
+            )
+        if metrics["within_tolerance_percent"] < min_within_tolerance_percent:
+            frame_failures.append(
+                f"within_tolerance_percent {metrics['within_tolerance_percent']:.2f}% "
+                f"(tol {tolerance}) < {min_within_tolerance_percent:.2f}%"
+            )
+        metrics["passed"] = not frame_failures
+        metrics["failures"] = frame_failures
+        if frame_failures:
+            error(
+                findings,
+                "vanilla_parity_threshold",
+                f"{name}: failed vanilla parity thresholds ({'; '.join(frame_failures)})",
+            )
+        block["frames"][name] = metrics
     for name in megu_names:
-        if name not in set(corpus_names):
+        if name not in corpus_name_set:
+            block["coverage_gap"].append(
+                {
+                    "frame": name,
+                    "status": "coverage_gap",
+                    "reason": "no_vanilla_corpus_counterpart",
+                }
+            )
             warning(findings, "vanilla_corpus_frame_absent",
                     f"{run_dir}: Megu frame {name} has no vanilla corpus "
-                    "counterpart; it is not cross-engine compared")
-    block["ok"] = not any(
-        f["severity"] == "error" for f in findings[errors_before:]
+                    "counterpart (coverage_gap; not cross-engine compared)")
+    block["ok"] = bool(block["frames"]) and not any(
+        f["severity"] == "error" for f in findings[findings_start:]
     )
+    block["verdict"] = "PASS" if block["ok"] else "FAIL"
     return block
 
 
-def verify(run1, run2, baseline=None, profile="exact", allow_software=False,
-           vanilla_corpus=None, vanilla_tolerance=2):
+def verify(
+    run1,
+    run2,
+    baseline=None,
+    profile="exact",
+    allow_software=False,
+    vanilla_corpus=None,
+    vanilla_tolerance=DEFAULT_VANILLA_TOLERANCE,
+    vanilla_min_psnr=DEFAULT_VANILLA_MIN_PSNR,
+    vanilla_min_within_tolerance_percent=DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT,
+):
     """Verify a captured gallery pair; return the receipt dictionary."""
     findings = []
     run1 = Path(run1)
@@ -381,20 +444,34 @@ def verify(run1, run2, baseline=None, profile="exact", allow_software=False,
             "baseline", Path(baseline), run1, profile, findings,
             strict=profile == "exact",
         )
+    repeat_parity_verdict = (
+        "FAIL"
+        if any(f["severity"] == "error" for f in findings) or not repeat["ok"]
+        else "PASS"
+    )
     markers = [marker for marker in map(is_software_adapter, adapters) if marker is not None]
     markers.extend(
         marker for marker in map(is_software_adapter, other_adapters) if marker is not None
     )
     hardware = bool(adapters) and not markers
     vanilla_block = None
+    vanilla_parity_verdict = "UNVERIFIED"
     if vanilla_corpus is not None:
         vanilla_block = compare_vanilla_corpus(
-            run1, vanilla_corpus, findings, vanilla_tolerance
+            run1,
+            vanilla_corpus,
+            findings,
+            tolerance=vanilla_tolerance,
+            min_psnr=vanilla_min_psnr,
+            min_within_tolerance_percent=vanilla_min_within_tolerance_percent,
         )
+        vanilla_parity_verdict = "PASS" if vanilla_block["ok"] else "FAIL"
     receipt = {
         "schema": SCHEMA,
         "mode": "compare",
         "verdict": "FAIL" if any(f["severity"] == "error" for f in findings) else "PASS",
+        "repeat_parity_verdict": repeat_parity_verdict,
+        "vanilla_parity_verdict": vanilla_parity_verdict,
         "profile": profile,
         "allow_software_renderer": allow_software,
         "runs": {
@@ -452,8 +529,16 @@ def prepare_run_dir(path, findings):
     return True
 
 
-def capture(out_dir, baseline=None, profile="exact", allow_software=False,
-            vanilla_corpus=None, vanilla_tolerance=2):
+def capture(
+    out_dir,
+    baseline=None,
+    profile="exact",
+    allow_software=False,
+    vanilla_corpus=None,
+    vanilla_tolerance=DEFAULT_VANILLA_TOLERANCE,
+    vanilla_min_psnr=DEFAULT_VANILLA_MIN_PSNR,
+    vanilla_min_within_tolerance_percent=DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT,
+):
     """Run the gallery twice and verify it; return the receipt dictionary."""
     findings = []
     out_dir = Path(out_dir)
@@ -494,8 +579,17 @@ def capture(out_dir, baseline=None, profile="exact", allow_software=False,
     # directories would report a dozen derived failures instead of the one
     # cause, so the receipt keeps the empty shape and the capture finding.
     receipt = (
-        verify(runs["run1"], runs["run2"], baseline, profile, allow_software,
-               vanilla_corpus, vanilla_tolerance)
+        verify(
+            runs["run1"],
+            runs["run2"],
+            baseline,
+            profile,
+            allow_software,
+            vanilla_corpus,
+            vanilla_tolerance,
+            vanilla_min_psnr,
+            vanilla_min_within_tolerance_percent,
+        )
         if captured
         else empty_receipt(profile, allow_software, runs, baseline)
     )
@@ -503,6 +597,8 @@ def capture(out_dir, baseline=None, profile="exact", allow_software=False,
     receipt["out_dir"] = str(out_dir)
     receipt["captures"] = captures
     receipt["findings"] = findings + receipt["findings"]
+    if any(item["severity"] == "error" for item in findings):
+        receipt["repeat_parity_verdict"] = "FAIL"
     receipt["verdict"] = (
         "FAIL" if any(item["severity"] == "error" for item in receipt["findings"]) else "PASS"
     )
@@ -515,6 +611,8 @@ def empty_receipt(profile, allow_software, runs, baseline):
         "schema": SCHEMA,
         "mode": "capture",
         "verdict": "FAIL",
+        "repeat_parity_verdict": "FAIL",
+        "vanilla_parity_verdict": "UNVERIFIED",
         "profile": profile,
         "allow_software_renderer": allow_software,
         "runs": {
@@ -553,19 +651,25 @@ def report(receipt, out_path):
             file=sys.stdout if finding["severity"] == "warning" else sys.stderr,
         )
     verdict = receipt["verdict"]
+    repeat_verdict = receipt.get("repeat_parity_verdict", verdict)
+    vanilla_verdict = receipt.get("vanilla_parity_verdict", "UNVERIFIED")
     frames = len(receipt["frames"])
     adapters = ", ".join(receipt["gpu"]["adapters"]) or "none"
     corpus = receipt.get("vanilla_corpus_comparison")
     if corpus is not None:
         compared = len(corpus["frames"])
+        gaps = len(corpus.get("coverage_gap", ()))
         print(
             f"cf5 pixel proof: vanilla corpus {corpus['corpus']} compared on "
-            f"{compared} frame(s), {'ok' if corpus['ok'] else 'NOT ok'}"
+            f"{compared} frame(s), {gaps} coverage gap(s), "
+            f"{'ok' if corpus['ok'] else 'NOT ok'} "
+            f"(vanilla_parity={vanilla_verdict})"
         )
     where = "" if out_path is None else f" -> {out_path}"
     print(
-        f"cf5 pixel proof: {verdict} ({frames} frames, {receipt['profile']} profile, "
-        f"adapter {adapters}){where}"
+        f"cf5 pixel proof: {verdict} (repeat_parity={repeat_verdict}, "
+        f"vanilla_parity={vanilla_verdict}, {frames} frames, "
+        f"{receipt['profile']} profile, adapter {adapters}){where}"
     )
     if out_path is None:
         write_receipt(receipt, None)
@@ -589,9 +693,19 @@ def main(argv=None):
                         help="real Vanilla 1.21.1 client capture corpus; matching "
                              "frames are cross-engine compared and recorded under "
                              "vanilla_corpus_comparison")
-    parser.add_argument("--vanilla-tolerance", type=int, default=2,
+    parser.add_argument("--vanilla-tolerance", type=int,
+                        default=DEFAULT_VANILLA_TOLERANCE,
                         help="per-pixel channel tolerance for the vanilla corpus "
-                             "within-tolerance metric (default: 2)")
+                             f"within-tolerance metric (default: {DEFAULT_VANILLA_TOLERANCE})")
+    parser.add_argument("--vanilla-min-psnr", type=float,
+                        default=DEFAULT_VANILLA_MIN_PSNR,
+                        help="minimum PSNR (dB) required for a vanilla corpus frame "
+                             f"to pass vanilla parity (default: {DEFAULT_VANILLA_MIN_PSNR})")
+    parser.add_argument("--vanilla-min-within-percent", type=float,
+                        default=DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT,
+                        help="minimum percentage of pixels within --vanilla-tolerance "
+                             "required for a vanilla corpus frame to pass vanilla parity "
+                             f"(default: {DEFAULT_VANILLA_MIN_WITHIN_TOLERANCE_PERCENT})")
     parser.add_argument("--profile", choices=("exact", "adapter"), default="exact",
                         help="comparison policy (default: exact)")
     parser.add_argument("--out", help="receipt path (default: stdout)")
@@ -610,14 +724,16 @@ def main(argv=None):
             receipt = verify(
                 args.run1, args.run2, args.baseline, args.profile,
                 args.allow_software_renderer, args.vanilla_corpus,
-                args.vanilla_tolerance,
+                args.vanilla_tolerance, args.vanilla_min_psnr,
+                args.vanilla_min_within_percent,
             )
         else:
             if not args.out_dir:
                 parser.error("--capture needs --out-dir DIR")
             receipt = capture(
                 args.out_dir, args.baseline, args.profile, args.allow_software_renderer,
-                args.vanilla_corpus, args.vanilla_tolerance,
+                args.vanilla_corpus, args.vanilla_tolerance, args.vanilla_min_psnr,
+                args.vanilla_min_within_percent,
             )
     except OSError as failure:
         print(f"cf5 pixel proof: ERROR {failure}", file=sys.stderr)

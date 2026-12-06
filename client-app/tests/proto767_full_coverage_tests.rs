@@ -256,7 +256,8 @@ fn recipes_body() -> Vec<u8> {
         &ingredient(5),
         &item_stack(9, 1),
         &[0x00],
-        // 1 crafting_shapeless: group, category, count, ingredients, result, show
+        // 1 crafting_shapeless: group, category, count, ingredients, result
+        // (1.21.1 `czj$a` has no `show_notification` byte).
         &utf("minecraft:shapeless"),
         &vi(1),
         &utf("logs"),
@@ -265,7 +266,6 @@ fn recipes_body() -> Vec<u8> {
         &ingredient(5),
         &ingredient(6),
         &item_stack(9, 4),
-        &[0x01],
         // 2 crafting_special_armordye: one CraftingBookCategory
         &utf("minecraft:special"),
         &vi(2),
