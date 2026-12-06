@@ -18968,6 +18968,10 @@ fn entity_rig_pose_with_skins(
         }
         return pose;
     };
+    if Some(eid) != live.world.local_player_entity_id {
+        pose.player_parts_mask = visual.skin_layers_mask;
+        pose.main_hand_left = !visual.main_hand_right;
+    }
     pose.base.baby = visual.is_baby;
     pose.base.sneaking |= visual.crouching;
     pose.base.swimming |= visual.swimming;

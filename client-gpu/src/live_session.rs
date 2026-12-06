@@ -13372,7 +13372,8 @@ impl LiveSession {
             | PlayEvent::ContainerSetContent { .. }
             | PlayEvent::ContainerSetSlot { .. }
             | PlayEvent::ContainerSetData { .. }
-            | PlayEvent::SetCarriedItem(..)) => self.apply_play_inventory_screen_event(event),
+            | PlayEvent::SetCarriedItem(..)
+            | PlayEvent::SetEntityMotion { .. }) => self.apply_play_inventory_screen_event(event),
             event @ (PlayEvent::SetHealth { .. }
             | PlayEvent::SetExperience { .. }
             | PlayEvent::SystemChat { .. }
@@ -14596,6 +14597,22 @@ impl LiveSession {
                     self.hud.selected_slot = slot as usize;
                     self.sync_hud_map();
                     self.bump_hud_revision();
+                }
+            }
+            PlayEvent::SetEntityMotion { eid, vx, vy, vz }
+                if Some(eid) == self.player_entity_id
+                    && self.riding_vehicle.is_none()
+                    && vx.is_finite()
+                    && vy.is_finite()
+                    && vz.is_finite() =>
+            {
+                // Vanilla `ClientPacketListener.handleSetEntityMotion`:
+                // apply server knockback/explosion/wind-charge velocity
+                // (already decoded to blocks/tick by `wire_velocity`) to local
+                // player prediction when not riding a vehicle.
+                self.physics_state.vel = [vx, vy, vz];
+                if vy > 0.0 {
+                    self.physics_state.on_ground = false;
                 }
             }
             _ => {}
@@ -15987,13 +16004,20 @@ impl LiveSession {
         if data_kept & RESPAWN_KEEP_TRACKED_DATA == 0 {
             self.sneaking = false;
         }
-        self.hurt_flash_alpha = 0.0;
-        self.local_hurt = None;
-        // A respawn builds a fresh player entity, so its powder-snow counter
-        // starts at zero (`Entity.tick` only accumulates on the new entity).
-        self.ticks_frozen = 0;
+        self.reset_local_ephemeral_effects();
         self.pending_end_credits = false;
         self.bump_hud_revision();
+    }
+
+    /// Clear transient local-player visual/input state that must never leak
+    /// across a respawn or dimension change (hurt flash, powder-snow freeze
+    /// vignette, active item use, and active block digging).
+    fn reset_local_ephemeral_effects(&mut self) {
+        self.hurt_flash_alpha = 0.0;
+        self.local_hurt = None;
+        self.ticks_frozen = 0;
+        self.mining = MiningState::default();
+        self.item_use = ItemUseState::default();
     }
 
     fn reset_local_physics_for_respawn(&mut self) {
@@ -16084,6 +16108,7 @@ impl LiveSession {
         self.render_frame_pose = None;
         self.reset_physics_interpolation();
         self.reset_local_physics_for_respawn();
+        self.reset_local_ephemeral_effects();
         self.sleeping = false;
         if !keep_tracked_data {
             self.sneaking = false;
@@ -19260,7 +19285,7 @@ fn surface_kind_by_name(name: &str) -> SurfaceKind {
         SurfaceKind::BlueIce
     } else if base.ends_with("packed_ice") {
         SurfaceKind::PackedIce
-    } else if base.ends_with("_ice") {
+    } else if base == "ice" || base.ends_with("_ice") {
         SurfaceKind::Ice
     } else if base.ends_with("slime_block") {
         SurfaceKind::Slime
@@ -19298,10 +19323,9 @@ fn has_vine_segment(path: &str) -> bool {
 /// ([`state_block_name`]: version-pack registry, then the `BlockTable`'s own
 /// per-state names, then the synced `MRS1` mod registry), so a modded or
 /// dynamic block state classifies by its real `namespace:name` instead of
-/// falling through to `Normal`. Only a nameless state — `BlockTable::builtin()`
-/// without a version-pack registry — falls back to the pinned vanilla state-id
-/// ranges, which is that table's only identity (debt: give the builtin table
-/// its names, then delete the id ranges).
+/// falling through to `Normal`. Resolution goes strictly through the loaded
+/// block registry (`state_block_name` → `surface_kind_by_name`) with no
+/// hardcoded numeric block-state IDs.
 fn surface_kind(
     world: &WorldState,
     mod_registry: Option<&ClientModRegistry>,
@@ -19310,36 +19334,8 @@ fn surface_kind(
     let Some(state_id) = world.get_block_state(pos[0], pos[1], pos[2]) else {
         return SurfaceKind::Normal;
     };
-    match state_block_name(world, mod_registry, state_id) {
-        Some(name) => surface_kind_by_name(name),
-        None => surface_kind_by_state_id(state_id),
-    }
-}
-
-/// Nameless-state fallback: the vanilla 1.21.1 state-id ranges of the surface
-/// families (`BlockTable::builtin()` with no registry open). Modded dynamic
-/// ids start at `STATE_COUNT = 26_684`, far above every range here, so they can
-/// never collide; a named state never reaches this function.
-fn surface_kind_by_state_id(state_id: u32) -> SurfaceKind {
-    match state_id {
-        5780 => SurfaceKind::Ice,
-        10746 => SurfaceKind::PackedIce,
-        12941 => SurfaceKind::BlueIce,
-        10364 => SurfaceKind::Slime,
-        19445 => SurfaceKind::Honey,
-        5850 => SurfaceKind::SoulSand,
-        2004 => SurfaceKind::Cobweb,
-        4654..=4661 => SurfaceKind::Ladder,
-        6837..=6868 => SurfaceKind::Vine,
-        // weeping_vines(18611..=18636) + plant(18637),
-        // twisting_vines(18638..=18663) + plant(18664).
-        18611..=18664 => SurfaceKind::Vine,
-        // cave_vines(24769..=24820) + plant(24821..=24822).
-        24769..=24822 => SurfaceKind::Vine,
-        18372..=18403 => SurfaceKind::Scaffolding,
-        22318 => SurfaceKind::PowderSnow,
-        _ => SurfaceKind::Normal,
-    }
+    state_block_name(world, mod_registry, state_id)
+        .map_or(SurfaceKind::Normal, surface_kind_by_name)
 }
 
 /// `Item.getUseAnimation` → the first-person pose it drives. `SPYGLASS`,
@@ -20461,6 +20457,82 @@ mod tests {
         ] {
             assert_eq!(surface_kind_by_name(name), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn w15_set_entity_motion_updates_local_player_velocity_and_ignores_other_eids() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.player_entity_id = Some(42);
+        live.physics_state.on_ground = true;
+        live.physics_state.vel = [0.0, 0.0, 0.0];
+
+        live.apply_play(
+            PlayEvent::SetEntityMotion {
+                eid: 99,
+                vx: 0.5,
+                vy: 0.4,
+                vz: -0.25,
+            },
+            None,
+        )
+        .expect("apply other eid motion");
+        assert_eq!(live.physics_state.vel, [0.0, 0.0, 0.0]);
+        assert!(live.physics_state.on_ground);
+
+        live.apply_play(
+            PlayEvent::SetEntityMotion {
+                eid: 42,
+                vx: 0.5,
+                vy: 0.4,
+                vz: -0.25,
+            },
+            None,
+        )
+        .expect("apply local player motion");
+        assert!((live.physics_state.vel[0] - 0.5).abs() < 1e-9);
+        assert!((live.physics_state.vel[1] - 0.4).abs() < 1e-9);
+        assert!((live.physics_state.vel[2] - (-0.25)).abs() < 1e-9);
+        assert!(!live.physics_state.on_ground);
+    }
+
+    #[test]
+    fn w15_reset_dimension_clears_ephemeral_hurt_freeze_mining_and_item_use() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.hurt_flash_alpha = 0.85;
+        live.local_hurt = Some(LocalHurtAnimation {
+            yaw_deg: 45.0,
+            elapsed_secs: 0.1,
+        });
+        live.ticks_frozen = 140;
+        live.mining.target = Some(([1, 64, 1], 1));
+        live.mining.progress = 0.6;
+        live.item_use.active = true;
+
+        live.reset_dimension(None);
+
+        assert_eq!(live.hurt_flash_alpha, 0.0);
+        assert!(live.local_hurt.is_none());
+        assert_eq!(live.ticks_frozen, 0);
+        assert!(live.mining.target.is_none());
+        assert_eq!(live.mining.progress, 0.0);
+        assert!(!live.is_using_item());
+    }
+
+    #[test]
+    fn w15_surface_kind_classifies_by_block_name_without_numeric_ids() {
+        assert_eq!(surface_kind_by_name("minecraft:ice"), SurfaceKind::Ice);
+        assert_eq!(surface_kind_by_name("minecraft:packed_ice"), SurfaceKind::PackedIce);
+        assert_eq!(surface_kind_by_name("minecraft:blue_ice"), SurfaceKind::BlueIce);
+        assert_eq!(surface_kind_by_name("minecraft:slime_block"), SurfaceKind::Slime);
+        assert_eq!(surface_kind_by_name("minecraft:honey_block"), SurfaceKind::Honey);
+        assert_eq!(surface_kind_by_name("minecraft:soul_sand"), SurfaceKind::SoulSand);
+        assert_eq!(surface_kind_by_name("minecraft:cobweb"), SurfaceKind::Cobweb);
+        assert_eq!(surface_kind_by_name("minecraft:powder_snow"), SurfaceKind::PowderSnow);
+        assert_eq!(surface_kind_by_name("minecraft:ladder"), SurfaceKind::Ladder);
+        assert_eq!(surface_kind_by_name("minecraft:scaffolding"), SurfaceKind::Scaffolding);
+        assert_eq!(surface_kind_by_name("minecraft:weeping_vines"), SurfaceKind::Vine);
+        assert_eq!(surface_kind_by_name("create:brass_ladder"), SurfaceKind::Ladder);
+        assert_eq!(surface_kind_by_name("minecraft:stone"), SurfaceKind::Normal);
     }
 
     /// OVL-5 regression: the vignette channel is a `Gui.vignetteBrightness`

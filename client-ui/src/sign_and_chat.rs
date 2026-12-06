@@ -1004,6 +1004,139 @@ pub fn scaled_chat_line_height(chat_scale: f64, line_height: i32) -> i32 {
     ((line_height.max(1) as f32) * scale).round().max(1.0) as i32
 }
 
+/// Vanilla `ChatComponent.getLineHeight()` with `options.chatLineSpacing`
+/// (`(int)(line_height * (chatLineSpacing + 1.0))`), scaled by `chatScale`.
+pub fn scaled_chat_line_step(chat_scale: f64, chat_line_spacing: f64, base_line_height: i32) -> i32 {
+    let spacing = if chat_line_spacing.is_finite() {
+        chat_line_spacing.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let spaced = ((base_line_height.max(1) as f64) * (1.0 + spacing)).round() as i32;
+    scaled_chat_line_height(chat_scale, spaced)
+}
+
+/// Vanilla `ChatComponent.getHeight()` (`chat_height_px(h) * chat_scale`).
+pub fn scaled_chat_max_height(chat_scale: f64, chat_height: f64) -> i32 {
+    let scale = chat_scale_factor(chat_scale);
+    if scale <= 0.0 {
+        return 0;
+    }
+    let clamped = if chat_height.is_finite() {
+        chat_height.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ((crate::vanilla_options::chat_height_px(clamped) as f32) * scale).floor() as i32
+}
+
+/// Vanilla `ChatComponent.render` text alpha: `chatOpacity * 0.9 + 0.1` mapped
+/// to `0..=255` (`0.0` still leaves 10% legibility, matching vanilla).
+pub fn chat_text_alpha(chat_opacity: f64) -> u8 {
+    let op = if chat_opacity.is_finite() {
+        chat_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ((op * 0.9 + 0.1) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Vanilla `Options.getBackgroundOpacity`: `text_background_opacity` (`0..=1`)
+/// mapped to `0..=255`.
+pub fn chat_background_alpha(text_background_opacity: f64) -> u8 {
+    let op = if text_background_opacity.is_finite() {
+        text_background_opacity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (op * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Resolved vanilla chat layout and opacity parameters derived from
+/// [`crate::vanilla_options::VanillaOptions`] (`ChatOptionsScreen` and
+/// `AccessibilityOptionsScreen`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatRenderOptions {
+    pub visibility: ChatVisibilityPolicy,
+    pub scale: f32,
+    pub width_px: i32,
+    pub max_height_focused_px: i32,
+    pub max_height_unfocused_px: i32,
+    pub line_step_px: i32,
+    pub text_alpha: u8,
+    pub background_alpha: u8,
+}
+
+impl ChatRenderOptions {
+    /// Resolve all live chat layout/opacity fields from `opts` for a HUD
+    /// viewport whose usable chat lane width is `viewport_px`.
+    pub fn from_vanilla(
+        opts: &crate::vanilla_options::VanillaOptions,
+        base_line_height: i32,
+        viewport_px: i32,
+    ) -> Self {
+        Self {
+            visibility: ChatVisibilityPolicy::from_id(opts.chat_visibility),
+            scale: chat_scale_factor(opts.chat_scale),
+            width_px: scaled_chat_window_width(opts.chat_scale, opts.chat_width, viewport_px),
+            max_height_focused_px: scaled_chat_max_height(
+                opts.chat_scale,
+                opts.chat_height_focused,
+            ),
+            max_height_unfocused_px: scaled_chat_max_height(
+                opts.chat_scale,
+                opts.chat_height_unfocused,
+            ),
+            line_step_px: scaled_chat_line_step(
+                opts.chat_scale,
+                opts.chat_line_spacing,
+                base_line_height,
+            ),
+            text_alpha: chat_text_alpha(opts.chat_opacity),
+            background_alpha: chat_background_alpha(opts.text_background_opacity),
+        }
+    }
+
+    /// `true` when chat rows must not be painted (`Hidden` or `chat_scale == 0`).
+    pub const fn is_hidden(&self) -> bool {
+        self.visibility.hides_chat() || self.scale <= 0.0 || self.width_px <= 0
+    }
+
+    /// Maximum visible scrollback rows for the focused (`chat.open`) or
+    /// unfocused HUD state.
+    pub fn max_visible_lines(&self, focused: bool) -> usize {
+        if self.is_hidden() || self.line_step_px <= 0 {
+            return 0;
+        }
+        let max_h = if focused {
+            self.max_height_focused_px
+        } else {
+            self.max_height_unfocused_px
+        };
+        (max_h / self.line_step_px).max(0) as usize
+    }
+
+    /// Apply `chat_opacity` to a base text color.
+    pub const fn text_color(&self, base: crate::draw::UiColor) -> crate::draw::UiColor {
+        let a = ((base.a as u16 * self.text_alpha as u16) + 127) / 255;
+        crate::draw::UiColor::rgba(base.r, base.g, base.b, a as u8)
+    }
+
+    /// Apply `text_background_opacity` to a base row backdrop color.
+    pub const fn background_color(&self, base: crate::draw::UiColor) -> crate::draw::UiColor {
+        crate::draw::UiColor::rgba(base.r, base.g, base.b, self.background_alpha)
+    }
+
+    /// `true` when a scrollback line survives `chat_visibility` (`SystemOnly`
+    /// drops `<Player>` chat lines while keeping server/system lines).
+    pub fn allows_line(&self, line: &str) -> bool {
+        let is_player_chat = line
+            .strip_prefix('<')
+            .is_some_and(|rest| rest.contains('>'));
+        self.visibility.allows(!is_player_chat)
+    }
+}
+
 /// `ChatListener.handleSystemMessage`'s `hideMatchedNames` gate: `true`
 /// when the line's `<Name>` sender is one the client hides, so the whole
 /// message never reaches the chat HUD.
@@ -1121,5 +1254,41 @@ mod chat_option_policy_tests {
         assert_eq!(released_chat_entries(1.0, 5, &stamps, 3), 0);
         assert_eq!(released_chat_entries(1.0, 25, &stamps, 3), 2);
         assert_eq!(released_chat_entries(1.0, 50, &stamps, 3), 3);
+    }
+
+    #[test]
+    fn chat_render_options_wires_vanilla_chat_and_accessibility_settings() {
+        let mut opts = crate::vanilla_options::VanillaOptions::default();
+        let full = ChatRenderOptions::from_vanilla(&opts, 10, 600);
+        assert!(!full.is_hidden());
+        assert_eq!(full.width_px, 320);
+        assert_eq!(full.line_step_px, 10);
+        assert_eq!(full.text_alpha, 255);
+        assert_eq!(full.background_alpha, 128);
+        assert!(full.max_visible_lines(true) > full.max_visible_lines(false));
+
+        // Adjusting width, line spacing, opacity, and background opacity flows through.
+        opts.chat_width = 0.5;
+        opts.chat_line_spacing = 0.5;
+        opts.chat_opacity = 0.0;
+        opts.text_background_opacity = 0.25;
+        let tuned = ChatRenderOptions::from_vanilla(&opts, 10, 600);
+        assert_eq!(tuned.width_px, 180);
+        assert_eq!(tuned.line_step_px, 15);
+        assert_eq!(tuned.text_alpha, 26); // 0.1 * 255 rounded
+        assert_eq!(tuned.background_alpha, 64);
+
+        // SystemOnly filters `<Player>` chat while keeping system messages.
+        opts.chat_visibility = crate::vanilla_options::CHAT_VISIBILITY_COMMANDS;
+        let sys_only = ChatRenderOptions::from_vanilla(&opts, 10, 600);
+        assert!(!sys_only.is_hidden());
+        assert!(!sys_only.allows_line("<Steve> hello"));
+        assert!(sys_only.allows_line("Steve joined the game"));
+
+        // Hidden or chat_scale == 0 suppresses all chat rows.
+        opts.chat_visibility = crate::vanilla_options::CHAT_VISIBILITY_HIDDEN;
+        let hidden = ChatRenderOptions::from_vanilla(&opts, 10, 600);
+        assert!(hidden.is_hidden());
+        assert_eq!(hidden.max_visible_lines(true), 0);
     }
 }

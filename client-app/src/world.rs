@@ -3081,8 +3081,113 @@ pub struct TrackedMobEffect {
     pub flags: u8,
 }
 
+/// Vanilla 1.21.1 `PlayerModelPart` bitmask with all 7 skin layers enabled
+/// (`cape | jacket | left_sleeve | right_sleeve | left_pants | right_pants | hat`).
+pub const PLAYER_SKIN_ALL_LAYERS_MASK: u8 = 0x7F;
+
+// Vanilla 1.21.1 `SynchedEntityData` indices (`aka$a.a` / `defineSynchedData`).
+const ENTITY_META_FLAGS: u8 = 0;
+const ENTITY_META_POSE: u8 = 6;
+const LIVING_META_HEALTH: u8 = 9;
+const AGEABLE_META_BABY: u8 = 16;
+
+// Shared `Entity.DATA_SHARED_FLAGS_ID` (index 0) bit flags.
+const ENTITY_FLAG_ON_FIRE: u8 = 0x01;
+const ENTITY_FLAG_CROUCHING: u8 = 0x02;
+const ENTITY_FLAG_SPRINTING: u8 = 0x08;
+const ENTITY_FLAG_SWIMMING: u8 = 0x10;
+const ENTITY_FLAG_INVISIBLE: u8 = 0x20;
+const ENTITY_FLAG_GLOWING: u8 = 0x40;
+
+// Player (`cmx`) synched data indices after `LivingEntity` (0..=14).
+const PLAYER_META_MODE_CUSTOMISATION: u8 = 17;
+const PLAYER_META_MAIN_HAND: u8 = 18;
+
+// Mob & non-living entity synched data indices verified against 1.21.1 `defineSynchedData`.
+const ITEM_ENTITY_META_STACK: u8 = 8;
+const TNT_META_FUSE: u8 = 8;
+const TNT_META_BLOCK_STATE: u8 = 9;
+const ITEM_FRAME_META_ITEM: u8 = 8;
+const ITEM_FRAME_META_ROTATION: u8 = 9;
+const BOAT_META_TYPE: u8 = 11;
+const CREEPER_META_STATE: u8 = 16;
+const CREEPER_META_CHARGED: u8 = 17;
+const WARDEN_META_ANGER: u8 = 16;
+const ENDERMAN_META_CARRIED_BLOCK: u8 = 16;
+const SHEEP_META_WOOL: u8 = 17;
+const SHULKER_META_PEEK: u8 = 17;
+const TAMABLE_META_FLAGS: u8 = 17;
+const TAMABLE_FLAG_TAME: u8 = 0x04;
+const MOB_META_VARIANT_17: u8 = 17;
+const HORSE_META_VARIANT: u8 = 18;
+const VILLAGER_META_DATA: u8 = 18;
+const CAT_META_VARIANT: u8 = 19;
+const PARROT_META_VARIANT: u8 = 19;
+const WITHER_META_INVUL: u8 = 19;
+const WOLF_META_COLLAR: u8 = 20;
+const WOLF_META_VARIANT: u8 = 22;
+const CAT_META_COLLAR: u8 = 22;
+
+/// Typed view over one entity's sorted `set_entity_data` entry slice.
+struct EntityMetadataView<'a>(Option<&'a [DecodedEntityMetadataEntry]>);
+
+impl<'a> EntityMetadataView<'a> {
+    fn get(&self, index: u8) -> Option<&'a crate::protocol::DecodedEntityMetadataValue> {
+        self.0
+            .and_then(|entries| entries.iter().find(|entry| entry.index == index))
+            .map(|entry| &entry.value)
+    }
+
+    fn byte(&self, index: u8) -> Option<u8> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::Byte(bits)) => Some(*bits as u8),
+            _ => None,
+        }
+    }
+
+    fn bool(&self, index: u8) -> Option<bool> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::Bool(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn varint(&self, index: u8) -> Option<i32> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::VarInt(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn finite_float(&self, index: u8) -> Option<f32> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::Float(value))
+                if value.is_finite() =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        }
+    }
+
+    fn block_state(&self, index: u8) -> Option<i32> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::BlockState(state)) => Some(*state),
+            Some(crate::protocol::DecodedEntityMetadataValue::OptionalBlockState(state)) => *state,
+            _ => None,
+        }
+    }
+
+    fn string(&self, index: u8) -> Option<String> {
+        match self.get(index) {
+            Some(crate::protocol::DecodedEntityMetadataValue::String(text)) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Renderer-facing entity fields projected from Protocol 767 metadata and timers.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EntityVisualState {
     pub on_fire: bool,
     pub crouching: bool,
@@ -3095,6 +3200,13 @@ pub struct EntityVisualState {
     pub pose: Option<i32>,
     pub hurt_ticks: u8,
     pub swing_ticks: u8,
+    /// `Player.DATA_PLAYER_MODE_CUSTOMISATION` (index 17, Byte): `PlayerModelPart`
+    /// bitmask (default `0x7F` — all 7 skin layers visible). Only updated for
+    /// `minecraft:player` entities.
+    pub skin_layers_mask: u8,
+    /// `Player.DATA_PLAYER_MAIN_HAND` (index 18, Byte: `0` = Left, `1` = Right).
+    /// Defaults to `true` (Right) and is only updated for `minecraft:player`.
+    pub main_hand_right: bool,
     pub sheep_color: Option<u8>,
     pub sheep_sheared: Option<bool>,
     pub creeper_state: Option<i32>,
@@ -3142,6 +3254,45 @@ pub struct EntityVisualState {
     /// `ItemFrame`/`GlowItemFrame` held-stack projection — `None` for every
     /// other entity and for frames whose metadata never arrived.
     pub item_frame: Option<ItemFrameVisual>,
+}
+
+impl Default for EntityVisualState {
+    fn default() -> Self {
+        Self {
+            on_fire: false,
+            crouching: false,
+            sprinting: false,
+            swimming: false,
+            invisible: false,
+            glowing: false,
+            is_baby: false,
+            health: None,
+            pose: None,
+            hurt_ticks: 0,
+            swing_ticks: 0,
+            skin_layers_mask: PLAYER_SKIN_ALL_LAYERS_MASK,
+            main_hand_right: true,
+            sheep_color: None,
+            sheep_sheared: None,
+            creeper_state: None,
+            creeper_charged: None,
+            villager_data: None,
+            shulker_peek: None,
+            wither_invul_ticks: None,
+            warden_anger: None,
+            enderman_carried_block: None,
+            dropped_item_stack: None,
+            tnt_fuse: None,
+            tnt_block_state: None,
+            mob_variant: None,
+            horse_variant: None,
+            collar_color: None,
+            tame: None,
+            mob_variant_text: None,
+            tropical_fish_variant: None,
+            item_frame: None,
+        }
+    }
 }
 
 /// Renderer-facing projection of one tracked item frame's framed stack.
@@ -6017,214 +6168,136 @@ impl WorldState {
     /// Return the typed visual projection of one tracked entity.
     pub fn entity_visual_state(&self, eid: i32) -> Option<EntityVisualState> {
         let entity = self.entities.get(&eid)?;
-        let metadata = self.entity_metadata.get(&eid);
-        let value = |index: u8| {
-            metadata
-                .and_then(|entries| entries.iter().find(|entry| entry.index == index))
-                .map(|entry| &entry.value)
-        };
-        let flags = match value(0) {
-            Some(crate::protocol::DecodedEntityMetadataValue::Byte(bits)) => *bits as u8,
-            _ => 0,
-        };
-        let as_varint = |index| match value(index) {
-            Some(crate::protocol::DecodedEntityMetadataValue::VarInt(value)) => Some(*value),
-            _ => None,
-        };
-        let as_bool = |index| match value(index) {
-            Some(crate::protocol::DecodedEntityMetadataValue::Bool(value)) => Some(*value),
-            _ => None,
-        };
-        let as_byte = |index| match value(index) {
-            Some(crate::protocol::DecodedEntityMetadataValue::Byte(bits)) => {
-                Some(*bits as u8)
-            }
-            _ => None,
-        };
+        let meta = EntityMetadataView(self.entity_metadata.get(&eid).map(Vec::as_slice));
+        let flags = meta.byte(ENTITY_META_FLAGS).unwrap_or(0);
         let entity_name = protocol_767_entity_name(entity.entity_type).unwrap_or("");
         let mut visual = EntityVisualState {
-            on_fire: flags & 0x01 != 0,
-            crouching: flags & 0x02 != 0,
-            sprinting: flags & 0x08 != 0,
-            swimming: flags & 0x10 != 0,
-            invisible: flags & 0x20 != 0,
-            glowing: flags & 0x40 != 0,
-            is_baby: BABY_ENTITY_TYPES.contains(&entity_name) && as_bool(16).unwrap_or(false),
-            health: match value(9) {
-                Some(crate::protocol::DecodedEntityMetadataValue::Float(health))
-                    if health.is_finite() =>
-                {
-                    Some(*health)
-                }
-                _ => None,
-            },
+            on_fire: flags & ENTITY_FLAG_ON_FIRE != 0,
+            crouching: flags & ENTITY_FLAG_CROUCHING != 0,
+            sprinting: flags & ENTITY_FLAG_SPRINTING != 0,
+            swimming: flags & ENTITY_FLAG_SWIMMING != 0,
+            invisible: flags & ENTITY_FLAG_INVISIBLE != 0,
+            glowing: flags & ENTITY_FLAG_GLOWING != 0,
+            is_baby: BABY_ENTITY_TYPES.contains(&entity_name)
+                && meta.bool(AGEABLE_META_BABY).unwrap_or(false),
+            health: meta.finite_float(LIVING_META_HEALTH),
             pose: self.entity_poses.get(&eid).copied(),
             hurt_ticks: entity.hurt_ticks,
             swing_ticks: self.entity_animation_ticks.get(&eid).copied().unwrap_or(0),
             ..EntityVisualState::default()
         };
-        if entity_name == "minecraft:sheep" {
-            if let Some(crate::protocol::DecodedEntityMetadataValue::Byte(color)) = value(17) {
-                visual.sheep_color = Some((*color as u8) & 0x0f);
-                visual.sheep_sheared = Some((*color as u8) & 0x10 != 0);
+        match entity_name {
+            "minecraft:player" => {
+                if let Some(mask) = meta.byte(PLAYER_META_MODE_CUSTOMISATION) {
+                    visual.skin_layers_mask = mask;
+                }
+                if let Some(hand) = meta.byte(PLAYER_META_MAIN_HAND) {
+                    visual.main_hand_right = hand != 0;
+                }
             }
-        }
-        if entity_name == "minecraft:creeper" {
-            visual.creeper_state = as_varint(16);
-            visual.creeper_charged = as_bool(17);
-        }
-        visual.villager_data = if entity_name == "minecraft:villager" {
-            // `cmk`'s `DATA_VILLAGER_DATA` sits at 18: `bsl` owns the baby
-            // flag at 16 and `cmf` the unhappy counter at 17.
-            match value(18) {
-                Some(crate::protocol::DecodedEntityMetadataValue::VillagerData {
+            "minecraft:sheep" => {
+                if let Some(wool) = meta.byte(SHEEP_META_WOOL) {
+                    visual.sheep_color = Some(wool & 0x0f);
+                    visual.sheep_sheared = Some(wool & 0x10 != 0);
+                }
+            }
+            "minecraft:creeper" => {
+                visual.creeper_state = meta.varint(CREEPER_META_STATE);
+                visual.creeper_charged = meta.bool(CREEPER_META_CHARGED);
+            }
+            "minecraft:villager" => {
+                // `cmk`'s `DATA_VILLAGER_DATA` sits at 18: `bsl` owns the baby
+                // flag at 16 and `cmf` the unhappy counter at 17.
+                if let Some(crate::protocol::DecodedEntityMetadataValue::VillagerData {
                     kind,
                     profession,
                     level,
-                }) => Some((*kind, *profession, *level)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        visual.shulker_peek = if entity_name == "minecraft:shulker" {
-            // `ckj` allocates ATTACH_FACE=16, PEEK=17, COLOR=18 in clinit
-            // order; index 18 is the colour byte, not the peek amount.
-            match value(17) {
-                Some(crate::protocol::DecodedEntityMetadataValue::Byte(peek)) => Some(*peek as u8),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        visual.wither_invul_ticks = if entity_name == "minecraft:wither" {
-            // `ciu` allocates TARGET_A/B/C at 16..=18 and ID_INV last at 19.
-            as_varint(19)
-        } else {
-            None
-        };
-        visual.warden_anger = if entity_name == "minecraft:warden" {
-            as_varint(16)
-        } else {
-            None
-        };
-        visual.enderman_carried_block = if entity_name == "minecraft:enderman" {
-            match value(16) {
-                Some(crate::protocol::DecodedEntityMetadataValue::BlockState(state)) => {
-                    Some(*state)
+                }) = meta.get(VILLAGER_META_DATA)
+                {
+                    visual.villager_data = Some((*kind, *profession, *level));
                 }
-                Some(crate::protocol::DecodedEntityMetadataValue::OptionalBlockState(state)) => {
-                    *state
-                }
-                _ => None,
             }
-        } else {
-            None
-        };
-        visual.dropped_item_stack = if entity_name == "minecraft:item" {
-            match value(8) {
-                Some(crate::protocol::DecodedEntityMetadataValue::ItemStack(stack)) => {
-                    Some(stack.clone())
-                }
-                _ => None,
+            "minecraft:shulker" => {
+                // `ckj` allocates ATTACH_FACE=16, PEEK=17, COLOR=18 in clinit
+                // order; index 18 is the colour byte, not the peek amount.
+                visual.shulker_peek = meta.byte(SHULKER_META_PEEK);
             }
-        } else {
-            None
-        };
-        // `PrimedTnt.DATA_FUSE` / `DATA_BLOCK_STATE`: index 8 is a `VarInt`
-        // (`ajy.b`) and index 9 a block state (`ajy.i`), defaulting to 80 and
-        // `Blocks.TNT` in the entity's `defineSynchedData`.
-        visual.tnt_fuse = if entity_name == "minecraft:tnt" {
-            as_varint(8)
-        } else {
-            None
-        };
-        visual.tnt_block_state = if entity_name == "minecraft:tnt" {
-            match value(9) {
-                Some(crate::protocol::DecodedEntityMetadataValue::BlockState(state)) => {
-                    Some(*state)
-                }
-                _ => None,
+            "minecraft:wither" => {
+                // `ciu` allocates TARGET_A/B/C at 16..=18 and ID_INV last at 19.
+                visual.wither_invul_ticks = meta.varint(WITHER_META_INVUL);
             }
-        } else {
-            None
-        };
-        // Variant/collar/tame slots, indices verified against the pinned
-        // 1.21.1 jar's `defineSynchedData` (`aka$a.a` calls in clinit order):
-        // wolf `cgh` (VARIANT=22 holder, COLLAR=20, FLAGS=17 via `bul`),
-        // cat `cfh` (VARIANT=19, COLLAR=22), parrot `cfu` (VARIANT=19),
-        // fox `cfo` (VARIANT=17), rabbit `cfy` (VARIANT=17), frog `cgy`
-        // (VARIANT=17), axolotl `cgq` (VARIANT=17), horse `chk` (VARIANT=18),
-        // boat `cov`/`chest_boat` (TYPE=11).
-        match entity_name {
+            "minecraft:warden" => {
+                visual.warden_anger = meta.varint(WARDEN_META_ANGER);
+            }
+            "minecraft:enderman" => {
+                visual.enderman_carried_block = meta.block_state(ENDERMAN_META_CARRIED_BLOCK);
+            }
+            "minecraft:item" => {
+                if let Some(crate::protocol::DecodedEntityMetadataValue::ItemStack(stack)) =
+                    meta.get(ITEM_ENTITY_META_STACK)
+                {
+                    visual.dropped_item_stack = Some(stack.clone());
+                }
+            }
+            "minecraft:tnt" => {
+                visual.tnt_fuse = meta.varint(TNT_META_FUSE);
+                visual.tnt_block_state = meta.block_state(TNT_META_BLOCK_STATE);
+            }
             "minecraft:wolf" => {
-                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
-                visual.collar_color = as_varint(20);
-                visual.mob_variant = match value(22) {
-                    // `protocol::read_holder_reference` decodes the
-                    // `ByteBufCodecs.holder` `VarInt(id + 1)` wire form into
-                    // the zero-based registry id directly.
-                    Some(crate::protocol::DecodedEntityMetadataValue::WolfVariant(id)) => Some(*id),
-                    _ => None,
-                };
+                visual.tame = meta
+                    .byte(TAMABLE_META_FLAGS)
+                    .map(|bits| bits & TAMABLE_FLAG_TAME != 0);
+                visual.collar_color = meta.varint(WOLF_META_COLLAR);
+                if let Some(crate::protocol::DecodedEntityMetadataValue::WolfVariant(id)) =
+                    meta.get(WOLF_META_VARIANT)
+                {
+                    visual.mob_variant = Some(*id);
+                }
             }
             "minecraft:cat" => {
-                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
-                visual.collar_color = as_varint(22);
-                visual.mob_variant = match value(19) {
-                    Some(crate::protocol::DecodedEntityMetadataValue::CatVariant(id)) => {
-                        Some(*id)
-                    }
-                    _ => None,
-                };
+                visual.tame = meta
+                    .byte(TAMABLE_META_FLAGS)
+                    .map(|bits| bits & TAMABLE_FLAG_TAME != 0);
+                visual.collar_color = meta.varint(CAT_META_COLLAR);
+                if let Some(crate::protocol::DecodedEntityMetadataValue::CatVariant(id)) =
+                    meta.get(CAT_META_VARIANT)
+                {
+                    visual.mob_variant = Some(*id);
+                }
             }
             "minecraft:parrot" => {
-                visual.tame = as_byte(17).map(|flags| flags & 0x04 != 0);
-                visual.mob_variant = as_varint(19);
+                visual.tame = meta
+                    .byte(TAMABLE_META_FLAGS)
+                    .map(|bits| bits & TAMABLE_FLAG_TAME != 0);
+                visual.mob_variant = meta.varint(PARROT_META_VARIANT);
             }
-            "minecraft:fox"
-            | "minecraft:rabbit"
-            | "minecraft:axolotl" => {
-                visual.mob_variant = as_varint(17);
+            "minecraft:fox" | "minecraft:rabbit" | "minecraft:axolotl" => {
+                visual.mob_variant = meta.varint(MOB_META_VARIANT_17);
             }
             "minecraft:frog" => {
-                visual.mob_variant = match value(17) {
-                    Some(crate::protocol::DecodedEntityMetadataValue::FrogVariant(id)) => {
-                        Some(*id)
-                    }
-                    _ => None,
-                };
+                if let Some(crate::protocol::DecodedEntityMetadataValue::FrogVariant(id)) =
+                    meta.get(MOB_META_VARIANT_17)
+                {
+                    visual.mob_variant = Some(*id);
+                }
             }
             "minecraft:horse" => {
-                visual.horse_variant = as_varint(18);
+                visual.horse_variant = meta.varint(HORSE_META_VARIANT);
             }
             "minecraft:mooshroom" => {
-                // `cfr.cc` `DATA_TYPE`: `ajy.e` String serializer; index 17
-                // follows the shared `Entity`/`AgeableMob`/`Animal`/`Cow`
-                // prefix exactly like the other mob slots above. The value
-                // is the `MushroomType` serialized name (`cfr.a.d`).
-                visual.mob_variant_text = match value(17) {
-                    Some(crate::protocol::DecodedEntityMetadataValue::String(name)) => {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                };
+                visual.mob_variant_text = meta.string(MOB_META_VARIANT_17);
             }
-            // `cge.d` `DATA_VARIANT`: `ajy.b` Int serializer. Index 17 follows
-            // the `Entity` (8) / `LivingEntity` (7) / `Mob` (1) /
-            // `AbstractFish` (`cfb`'s `FromBucket` flag, 1) prefix; the fish
-            // classes `cgg`/`btw`/`cfd` define no slots of their own.
             "minecraft:tropical_fish" => {
-                visual.tropical_fish_variant = as_varint(17);
+                visual.tropical_fish_variant = meta.varint(MOB_META_VARIANT_17);
             }
-            // `cja.f`/`cja.g`: `ajy.h` Slot serializer (`DATA_ITEM`) at index
-            // 8 and `ajy.b` Int (`DATA_ROTATION`) at 9 — `ciz`'s shared
-            // prefix owns 0..=7, `HangingEntity` adds nothing.
             "minecraft:item_frame" | "minecraft:glow_item_frame" => {
-                visual.item_frame = Some(item_frame_visual(value(8), as_varint(9)));
+                visual.item_frame = Some(item_frame_visual(
+                    meta.get(ITEM_FRAME_META_ITEM),
+                    meta.varint(ITEM_FRAME_META_ROTATION),
+                ));
             }
             "minecraft:boat" | "minecraft:chest_boat" => {
-                visual.mob_variant = as_varint(11);
+                visual.mob_variant = meta.varint(BOAT_META_TYPE);
             }
             _ => {}
         }
@@ -7112,7 +7185,7 @@ impl WorldState {
         }
         if let Some(pose) = entries
             .iter()
-            .find_map(|entry| (entry.index == 6).then_some(&entry.value))
+            .find_map(|entry| (entry.index == ENTITY_META_POSE).then_some(&entry.value))
             .and_then(|value| match value {
                 crate::protocol::DecodedEntityMetadataValue::Pose(pose) => Some(*pose),
                 _ => None,
@@ -10603,5 +10676,79 @@ mod survival_wiring_tests {
     fn mesh_wanted_sections_is_none_without_graphs() {
         let world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
         assert_eq!(world.mesh_wanted_sections([8.0, 8.0, 8.0]), None);
+    }
+
+    #[test]
+    fn remote_player_metadata_17_and_18_decode_and_mobs_do_not_corrupt_them() {
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        let entity_id_for = |name: &str| {
+            (0..256)
+                .find(|&id| protocol_767_entity_name(id) == Some(name))
+                .unwrap_or_else(|| panic!("missing entity type {name}"))
+        };
+        let spawn = |world: &mut WorldState, eid: i32, name: &str| {
+            world.entities.insert(
+                eid,
+                TrackedEntity {
+                    eid,
+                    uuid: [eid as u8; 16],
+                    entity_type: entity_id_for(name),
+                    pos_q: [0; 3],
+                    pos: [0.0; 3],
+                    vel: [0.0; 3],
+                    yaw_deg: 0.0,
+                    pitch_deg: 0.0,
+                    head_yaw_deg: 0.0,
+                    on_ground: true,
+                    hurt_ticks: 0,
+                    last_animation: None,
+                    equipment_slots: 0,
+                    spawn_data: 0,
+                },
+            );
+        };
+
+        // Player defaults before metadata arrives: all 7 layers visible, right hand.
+        spawn(&mut world, 10, "minecraft:player");
+        let default_player = world.entity_visual_state(10).expect("player visual");
+        assert_eq!(default_player.skin_layers_mask, PLAYER_SKIN_ALL_LAYERS_MASK);
+        assert!(default_player.main_hand_right);
+
+        // Player metadata index 17 (cape+hat = 0x41) and index 18 (0 = Left).
+        world
+            .apply_entity_metadata(10, &[17, 0, 0x41, 18, 0, 0, 0xff])
+            .expect("player metadata");
+        let updated_player = world.entity_visual_state(10).expect("player visual");
+        assert_eq!(updated_player.skin_layers_mask, 0x41);
+        assert!(!updated_player.main_hand_right);
+
+        // Switching index 18 back to 1 (Right) restores main_hand_right = true.
+        world
+            .apply_entity_metadata(10, &[18, 0, 1, 0xff])
+            .expect("player right hand");
+        let right_hand = world.entity_visual_state(10).expect("player visual");
+        assert_eq!(right_hand.skin_layers_mask, 0x41);
+        assert!(right_hand.main_hand_right);
+
+        // Sheep uses index 17 (Byte: color + sheared) and must not alter player fields.
+        spawn(&mut world, 20, "minecraft:sheep");
+        world
+            .apply_entity_metadata(20, &[17, 0, 0x15, 18, 0, 0, 0xff])
+            .expect("sheep metadata");
+        let sheep = world.entity_visual_state(20).expect("sheep visual");
+        assert_eq!(sheep.sheep_color, Some(5));
+        assert_eq!(sheep.sheep_sheared, Some(true));
+        assert_eq!(sheep.skin_layers_mask, PLAYER_SKIN_ALL_LAYERS_MASK);
+        assert!(sheep.main_hand_right);
+
+        // Shulker uses index 17 (peek Byte) and 18 (color Byte) without altering player fields.
+        spawn(&mut world, 21, "minecraft:shulker");
+        world
+            .apply_entity_metadata(21, &[17, 0, 30, 18, 0, 0, 0xff])
+            .expect("shulker metadata");
+        let shulker = world.entity_visual_state(21).expect("shulker visual");
+        assert_eq!(shulker.shulker_peek, Some(30));
+        assert_eq!(shulker.skin_layers_mask, PLAYER_SKIN_ALL_LAYERS_MASK);
+        assert!(shulker.main_hand_right);
     }
 }

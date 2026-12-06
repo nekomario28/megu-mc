@@ -1068,6 +1068,31 @@ impl HudWidgetsRenderer {
         viewport_h: u32,
         out: &mut UiDrawList,
     ) -> HudRegionReport {
+        self.render_auxiliary_inner(state, None, viewport_w, viewport_h, out)
+    }
+
+    /// [`render_auxiliary`](Self::render_auxiliary) respecting
+    /// [`crate::vanilla_options::VanillaOptions::attack_indicator`]
+    /// (`Off` / `Crosshair` / `Hotbar`) and `main_hand_right`.
+    pub fn render_auxiliary_with_options(
+        &self,
+        state: &HudAuxiliaryState,
+        options: &crate::vanilla_options::VanillaOptions,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+    ) -> HudRegionReport {
+        self.render_auxiliary_inner(state, Some(options), viewport_w, viewport_h, out)
+    }
+
+    fn render_auxiliary_inner(
+        &self,
+        state: &HudAuxiliaryState,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+    ) -> HudRegionReport {
         let mut report = HudRegionReport::default();
         // Canonical vanilla GUI scale — `0` requests auto, a fixed
         // request still yields to the 320×240 logical minimum.
@@ -1085,7 +1110,7 @@ impl HudWidgetsRenderer {
             claims: Vec::new(),
             top_left_reserve: 0,
         };
-        ctx.auxiliary(state);
+        ctx.auxiliary_with_options(state, options);
         report.regions = ctx
             .claims
             .iter()
@@ -1111,11 +1136,52 @@ impl HudWidgetsRenderer {
         report
     }
 
+    /// [`render`](Self::render) applying live chat options from
+    /// [`crate::vanilla_options::VanillaOptions`].
+    pub fn render_with_options(
+        &self,
+        snapshot: &HudSnapshot,
+        options: &crate::vanilla_options::VanillaOptions,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+    ) -> HudRegionReport {
+        let mut report = HudRegionReport::default();
+        self.render_into_with_options(snapshot, options, viewport_w, viewport_h, out, &mut report);
+        report
+    }
+
     /// [`render`](Self::render) with a caller-owned report buffer: `report`
     /// is cleared and refilled, keeping its heap capacity across frames.
     pub fn render_into(
         &self,
         snapshot: &HudSnapshot,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+        report: &mut HudRegionReport,
+    ) {
+        self.render_into_inner(snapshot, None, viewport_w, viewport_h, out, report);
+    }
+
+    /// [`render_into`](Self::render_into) applying live chat options from
+    /// [`crate::vanilla_options::VanillaOptions`].
+    pub fn render_into_with_options(
+        &self,
+        snapshot: &HudSnapshot,
+        options: &crate::vanilla_options::VanillaOptions,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+        report: &mut HudRegionReport,
+    ) {
+        self.render_into_inner(snapshot, Some(options), viewport_w, viewport_h, out, report);
+    }
+
+    fn render_into_inner(
+        &self,
+        snapshot: &HudSnapshot,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
         viewport_w: u32,
         viewport_h: u32,
         out: &mut UiDrawList,
@@ -1153,7 +1219,7 @@ impl HudWidgetsRenderer {
         ctx.tab_list(&snapshot.tab_list);
         ctx.title_block(&snapshot.title);
         ctx.scoreboard(&snapshot.scoreboard);
-        ctx.chat_scrollback(&snapshot.chat, chat_anchor);
+        ctx.chat_scrollback_with_options(&snapshot.chat, chat_anchor, options);
         report.regions = ctx
             .claims
             .iter()
@@ -1204,6 +1270,52 @@ pub struct HotbarAttackIndicator {
     /// Source `v` offset the `progress` sprite is cropped from
     /// (`18 - k`), and its height (`k`).
     pub progress_crop: (u32, u32),
+}
+
+/// Resolved placement for `Options.attackIndicator` (`Off` / `Crosshair` /
+/// `Hotbar`) given the player's current attack cooldown and `main_hand_right`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AttackIndicatorLayout {
+    /// `ATTACK_INDICATOR_OFF` or no active recharge (`cooldown <= 0`).
+    Hidden,
+    /// `ATTACK_INDICATOR_CROSSHAIR`: compact bar under the screen-center crosshair.
+    Crosshair { rect: UiRect, fill: f32 },
+    /// `ATTACK_INDICATOR_HOTBAR`: vanilla 18×18 gauge beside the hotbar.
+    Hotbar(HotbarAttackIndicator),
+}
+
+/// Shared attack-indicator router for `Options.attackIndicator`
+/// (`ATTACK_INDICATOR_OFF` / `ATTACK_INDICATOR_CROSSHAIR` /
+/// `ATTACK_INDICATOR_HOTBAR`), respecting `main_hand_right` in Hotbar mode.
+pub fn resolve_attack_indicator(
+    logical_w: i32,
+    logical_h: i32,
+    attack_cooldown: f32,
+    attack_indicator: u8,
+    main_hand_right: bool,
+) -> AttackIndicatorLayout {
+    let cooldown = unit_frac(attack_cooldown);
+    if cooldown <= 0.0 {
+        return AttackIndicatorLayout::Hidden;
+    }
+    match attack_indicator {
+        crate::vanilla_options::ATTACK_INDICATOR_OFF => AttackIndicatorLayout::Hidden,
+        crate::vanilla_options::ATTACK_INDICATOR_HOTBAR => {
+            match hotbar_attack_indicator(logical_w, logical_h, cooldown, main_hand_right) {
+                Some(gauge) => AttackIndicatorLayout::Hotbar(gauge),
+                None => AttackIndicatorLayout::Hidden,
+            }
+        }
+        _ => {
+            let width = 18;
+            let x = logical_w / 2 - width / 2;
+            let y = logical_h / 2 + 14;
+            AttackIndicatorLayout::Crosshair {
+                rect: UiRect::new(x, y, width as u32, 3),
+                fill: cooldown,
+            }
+        }
+    }
 }
 
 /// Vanilla HOTBAR attack-indicator geometry, or `None` when the gauge must
@@ -1872,7 +1984,11 @@ fn icon_count(value: f32, per_icon: f32, max_icons: i32) -> i32 {
 }
 
 impl Ctx<'_> {
-    fn auxiliary(&mut self, state: &HudAuxiliaryState) {
+    fn auxiliary_with_options(
+        &mut self,
+        state: &HudAuxiliaryState,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+    ) {
         let max_health = finite_or(state.mount_max_health, 0.0).max(0.0);
         let health = finite_or(state.mount_health, 0.0).clamp(0.0, max_health);
         let hearts = icon_count(max_health, 2.0, 10);
@@ -1900,13 +2016,42 @@ impl Ctx<'_> {
             self.claim("mount_jump_charge", x, y, width, 4);
         }
 
-        let cooldown = unit_frac(state.attack_cooldown);
-        if cooldown > 0.0 {
-            let width = 18;
-            let x = self.w / 2 - width / 2;
-            let y = self.h / 2 + 14;
-            self.progress(x, y, width, 3, cooldown, palette::ACCENT);
-            self.claim("attack_cooldown", x, y, width, 3);
+        let (mode, main_hand_right) = match options {
+            Some(opts) => (opts.attack_indicator, opts.main_hand_right),
+            None => (crate::vanilla_options::ATTACK_INDICATOR_CROSSHAIR, true),
+        };
+        match resolve_attack_indicator(self.w, self.h, state.attack_cooldown, mode, main_hand_right)
+        {
+            AttackIndicatorLayout::Hidden => {}
+            AttackIndicatorLayout::Crosshair { rect, fill } => {
+                self.progress(rect.x, rect.y, rect.w as i32, rect.h as i32, fill, palette::ACCENT);
+                self.claim("attack_cooldown", rect.x, rect.y, rect.w as i32, rect.h as i32);
+            }
+            AttackIndicatorLayout::Hotbar(gauge) => {
+                self.fill(
+                    gauge.background.x,
+                    gauge.background.y,
+                    gauge.background.w as i32,
+                    gauge.background.h as i32,
+                    ROW_BACK,
+                );
+                if gauge.progress.h > 0 {
+                    self.fill(
+                        gauge.progress.x,
+                        gauge.progress.y,
+                        gauge.progress.w as i32,
+                        gauge.progress.h as i32,
+                        palette::ACCENT,
+                    );
+                }
+                self.claim(
+                    "attack_cooldown",
+                    gauge.background.x,
+                    gauge.background.y,
+                    gauge.background.w as i32,
+                    gauge.background.h as i32,
+                );
+            }
         }
     }
 
@@ -2433,20 +2578,49 @@ impl Ctx<'_> {
 
     /// Scrollback lines stacked upward from `anchor` (the popup top, or
     /// the input top when no popup drew), each width-capped around
-    /// earlier claims.
-    fn chat_scrollback(&mut self, chat: &ChatInputOverlay, anchor: Option<i32>) {
+    /// earlier claims and shaped by `VanillaOptions` when supplied.
+    fn chat_scrollback_with_options(
+        &mut self,
+        chat: &ChatInputOverlay,
+        anchor: Option<i32>,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+    ) {
         if chat.scrollback.is_empty() {
             return;
         }
+        let resolved = options.map(|opts| {
+            crate::sign_and_chat::ChatRenderOptions::from_vanilla(opts, ROW_H, self.w - EDGE - 6)
+        });
+        if resolved.is_some_and(|r| r.is_hidden()) {
+            return;
+        }
+        let max_lines = resolved
+            .map(|r| r.max_visible_lines(chat.open))
+            .unwrap_or(MAX_CHAT_SCROLLBACK_LINES);
+        if max_lines == 0 {
+            return;
+        }
+        let row_step = resolved.map(|r| r.line_step_px).unwrap_or(ROW_H).max(1);
+        let width_cap = resolved
+            .map(|r| r.width_px)
+            .unwrap_or(self.w - EDGE - 6);
+        let text_color = resolved
+            .map(|r| r.text_color(palette::TEXT))
+            .unwrap_or(palette::TEXT);
+        let bg_color = resolved
+            .map(|r| r.background_color(ROW_BACK))
+            .unwrap_or(ROW_BACK);
+
         let bottom = anchor.unwrap_or(self.h - ACTIONBAR_LIFT - 14);
-        for (i, line) in chat
-            .scrollback
-            .iter()
-            .rev()
-            .take(MAX_CHAT_SCROLLBACK_LINES)
-            .enumerate()
-        {
-            let y = bottom - ROW_H * (i as i32 + 1);
+        let mut drawn = 0i32;
+        for line in chat.scrollback.iter().rev() {
+            if drawn as usize >= max_lines {
+                break;
+            }
+            if resolved.is_some_and(|r| !r.allows_line(line)) {
+                continue;
+            }
+            let y = bottom - row_step * (drawn + 1);
             if y < EDGE {
                 break;
             }
@@ -2455,12 +2629,15 @@ impl Ctx<'_> {
                 continue;
             }
             // Width available before the nearest claim in this row's
-            // band (backdrop spans y-1..y+9); claims covering the left
+            // band (backdrop spans y-1..y+row_step); claims covering the left
             // edge force a skip.
-            let mut allowed = self.w - EDGE - 6;
+            let mut allowed = (self.w - EDGE - 6).min(width_cap);
             let mut blocked = false;
             for (_, r) in &self.claims {
-                if r.y < y + ROW_H && r.bottom() > y - 1 && r.x < EDGE + allowed && r.right() > EDGE
+                if r.y < y + row_step
+                    && r.bottom() > y - 1
+                    && r.x < EDGE + allowed
+                    && r.right() > EDGE
                 {
                     if r.x <= EDGE + 2 {
                         blocked = true;
@@ -2478,9 +2655,12 @@ impl Ctx<'_> {
                 continue;
             }
             let tw = crate::draw::text_width(text, 1) as i32;
-            self.fill(EDGE - 2, y - 1, tw + 6, ROW_H, ROW_BACK);
-            self.emit(EDGE, y, 1, palette::TEXT, text);
-            self.claim("chat.line", EDGE - 2, y - 1, tw + 6, ROW_H);
+            if bg_color.a > 0 {
+                self.fill(EDGE - 2, y - 1, tw + 6, row_step, bg_color);
+            }
+            self.emit(EDGE, y, 1, text_color, text);
+            self.claim("chat.line", EDGE - 2, y - 1, tw + 6, row_step);
+            drawn += 1;
         }
     }
 }
@@ -2569,5 +2749,89 @@ mod hotbar_attack_indicator_tests {
                 assert!(gauge.progress.bottom() <= gauge.background.bottom());
             }
         }
+    }
+
+    #[test]
+    fn attack_indicator_option_routes_off_crosshair_and_hotbar() {
+        let renderer = HudWidgetsRenderer::with_gui_scale(1);
+        let aux = HudAuxiliaryState {
+            attack_cooldown: 0.5,
+            ..Default::default()
+        };
+
+        // OFF: nothing drawn or claimed.
+        let mut opts = crate::vanilla_options::VanillaOptions {
+            attack_indicator: crate::vanilla_options::ATTACK_INDICATOR_OFF,
+            ..Default::default()
+        };
+        let mut list = UiDrawList::new();
+        let rep = renderer.render_auxiliary_with_options(&aux, &opts, 854, 480, &mut list);
+        assert!(rep.is_empty());
+        assert!(list.commands.is_empty());
+
+        // CROSSHAIR: compact 18x3 bar centered under crosshair.
+        opts.attack_indicator = crate::vanilla_options::ATTACK_INDICATOR_CROSSHAIR;
+        let mut list = UiDrawList::new();
+        let rep = renderer.render_auxiliary_with_options(&aux, &opts, 854, 480, &mut list);
+        assert_eq!(rep.regions.len(), 1);
+        assert_eq!(rep.regions[0].name, "attack_cooldown");
+        assert_eq!(rep.regions[0].rect.w, 18);
+        assert_eq!(rep.regions[0].rect.h, 3);
+        assert_eq!(rep.regions[0].rect.y, 480 / 2 + 14);
+
+        // HOTBAR (right-handed vs left-handed): 18x18 gauge beside hotbar.
+        opts.attack_indicator = crate::vanilla_options::ATTACK_INDICATOR_HOTBAR;
+        opts.main_hand_right = true;
+        let mut list = UiDrawList::new();
+        let rep_r = renderer.render_auxiliary_with_options(&aux, &opts, 854, 480, &mut list);
+        assert_eq!(rep_r.regions.len(), 1);
+        assert_eq!(rep_r.regions[0].rect.x, 854 / 2 + 91 + 6);
+        assert_eq!(rep_r.regions[0].rect.h, 18);
+
+        opts.main_hand_right = false;
+        let mut list = UiDrawList::new();
+        let rep_l = renderer.render_auxiliary_with_options(&aux, &opts, 854, 480, &mut list);
+        assert_eq!(rep_l.regions.len(), 1);
+        assert_eq!(rep_l.regions[0].rect.x, 854 / 2 - 91 - 22);
+    }
+
+    #[test]
+    fn chat_options_drive_scrollback_visibility_width_and_opacity() {
+        let renderer = HudWidgetsRenderer::with_gui_scale(1);
+        let mut snap = HudSnapshot::default();
+        snap.chat.scrollback = vec![
+            "<Steve> hello world from a very long player chat line".into(),
+            "Server saved the world".into(),
+        ];
+
+        // Hidden suppresses every chat.line region.
+        let mut opts = crate::vanilla_options::VanillaOptions {
+            chat_visibility: crate::vanilla_options::CHAT_VISIBILITY_HIDDEN,
+            ..Default::default()
+        };
+        let mut list = UiDrawList::new();
+        let rep = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
+        assert!(rep.regions.iter().all(|r| r.name != "chat.line"));
+
+        // Commands/SystemOnly keeps system line and drops `<Steve>` player line.
+        opts.chat_visibility = crate::vanilla_options::CHAT_VISIBILITY_COMMANDS;
+        let mut list = UiDrawList::new();
+        let rep = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
+        let chat_lines: Vec<_> = rep.regions.iter().filter(|r| r.name == "chat.line").collect();
+        assert_eq!(chat_lines.len(), 1);
+
+        // Narrow chat_width caps emitted line width.
+        opts.chat_visibility = crate::vanilla_options::CHAT_VISIBILITY_SHOWN;
+        opts.chat_width = 0.0; // 40 px
+        let mut list = UiDrawList::new();
+        let rep_narrow = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
+        let max_w = rep_narrow
+            .regions
+            .iter()
+            .filter(|r| r.name == "chat.line")
+            .map(|r| r.rect.w)
+            .max()
+            .unwrap_or(0);
+        assert!(max_w <= 46, "narrow chat_width must bound row width: {max_w}");
     }
 }

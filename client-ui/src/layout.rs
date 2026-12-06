@@ -7510,7 +7510,13 @@ pub fn layout_scoreboard_sidebar(
     let mut snapshot = hud_feature_snapshot();
     snapshot.scoreboard = scoreboard.sidebar();
     let before = out.len();
-    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render(&snapshot, width, height, out);
+    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render_with_options(
+        &snapshot,
+        &state.settings.vanilla,
+        width,
+        height,
+        out,
+    );
     out.len() > before
 }
 
@@ -7531,7 +7537,13 @@ pub fn layout_title_overlay(
     let mut snapshot = hud_feature_snapshot();
     snapshot.title = overlay;
     let before = out.len();
-    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render(&snapshot, width, height, out);
+    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render_with_options(
+        &snapshot,
+        &state.settings.vanilla,
+        width,
+        height,
+        out,
+    );
     out.len() > before
 }
 
@@ -7552,7 +7564,13 @@ pub fn layout_debug_overlay(
     let mut snapshot = hud_feature_snapshot();
     snapshot.debug = overlay.clone();
     let before = out.len();
-    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render(&snapshot, width, height, out);
+    HudWidgetsRenderer::with_gui_scale(u32::from(state.ui_scale)).render_with_options(
+        &snapshot,
+        &state.settings.vanilla,
+        width,
+        height,
+        out,
+    );
     out.len() > before
 }
 
