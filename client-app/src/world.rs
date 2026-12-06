@@ -4485,11 +4485,13 @@ impl WorldState {
         sprite_lookup: BlockAtlasSpriteLookup,
     ) {
         let lookup = Arc::clone(&sprite_lookup);
-        self.block_model_cache = Some(BakedBlockStateCache::new_with_greedy_material_check(
-            (*catalog).clone(),
-            self.blocks.state_names().to_vec(),
-            move |_state_id, quad| lookup(quad.texture.as_str()).is_some(),
-        ));
+        self.block_model_cache = Some(
+            BakedBlockStateCache::new_shared_with_greedy_material_check(
+                Arc::clone(&catalog),
+                Arc::from(self.blocks.state_names()),
+                move |_state_id, quad| lookup(quad.texture.as_str()).is_some(),
+            ),
+        );
         self.block_model_catalog = Some(catalog);
         self.baked_catalog_epoch = self.baked_catalog_epoch.wrapping_add(1);
         self.baked_terrain.clear();
@@ -5898,6 +5900,7 @@ impl WorldState {
         let quad_bytes = self.mesh_cache.release_uploaded_opaque_cpu_mesh(coord);
         let packed_bytes = if self.mesh_cache.released_mesh_meta(coord).is_some() {
             self.packed_mesh_digests.remove(&coord);
+            self.render_regions.remove(coord);
             self.packed_meshes
                 .remove(&coord)
                 .map_or(0, |verts| verts.len() * std::mem::size_of::<PackedVertex>())

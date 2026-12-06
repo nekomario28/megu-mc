@@ -11996,16 +11996,39 @@ fn pack_region_indirect_records(
             coord.1 as f32 * edge,
             coord.2 as f32 * edge,
         ];
-        record_coords.push(coord);
-        records.push(SectionGpuRecord {
-            aabb_min: [min[0], min[1], min[2], 0.0],
-            aabb_max: [min[0] + edge, min[1] + edge, min[2] + edge, 0.0],
-            index_count: slot.vertex_count / 4 * 6,
-            first_index: slot.vertex_offset / 4 * 6,
-            base_vertex: 0,
-            first_instance: 0,
-            _pad: [0; 4],
-        });
+        let base_index = slot.vertex_offset / 4 * 6;
+        let mut emitted_bucket = false;
+        for (bucket, &(bucket_first, bucket_count)) in slot.bucket_ranges.iter().enumerate() {
+            if bucket_count == 0 {
+                continue;
+            }
+            emitted_bucket = true;
+            record_coords.push(coord);
+            records.push(SectionGpuRecord {
+                aabb_min: [min[0], min[1], min[2], 0.0],
+                aabb_max: [min[0] + edge, min[1] + edge, min[2] + edge, 0.0],
+                index_count: bucket_count,
+                first_index: base_index + bucket_first,
+                base_vertex: 0,
+                first_instance: 0,
+                _pad: [1u32 << bucket, 0, 0, 0],
+            });
+        }
+        if !emitted_bucket && slot.vertex_count > 0 {
+            record_coords.push(coord);
+            records.push(SectionGpuRecord {
+                aabb_min: [min[0], min[1], min[2], 0.0],
+                aabb_max: [min[0] + edge, min[1] + edge, min[2] + edge, 0.0],
+                index_count: slot.vertex_count / 4 * 6,
+                first_index: base_index,
+                base_vertex: 0,
+                first_instance: 0,
+                _pad: [0; 4],
+            });
+        }
+    }
+    if records.len() as u32 == first {
+        return None;
     }
     Some(GpuIndirectRun {
         origin,
@@ -19202,6 +19225,7 @@ impl GpuRenderer {
                 height,
                 self.ctx.pipeline_cache(),
             ));
+            self.gpu_hiz_frame_vp = None;
         }
         self.gpu_hiz.as_mut().expect("gpu hiz created")
     }
@@ -19273,6 +19297,7 @@ impl GpuRenderer {
         let count = records.len() as u32;
         let uniforms = CullUniforms {
             view_proj: *view_proj,
+            hiz_view_proj: self.gpu_hiz_frame_vp.unwrap_or(*view_proj),
             planes: frustum_planes_from_view_proj(view_proj),
             camera_pos: [
                 camera_position[0],
@@ -19634,10 +19659,13 @@ impl GpuRenderer {
             return;
         };
         let count = indirect.cached_count;
-        // Arm occlusion only when the pyramid is fresh for this exact
-        // view; the WGSL early-outs `hiz_occluded` on `params.z == 0`.
+        // Arm temporal Hi-Z occlusion whenever a built pyramid and its
+        // matching `hiz_view_proj` exist (including moving frames: the cull
+        // shader projects AABBs with `hiz_view_proj` conservatively while
+        // keeping frustum culling on the current `view_proj`).
+        let hiz_vp = self.gpu_hiz_frame_vp;
         let occlusion_armed = self.gpu_hiz.as_ref().is_some_and(|hiz| hiz.pyramid_ready())
-            && self.gpu_hiz_frame_vp == Some(*view_proj);
+            && hiz_vp.is_some();
         let (depth_w, depth_h) = self.depth_size;
         let (hiz_w, hiz_h, mip_count) = {
             let culler = self.gpu_hiz_culler(depth_w, depth_h);
@@ -19649,6 +19677,7 @@ impl GpuRenderer {
         };
         let uniforms = CullUniforms {
             view_proj: *view_proj,
+            hiz_view_proj: hiz_vp.unwrap_or(*view_proj),
             planes: frustum_planes_from_view_proj(view_proj),
             camera_pos: [
                 camera_position[0],
@@ -27035,10 +27064,14 @@ mod tests {
             &mut records,
         )
         .expect("two resident slots must emit a run");
+        let expected_records = 2 * DIRECTION_BUCKETS;
         assert_eq!(first.origin, origin);
         assert_eq!(first.first, 0);
-        assert_eq!(first.count, 2, "staged slot must be excluded");
-        assert_eq!(records.len(), 2);
+        assert_eq!(
+            first.count, expected_records as u32,
+            "staged slot must be excluded and each resident slot emits one record per non-empty bucket"
+        );
+        assert_eq!(records.len(), expected_records);
         // Order-insensitive snapshot: the camera sort may reorder
         // records between frames, so compare sorted 64-byte blobs.
         let rec_blob = |records: &[SectionGpuRecord]| -> Vec<Vec<u8>> {
@@ -27101,7 +27134,7 @@ mod tests {
         );
         assert_eq!(second.origin, origin);
         assert_eq!(second.first, 0);
-        assert_eq!(second.count, 2);
+        assert_eq!(second.count, expected_records as u32);
         assert_eq!(
             rec_blob(&records),
             baseline_records,
@@ -27129,7 +27162,7 @@ mod tests {
             &mut records,
         )
         .expect("run must still emit");
-        let tail = &record_coords[record_coords.len() - 2..];
+        let tail = &record_coords[record_coords.len() - expected_records..];
         let keys: Vec<u64> = tail.iter().map(|&c| section_morton_key(c)).collect();
         let mut sorted_keys = keys.clone();
         sorted_keys.sort_unstable();

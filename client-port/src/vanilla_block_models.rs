@@ -314,8 +314,8 @@ pub struct BakedModelCacheStats {
 /// Lazy state-id cache. State predicates are resolved once and rotated
 /// alternatives share baked geometry across states.
 pub struct BakedBlockStateCache {
-    catalog: VanillaBlockModelCatalog,
-    state_names: Vec<String>,
+    catalog: Arc<VanillaBlockModelCatalog>,
+    state_names: Arc<[String]>,
     baked: HashMap<u32, Option<CachedState>>,
     variants: BakedVariants,
     greedy_material_check: Option<Box<GreedyMaterialCheck>>,
@@ -324,6 +324,16 @@ pub struct BakedBlockStateCache {
 
 impl BakedBlockStateCache {
     pub fn new(catalog: VanillaBlockModelCatalog, state_names: Vec<String>) -> Self {
+        Self::new_shared(Arc::new(catalog), Arc::from(state_names))
+    }
+
+    /// Construct a state-id cache sharing an already-loaded
+    /// [`VanillaBlockModelCatalog`] and state-name table across worker threads
+    /// without deep-cloning either.
+    pub fn new_shared(
+        catalog: Arc<VanillaBlockModelCatalog>,
+        state_names: Arc<[String]>,
+    ) -> Self {
         let stats = BakedModelCacheStats {
             loaded_blockstates: catalog.loaded_blockstates(),
             loaded_models: catalog.loaded_models(),
@@ -348,7 +358,20 @@ impl BakedBlockStateCache {
         state_names: Vec<String>,
         check: impl Fn(u32, &BakedModelQuad) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let mut cache = Self::new(catalog, state_names);
+        Self::new_shared_with_greedy_material_check(
+            Arc::new(catalog),
+            Arc::from(state_names),
+            check,
+        )
+    }
+
+    /// Shared-ownership counterpart to [`Self::new_with_greedy_material_check`].
+    pub fn new_shared_with_greedy_material_check(
+        catalog: Arc<VanillaBlockModelCatalog>,
+        state_names: Arc<[String]>,
+        check: impl Fn(u32, &BakedModelQuad) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let mut cache = Self::new_shared(catalog, state_names);
         cache.greedy_material_check = Some(Box::new(check));
         cache
     }

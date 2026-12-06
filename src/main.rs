@@ -21799,6 +21799,10 @@ fn block_light_sections_from_dim(
     let mut out = Vec::with_capacity(light_sections);
     for sec in 0..light_sections {
         let sy = (sec as i32) * 16 + light_min_y;
+        if sy + 15 < y0 || sy > y1 {
+            out.push([0u8; 2048]);
+            continue;
+        }
         out.push(pack_light_section(sy, |lx, wy, lz| {
             let (wx, wz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
             // The box only covers the sources' fifteen-block reach, so a chunk column the box
@@ -22426,7 +22430,7 @@ struct SectionStore {
     /// `take_published` read takes a shared lock on one shard instead of
     /// queueing behind every other thread's section access.
     map: ShardedChunks<PublishedColumn>,
-    /// Insertion order for the 32-column bound. Only `publish_section`
+    /// Insertion order for the 256-column bound. Only `publish_section`
     /// mutates it, and it is the one lock a publish holds while it takes a
     /// shard write lock — `order` then shard, always in that order, so the
     /// pairing cannot cycle against a shard-only reader or patcher.
@@ -22543,7 +22547,7 @@ fn publish_section(dim: DimId, cx: i32, cz: i32, sy: i32, sec: std::sync::Arc<Pa
             sections[idx] = Some(sec);
         }
     }
-    while order.len() > 32 {
+    while order.len() > 256 {
         if let Some(old) = order.pop_front() {
             store.map.write(&old).remove(&old);
         }
@@ -23705,7 +23709,11 @@ fn chunk_data_lane(
     prefetch: bool,
     occluded: bool,
 ) -> Vec<u8> {
-    chunk_data_lane_inner(cx, cz, dim, gen, prefetch, occluded, None)
+    let overlay: HashMap<u32, u32> = {
+        let w = world().read(&(dim, cx, cz));
+        w.get(&(dim, cx, cz)).cloned().unwrap_or_default()
+    };
+    chunk_data_lane_inner(cx, cz, dim, gen, prefetch, occluded, None, &overlay)
 }
 
 /// The `0x27` block-entity rows a section encode observed: every cell whose
@@ -23714,6 +23722,7 @@ fn chunk_data_lane(
 /// `ClientboundLevelChunkPacketData` writes per block entity in the chunk.
 /// Positions carrying a richer live record (signs, generated spawners, the
 /// live block-entity store) are filtered out by the caller.
+#[allow(clippy::too_many_arguments)]
 fn chunk_data_lane_inner(
     cx: i32,
     cz: i32,
@@ -23722,6 +23731,7 @@ fn chunk_data_lane_inner(
     prefetch: bool,
     occluded: bool,
     mut be_out: Option<&mut Vec<ChunkBeRow>>,
+    overlay: &HashMap<u32, u32>,
 ) -> Vec<u8> {
     let mut data = Vec::new();
     let reg = crate::block_registry::breg();
@@ -23732,23 +23742,6 @@ fn chunk_data_lane_inner(
         .as_ref()
         .and_then(|_| crate::block_registry::block_entity_facts());
     let mut gen_sources_here: Vec<((i32, i32, i32), u8)> = Vec::new();
-    // One short lock for this chunk's edits, then work off the copy. The section loop
-    // below used to hold `world()` while it encoded 4096 cells per section, and the tick
-    // thread queues behind it: measured, the pressure-plate step waited 17.6 ms per tick
-    // on 16 `world()` reads, which is the whole tick body. The copy is the chunk's own
-    // edit map (a handful of entries, empty on a fresh chunk).
-    let __to = chunkprof::enabled().then(std::time::Instant::now);
-    // This chunk belongs to `dim`, so the edits that apply to it are `dim`'s. The band and the
-    // section store this function then fills (`install_band_rows`, `publish_section`) are still
-    // keyed by `(cx, cz)` alone, which is why every caller passes the Overworld today; S3 is what
-    // gives those caches a dimension.
-    let overlay: HashMap<u32, u32> = {
-        let w = world().read(&(dim, cx, cz));
-        w.get(&(dim, cx, cz)).cloned().unwrap_or_default()
-    };
-    if let Some(t) = __to {
-        chunkprof::add(&chunkprof::OVERLAY_APPLY, t);
-    }
     let overlay_empty = overlay.is_empty();
     // The block section window is this dimension's, not the Overworld's hard-coded -64/384.
     // Overworld keeps its 24 sections from -64; the Nether and the End get 16 from 0.
@@ -23811,24 +23804,49 @@ fn chunk_data_lane_inner(
     if let Some(t) = __tb_all {
         chunkprof::add(&chunkprof::BIOMES, t);
     }
-    // Sections that can hold a BE-bearing *sent* state from the overlay alone:
-    // the uniform and zero-repack paths never unpack a palette, so the terrain
-    // probe below cannot see an edit's contribution — this one pass can.
+    // Per-section overlay presence bitmask (`u32`, covers all standard
+    // dimensions up to 32 sections) + BE-bearing section flags. Editing a
+    // single block in a chunk only marks that section (plus the vertically
+    // adjacent section on a `ly == 0`/`ly == 15` boundary when anti-xray is
+    // enabled so neighbor exposure checks stay exact), keeping the other
+    // untouched sections on the O(1) `PalettedSection::write_wire` fast path.
+    let mut overlay_section_mask: u32 = 0;
     let mut overlay_be_secs = vec![false; sections as usize];
-    if let Some(facts) = be_facts {
-        for (&cell, &st) in &overlay {
-            if facts.state_entry(st).is_none() {
-                continue;
-            }
+    if !overlay_empty {
+        let anti_xray = anti_xray_enabled();
+        for (&cell, &st) in overlay {
             let ey = MIN_Y + (cell >> 8) as i32;
             if let Some(idx) = section_index_dim(dim, ey & !15) {
-                overlay_be_secs[idx] = true;
+                if idx < 32 {
+                    overlay_section_mask |= 1u32 << idx;
+                }
+                if anti_xray {
+                    let ly = ey & 15;
+                    if ly == 0 {
+                        let below = idx.saturating_sub(1);
+                        if below < 32 {
+                            overlay_section_mask |= 1u32 << below;
+                        }
+                    } else if ly == 15 && idx + 1 < sections as usize && idx + 1 < 32 {
+                        overlay_section_mask |= 1u32 << (idx + 1);
+                    }
+                }
+                if let Some(facts) = be_facts {
+                    if facts.state_entry(st).is_some() {
+                        overlay_be_secs[idx] = true;
+                    }
+                }
             }
         }
     }
     for sec in 0..sections {
         let sy = sec * 16 + min_y;
         let biomes = &cached_biomes[sec as usize];
+        let sec_overlay_empty = if (sec as u32) < 32 {
+            (overlay_section_mask & (1u32 << sec)) == 0
+        } else {
+            overlay_empty
+        };
         // Occluded lane: this section's whole column band is below the ceiling, so
         // it reaches the wire as one solid host-rock palette. No terrain pass, no
         // exposure reads, and no generated emitters — recording one would let cave
@@ -23843,10 +23861,10 @@ fn chunk_data_lane_inner(
             carried_next = None;
             continue;
         }
-        // uniform fast path only when overlay empty AND terrain can't reach the section
+        // uniform fast path only when this section has no overlay AND terrain can't reach it
         let wg = worldgen::enabled();
         let __tf = chunkprof::enabled().then(std::time::Instant::now);
-        if overlay_empty && ((!wg && sy + 15 < hmin - 4) || sy > hmax + 8) {
+        if sec_overlay_empty && ((!wg && sy + 15 < hmin - 4) || sy > hmax + 8) {
             if let Some(t) = __tf {
                 chunkprof::add(&chunkprof::FASTPATH, t);
                 chunkprof::FASTPATH_N.fetch_add(1, Ordering::Relaxed);
@@ -23975,7 +23993,7 @@ fn chunk_data_lane_inner(
             // `section_encode` would choose. Its wire can be written verbatim: no 4096-cell
             // scan, no hidden loop, no second palette build. An overlay or a `set()` patch
             // (which leaves stale palette entries behind) forces the legacy path below.
-            let zero_repack = overlay_empty
+            let zero_repack = sec_overlay_empty
                 && base
                     .as_ref()
                     .is_some_and(|s| !s.has_hidden() && s.is_clean_wire());
@@ -24155,7 +24173,7 @@ fn chunk_data_lane_inner(
                                 let wy = sy + ly as i32;
                                 // Every cell of this loop is in this chunk, so the chunk's
                                 // own copy of its edits answers it.
-                                let ov = if overlay_empty {
+                                let ov = if sec_overlay_empty {
                                     None
                                 } else {
                                     overlay.get(&local_idx(wx, wy, wz)).copied()
@@ -24735,8 +24753,23 @@ fn build_map_chunk_lane(
     let mut p = Vec::new();
     p.extend_from_slice(&cx.to_be_bytes());
     p.extend_from_slice(&cz.to_be_bytes());
+    // One short lock and one clone for this chunk's edits, shared across
+    // heightmap scanning, section encoding, and the light-window calculation.
+    let overlay: HashMap<u32, u32> = {
+        let __to = chunkprof::enabled().then(std::time::Instant::now);
+        let key = (dim, cx, cz);
+        let ov = timed_world_read(&key)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(t) = __to {
+            chunkprof::add(&chunkprof::OVERLAY_APPLY, t);
+        }
+        ov
+    };
     let mut tops = [0i32; 256];
     let mut ws_tops = [0i32; 256];
+    let mut top_block_y: Option<i32> = None;
     if let Some(c) = worldgen::chunk_cols_dim(dim, cx, cz) {
         // WORLD_SURFACE bounds, per column: `wtop` only tracks solid-or-fluid
         // terrain, so the scan start must also cover the feature layer's
@@ -24760,21 +24793,20 @@ fn build_map_chunk_lane(
         })
         .unwrap_or([i32::MIN; 256]);
         let mut edit_tops = [i32::MIN; 256];
-        if let Some(reg) = breg() {
-            let w = timed_world_read(&(dim, cx, cz));
-            if let Some(edits) = w.get(&(dim, cx, cz)) {
-                for (&cell, &st) in edits {
-                    if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
-                        let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
-                        let ey = MIN_Y + (cell >> 8) as i32;
-                        let i = ez * 16 + ex;
-                        edit_tops[i] = edit_tops[i].max(ey);
-                    }
+        let reg = breg();
+        if let Some(reg) = reg {
+            for (&cell, &st) in &overlay {
+                if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
+                    let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
+                    let ey = MIN_Y + (cell >> 8) as i32;
+                    let i = ez * 16 + ex;
+                    edit_tops[i] = edit_tops[i].max(ey);
                 }
             }
         }
-        let reg = breg();
-        let max_y = dim.min_y() + dim.height() - 1;
+        let min_y = dim.min_y();
+        let max_y = min_y + dim.height() - 1;
+        let mut max_ws_y = min_y;
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let i = lz * 16 + lx;
@@ -24785,13 +24817,14 @@ fn build_map_chunk_lane(
                     .max(edit_tops[i]);
                 let ws_y = heightmap_scan_top(
                     reg,
-                    dim.min_y(),
+                    min_y,
                     max_y,
                     bound,
                     HeightmapKind::WorldSurface,
                     |y| block_at_dim(dim, bx, y, bz),
                 );
                 ws_tops[i] = ws_y + 1;
+                max_ws_y = max_ws_y.max(ws_y);
                 // MOTION_BLOCKING gets the same live treatment WORLD_SURFACE just
                 // got: it used to be `wtop + 1`, the generated column's top, so a
                 // roof a player placed — live or restored from disk — never moved
@@ -24800,7 +24833,7 @@ fn build_map_chunk_lane(
                 // so the walk finds the highest block the predicate counts.
                 let m = heightmap_scan_top(
                     reg,
-                    dim.min_y(),
+                    min_y,
                     max_y,
                     bound.max(ws_tops[i] - 1),
                     HeightmapKind::MotionBlocking,
@@ -24808,6 +24841,12 @@ fn build_map_chunk_lane(
                 );
                 tops[i] = m + 1;
             }
+        }
+        // Matches `compute_world_surface_chunk(...).iter().max()` exactly when
+        // `breg()` is present (both scan with `HeightmapKind::WorldSurface`
+        // and clamp an all-air chunk to `min_y`).
+        if reg.is_some() {
+            top_block_y = Some(max_ws_y);
         }
     }
     p.extend_from_slice(&heightmaps_nbt_dim(&tops, &ws_tops, dim.min_y()));
@@ -24824,6 +24863,7 @@ fn build_map_chunk_lane(
         chunk_prefetch_enabled(),
         occluded,
         Some(&mut be_cells),
+        &overlay,
     );
     if let Some(t) = __td {
         chunkprof::add(&chunkprof::DATA, t);
@@ -24917,7 +24957,18 @@ fn build_map_chunk_lane(
     }
     overlay_band(dim, cx, cz);
     let __tl = chunkprof::enabled().then(std::time::Instant::now);
-    write_light_arrays_lane(&mut p, cx, cz, dim, gen, occlude_ceil_y);
+    write_light_arrays_lane(
+        &mut p,
+        cx,
+        cz,
+        dim,
+        gen,
+        occlude_ceil_y,
+        Some(LightWindowHint {
+            overlay: &overlay,
+            top_block_y,
+        }),
+    );
     if let Some(t) = __tl {
         chunkprof::add(&chunkprof::LIGHT, t);
     }
@@ -25143,11 +25194,20 @@ fn block_light_update(chunk: Chunk, block: &[[u8; 2048]]) -> Vec<u8> {
     )
 }
 
+/// Pre-fetched chunk overlay and WORLD_SURFACE top height from
+/// [`build_map_chunk_lane`], avoiding redundant `timed_world_read` clones and
+/// a second 256-column `compute_world_surface_chunk` scan inside
+/// [`write_light_arrays_lane`].
+struct LightWindowHint<'a> {
+    overlay: &'a HashMap<u32, u32>,
+    top_block_y: Option<i32>,
+}
+
 /// The light half of a chunk packet, shared with `update_light_packet`: four section masks, then
 /// sky and block light as two counted lists of 2048-byte arrays.
 #[cfg(all(test, megu_vanilla_data))]
 fn write_light_arrays(p: &mut Vec<u8>, cx: i32, cz: i32, dim: DimId, gen: &GenSources) {
-    write_light_arrays_lane(p, cx, cz, dim, gen, None)
+    write_light_arrays_lane(p, cx, cz, dim, gen, None, None)
 }
 
 /// Sections a fresh chunk's light packet materializes. Vanilla's window is
@@ -25190,6 +25250,7 @@ fn write_light_arrays_lane(
     dim: DimId,
     gen: &GenSources,
     occlude_ceil: Option<i32>,
+    hint: Option<LightWindowHint<'_>>,
 ) {
     let words = dim.light_sections().div_ceil(64);
     let has_sky = worldgen::has_skylight(dim);
@@ -25235,11 +25296,16 @@ fn write_light_arrays_lane(
     // all-zero sky sections the client derives itself. The top is the live
     // WORLD_SURFACE height (edit overlay included), so a raised column widens
     // the window exactly like vanilla's per-section DataLayers.
-    let top_block_y = compute_world_surface_chunk(dim, cx, cz)
-        .iter()
-        .map(|&h| i32::from(h))
-        .max()
-        .unwrap_or(dim.min_y());
+    let top_block_y = hint
+        .as_ref()
+        .and_then(|h| h.top_block_y)
+        .unwrap_or_else(|| {
+            compute_world_surface_chunk(dim, cx, cz)
+                .iter()
+                .map(|&h| i32::from(h))
+                .max()
+                .unwrap_or(dim.min_y())
+        });
     let mut window = light_window_sections(dim, top_block_y);
     // An edited chunk keeps every section that carries non-zero light or a
     // modified block, even above the generated window: the live light engine
@@ -25247,12 +25313,17 @@ fn write_light_arrays_lane(
     // vanilla materializes those sections too. The section lists are scanned
     // separately — chaining them would offset the block list's indices by the
     // sky list's length and stretch the window to the top on any lit section.
-    let edits = {
-        let key = (dim, cx, cz);
-        timed_world_read(&key)
-            .get(&key)
-            .cloned()
-            .unwrap_or_default()
+    let owned_edits;
+    let edits = match hint {
+        Some(h) => h.overlay,
+        None => {
+            let key = (dim, cx, cz);
+            owned_edits = timed_world_read(&key)
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            &owned_edits
+        }
     };
     if !edits.is_empty() {
         for sections in [&sky, &block] {
@@ -25712,6 +25783,7 @@ fn pre_edit_light_chunk(
         .cloned()
         .unwrap_or_default();
     let min_y = dim.min_y();
+    let max_y = min_y + dim.height();
     let mut blocks = Vec::with_capacity(dim.height() as usize * 256);
     // The fake-terrain shortcut is only for a world with no generator at all;
     // a flat/debug overworld preset answers through `terrain_section_dim` like
@@ -25724,29 +25796,78 @@ fn pre_edit_light_chunk(
             height_at_dim(dim, cx * 16 + (i & 15) as i32, cz * 16 + (i >> 4) as i32)
         })
     });
-    for sy in (min_y..min_y + dim.height()).step_by(16) {
-        let mut rows = [0u32; 4096];
+    for sy in (min_y..max_y).step_by(16) {
         if let Some(section) = stored_section(dim, cx, cz, sy) {
-            section.unpack_into(&mut rows);
+            match &section.states {
+                SectionPalette::Single(st) => {
+                    let lb = *props
+                        .entry(*st)
+                        .or_insert_with(|| light_properties(reg, *st));
+                    blocks.resize(blocks.len() + 4096, lb);
+                }
+                SectionPalette::Indirect {
+                    bits,
+                    entries,
+                    words,
+                } => {
+                    let mut pal_lb = [LightBlock::new(0, 0); 256];
+                    for (slot, &st) in pal_lb.iter_mut().zip(entries.iter()) {
+                        *slot = *props
+                            .entry(st)
+                            .or_insert_with(|| light_properties(reg, st));
+                    }
+                    let mut indices = [0u16; 4096];
+                    megu_core::bits::unpack_to_u16(words, *bits, 4096, &mut indices);
+                    blocks.extend(indices.iter().map(|&idx| pal_lb[idx as usize]));
+                }
+                SectionPalette::Direct { .. } => {
+                    let mut rows = [0u32; 4096];
+                    section.unpack_into(&mut rows);
+                    for state in rows {
+                        blocks.push(
+                            *props
+                                .entry(state)
+                                .or_insert_with(|| light_properties(reg, state)),
+                        );
+                    }
+                }
+            }
         } else if let Some(heights) = &flat_heights {
-            for (i, state) in rows.iter_mut().enumerate() {
+            for i in 0..4096usize {
                 let x = cx * 16 + (i & 15) as i32;
                 let z = cz * 16 + ((i >> 4) & 15) as i32;
-                *state = column_state(x, sy + (i >> 8) as i32, z, heights[i & 255]);
+                let state = column_state(x, sy + (i >> 8) as i32, z, heights[i & 255]);
+                blocks.push(
+                    *props
+                        .entry(state)
+                        .or_insert_with(|| light_properties(reg, state)),
+                );
             }
         } else if let Some(terrain) =
             worldgen::terrain_section_dim(dim, cx, sy, cz, feature::populate)
         {
-            rows = *terrain;
+            for state in *terrain {
+                blocks.push(
+                    *props
+                        .entry(state)
+                        .or_insert_with(|| light_properties(reg, state)),
+                );
+            }
+        } else {
+            let air = *props
+                .entry(0)
+                .or_insert_with(|| light_properties(reg, 0));
+            blocks.resize(blocks.len() + 4096, air);
         }
-        for (i, state) in rows.into_iter().enumerate() {
-            let local = ((sy - MIN_Y) as u32) << 8 | i as u32;
-            let state = overlay.get(&local).copied().unwrap_or(state);
-            blocks.push(
-                *props
-                    .entry(state)
-                    .or_insert_with(|| light_properties(reg, state)),
-            );
+    }
+    // Apply live edits sparsely instead of probing `overlay` for all 98,304 cells.
+    for (&local, &state) in &overlay {
+        let y = MIN_Y + (local >> 8) as i32;
+        if (min_y..max_y).contains(&y) {
+            let idx = ((y - min_y) as usize) << 8 | (local & 0xff) as usize;
+            blocks[idx] = *props
+                .entry(state)
+                .or_insert_with(|| light_properties(reg, state));
         }
     }
     for (pos, old) in previous {

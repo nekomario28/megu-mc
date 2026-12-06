@@ -199,10 +199,15 @@ fn gpu_indirect_diff_uploads_zero_bytes_steady_and_partial_span_on_single_edit()
         "frame 1 must upload the initial record pack, got {} calls",
         indirect.gpu_indirect_record_uploads
     );
+    let initial_records = indirect.gpu_indirect_record_coords().len() as u64;
+    assert!(
+        initial_records >= 4,
+        "4 sections must emit at least 4 bucket records, got {initial_records}"
+    );
     assert_eq!(
         indirect.gpu_indirect_record_bytes_uploaded,
-        4 * record_bytes,
-        "frame 1 uploads the whole 4-record pack, got {} bytes",
+        initial_records * record_bytes,
+        "frame 1 uploads the whole {initial_records}-record pack, got {} bytes",
         indirect.gpu_indirect_record_bytes_uploaded
     );
     eprintln!(
@@ -291,10 +296,10 @@ fn gpu_indirect_diff_uploads_zero_bytes_steady_and_partial_span_on_single_edit()
     let px7 = indirect
         .render_offscreen_rgba(128, 128, &camera, None)
         .expect("indirect frame 7");
-    assert_eq!(
-        indirect.gpu_indirect_record_coords().len(),
-        5,
-        "the arriving section must be a committed record on frame 7, got {:?}",
+    let new_records = indirect.gpu_indirect_record_coords().len() as u64;
+    assert!(
+        new_records > initial_records,
+        "the arriving section must append committed bucket records on frame 7, got {:?}",
         indirect.gpu_indirect_record_coords()
     );
     assert!(
@@ -304,17 +309,19 @@ fn gpu_indirect_diff_uploads_zero_bytes_steady_and_partial_span_on_single_edit()
         "the new section must appear in the record order, got {:?}",
         indirect.gpu_indirect_record_coords()
     );
+    let appended_records = new_records - initial_records;
     let delta_uploads = indirect.gpu_indirect_record_uploads - uploads_after_1;
     let delta_bytes = indirect.gpu_indirect_record_bytes_uploaded - bytes_after_1;
     assert!(
-        delta_bytes < 5 * record_bytes,
+        delta_bytes < new_records * record_bytes,
         "one arriving section must upload strictly less than the full \
          {full}-byte pack, got {delta_bytes} bytes",
-        full = 5 * record_bytes
+        full = new_records * record_bytes
     );
     assert_eq!(
-        delta_bytes, record_bytes,
-        "one appended record must upload exactly one {record_bytes}-byte span, \
+        delta_bytes,
+        appended_records * record_bytes,
+        "appended bucket records must upload exactly {appended_records} * {record_bytes}-byte span, \
          got {delta_bytes} bytes over {delta_uploads} calls"
     );
     eprintln!(
@@ -387,13 +394,13 @@ fn gpu_indirect_diff_uploads_zero_bytes_steady_and_partial_span_on_single_edit()
         (coords.len() * std::mem::size_of::<IndirectArgs>()) as u64,
     );
     let args: &[IndirectArgs] = bytemuck::cast_slice(&bytes);
-    let new_index = coords
+    let new_drawn = coords
         .iter()
-        .position(|&c| c == SectionCoord(-1, 0, -4))
-        .expect("new section in record order");
-    assert_eq!(
-        args[new_index].instance_count, 1,
-        "the GPU cull must keep the arriving section — it is inside the frustum"
+        .enumerate()
+        .any(|(i, &c)| c == SectionCoord(-1, 0, -4) && args[i].instance_count == 1);
+    assert!(
+        new_drawn,
+        "the GPU cull must keep at least one visible bucket of the arriving section"
     );
     let (indirect_vb, indirect_high_water, _, _) = indirect
         .debug_region_arena_vertex_buffer([-8, 0, -8])

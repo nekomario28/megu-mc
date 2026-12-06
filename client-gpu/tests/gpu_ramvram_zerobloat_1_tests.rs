@@ -529,6 +529,7 @@ fn v4_gpu_compute_hiz_and_section_cull_execute_on_real_gpu_zero_false_negatives(
     let view_proj = camera.view_projection(1.0);
     let uniforms = CullUniforms {
         view_proj,
+        hiz_view_proj: view_proj,
         planes: frustum_planes_from_view_proj(&view_proj),
         camera_pos: [20.0, 8.0, 48.0, 0.0],
         params: [W as f32, H as f32, culler.mip_count() as f32, 4.0],

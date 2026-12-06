@@ -11,20 +11,20 @@ use megu_core::mesh_elision::{
     SectionContentFingerprint, SectionOcclusionMask,
 };
 use megu_core::render_cs::{
-    compute_section_visibility, BinaryGreedyMesher, DrawBucket, GreedyQuad, SectionRenderMetadata,
-    SectionVisBits, SixAxisBuckets, SortOutcome, TranslucentQuadKey, TranslucentSortCache,
+    compute_section_visibility, DrawBucket, GreedyQuad, SectionRenderMetadata, SectionVisBits,
+    SixAxisBuckets, SortOutcome, TranslucentQuadKey, TranslucentSortCache,
 };
 
 use crate::cull::box_in_frustum;
 use crate::packed::{is_translucent, pack_quad, PackedVertex};
 use crate::upload_budget::ChunkUploadBudget;
 use crate::vanilla_block_models::BakedBlockStateCache;
-use crate::visibility::{blocks_sight, direction_face_dir, face_dir_direction};
+use crate::visibility::{blocks_sight, direction_face_dir};
 use crate::{
-    edge_corner_index, mesh_section, mesh_section_with_baked_models, section_index,
-    BakedTerrainFace, Block, CompressedSection, Direction, DirectionBuckets, Light,
-    MissingNeighbor, Quad, Sample, Section, SectionBlocks, SectionView, DIRECTION_BUCKETS,
-    DIRECTION_BUCKET_UNASSIGNED, EDGE, EDGE_CORNER_CELLS, FACE_CELLS, NO_FLUID, SECTION_CELLS,
+    edge_corner_index, mesh_section, mesh_section_with_baked_models, BakedTerrainFace, Block,
+    CompressedSection, Direction, DirectionBuckets, Light, MissingNeighbor, Quad, Sample, Section,
+    SectionBlocks, SectionView, DIRECTION_BUCKETS, DIRECTION_BUCKET_UNASSIGNED, EDGE,
+    EDGE_CORNER_CELLS, FACE_CELLS, NO_FLUID, SECTION_CELLS,
 };
 
 /// Signed section coordinates in one world/dimension, measured in 16-block units.
@@ -332,9 +332,9 @@ fn build_section_mesh(
         mesh_section(&view)
     };
 
-    // One strict-occluder pass feeds both the portal connectivity the
-    // render_cs BFS consumes and the merged occluder surface —
-    // `BinaryGreedyMesher`'s contract is exactly `blocks_sight`.
+    // Strict-occluder occupancy feeds the portal connectivity the render_cs
+    // BFS consumes. `out.occluder_quads` stays empty on the hot meshing path
+    // because no production render pass consumes CPU `GreedyQuad` occluders.
     let mut opaque = VoxelBitset4096::new();
     for (index, &block) in blocks.iter().enumerate() {
         if blocks_sight(block) {
@@ -342,25 +342,6 @@ fn build_section_mesh(
         }
     }
     let vis_bits = compute_section_visibility(&opaque);
-    BinaryGreedyMesher::mesh(
-        &opaque,
-        |dir, u, v| {
-            // The voxel just outside `dir`: the neighbor halo sample across
-            // our own matching `Direction` face. `border_index` drops the
-            // face axis, so `along` only needs to be a valid coordinate.
-            let axis = dir.index() >> 1;
-            let along = usize::from(dir.index() & 1 == 0) * (EDGE - 1);
-            let p = match axis {
-                0 => [along, u as usize, v as usize],
-                1 => [u as usize, along, v as usize],
-                _ => [u as usize, v as usize, along],
-            };
-            let direction = face_dir_direction(dir);
-            blocks_sight(borders[direction as usize][direction.border_index(p)].block)
-        },
-        |x, y, z| blocks[section_index(x as usize, y as usize, z as usize)].state_id,
-        &mut out.occluder_quads,
-    );
 
     let mut buckets: SixAxisBuckets<Quad> = SixAxisBuckets::new();
     for quad in &quads {
@@ -660,10 +641,16 @@ struct MeshPayload {
     baked_faces: Arc<Vec<BakedTerrainFace>>,
 }
 
-/// Retention bound for [`MeshCache::content_meshes`]: enough distinct
-/// section contents that a streamed world almost never evicts a still-live
-/// fingerprint before its `meshes` entry dies anyway.
-const CONTENT_MESH_CAPACITY: usize = 4096;
+/// Retention bound for [`MeshCache::content_meshes`]: keeps small/uniform
+/// section payloads deduplicated without pinning large uploaded opaque
+/// meshes in CPU RAM.
+const CONTENT_MESH_CAPACITY: usize = 256;
+
+/// Maximum total quads + baked faces eligible for [`MeshCache::content_meshes`]
+/// retention. Larger meshes are left uncached (`Arc::strong_count == 1`) so
+/// [`MeshCache::release_uploaded_opaque_cpu_mesh`] frees their opaque
+/// `Vec<Quad>` in place instead of cloning through `Arc::make_mut`.
+const CONTENT_MESH_MAX_QUADS: usize = 64;
 
 /// Owns section snapshots and meshes. Repeated changes are coalesced until
 /// rebuilding. Use one cache per world or dimension.
@@ -683,9 +670,10 @@ pub struct MeshCache {
     /// Bounded LRU content-hash cache keyed on
     /// [`compute_section_fingerprint`] of the exact mesher preimage
     /// (blocks + light + neighbor halo, plus catalog epoch/origin/tag on
-    /// the baked path). A hit hands the already-built `Arc` to `meshes`
-    /// without re-meshing.
-    content_meshes: ContentHashMeshCache<MeshPayload>,
+    /// the baked path). Stores small payloads as `Arc<MeshPayload>` so hits
+    /// share the exact same allocation while large sections keep
+    /// `Arc::strong_count == 1` and free in place after GPU upload.
+    content_meshes: ContentHashMeshCache<Arc<MeshPayload>>,
     /// Per-section render-trait occupancy feeding
     /// [`SectionOcclusionMask::classify_section_mutation`]: kept in sync
     /// with `sections` on every write path so buried strict-occluder
@@ -1272,16 +1260,21 @@ impl MeshCache {
                 break;
             }
             let fp = self.baked_mesh_fingerprint(coord, catalog_epoch);
-            let sections = &self.sections;
-            let missing = self.missing;
-            let (payload, _hit) = self.content_meshes.get_or_build(fp, || {
+            let payload = if let Some(cached) = self.content_meshes.get(fp) {
+                Arc::clone(cached.as_ref())
+            } else {
                 let (quads, faces) =
-                    Self::build_sections_with_baked_models(sections, missing, coord, cache);
-                MeshPayload {
+                    Self::build_sections_with_baked_models(&self.sections, self.missing, coord, cache);
+                let total_faces = quads.len().saturating_add(faces.len());
+                let built = Arc::new(MeshPayload {
                     quads,
                     baked_faces: Arc::new(faces),
+                });
+                if total_faces <= CONTENT_MESH_MAX_QUADS {
+                    self.content_meshes.insert(fp, Arc::clone(&built));
                 }
-            });
+                built
+            };
             self.compact_dense_snapshot(coord);
             let bytes_per_quad = 4 * std::mem::size_of::<crate::packed::PackedVertex>()
                 + 6 * std::mem::size_of::<u32>();
@@ -1427,7 +1420,12 @@ impl MeshCache {
         };
         // A shared content-hash payload must not mutate in place:
         // `Arc::make_mut` clones only when another section aliases it.
+        // Large meshes are not retained in `content_meshes`, so their
+        // `Arc::strong_count` is 1 and `make_mut` mutates and frees in place.
         let payload = Arc::make_mut(mesh);
+        if !payload.baked_faces.is_empty() {
+            payload.baked_faces = Arc::new(Vec::new());
+        }
         let mesh = &mut payload.quads;
         let mut meta = ReleasedMeshMeta {
             quad_count: mesh.len(),
@@ -1692,12 +1690,20 @@ impl MeshCache {
     /// fingerprint allocation-free past warm-up.
     fn build_shared(&mut self, coord: SectionCoord) -> Arc<MeshPayload> {
         let fp = self.mesh_fingerprint(coord);
-        let sections = &self.sections;
-        let missing = self.missing;
-        let (payload, _hit) = self.content_meshes.get_or_build(fp, || MeshPayload {
-            quads: Self::build_sections(sections, missing, coord),
-            baked_faces: Arc::new(Vec::new()),
-        });
+        let payload = if let Some(cached) = self.content_meshes.get(fp) {
+            Arc::clone(cached.as_ref())
+        } else {
+            let quads = Self::build_sections(&self.sections, self.missing, coord);
+            let quad_count = quads.len();
+            let built = Arc::new(MeshPayload {
+                quads,
+                baked_faces: Arc::new(Vec::new()),
+            });
+            if quad_count <= CONTENT_MESH_MAX_QUADS {
+                self.content_meshes.insert(fp, Arc::clone(&built));
+            }
+            built
+        };
         // Identical content fingerprints produce identical quads, so the
         // dedup-hit path still derives the same descriptor.
         self.render_metas

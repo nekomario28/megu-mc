@@ -86,6 +86,7 @@ fn cs_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
 pub const SECTION_CULL_WGSL: &str = r#"
 struct CullUniforms {
     view_proj: mat4x4<f32>,
+    hiz_view_proj: mat4x4<f32>,
     planes: array<vec4<f32>, 6>,
     camera_pos: vec4<f32>,
     // x = hiz width, y = hiz height, z = mip count, w = section count
@@ -174,16 +175,20 @@ fn section_draw_mask(min_b: vec3<f32>, cam: vec3<f32>) -> u32 {
     return draw;
 }
 
-// Conservative Hi-Z occlusion: `true` only when every corner projects in
-// front of the camera, the screen rect is covered by pyramid texels, and
-// the section's *nearest* depth is strictly farther than the farthest
-// occluder depth in that region. Any uncertainty (near-plane clipping,
-// off-screen rect, empty pyramid texels reading 1.0) keeps the section.
+// Conservative Hi-Z occlusion: `true` only when the camera is clear of the
+// AABB, every corner projects in front of the Hi-Z camera (`hiz_view_proj`)
+// and inside its `[-1, 1]` viewport, and the section's *nearest* depth is
+// strictly farther than the farthest occluder depth in that region. Any
+// uncertainty (near-camera/near-plane clipping, off-screen/edge reprojection,
+// empty pyramid texels reading 1.0) keeps the section visible.
 fn hiz_occluded(lo: vec3<f32>, hi: vec3<f32>) -> bool {
-    // `params.z == 0` disarms occlusion entirely (frame 0, a camera cut,
-    // or any view-projection the pyramid was not built for): stale
-    // pyramid depth must never reject a visible section.
+    // `params.z == 0` disarms occlusion entirely (frame 0 or unbuilt pyramid).
     if (u.params.z < 0.5) {
+        return false;
+    }
+    let margin = vec3<f32>(2.0, 2.0, 2.0);
+    let cam = u.camera_pos.xyz;
+    if (all(cam >= lo - margin) && all(cam <= hi + margin)) {
         return false;
     }
     var ndc_min = vec3<f32>(1e30, 1e30, 1e30);
@@ -194,17 +199,18 @@ fn hiz_occluded(lo: vec3<f32>, hi: vec3<f32>) -> bool {
             select(lo.y, hi.y, (i & 2u) != 0u),
             select(lo.z, hi.z, (i & 4u) != 0u),
             1.0);
-        let clip = u.view_proj * corner;
+        let clip = u.hiz_view_proj * corner;
         if (clip.w <= 0.0) {
-            // Corner behind the camera: occlusion unprovable, keep it.
+            // Corner behind the Hi-Z camera: occlusion unprovable, keep it.
             return false;
         }
         let ndc = clip.xyz / clip.w;
         ndc_min = min(ndc_min, ndc);
         ndc_max = max(ndc_max, ndc);
     }
-    if (ndc_max.x < -1.0 || ndc_min.x > 1.0 || ndc_max.y < -1.0 || ndc_min.y > 1.0) {
-        // Fully off-screen rect: the frustum test owns that case.
+    if (ndc_min.x < -1.0 || ndc_max.x > 1.0 || ndc_min.y < -1.0 || ndc_max.y > 1.0 || ndc_min.z <= 0.0) {
+        // Any corner outside the previous frame's viewport or at the near plane
+        // has no guaranteed Hi-Z coverage on moving frames — keep it visible.
         return false;
     }
     // NDC (+y up) -> texel uv (+y down) of the projected AABB.
@@ -221,7 +227,7 @@ fn hiz_occluded(lo: vec3<f32>, hi: vec3<f32>) -> bool {
     // Pick the mip where the rect fits inside ~2x2 texels, clamped to the
     // built pyramid — coarser texels are max-depth, so this stays
     // conservative at every size.
-    let mip = min(u32(ceil(log2(span))) - 1u, mip_count - 1u);
+    let mip = min(u32(max(ceil(log2(span)) - 1.0, 0.0)), mip_count - 1u);
     let scale = exp2(f32(mip));
     let level_dims = vec2<i32>(textureDimensions(hiz, i32(mip)));
     let x0 = clamp(i32(px_min.x / scale), 0, level_dims.x - 1);
@@ -250,8 +256,10 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let hi = section.aabb_max.xyz;
     let mask = section_draw_mask(lo, u.camera_pos.xyz);
     out_masks[index] = mask;
+    let bucket_bit = section._pad.x;
+    let bucket_visible = (bucket_bit == 0u) || ((mask & bucket_bit) != 0u);
     var instance_count = 0u;
-    if (!aabb_in_frustum(lo, hi)) {
+    if (!aabb_in_frustum(lo, hi) || !bucket_visible) {
         atomicAdd(&out_stats.frustum_culled, 1u);
     } else if (hiz_occluded(lo, hi)) {
         atomicAdd(&out_stats.hiz_culled, 1u);
@@ -291,8 +299,10 @@ fn cs_cull(@builtin(global_invocation_id) id: vec3<u32>,
         let hi = section.aabb_max.xyz;
         let mask = section_draw_mask(lo, u.camera_pos.xyz);
         out_masks[index] = mask;
+        let bucket_bit = section._pad.x;
+        let bucket_visible = (bucket_bit == 0u) || ((mask & bucket_bit) != 0u);
         var instance_count = 0u;
-        if (!aabb_in_frustum(lo, hi)) {
+        if (!aabb_in_frustum(lo, hi) || !bucket_visible) {
             frustum_cull = 1u;
         } else if (hiz_occluded(lo, hi)) {
             hiz_cull = 1u;
@@ -366,12 +376,14 @@ pub fn section_cull_wgsl(subgroups: bool) -> std::borrow::Cow<'static, str> {
     }
 }
 
-/// POD mirror of the WGSL `CullUniforms` (192 bytes).
+/// POD mirror of the WGSL `CullUniforms` (256 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct CullUniforms {
-    /// `projection * view`, column-major — same layout as [`crate::Mat4`].
+    /// Current-frame `projection * view`, column-major — same layout as [`crate::Mat4`].
     pub view_proj: [[f32; 4]; 4],
+    /// View-projection the Hi-Z pyramid was built from (previous frame on moving frames).
+    pub hiz_view_proj: [[f32; 4]; 4],
     /// Six frustum planes, inside half-space `dot(n, p) + d >= 0`.
     pub planes: [[f32; 4]; 6],
     /// Camera world position (w unused).
@@ -381,7 +393,8 @@ pub struct CullUniforms {
 }
 
 /// POD mirror of the WGSL `SectionGpuRecord` (64 bytes): one culled
-/// section's AABB plus the `DrawIndexedIndirectArgs` it writes through.
+/// section (or direction bucket) AABB plus the `DrawIndexedIndirectArgs` it
+/// writes through.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct SectionGpuRecord {
@@ -397,7 +410,9 @@ pub struct SectionGpuRecord {
     pub base_vertex: i32,
     /// First instance for the draw.
     pub first_instance: u32,
-    /// Reserved.
+    /// `_pad[0]` is an optional direction-bucket bit (`1 << bucket`, matching
+    /// `section_draw_mask`, or `0` for an unbucketed whole-section draw);
+    /// `_pad[1..4]` reserved.
     pub _pad: [u32; 4],
 }
 

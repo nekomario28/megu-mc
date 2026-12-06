@@ -283,20 +283,19 @@ fn gpu_indirect_draw_matches_direct_render_pixels_and_builds_hiz_pyramid() {
         (coords.len() * std::mem::size_of::<IndirectArgs>()) as u64,
     );
     let args: &[IndirectArgs] = bytemuck::cast_slice(&bytes);
-    let find = |target: SectionCoord| {
+    let any_drawn = |target: SectionCoord| {
         coords
             .iter()
-            .position(|&c| c == target)
-            .map(|i| args[i].instance_count)
+            .enumerate()
+            .any(|(i, &c)| c == target && args[i].instance_count == 1)
     };
-    assert_eq!(
-        find(SectionCoord(0, 0, -1)),
-        Some(0),
+    let has_records = |target: SectionCoord| coords.contains(&target);
+    assert!(
+        has_records(SectionCoord(0, 0, -1)) && !any_drawn(SectionCoord(0, 0, -1)),
         "section behind the opaque wall must be GPU-culled on frame 2"
     );
-    assert_eq!(
-        find(SectionCoord(0, 0, 0)),
-        Some(1),
+    assert!(
+        any_drawn(SectionCoord(0, 0, 0)),
         "the occluding wall itself must stay visible"
     );
 }

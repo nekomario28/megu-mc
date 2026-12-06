@@ -359,27 +359,270 @@ impl PartialEq for Stamps {
 
 impl Eq for Stamps {}
 
-/// One chunk's light window, decomposed so a cell costs ~2.5 bytes instead of
-/// ~11: opacity+emission share one byte, the 6-byte `FaceOcclusion` sits in a
-/// per-chunk palette behind a one-byte index, both light layers share one
-/// nibble byte, and the attenuated sky floor packs two cells per byte.
+/// Cells in one 16x16x16 chunk section.
+const SECTION_CELLS: usize = 4096;
+/// Nibble-packed bytes in one 16x16x16 chunk section (2 cells per byte).
+const SECTION_NIBBLE_BYTES: usize = SECTION_CELLS / 2;
+
+/// One 16x16x16 section of a 1-byte-per-cell plane (`states`, `occlusion_idx`,
+/// or `light_nibbles`). Uniform sections (open sky, solid deep stone, dark
+/// underground) cost 0 heap bytes instead of 4 KiB.
+#[derive(Clone, Debug)]
+enum ByteSection {
+    Uniform(u8),
+    Dense(Box<[u8; SECTION_CELLS]>),
+}
+
+impl PartialEq for ByteSection {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uniform(a), Self::Uniform(b)) => a == b,
+            (Self::Uniform(v), Self::Dense(arr)) | (Self::Dense(arr), Self::Uniform(v)) => {
+                arr.iter().all(|&b| b == *v)
+            }
+            (Self::Dense(a), Self::Dense(b)) => a == b,
+        }
+    }
+}
+
+impl Eq for ByteSection {}
+
+/// Per-section compressed 1-byte-per-cell plane indexed by flat chunk cell
+/// index `(dy << 8) | (lz << 4) | lx`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SectionBytePlane {
+    sections: Vec<ByteSection>,
+}
+
+impl SectionBytePlane {
+    fn new_uniform(num_sections: usize, value: u8) -> Self {
+        Self {
+            sections: vec![ByteSection::Uniform(value); num_sections],
+        }
+    }
+
+    fn from_sections(sections: Vec<ByteSection>) -> Self {
+        Self { sections }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.sections.len() << 12
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> u8 {
+        match &self.sections[index >> 12] {
+            ByteSection::Uniform(v) => *v,
+            ByteSection::Dense(arr) => arr[index & (SECTION_CELLS - 1)],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, index: usize, value: u8) {
+        let sec = &mut self.sections[index >> 12];
+        match sec {
+            ByteSection::Uniform(v) => {
+                if *v != value {
+                    let mut arr = Box::new([*v; SECTION_CELLS]);
+                    arr[index & (SECTION_CELLS - 1)] = value;
+                    *sec = ByteSection::Dense(arr);
+                }
+            }
+            ByteSection::Dense(arr) => {
+                arr[index & (SECTION_CELLS - 1)] = value;
+            }
+        }
+    }
+
+    fn fill(&mut self, value: u8) {
+        self.sections.fill(ByteSection::Uniform(value));
+    }
+
+    fn compact_section(&mut self, section: usize) {
+        if let ByteSection::Dense(arr) = &self.sections[section] {
+            let first = arr[0];
+            if arr[1..].iter().all(|&b| b == first) {
+                self.sections[section] = ByteSection::Uniform(first);
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        for section in 0..self.sections.len() {
+            self.compact_section(section);
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        let vec_bytes = self.sections.capacity() * std::mem::size_of::<ByteSection>();
+        let dense_bytes: usize = self
+            .sections
+            .iter()
+            .map(|sec| match sec {
+                ByteSection::Uniform(_) => 0,
+                ByteSection::Dense(_) => SECTION_CELLS,
+            })
+            .sum();
+        vec_bytes + dense_bytes
+    }
+}
+
+impl std::ops::Index<usize> for SectionBytePlane {
+    type Output = u8;
+
+    #[inline]
+    fn index(&self, index: usize) -> &u8 {
+        match &self.sections[index >> 12] {
+            ByteSection::Uniform(v) => v,
+            ByteSection::Dense(arr) => &arr[index & (SECTION_CELLS - 1)],
+        }
+    }
+}
+
+/// One 16x16x16 section of a 4-bit-per-cell plane (`direct_sky`).
+#[derive(Clone, Debug)]
+enum NibbleSection {
+    Uniform(u8),
+    Dense(Box<[u8; SECTION_NIBBLE_BYTES]>),
+}
+
+impl PartialEq for NibbleSection {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uniform(a), Self::Uniform(b)) => a == b,
+            (Self::Uniform(v), Self::Dense(arr)) | (Self::Dense(arr), Self::Uniform(v)) => {
+                let packed = *v | (*v << 4);
+                arr.iter().all(|&b| b == packed)
+            }
+            (Self::Dense(a), Self::Dense(b)) => a == b,
+        }
+    }
+}
+
+impl Eq for NibbleSection {}
+
+/// Per-section compressed 4-bit-per-cell plane indexed by flat chunk cell
+/// index `(dy << 8) | (lz << 4) | lx`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SectionNibblePlane {
+    sections: Vec<NibbleSection>,
+}
+
+impl SectionNibblePlane {
+    fn new_uniform(num_sections: usize, level: u8) -> Self {
+        Self {
+            sections: vec![NibbleSection::Uniform(level & 15); num_sections],
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> u8 {
+        match &self.sections[index >> 12] {
+            NibbleSection::Uniform(v) => *v,
+            NibbleSection::Dense(arr) => {
+                get_packed_nibbles_slice(arr.as_slice(), index & (SECTION_CELLS - 1))
+            }
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, index: usize, level: u8) {
+        let level = level & 15;
+        let sec = &mut self.sections[index >> 12];
+        match sec {
+            NibbleSection::Uniform(v) => {
+                if *v != level {
+                    let fill = *v | (*v << 4);
+                    let mut arr = Box::new([fill; SECTION_NIBBLE_BYTES]);
+                    set_packed_nibbles_slice(
+                        arr.as_mut_slice(),
+                        index & (SECTION_CELLS - 1),
+                        level,
+                    );
+                    *sec = NibbleSection::Dense(arr);
+                }
+            }
+            NibbleSection::Dense(arr) => {
+                set_packed_nibbles_slice(arr.as_mut_slice(), index & (SECTION_CELLS - 1), level);
+            }
+        }
+    }
+
+    fn fill(&mut self, level: u8) {
+        let level = level & 15;
+        self.sections.fill(NibbleSection::Uniform(level));
+    }
+
+    fn compact(&mut self) {
+        for sec in &mut self.sections {
+            if let NibbleSection::Dense(arr) = sec {
+                let first = arr[0];
+                let lo = first & 15;
+                if (first >> 4) == lo && arr[1..].iter().all(|&b| b == first) {
+                    *sec = NibbleSection::Uniform(lo);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        let vec_bytes = self.sections.capacity() * std::mem::size_of::<NibbleSection>();
+        let dense_bytes: usize = self
+            .sections
+            .iter()
+            .map(|sec| match sec {
+                NibbleSection::Uniform(_) => 0,
+                NibbleSection::Dense(_) => SECTION_NIBBLE_BYTES,
+            })
+            .sum();
+        vec_bytes + dense_bytes
+    }
+}
+
+/// Cells pack two light levels per byte: even index in the low nibble.
+#[inline]
+fn get_packed_nibbles_slice(packed: &[u8], index: usize) -> u8 {
+    (packed[index >> 1] >> ((index & 1) * 4)) & 15
+}
+
+#[inline]
+fn set_packed_nibbles_slice(packed: &mut [u8], index: usize, level: u8) {
+    let shift = (index & 1) * 4;
+    packed[index >> 1] = (packed[index >> 1] & !(15 << shift)) | ((level & 15) << shift);
+}
+
+#[inline]
+fn set_packed_nibbles(plane: &mut SectionNibblePlane, index: usize, level: u8) {
+    plane.set(index, level);
+}
+
+/// One chunk's light window, decomposed into per-16-block-section compressed
+/// planes: opacity+emission share one byte, the 6-byte `FaceOcclusion` sits in
+/// a per-chunk palette behind a one-byte index, both light layers share one
+/// nibble byte, and the attenuated sky floor packs two cells per byte. Any
+/// 16x16x16 section that is uniform in a given plane (all-air open sky, solid
+/// underground stone, dark caves) stays `Uniform` at 0 heap bytes instead of
+/// allocating 2–4 KiB.
 ///
 /// `direct_sky` is *not* a 0/15 flag: `refresh_column` attenuates the level
 /// through translucent cover, so the field needs the whole nibble range.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LightingChunk {
     // opacity in the low nibble, emission in the high, one byte per cell.
-    states: Vec<u8>,
+    states: SectionBytePlane,
     // Palette index per cell; u8::MAX escapes to `occlusions_wide` for a chunk
     // carrying more than 255 distinct occlusion shapes.
-    occlusion_idx: Vec<u8>,
+    occlusion_idx: SectionBytePlane,
     occlusions: Vec<FaceOcclusion>,
     occlusion_ids: LightingHashMap<FaceOcclusion, u8>,
     occlusions_wide: LightingHashMap<u32, FaceOcclusion>,
     // Attenuated direct skylight, first cell in the low nibble.
-    direct_sky: Vec<u8>,
+    direct_sky: SectionNibblePlane,
     // sky in the high nibble, block in the low, one byte per cell.
-    light_nibbles: Vec<u8>,
+    light_nibbles: SectionBytePlane,
     // Highest cell in each column below full direct skylight. Used to skip
     // the uniform sky over adjacent columns during initialization.
     sky_top: [i32; 256],
@@ -387,36 +630,77 @@ struct LightingChunk {
     touched: Stamps,
 }
 
-/// Cells pack two light levels per byte: even index in the low nibble.
-fn get_packed_nibbles(packed: &[u8], index: usize) -> u8 {
-    (packed[index >> 1] >> ((index & 1) * 4)) & 15
-}
-
-fn set_packed_nibbles(packed: &mut [u8], index: usize, level: u8) {
-    let shift = (index & 1) * 4;
-    packed[index >> 1] = (packed[index >> 1] & !(15 << shift)) | ((level & 15) << shift);
-}
-
 impl LightingChunk {
     fn new(min_y: i32, height: i32, blocks: Vec<LightBlock>) -> Self {
+        assert!(height > 0 && height % 16 == 0);
         let len = height as usize * 256;
         assert_eq!(blocks.len(), len);
+        let num_sections = (height / 16) as usize;
         let mut chunk = Self {
-            states: Vec::with_capacity(len),
-            occlusion_idx: Vec::with_capacity(len),
+            states: SectionBytePlane::from_sections(Vec::with_capacity(num_sections)),
+            occlusion_idx: SectionBytePlane::from_sections(Vec::with_capacity(num_sections)),
             occlusions: Vec::new(),
             occlusion_ids: LightingHashMap::default(),
             occlusions_wide: LightingHashMap::default(),
-            direct_sky: vec![0; len / 2],
-            light_nibbles: vec![0; len],
+            direct_sky: SectionNibblePlane::new_uniform(num_sections, 0),
+            light_nibbles: SectionBytePlane::new_uniform(num_sections, 0),
             sky_top: [min_y - 1; 256],
             touched: Stamps(vec![0; height as usize / 8]),
         };
-        for (index, block) in blocks.iter().enumerate() {
-            chunk.states.push(block.opacity | (block.emission << 4));
-            let slot = chunk.occlusion_slot(index, block.occlusion);
-            chunk.occlusion_idx.push(slot);
+        let mut states_sections = Vec::with_capacity(num_sections);
+        let mut occ_sections = Vec::with_capacity(num_sections);
+        for sec in 0..num_sections {
+            let base = sec << 12;
+            let slice = &blocks[base..base + SECTION_CELLS];
+            let first = slice[0];
+            let first_pe = first.opacity | (first.emission << 4);
+            if slice[1..].iter().all(|&b| b == first) {
+                states_sections.push(ByteSection::Uniform(first_pe));
+                let slot = chunk.occlusion_slot(base, first.occlusion);
+                if slot == u8::MAX {
+                    for local in 1..SECTION_CELLS {
+                        chunk
+                            .occlusions_wide
+                            .insert((base + local) as u32, first.occlusion);
+                    }
+                }
+                occ_sections.push(ByteSection::Uniform(slot));
+                continue;
+            }
+            if slice[1..]
+                .iter()
+                .all(|b| (b.opacity | (b.emission << 4)) == first_pe)
+            {
+                states_sections.push(ByteSection::Uniform(first_pe));
+            } else {
+                let mut arr = Box::new([0u8; SECTION_CELLS]);
+                for (dst, block) in arr.iter_mut().zip(slice) {
+                    *dst = block.opacity | (block.emission << 4);
+                }
+                states_sections.push(ByteSection::Dense(arr));
+            }
+            if slice[1..].iter().all(|b| b.occlusion == first.occlusion) {
+                let slot = chunk.occlusion_slot(base, first.occlusion);
+                if slot == u8::MAX {
+                    for local in 1..SECTION_CELLS {
+                        chunk
+                            .occlusions_wide
+                            .insert((base + local) as u32, first.occlusion);
+                    }
+                }
+                occ_sections.push(ByteSection::Uniform(slot));
+            } else {
+                let mut arr = Box::new([0u8; SECTION_CELLS]);
+                for (local, block) in slice.iter().enumerate() {
+                    arr[local] = chunk.occlusion_slot(base + local, block.occlusion);
+                }
+                occ_sections.push(ByteSection::Dense(arr));
+            }
         }
+        chunk.states = SectionBytePlane::from_sections(states_sections);
+        chunk.occlusion_idx = SectionBytePlane::from_sections(occ_sections);
+        debug_assert_eq!(chunk.states.len(), len);
+        debug_assert_eq!(chunk.light_nibbles.len(), len);
         chunk
     }
 
@@ -437,8 +721,8 @@ impl LightingChunk {
     }
 
     fn light_block(&self, index: usize) -> LightBlock {
-        let pe = self.states[index];
-        let occlusion = match self.occlusion_idx[index] {
+        let pe = self.states.get(index);
+        let occlusion = match self.occlusion_idx.get(index) {
             u8::MAX => self
                 .occlusions_wide
                 .get(&(index as u32))
@@ -451,9 +735,10 @@ impl LightingChunk {
 
     fn set_block(&mut self, index: usize, block: LightBlock) -> LightBlock {
         let old = self.light_block(index);
-        self.states[index] = block.opacity | (block.emission << 4);
+        self.states
+            .set(index, block.opacity | (block.emission << 4));
         let slot = self.occlusion_slot(index, block.occlusion);
-        self.occlusion_idx[index] = slot;
+        self.occlusion_idx.set(index, slot);
         if slot != u8::MAX {
             self.occlusions_wide.remove(&(index as u32));
         }
@@ -461,7 +746,7 @@ impl LightingChunk {
     }
 
     fn light_at(&self, kind: LightKind, index: usize) -> u8 {
-        let packed = self.light_nibbles[index];
+        let packed = self.light_nibbles.get(index);
         match kind {
             LightKind::Sky => packed >> 4,
             LightKind::Block => packed & 15,
@@ -469,28 +754,158 @@ impl LightingChunk {
     }
 
     fn set_light(&mut self, kind: LightKind, index: usize, level: u8) {
-        let packed = &mut self.light_nibbles[index];
-        *packed = match kind {
-            LightKind::Sky => (*packed & 15) | ((level & 15) << 4),
-            LightKind::Block => (*packed & !15) | (level & 15),
-        };
+        let level = level & 15;
+        let sec = &mut self.light_nibbles.sections[index >> 12];
+        match sec {
+            ByteSection::Uniform(v) => {
+                let new = match kind {
+                    LightKind::Sky => (*v & 15) | (level << 4),
+                    LightKind::Block => (*v & !15) | level,
+                };
+                if new != *v {
+                    let mut arr = Box::new([*v; SECTION_CELLS]);
+                    arr[index & (SECTION_CELLS - 1)] = new;
+                    *sec = ByteSection::Dense(arr);
+                }
+            }
+            ByteSection::Dense(arr) => {
+                let packed = &mut arr[index & (SECTION_CELLS - 1)];
+                *packed = match kind {
+                    LightKind::Sky => (*packed & 15) | (level << 4),
+                    LightKind::Block => (*packed & !15) | level,
+                };
+            }
+        }
     }
 
     fn direct_sky_at(&self, index: usize) -> u8 {
-        get_packed_nibbles(&self.direct_sky, index)
+        self.direct_sky.get(index)
+    }
+
+    /// Initializes `light_nibbles` sky levels from `direct_sky` (with block
+    /// light cleared to 0), preserving uniform sections with zero allocation.
+    fn copy_direct_sky_to_light(&mut self) {
+        for (light_sec, sky_sec) in self
+            .light_nibbles
+            .sections
+            .iter_mut()
+            .zip(&self.direct_sky.sections)
+        {
+            *light_sec = match sky_sec {
+                NibbleSection::Uniform(level) => ByteSection::Uniform(level << 4),
+                NibbleSection::Dense(packed) => {
+                    let mut arr = Box::new([0u8; SECTION_CELLS]);
+                    for (j, &byte) in packed.iter().enumerate() {
+                        arr[j * 2] = (byte & 15) << 4;
+                        arr[j * 2 + 1] = byte & 0xf0;
+                    }
+                    ByteSection::Dense(arr)
+                }
+            };
+        }
+    }
+
+    /// Seeds all emitting blocks in this chunk into `light_nibbles` and the
+    /// BFS queue, skipping uniform non-emitting sections in O(1).
+    fn seed_block_emitters(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        min_y: i32,
+        queue: &mut LightingVecDeque<(Position, u8)>,
+    ) {
+        for (sec_idx, state_sec) in self.states.sections.iter().enumerate() {
+            let base = sec_idx << 12;
+            match state_sec {
+                ByteSection::Uniform(pe) => {
+                    let emission = pe >> 4;
+                    if emission > 0 {
+                        match &mut self.light_nibbles.sections[sec_idx] {
+                            ByteSection::Uniform(packed) => {
+                                *packed = (*packed & !15) | emission;
+                            }
+                            ByteSection::Dense(arr) => {
+                                for b in arr.iter_mut() {
+                                    *b = (*b & !15) | emission;
+                                }
+                            }
+                        }
+                        for local in 0..SECTION_CELLS {
+                            let i = base | local;
+                            queue.push_back((
+                                Position::new(
+                                    cx * 16 + (i & 15) as i32,
+                                    min_y + (i >> 8) as i32,
+                                    cz * 16 + ((i >> 4) & 15) as i32,
+                                ),
+                                emission,
+                            ));
+                        }
+                    }
+                }
+                ByteSection::Dense(arr) => {
+                    for (local, &pe) in arr.iter().enumerate() {
+                        let emission = pe >> 4;
+                        if emission > 0 {
+                            let i = base | local;
+                            let light_sec = &mut self.light_nibbles.sections[sec_idx];
+                            match light_sec {
+                                ByteSection::Uniform(v) => {
+                                    let new = (*v & !15) | emission;
+                                    if new != *v {
+                                        let mut light_arr = Box::new([*v; SECTION_CELLS]);
+                                        light_arr[local] = new;
+                                        *light_sec = ByteSection::Dense(light_arr);
+                                    }
+                                }
+                                ByteSection::Dense(light_arr) => {
+                                    light_arr[local] = (light_arr[local] & !15) | emission;
+                                }
+                            }
+                            queue.push_back((
+                                Position::new(
+                                    cx * 16 + (i & 15) as i32,
+                                    min_y + (i >> 8) as i32,
+                                    cz * 16 + ((i >> 4) & 15) as i32,
+                                ),
+                                emission,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// One section of one light kind, packed low-nibble-first exactly as the
     /// wire carries it — the canonical [`megu_core::bits::LightArray`]
     /// layout. Snapshot entries and update payloads share this form.
     fn pack_section(&self, kind: LightKind, section: usize) -> [u8; 2048] {
-        let base = section << 12;
-        let mut out = megu_core::bits::LightArray::new_zero();
-        for (j, byte) in out.as_bytes_mut().iter_mut().enumerate() {
-            *byte = self.light_at(kind, base + j * 2)
-                | (self.light_at(kind, base + j * 2 + 1) << 4);
+        match &self.light_nibbles.sections[section] {
+            ByteSection::Uniform(packed) => {
+                let level = match kind {
+                    LightKind::Sky => packed >> 4,
+                    LightKind::Block => packed & 15,
+                };
+                [level | (level << 4); 2048]
+            }
+            ByteSection::Dense(arr) => {
+                let mut out = megu_core::bits::LightArray::new_zero();
+                match kind {
+                    LightKind::Sky => {
+                        for (j, byte) in out.as_bytes_mut().iter_mut().enumerate() {
+                            *byte = (arr[j * 2] >> 4) | (arr[j * 2 + 1] & 0xf0);
+                        }
+                    }
+                    LightKind::Block => {
+                        for (j, byte) in out.as_bytes_mut().iter_mut().enumerate() {
+                            *byte = (arr[j * 2] & 15) | ((arr[j * 2 + 1] & 15) << 4);
+                        }
+                    }
+                }
+                *out.as_bytes()
+            }
         }
-        *out.as_bytes()
     }
 
     fn store(&mut self, kind: LightKind, index: usize, level: u8, key: Chunk, snap: &mut SnapLog) {
@@ -513,6 +928,18 @@ impl LightingChunk {
     fn clear_light(&mut self) {
         self.direct_sky.fill(0);
         self.light_nibbles.fill(0);
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.states.heap_bytes()
+            + self.occlusion_idx.heap_bytes()
+            + self.direct_sky.heap_bytes()
+            + self.light_nibbles.heap_bytes()
+            + self.occlusions.capacity() * std::mem::size_of::<FaceOcclusion>()
+            + self.touched.0.capacity() * 4
+            + self.occlusion_ids.capacity() * std::mem::size_of::<(FaceOcclusion, u8)>()
+            + self.occlusions_wide.capacity() * std::mem::size_of::<(u32, FaceOcclusion)>()
     }
 }
 
@@ -650,28 +1077,17 @@ impl IncrementalLighting {
                 for i in 0..256 {
                     Self::refresh_column(self.min_y, self.height, chunk, i, &mut |_| {});
                 }
-                for i in 0..chunk.light_nibbles.len() {
-                    chunk.light_nibbles[i] = get_packed_nibbles(&chunk.direct_sky, i) << 4;
-                }
+                chunk.direct_sky.compact();
+                chunk.copy_direct_sky_to_light();
             }
-            for (i, &pe) in chunk.states.iter().enumerate() {
-                let emission = pe >> 4;
-                if emission > 0 {
-                    chunk.light_nibbles[i] |= emission;
-                    scratch.queue.push_back((
-                        Position::new(
-                            cx * 16 + (i & 15) as i32,
-                            self.min_y + (i >> 8) as i32,
-                            cz * 16 + ((i >> 4) & 15) as i32,
-                        ),
-                        emission,
-                    ));
-                }
-            }
+            chunk.seed_block_emitters(cx, cz, self.min_y, &mut scratch.queue);
         }
 
         self.propagate(LightKind::Block, &mut scratch.queue, None);
         if !self.has_skylight {
+            for chunk in self.chunks.values_mut() {
+                chunk.light_nibbles.compact();
+            }
             self.stash_scratch(scratch);
             return;
         }
@@ -691,8 +1107,8 @@ impl IncrementalLighting {
                     let ni = ((nz & 15) << 4 | (nx & 15)) as usize;
                     for y in self.min_y..=other.sky_top[ni] {
                         let offset = ((y - self.min_y) as usize) << 8;
-                        let from = get_packed_nibbles(&chunk.direct_sky, offset | i);
-                        if from > get_packed_nibbles(&other.direct_sky, offset | ni) + 1 {
+                        let from = chunk.direct_sky_at(offset | i);
+                        if from > other.direct_sky_at(offset | ni) + 1 {
                             scratch.frontier.push_back((Position::new(x, y, z), from));
                         }
                     }
@@ -700,6 +1116,9 @@ impl IncrementalLighting {
             }
         }
         self.propagate(LightKind::Sky, &mut scratch.frontier, None);
+        for chunk in self.chunks.values_mut() {
+            chunk.light_nibbles.compact();
+        }
         self.stash_scratch(scratch);
     }
 
@@ -731,24 +1150,10 @@ impl IncrementalLighting {
                 for i in 0..256 {
                     Self::refresh_column(self.min_y, self.height, &mut chunk, i, &mut |_| {});
                 }
-                for i in 0..chunk.light_nibbles.len() {
-                    chunk.light_nibbles[i] = get_packed_nibbles(&chunk.direct_sky, i) << 4;
-                }
+                chunk.direct_sky.compact();
+                chunk.copy_direct_sky_to_light();
             }
-            for (i, &pe) in chunk.states.iter().enumerate() {
-                let emission = pe >> 4;
-                if emission > 0 {
-                    chunk.light_nibbles[i] |= emission;
-                    scratch.queue.push_back((
-                        Position::new(
-                            cx * 16 + (i & 15) as i32,
-                            self.min_y + (i >> 8) as i32,
-                            cz * 16 + ((i >> 4) & 15) as i32,
-                        ),
-                        emission,
-                    ));
-                }
-            }
+            chunk.seed_block_emitters(cx, cz, self.min_y, &mut scratch.queue);
             self.chunks.insert(key, chunk);
             inserted.push(key);
         }
@@ -813,8 +1218,8 @@ impl IncrementalLighting {
                         let ni = ((nz & 15) << 4 | (nx & 15)) as usize;
                         for y in self.min_y..=other.sky_top[ni] {
                             let offset = ((y - self.min_y) as usize) << 8;
-                            let from = get_packed_nibbles(&chunk.direct_sky, offset | i);
-                            if from > get_packed_nibbles(&other.direct_sky, offset | ni) + 1 {
+                            let from = chunk.direct_sky_at(offset | i);
+                            if from > other.direct_sky_at(offset | ni) + 1 {
                                 scratch
                                     .frontier
                                     .push_back((Position::new(x, y, z), from));
@@ -825,6 +1230,11 @@ impl IncrementalLighting {
             }
         }
         self.propagate(LightKind::Sky, &mut scratch.frontier, None);
+        for key in &inserted {
+            if let Some(chunk) = self.chunks.get_mut(key) {
+                chunk.light_nibbles.compact();
+            }
+        }
         self.stash_scratch(scratch);
     }
 
@@ -910,7 +1320,7 @@ impl IncrementalLighting {
                 // itself: the step cost is at least one level and a seal only
                 // zeroes. Skip the palette lookups, which is the whole cost of
                 // a dark column.
-                if get_packed_nibbles(&chunk.direct_sky, i) != 0 {
+                if chunk.direct_sky_at(i) != 0 {
                     set_packed_nibbles(&mut chunk.direct_sky, i, 0);
                     changed(min_y + dy);
                 }
@@ -930,7 +1340,7 @@ impl IncrementalLighting {
             if level < 15 {
                 top = top.max(min_y + dy);
             }
-            if get_packed_nibbles(&chunk.direct_sky, i) != level {
+            if chunk.direct_sky_at(i) != level {
                 set_packed_nibbles(&mut chunk.direct_sky, i, level);
                 changed(min_y + dy);
             }
@@ -1143,19 +1553,44 @@ impl IncrementalLighting {
         }
         columns.sort_unstable();
         columns.dedup();
+        let mut last_col_chunk: Option<Chunk> = None;
         for (x, z) in columns.drain(..) {
-            let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
+            let col_chunk = (x >> 4, z >> 4);
+            let Some(chunk) = self.chunks.get_mut(&col_chunk) else {
                 continue;
             };
             let i = ((z & 15) << 4 | (x & 15)) as usize;
             Self::refresh_column(self.min_y, self.height, chunk, i, &mut |y| {
                 sky_changes.push(Position::new(x, y, z));
             });
+            if last_col_chunk != Some(col_chunk) {
+                if let Some(prev_chunk) =
+                    last_col_chunk.and_then(|prev| self.chunks.get_mut(&prev))
+                {
+                    prev_chunk.direct_sky.compact();
+                }
+                last_col_chunk = Some(col_chunk);
+            }
+        }
+        if let Some(prev_chunk) = last_col_chunk.and_then(|prev| self.chunks.get_mut(&prev)) {
+            prev_chunk.direct_sky.compact();
         }
         let work = self.relight_patch(LightKind::Sky, &sky_changes, &mut scratch)
             + self.relight_patch(LightKind::Block, &block_changes, &mut scratch);
         self.snap.active = false;
         self.snap.entries.sort_unstable();
+        for &p in &block_changes {
+            if let Some(chunk) = self.chunks.get_mut(&p.chunk()) {
+                let section = ((p.y - self.min_y) as usize) >> 4;
+                chunk.states.compact_section(section);
+                chunk.occlusion_idx.compact_section(section);
+            }
+        }
+        for &(key, _, section, _) in &self.snap.entries {
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                chunk.light_nibbles.compact_section(section);
+            }
+        }
         // Hand the drained lists back: their capacity is the next batch's
         // allocation it no longer has to make.
         block_changes.clear();
@@ -1314,15 +1749,14 @@ mod incremental_lighting_tests {
         oracle.rebuild();
         for (key, chunk) in &engine.chunks {
             let rebuilt = &oracle.chunks[key];
-            for (name, actual, expected) in [
-                ("light", &chunk.light_nibbles, &rebuilt.light_nibbles),
-                ("direct sky", &chunk.direct_sky, &rebuilt.direct_sky),
-            ] {
-                assert!(
-                    actual == expected,
-                    "incremental {name} diverged in {key:?}"
-                );
-            }
+            assert!(
+                chunk.light_nibbles == rebuilt.light_nibbles,
+                "incremental light diverged in {key:?}"
+            );
+            assert!(
+                chunk.direct_sky == rebuilt.direct_sky,
+                "incremental direct sky diverged in {key:?}"
+            );
         }
     }
 
@@ -1975,15 +2409,14 @@ mod incremental_lighting_tests {
             assert_eq!(engine.chunks.len(), oracle.chunks.len());
             for (key, chunk) in &engine.chunks {
                 let rebuilt = &oracle.chunks[key];
-                for (name, actual, expected) in [
-                    ("light", &chunk.light_nibbles, &rebuilt.light_nibbles),
-                    ("direct sky", &chunk.direct_sky, &rebuilt.direct_sky),
-                ] {
-                    assert!(
-                        actual == expected,
-                        "incremental {name} diverged in {key:?}"
-                    );
-                }
+                assert!(
+                    chunk.light_nibbles == rebuilt.light_nibbles,
+                    "incremental light diverged in {key:?}"
+                );
+                assert!(
+                    chunk.direct_sky == rebuilt.direct_sky,
+                    "incremental direct sky diverged in {key:?}"
+                );
             }
         };
         assert_window_matches(&engine, &oracle);
@@ -2078,10 +2511,9 @@ mod incremental_lighting_tests {
         );
     }
 
-    /// ULTRA-RAM lane: the per-chunk light window used to hold 967+ KiB of
-    /// heap (384 KiB of BFS patch stamps alone). The packed layout must keep a
-    /// 384-cell-tall Overworld chunk comfortably under the 450 KiB budget so a
-    /// 192-chunk live engine stays under ~60 MiB.
+    /// ULTRA-RAM lane: per-16-block-section compression keeps uniform air and
+    /// solid sections at 0 dense heap bytes, cutting typical Overworld chunk
+    /// lighting RAM by 70–85% compared to the flat ~340 KiB layout.
     #[test]
     fn ultra_lighting_chunk_ram_footprint_is_compact() {
         let len = 384 * 256;
@@ -2090,19 +2522,12 @@ mod incremental_lighting_tests {
         blocks[1] = STONE;
         blocks[2] = LightBlock::with_occlusion(1, 0, FaceOcclusion::slab(Half::Bottom));
         let chunk = LightingChunk::new(-64, 384, blocks);
-        let heap = chunk.states.capacity()
-            + chunk.occlusion_idx.capacity()
-            + chunk.direct_sky.capacity()
-            + chunk.light_nibbles.capacity()
-            + chunk.occlusions.capacity() * std::mem::size_of::<FaceOcclusion>()
-            + chunk.touched.0.capacity() * 4
-            + chunk.occlusion_ids.capacity()
-                * std::mem::size_of::<(FaceOcclusion, u8)>()
-            + chunk.occlusions_wide.capacity()
-                * std::mem::size_of::<(u32, FaceOcclusion)>();
+        let heap = chunk.heap_bytes();
+        // Only section 0 is non-uniform (states + occlusion_idx = 8 KiB); all
+        // other 23 sections stay Uniform.
         assert!(
-            heap < 450 * 1024,
-            "LightingChunk heap {heap} bytes exceeds the 450 KiB budget"
+            heap < 16 * 1024,
+            "sparse LightingChunk heap {heap} bytes exceeds the 16 KiB budget"
         );
         // The packed cell state must round-trip bit-exact.
         assert_eq!(chunk.light_block(0), TORCH);
@@ -2112,5 +2537,66 @@ mod incremental_lighting_tests {
             LightBlock::with_occlusion(1, 0, FaceOcclusion::slab(Half::Bottom))
         );
         assert_eq!(chunk.light_block(3), AIR);
+    }
+
+    #[test]
+    fn section_compressed_overworld_chunk_ram_and_edit_compaction() {
+        // Realistic Overworld column: y=-64..64 solid stone with a small dark
+        // cave in section 4, surface transition in section 8 (y=64..79), and
+        // open sky air in sections 9..23 (y=80..319).
+        let height = 384;
+        let min_y = -64;
+        let mut blocks = vec![AIR; height as usize * 256];
+        for dy in 0..128usize {
+            for col in 0..256usize {
+                blocks[(dy << 8) | col] = STONE;
+            }
+        }
+        // Carve a small dark cave inside section 4 (dy=64..79).
+        for dy in 68..72usize {
+            for z in 4..10usize {
+                for x in 4..10usize {
+                    blocks[(dy << 8) | (z << 4) | x] = AIR;
+                }
+            }
+        }
+        // Add varied surface relief in section 8 (dy=128..143).
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let top = 128 + ((x + z) & 7);
+                for dy in 128..=top {
+                    blocks[(dy << 8) | (z << 4) | x] = STONE;
+                }
+            }
+        }
+
+        let mut engine = IncrementalLighting::from_chunks(min_y, height, true, [((0, 0), blocks)]);
+        let heap = engine.chunks[&(0, 0)].heap_bytes();
+        // Flat layout was ~340 KiB; section-compressed Overworld column with 1
+        // surface section + 1 cave section stays well under 32 KiB (~91% less).
+        assert!(
+            heap < 32 * 1024,
+            "Overworld LightingChunk heap {heap} bytes exceeds 32 KiB"
+        );
+        // Open-sky sections pack to all 0xff for Sky and all 0x00 for Block.
+        let sky_sections = engine.sections((0, 0), LightKind::Sky);
+        let block_sections = engine.sections((0, 0), LightKind::Block);
+        assert_eq!(sky_sections[10], [0xff; 2048]);
+        assert_eq!(block_sections[10], [0x00; 2048]);
+        assert_eq!(sky_sections[1], [0x00; 2048]);
+
+        // Placing a torch in the open-sky section promotes it to Dense; removing
+        // it compacts all planes in that section back to Uniform.
+        let sky_pos = p(8, 200, 8);
+        engine.edit(sky_pos, TORCH).unwrap();
+        let heap_lit = engine.chunks[&(0, 0)].heap_bytes();
+        assert!(heap_lit > heap);
+        engine.edit(sky_pos, AIR).unwrap();
+        let heap_after = engine.chunks[&(0, 0)].heap_bytes();
+        assert_eq!(
+            heap_after, heap,
+            "section should compact back to Uniform after removing temporary torch"
+        );
+        assert_matches_full_rebuild(&engine);
     }
 }

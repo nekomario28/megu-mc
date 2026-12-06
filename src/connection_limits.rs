@@ -537,6 +537,10 @@ fn body_of_frame(plain: &[u8]) -> &[u8] {
 pub(crate) struct ChunkPacketCache {
     generation: u64,
     map: HashMap<(crate::DimId, i32, i32, bool), CachedChunkPacket>,
+    /// Access-order queue of `(key, stamp)` pairs for O(1) amortized LRU
+    /// eviction. Stale entries whose `stamp` no longer matches `entry.last_used`
+    /// are skipped on eviction and compacted whenever the queue exceeds 4x cap.
+    lru: VecDeque<((crate::DimId, i32, i32, bool), u64)>,
     capacity: usize,
     use_clock: u64,
     /// Wire-form builds so far — the metric the compress-once claim stands on:
@@ -554,6 +558,7 @@ impl ChunkPacketCache {
         Self {
             generation: 0,
             map: HashMap::new(),
+            lru: VecDeque::new(),
             capacity: CHUNK_PACKET_CACHE_CAP,
             use_clock: 0,
             encodes: 0,
@@ -576,8 +581,49 @@ impl ChunkPacketCache {
     fn sync_generation(&mut self, generation: u64) {
         if self.generation != generation {
             self.map.clear();
+            self.lru.clear();
             self.generation = generation;
         }
+    }
+
+    fn maybe_compact_lru(&mut self) {
+        let limit = self.capacity.saturating_mul(4).max(64);
+        if self.lru.len() > limit {
+            self.lru
+                .retain(|&(k, s)| self.map.get(&k).is_some_and(|e| e.last_used == s));
+        }
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: (crate::DimId, i32, i32, bool),
+        revision: u64,
+        own_emitters: Vec<((i32, i32, i32), u8)>,
+        payload: CachedPayload,
+    ) {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        let stamp = self.use_clock;
+        let entry = CachedChunkPacket {
+            revision,
+            last_used: stamp,
+            own_emitters,
+            payload,
+        };
+        self.map.insert(key, entry);
+        self.lru.push_back((key, stamp));
+        while self.map.len() > self.capacity {
+            let Some((evict_key, evict_stamp)) = self.lru.pop_front() else {
+                break;
+            };
+            if self
+                .map
+                .get(&evict_key)
+                .is_some_and(|e| e.last_used == evict_stamp)
+            {
+                self.map.remove(&evict_key);
+            }
+        }
+        self.maybe_compact_lru();
     }
 
     /// The ready-to-write frame for `key` at `revision`, with the chunk's own
@@ -591,7 +637,6 @@ impl ChunkPacketCache {
         compression: Option<usize>,
     ) -> Option<CachedChunkLookup> {
         self.sync_generation(generation);
-        self.use_clock = self.use_clock.wrapping_add(1);
         let entry = self.map.get_mut(&key)?;
         if entry.revision != revision {
             return None;
@@ -626,8 +671,13 @@ impl ChunkPacketCache {
                 }
             },
         };
-        entry.last_used = self.use_clock;
-        Some((frame, entry.own_emitters.clone()))
+        self.use_clock = self.use_clock.wrapping_add(1);
+        let stamp = self.use_clock;
+        entry.last_used = stamp;
+        let own_emitters = entry.own_emitters.clone();
+        self.lru.push_back((key, stamp));
+        self.maybe_compact_lru();
+        Some((frame, own_emitters))
     }
 
     /// Approximate live heap bytes retained: each entry's frame length, its
@@ -651,9 +701,10 @@ impl ChunkPacketCache {
     }
 
     /// Store `payload` (no packet id — the `0x27` prefix is added here) at
-    /// `revision`. Only call when the revision's inputs held for the whole
-    /// build; a mid-build edit must be a miss on the next `frame`, not a stale
-    /// hit under the old revision.
+    /// `revision`. Test-only convenience that inserts an uncompressed frame;
+    /// production builds frame/compress off-lock via [`Self::frame_uncached`]
+    /// and store via [`Self::insert_framed`].
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         generation: u64,
@@ -663,26 +714,58 @@ impl ChunkPacketCache {
         payload: Vec<u8>,
     ) {
         self.sync_generation(generation);
-        let entry = CachedChunkPacket {
-            revision,
-            last_used: self.use_clock.wrapping_add(1),
-            own_emitters,
-            payload: CachedPayload::Plain(Arc::from(plain_frame(&chunk_packet_body(&payload)))),
-        };
-        self.use_clock = self.use_clock.wrapping_add(1);
-        self.map.insert(key, entry);
-        while self.map.len() > self.capacity {
-            let least_recent = self
-                .map
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| *key);
-            if let Some(key) = least_recent {
-                self.map.remove(&key);
-            } else {
-                break;
+        let payload = CachedPayload::Plain(Arc::from(plain_frame(&chunk_packet_body(&payload))));
+        self.insert_entry(key, revision, own_emitters, payload);
+    }
+
+    /// Store an already-framed (and when `compression.is_some()`, already
+    /// deflated) `0x27` wire frame built off-lock via [`Self::frame_uncached`].
+    /// Skips both holding the cache mutex during zlib and allocating a
+    /// throwaway `Plain` buffer when compression is enabled. Returns the
+    /// canonical shared `Arc<[u8]>` in the cache.
+    pub(crate) fn insert_framed(
+        &mut self,
+        generation: u64,
+        key: (crate::DimId, i32, i32, bool),
+        revision: u64,
+        own_emitters: Vec<((i32, i32, i32), u8)>,
+        compression: Option<usize>,
+        frame: Arc<[u8]>,
+    ) -> Arc<[u8]> {
+        self.sync_generation(generation);
+        if let Some(existing) = self.map.get_mut(&key) {
+            if existing.revision == revision {
+                let matched = match (compression, &existing.payload) {
+                    (None, CachedPayload::Plain(f)) => Some(f.clone()),
+                    (Some(t), CachedPayload::Compressed { threshold, frame: f })
+                        if *threshold == t =>
+                    {
+                        Some(f.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(shared) = matched {
+                    self.use_clock = self.use_clock.wrapping_add(1);
+                    let stamp = self.use_clock;
+                    existing.last_used = stamp;
+                    self.lru.push_back((key, stamp));
+                    self.maybe_compact_lru();
+                    return shared;
+                }
             }
         }
+        let payload = match compression {
+            None => CachedPayload::Plain(frame.clone()),
+            Some(threshold) => {
+                self.encodes += 1;
+                CachedPayload::Compressed {
+                    threshold,
+                    frame: frame.clone(),
+                }
+            }
+        };
+        self.insert_entry(key, revision, own_emitters, payload);
+        frame
     }
 
     /// The frame for a payload that must not be retained (the build raced an
@@ -698,6 +781,7 @@ impl ChunkPacketCache {
     #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.lru.clear();
     }
 }
 
@@ -2665,6 +2749,29 @@ mod tests {
         assert!(cache.frame(1, keys[1], 1, None).is_none(), "least recently used entry is evicted");
         let (shared, _) = cache.frame(1, keys[0], 1, None).unwrap();
         assert!(Arc::ptr_eq(&hot_before, &shared), "cache hits return the same Arc allocation");
+    }
+
+    #[test]
+    fn chunk_packet_cache_insert_framed_stores_precompressed_and_compacts_lru() {
+        let mut cache = ChunkPacketCache::with_capacity(4);
+        let key = (crate::DimId::Overworld, 2, -5, false);
+        let payload = vec![0x5Au8; 8 * 1024];
+        let framed = ChunkPacketCache::frame_uncached(&payload, Some(256));
+        let stored = cache.insert_framed(3, key, 11, vec![((1, 2, 3), 14)], Some(256), framed.clone());
+        assert!(Arc::ptr_eq(&framed, &stored));
+        assert_eq!(cache.encode_count(), 1);
+        // A racing duplicate insert at the same revision & threshold shares the existing Arc.
+        let dup = ChunkPacketCache::frame_uncached(&payload, Some(256));
+        let shared = cache.insert_framed(3, key, 11, vec![((1, 2, 3), 14)], Some(256), dup);
+        assert!(Arc::ptr_eq(&stored, &shared));
+        assert_eq!(cache.encode_count(), 1);
+        // Repeated hits compact the LRU queue instead of growing unboundedly.
+        for _ in 0..200 {
+            let (hit, emitters) = cache.frame(3, key, 11, Some(256)).unwrap();
+            assert!(Arc::ptr_eq(&stored, &hit));
+            assert_eq!(emitters, [((1, 2, 3), 14)]);
+        }
+        assert!(cache.lru.len() <= 64);
     }
 
     #[test]

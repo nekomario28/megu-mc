@@ -9236,19 +9236,25 @@ fn build_chunk_frame_inline(
         &plan.entities,
     ) == plan.revision;
     let (_, packet) = encode_play_level_chunk_with_light(built, plan.entities, dim);
+    // Frame (and deflate when compression is enabled) off-lock so other
+    // connection threads and workers never stall behind zlib on the cache mutex.
+    let frame = connection_limits::ChunkPacketCache::frame_uncached(&packet, compression);
     if !still_current {
         if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
             static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             eprintln!("[chunk-cache] stale cx={cx} cz={cz} rev={} total={}", plan.revision, STALE.fetch_add(1, Ordering::Relaxed) + 1);
         }
-        return connection_limits::ChunkPacketCache::frame_uncached(&packet, compression);
+        return frame;
     }
     let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(plan.generation, plan.key, plan.revision, emitters, packet);
-    cache
-        .frame(plan.generation, plan.key, plan.revision, compression)
-        .map(|(frame, _)| frame)
-        .expect("a freshly inserted chunk packet must frame")
+    cache.insert_framed(
+        plan.generation,
+        plan.key,
+        plan.revision,
+        emitters,
+        compression,
+        frame,
+    )
 }
 
 /// The shared `0x27` frame for `(dim, cx, cz)` at its current world revision,
@@ -9286,10 +9292,15 @@ fn cached_chunk_frame(
 enum FrameOutcome {
     /// The packet landed in the shared `ChunkPacketCache` under the revision
     /// the worker computed after generation — and the requester's negotiated
-    /// wire form is primed, so the zlib pass already ran off every connection
-    /// thread. The waiter's own lookup picks the entry up by its current
-    /// revision.
-    Cached,
+    /// wire form was built off-lock on the worker thread. Carrying `frame`,
+    /// `own_emitters`, and `compression` directly lets `stream_chunk_frames_async`
+    /// hand the `Arc` straight to the socket without re-locking the cache or
+    /// re-hashing `chunk_frame_entities` / `chunk_versions_3x3`.
+    Cached {
+        frame: Arc<[u8]>,
+        own_emitters: Vec<((i32, i32, i32), u8)>,
+        compression: Option<usize>,
+    },
     /// Fresh bytes that could not be stored — a mid-build edit invalidated
     /// the inputs — so the waiter frames them uncached exactly as the inline
     /// path does.
@@ -9341,11 +9352,14 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
     // generated — the dedup window ends at job completion, not request.
     {
         let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if cache
-            .frame(job.plan.generation, job.plan.key, revision, job.compression)
-            .is_some()
+        if let Some((frame, own_emitters)) =
+            cache.frame(job.plan.generation, job.plan.key, revision, job.compression)
         {
-            return Some(FrameOutcome::Cached);
+            return Some(FrameOutcome::Cached {
+                frame,
+                own_emitters,
+                compression: job.compression,
+            });
         }
     }
     let built = map_chunk_lane(cx, cz, dim, &mut gen, occluded);
@@ -9362,26 +9376,26 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
             own_emitters,
         });
     }
-    let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(
-        job.plan.generation,
-        job.plan.key,
-        revision,
+    // Frame and deflate off-lock on this worker thread: with compression on,
+    // zlib runs without holding `chunk_packet_cache()` and without allocating
+    // a throwaway `Plain` buffer.
+    let frame = connection_limits::ChunkPacketCache::frame_uncached(&packet, job.compression);
+    let frame = {
+        let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert_framed(
+            job.plan.generation,
+            job.plan.key,
+            revision,
+            own_emitters.clone(),
+            job.compression,
+            frame,
+        )
+    };
+    Some(FrameOutcome::Cached {
+        frame,
         own_emitters,
-        packet,
-    );
-    // Prime the negotiated wire form off the connection thread: with
-    // compression on, this `frame` call is where the chunk's single zlib pass
-    // now runs, so no reader ever compresses on its own socket loop. A
-    // generation bump or eviction between insert and frame only costs the
-    // primed form — the next reader rebuilds it exactly as before.
-    let _ = cache.frame(
-        job.plan.generation,
-        job.plan.key,
-        revision,
-        job.compression,
-    );
-    Some(FrameOutcome::Cached)
+        compression: job.compression,
+    })
 }
 
 /// The pool's dedup key: the cache key plus the requester's revision. Two
@@ -9591,6 +9605,14 @@ fn stream_chunk_frames_async(
                         return false;
                     };
                     match done.as_deref() {
+                        Some(FrameOutcome::Cached {
+                            frame,
+                            own_emitters,
+                            compression: cached_compression,
+                        }) if *cached_compression == compression => {
+                            gen.insert((*cx, *cz), own_emitters.clone());
+                            Arc::clone(frame)
+                        }
                         Some(FrameOutcome::Uncached {
                             packet,
                             own_emitters,
@@ -9598,12 +9620,9 @@ fn stream_chunk_frames_async(
                             gen.insert((*cx, *cz), own_emitters.clone());
                             connection_limits::ChunkPacketCache::frame_uncached(packet, compression)
                         }
-                        // `Cached` — the build landed in the shared cache primed
-                        // for this socket's compression — a declined generation, a
-                        // failed build, or a shared ticket resolved under inputs
-                        // that no longer hold: every one of them takes the normal
-                        // lookup, which hits the frame this build (or another
-                        // requester's) just stored, or rebuilds inline — the same
+                        // A declined generation, a failed build, or a
+                        // compression-mode mismatch takes the normal lookup,
+                        // which hits the cache or rebuilds inline — the same
                         // path the synchronous arm runs per chunk.
                         _ => cached_chunk_frame(compression, gen, dim, *cx, *cz, occluded),
                     }
@@ -11668,7 +11687,17 @@ mod chunk_warm_delivery_tests {
     fn cached_resolution_leaves_no_rebuild_debt() {
         let mut warm_state = HashMap::new();
         let mut gen = GenSources::new();
-        harvest_warm_outcome(&mut warm_state, &mut gen, (1, 2), &FrameOutcome::Cached, 7);
+        harvest_warm_outcome(
+            &mut warm_state,
+            &mut gen,
+            (1, 2),
+            &FrameOutcome::Cached {
+                frame: Arc::from([]),
+                own_emitters: Vec::new(),
+                compression: None,
+            },
+            7,
+        );
         assert!(warm_state.is_empty() && gen.is_empty());
         // A declined or failed build resolves `None` and is filtered by the
         // caller before this helper; with no entry the next pass probes
@@ -11915,7 +11944,7 @@ mod chunk_warm_eviction_tests {
             .expect("the rebuild resolves")
             .expect("the rebuild succeeds");
         assert!(
-            matches!(&*outcome, FrameOutcome::Cached),
+            matches!(&*outcome, FrameOutcome::Cached { .. }),
             "a static world rebuilds cacheable"
         );
 
@@ -22552,6 +22581,7 @@ fn play_c2s_world_interaction(
 mod gamemode_interaction_tests {
     use super::*;
 
+    #[cfg(megu_vanilla_data)]
     fn read_frame(peer: &mut std::net::TcpStream) -> Option<(i64, Vec<u8>)> {
         peer.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
         let mut buf = [0u8; 8192];
