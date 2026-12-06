@@ -2587,11 +2587,84 @@ fn telemetry_footer(ctx: &mut Ctx) {
     );
 }
 
+/// Megu custom skin rows painted directly below the 8 vanilla `Skin Customization`
+/// toggles (`SKIN_CUSTOMIZATION_OPTS` stays untouched to match vanilla's `fri.m()`
+/// table order): arm-width model override (`Auto` / `Wide` / `Slim`) and local
+/// PNG skin selector (`<game_dir>/skins/*.png`).
+fn skin_customization_extra_rows(ctx: &mut Ctx, y0: i32) {
+    let model_val = match ctx
+        .state
+        .settings
+        .skin_model
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wide" | "classic" | "steve" => tr(ctx.lang, "Wide (Steve)", "ワイド (Steve)"),
+        "slim" | "alex" => tr(ctx.lang, "Slim (Alex)", "スリム (Alex)"),
+        _ => tr(ctx.lang, "Auto", "自動"),
+    };
+    let model_caption = format!(
+        "{}: {model_val}",
+        tr(ctx.lang, "Skin Model", "スキンモデル")
+    );
+    ctx.btn(
+        WidgetId::SkinModel,
+        opt_rect(ctx.w, y0, 4, 0),
+        &model_caption,
+    );
+
+    let skin_val = match ctx.state.settings.custom_skin_path.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let name = std::path::Path::new(raw.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw.trim());
+            let mut short = String::new();
+            for ch in name.chars().take(16) {
+                short.push(ch);
+            }
+            if name.chars().count() > 16 {
+                short.push_str("..");
+            }
+            short
+        }
+        _ => tr(ctx.lang, "Default", "デフォルト").to_owned(),
+    };
+    let skin_caption = format!(
+        "{}: {skin_val}",
+        tr(ctx.lang, "Custom Skin", "カスタムスキン")
+    );
+    ctx.btn(
+        WidgetId::CustomSkin,
+        opt_rect(ctx.w, y0, 4, 1),
+        &skin_caption,
+    );
+
+    let note = opt_rect(ctx.w, y0, 5, 0);
+    if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
+        ctx.ctext(
+            ctx.w / 2,
+            note.y + 6,
+            1,
+            pal::TEXT_DIM,
+            tr(
+                ctx.lang,
+                "Drop 64x64 or 64x32 .png files in <game_dir>/skins/ and click Custom Skin to cycle",
+                "<game_dir>/skins/ に 64x64 / 64x32 の .png を置いてカスタムスキンで切替",
+            ),
+        );
+    }
+}
+
 /// Row painter for the five vanilla options sub-screens; the four
 /// already-shipped pages keep their dedicated painters.
 fn vanilla_opt_page_rows(ctx: &mut Ctx, page: VanillaPage, y0: i32) {
     match page {
-        VanillaPage::SkinCustomization => vanilla_opt_rows(ctx, y0, &SKIN_CUSTOMIZATION_OPTS),
+        VanillaPage::SkinCustomization => {
+            vanilla_opt_rows(ctx, y0, &SKIN_CUSTOMIZATION_OPTS);
+            skin_customization_extra_rows(ctx, y0);
+        }
         VanillaPage::Online => {
             vanilla_opt_rows(ctx, y0, &ONLINE_OPTS);
             // `realmsNotifications` has no consumer: Megu ships no Realms

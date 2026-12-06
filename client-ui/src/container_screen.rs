@@ -34,8 +34,55 @@ use crate::vanilla_widgets::{
 
 pub const VANILLA_MENU_COUNT: usize = 25;
 pub const SLOT_SIZE: i32 = 18;
+/// Vanilla `InventoryScreen.renderBg` entity preview viewport in panel-local
+/// GUI pixels: `(x0=26, y0=8)` to `(x1=75, y1=78)` → `49 × 70`.
+pub const INVENTORY_PAPER_DOLL_X: i32 = 26;
+pub const INVENTORY_PAPER_DOLL_Y: i32 = 8;
+pub const INVENTORY_PAPER_DOLL_W: i32 = 49;
+pub const INVENTORY_PAPER_DOLL_H: i32 = 70;
 const EMPTY_SLOT_INDEX: i16 = -999;
 const PLAYER_INVENTORY_COLS: i16 = 9;
+
+/// Cursor-tracked orientation and viewport rect for the vanilla
+/// `InventoryScreen` 3D player paper-doll preview (`26..75, 8..78`).
+///
+/// Angles follow `InventoryScreen.renderEntityInInventoryFollowsMouse`:
+/// `look_x = atan((center_x - mouse_x) / 40.0)`,
+/// `look_y = atan((center_y - mouse_y) / 40.0)`,
+/// yielding smooth bounded yaw/pitch offsets relative to facing the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerPaperDollView {
+    /// Scaled viewport `[x, y, w, h]` of the black preview well.
+    pub rect: [f32; 4],
+    /// Cursor-tracked head yaw offset in degrees (`look_x * 40`, clamped `±65°`).
+    pub head_yaw_deg: f32,
+    /// Cursor-tracked head pitch in degrees (`-look_y * 20`, clamped `±35°`).
+    pub head_pitch_deg: f32,
+    /// Cursor-tracked torso/body yaw offset in degrees (`look_x * 20`, clamped `±35°`).
+    pub body_yaw_deg: f32,
+}
+
+impl PlayerPaperDollView {
+    /// Compute vanilla cursor-tracking angles for `rect = [x, y, w, h]` and an
+    /// optional cursor position `(mx, my)` in the same coordinate space.
+    pub fn from_rect_and_pointer(rect: [f32; 4], pointer: Option<(f32, f32)>) -> Self {
+        let center_x = rect[0] + rect[2] * 0.5;
+        let center_y = rect[1] + rect[3] * 0.5;
+        let (look_x, look_y) = match pointer {
+            Some((mx, my)) if mx.is_finite() && my.is_finite() => (
+                ((center_x - mx) / 40.0).atan(),
+                ((center_y - my) / 40.0).atan(),
+            ),
+            _ => (0.0, 0.0),
+        };
+        Self {
+            rect,
+            head_yaw_deg: (look_x * 40.0).clamp(-65.0, 65.0),
+            head_pitch_deg: (-look_y * 20.0).clamp(-35.0, 35.0),
+            body_yaw_deg: (look_x * 20.0).clamp(-35.0, 35.0),
+        }
+    }
+}
 const PLAYER_INVENTORY_ROWS: i16 = 3;
 const PLAYER_INVENTORY_SIZE: i16 = PLAYER_INVENTORY_COLS * PLAYER_INVENTORY_ROWS;
 const PLAYER_HOTBAR_GAP: i32 = 4;
@@ -2572,6 +2619,53 @@ impl ContainerScreenState {
         space.to_device_rect(self.panel_rect(space.logical_w(), space.logical_h()))
     }
 
+    /// Scaled GUI-space viewport `[x, y, w, h]` of the vanilla
+    /// `InventoryScreen` black player preview well (`26..75, 8..78`).
+    /// Returns `None` for every non-inventory container screen.
+    pub fn inventory_paper_doll_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<[f32; 4]> {
+        if self.screen_kind() != MenuScreenKind::Inventory {
+            return None;
+        }
+        let panel = self.panel_rect(viewport_w, viewport_h);
+        let r = content_rect(
+            panel,
+            INVENTORY_PAPER_DOLL_X,
+            INVENTORY_PAPER_DOLL_Y,
+            INVENTORY_PAPER_DOLL_W,
+            INVENTORY_PAPER_DOLL_H,
+        );
+        Some([r.x as f32, r.y as f32, r.w as f32, r.h as f32])
+    }
+
+    /// Physical-pixel viewport `[x, y, w, h]` of the `InventoryScreen` player
+    /// preview well for GPU 3D rig rendering (`client-gpu`).
+    pub fn inventory_paper_doll_rect_device(&self, space: GuiSpace) -> Option<[f32; 4]> {
+        if self.screen_kind() != MenuScreenKind::Inventory {
+            return None;
+        }
+        let panel = self.panel_rect(space.logical_w(), space.logical_h());
+        let r = space.to_device_rect(content_rect(
+            panel,
+            INVENTORY_PAPER_DOLL_X,
+            INVENTORY_PAPER_DOLL_Y,
+            INVENTORY_PAPER_DOLL_W,
+            INVENTORY_PAPER_DOLL_H,
+        ));
+        Some([r.x as f32, r.y as f32, r.w as f32, r.h as f32])
+    }
+
+    /// Cursor-tracked [`PlayerPaperDollView`] for the open `InventoryScreen`.
+    /// Returns `None` when any non-inventory container screen is open.
+    pub fn inventory_paper_doll_view(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<PlayerPaperDollView> {
+        let rect = self.inventory_paper_doll_rect(viewport_w, viewport_h)?;
+        let ptr = self.pointer.map(|(x, y)| (x as f32, y as f32));
+        Some(PlayerPaperDollView::from_rect_and_pointer(rect, ptr))
+    }
+
     /// Fill ratio (`0.0..=1.0`) of one runtime [`DynamicBarDef`], read from
     /// this screen's `DataSlot` map by the same reader the painter uses — the
     /// single `DataSlot → fill` mapping for vanilla and modded bars alike.
@@ -2803,6 +2897,7 @@ impl ContainerScreenState {
         // edge — and only on the inventory, the one Megu screen with that
         // class.
         if self.screen_kind() == MenuScreenKind::Inventory {
+            self.draw_inventory_paper_doll(panel, out);
             self.draw_effect_column(panel, vw, atlas, out);
         }
         // Polymorph strip beside the station's output slot — only while two
@@ -2816,6 +2911,94 @@ impl ContainerScreenState {
         if let Some(rect) = layout.tooltip {
             self.draw_tooltip(rect, viewport_w, viewport_h, out);
         }
+    }
+
+    /// Fallback 2D paper-doll portrait inside the vanilla `InventoryScreen`
+    /// black preview well (`26..75, 8..78`). Reflects cursor-tracked gaze and
+    /// equipped armor slots (5..=8) when rendered in 2D-only mode; a GPU 3D
+    /// rig pass can overdraw the exact same rect via
+    /// [`Self::inventory_paper_doll_rect_device`].
+    fn draw_inventory_paper_doll(&self, panel: UiRect, out: &mut UiDrawList) {
+        let well = content_rect(
+            panel,
+            INVENTORY_PAPER_DOLL_X,
+            INVENTORY_PAPER_DOLL_Y,
+            INVENTORY_PAPER_DOLL_W,
+            INVENTORY_PAPER_DOLL_H,
+        );
+        let rect_f = [well.x as f32, well.y as f32, well.w as f32, well.h as f32];
+        let ptr = self.pointer.map(|(x, y)| (x as f32, y as f32));
+        let view = PlayerPaperDollView::from_rect_and_pointer(rect_f, ptr);
+
+        // Vanilla preview well backdrop.
+        out.fill_rect(well, UiColor::rgb(0, 0, 0));
+
+        let cx = well.x + (well.w as i32) / 2;
+        let head_dx = (-view.head_yaw_deg / 30.0).round() as i32;
+        let head_dy = (view.head_pitch_deg / 20.0).round() as i32;
+        let body_dx = (-view.body_yaw_deg / 35.0).round() as i32;
+
+        let armor_tint = |slot_idx: usize, fallback: UiColor| -> UiColor {
+            match self.slot(slot_idx).filter(|s| s.count > 0) {
+                Some(stack) => {
+                    let id = stack.namespaced_id.as_str();
+                    if id.contains("netherite") {
+                        UiColor::rgb(68, 61, 66)
+                    } else if id.contains("diamond") {
+                        UiColor::rgb(74, 219, 206)
+                    } else if id.contains("golden") {
+                        UiColor::rgb(245, 208, 66)
+                    } else if id.contains("iron") || id.contains("chainmail") {
+                        UiColor::rgb(206, 206, 206)
+                    } else if id.contains("leather") {
+                        UiColor::rgb(138, 86, 52)
+                    } else {
+                        UiColor::rgb(176, 184, 196)
+                    }
+                }
+                None => fallback,
+            }
+        };
+
+        let skin = UiColor::rgb(214, 165, 130);
+        let hair = UiColor::rgb(68, 46, 30);
+        let shirt = armor_tint(6, UiColor::rgb(0, 168, 168));
+        let pants = armor_tint(7, UiColor::rgb(52, 62, 138));
+        let boots = armor_tint(8, UiColor::rgb(92, 92, 92));
+
+        // Head (14×14) centered near top of well, shifted slightly by gaze.
+        let hx = cx - 7 + head_dx;
+        let hy = well.y + 8 + head_dy;
+        out.fill_rect(UiRect::new(hx, hy, 14, 14), skin);
+        out.fill_rect(UiRect::new(hx, hy, 14, 4), hair);
+        // Eyes tracking cursor offset.
+        let eye_x = hx + 2 + head_dx.clamp(-1, 1);
+        let eye_y = hy + 7 + head_dy.clamp(-1, 1);
+        out.fill_rect(UiRect::new(eye_x, eye_y, 3, 2), UiColor::rgb(255, 255, 255));
+        out.fill_rect(UiRect::new(eye_x + 7, eye_y, 3, 2), UiColor::rgb(255, 255, 255));
+        out.fill_rect(UiRect::new(eye_x + 1, eye_y, 2, 2), UiColor::rgb(65, 58, 128));
+        out.fill_rect(UiRect::new(eye_x + 7, eye_y, 2, 2), UiColor::rgb(65, 58, 128));
+        // Helmet cap when slot 5 is equipped.
+        if self.slot(5).is_some_and(|s| s.count > 0) {
+            let helm = armor_tint(5, UiColor::rgb(190, 198, 206));
+            out.fill_rect(UiRect::new(hx - 1, hy - 1, 16, 5), helm);
+        }
+
+        // Torso (14×20) and arms (5×20 each).
+        let bx = cx - 7 + body_dx;
+        let by = well.y + 23;
+        out.fill_rect(UiRect::new(bx, by, 14, 20), shirt);
+        out.fill_rect(UiRect::new(bx - 5, by, 5, 16), shirt);
+        out.fill_rect(UiRect::new(bx - 5, by + 16, 5, 4), skin);
+        out.fill_rect(UiRect::new(bx + 14, by, 5, 16), shirt);
+        out.fill_rect(UiRect::new(bx + 14, by + 16, 5, 4), skin);
+
+        // Legs (6×18 each) + boots (6×5).
+        let ly = by + 20;
+        out.fill_rect(UiRect::new(bx, ly, 6, 15), pants);
+        out.fill_rect(UiRect::new(bx + 8, ly, 6, 15), pants);
+        out.fill_rect(UiRect::new(bx, ly + 15, 6, 5), boots);
+        out.fill_rect(UiRect::new(bx + 8, ly + 15, 6, 5), boots);
     }
 
     /// Viewport wash, panel skin and clipped title bar.
@@ -6024,5 +6207,70 @@ mod tests {
         assert!(!screen.matches_dynamic_open("any_mod:other", 5));
         assert!(!screen.matches_open(vanilla, 5));
         assert!(ContainerScreenState::new(vanilla, 5, 0, "Chest").matches_open(vanilla, 5));
+    }
+
+    #[test]
+    fn inventory_paper_doll_rect_only_present_on_inventory_screen() {
+        static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
+            menu_id: 255,
+            name: "minecraft:inventory",
+            screen: MenuScreenKind::Inventory,
+            panel_w: 176.0,
+            panel_h: 166.0,
+            container_slots: &[],
+            has_player_inventory: true,
+            inventory_start: 9,
+            slot_count: 46,
+            inventory_origin_x: 8,
+            inventory_origin_y: 84,
+            buttons: &[],
+            property_bars: &[],
+        };
+        let inv = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
+        let panel = inv.panel_rect(320.0, 240.0);
+        let rect = inv
+            .inventory_paper_doll_rect(320.0, 240.0)
+            .expect("inventory screen must expose paper-doll rect");
+        assert_eq!(rect[0], (panel.x + INVENTORY_PAPER_DOLL_X) as f32);
+        assert_eq!(rect[1], (panel.y + INVENTORY_PAPER_DOLL_Y) as f32);
+        assert_eq!(rect[2], INVENTORY_PAPER_DOLL_W as f32);
+        assert_eq!(rect[3], INVENTORY_PAPER_DOLL_H as f32);
+        assert!(rect[0] >= panel.x as f32 && rect[0] + rect[2] <= (panel.x + panel.w as i32) as f32);
+        assert!(rect[1] >= panel.y as f32 && rect[1] + rect[3] <= (panel.y + panel.h as i32) as f32);
+
+        // Chest and Furnace must return None.
+        let chest = ContainerScreenState::new(menu_schema(2).unwrap(), 1, 0, "Chest");
+        assert_eq!(chest.inventory_paper_doll_rect(320.0, 240.0), None);
+        assert_eq!(chest.inventory_paper_doll_view(320.0, 240.0), None);
+        let furnace = ContainerScreenState::new(menu_schema(14).unwrap(), 2, 0, "Furnace");
+        assert_eq!(furnace.inventory_paper_doll_rect(320.0, 240.0), None);
+    }
+
+    #[test]
+    fn paper_doll_cursor_tracking_is_smooth_and_bounded() {
+        let rect = [100.0, 40.0, 49.0, 70.0];
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+
+        // Centered or absent cursor faces straight forward.
+        let idle = PlayerPaperDollView::from_rect_and_pointer(rect, None);
+        assert_eq!((idle.head_yaw_deg, idle.head_pitch_deg, idle.body_yaw_deg), (0.0, 0.0, 0.0));
+        let centered = PlayerPaperDollView::from_rect_and_pointer(rect, Some((cx, cy)));
+        assert!(centered.head_yaw_deg.abs() < 1e-4);
+        assert!(centered.head_pitch_deg.abs() < 1e-4);
+
+        // Cursor to the right / below center turns smoothly and stays symmetric.
+        let right_down = PlayerPaperDollView::from_rect_and_pointer(rect, Some((cx + 40.0, cy + 40.0)));
+        assert!(right_down.head_yaw_deg < -25.0 && right_down.head_yaw_deg > -35.0);
+        assert!(right_down.body_yaw_deg < -12.0 && right_down.body_yaw_deg > -18.0);
+        assert!(right_down.head_pitch_deg > 12.0 && right_down.head_pitch_deg < 18.0);
+
+        // Extreme far-offscreen cursor stays finite and clamped within vanilla bounds.
+        let extreme = PlayerPaperDollView::from_rect_and_pointer(rect, Some((1.0e9, -1.0e9)));
+        assert!(extreme.head_yaw_deg.is_finite() && extreme.head_yaw_deg.abs() <= 65.0);
+        assert!(extreme.body_yaw_deg.is_finite() && extreme.body_yaw_deg.abs() <= 35.0);
+        assert!(extreme.head_pitch_deg.is_finite() && extreme.head_pitch_deg.abs() <= 35.0);
+        let nan = PlayerPaperDollView::from_rect_and_pointer(rect, Some((f32::NAN, f32::INFINITY)));
+        assert_eq!((nan.head_yaw_deg, nan.head_pitch_deg, nan.body_yaw_deg), (0.0, 0.0, 0.0));
     }
 }

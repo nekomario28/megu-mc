@@ -16,6 +16,7 @@ use megu_client_gpu::subworld_render::SubWorldRenderBank;
 #[cfg(megu_vanilla_data)]
 use megu_client_gpu::vanilla_assets_bridge::VanillaRuntimeAssets;
 use megu_client_gpu::vanilla_world_assets::VanillaWorldAssets;
+use megu_client_gpu::viewmodel_pass::ArmModel;
 use megu_client_gpu::Camera;
 use megu_client_mesh::RenderBackendPreference;
 
@@ -483,7 +484,7 @@ fn gpu_both_hands_keep_their_side_and_texture_when_drawn_together() {
         return;
     };
     let camera = visual_camera();
-    renderer.upload_viewmodel_arm_skin(64, 64, &[255; 64 * 64 * 4]);
+    renderer.upload_viewmodel_arm_skin(64, 64, &[255; 64 * 64 * 4], ArmModel::Wide);
     let baseline = render_visual_frame(&mut renderer, &camera);
     renderer.upload_viewmodel_surface_texture(1, 1, &[235, 35, 25, 255]);
     renderer.upload_offhand_viewmodel_surface_texture(1, 1, &[25, 235, 35, 255]);

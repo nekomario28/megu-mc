@@ -46,6 +46,8 @@ pub fn skin_fallback_count() -> u64 {
 /// Where the resolved texture data came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkinSource {
+    /// Loaded from a user-selected local PNG file (`<game_dir>/skins/*.png`).
+    LocalCustom { path: PathBuf },
     /// Loaded from the on-disk Mojang texture cache.
     DiskCache,
     /// Fetched from the official Mojang texture host.
@@ -53,6 +55,125 @@ pub enum SkinSource {
     /// Vanilla UUID-derived default. The renderer can resolve this name from
     /// its built-in skin atlas when `skin_rgba` is empty.
     VanillaDefault { name: &'static str },
+}
+
+/// Explicit arm-width override for a local custom skin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SkinModelOverride {
+    /// Preserve the arm width derived from the UUID / Mojang profile.
+    #[default]
+    Auto,
+    /// Force classic 4-pixel-wide arms (Steve).
+    Wide,
+    /// Force 3-pixel-slim arms (Alex).
+    Slim,
+}
+
+impl SkinModelOverride {
+    /// Parse a persisted UI setting string (`"auto"`, `"wide"`, `"slim"`).
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "wide" | "classic" | "steve" => Self::Wide,
+            "slim" | "alex" => Self::Slim,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Canonical persisted setting string.
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wide => "wide",
+            Self::Slim => "slim",
+        }
+    }
+
+    fn resolve_slim(self, fallback_slim: bool) -> bool {
+        match self {
+            Self::Auto => fallback_slim,
+            Self::Wide => false,
+            Self::Slim => true,
+        }
+    }
+}
+
+/// Read, validate, and normalize a local PNG skin file (`64x64`, legacy
+/// `64x32`, or power-of-two HD up to `MAX_TEXTURE_DIMENSION`).
+pub fn load_local_custom_skin(
+    uuid: [u8; 16],
+    path: &Path,
+    model_override: SkinModelOverride,
+) -> Result<ResolvedPlayerSkin, String> {
+    let file = open_regular_file(path)
+        .map_err(|err| format!("cannot open custom skin '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("cannot stat custom skin '{}': {err}", path.display()))?;
+    if meta.len() > MAX_PNG as u64 {
+        return Err(format!(
+            "custom skin '{}' exceeds {MAX_PNG}-byte limit",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_PNG as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read custom skin '{}': {err}", path.display()))?;
+    if bytes.len() > MAX_PNG {
+        return Err(format!(
+            "custom skin '{}' exceeds {MAX_PNG}-byte limit",
+            path.display()
+        ));
+    }
+    let (raw_w, raw_h) = png_dimensions(&bytes)
+        .ok_or_else(|| format!("'{}' is not a valid PNG image", path.display()))?;
+    if !valid_skin_geometry(raw_w, raw_h) {
+        return Err(format!(
+            "unsupported custom skin dimensions {raw_w}x{raw_h} in '{}' (expected 64x64 or 64x32)",
+            path.display()
+        ));
+    }
+    let (decoded_w, decoded_h, rgba) = decode_asset_png(&bytes)
+        .map_err(|err| format!("failed to decode custom skin '{}': {err}", path.display()))?;
+    let (width, height, skin_rgba) = normalize_skin_to_64x64(decoded_w, decoded_h, &rgba)?;
+    let (_, default_slim) = crate::vanilla_official_extras::default_skin_for_uuid(uuid);
+    Ok(ResolvedPlayerSkin {
+        uuid,
+        skin_rgba,
+        width,
+        height,
+        slim: model_override.resolve_slim(default_slim),
+        cape_rgba: None,
+        source: SkinSource::LocalCustom {
+            path: path.to_path_buf(),
+        },
+    })
+}
+
+/// Discover regular `.png` files under `<game_dir>/skins/`, sorted by name.
+pub fn discover_local_skins(skins_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(skins_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_png = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if !is_png {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            found.push(path);
+        }
+        if found.len() >= MAX_SKINS {
+            break;
+        }
+    }
+    found.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    found
 }
 
 /// Decoded player textures. Default skins have empty RGBA data and a zero
@@ -395,6 +516,8 @@ pub struct PlayerSkinCache {
     assets_dir: PathBuf,
     request_tx: SyncSender<SkinRequest>,
     completion_rx: Receiver<SkinCompletion>,
+    local_overrides: HashMap<[u8; 16], ResolvedPlayerSkin>,
+    local_model_overrides: HashMap<[u8; 16], SkinModelOverride>,
     resolved: HashMap<SkinCacheKey, ResolvedPlayerSkin>,
     latest: HashMap<[u8; 16], SkinCacheKey>,
     failure_backoff: HashMap<SkinCacheKey, (u32, Instant)>,
@@ -418,6 +541,8 @@ impl PlayerSkinCache {
             assets_dir,
             request_tx,
             completion_rx,
+            local_overrides: HashMap::new(),
+            local_model_overrides: HashMap::new(),
             resolved: HashMap::new(),
             latest: HashMap::new(),
             failure_backoff: HashMap::new(),
@@ -468,9 +593,59 @@ impl PlayerSkinCache {
         }
     }
 
+    /// Load a local custom PNG skin for `uuid` and serve it ahead of Mojang
+    /// sessionserver / disk-cache / default fallback. On error (missing file,
+    /// invalid PNG, unsupported dimensions), existing fallback state is kept.
+    pub fn set_local_custom_skin(
+        &mut self,
+        uuid: [u8; 16],
+        path: impl AsRef<Path>,
+        model_override: SkinModelOverride,
+    ) -> Result<&ResolvedPlayerSkin, String> {
+        let skin = load_local_custom_skin(uuid, path.as_ref(), model_override)?;
+        self.local_overrides.insert(uuid, skin);
+        Ok(self
+            .local_overrides
+            .get(&uuid)
+            .expect("local custom skin just inserted"))
+    }
+
+    /// Clear any local custom PNG skin override for `uuid`, restoring Mojang /
+    /// default skin resolution.
+    pub fn clear_local_custom_skin(&mut self, uuid: [u8; 16]) -> bool {
+        self.local_overrides.remove(&uuid).is_some()
+    }
+
+    /// Set or clear an explicit arm-width model override (`Auto` / `Wide` / `Slim`)
+    /// for `uuid`. Applies to both first-person viewmodel arms and third-person F5 rendering.
+    pub fn set_skin_model_override(&mut self, uuid: [u8; 16], model: SkinModelOverride) {
+        if model == SkinModelOverride::Auto {
+            self.local_model_overrides.remove(&uuid);
+        } else {
+            self.local_model_overrides.insert(uuid, model);
+        }
+    }
+
+    /// Return the active arm-width override for `uuid` (`Auto` if unset).
+    pub fn skin_model_override(&self, uuid: [u8; 16]) -> SkinModelOverride {
+        self.local_model_overrides
+            .get(&uuid)
+            .copied()
+            .unwrap_or(SkinModelOverride::Auto)
+    }
+
     pub fn get_skin(&self, uuid: [u8; 16]) -> Option<&ResolvedPlayerSkin> {
+        if let Some(local) = self.local_overrides.get(&uuid) {
+            return Some(local);
+        }
         let key = self.latest.get(&uuid)?;
         self.resolved.get(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, skin: ResolvedPlayerSkin) {
+        let key = (skin.uuid, String::new());
+        self.insert_with_result(key, skin, true);
     }
 
     /// The validated on-disk location for a texture URL, useful for cache
@@ -794,5 +969,147 @@ mod tests {
             Some(b"texture".as_slice())
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn encode_test_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0); // filter type 0 (None)
+            let row = y * width as usize * 4;
+            raw.extend_from_slice(&rgba[row..row + width as usize * 4]);
+        }
+        // Zlib wrapper with uncompressed DEFLATE stored blocks.
+        let mut zlib = vec![0x78, 0x01];
+        let mut offset = 0;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65_535);
+            let final_flag = u8::from(offset + chunk_len == raw.len());
+            zlib.push(final_flag);
+            let len_u16 = chunk_len as u16;
+            zlib.extend_from_slice(&len_u16.to_le_bytes());
+            zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = megu_core::hash::crc32_ieee_update(
+                megu_core::hash::crc32_ieee_update(0, kind),
+                data,
+            );
+            out.extend_from_slice(&crc.to_be_bytes());
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn local_custom_skin_loads_64x64_png_and_respects_wide_slim_override() {
+        let root = std::env::temp_dir().join(format!("megu-custom-skin-64-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let skin_path = root.join("hero.png");
+        let rgba = vec![0xAA; 64 * 64 * 4];
+        fs::write(&skin_path, encode_test_rgba_png(64, 64, &rgba)).unwrap();
+
+        let uuid = [0x11; 16];
+        let mut cache = PlayerSkinCache::new(&root);
+        cache.insert_with_result((uuid, String::new()), fallback_skin(uuid), true);
+
+        let wide = cache
+            .set_local_custom_skin(uuid, &skin_path, SkinModelOverride::Wide)
+            .unwrap();
+        assert_eq!((wide.width, wide.height), (64, 64));
+        assert!(!wide.slim);
+        assert_eq!(
+            wide.source,
+            SkinSource::LocalCustom {
+                path: skin_path.clone()
+            }
+        );
+        assert_eq!(
+            cache.get_skin(uuid).map(|s| &s.source),
+            Some(&SkinSource::LocalCustom {
+                path: skin_path.clone()
+            })
+        );
+
+        let slim = cache
+            .set_local_custom_skin(uuid, &skin_path, SkinModelOverride::Slim)
+            .unwrap();
+        assert!(slim.slim);
+
+        assert!(cache.clear_local_custom_skin(uuid));
+        assert!(matches!(
+            cache.get_skin(uuid).map(|s| &s.source),
+            Some(SkinSource::VanillaDefault { .. })
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_custom_skin_normalizes_legacy_64x32_png_to_64x64() {
+        let root = std::env::temp_dir().join(format!("megu-custom-skin-32-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let skin_path = root.join("legacy.png");
+        let rgba = vec![0xCC; 64 * 32 * 4];
+        fs::write(&skin_path, encode_test_rgba_png(64, 32, &rgba)).unwrap();
+
+        let uuid = [0x22; 16];
+        let mut cache = PlayerSkinCache::new(&root);
+        let skin = cache
+            .set_local_custom_skin(uuid, &skin_path, SkinModelOverride::Auto)
+            .unwrap();
+        assert_eq!((skin.width, skin.height), (64, 64));
+        assert_eq!(skin.skin_rgba.len(), 64 * 64 * 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_custom_skin_invalid_or_missing_file_returns_err_and_keeps_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("megu-custom-skin-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bad_png = root.join("broken.png");
+        fs::write(&bad_png, b"not a png").unwrap();
+        let missing = root.join("missing.png");
+
+        let uuid = [0x33; 16];
+        let mut cache = PlayerSkinCache::new(&root);
+        cache.insert_with_result((uuid, String::new()), fallback_skin(uuid), true);
+
+        let err_missing = cache
+            .set_local_custom_skin(uuid, &missing, SkinModelOverride::Auto)
+            .unwrap_err();
+        assert!(err_missing.contains("cannot open custom skin"));
+
+        let err_bad = cache
+            .set_local_custom_skin(uuid, &bad_png, SkinModelOverride::Auto)
+            .unwrap_err();
+        assert!(err_bad.contains("not a valid PNG"));
+
+        assert!(matches!(
+            cache.get_skin(uuid).map(|s| &s.source),
+            Some(SkinSource::VanillaDefault { .. })
+        ));
+        let _ = fs::remove_dir_all(&root);
     }
 }

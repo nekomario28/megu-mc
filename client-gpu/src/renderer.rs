@@ -120,7 +120,7 @@ use crate::vanilla_jar::VanillaParticleTextureAtlas;
 use crate::vanilla_world_assets::{
     DecodedRgbaTexture, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
 };
-use crate::viewmodel_pass::{draws_hand, FirstPersonViewmodelPass, HandSide};
+use crate::viewmodel_pass::{draws_hand, ArmModel, FirstPersonViewmodelPass, HandSide};
 use crate::world_env_pass::{
     sample_cloud_shadow_attenuation_with, stellar_sky_gpu_uniform, CelestialWeatherFrame,
     HybridCloudShadingParams, StellarSkyFrame, StellarSkyGpuUniform, StellarSkyProfile,
@@ -15543,8 +15543,17 @@ impl GpuRenderer {
         );
     }
 
-    /// Upload an authored 64×64 player skin to the bare-arm texture.
-    pub fn upload_viewmodel_arm_skin(&mut self, width: u32, height: u32, rgba: &[u8]) {
+    /// Upload an authored 64×64 player skin to the bare-arm texture and select
+    /// the matching `player` (wide) or `player_slim` arm geometry for both
+    /// main-hand and offhand viewmodel passes.
+    pub fn upload_viewmodel_arm_skin(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        arm_model: ArmModel,
+    ) {
+        self.viewmodel_pass.set_arm_model(arm_model);
         self.viewmodel_pass.upload_arm_skin_texture(
             &self.ctx.device,
             &self.ctx.queue,
@@ -15552,6 +15561,10 @@ impl GpuRenderer {
             height,
             rgba,
         );
+        if let Some(offhand) = self.offhand_viewmodel_pass.as_mut() {
+            offhand.set_arm_model(arm_model);
+            offhand.use_arm_skin_from(&self.ctx.device, &self.viewmodel_pass);
+        }
     }
 
     /// Select the offhand item's texture region and enchantment effect.
