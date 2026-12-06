@@ -324,7 +324,7 @@ fn the_emissive_and_lit_streams_partition_the_transported_layers() {
 /// contract.
 #[test]
 fn the_lit_entity_stream_stages_the_partition_not_the_raw_overlay_stack() {
-    let source = include_str!("../src/window.rs");
+    let source = include_str!("../../src/window.rs");
     let start = source
         .find("fn refresh_live_entity_and_ber(")
         .expect("the live entity staging entry point must exist");

@@ -36,7 +36,7 @@ use megu_proto::entity_metadata::{
 use megu_proto::wire::WireReader;
 use std::collections::BTreeSet;
 
-const ARTIFACT: &str = include_str!("../../evidence/wire/entity_metadata_1211.json");
+const ARTIFACT: &str = include_str!("../../../evidence/wire/entity_metadata_1211.json");
 const JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
 const PROTOCOL: i64 = 767;
 const SERIALIZER_COUNT: usize = 31;

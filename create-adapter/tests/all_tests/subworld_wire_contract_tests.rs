@@ -3,7 +3,7 @@
 use create_adapter::aeronautics::{SubWorldHelmInput, SubWorldSyncFrame, SubWorldSyncKind};
 
 #[allow(dead_code)]
-#[path = "../../proto/src/subworld_wire.rs"]
+#[path = "../../../proto/src/subworld_wire.rs"]
 mod canonical;
 
 fn server_frame(kind: SubWorldSyncKind, voxels: Vec<([i16; 3], u32)>) -> SubWorldSyncFrame {

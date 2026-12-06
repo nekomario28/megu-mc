@@ -71,6 +71,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
         with:
           toolchain: 1.98.0
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       - name: Compile and execute all 320208 native canSurvive observations
         run: |
           python3 tools/native_survival_oracle.py             --scope all --timeout 900             --jar "${RUNNER_TEMP}/server.jar"             --output "${RUNNER_TEMP}/native-survival.tsv"
@@ -115,6 +119,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
         with:
           toolchain: 1.98.0
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       # Downloaded sources only; every artifact is still built from source here.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -142,6 +150,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned
         with:
           toolchain: 1.98.0
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       # Downloaded sources only; the full sweep still compiles from source.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

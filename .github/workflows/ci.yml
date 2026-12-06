@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
       # Standalone manifests resolve separately; share compatible build outputs
       # across them while preserving every per-manifest lint/test invocation.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -60,6 +60,10 @@ jobs:
         with:
           toolchain: 1.98.0
           components: clippy
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       # Cache only Cargo's downloaded sources, not executable build products.
       # --locked still verifies the inputs against the checked-in lockfiles.
       # Build products stay uncached on purpose: `tools/mutation_check.sh`
@@ -153,15 +157,13 @@ jobs:
             python3 tests/biome_spawn_oracle_test.py
             python3 tests/weird_sampler_oracle_test.py
           fi
-      - name: Standalone crates (12 crates, locked + Clippy -D warnings)
+      - name: Standalone crates (13 crates, locked tests; clippy already enforced by clippy_ratchet.sh)
         run: |
           for d in core proto state-store server-files mod-offload mod-adapter-core create-adapter wasm-mod-runtime client-kernel client-port client-ui client-app; do
             echo "=== $d ==="
-            cargo clippy --manifest-path "$d/Cargo.toml" --all-targets --locked -- -D warnings
             cargo test --manifest-path "$d/Cargo.toml" --locked
           done
-          echo "=== client-gpu (clippy + test) ==="
-          cargo clippy --manifest-path client-gpu/Cargo.toml --all-targets --locked -- -D warnings
+          echo "=== client-gpu (test) ==="
           cargo test --manifest-path client-gpu/Cargo.toml --locked
       - name: Tools crates compile (locked)
         run: |
@@ -249,6 +251,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.98.0
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       - name: Gate failures and missing checks must reject completion
         run: python3 tests/gate_scripts.py
       - name: Every pinned gate must fail when its implementation is broken
@@ -274,7 +280,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -282,6 +288,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.98.0
+      - name: Install clang and lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang
       # Downloaded sources only, same policy as the `rust` job: the nightly sweep
       # still builds every artifact from source, it just stops re-downloading
       # ~10 manifests' worth of crates each night.

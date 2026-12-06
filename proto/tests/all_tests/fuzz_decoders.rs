@@ -42,7 +42,7 @@ use megu_proto::{
 /// into this test crate under `resolver_dns`, where `pub(super) fn query_srv`
 /// becomes reachable — so fuzzed reply bytes reach `parse_answer`/`read_name`
 /// through the real UDP/TCP transport path, over loopback only.
-#[path = "../src/resolver/dns.rs"]
+#[path = "../../src/resolver/dns.rs"]
 mod resolver_dns;
 
 // ---------------------------------------------------------------------------

@@ -11,3 +11,11 @@ description = "Sandboxed, fuel-metered WebAssembly MVP runtime for Megu native m
 # (`ZipSliceIndex`) and `crc32_ieee`, mirroring `sdk/megu-mod-sdk`.
 [dependencies]
 megu_core = { package = "megu-core", path = "../core" }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"

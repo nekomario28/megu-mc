@@ -31,10 +31,20 @@ strip = true
 
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 codegen-units = 8
 incremental = false
 
+[profile.dev.package."*"]
+debug = 0
+opt-level = 1
+
 [profile.test]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 codegen-units = 4
 incremental = false
+
+[profile.test.package."*"]
+debug = 0
+opt-level = 1

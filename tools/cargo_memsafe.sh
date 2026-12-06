@@ -15,9 +15,15 @@
 # MEGU_CARGO_SLOTS overrides the slot count.
 
 set -u
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export TMPDIR="${TMPDIR:-/data/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || true
 unset APPIMAGE
+# Share one compiled dependency cache across the root and all 13 standalone
+# manifests instead of materializing separate target/ directories per crate.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+# Safe to use 4 rustc jobs here because the host-wide flock serializes cargo.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 slots="${MEGU_CARGO_SLOTS:-1}"
 lockdir="${MEGU_CARGO_LOCKDIR:-/data/megu-build-locks}"
 mkdir -p "$lockdir" || {

@@ -634,7 +634,7 @@ fn pass_encodes_visible_pixels_on_real_headless_gpu_when_available() {
 
 #[test]
 fn fixed_capacity_and_encode_shape_satisfy_zero_allocation_contract() {
-    let source = include_str!("../src/viewmodel_pass.rs");
+    let source = include_str!("../../src/viewmodel_pass.rs");
     let encode_start = source
         .find("pub fn encode(")
         .expect("encode method must exist");

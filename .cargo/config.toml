@@ -1,4 +1,11 @@
 # Cap default Cargo job fan-out so concurrent worktrees and desktop apps
 # never push a 30 GiB host past systemd-oomd's 90% swap threshold.
+# `tools/cargo_memsafe.sh` raises CARGO_BUILD_JOBS=4 under the host-wide flock.
 [build]
 jobs = 1
+
+# Use clang + lld on Linux x86_64 for 5x-10x faster linking of large dev/test
+# binaries. GitHub Actions ubuntu-latest jobs install `lld clang`.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

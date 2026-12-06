@@ -2,7 +2,7 @@
 
 // data_v767 is private in the library crate today, so this integration test
 // compiles the owned table source directly to exercise its public API.
-mod table {
+pub(crate) mod table {
     #[derive(Clone, Copy)]
     pub enum PacketPhase {
         Handshake,
@@ -18,7 +18,7 @@ mod table {
     }
 }
 
-#[path = "../src/data_v767.rs"]
+#[path = "../../src/data_v767.rs"]
 mod data_v767;
 
 use data_v767::{component_ids, component_id_by_name, component_name_by_id, item_id_by_name, item_name_by_id};
