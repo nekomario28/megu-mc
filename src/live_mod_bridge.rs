@@ -2825,6 +2825,19 @@ use crate::block_registry::live_mod_block_registry_slot;
 #[cfg(feature = "mod-suite")]
 static HAS_LIVE_MOD_HOOKS: AtomicBool = AtomicBool::new(false);
 
+/// Fast-path guard for `live_mod_bulk_record_set_block*` and
+/// `live_mod_forge_on_block_set`: vanilla servers with no active mod suite and
+/// no registered forges return in one relaxed atomic load instead of acquiring
+/// multiple mutexes and reading chunks on every `set_block`.
+#[cfg(feature = "mod-suite")]
+static LIVE_MOD_BLOCK_HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Fast-path guard for `live_mod_appleskin_sync`: mirrors `suite.active` so
+/// vanilla servers do zero per-player per-tick locking when AppleSkin is not
+/// active.
+#[cfg(feature = "mod-suite")]
+static LIVE_MOD_APPLESKIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Lock-free steady-state gates for the three per-tick bridge passes. Each
 /// word packs a version in the upper bits and the active bit in bit zero.
 /// Arming increments the version and sets the bit in one atomic CAS loop;
@@ -2888,14 +2901,22 @@ fn live_mod_suite_has_hooks(suite: &LiveModSuite) -> bool {
     suite.active && (!suite.lifted_hooks.is_empty() || !suite.damage_hooks.is_empty())
 }
 
-/// Recompute [`HAS_LIVE_MOD_HOOKS`] from the installed suite.
+/// Recompute [`HAS_LIVE_MOD_HOOKS`], [`LIVE_MOD_APPLESKIN_ACTIVE`], and
+/// [`LIVE_MOD_BLOCK_HOOKS_ACTIVE`] from the installed suite and forge table.
 #[cfg(feature = "mod-suite")]
 fn live_mod_refresh_hook_gate() {
     let (armed, suite_active) = {
         let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
         (live_mod_suite_has_hooks(&suite), suite.active)
     };
+    let has_forges = !live_colossal_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forges
+        .is_empty();
     HAS_LIVE_MOD_HOOKS.store(armed, Ordering::Relaxed);
+    LIVE_MOD_APPLESKIN_ACTIVE.store(suite_active, Ordering::Relaxed);
+    LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(suite_active || has_forges, Ordering::Relaxed);
     if suite_active {
         live_mod_tick_arm();
     }
@@ -5606,6 +5627,8 @@ fn live_mod_suite_boot() {
     let sync_path = std::env::var_os("MEGU_MOD_SYNC");
     let progression_path = std::env::var_os("MEGU_PROGRESSION");
     if mods_dir.is_none() && sync_path.is_none() && progression_path.is_none() {
+        LIVE_MOD_APPLESKIN_ACTIVE.store(false, Ordering::Relaxed);
+        LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(false, Ordering::Relaxed);
         return;
     }
     let mut suite = LiveModSuite::new();
@@ -5633,6 +5656,9 @@ fn live_mod_suite_boot() {
 /// released before the socket is touched.
 #[cfg(feature = "mod-suite")]
 fn live_mod_appleskin_sync(client: &Client) {
+    if !LIVE_MOD_APPLESKIN_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     let bodies = {
         let Ok(mut suite) = live_mod_suite().lock() else {
             return;
@@ -9165,6 +9191,7 @@ pub(crate) fn live_auto_optimizer_reset() {
     *live_auto_optimizer()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = LiveModAutoOptimizer::new();
+    LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(false, Ordering::Relaxed);
 }
 
 /// Delta-coalescer gate for a live mod sync source: `tier` encodes
@@ -9204,6 +9231,9 @@ pub(crate) fn live_mod_bulk_record_set_block(
     old_state: u32,
     new_state: u32,
 ) {
+    if !LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     live_auto_optimizer()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -9223,6 +9253,9 @@ pub(crate) fn live_mod_bulk_record_set_block_unlit(
     old_state: u32,
     new_state: u32,
 ) {
+    if !LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     live_auto_optimizer()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -9406,6 +9439,7 @@ pub(crate) fn live_forge_register(
         .unwrap_or_else(|e| e.into_inner())
         .forges
         .insert(coord, LiveForgeEntry { spec, runtime });
+    LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(true, Ordering::Relaxed);
     live_cap_bus_arm();
     valid
 }
@@ -9416,12 +9450,17 @@ pub(crate) fn live_forge_register(
 pub(crate) fn live_forge_unregister(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     let coord = live_cap_coord(dim, x, y, z);
     live_cap_bus_guard().unregister_item_handler(&coord);
-    live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .forges
-        .remove(&coord)
-        .is_some()
+    let (removed, forges_empty) = {
+        let mut reg = live_colossal_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = reg.forges.remove(&coord).is_some();
+        (removed, reg.forges.is_empty())
+    };
+    if removed && forges_empty && !LIVE_MOD_APPLESKIN_ACTIVE.load(Ordering::Relaxed) {
+        LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(false, Ordering::Relaxed);
+    }
+    removed
 }
 
 /// Fetch `(spec, runtime)` for a registered forge, or `None`.
@@ -9660,6 +9699,9 @@ fn live_forge_spec_from_world(
 ///   touches — bounded by the endpoint count, not the world size.
 #[cfg(feature = "mod-suite")]
 fn live_mod_forge_on_block_set(dim: DimId, x: i32, y: i32, z: i32, old: u32, st: u32) {
+    if !LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     if old == st {
         return;
     }
@@ -14403,6 +14445,7 @@ mod wire_mods_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active = true;
+        live_mod_refresh_hook_gate();
         let (me, mut peer) = lmb_client("wire_appleskin", 977_101);
 
         // First observation emits both channels once each on the verified
@@ -18227,8 +18270,13 @@ mod live_create_tests {
         // Out-of-range sources never ship.
         assert!(!live_mod_delta_should_emit(8, b"payload-c", 104, 9));
 
+        // Unarmed vanilla fast-path: writes are ignored with zero batching.
+        live_mod_bulk_record_set_block(DimId::Overworld, 5, 64, 5, 0, 100);
+        assert!(live_mod_bulk_drain().is_empty());
+
         // `A -> B -> A` cancels outright; the lone surviving unlit write
         // keeps the batch's `dirty_light` clean.
+        LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(true, Ordering::Relaxed);
         live_mod_bulk_record_set_block(DimId::Overworld, 5, 64, 5, 0, 100);
         live_mod_bulk_record_set_block(DimId::Overworld, 5, 64, 5, 100, 0);
         live_mod_bulk_record_set_block_unlit(DimId::Overworld, 6, 64, 5, 0, 200);

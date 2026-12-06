@@ -4580,7 +4580,7 @@ fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
 fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let elapsed = lk(&mob.last_hurt_tick).map(|tick| now_tick.saturating_sub(tick));
-    let accepted = match elapsed {
+    let (accepted, in_window) = match elapsed {
         Some(ticks) if ticks < MOB_HURT_WINDOW_GT => {
             let last = lk(mob_last_hurt_amount())
                 .get(&mob.eid)
@@ -4589,12 +4589,14 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
             if amount <= last {
                 return None;
             }
-            amount - last
+            (amount - last, true)
         }
-        _ => amount,
+        _ => (amount, false),
     };
-    *lk(&mob.last_hurt_tick) = Some(now_tick);
-    *lk(&mob.hurt_at) = Instant::now();
+    if !in_window {
+        *lk(&mob.last_hurt_tick) = Some(now_tick);
+        *lk(&mob.hurt_at) = Instant::now();
+    }
     lk(mob_last_hurt_amount()).insert(mob.eid, amount);
     Some(accepted)
 }
@@ -9441,6 +9443,8 @@ mod p1_combat_tests {
     #[cfg(megu_vanilla_data)]
     fn p1_combat_explosion_knockback_resistance_reads_blast_protection() {
         let _guard = crate::world_guard();
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false)
+            .expect("vanilla loads");
         let (client, _rx) = client_pair();
         assert_eq!(
             attr_key_id("minecraft:generic.explosion_knockback_resistance"),
@@ -9693,7 +9697,11 @@ mod p1_combat_tests {
         TICK_IDX.store(100, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 7.0), Some(7.0));
         assert_eq!(mob_melee_hurt_gate(&mob, 5.0), None);
+        // Mid-window damage override applies only the delta and must not reset
+        // last_hurt_tick (vanilla LivingEntity.hurt preserves invulnerableTime).
+        TICK_IDX.store(105, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 8.0), Some(1.0));
+        assert_eq!(*lk(&mob.last_hurt_tick), Some(100));
         TICK_IDX.store(110, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 4.0), Some(4.0));
     }

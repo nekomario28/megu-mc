@@ -1295,7 +1295,11 @@ fn has_room_for_nightly_monster(mobs: &[Arc<Mob>], dim: DimId, monster_cap: usiz
     mobs.len() < MOB_CAP
         && mobs
             .iter()
-            .filter(|mob| mob.dim == dim && entity_category_1211(mob.etype) == EntityMobCategory::Monster)
+            .filter(|mob| {
+                mob.dim == dim
+                    && entity_category_1211(mob.etype) == EntityMobCategory::Monster
+                    && !live_despawn_exempt(mob)
+            })
             .take(monster_cap)
             .count()
             < monster_cap
@@ -1524,10 +1528,9 @@ impl OverworldSpawnQueries for LiveNaturalSpawnQueries<'_> {
     }
 
     fn moon_brightness(&self) -> f32 {
-        // DimensionType.getMoonPhase on the cumulative world age: the world
-        // clock's /time and doDaylightCycle adjustments diverge here, which
-        // only changes the slime brightness roll.
-        MOON_BRIGHTNESS_PER_PHASE[(TICK.load(Ordering::Relaxed) / 24000 % 8) as usize]
+        // DimensionType.moonPhase(dayTime): derived from WORLD_TIME (day time),
+        // not the server TICK counter, so /time and doDaylightCycle match vanilla.
+        MOON_BRIGHTNESS_PER_PHASE[(WORLD_TIME.load(Ordering::Relaxed) / 24000 % 8) as usize]
     }
 
     fn sea_level(&self) -> i32 {
@@ -1602,7 +1605,7 @@ fn spawn_source_at(
     pos: NaturalSpawnPos,
     category: &str,
 ) -> Option<(Option<&'static [feature::SpawnerData]>, Option<String>)> {
-    worldgen::with_gen_dim(dim, |gen| {
+    let query = |gen: &mut worldgen::Gen| {
         let override_list =
             feature::structure_spawn_override_at(gen, (pos.x, pos.y, pos.z), category);
         let biome = match gen.biome_blended(pos.x, pos.y, pos.z) {
@@ -1610,13 +1613,23 @@ fn spawn_source_at(
             None => None,
         };
         (override_list, biome)
-    })
+    };
+    if worldgen::on_tick_thread() {
+        worldgen::try_with_gen_dim(dim, query)
+    } else {
+        worldgen::with_gen_dim(dim, query)
+    }
 }
 
 fn nightly_monster_spawners(dim: DimId, pos: NaturalSpawnPos) -> &'static [feature::SpawnerData] {
-    let (override_list, biome) =
-        spawn_source_at(dim, pos, "monster").unwrap_or((None, None));
-    // The flat runtime sends plains in chunks without a generator.
+    let Some((override_list, biome)) = spawn_source_at(dim, pos, "monster") else {
+        return if worldgen::enabled() {
+            &[]
+        } else {
+            // The flat runtime sends plains in chunks without a generator.
+            mobs_at(None, Some("minecraft:plains"), "monster")
+        };
+    };
     mobs_at(
         override_list,
         biome.as_deref().or(Some("minecraft:plains")),
@@ -1920,8 +1933,40 @@ fn with_spawn_scratch<R>(f: impl FnOnce(&mut SpawnTickScratch) -> R) -> R {
     })
 }
 
+/// Maximum materialized chunks probed per game tick during the continuous
+/// per-tick Overworld hostile spawn cadence, keeping tick work bounded while
+/// rotating evenly across the full ticket area.
+const HOSTILE_CHUNKS_PER_TICK: usize = 16;
+
 fn spawn_nightly_hostile(tick: u64) {
-    with_spawn_scratch(|scratch| spawn_nightly_hostile_scratch(tick, DimId::Overworld, scratch));
+    with_spawn_scratch(|scratch| {
+        spawn_nightly_hostile_scratch_bounded(tick, DimId::Overworld, scratch, None)
+    });
+}
+
+/// Per-tick Overworld hostile spawning pass matching vanilla's every-tick
+/// monster attempt cadence without stalling the 50 ms tick budget. Skips the
+/// phase tick that `tick_environment_spawns` already runs.
+fn live_overworld_hostile_spawn_tick(tick: u64) {
+    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 || DIFFICULTY.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let cycle = server_ticks(SPAWN_CYCLE_GT);
+    if tick % cycle == cycle / 2 {
+        return;
+    }
+    let mob_scale = current_load_budget().mob_spawn_scale;
+    if !mob_spawn_permitted(0, mob_scale) {
+        return;
+    }
+    with_spawn_scratch(|scratch| {
+        spawn_nightly_hostile_scratch_bounded(
+            tick,
+            DimId::Overworld,
+            scratch,
+            Some(HOSTILE_CHUNKS_PER_TICK),
+        )
+    });
 }
 
 /// `getRandomPosWithin`'s y draw for one spawn chunk in `dim`: the surface
@@ -1937,7 +1982,17 @@ fn nightly_spawn_origin_y(dim: DimId, surface: f64, rng: &mut Lcg) -> Option<i32
     (oy > dim.min_y()).then_some(oy)
 }
 
+#[cfg(test)]
 fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickScratch) {
+    spawn_nightly_hostile_scratch_bounded(tick, dim, scratch, None);
+}
+
+fn spawn_nightly_hostile_scratch_bounded(
+    tick: u64,
+    dim: DimId,
+    scratch: &mut SpawnTickScratch,
+    max_chunks: Option<usize>,
+) {
     let SpawnTickScratch {
         players_xyz: players,
         spawn_chunks,
@@ -1971,6 +2026,10 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
         );
         extend_chunk_square(spawn_chunks, center, NATURAL_SPAWN_CHUNK_RADIUS);
     }
+    spawn_chunks.retain(|&(cx, cz)| chunk_is_materialized_for_tick(dim, cx, cz));
+    if spawn_chunks.is_empty() {
+        return;
+    }
     let cap = MobCategory::Monster.global_cap(spawn_chunks.len() as u32) as usize;
     if !has_room_for_nightly_monster(&mobs().lock().unwrap_or_else(|e| e.into_inner()), dim, cap) {
         return;
@@ -2003,6 +2062,13 @@ fn spawn_nightly_hostile_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTickS
     let reg = breg();
     let mut sorted_chunks: Vec<(i32, i32)> = spawn_chunks.iter().copied().collect();
     sorted_chunks.sort_unstable();
+    if let Some(limit) = max_chunks {
+        if sorted_chunks.len() > limit {
+            let offset = (tick as usize).wrapping_mul(limit) % sorted_chunks.len();
+            sorted_chunks.rotate_left(offset);
+            sorted_chunks.truncate(limit);
+        }
+    }
     for &(cx, cz) in &sorted_chunks {
         let ox = cx * 16 + rng.next_bound(16);
         let oz = cz * 16 + rng.next_bound(16);
@@ -2174,7 +2240,11 @@ pub(crate) fn spawn_natural_category_scratch(
     let Some(reg) = breg() else {
         return 0;
     };
-    let spawn_chunks = live_spawn_chunks(&players);
+    let mut spawn_chunks = live_spawn_chunks(&players);
+    spawn_chunks.retain(|&(cx, cz)| chunk_is_materialized_for_tick(dim, cx, cz));
+    if spawn_chunks.is_empty() {
+        return 0;
+    }
 
     // `NaturalSpawner.createState`: the cap census is per pass, not a sequence
     // of independent world scans. Each spawnable chunk carries the ids of the
@@ -2198,7 +2268,9 @@ pub(crate) fn spawn_natural_category_scratch(
     {
         let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
         for mob in current.iter().filter(|mob| mob.dim == dim) {
-            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                || live_despawn_exempt(mob)
+            {
                 continue;
             }
             let Some(spec) = entity_spec_by_id(mob.etype) else {
@@ -2867,22 +2939,34 @@ fn despawn_policy_without_facts(spec: &EntitySpec) -> Option<DespawnPolicy> {
 /// the bespoke passes cannot exceed the vanilla caps — it only changes which
 /// positions and biome entries win the slots.
 pub(crate) fn live_overworld_passive_spawn_tick(tick: u64) {
-    // Phase-offset inside the shared 200-game-tick spawn cycle so this pass
-    // does not pile onto `spawn_passive_natural`'s tick.
-    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 || tick % 4_000 != 1_500 {
+    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 {
+        return;
+    }
+    // Run the bounded per-tick hostile attempt pass every game tick (matching
+    // vanilla's per-tick Monster cadence instead of waiting 200 ticks).
+    live_overworld_hostile_spawn_tick(tick);
+    let creature_tick = tick.is_multiple_of(server_ticks(400));
+    let ambient_tick = tick.is_multiple_of(server_ticks(200));
+    if !creature_tick && !ambient_tick {
         return;
     }
     let clients = client_snapshot();
     if clients.is_empty() {
         return;
     }
-    for category in [
-        MobCategory::Ambient,
-        MobCategory::Axolotls,
-        MobCategory::UndergroundWaterCreature,
-        MobCategory::Creature,
-    ] {
-        spawn_natural_category_scratch(&clients, DimId::Overworld, category, tick);
+    if ambient_tick {
+        for category in [
+            MobCategory::Ambient,
+            MobCategory::Axolotls,
+            MobCategory::UndergroundWaterCreature,
+        ] {
+            spawn_natural_category_scratch(&clients, DimId::Overworld, category, tick);
+        }
+    }
+    // Vanilla ticks Creature spawning every 400 game ticks independently of
+    // any outer phase offset (avoiding the former `1500 % 400 != 0` deadlock).
+    if creature_tick {
+        spawn_natural_category_scratch(&clients, DimId::Overworld, MobCategory::Creature, tick);
     }
 }
 
@@ -5559,7 +5643,9 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                 EntityMobCategory::Creature => MobCategory::Creature,
                 _ => continue,
             };
-            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                || live_despawn_exempt(mob)
+            {
                 continue;
             }
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -5685,9 +5771,14 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                     |below| query.block_id(below) == "minecraft:nether_bricks",
                     |pos, check| {
                         let bounds = fortresses.entry(chunk).or_insert_with(|| {
-                            worldgen::with_gen_dim(dim, |gen| {
+                            let query = |gen: &mut worldgen::Gen| {
                                 feature::fortress_spawn_bounds(gen, chunk.0, chunk.1)
-                            })
+                            };
+                            if worldgen::on_tick_thread() {
+                                worldgen::try_with_gen_dim(dim, query)
+                            } else {
+                                worldgen::with_gen_dim(dim, query)
+                            }
                             .unwrap_or_default()
                         });
                         bounds.iter().any(|(structure, pieces)| match check {

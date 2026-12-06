@@ -70,14 +70,16 @@ use std::sync::{Mutex, OnceLock};
 use megu_core::coords::{ChunkKey, DimIndex, SectionKey};
 use megu_core::rev::UiLayer;
 use megu_wasm_mod_runtime::{
-    capability_for_import, CapabilitySet, MeguHost, ModConfig, PluginConfig, PluginKvLimits,
-    PluginSupervisor, EVENT_FIELD_CANCELLED, EVENT_FIELD_DAMAGE, EVENT_FIELD_ENERGY_STORED,
-    EVENT_FIELD_ENTITY_HANDLE, EVENT_FIELD_FLUID_AMOUNT, EVENT_FIELD_GAME_TIME,
-    EVENT_FIELD_ITEM_COUNT, EVENT_FIELD_PLAYER_HANDLE, EVENT_FIELD_X, EVENT_FIELD_Y, EVENT_FIELD_Z,
-    EVENT_HOOK_CONTRACT_REV,
+    capability_for_import, inspect_archive, CapabilitySet, MeguHost, ModConfig, PluginConfig,
+    PluginKvLimits, PluginSupervisor, EVENT_FIELD_CANCELLED, EVENT_FIELD_DAMAGE,
+    EVENT_FIELD_ENERGY_STORED, EVENT_FIELD_ENTITY_HANDLE, EVENT_FIELD_FLUID_AMOUNT,
+    EVENT_FIELD_GAME_TIME, EVENT_FIELD_ITEM_COUNT, EVENT_FIELD_PLAYER_HANDLE, EVENT_FIELD_X,
+    EVENT_FIELD_Y, EVENT_FIELD_Z, EVENT_HOOK_CONTRACT_REV, EXPORT_ON_EVENT, EXPORT_ON_TICK,
 };
 use mod_adapter_core::mixin_lifter::StandardEventHook;
-use mod_adapter_core::tier2_wasm_pipeline::{Tier2CompileRequest, Tier2ModCompiler};
+use mod_adapter_core::tier2_wasm_pipeline::{
+    Tier2CompileRequest, Tier2CompiledHook, Tier2ModCompiler,
+};
 
 use crate::worldgen::DimId;
 
@@ -693,16 +695,158 @@ struct Tier2Runtime {
     supervisor: PluginSupervisor,
     host: LiveServerMeguHost,
     census: Tier2Census,
+    hook_mask: u64,
 }
 
 static TIER2: OnceLock<Mutex<Option<Tier2Runtime>>> = OnceLock::new();
 /// `true` while at least one zero-JVM module is loaded. The one gate every
 /// dispatch seam reads first, so a vanilla server pays a single relaxed load.
 static TIER2_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Per-hook subscriber bitmask: bits `0..63` map to [`StandardEventHook`]
+/// ordinals, and bit 63 (`HOOK_BIT_SERVER_TICK`) tracks `megu_on_tick`
+/// subscribers. Unsubscribed hooks skip lock acquisition and dispatch entirely.
+static TIER2_HOOK_MASK: AtomicU64 = AtomicU64::new(0);
 /// Slow-path entries: how many dispatches took the bridge lock. A vanilla
 /// server pays one relaxed load on the fast path and never reaches this, so the
 /// tally is the observable proof that an unarmed bridge stays lock-free.
 static TIER2_SLOW_PATH_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Bit reserved in [`TIER2_HOOK_MASK`] for plugins exporting `megu_on_tick`.
+const HOOK_BIT_SERVER_TICK: u64 = 1u64 << 63;
+/// Conservative bitmask covering every [`StandardEventHook`] ordinal.
+const HOOK_MASK_ALL_EVENTS: u64 = !HOOK_BIT_SERVER_TICK;
+
+const fn hook_mask_bit(kind: StandardEventHook) -> u64 {
+    1u64 << (kind as u32)
+}
+
+/// Union of every hook bit that [`tick`] can dispatch.
+const HOOK_MASK_TICK_ANY: u64 = hook_mask_bit(StandardEventHook::ServerTickPre)
+    | hook_mask_bit(StandardEventHook::ServerTickPost)
+    | HOOK_BIT_SERVER_TICK;
+
+fn event_class_hook_mask(event_class: &str) -> u64 {
+    match event_class {
+        "net.neoforged.neoforge.event.tick.ServerTickEvent$Pre" => {
+            hook_mask_bit(StandardEventHook::ServerTickPre)
+        }
+        "net.neoforged.neoforge.event.tick.ServerTickEvent$Post" => {
+            hook_mask_bit(StandardEventHook::ServerTickPost)
+        }
+        "net.neoforged.neoforge.event.tick.ServerTickEvent" => {
+            hook_mask_bit(StandardEventHook::ServerTickPre)
+                | hook_mask_bit(StandardEventHook::ServerTickPost)
+        }
+        "net.neoforged.neoforge.event.level.BlockEvent$FarmlandTrampleEvent" => {
+            hook_mask_bit(StandardEventHook::FarmlandTrample)
+        }
+        "net.neoforged.neoforge.event.level.BlockEvent$BreakEvent" => {
+            hook_mask_bit(StandardEventHook::BlockBreakPre)
+                | hook_mask_bit(StandardEventHook::BlockBreakPost)
+        }
+        "net.neoforged.neoforge.event.level.BlockEvent$EntityPlaceEvent" => {
+            hook_mask_bit(StandardEventHook::BlockPlacePre)
+                | hook_mask_bit(StandardEventHook::BlockPlacePost)
+        }
+        "net.neoforged.neoforge.event.entity.living.LivingDamageEvent$Pre" => {
+            hook_mask_bit(StandardEventHook::EntityDamagePre)
+        }
+        "net.neoforged.neoforge.event.entity.living.LivingDamageEvent$Post" => {
+            hook_mask_bit(StandardEventHook::EntityDamagePost)
+        }
+        "net.neoforged.neoforge.event.ServerChatEvent" => {
+            hook_mask_bit(StandardEventHook::ServerChat)
+        }
+        "net.neoforged.neoforge.event.entity.player.PlayerEvent$PlayerLoggedInEvent" => {
+            hook_mask_bit(StandardEventHook::PlayerJoin)
+        }
+        "net.neoforged.neoforge.event.entity.player.PlayerEvent$PlayerLoggedOutEvent" => {
+            hook_mask_bit(StandardEventHook::PlayerLeave)
+        }
+        "net.neoforged.neoforge.event.RegisterCommandsEvent" => {
+            hook_mask_bit(StandardEventHook::CommandRegister)
+        }
+        _ => HOOK_MASK_ALL_EVENTS,
+    }
+}
+
+fn compiled_hook_mask(hook: &Tier2CompiledHook) -> u64 {
+    if hook.export_name == EXPORT_ON_TICK {
+        HOOK_BIT_SERVER_TICK
+    } else if hook.export_name == EXPORT_ON_EVENT {
+        hook.subscription
+            .as_ref()
+            .map_or(HOOK_MASK_ALL_EVENTS, |sub| {
+                event_class_hook_mask(&sub.event_class)
+            })
+    } else {
+        0
+    }
+}
+
+fn read_leb_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift >= 32 {
+            return None;
+        }
+        result |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+}
+
+fn parse_wasm_export_hook_mask(wasm: &[u8]) -> Option<u64> {
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos < wasm.len() {
+        let section_id = *wasm.get(pos)?;
+        pos += 1;
+        let section_len = read_leb_u32(wasm, &mut pos)? as usize;
+        let section_end = pos.checked_add(section_len)?;
+        if section_end > wasm.len() {
+            return None;
+        }
+        if section_id == 7 {
+            let mut p = pos;
+            let count = read_leb_u32(wasm, &mut p)?;
+            let mut mask = 0u64;
+            for _ in 0..count {
+                let name_len = read_leb_u32(wasm, &mut p)? as usize;
+                let name_end = p.checked_add(name_len)?;
+                if name_end > section_end {
+                    return None;
+                }
+                let name = std::str::from_utf8(&wasm[p..name_end]).ok()?;
+                p = name_end;
+                let kind = *wasm.get(p)?;
+                p += 1;
+                let _index = read_leb_u32(wasm, &mut p)?;
+                if kind == 0x00 {
+                    if name == EXPORT_ON_TICK {
+                        mask |= HOOK_BIT_SERVER_TICK;
+                    } else if name == EXPORT_ON_EVENT {
+                        mask |= HOOK_MASK_ALL_EVENTS;
+                    }
+                }
+            }
+            return Some(mask);
+        }
+        pos = section_end;
+    }
+    Some(0)
+}
+
+fn wasm_exports_hook_mask(wasm: &[u8]) -> u64 {
+    parse_wasm_export_hook_mask(wasm).unwrap_or(HOOK_MASK_ALL_EVENTS | HOOK_BIT_SERVER_TICK)
+}
 
 thread_local! {
     /// Live dispatch nesting on *this* thread. Re-entrancy is a per-thread
@@ -821,6 +965,7 @@ pub fn boot() {
         supervisor: PluginSupervisor::new(PluginKvLimits::default()),
         host: LiveServerMeguHost::default(),
         census: Tier2Census::default(),
+        hook_mask: 0,
     };
     for jar in &jars {
         load_mod_file(&compiler, jar, &mut runtime);
@@ -830,9 +975,11 @@ pub fn boot() {
         log_census(&runtime.census, &cache_dir);
         return;
     }
+    let hook_mask = runtime.hook_mask;
     *tier2_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+    TIER2_HOOK_MASK.store(hook_mask, Ordering::Release);
     TIER2_ACTIVE.store(true, Ordering::Release);
     log_census(&census(), &cache_dir);
 }
@@ -937,6 +1084,7 @@ fn load_mod_file(compiler: &Tier2ModCompiler, path: &Path, runtime: &mut Tier2Ru
             ) {
                 Ok(receipt) => {
                     hooks_loaded += 1;
+                    runtime.hook_mask |= compiled_hook_mask(hook);
                     eprintln!(
                         "[tier2-wasm] loaded {mod_id} ({} export, contract rev {}, {} host import(s){})",
                         hook.export_name,
@@ -980,6 +1128,10 @@ fn load_native_package(file_name: &str, bytes: &[u8], runtime: &mut Tier2Runtime
     {
         Ok(receipt) => {
             runtime.census.archives_loaded += 1;
+            runtime.hook_mask |= inspect_archive(bytes, &ModConfig::default()).ok().map_or(
+                HOOK_MASK_ALL_EVENTS | HOOK_BIT_SERVER_TICK,
+                |archive| wasm_exports_hook_mask(&archive.wasm),
+            );
             eprintln!(
                 "[tier2-wasm] loaded native package {file_name} (contract rev {})",
                 receipt.contract_rev
@@ -1028,7 +1180,8 @@ fn log_census(census: &Tier2Census, cache_dir: &Path) {
 /// One relaxed atomic load when nothing is loaded — the whole cost of this
 /// stage on a vanilla server.
 pub fn tick() {
-    if !TIER2_ACTIVE.load(Ordering::Relaxed) {
+    let mask = TIER2_HOOK_MASK.load(Ordering::Relaxed);
+    if mask & HOOK_MASK_TICK_ANY == 0 || !TIER2_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let now = crate::TICK_IDX.load(Ordering::Relaxed);
@@ -1036,9 +1189,15 @@ pub fn tick() {
     // Vanilla `ServerTickEvent.Pre` / `.Post` bracket the level tick. The
     // server tick is not a cancellable event, so the fleet's cancel decision is
     // recorded in the census and otherwise ignored — never silently dropped.
-    let _ = dispatch_event(StandardEventHook::ServerTickPre, ctx);
-    dispatch_server_tick(now as i64);
-    let _ = dispatch_event(StandardEventHook::ServerTickPost, ctx);
+    if mask & hook_mask_bit(StandardEventHook::ServerTickPre) != 0 {
+        let _ = dispatch_event(StandardEventHook::ServerTickPre, ctx);
+    }
+    if mask & HOOK_BIT_SERVER_TICK != 0 {
+        dispatch_server_tick(now as i64);
+    }
+    if mask & hook_mask_bit(StandardEventHook::ServerTickPost) != 0 {
+        let _ = dispatch_event(StandardEventHook::ServerTickPost, ctx);
+    }
 }
 
 /// Dispatch `megu_on_tick(tick)` to every live zero-JVM plugin.
@@ -1047,7 +1206,9 @@ pub fn tick() {
 /// reverted, and the tick continues: one misbehaving mod can never hang or
 /// corrupt the server tick.
 pub fn dispatch_server_tick(tick: i64) {
-    if !TIER2_ACTIVE.load(Ordering::Relaxed) {
+    if TIER2_HOOK_MASK.load(Ordering::Relaxed) & HOOK_BIT_SERVER_TICK == 0
+        || !TIER2_ACTIVE.load(Ordering::Relaxed)
+    {
         return;
     }
     let Some(_dispatch) = enter_dispatch() else {
@@ -1063,6 +1224,7 @@ pub fn dispatch_server_tick(tick: i64) {
                 supervisor,
                 host,
                 census,
+                ..
             } = runtime;
             host.begin_transaction();
             let report = supervisor.tick_all(tick, host);
@@ -1094,7 +1256,9 @@ pub fn dispatch_server_tick(tick: i64) {
 /// every subscriber observes the event, exactly like the vanilla bus; the
 /// caller applies the aggregate decision once.
 pub fn dispatch_event(kind: StandardEventHook, ctx: Tier2EventCtx) -> bool {
-    if !TIER2_ACTIVE.load(Ordering::Relaxed) {
+    if TIER2_HOOK_MASK.load(Ordering::Relaxed) & hook_mask_bit(kind) == 0
+        || !TIER2_ACTIVE.load(Ordering::Relaxed)
+    {
         return false;
     }
     let Some(_dispatch) = enter_dispatch() else {
@@ -1126,6 +1290,7 @@ fn dispatch_event_locked(
         supervisor,
         host,
         census,
+        ..
     } = runtime;
     let handle = host.begin_event(ctx);
     if handle == 0 {
@@ -1214,6 +1379,7 @@ fn deliver_chat(lines: Vec<(i32, String)>) {
 /// Idempotent and cheap when nothing is loaded, so every shutdown route can
 /// call it.
 pub fn shutdown() {
+    TIER2_HOOK_MASK.store(0, Ordering::Release);
     if !TIER2_ACTIVE.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -1228,6 +1394,7 @@ pub fn shutdown() {
         supervisor,
         host,
         census,
+        ..
     }) = runtime
     else {
         return;
@@ -1611,6 +1778,7 @@ mod tests {
 
     impl Drop for TestFleet {
         fn drop(&mut self) {
+            TIER2_HOOK_MASK.store(0, Ordering::Release);
             TIER2_ACTIVE.store(false, Ordering::Release);
             *tier2_slot()
                 .lock()
@@ -1623,6 +1791,7 @@ mod tests {
             supervisor: PluginSupervisor::new(PluginKvLimits::default()),
             host: LiveServerMeguHost::default(),
             census: Tier2Census::default(),
+            hook_mask: 0,
         };
         for (mod_id, bytes) in modules {
             runtime
@@ -1638,11 +1807,14 @@ mod tests {
                     &mut runtime.host,
                 )
                 .expect("test module loads");
+            runtime.hook_mask |= wasm_exports_hook_mask(bytes);
         }
         runtime.census.hooks_loaded = modules.len() as u64;
+        let hook_mask = runtime.hook_mask;
         *tier2_slot()
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+        TIER2_HOOK_MASK.store(hook_mask, Ordering::Release);
         TIER2_ACTIVE.store(true, Ordering::Release);
         TestFleet
     }
@@ -1717,6 +1889,7 @@ mod tests {
     #[test]
     fn empty_fleet_takes_the_lock_free_fast_path() {
         let _serial = serialize();
+        TIER2_HOOK_MASK.store(0, Ordering::Release);
         TIER2_ACTIVE.store(false, Ordering::Release);
         assert!(!is_active());
         let entries = tier2_slow_path_entries();

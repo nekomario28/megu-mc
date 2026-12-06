@@ -92,15 +92,19 @@ fn play_c2s_configuration_acknowledged(
 
 fn play_c2s_cookie_response(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    // cookie_response: per-connection store, 5 KiB cap enforced
-    // in the decoder.
+    // cookie_response: require a matching pending server `cookie_request`
+    // plus key/payload/per-player caps so unsolicited packets cannot OOM
+    // `client_cookies()`.
     if let Some((key, payload)) = decode_cookie_response(b) {
-        client_cookies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(me.eid)
-            .or_default()
-            .insert(key, payload);
+        if take_pending_cookie_request(me.eid, &key) {
+            let mut map = client_cookies()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(me.eid).or_default();
+            if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
+                entry.insert(key, payload);
+            }
+        }
     }
     PlayPacketControl::Handled
 }

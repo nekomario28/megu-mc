@@ -1182,6 +1182,13 @@ static DROP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
 fn drop_pending() -> &'static Mutex<HashSet<i32>> {
     DROP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
 }
+static DROPS_MERGE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static DROPS_LAST_MERGED_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+fn mark_drops_merge_dirty() {
+    DROPS_MERGE_DIRTY.store(true, Ordering::Release);
+}
 
 /// The pool size at which merging fresh drops pays; below it the per-tick
 /// `merge_drops` pass is already cheap and this path stays unobservable.
@@ -1217,6 +1224,7 @@ fn drop_spawn_in_dim(dim: DimId, spawn: DropSpawn) -> i32 {
         thrower: spawn.thrower,
     });
     note_drop_dim(eid, dim);
+    mark_drops_merge_dirty();
     drop_pending()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1291,6 +1299,7 @@ fn drop_spawn_scattered(
         .world_scatter(dim),
     );
     note_drop_dim(eid, dim);
+    mark_drops_merge_dirty();
     drop_pending()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1677,10 +1686,15 @@ fn furnace_tick() {
             // is 0, then `h(1)` shrinks the fuel and an emptied stack is
             // replaced by its crafting remainder (`lava_bucket` -> `bucket`).
             if f.burn_left <= 0 && can_smelt {
+                let kind = furnace_kind_at(pos.0, pos.1, pos.2, pos.3);
                 let t = f
                     .fuel_cache
                     .get_or_compute((f.fuel.0, content_revision()), || {
-                        fuel_ticks(f.fuel.0)
+                        let base = fuel_ticks(f.fuel.0);
+                        match kind {
+                            FurnaceKind::BlastFurnace | FurnaceKind::Smoker => base / 2,
+                            FurnaceKind::Furnace => base,
+                        }
                     });
                 f.lit_duration = t;
                 f.burn_left = t;
@@ -4799,6 +4813,7 @@ fn drop_tick() {
                 continue;
             }
             d.cnt = source.1;
+            mark_drops_merge_dirty();
             let remaining = (d.cnt > 0).then(|| drop_meta_pkt(d));
             if d.cnt == 0 {
                 ds.retain(|d| d.eid != deid);
@@ -4905,12 +4920,19 @@ fn drop_tick() {
             tickprof::add("drops/despawn", t.elapsed());
         }
         __t = __prof.then(std::time::Instant::now);
-        let merged = merge_drops(&mut dp);
+        let prev_len = DROPS_LAST_MERGED_LEN.load(Ordering::Acquire);
+        let merge_dirty = DROPS_MERGE_DIRTY.swap(false, Ordering::AcqRel) || dp.len() != prev_len;
+        let merged = if merge_dirty {
+            merge_drops(&mut dp)
+        } else {
+            Vec::new()
+        };
         __t = __prof.then(std::time::Instant::now);
-        {
+        if !merged.is_empty() {
             let gone: HashSet<i32> = merged.iter().copied().collect();
             dp.retain(|d| !gone.contains(&d.eid));
         }
+        DROPS_LAST_MERGED_LEN.store(dp.len(), Ordering::Release);
         for eid in &merged {
             death_slot_hint_forget(*eid);
             broadcast_seen_destroy(*eid);

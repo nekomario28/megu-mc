@@ -2740,6 +2740,11 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
     }
     let mut changed = 0;
     for c in targets {
+        let old_level = player_mechanism_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.eid)
+            .map_or(0, |s| s.xp_bar.0);
         let result = send_player_xp(&c, |xp| {
             if *action == "set" {
                 xp.set(
@@ -2759,14 +2764,24 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
                 }
             }
         });
-        changed += usize::from(result.is_ok());
+        if result.is_ok() {
+            changed += 1;
+            if *action == "add" {
+                let new_level = player_mechanism_sessions()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&c.eid)
+                    .map_or(old_level, |s| s.xp_bar.0);
+                maybe_play_player_levelup_sound(&c, old_level, new_level);
+            }
+        }
     }
     if changed == 0 && *action == "set" {
         "Experience points must be below the amount required for the next level".into()
     } else if changed == 0 {
         "Experience level is too large to add points".into()
     } else {
-        record_command_result(changed as i32);
+        record_command_result(changed);
         format!("{action} xp for {changed} target(s)")
     }
 }
@@ -9408,6 +9423,35 @@ fn broadcast_world_time() {
     });
 }
 
+#[cfg(all(feature = "create-offload", feature = "mod-suite"))]
+fn resolve_schematic_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Component, Path};
+
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err("invalid schematic path".into());
+    }
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err("schematic path must be relative to schematics/".into());
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("schematic path must not escape schematics/".into());
+            }
+        }
+    }
+    let base = std::fs::canonicalize(Path::new("schematics"))
+        .map_err(|error| format!("schematics directory unavailable: {error}"))?;
+    let canonical = std::fs::canonicalize(base.join(rel))
+        .map_err(|error| format!("Could not resolve schematic path: {error}"))?;
+    if !canonical.starts_with(&base) {
+        return Err("schematic path must stay inside schematics/".into());
+    }
+    Ok(canonical)
+}
+
 #[cfg(feature = "create-offload")]
 fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
     use create_adapter::aeronautics::SubWorldHelmInput;
@@ -9415,19 +9459,30 @@ fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let eid = ctx.me.as_ref().map_or(0, |client| client.eid as u32);
     match args {
         ["schematic", path, x, y, z] => {
+            let level = ctx.me.as_ref().map_or(4, |c| client_permission_level(c));
+            if level < 4 {
+                return "You do not have permission to run /aero schematic".into();
+            }
             let (Ok(x), Ok(y), Ok(z)) = (x.parse::<i32>(), y.parse::<i32>(), z.parse::<i32>()) else {
                 return "usage: /aero schematic <path> <x> <y> <z>".into();
             };
             #[cfg(feature = "mod-suite")]
             {
-                let metadata = match std::fs::metadata(path) {
+                let safe_path = match resolve_schematic_path(path) {
+                    Ok(p) => p,
+                    Err(error) => return error,
+                };
+                let metadata = match std::fs::metadata(&safe_path) {
                     Ok(metadata) => metadata,
                     Err(error) => return format!("Could not read schematic metadata: {error}"),
                 };
+                if !metadata.is_file() {
+                    return "schematic path must refer to a regular file".into();
+                }
                 if metadata.len() > create_adapter::schematic::SCHEMATIC_MAX_DECOMPRESSED_BYTES as u64 {
                     return "schematic file exceeds the 16 MiB input bound".into();
                 }
-                let bytes = match std::fs::read(path) {
+                let bytes = match std::fs::read(&safe_path) {
                     Ok(bytes) => bytes,
                     Err(error) => return format!("Could not read schematic: {error}"),
                 };
@@ -10133,6 +10188,9 @@ fn request_server_shutdown(reason: &str, exit_code: i32) {
 /// Overworld-shaped copy. The fact comes from the dimension registry
 /// (`DimId::dimension_file`), never from a local table.
 fn register_managed_world_dimension(id: &str, generator: WorldGenerator) -> Result<(), String> {
+    if !valid_directory_name(id) {
+        return Err(format!("invalid world name {id:?}"));
+    }
     let key = format!("megu:{id}");
     if DimId::parse_dimension_id(&key).is_some() {
         return Ok(());
@@ -10314,6 +10372,9 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
             format!("Managed worlds ({}): {list}", rows.len())
         }
         ["create", name] | ["create", name, _] => {
+            if !valid_directory_name(name) {
+                return format!("invalid world name {name:?}");
+            }
             let requested = args.get(2).copied().unwrap_or("overworld");
             let Some(generator) = WorldGenerator::parse(requested) else {
                 return format!(
@@ -11594,6 +11655,15 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 };
                 gamerule_atomic_store(canonical, value);
                 rules.insert(canonical, value);
+                note_world_persist_dirty();
+                if canonical == "doImmediateRespawn" || canonical == "doLimitedCrafting" {
+                    let event = if canonical == "doImmediateRespawn" { 11u8 } else { 12u8 };
+                    let mut gp = vec![event];
+                    gp.extend_from_slice(&(if value != 0 { 1.0f32 } else { 0.0f32 }).to_be_bytes());
+                    broadcast_packet(-1, 0x22, &gp);
+                } else if canonical == "reducedDebugInfo" {
+                    broadcast_reduced_debug_info(value != 0);
+                }
                 value
             } else {
                 gamerule_atomic_value(canonical)

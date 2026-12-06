@@ -3195,17 +3195,33 @@ fn wake_if_sleeping(me: &Client) -> bool {
 /// Vanilla `ServerLevel.wakeUpAllPlayers` + `advanceWeatherCycle` on the night
 /// skip: jump to the next morning, clear rain/thunder and wake every sleeper.
 fn skip_night() {
+    if !megu_core::world_cycle::VanillaSleepState::can_sleep_through_nights(
+        gr_players_sleeping_percentage(),
+    ) {
+        return;
+    }
+    let daylight_cycle = gamerule_live_value("doDaylightCycle") != 0;
+    let weather_cycle = gamerule_live_value("doWeatherCycle") != 0;
     // `ServerLevel`'s sleep skip is the next multiple of a full day, truncated
-    // the way Java's `nextDay - nextDay % 24000L` truncates.
+    // the way Java's `nextDay - nextDay % 24000L` truncates — gated by
+    // `doDaylightCycle`.
     let current = WORLD_TIME.load(Ordering::Relaxed);
-    let target = megu_core::world_cycle::VanillaSleepState::sleep_skip_target_time(
-        i64::try_from(current).unwrap_or(i64::MAX),
-    );
-    let morning = u64::try_from(target).unwrap_or(current);
-    WORLD_TIME.store(morning, Ordering::Relaxed);
-    // `RAINING`/`THUNDERING` count the remaining ticks of weather.
-    RAINING.store(0, Ordering::Relaxed);
-    THUNDERING.store(0, Ordering::Relaxed);
+    let morning = if daylight_cycle {
+        let target = megu_core::world_cycle::VanillaSleepState::sleep_skip_target_time(
+            i64::try_from(current).unwrap_or(i64::MAX),
+        );
+        let next = u64::try_from(target).unwrap_or(current);
+        WORLD_TIME.store(next, Ordering::Relaxed);
+        next
+    } else {
+        current
+    };
+    // `RAINING`/`THUNDERING` count the remaining ticks of weather — cleared
+    // only when `doWeatherCycle` is enabled.
+    if weather_cycle {
+        RAINING.store(0, Ordering::Relaxed);
+        THUNDERING.store(0, Ordering::Relaxed);
+    }
     let sleepers: Vec<Arc<Client>> = client_snapshot()
         .into_iter()
         .filter(|c| {
@@ -3224,8 +3240,12 @@ fn skip_night() {
         let bed = sleeper.sleeping.lock().unwrap_or_else(|e| e.into_inner()).take().map_or((0, 0, 0), |s| s.bed);
         broadcast_sleep_pose(&sleeper, false, bed);
         if let Ok(mut w) = sleeper.sock.lock() {
-            let _ = send_packet(&mut w, 0x64, tm.clone());
-            let _ = send_packet(&mut w, 0x22, rain.clone());
+            if daylight_cycle {
+                let _ = send_packet(&mut w, 0x64, tm.clone());
+            }
+            if weather_cycle {
+                let _ = send_packet(&mut w, 0x22, rain.clone());
+            }
         }
         let line = system_chat(&format!("{} slept through the night", sleeper.name));
         broadcast_packet(-1, 0x6c, &line);
@@ -4150,7 +4170,7 @@ fn interest_tick() {
     // spins again on the very tick the block disappears.
     lodestone_compass_tick(&cls);
     sleep_tick();
-    villager_raid_tick();
+    player_levelup_sound_tick(&cls);
     live_end_dragon_fight_tick();
     persist_live_enchantment_seeds();
     play_content_revision_sync();
@@ -8380,7 +8400,9 @@ fn config_next_frame(
         },
         0x01 => {
             if let Some((key, payload)) = decode_cookie_response(&b) {
-                link.cookies.insert(key, payload);
+                if link.cookies.contains_key(&key) || link.cookies.len() < COOKIE_MAX_PER_PLAYER {
+                    link.cookies.insert(key, payload);
+                }
             }
             ConfigPoll::Serviced
         }
@@ -8723,12 +8745,15 @@ fn play_reconfigure_exchange(
         *me.view.lock().unwrap_or_else(|e| e.into_inner()) = link.client_view;
     }
     if !link.cookies.is_empty() {
-        client_cookies()
+        let mut map = client_cookies()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(me.eid)
-            .or_default()
-            .extend(link.cookies);
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(me.eid).or_default();
+        for (key, payload) in link.cookies {
+            if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
+                entry.insert(key, payload);
+            }
+        }
     }
     if let Some(pong) = link.last_pong {
         last_client_pongs()
@@ -10021,10 +10046,117 @@ fn chat_ack_offsets() -> &'static Mutex<HashMap<i32, i64>> {
 /// connection drops.
 type ClientCookies = HashMap<i32, HashMap<String, Option<Vec<u8>>>>;
 
+const COOKIE_KEY_MAX: usize = 256;
+const COOKIE_MAX_PER_PLAYER: usize = 16;
+
 fn client_cookies() -> &'static Mutex<ClientCookies> {
     static COOKIES: OnceLock<Mutex<ClientCookies>> =
         OnceLock::new();
     COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pending `cookie_request` keys issued by the server per connection (`eid`).
+/// Unsolicited `cookie_response` (`0x11`) packets are dropped without allocating
+/// into `client_cookies()`.
+fn pending_cookie_requests() -> &'static Mutex<HashMap<i32, HashSet<String>>> {
+    static PENDING: OnceLock<Mutex<HashMap<i32, HashSet<String>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_pending_cookie_request(eid: i32, key: &str) {
+    if key.is_empty() || key.len() > COOKIE_KEY_MAX {
+        return;
+    }
+    let mut map = pending_cookie_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let set = map.entry(eid).or_default();
+    if set.len() < COOKIE_MAX_PER_PLAYER {
+        set.insert(key.to_owned());
+    }
+}
+
+fn take_pending_cookie_request(eid: i32, key: &str) -> bool {
+    let mut map = pending_cookie_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(set) = map.get_mut(&eid) else {
+        return false;
+    };
+    let removed = set.remove(key);
+    if set.is_empty() {
+        map.remove(&eid);
+    }
+    removed
+}
+
+/// Last observed XP level per player `eid` for emitting vanilla
+/// `entity.player.levelup` every 5 levels.
+fn player_last_xp_levels() -> &'static Mutex<HashMap<i32, i32>> {
+    static LEVELS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    LEVELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) {
+    player_last_xp_levels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(me.eid, new_level);
+    if new_level > old_level && new_level > 0 && (old_level / 5) < (new_level / 5) {
+        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
+        play_world_sound(
+            dim,
+            "entity.player.levelup",
+            SOUND_SOURCE_PLAYERS,
+            px,
+            py,
+            pz,
+            volume,
+            1.0,
+        );
+    }
+}
+
+fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
+    let sessions = player_mechanism_sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut leveled = Vec::new();
+    {
+        let mut last = player_last_xp_levels()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for c in cls {
+            let Some(session) = sessions.get(&c.eid) else {
+                continue;
+            };
+            let now = session.xp_bar.0;
+            let prev = last.insert(c.eid, now);
+            if let Some(old) = prev {
+                if now > old && now > 0 && (old / 5) < (now / 5) {
+                    leveled.push((Arc::clone(c), now));
+                }
+            }
+        }
+    }
+    drop(sessions);
+    for (c, new_level) in leveled {
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
+        play_world_sound(
+            dim,
+            "entity.player.levelup",
+            SOUND_SOURCE_PLAYERS,
+            px,
+            py,
+            pz,
+            volume,
+            1.0,
+        );
+    }
 }
 
 /// `ServerboundDebugSampleSubscriptionPacket` subscribers: entity id -> sample
@@ -10206,8 +10338,8 @@ fn decode_container_slot_state(body: &[u8]) -> Option<(i64, i64, bool)> {
 const COOKIE_PAYLOAD_MAX: i64 = 5120;
 fn decode_cookie_response(body: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
     let mut r = C2sReader::new(body);
-    let key = r.utf(32767)?;
-    if key.is_empty() {
+    let key = r.utf(COOKIE_KEY_MAX)?;
+    if key.is_empty() || key.len() > COOKIE_KEY_MAX {
         return None;
     }
     let payload = match r.byte()? {
@@ -10925,7 +11057,24 @@ fn c2s_spectate_teleport(me: &Arc<Client>, uuid: &[u8; 16]) {
 /// worldgen-disabled flat world passes everything, matching vanilla where the
 /// gate only withholds on-demand generation.
 fn spectator_chunk_allowed(dim: DimId, cx: i32, cz: i32) -> bool {
-    worldgen::with_gen_dim(dim, |g| g.pop_done.contains(&(cx, cz))).unwrap_or(true)
+    if world()
+        .read(&(dim, cx, cz))
+        .get(&(dim, cx, cz))
+        .is_some_and(|cells| !cells.is_empty())
+        || band_for(dim, cx, cz).is_some()
+        || {
+            let store = section_store();
+            store_is_current(store)
+                && store
+                    .map
+                    .read(&(dim, cx, cz))
+                    .get(&(dim, cx, cz))
+                    .is_some_and(|sections| sections.iter().any(Option::is_some))
+        }
+    {
+        return true;
+    }
+    worldgen::try_with_gen_dim(dim, |g| g.pop_done.contains(&(cx, cz))).unwrap_or(true)
 }
 
 /// `EndPortalBlock.getOrCreatePortal`'s `block.end_portal.spawn` global level
@@ -10970,18 +11119,28 @@ fn gamerule_watch_tick() {
         aeronautics_portal_transfer_tick();
         aeronautics_portal_straddle_tick();
     }
-    static LAST: AtomicI32 = AtomicI32::new(-1);
     let now = gamerule_live_value("reducedDebugInfo") != 0;
-    let last = LAST.swap(now as i32, Ordering::Relaxed);
+    let last = REDUCED_DEBUG_INFO_LAST.swap(now as i32, Ordering::Relaxed);
     if last < 0 || (last != 0) == now {
         return;
     }
-    let status: i8 = if now { 22 } else { 23 };
+    broadcast_reduced_debug_info_packets(now);
+}
+
+static REDUCED_DEBUG_INFO_LAST: AtomicI32 = AtomicI32::new(-1);
+
+fn broadcast_reduced_debug_info_packets(enabled: bool) {
+    let status: i8 = if enabled { 22 } else { 23 };
     for c in client_snapshot() {
         if let Ok(mut w) = c.sock.lock() {
             let _ = send_packet(&mut w, 0x1f, entity_event_pkt(c.eid, status));
         }
     }
+}
+
+fn broadcast_reduced_debug_info(enabled: bool) {
+    REDUCED_DEBUG_INFO_LAST.store(i32::from(enabled), Ordering::Relaxed);
+    broadcast_reduced_debug_info_packets(enabled);
 }
 
 /// One finished tick's `TICK_TIME` sample to every
@@ -14587,6 +14746,16 @@ fn enter_portal(
     // the destination crossfade with zero loading screen while vanilla
     // clients ignore the unknown channel and continue cleanly.
     send_seamless_dim_commit(me, target_dim, landing, entry_vel, yaw, pitch);
+    play_world_sound(
+        target_dim,
+        "block.portal.travel",
+        SOUND_SOURCE_PLAYERS,
+        landing.0,
+        landing.1,
+        landing.2,
+        0.25,
+        1.0,
+    );
     let arrival = block_at_dim(
         target_dim,
         landing.0.floor() as i32,
@@ -17117,7 +17286,7 @@ fn online_login(
     let returned_token = auth
         .decrypt_login_field(&enc_token)
         .ok_or_else(|| "verify token did not decrypt".to_string())?;
-    if returned_token != token {
+    if !connection_limits::ct_eq(&returned_token, &token) {
         return Err("verify token mismatch".into());
     }
     let secret_vec = auth
@@ -19505,6 +19674,14 @@ fn forget_per_eid_state(eid: i32) {
     // PARITY-58-C2S: per-connection packet state dies with the connection.
     chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     client_cookies().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    pending_cookie_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    player_last_xp_levels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     // Map colour/decoration drain state dies with the connection.
     map_holders()
         .lock()
@@ -20042,7 +20219,9 @@ fn try_use_block_family(
         .map(|stack| stack.0)
         .unwrap_or(0);
     let held_name = item_to_name(held_item);
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let creative = gm == 1;
+    let may_build = gm == 0 || gm == 1;
     let cx = f64::from(x) + 0.5;
     let cy = f64::from(y) + 0.5;
     let cz = f64::from(z) + 0.5;
@@ -20095,10 +20274,10 @@ fn try_use_block_family(
         play_world_sound(dim, "block.daylight_detector.toggle", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
         return true;
     }
-    // `ComparatorBlock.useWithoutItem`: creative-only `mode` cycle
-    // (compare <-> subtract) with the click pitch flipped on subtract.
+    // `ComparatorBlock.useWithoutItem`: `mayBuild` gate (Survival & Creative),
+    // cycling `mode` (compare <-> subtract) with the click pitch flipped on subtract.
     if name == "minecraft:comparator" {
-        if !creative {
+        if !may_build {
             return false;
         }
         let mode = reg.get_prop(clicked, "mode").unwrap_or_default();
@@ -20119,9 +20298,10 @@ fn try_use_block_family(
         );
         return true;
     }
-    // `RepeaterBlock.useWithoutItem`: creative-only `delay` cycle 1->4->1.
+    // `RepeaterBlock.useWithoutItem`: `mayBuild` gate (Survival & Creative),
+    // cycling `delay` 1->4->1.
     if name == "minecraft:repeater" {
-        if !creative {
+        if !may_build {
             return false;
         }
         let delay = reg.get_prop(clicked, "delay").unwrap_or_default();
@@ -20146,24 +20326,24 @@ fn try_use_block_family(
         }
         return true;
     }
-    // `FenceGateBlock.useWithoutItem`: a powered gate force-closes; a free one
-    // opens and, when clicked from behind, swings its `facing` to the player —
-    // never a plain toggle.
+    // `FenceGateBlock.useWithoutItem`: toggles `open`; when opening from
+    // behind, swings `facing` to match `player.getDirection()`.
     if name.ends_with("_fence_gate") {
+        let is_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
         let facing = reg.get_prop(clicked, "facing").unwrap_or_default();
         let mut next = clicked;
-        if powered(clicked) {
+        if is_open {
             next = reg.with_prop(next, "open", "false");
         } else {
             let player_dir = player_facing_name(me);
-            let opposite = match facing.as_str() {
+            let player_opposite = match player_dir {
                 "north" => "south",
                 "south" => "north",
                 "east" => "west",
                 "west" => "east",
                 _ => "",
             };
-            if facing == opposite {
+            if facing == player_opposite {
                 next = reg.with_prop(next, "facing", player_dir);
             }
             next = reg.with_prop(next, "open", "true");
@@ -21127,6 +21307,20 @@ fn play_c2s_world_interaction(
                             }
                         }
                         // spawn streams via interest_tick
+                        play_world_sound(
+                            projectile_dim,
+                            if hit == 1192 {
+                                "item.crossbow.shoot"
+                            } else {
+                                "entity.arrow.shoot"
+                            },
+                            SOUND_SOURCE_PLAYERS,
+                            x,
+                            y + 1.0,
+                            z,
+                            1.0,
+                            1.0,
+                        );
                         // vanilla: firing a bow/crossbow wears it
                         if damage_inv_slot(&me, held_player_menu_slot(held_slot)) {
                             play_world_sound(
@@ -25189,13 +25383,16 @@ fn broadcast_block_update_dim(audience: &[Arc<Client>], dim: DimId, pos: BlockPo
 /// `sync_chest_openers` over dimensioned halves: each half's block reads and
 /// `openedBy` writes stay inside the half's own dimension.
 fn sync_chest_openers_dim(audience: &[Arc<Client>], before: &[(DimBlockPos, u32)]) {
+    let mut sound_emitted = false;
     for &((dim, x, y, z), previous) in before {
         let pos = (x, y, z);
         let now = half_openers_dim(dim, audience, pos);
         if now != previous {
             let st = block_at_dim(dim, x, y, z);
+            let block_name = breg().map(|reg| reg.name_of(st)).unwrap_or("");
+            let transition = (previous == 0) != (now == 0);
             if let Some(reg) = breg().filter(|reg| reg.name_of(st) == "minecraft:barrel") {
-                if (previous == 0) != (now == 0) {
+                if transition {
                     let next = reg.with_prop(st, "open", if now > 0 { "true" } else { "false" });
                     if next != st {
                         set_block_dim(dim, x, y, z, next);
@@ -25205,6 +25402,29 @@ fn sync_chest_openers_dim(audience: &[Arc<Client>], before: &[(DimBlockPos, u32)
             } else {
                 // vanilla writes the count with `writeByte`: the wire field is a byte.
                 broadcast_block_event_dim(audience, dim, pos, 1, now as u8);
+            }
+            if transition && !sound_emitted {
+                let opening = now > 0;
+                let sound_name = if block_name == "minecraft:barrel" {
+                    if opening { "block.barrel.open" } else { "block.barrel.close" }
+                } else if block_name.ends_with("shulker_box") {
+                    if opening { "block.shulker_box.open" } else { "block.shulker_box.close" }
+                } else if opening {
+                    "block.chest.open"
+                } else {
+                    "block.chest.close"
+                };
+                play_world_sound(
+                    dim,
+                    sound_name,
+                    SOUND_SOURCE_BLOCKS,
+                    f64::from(x) + 0.5,
+                    f64::from(y) + 0.5,
+                    f64::from(z) + 0.5,
+                    0.5,
+                    0.95,
+                );
+                sound_emitted = true;
             }
         }
     }
@@ -37552,8 +37772,9 @@ mod block_use_parity_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
     }
 
-    /// `ComparatorBlock`/`RepeaterBlock`/`LightBlock` `useWithoutItem` are
-    /// creative-or-permission gated state cycles; survival answers PASS.
+    /// `ComparatorBlock`/`RepeaterBlock` `useWithoutItem` gate on `mayBuild`
+    /// (Survival & Creative cycle, Adventure PASSes), while `LightBlock` is
+    /// Creative-only (Survival & Adventure PASS).
     #[test]
     fn creative_gated_cycles_pass_in_survival_and_cycle_in_creative() {
         let _guard = world_guard();
@@ -37563,17 +37784,28 @@ mod block_use_parity_tests {
         let dim = DimId::Overworld;
         let pos = (32_200, 250, 32_200);
 
+        // Adventure (`gm == 2`): cannot build, so all three PASS.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 2;
         for name in ["minecraft:comparator", "minecraft:repeater", "minecraft:light"] {
             let state = reg.state_of(name, None);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
             assert!(
                 !try_use_block_family(&me, dim, pos, state, 0, 1),
-                "{name} must PASS for a survival player"
+                "{name} must PASS for an adventure player"
             );
             assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), state);
         }
 
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        // Survival (`gm == 0`): `light` PASSes; `comparator` and `repeater` cycle.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let light = reg.state_of("minecraft:light", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, light);
+        assert!(
+            !try_use_block_family(&me, dim, pos, light, 0, 1),
+            "minecraft:light must PASS for a survival player"
+        );
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), light);
+
         let comparator = reg.state_of("minecraft:comparator", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, comparator);
         assert!(try_use_block_family(&me, dim, pos, comparator, 0, 1));

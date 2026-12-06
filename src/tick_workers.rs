@@ -59,8 +59,8 @@ use crate::{
     block_at_cached_dim, block_at_dim, drowned_should_hide_in_water, enderman_stared_at,
     entity_distance_sq, entity_spec_by_id, height_at_dim, item_to_name, live_mob_block_hit,
     live_mob_states, mob_drowning_submerged_dim, mob_in_lava_dim, mob_in_water_dim, mob_passable,
-    pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client, LiveMobPlayer, Mob,
-    MobBehaviorState, CHUNK_VERSION_SEQ,
+    pet_follow_teleport_step, spider_is_hostile, AiEntityPerception, Client, EntityMobCategory,
+    LiveMobPlayer, Mob, MobBehaviorState, CHUNK_VERSION_SEQ,
 };
 
 // ---------------------------------------------------------------------------
@@ -631,11 +631,8 @@ fn compute_targeting(
         })
         .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
         .map(|(i, _)| i);
-    let target = if matches!(
-        etype,
-        8 | 23 | 29 | 31 | 35 | 45 | 50 | 76 | 80 | 91 | 116 | 118 | 119 | 124 | 100 | 16 | 27 | 33
-            | 54 | 88 | 102
-    ) {
+    let spec = entity_spec_by_id(etype);
+    let target = if spec.is_some_and(|s| s.category == EntityMobCategory::Monster) {
         target
     } else {
         None
@@ -644,12 +641,19 @@ fn compute_targeting(
     let target = if provoked {
         target
     } else {
-        match etype {
-            100 if !spider_is_hostile(day, if day && by + 1 >= sky_height { 15 } else { 0 }, false) => {
+        match spec.map(|s| s.name) {
+            Some("minecraft:spider")
+                if !spider_is_hostile(
+                    day,
+                    if day && by + 1 >= sky_height { 15 } else { 0 },
+                    false,
+                ) =>
+            {
                 None
             }
-            27 if drowned_should_hide_in_water(day, in_water) => None,
-            33 => {
+            Some("minecraft:drowned") if drowned_should_hide_in_water(day, in_water) => None,
+            Some("minecraft:zombified_piglin") => None,
+            Some("minecraft:enderman") => {
                 let enderman_eye = [pos[0], pos[1] + f64::from(eye_height), pos[2]];
                 let mut stared = false;
                 for (i, p) in players.iter().enumerate() {
@@ -1000,7 +1004,6 @@ where
     // stay indexed by input position, so resolution order — and therefore every
     // observable output — is unchanged.
     let size = stage_batch_size();
-    let in_live_tick = crate::worldgen::on_tick_thread();
     let mut requested = 0u64;
     let mut start = 0usize;
     while start < len {
@@ -1013,7 +1016,6 @@ where
             requested += pending as u64;
             let range = Arc::clone(&shared);
             let job = Work::Stage(Box::new(move || {
-                let _tick_guard = in_live_tick.then(crate::worldgen::enter_tick_stage);
                 if catch_unwind(AssertUnwindSafe(|| range.resolve_range(start, end))).is_err() {
                     range.fail_range(start, end);
                 }
@@ -1224,6 +1226,10 @@ impl Drop for Pool {
 
 impl PoolShared {
     fn worker_loop(self: &Arc<Self>) {
+        // Keep the thread-local tick-stage guard active for the worker's entire
+        // lifetime so `worldgen::on_tick_thread()` is always true on tick workers
+        // and probes never trigger synchronous worldgen.
+        let _tick_guard = crate::worldgen::enter_tick_stage();
         self.live.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(&self.live);
         loop {

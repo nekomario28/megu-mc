@@ -4613,14 +4613,36 @@ fn eval_crop_random_tick_with_diagonal(
     }
     let grows = match input.kind {
         CropKind::NetherWart => input.random_value.is_multiple_of(10),
-        CropKind::Cocoa | CropKind::SweetBerryBush => input.random_value.is_multiple_of(5),
+        CropKind::Cocoa => input.random_value.is_multiple_of(5),
+        // `SweetBerryBushBlock.randomTick`: requires raw brightness >= 9 at the
+        // cell above before the 1-in-5 growth roll.
+        CropKind::SweetBerryBush => {
+            if input.light < 9 {
+                return None;
+            }
+            input.random_value.is_multiple_of(5)
+        }
+        // `BeetrootBlock.randomTick`: 1-in-3 pre-gate (`random.nextInt(3) != 0`
+        // skips) before running `CropBlock.randomTick`'s light and speed roll.
+        CropKind::Beetroots => {
+            if input.light < 9 || !input.random_value.is_multiple_of(3) {
+                return None;
+            }
+            let speed = crop_growth_speed_with_diagonal(
+                input.farmland_3x3,
+                input.same_crop_north_south,
+                input.same_crop_east_west,
+                diagonal_same_crop,
+            );
+            let bound = (25.0_f32 / speed) as u32 + 1;
+            (input.random_value / 3).is_multiple_of(bound)
+        }
         // `CropBlock.randomTick` gates on light and the growth-speed roll only;
         // the farmland underneath is read through the speed sum, never as a
         // hard requirement.
         CropKind::Wheat
         | CropKind::Carrots
         | CropKind::Potatoes
-        | CropKind::Beetroots
         | CropKind::MelonStem
         | CropKind::PumpkinStem
         | CropKind::Modded => {
@@ -11662,8 +11684,22 @@ mod world_mechanisms_tests {
         );
         assert_eq!(eval_crop_random_tick(base(Cocoa, 1, 0, false, 4)), None);
         assert_eq!(eval_crop_random_tick(base(Cocoa, 1, 0, false, 5)), Some(2));
+        // SweetBerryBush requires light >= 9 before its 1-in-5 roll.
         assert_eq!(
-            eval_crop_random_tick(base(SweetBerryBush, 0, 0, false, 20)),
+            eval_crop_random_tick(base(SweetBerryBush, 0, 8, false, 20)),
+            None
+        );
+        assert_eq!(
+            eval_crop_random_tick(base(SweetBerryBush, 0, 9, false, 20)),
+            Some(1)
+        );
+        // Beetroots enforce the vanilla 1-in-3 random-tick pre-gate.
+        assert_eq!(
+            eval_crop_random_tick(base(Beetroots, 0, 15, true, 1)),
+            None
+        );
+        assert_eq!(
+            eval_crop_random_tick(base(Beetroots, 0, 15, true, 0)),
             Some(1)
         );
     }

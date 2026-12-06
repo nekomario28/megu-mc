@@ -7066,7 +7066,7 @@ const COMMAND_BLOCK_ROOT_DENY: &[&str] = &[
     "stop", "restart", "op", "deop", "ban", "ban-ip", "banlist", "pardon", "pardon-ip",
     "kick", "whitelist", "setidletimeout", "tick", "save", "save-all",
     "save-on", "save-off", "reload", "debug", "jfr", "perf", "publish",
-    "transfer", "profile", "megu",
+    "transfer", "profile", "megu", "aero",
 ];
 
 /// Whether `root` may run from a command block source: the level-2 gate plus

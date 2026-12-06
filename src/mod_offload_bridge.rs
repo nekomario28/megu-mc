@@ -2092,9 +2092,11 @@ fn mod_offload_config_payloads() -> Vec<(u8, Vec<u8>)> {
 }
 
 /// Whether the bridge holds state Save v2 must persist — the `MOF1` trailer is
-/// emitted only then, keeping untouched vanilla saves byte-identical.
+/// emitted only then, keeping untouched vanilla saves byte-identical. Uses
+/// `mod_offload_bridge_raw()` so world saves never re-arm `MOD_OFFLOAD_ACTIVE`
+/// when no offload state exists.
 fn mod_offload_has_state() -> bool {
-    mod_offload_bridge()
+    mod_offload_bridge_raw()
         .lock()
         .map(|b| b.has_persistent_state())
         .unwrap_or(false)
@@ -2102,7 +2104,7 @@ fn mod_offload_has_state() -> bool {
 
 /// Save v2 bytes for the whole offload state (placed blocks + contraptions).
 fn mod_offload_save_bytes() -> Vec<u8> {
-    mod_offload_bridge()
+    mod_offload_bridge_raw()
         .lock()
         .map(|b| b.save_bytes())
         .unwrap_or_default()

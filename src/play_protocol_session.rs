@@ -684,7 +684,9 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
         }
         if let Some((1, ping)) = read_preplay_frame(&mut s, login_deadline, None, &mut preplay_rate)
         {
-            let _ = send_packet(&mut s, 1, ping);
+            if ping.len() == 8 {
+                let _ = send_packet(&mut s, 1, ping);
+            }
         }
         return None;
     }
@@ -1191,7 +1193,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // pairs to persist — the answers land on the 0x11 cookie_response branch.
     if let Ok(keys) = std::env::var("MEGU_COOKIE_REQUEST") {
         for key in keys.split(';').map(str::trim).filter(|k| !k.is_empty()) {
-            let _ = send_play_cookie_request(&mut s, key);
+            if send_play_cookie_request(&mut s, key).is_ok() {
+                note_pending_cookie_request(player_eid, key);
+            }
         }
     }
     if let Ok(pairs) = std::env::var("MEGU_STORE_COOKIE") {
@@ -1535,10 +1539,15 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // requested cookie response keyed by name and a pong probe keyed by eid,
     // matching how the play-phase `0x11`/`0x27` handlers store them.
     if !link.cookies.is_empty() {
-        client_cookies()
+        let mut map = client_cookies()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(me.eid, std::mem::take(&mut link.cookies));
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(me.eid).or_default();
+        for (key, payload) in std::mem::take(&mut link.cookies) {
+            if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
+                entry.insert(key, payload);
+            }
+        }
     }
     if let Some(pong) = link.last_pong {
         last_client_pongs()

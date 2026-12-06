@@ -456,10 +456,10 @@ fn mob_apply_fall_landing(
     let support_y = (y - 0.2).floor() as i32;
     let support = block_at_dim(dim, bx, support_y, bz);
     if resets_fall
+        || GR_FALL_DAMAGE.load(Ordering::Relaxed) == 0
         || mob_block_resets_fall_distance(feet)
         || mob_block_resets_fall_distance(support)
         || mob_fall_damage_immune(m.etype)
-        || GR_FALL_DAMAGE.load(Ordering::Relaxed) == 0
     {
         mob_reset_fall_distance(m.eid);
         return;
@@ -2169,44 +2169,55 @@ fn tick_environment_players(
             let player_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
             let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
             let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+            let submerged =
+                player_drowning_submerged(player_dim, px, py, pz, sneaking, fall_fly);
+            let (bx, by, bz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
+            let feet_st = block_at_loaded_dim(player_dim, bx, by, bz).unwrap_or(0);
+            let head_st =
+                block_at_loaded_dim(player_dim, bx, (py + 1.62).floor() as i32, bz).unwrap_or(0);
+            let (fire_immune, can_breathe_underwater) = {
+                let effs = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                let fi = effs.iter().any(|e| e.id == 11);
+                let wb = effs.iter().any(|e| e.id == 12 || e.id == 28);
+                (fi, wb)
+            };
             {
                 // drowning: 1.21.1 Entity.updateFluidOnEyes + LivingEntity.baseTick (!bubble_column)
-                let submerged =
-                    player_drowning_submerged(player_dim, px, py, pz, sneaking, fall_fly);
+                let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
                 let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
                 if !submerged {
-                    *air = server_ticks(AIR_SUPPLY_GT) as i32;
-                } else if *air > 0 {
-                    // respiration: air drains (lvl+1)x slower
-                    let resp: i64 = {
-                        let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        enchant_level(&iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(), 30)
-                    };
-                    if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
-                        *air -= 1;
+                    *air = (*air + 4).min(max_air);
+                } else if !can_breathe_underwater {
+                    if *air > 0 {
+                        // respiration: air drains (lvl+1)x slower
+                        let resp: i64 = {
+                            let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            enchant_level(
+                                &iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(),
+                                30,
+                            )
+                        };
+                        if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
+                            *air -= 1;
+                        }
+                    } else if t.is_multiple_of(server_ticks(20))
+                        && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
+                    {
+                        drop(h);
+                        if live_env_damage(c, 2.0, "drown").is_some() {
+                            lethal_damage_type = Some("drown");
+                            dirty = true;
+                        }
+                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
-                } else if t.is_multiple_of(server_ticks(20))
-                    && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
-                {
-                    drop(h);
-                    if live_env_damage(c, 2.0, "drown").is_some() {
-                        lethal_damage_type = Some("drown");
-                        dirty = true;
-                    }
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
             {
                 // lava: 1.21.1 Entity.isInLava (fluidHeight[LAVA] > 0.0 with deflate(0.001))
-                let fire_immune = c
-                    .effs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|e| e.id == 11);
+                let raw_in_lava = player_in_lava(player_dim, px, py, pz, sneaking, fall_fly);
                 let in_lava = !fire_immune
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
-                    && player_in_lava(player_dim, px, py, pz, sneaking, fall_fly);
+                    && raw_in_lava;
                 if in_lava && t.is_multiple_of(server_ticks(10)) {
                     drop(h);
                     if live_env_damage(c, 4.0, "lava").is_some() {
@@ -2215,53 +2226,108 @@ fn tick_environment_players(
                     }
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                // standing in fire: 1hp/s (vanilla), fire_resist immune,
-                // fire_protection epf applies, armor does not
-                let fst = name_to_state("fire").unwrap_or(u32::MAX);
+                // standing in fire / soul_fire: 1hp/s (fire) or 2hp/s (soul_fire),
+                // fire_resist immune, matches all fire blockstate variants
+                let in_soul_fire = block_name_is(feet_st, "minecraft:soul_fire");
+                let raw_in_fire = in_soul_fire || block_name_is(feet_st, "minecraft:fire");
                 let in_fire = !fire_immune
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
-                    && (block_at_loaded_dim(
-                        player_dim,
-                        px.floor() as i32,
-                        py.floor() as i32,
-                        pz.floor() as i32,
-                    )
-                    .unwrap_or(0)
-                        == fst);
+                    && raw_in_fire;
                 if in_fire && t.is_multiple_of(server_ticks(20)) {
+                    let fire_dmg = if in_soul_fire { 2.0 } else { 1.0 };
                     drop(h);
-                    if live_env_damage(c, 1.0, "in_fire").is_some() {
+                    if live_env_damage(c, fire_dmg, "in_fire").is_some() {
                         lethal_damage_type = Some("in_fire");
                         dirty = true;
                     }
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                // powder snow: vanilla LivingEntity freezes for 7s, then takes
-                // 1hp per 2s. The ramp lives in a per-eid timer since players
-                // carry no frozen field yet.
+                // player remainingFireTicks: ignited by lava (15s) or fire/soul_fire (8s),
+                // extinguished in water, ticks down and deals 1hp/s on_fire damage.
                 {
-                    let in_powder = name_to_state("powder_snow").is_some_and(|st| {
-                        block_at_loaded_dim(
-                            player_dim,
-                            px.floor() as i32,
-                            py.floor() as i32,
-                            pz.floor() as i32,
-                        )
-                        .unwrap_or(0)
-                            == st
-                    });
+                    let in_water_cell = submerged
+                        || block_name_is(feet_st, "minecraft:water")
+                        || block_name_is(feet_st, "minecraft:bubble_column");
+                    let fire_dmg_tick = {
+                        let mut timers =
+                            player_fire_ticks().lock().unwrap_or_else(|e| e.into_inner());
+                        if in_water_cell {
+                            timers.remove(&c.eid);
+                            false
+                        } else {
+                            if raw_in_lava && !fire_immune {
+                                let burn = server_ticks(300) as i32;
+                                let cur = timers.entry(c.eid).or_insert(0);
+                                *cur = (*cur).max(burn);
+                            } else if raw_in_fire && !fire_immune {
+                                let burn = server_ticks(160) as i32;
+                                let cur = timers.entry(c.eid).or_insert(0);
+                                *cur = (*cur).max(burn);
+                            }
+                            if let Some(&cur) = timers.get(&c.eid) {
+                                let (remaining, fire_damage) =
+                                    fire_tick_update(cur, t, fire_immune);
+                                if remaining > 0 {
+                                    timers.insert(c.eid, remaining);
+                                } else {
+                                    timers.remove(&c.eid);
+                                }
+                                fire_damage
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if fire_dmg_tick && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+                        drop(h);
+                        if live_env_damage(c, 1.0, "on_fire").is_some() {
+                            lethal_damage_type = Some("on_fire");
+                            dirty = true;
+                        }
+                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                // powder snow: vanilla LivingEntity freezes for 7s, thaws at -2/tick
+                // when outside, and any piece of leather armor grants freeze immunity.
+                {
+                    let in_powder = block_name_is(feet_st, "minecraft:powder_snow")
+                        || block_name_is(head_st, "minecraft:powder_snow");
+                    let has_leather_armor = {
+                        let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        (5i16..=8).any(|slot| {
+                            iv.get(&slot)
+                                .and_then(|v| item_to_name(v.0))
+                                .is_some_and(|n| {
+                                    matches!(
+                                        n.trim_start_matches("minecraft:"),
+                                        "leather_helmet"
+                                            | "leather_chestplate"
+                                            | "leather_leggings"
+                                            | "leather_boots"
+                                    )
+                                })
+                        })
+                    };
+                    let max_frozen = server_ticks(140);
                     let frozen = {
                         let mut timers =
                             w1_frozen_ticks().lock().unwrap_or_else(|e| e.into_inner());
-                        if in_powder {
-                            *timers.entry(c.eid).or_insert(0) += 1;
-                            *timers.get(&c.eid).unwrap_or(&0)
+                        if in_powder && !has_leather_armor {
+                            let entry = timers.entry(c.eid).or_insert(0);
+                            *entry = (*entry + 1).min(max_frozen);
+                            *entry
+                        } else if let Some(entry) = timers.get_mut(&c.eid) {
+                            *entry = entry.saturating_sub(2);
+                            let v = *entry;
+                            if v == 0 {
+                                timers.remove(&c.eid);
+                            }
+                            v
                         } else {
-                            timers.remove(&c.eid);
                             0
                         }
                     };
-                    if frozen >= server_ticks(140)
+                    if frozen >= max_frozen
                         && t.is_multiple_of(server_ticks(40))
                         && gr_freeze_damage()
                     {
@@ -2283,33 +2349,25 @@ fn tick_environment_players(
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
                 // suffocation: solid block at head height, 1hp/0.5s (vanilla)
-                if t.is_multiple_of(server_ticks(10)) {
-                    let hb = block_at_loaded_dim(
-                        player_dim,
-                        px.floor() as i32,
-                        (py + 1.62).floor() as i32,
-                        pz.floor() as i32,
-                    )
-                    .unwrap_or(0);
-                    if hb != u32::MAX && !mob_passable(hb) {
-                        drop(h);
-                        if live_env_damage(c, 1.0, "in_wall").is_some() {
-                            lethal_damage_type = Some("in_wall");
-                            dirty = true;
-                        }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                if t.is_multiple_of(server_ticks(10))
+                    && head_st != u32::MAX
+                    && !mob_passable(head_st)
+                {
+                    drop(h);
+                    if live_env_damage(c, 1.0, "in_wall").is_some() {
+                        lethal_damage_type = Some("in_wall");
+                        dirty = true;
                     }
+                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
                 // contact damage: cactus adjacent (1hp/0.5s), magma underfoot
-                // (1hp/0.5s, sneaking safe, fire kind), berry bush inside
-                let (bx, bz) = (px.floor() as i32, pz.floor() as i32);
+                // (1hp/0.5s, sneaking & frost walker safe, fire kind), berry bush inside
                 if t.is_multiple_of(server_ticks(10)) {
-                    let cst = name_to_state("cactus").unwrap_or(u32::MAX);
                     let near_cactus = t.is_multiple_of(server_ticks(20))
                         && [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]].iter().any(|&[dx, dz]| {
-                            block_at_loaded_dim(player_dim, bx + dx, py.floor() as i32, bz + dz)
-                                .unwrap_or(0)
-                                == cst
+                            let st =
+                                block_at_loaded_dim(player_dim, bx + dx, by, bz + dz).unwrap_or(0);
+                            block_name_is(st, "minecraft:cactus")
                         });
                     if near_cactus {
                         drop(h);
@@ -2319,13 +2377,19 @@ fn tick_environment_players(
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
-                    let mst = name_to_state("magma_block").unwrap_or(u32::MAX);
+                    let has_frost_walker = {
+                        let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        iv.get(&8i16)
+                            .is_some_and(|v| enchant_level(&v.2, 14) > 0)
+                    };
+                    let underfoot_st =
+                        block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz)
+                            .unwrap_or(0);
                     let on_magma = !fire_immune
                         && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
-                        && !*c.sneaking.lock().unwrap_or_else(|e| e.into_inner())
-                        && block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz)
-                            .unwrap_or(0)
-                            == mst;
+                        && !sneaking
+                        && !has_frost_walker
+                        && block_name_is(underfoot_st, "minecraft:magma_block");
                     if on_magma {
                         drop(h);
                         if live_env_damage(c, 1.0, "hot_floor").is_some() {
@@ -2334,10 +2398,8 @@ fn tick_environment_players(
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
-                    let bst = name_to_state("sweet_berry_bush").unwrap_or(u32::MAX);
                     if t.is_multiple_of(server_ticks(20))
-                        && block_at_loaded_dim(player_dim, bx, py.floor() as i32, bz).unwrap_or(0)
-                            == bst
+                        && block_name_is(feet_st, "minecraft:sweet_berry_bush")
                     {
                         drop(h);
                         if live_env_damage(c, 0.5, "sweet_berry_bush").is_some() {
@@ -2352,6 +2414,14 @@ fn tick_environment_players(
                 let health = *h;
                 drop(h);
                 if health <= 0.0 {
+                    player_fire_ticks()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&c.eid);
+                    w1_frozen_ticks()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&c.eid);
                     drop_player_items_on_death(c);
                     player_death_broadcast(c.name.as_str(), lethal_damage_type.unwrap_or("starve"));
                 }
@@ -4255,20 +4325,18 @@ fn actor_tick() {
                         } else {
                             Vec::new()
                         } {
-                            let d = Drop {
-                                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                                x: tx as f64 + 0.5,
-                                y: ty as f64 + 0.4,
-                                z: tz as f64 + 0.5,
-                                item: it,
-                                cnt: 1,
-                                comps: Vec::new(),
-                                age: 0,
-                                target: None,
-                                thrower: None,
-                            }
-                            .world_scatter(DimId::Overworld);
-                            drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                            drop_spawn_scattered(
+                                DimId::Overworld,
+                                tx as f64 + 0.5,
+                                ty as f64 + 0.4,
+                                tz as f64 + 0.5,
+                                it,
+                                1,
+                                Vec::new(),
+                                0,
+                                None,
+                                None,
+                            );
                             // spawn streams via interest_tick
                         }
                         set_block(tx, ty, tz, 0);
@@ -4367,20 +4435,18 @@ fn wash_away(x: i32, y: i32, z: i32) {
                 .collect()
         });
     for (item, cnt, comps) in stacks {
-        let d = Drop {
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            x: x as f64 + 0.5,
-            y: y as f64 + 0.4,
-            z: z as f64 + 0.5,
+        drop_spawn_scattered(
+            DimId::Overworld,
+            x as f64 + 0.5,
+            y as f64 + 0.4,
+            z as f64 + 0.5,
             item,
             cnt,
             comps,
-            age: 0,
-            target: None,
-            thrower: None,
-        }
-        .world_scatter(DimId::Overworld);
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+            0,
+            None,
+            None,
+        );
     }
 }
 /// The default state of a block the registry knows, or `None` when it does not.
@@ -4965,20 +5031,17 @@ fn detach_tether(target_eid: i32, drop_pos: Option<(f64, f64, f64)>) -> Option<E
         (0x59, set_entity_link_pkt(target_eid, -1))
     });
     if let (Some(item), Some((x, y, z))) = (tether.drop_item_on_break, drop_pos) {
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-            Drop {
-                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                x,
-                y,
-                z,
-                item: i64::from(item),
-                cnt: 1,
-                comps: Vec::new(),
-                age: 0,
-                target: None,
-                thrower: None,
-            }
-            .world_scatter(DimId::Overworld),
+        drop_spawn_scattered(
+            entity_dim_of(target_eid),
+            x,
+            y,
+            z,
+            i64::from(item),
+            1,
+            Vec::new(),
+            0,
+            None,
+            None,
         );
     }
     Some(tether)
@@ -5793,7 +5856,11 @@ fn live_mob_move(
         }
         if !jumped {
             if dx != 0.0 || dz != 0.0 {
-                mob_collide_move(mob, &mut pos, dx, dz);
+                if dim == DimId::Overworld {
+                    mob_collide_move(mob, &mut pos, dx, dz);
+                } else {
+                    mob_collide_move_dim(dim, mob, &mut pos, dx, dz);
+                }
             } else if dim == DimId::Overworld {
                 if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
                     drop(pos);
@@ -5831,11 +5898,21 @@ fn live_mob_move(
 }
 
 fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
-    let mut last_hit = mob.last_hit.lock().unwrap_or_else(|e| e.into_inner());
-    if last_hit.elapsed() < Duration::from_secs(3) {
-        return;
+    // Pillagers own their crossbow charge/cooldown cadence in `PillagerAi::tick`;
+    // skeletons use vanilla's `RangedBowAttackGoal` cadence: 20 GT charge + 20 GT
+    // cooldown on Hard (2s), or 20 GT charge + 40 GT cooldown on Easy/Normal (3s).
+    if !etype_is(mob.etype, "pillager") {
+        let cadence = if DIFFICULTY.load(Ordering::Relaxed) >= 3 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(3)
+        };
+        let mut last_hit = mob.last_hit.lock().unwrap_or_else(|e| e.into_inner());
+        if last_hit.elapsed() < cadence {
+            return;
+        }
+        *last_hit = Instant::now();
     }
-    *last_hit = Instant::now();
     let [x, y, z] = [pos[0], pos[1] + 1.6, pos[2]];
     // `AbstractSkeleton.performRangedAttack` (`cjl.a(btn,F)`): the aim adds
     // `horizontalDist * 0.2` to the Y delta, then `shoot(…, 1.6F,
@@ -5877,7 +5954,7 @@ fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
             stuck: false,
             crit: false,
             shake: 0,
-            pickup: 1,
+            pickup: 0,
         });
 }
 
@@ -6834,6 +6911,15 @@ fn w1_evoker_fangs() -> &'static Mutex<Vec<(i32, i32)>> {
 fn w1_wool_colors() -> &'static Mutex<HashMap<i32, u8>> {
     static WOOL: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
     WOOL.get_or_init(Mutex::default)
+}
+
+fn player_fire_ticks() -> &'static Mutex<HashMap<i32, i32>> {
+    static FIRE: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    FIRE.get_or_init(Mutex::default)
+}
+
+fn block_name_is(state: u32, name: &str) -> bool {
+    breg().is_some_and(|reg| reg.name_of(state) == name)
 }
 
 /// Count down live evoker-fang lifetimes each `mob_tick`; a spent fang sends
@@ -8806,7 +8892,7 @@ fn commit_live_mob_dimension(
         // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
         // wither) is exempt.
         if tick.is_multiple_of(server_ticks(40))
-            && gr_freeze_damage()
+            && GR_FREEZE_DAMAGE.load(Ordering::Relaxed) != 0
             && !etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"])
             && reg.name_of(feet_state) == "minecraft:powder_snow"
         {
@@ -8917,7 +9003,7 @@ fn commit_live_mob_dimension(
                     in_rain: raining
                         && by + 1
                             >= mob_env.sky_height_or(plans.epoch_fresh(), || height_at_dim(dim, bx, bz)),
-                    on_fire: reg.name_of(feet_state) == "minecraft:fire",
+                    on_fire: matches!(reg.name_of(feet_state), "minecraft:fire" | "minecraft:soul_fire"),
                     nearest_target: target.zip(perception).map(|(target, seen)| {
                         MobTargetSnapshot {
                             eid: seen.entity_id,
@@ -8953,8 +9039,10 @@ fn commit_live_mob_dimension(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&m.eid)
-            && mob_env.below_or(plans.epoch_fresh(), || block_at_dim(dim, bx, by - 1, bz))
-                == name_to_state("grass_block").unwrap_or(u32::MAX)
+            && block_name_is(
+                mob_env.below_or(plans.epoch_fresh(), || block_at_dim(dim, bx, by - 1, bz)),
+                "minecraft:grass_block",
+            )
             && ((m.eid as u64).wrapping_mul(1103515245) ^ tick)
                 .is_multiple_of(MOB_SPAWN_CHANCE_DENOMINATOR)
         {
@@ -9061,7 +9149,7 @@ fn commit_live_mob_dimension(
             height: f64::from(spec.height),
             in_water,
             in_lava,
-            on_fire: reg.name_of(feet_state) == "minecraft:fire",
+            on_fire: matches!(reg.name_of(feet_state), "minecraft:fire" | "minecraft:soul_fire"),
             on_ground,
             recently_hurt: m
                 .hurt_at
@@ -9171,7 +9259,19 @@ fn commit_live_mob_dimension(
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
-                live_mob_melee(m, player.client, pos, 3.0, 0.35);
+                let attr_key = format!("e:{}", m.eid);
+                let has_attack_damage = attrs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&attr_key)
+                    .and_then(|map| map.get("generic.attack_damage"))
+                    .is_some();
+                let dmg = if has_attack_damage {
+                    attr_effective_of(&attr_key, "generic.attack_damage") as f32
+                } else {
+                    3.0
+                };
+                live_mob_melee(m, player.client, pos, dmg, 0.35);
             }
         }
     }
@@ -13581,18 +13681,32 @@ fn read_states_batched(positions: &[(i32, i32, i32)]) -> Vec<u32> {
 struct ScheduledBlockReadPrelude {
     epoch: u64,
     states: HashMap<(i32, i32, i32), u32>,
+    none_due: bool,
 }
 
 fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     let epoch = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     let generated = worldgen::peek_generated_leaf_ticks();
-    let eligible = scheduled_tick_chunks();
     let mut preview = block_ticks().lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !generated.is_empty() {
         preview.unpack_generated(generated, now);
     }
-    let due = preview.collect(now, 65_536, |chunk| eligible.contains(&chunk));
+    // Resolve eligible chunks lazily: when the queue is empty `collect`
+    // short-circuits in O(1) without ever invoking the predicate.
+    let eligible: std::cell::OnceCell<HashSet<(i32, i32)>> = std::cell::OnceCell::new();
+    let due = preview.collect(now, 65_536, |chunk| {
+        eligible
+            .get_or_init(scheduled_tick_chunks)
+            .contains(&chunk)
+    });
+    if due.is_empty() {
+        return ScheduledBlockReadPrelude {
+            epoch,
+            states: HashMap::new(),
+            none_due: true,
+        };
+    }
     const STRIDE: usize = 7;
     let mut positions: Vec<(i32, i32, i32)> = Vec::with_capacity(due.len() * STRIDE);
     for tick in &due {
@@ -13604,11 +13718,18 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     }
     let read = read_states_batched(&positions);
     let states = positions.into_iter().zip(read).collect();
-    ScheduledBlockReadPrelude { epoch, states }
+    ScheduledBlockReadPrelude {
+        epoch,
+        states,
+        none_due: false,
+    }
 }
 
 fn scheduled_block_tick() {
     let prelude = scheduled_block_tick_prelude();
+    if prelude.none_due {
+        return;
+    }
     with_save_guard(|| scheduled_block_tick_inner(prelude));
 }
 fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
@@ -13645,6 +13766,9 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
         .collect(now, 65_536, |chunk| eligible.contains(&chunk));
     if let Some(t) = __t {
         tickprof::add("sched/collect", t.elapsed());
+    }
+    if due.is_empty() {
+        return;
     }
     __t = __prof.then(std::time::Instant::now);
     let Some(reg) = crate::block_registry::breg() else {
@@ -14187,15 +14311,15 @@ fn schedule_waterlogged_source(dim: DimId, p: BlockPos) {
 /// Schedule already-read waterlogged sources. Do not re-read the six neighbor
 /// cells: the shape-update visitor already does that for every block write.
 /// Fluid-owned writes defer until the owner lock is released.
-fn schedule_waterlogged_positions(positions: Vec<BlockPos>) {
+fn schedule_waterlogged_positions(dim: DimId, positions: Vec<BlockPos>) {
     if NATIVE_FLUID_WRITE.with(|v| v.get()) {
         WATERLOGGED_DEFER.with(|v| {
             v.borrow_mut()
-                .extend(positions.into_iter().map(|p| (DimId::Overworld, p)))
+                .extend(positions.into_iter().map(|p| (dim, p)))
         });
     } else {
         for p in positions {
-            schedule_waterlogged_source(DimId::Overworld, p);
+            schedule_waterlogged_source(dim, p);
         }
     }
 }
@@ -14642,7 +14766,7 @@ fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, 
             &DamageSource::new("fly_into_wall"),
             None,
         ) {
-            broadcast_entity_sound(client.eid, "minecraft:entity.player.hurt", 5);
+            broadcast_entity_sound(client.eid, "minecraft:entity.player.hurt", 7);
             if *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
                 drop_player_items_on_death(client);
                 player_death_broadcast(&client.name, "fly_into_wall");
@@ -15482,20 +15606,17 @@ fn leaf_random_tick(
                     .collect()
             });
         for (item, cnt, comps) in stacks {
-            drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-                Drop {
-                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                    x: x as f64 + 0.5,
-                    y: y as f64 + 0.4,
-                    z: z as f64 + 0.5,
-                    item,
-                    cnt,
-                    comps,
-                    age: 0,
-                    target: None,
-                    thrower: None,
-                }
-                .world_scatter(dim),
+            drop_spawn_scattered(
+                dim,
+                x as f64 + 0.5,
+                y as f64 + 0.4,
+                z as f64 + 0.5,
+                item,
+                cnt,
+                comps,
+                0,
+                None,
+                None,
             );
         }
     }
@@ -15590,20 +15711,17 @@ fn snow_random_tick(
                     .collect()
             });
         for (item, cnt, comps) in stacks {
-            drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-                Drop {
-                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                    x: x as f64 + 0.5,
-                    y: y as f64 + 0.4,
-                    z: z as f64 + 0.5,
-                    item,
-                    cnt,
-                    comps,
-                    age: 0,
-                    target: None,
-                    thrower: None,
-                }
-                .world_scatter(dim),
+            drop_spawn_scattered(
+                dim,
+                x as f64 + 0.5,
+                y as f64 + 0.4,
+                z as f64 + 0.5,
+                item,
+                cnt,
+                comps,
+                0,
+                None,
+                None,
             );
         }
     }
@@ -17473,19 +17591,20 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
                 .collect()
         });
     for (item, cnt, comps) in stacks {
-        let d = Drop {
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            x: x as f64 + 0.5,
-            y: y as f64 + 0.4,
-            z: z as f64 + 0.5,
-            item,
-            cnt,
-            comps,
-            age: 0,
-            target: None,
-            thrower: None,
-        };
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+        drop_spawn_in_dim(
+            dim,
+            DropSpawn {
+                x: x as f64 + 0.5,
+                y: y as f64 + 0.4,
+                z: z as f64 + 0.5,
+                item,
+                cnt,
+                comps,
+                age: 0,
+                target: None,
+                thrower: None,
+            },
+        );
     }
 }
 
@@ -20455,20 +20574,52 @@ static FALLING: OnceLock<Mutex<Vec<Fall>>> = OnceLock::new();
 fn falling() -> &'static Mutex<Vec<Fall>> {
     FALLING.get_or_init(|| Mutex::new(Vec::new()))
 }
+fn fall_start_y() -> &'static Mutex<HashMap<i32, f64>> {
+    static START_Y: OnceLock<Mutex<HashMap<i32, f64>>> = OnceLock::new();
+    START_Y.get_or_init(Mutex::default)
+}
 
-/// Whether a block can be fallen into. Vanilla replaces air and fluids; the registry's opacity is
-/// the closest thing to hand, and a full block never is.
+/// Whether a falling block can replace this block on landing (vanilla
+/// `FallingBlock.isFree` / `canBeReplaced`: air, liquids, and replaceable plants).
 fn fallable_state(st: u32) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return false;
     };
-    // Vanilla's collision uses the block's shape, so air, fluids and blocks a player can replace
-    // (grass, flowers, torches, rails) have no collision shape: a falling block passes through
-    // them and replaces them on landing. `is_replaceable` is the registry's closest predicate.
     reg.is_air(st) || reg.is_liquid(st) || reg.is_replaceable(st)
 }
-fn fallable(x: i32, y: i32, z: i32) -> bool {
-    fallable_state(block_at(x, y, z))
+
+/// Whether a falling block passes through this cell during flight (vanilla
+/// collision shape check: air, liquids, and non-solid blocks like torches/rails).
+/// Non-solid blocks that are not `fallable_state` (such as torches) allow the
+/// falling entity to enter the cell and then crush it into an item drop on landing.
+fn fall_passable_state(st: u32) -> bool {
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    reg.is_air(st) || reg.is_liquid(st) || reg.collision_boxes(st).next().is_none()
+}
+fn fall_passable_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    fall_passable_state(block_at_dim(dim, x, y, z))
+}
+
+/// Vanilla `AnvilBlock.damage`: returns `None` for non-anvils, `Some(Some(next))`
+/// for `anvil -> chipped_anvil -> damaged_anvil` (preserving `facing`), and
+/// `Some(None)` when a `damaged_anvil` shatters.
+fn anvil_damage_state(reg: &crate::block_registry::BReg, state: u32) -> Option<Option<u32>> {
+    let next_name = match reg.name_of(state) {
+        "minecraft:anvil" => Some("minecraft:chipped_anvil"),
+        "minecraft:chipped_anvil" => Some("minecraft:damaged_anvil"),
+        "minecraft:damaged_anvil" => None,
+        _ => return None,
+    };
+    let Some(next_name) = next_name else {
+        return Some(None);
+    };
+    let mut next = reg.state_of(next_name, None);
+    if let Some(facing) = reg.get_prop(state, "facing") {
+        next = reg.with_prop(next, "facing", &facing);
+    }
+    Some(Some(next))
 }
 
 /// FallingBlock's neighbor callback reserves a block tick two game ticks in
@@ -20512,17 +20663,26 @@ fn note_falling(x: i32, y: i32, z: i32) {
 /// Removing it schedules the block above for a future two-GT callback; a stacked
 /// column must not collapse synchronously before the first callback has run.
 fn spawn_fall(px: i32, py: i32, pz: i32, st: u32) {
+    spawn_fall_dim(DimId::Overworld, px, py, pz, st);
+}
+
+fn spawn_fall_dim(dim: DimId, px: i32, py: i32, pz: i32, st: u32) {
     // Claim the block with a compare-and-set instead of a check then a clear: two threads can
     // both see the unsupported gravity block, and only the one that actually removes it may
     // create the entity, or one block would fall twice. Keying this on "an entity occupies the
     // cell" was wrong: a falling entity has already left its block cell, so a *new* gravity block
     // placed into that cell matched the passing entity and hung in the air forever.
     with_save_guard(|| {
-        if !set_block_if(px, py, pz, 0, Some(st)) {
+        if !set_block_if_dim(dim, px, py, pz, 0, Some(st)) {
             return;
         }
-        note_block_update(px, py, pz, 0);
+        note_block_update_dim(dim, px, py, pz, 0);
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        set_entity_dim(eid, dim);
+        fall_start_y()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(eid, py as f64);
         falling()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -20625,50 +20785,46 @@ fn falling_tick() {
     let mut keep: Vec<Fall> = Vec::with_capacity(active.len());
     let mut moves: Vec<(i32, f64, f64, f64)> = Vec::new();
     // A landing keeps its entity: the target cell is re-checked at the moment of placement.
-    let mut landings: Vec<(Fall, i32, i32, i32)> = Vec::new();
+    let mut landings: Vec<(Fall, DimId, i32, i32, i32)> = Vec::new();
     let mut despawn: Vec<i32> = Vec::new();
-    // Items for entities that fell out of the world: created under the same save guard that
+    // Items for entities that fell out of the world: spawned under the same save guard that
     // retires the entity, so a snapshot cannot see both and duplicate the drop.
-    let mut below: Vec<Drop> = Vec::new();
+    let mut below: Vec<(DimId, f64, f64, f64, i64)> = Vec::new();
+    let mut anvil_hits: Vec<(DimId, i32, i32, i32, f32)> = Vec::new();
     {
         let region = region_guard();
-        // Column-batched landing: falling entities sharing a `(bx, bz)` column
+        // Column-batched landing: falling entities sharing a `(dim, bx, bz)` column
         // repeat the same downward support scan. The cache remembers, per
-        // column, a verified support `s` (a non-fallable cell) and `top`, the
-        // highest cell of the all-fallable window above it. A sibling reuses
-        // `s` exactly when its own sweep stays inside that window —
-        // `s <= old_floor <= top` and `s >= lowest` — and otherwise scans and
-        // publishes the wider verified window (T3).
-        let mut column_scans: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+        // column, a verified support `s` (a non-passable cell) and `top`, the
+        // highest cell of the all-passable window above it.
+        let mut column_scans: HashMap<(DimId, i32, i32), (i32, i32)> = HashMap::new();
         for mut f in active {
+            let dim = entity_dim_of(f.eid);
             // A block in flight is an entity in vanilla, so it does not tick in a chunk nobody
             // is near; it stays in flight until the chunk warms up.
-            if !region.is_warm(f.x as i32, f.z as i32) {
+            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }
             f.time += 1;
+            // Vanilla `FallingBlockEntity.tick`: gravity (-0.04), move, then drag (* 0.98).
             f.dy -= 0.04;
             let new_y = f.y + f.dy;
+            f.dy *= 0.98;
             let bx = f.x.floor() as i32;
             let bz = f.z.floor() as i32;
-            // The entity is a point, so a tick that moves more than one block must sweep the
-            // whole interval: a one-block platform between the old and new feet is a landing,
-            // not something to pass through. Scan from the old feet down to the new feet (or the
-            // world floor for a fall that leaves the world), before the below-world check.
+            let min_y = dim.min_y();
             let old_floor = f.y.floor() as i32;
-            let lowest = (new_y.floor() as i32).max(MIN_Y);
-            let support = match column_scans.get(&(bx, bz)) {
+            let lowest = (new_y.floor() as i32).max(min_y);
+            let support = match column_scans.get(&(dim, bx, bz)) {
                 Some(&(top, s)) if s <= old_floor && old_floor <= top && s >= lowest => s,
                 _ => {
                     let mut s = old_floor;
-                    while s >= lowest && fallable(bx, s, bz) {
+                    while s >= lowest && fall_passable_dim(dim, bx, s, bz) {
                         s -= 1;
                     }
                     if s >= lowest {
-                        // A verified support: publish the wider window so the
-                        // next sibling in this column skips the shared part.
-                        match column_scans.entry((bx, bz)) {
+                        match column_scans.entry((dim, bx, bz)) {
                             std::collections::hash_map::Entry::Occupied(mut e) => {
                                 let (top, s_old) = *e.get();
                                 if old_floor > top || (old_floor == top && s < s_old) {
@@ -20685,30 +20841,18 @@ fn falling_tick() {
             };
             if support >= lowest {
                 // Defer the placement to the application pass below, which re-checks the cell.
-                landings.push((f, bx, support + 1, bz));
+                landings.push((f, dim, bx, support + 1, bz));
                 continue;
             }
-            if new_y < MIN_Y as f64 {
-                // Below the world vanilla cannot place the block, so it drops it rather than
-                // destroying the item that left the world when the fall started. The drop is
-                // the entity's, so `doEntityDrops` gates it.
+            if new_y < min_y as f64 {
                 if let Some(item) = block_drop(f.state).filter(|_| gr_do_entity_drops()) {
-                    below.push(
-                        Drop {
-                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                            x: f.x,
-                            y: f.y,
-                            z: f.z,
-                            item,
-                            cnt: 1,
-                            comps: Vec::new(),
-                            age: 0,
-                            target: None,
-                            thrower: None,
-                        }
-                        .world_scatter(DimId::Overworld),
-                    );
+                    below.push((dim, f.x, f.y, f.z, item));
                 }
+                clear_entity_dim(f.eid);
+                fall_start_y()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&f.eid);
                 despawn.push(f.eid);
                 continue;
             }
@@ -20718,28 +20862,77 @@ fn falling_tick() {
         }
     }
     with_save_guard(|| {
-        if !below.is_empty() {
-            drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(below);
+        for (dim, x, y, z, item) in below {
+            drop_spawn_scattered(dim, x, y, z, item, 1, Vec::new(), 0, None, None);
         }
         end_falling_tick(&processed, keep);
-        for (fa, bx, top, bz) in landings {
+        for (fa, dim, bx, top, bz) in landings {
+            let start_y = fall_start_y()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&fa.eid)
+                .unwrap_or(fa.y);
+            let mut place_state = fa.state;
+            let mut anvil_shattered = false;
+            if let Some(reg) = breg() {
+                if let Some(chipped_opt) = anvil_damage_state(reg, fa.state) {
+                    let fall_dist = (start_y - top as f64).max(0.0);
+                    let steps = (fall_dist - 1.0).ceil() as i32;
+                    if steps > 0 {
+                        anvil_hits.push((dim, bx, top, bz, ((steps as f32) * 2.0).min(40.0)));
+                        if world_rng::next_f64() < 0.05 + (steps as f64) * 0.05 {
+                            match chipped_opt {
+                                Some(next) => place_state = next,
+                                None => anvil_shattered = true,
+                            }
+                        }
+                    }
+                }
+            }
+            if anvil_shattered {
+                clear_entity_dim(fa.eid);
+                broadcast_seen_destroy(fa.eid);
+                continue;
+            }
             // Revalidate and replace the landing cell atomically: a connection thread can
-            // place a block after the check, and `set_block` would overwrite it. The
-            // compare-and-set fails if the cell changed, and the entity rests on top instead.
-            let current = block_at(bx, top, bz);
-            if fallable_state(current) && set_block_if(bx, top, bz, fa.state, Some(current)) {
-                note_block_update(bx, top, bz, fa.state);
+            // place a block after the check, and `set_block` would overwrite it.
+            let current = block_at_dim(dim, bx, top, bz);
+            if fallable_state(current)
+                && set_block_if_dim(dim, bx, top, bz, place_state, Some(current))
+            {
+                note_block_update_dim(dim, bx, top, bz, place_state);
+                clear_entity_dim(fa.eid);
+                broadcast_seen_destroy(fa.eid);
+            } else if breg().is_some_and(|reg| reg.collision_boxes(current).next().is_none()) {
+                // Non-solid non-replaceable cell (e.g., torch, rail, button): vanilla
+                // crushes the falling block into an item drop instead of placing it.
+                if let Some(item) = block_drop(place_state).filter(|_| gr_do_entity_drops()) {
+                    drop_spawn_scattered(
+                        dim,
+                        bx as f64 + 0.5,
+                        top as f64 + 0.5,
+                        bz as f64 + 0.5,
+                        item,
+                        1,
+                        Vec::new(),
+                        0,
+                        None,
+                        None,
+                    );
+                }
+                clear_entity_dim(fa.eid);
                 broadcast_seen_destroy(fa.eid);
             } else {
-                // The target is taken: a sibling landed there in this same batch, or a block was
-                // placed concurrently. Rest the entity on top of the new block and land it next
-                // tick, so neither block is destroyed and the fall terminates.
+                // The target is taken by a solid block: a sibling landed there in this
+                // same batch, or a block was placed concurrently. Rest the entity on top
+                // of the new block and land it next tick.
                 let mut rest = fa;
                 rest.y = (top + 1) as f64;
                 rest.dy = 0.0;
+                fall_start_y()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(rest.eid, start_y);
                 falling()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -20747,6 +20940,56 @@ fn falling_tick() {
             }
         }
     });
+    for (dim, bx, top, bz, dmg) in anvil_hits {
+        let (x0, x1) = (bx as f64, (bx + 1) as f64);
+        let (y0, y1) = (top as f64, (top + 1) as f64);
+        let (z0, z1) = (bz as f64, (bz + 1) as f64);
+        for c in client_snapshot() {
+            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                continue;
+            }
+            let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+            if gm == 1 || gm == 3 {
+                continue;
+            }
+            let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            if px + 0.3 > x0 && px - 0.3 < x1 && py + 1.8 > y0 && py < y1 && pz + 0.3 > z0 && pz - 0.3 < z1 {
+                if let Some(health) = live_env_damage(&c, dmg, "falling_anvil") {
+                    if health <= 0.0 {
+                        drop_player_items_on_death(&c);
+                        player_death_broadcast(c.name.as_str(), "falling_anvil");
+                    }
+                    let packet = health_pkt_c(health, &c);
+                    if let Ok(mut w) = c.sock.lock() {
+                        let _ = send_packet(&mut w, 0x5d, packet);
+                    }
+                }
+            }
+        }
+        let mobs_snap: Vec<Arc<Mob>> = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for m in mobs_snap {
+            if m.dim != dim {
+                continue;
+            }
+            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mw, mh) = mob_dimensions(m.etype);
+            let hw = f64::from(mw) * 0.5;
+            if mx + hw > x0 && mx - hw < x1 && my + f64::from(mh) > y0 && my < y1 && mz + hw > z0 && mz - hw < z1 {
+                let hp = {
+                    let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    *hp -= dmg;
+                    *hp
+                };
+                *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
+                mob_hurt_sound_pos(&m, mx, my, mz);
+                if hp <= 0.0 {
+                    let burning = *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+                    mob_env_die(m.eid, m.etype, mx, my, mz, burning);
+                }
+            }
+        }
+    }
     for (eid, x, y, z) in moves {
         broadcast_seen(eid, |_| {
             (0x70, entity_teleport(eid, x, y, z, 0.0, 0.0, true))
@@ -20851,20 +21094,17 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                 .block_drop(state)
                 .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
             {
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-                    Drop {
-                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                        x: q.0 as f64 + 0.5,
-                        y: q.1 as f64 + 0.5,
-                        z: q.2 as f64 + 0.5,
-                        item,
-                        cnt: 1,
-                        comps: Vec::new(),
-                        age: 0,
-                        target: None,
-                        thrower: None,
-                    }
-                    .world_scatter(DimId::Overworld),
+                drop_spawn_scattered(
+                    DimId::Overworld,
+                    q.0 as f64 + 0.5,
+                    q.1 as f64 + 0.5,
+                    q.2 as f64 + 0.5,
+                    item,
+                    1,
+                    Vec::new(),
+                    0,
+                    None,
+                    None,
                 );
             }
         }
@@ -20923,7 +21163,7 @@ fn note_connected_shapes(x: i32, y: i32, z: i32) {
             }
         }
     }
-    schedule_waterlogged_positions(wet);
+    schedule_waterlogged_positions(DimId::Overworld, wet);
 }
 
 /// Door halves are a paired shape: when the cell on a half's pairing side
@@ -20969,20 +21209,17 @@ fn note_doors(x: i32, y: i32, z: i32) {
                 .block_drop(st)
                 .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
             {
-                drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-                    Drop {
-                        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                        x: qx as f64 + 0.5,
-                        y: qy as f64 + 0.5,
-                        z: qz as f64 + 0.5,
-                        item,
-                        cnt: 1,
-                        comps: Vec::new(),
-                        age: 0,
-                        target: None,
-                        thrower: None,
-                    }
-                    .world_scatter(DimId::Overworld),
+                drop_spawn_scattered(
+                    DimId::Overworld,
+                    qx as f64 + 0.5,
+                    qy as f64 + 0.5,
+                    qz as f64 + 0.5,
+                    item,
+                    1,
+                    Vec::new(),
+                    0,
+                    None,
+                    None,
                 );
             }
         }

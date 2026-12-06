@@ -1320,6 +1320,8 @@ fn sweep_players_for_melee(
             if shield.disable_ticks.is_some() {
                 apply_shield_disable(&other);
             }
+            let odim = *lk(&other.dim);
+            play_world_sound(odim, "item.shield.block", SOUND_SOURCE_PLAYERS, ox, oy, oz, 1.0, 0.9);
             continue;
         }
         let Some((accepted, _)) = damage_after_invulnerability(&other, raw) else {
@@ -1476,6 +1478,18 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     let shield = player_melee_shield_block(me, v, &calc, raw);
                     if shield.blocked {
                         damage_shield_attempts(v, shield.durability_attempts);
+                        let vdim = *lk(&v.dim);
+                        let (vx, vy, vz, ..) = *lk(&v.pos);
+                        play_world_sound(
+                            vdim,
+                            "item.shield.block",
+                            SOUND_SOURCE_PLAYERS,
+                            vx,
+                            vy,
+                            vz,
+                            1.0,
+                            0.9,
+                        );
                     }
                     if shield.disable_ticks.is_some() {
                         apply_shield_disable(v);
@@ -1847,24 +1861,58 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 let kl = (kx * kx + kz * kz).sqrt().max(0.01);
                 kx /= kl;
                 kz /= kl;
-                let vp = velocity_pkt(m.eid, (kx * 3200.0) as i16, 2800, (kz * 3200.0) as i16);
-                broadcast_seen_packet(m.eid, 0x5a, &vp);
                 // vanilla: sprint attacks add knockback and reset the sprint
                 let sprint_hit = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
                 if sprint_hit {
                     *me.sprinting.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 }
-                let kbs = 0.6
-                    + 0.6 * enchant_level(&held.2, 17) as f64
-                    + if sprint_hit { 0.5 } else { 0.0 };
-                let (nx, nz) = (mp.0 + kx * kbs, mp.2 + kz * kbs);
-                {
-                    let mut p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    p.0 = nx;
-                    p.2 = nz;
+                // Respect `generic.knockback_resistance` and sweep horizontal
+                // displacement against solid blocks so mobs never teleport through walls.
+                let kb_res = attr_of(&format!("e:{}", m.eid), "generic.knockback_resistance")
+                    .clamp(0.0, 1.0);
+                let kb_scale = (1.0 - kb_res).max(0.0);
+                if kb_scale > 0.0 {
+                    let vp = velocity_pkt(
+                        m.eid,
+                        (kx * 3200.0 * kb_scale) as i16,
+                        (2800.0 * kb_scale) as i16,
+                        (kz * 3200.0 * kb_scale) as i16,
+                    );
+                    broadcast_seen_packet(m.eid, 0x5a, &vp);
+                    let kbs = (0.6
+                        + 0.6 * enchant_level(&held.2, 17) as f64
+                        + if sprint_hit { 0.5 } else { 0.0 })
+                        * kb_scale;
+                    let foot_y = mp.1.floor() as i32;
+                    let steps = ((kbs / 0.25).ceil() as usize).max(1);
+                    let mut nx = mp.0;
+                    let mut nz = mp.2;
+                    for step in 1..=steps {
+                        let frac = step as f64 / steps as f64;
+                        let cx = mp.0 + kx * kbs * frac;
+                        let cz = mp.2 + kz * kbs * frac;
+                        let bx = cx.floor() as i32;
+                        let bz = cz.floor() as i32;
+                        let blocked = breg().is_some_and(|reg| {
+                            reg.is_solid_render(block_at_dim(m.dim, bx, foot_y, bz))
+                                || reg.is_solid_render(block_at_dim(m.dim, bx, foot_y + 1, bz))
+                        });
+                        if blocked {
+                            break;
+                        }
+                        nx = cx;
+                        nz = cz;
+                    }
+                    if (nx - mp.0).abs() > 1e-6 || (nz - mp.2).abs() > 1e-6 {
+                        {
+                            let mut p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            p.0 = nx;
+                            p.2 = nz;
+                        }
+                        let tp = entity_teleport(m.eid, nx, mp.1, nz, mp.3, mp.4, true);
+                        broadcast_seen_packet(m.eid, 0x70, &tp);
+                    }
                 }
-                let tp = entity_teleport(m.eid, nx, mp.1, nz, mp.3, mp.4, true);
-                broadcast_seen_packet(m.eid, 0x70, &tp);
             }
         }
     }

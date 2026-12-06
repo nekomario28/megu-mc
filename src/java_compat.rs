@@ -24,7 +24,7 @@ use crate::landing_types::{S4ContainerOp, S4ContainerOutcome, S4ContainerSnapsho
 use jni::objects::JIntArray;
 #[cfg(feature = "neoforge-events")]
 use jni::{
-    objects::{AutoLocal, JByteArray, JByteBuffer, JStaticMethodID},
+    objects::{AutoLocal, JByteArray, JByteBuffer, JObjectArray, JStaticMethodID},
     signature::{Primitive, ReturnType},
 };
 use jni::{
@@ -32,6 +32,8 @@ use jni::{
     sys::{jboolean, jint},
     InitArgsBuilder, JNIEnv, JNIVersion, JavaVM, NativeMethod,
 };
+#[cfg(feature = "neoforge-events")]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -492,6 +494,194 @@ fn fetch_java_callbacks(env: &mut JNIEnv) -> Result<bool, String> {
         return Err(format!("invalid Java callback census {count}"));
     }
     Ok(count > 0)
+}
+
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_SERVER_TICK_PRE: u32 = 1 << 0;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_SERVER_TICK_POST: u32 = 1 << 1;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_LIVING_DAMAGE_PRE: u32 = 1 << 2;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_BLOCK_BREAK: u32 = 1 << 3;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_BLOCK_PLACE: u32 = 1 << 4;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_PLAYER_LOGIN: u32 = 1 << 5;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_PLAYER_LOGOUT: u32 = 1 << 6;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_SERVER_CHAT: u32 = 1 << 7;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_COMMAND: u32 = 1 << 8;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_PLAYER_TICKS: u32 = 1 << 9;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_PAYLOAD: u32 = 1 << 10;
+#[cfg(feature = "neoforge-events")]
+const JAVA_EVENT_FARMLAND_TRAMPLE: u32 = 1 << 11;
+
+#[cfg(feature = "neoforge-events")]
+fn s1_event_mask_bit<T>(event: &S1Event<T>) -> Option<u32> {
+    match event {
+        S1Event::BlockBreak { .. } => Some(JAVA_EVENT_BLOCK_BREAK),
+        S1Event::BlockPlace { .. } => Some(JAVA_EVENT_BLOCK_PLACE),
+        S1Event::PlayerLogin(_, _) => Some(JAVA_EVENT_PLAYER_LOGIN),
+        S1Event::PlayerLogout(_, _) => Some(JAVA_EVENT_PLAYER_LOGOUT),
+        S1Event::ServerChat { .. } => Some(JAVA_EVENT_SERVER_CHAT),
+        S1Event::Command { .. } => Some(JAVA_EVENT_COMMAND),
+        S1Event::RegisterCommands => None,
+    }
+}
+
+#[cfg(feature = "neoforge-events")]
+fn event_bus_has_listeners(env: &mut JNIEnv, bus: &JObject, event_class: &str) -> bool {
+    let probe = env.with_local_frame(8, |env| -> jni::errors::Result<bool> {
+        let cls = env.find_class(event_class)?;
+        let list = env
+            .call_method(
+                bus,
+                "getListenerList",
+                "(Ljava/lang/Class;)Lnet/neoforged/bus/ListenerList;",
+                &[JValue::Object(&cls)],
+            )?
+            .l()?;
+        let arr = env
+            .call_method(
+                &list,
+                "getListeners",
+                "()[Lnet/neoforged/bus/api/EventListener;",
+                &[],
+            )?
+            .l()?;
+        let listeners = JObjectArray::from(arr);
+        Ok(env.get_array_length(&listeners)? > 0)
+    });
+    match probe {
+        Ok(has_listeners) => has_listeners,
+        Err(_) => {
+            let _ = env.exception_clear();
+            true
+        }
+    }
+}
+
+/// Frozen per-event subscriber bitmask probed once at bootstrap. Only events
+/// whose bit is set cross JNI, eliminating 20 Hz tick crossings when loaded
+/// mods only subscribe to non-tick events. Any probe failure fails
+/// conservatively (bit set) so callbacks are never silently dropped.
+#[cfg(feature = "neoforge-events")]
+fn fetch_java_event_mask(env: &mut JNIEnv, java_callbacks: bool) -> u32 {
+    if !java_callbacks {
+        return 0;
+    }
+    const BUS_EVENTS: &[(&str, u32)] = &[
+        (
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+            JAVA_EVENT_SERVER_TICK_PRE,
+        ),
+        (
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Post",
+            JAVA_EVENT_SERVER_TICK_POST,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
+            JAVA_EVENT_LIVING_DAMAGE_PRE,
+        ),
+        (
+            "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent",
+            JAVA_EVENT_BLOCK_BREAK,
+        ),
+        (
+            "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent",
+            JAVA_EVENT_BLOCK_PLACE,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedInEvent",
+            JAVA_EVENT_PLAYER_LOGIN,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedOutEvent",
+            JAVA_EVENT_PLAYER_LOGOUT,
+        ),
+        (
+            "net/neoforged/neoforge/event/ServerChatEvent",
+            JAVA_EVENT_SERVER_CHAT,
+        ),
+        (
+            "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
+            JAVA_EVENT_FARMLAND_TRAMPLE,
+        ),
+    ];
+
+    let mut mask = 0u32;
+    let bus_result = env.with_local_frame(8, |env| -> jni::errors::Result<u32> {
+        let bus = env
+            .get_static_field(
+                "net/neoforged/neoforge/common/NeoForge",
+                "EVENT_BUS",
+                "Lnet/neoforged/bus/api/IEventBus;",
+            )?
+            .l()?;
+        let mut bus_mask = 0u32;
+        for &(class_name, bit) in BUS_EVENTS {
+            if event_bus_has_listeners(env, &bus, class_name) {
+                bus_mask |= bit;
+            }
+        }
+        Ok(bus_mask)
+    });
+    match bus_result {
+        Ok(bus_mask) => mask |= bus_mask,
+        Err(_) => {
+            let _ = env.exception_clear();
+            for &(_, bit) in BUS_EVENTS {
+                mask |= bit;
+            }
+        }
+    }
+
+    let s3_active = env
+        .with_local_frame(4, |env| -> jni::errors::Result<bool> {
+            Ok(env
+                .call_static_method(
+                    "net/megu/neoforge/DirectBatchBridge",
+                    "callbackCount",
+                    "()I",
+                    &[],
+                )?
+                .i()?
+                > 0)
+        })
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            true
+        });
+    if s3_active {
+        mask |= JAVA_EVENT_PLAYER_TICKS;
+    }
+
+    let s4_active = env
+        .with_local_frame(4, |env| -> jni::errors::Result<bool> {
+            Ok(env
+                .call_static_method(
+                    "net/megu/neoforge/S4NetworkBridge",
+                    "registeredChannelCount",
+                    "()I",
+                    &[],
+                )?
+                .i()?
+                > 0)
+        })
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            true
+        });
+    if s4_active {
+        mask |= JAVA_EVENT_PAYLOAD;
+    }
+
+    mask
 }
 
 #[cfg(feature = "neoforge-events")]
@@ -1375,6 +1565,9 @@ pub(crate) struct NeoForgeRuntime {
     /// bootstrap proved no post-freeze Java callback can run, so dispatch
     /// methods answer deterministically without queuing JNI work.
     java_callbacks: bool,
+    /// Per-event subscriber bitmask (`JAVA_EVENT_*`), probed once at bootstrap
+    /// so only subscribed events cross JNI.
+    event_mask: AtomicU32,
     jobs: std::sync::mpsc::SyncSender<NeoForgeJob>,
     staged: std::sync::Mutex<Option<StagedMods>>,
     /// Frozen SR1 census: the serviced registries in canonical order and every
@@ -1435,7 +1628,12 @@ impl NeoForgeRuntime {
     /// The live bridge is the only driver, so the seam exists with it.
     #[cfg(feature = "mod-suite")]
     pub(crate) fn server_tick(&self, pre: bool, has_time: bool) -> Result<S1EventOutcome, String> {
-        if !self.java_callbacks {
+        let bit = if pre {
+            JAVA_EVENT_SERVER_TICK_PRE
+        } else {
+            JAVA_EVENT_SERVER_TICK_POST
+        };
+        if self.event_mask.load(Ordering::Relaxed) & bit == 0 {
             return Ok(idle_s1_batch());
         }
         let outcome = self.call(move |env, hooks, _| {
@@ -1469,7 +1667,7 @@ impl NeoForgeRuntime {
         {
             return Err("Invalid host damage amount".into());
         }
-        if !self.java_callbacks {
+        if self.event_mask.load(Ordering::Relaxed) & JAVA_EVENT_LIVING_DAMAGE_PRE == 0 {
             return Ok((reduced_damage, idle_s1_batch()));
         }
         let (damage, outcome) = self.call(move |env, hooks, _| {
@@ -1505,7 +1703,11 @@ impl NeoForgeRuntime {
     }
 
     pub(crate) fn event(&self, event: S1Event<String>) -> Result<S1EventOutcome, String> {
-        if !self.java_callbacks {
+        if let Some(bit) = s1_event_mask_bit(&event) {
+            if self.event_mask.load(Ordering::Relaxed) & bit == 0 {
+                return idle_s1_outcome(&event);
+            }
+        } else if !self.java_callbacks {
             return idle_s1_outcome(&event);
         }
         let outcome = self.call(move |env, hooks, _| dispatch_s1_event(env, hooks, event))?;
@@ -1519,7 +1721,7 @@ impl NeoForgeRuntime {
         &self,
         requests: Vec<S3TickRequest>,
     ) -> Result<S1EventOutcome, String> {
-        if !self.java_callbacks {
+        if self.event_mask.load(Ordering::Relaxed) & JAVA_EVENT_PLAYER_TICKS == 0 {
             // Mirror the encode preflight: count and identity checks happen
             // before any Java call, and an empty callback registry yields an
             // empty response batch.
@@ -1583,7 +1785,7 @@ impl NeoForgeRuntime {
         name: String,
         payload: CustomPayloadEnvelope,
     ) -> Result<Vec<CustomPayloadEnvelope>, String> {
-        if !self.java_callbacks {
+        if self.event_mask.load(Ordering::Relaxed) & JAVA_EVENT_PAYLOAD == 0 {
             // The frozen registration table is empty, so the dispatch-time
             // channel lookup still fails closed with the same diagnostic.
             if payload.target_eid.is_some() {
@@ -2051,6 +2253,7 @@ fn serve_neoforge(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = fetch_registry_snapshot(env)?;
     let java_callbacks = fetch_java_callbacks(env)?;
+    let mut event_mask = fetch_java_event_mask(env, java_callbacks);
     let registration_census = fetch_registration_census(env)?;
     let registry_lines = registration_census
         .lines()
@@ -2075,6 +2278,9 @@ fn serve_neoforge(
     super::exclude_native_neoforge_literals(&mut commands);
     commands.sort_unstable();
     commands.dedup();
+    if !commands.is_empty() {
+        event_mask |= JAVA_EVENT_COMMAND;
+    }
     let mut batch = S3BatchBridge::bind(env)?;
     let (send, receive) = std::sync::mpsc::sync_channel::<NeoForgeJob>(64);
 
@@ -2087,7 +2293,7 @@ fn serve_neoforge(
             for request in trample {
                 if trample_jobs
                     .send(Box::new(move |env, hooks, _| {
-                        if java_callbacks {
+                        if event_mask & JAVA_EVENT_FARMLAND_TRAMPLE != 0 {
                             serve_trample(env, hooks, request)
                         } else {
                             serve_trample_idle(request)
@@ -2104,6 +2310,7 @@ fn serve_neoforge(
             registry,
             commands,
             java_callbacks,
+            event_mask: AtomicU32::new(event_mask),
             jobs: send,
             staged: std::sync::Mutex::new(staged),
             registration_census,

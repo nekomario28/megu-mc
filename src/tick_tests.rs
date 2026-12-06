@@ -4501,9 +4501,10 @@ fn a_fast_falling_block_lands_on_a_thin_platform_it_crosses() {
     set_block(3, start, 3, sand);
     drain_falling_bookings(4);
 
-    // Tick 50 leaves the feet at y=99 (above the platform); tick 51 moves to y=96.96, whose
-    // floor is below the platform. A scan starting at the new cell would pass through it.
-    for _ in 0..51 {
+    // With vanilla 0.98 drag (`dy -= 0.04; y += dy; dy *= 0.98`), tick 60 leaves
+    // the feet at y=98.84 (above the platform) and tick 61 steps by -1.42 blocks
+    // to y=97.42, sweeping across the one-block platform at y=97.
+    for _ in 0..61 {
         falling_tick();
     }
     assert!(

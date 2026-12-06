@@ -128,6 +128,12 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         if !count_ok {
             return PlayPacketControl::Skip;
         }
+        // MEGA-W2 §3.1: `ac_sanitize_creative_item` clamps the
+        // count for everyone and strips dangerous NBT-bearing
+        // components (command/spawner/spawn data, attribute
+        // modifiers) from non-operator submissions — run BEFORE the
+        // negative-slot drop path so dropped items are sanitized too.
+        ac_sanitize_creative_item(&mut st, client_permission_level(&me));
         if negative {
             if st.1 > 0 && creative_drop_throttle_allows(me.eid) {
                 let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,11 +141,6 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
             }
             return PlayPacketControl::Handled;
         }
-        // MEGA-W2 §3.1: `ac_sanitize_creative_item` clamps the
-        // count for everyone and strips dangerous NBT-bearing
-        // components (command/spawner/spawn data, attribute
-        // modifiers) from non-operator submissions.
-        ac_sanitize_creative_item(&mut st, client_permission_level(&me));
         // Menu slots 1-4 are the 2x2 crafting grid, which lives in `me.craft`,
         // not the flat `me.inv` map every other slot uses.
         if (1..=4).contains(&slot) {
@@ -2133,7 +2134,51 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                         _ => false,
                     }
                 });
+                let anvil_before = if slot == 2 {
+                    live_menu_connection(&me).and_then(|conn| {
+                        let session = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+                        match session.as_ref() {
+                            Some(s) if s.id == wid => match &s.menu {
+                                LiveMenu::Anvil(menu) if menu.left.1 > 0 => {
+                                    Some((menu.left.1, menu.right.1))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                };
                 with_save_guard(|| live_menu_click(&me, wid, slot, btn as i8, mode));
+                if let Some((before_left, before_right)) = anvil_before {
+                    let consumed = live_menu_connection(&me).is_some_and(|conn| {
+                        let session = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+                        match session.as_ref() {
+                            Some(s) if s.id == wid => match &s.menu {
+                                LiveMenu::Anvil(menu) => {
+                                    menu.left.1 < before_left || menu.right.1 < before_right
+                                }
+                                _ => false,
+                            },
+                            _ => true,
+                        }
+                    });
+                    if consumed {
+                        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        play_world_sound(
+                            dim,
+                            "block.anvil.use",
+                            SOUND_SOURCE_BLOCKS,
+                            px,
+                            py,
+                            pz,
+                            1.0,
+                            1.0,
+                        );
+                    }
+                }
             }
             return PlayPacketControl::Skip;
         }

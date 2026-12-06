@@ -388,7 +388,8 @@ pub(crate) fn required_permission_level(cmd: &str) -> u8 {
         // `/reload` is `hasPermission(2)` — it lands on the default arm below.
         // Only the owner-only administrative commands (`/stop`, the save
         // toggles, the profilers) sit at 4.
-        "stop" | "save-all" | "save" | "save-on" | "save-off" | "jfr" | "perf" | "publish" => 4,
+        "stop" | "save-all" | "save" | "save-on" | "save-off" | "jfr" | "perf" | "publish"
+        | "aero" => 4,
         _ => 2,
     }
 }

@@ -382,6 +382,9 @@ pub(crate) fn verify_velocity_forwarding(
     b = &b[16..];
     let username = read_string_bounded(&mut b, 64)
         .ok_or_else(|| "velocity forwarding: bad username".to_string())?;
+    if !valid_player_name(&username) {
+        return Err("velocity forwarding: invalid username".into());
+    }
     let count = read_protocol_i32(&mut b)
         .ok_or_else(|| "velocity forwarding: bad property count".to_string())?;
     if !(0..=1024).contains(&count) {

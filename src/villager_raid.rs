@@ -6229,6 +6229,7 @@ fn live_villager_tick(tick: u64) {
     let mut family = village_lock(live_villager_family_states());
     family.retain(|eid, _| live_eids.contains(eid));
     let mut farmer_jobs = Vec::new();
+    let mut brain_moves: Vec<(i32, DimId, BlockPos, VillagerActivity)> = Vec::new();
     // `Villager.DATA_VILLAGER_DATA` dirty edges: profession/level mutations
     // (POI claims, trades, cures) sync after the `live_villagers` lock drops.
     let mut meta_dirty: Vec<(i32, i32, i32, DimId, BlockPos)> = Vec::new();
@@ -6268,9 +6269,14 @@ fn live_villager_tick(tick: u64) {
         });
         let panicking = hostile_seen || raid_panicking;
         panic_states.insert(eid, panicking);
-        let (activity, _) = with_village_pois(dim, |pois| {
+        let (activity, brain_target) = with_village_pois(dim, |pois| {
             villager.tick_brain(pois, position, world_time, baby, panicking)
         });
+        if let Some(target_pos) = brain_target {
+            if target_pos != position {
+                brain_moves.push((eid, dim, target_pos, activity));
+            }
+        }
         meta_dirty.push((
             eid,
             villager.profession as i32,
@@ -6301,6 +6307,9 @@ fn live_villager_tick(tick: u64) {
     // visiting the villager registry.
     drop(family);
     drop(villagers);
+    if !brain_moves.is_empty() {
+        live_villager_step_brain_targets(&brain_moves);
+    }
     for (eid, profession, level, dim, position) in meta_dirty {
         sync_villager_meta(eid, profession, level, || {
             villager_kind_at(dim, position.0 as f64, position.1 as f64, position.2 as f64)
@@ -6322,6 +6331,70 @@ fn live_villager_tick(tick: u64) {
 
     if tick.is_multiple_of(20) && live.len() >= 2 {
         live_villager_breeding(&live);
+    }
+}
+
+/// Advance each villager one step toward the POI target returned by
+/// `Villager::tick_brain` (bed, job site, or meeting bell), respecting block
+/// passability and materialized-chunk guards so brain movement never triggers
+/// synchronous worldgen.
+fn live_villager_step_brain_targets(moves: &[(i32, DimId, BlockPos, VillagerActivity)]) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let live_by_eid: HashMap<i32, Arc<Mob>> = {
+        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        current
+            .iter()
+            .filter(|mob| village_mob_alive(mob))
+            .map(|mob| (mob.eid, mob.clone()))
+            .collect()
+    };
+    for &(eid, dim, (tx, _ty, tz), activity) in moves {
+        let Some(mob) = live_by_eid.get(&eid) else {
+            continue;
+        };
+        if mob.dim != dim {
+            continue;
+        }
+        let (x, y, z, _yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let dx = f64::from(tx) + 0.5 - x;
+        let dz = f64::from(tz) + 0.5 - z;
+        let dist = dx.hypot(dz);
+        if dist <= 0.25 {
+            continue;
+        }
+        let speed: f64 = if activity == VillagerActivity::Panic {
+            0.25
+        } else {
+            0.15
+        };
+        let step = speed.min(dist);
+        let nx = x + dx / dist * step;
+        let nz = z + dz / dist * step;
+        let bx = nx.floor() as i32;
+        let by = y.floor() as i32;
+        let bz = nz.floor() as i32;
+        if !chunk_is_materialized_for_tick(dim, bx >> 4, bz >> 4) {
+            continue;
+        }
+        let feet_blocked = reg.is_solid_render(block_at_dim(dim, bx, by, bz));
+        let head_blocked = reg.is_solid_render(block_at_dim(dim, bx, by + 1, bz));
+        let ny = if !feet_blocked && !head_blocked {
+            y
+        } else if feet_blocked
+            && !head_blocked
+            && !reg.is_solid_render(block_at_dim(dim, bx, by + 2, bz))
+        {
+            f64::from(by + 1)
+        } else {
+            continue;
+        };
+        let new_yaw = (-dx).atan2(dz).to_degrees() as f32;
+        *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (nx, ny, nz, new_yaw, pitch);
+        broadcast_seen(mob.eid, |_| {
+            (0x70, entity_teleport(mob.eid, nx, ny, nz, new_yaw, pitch, true))
+        });
     }
 }
 
