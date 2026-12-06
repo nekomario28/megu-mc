@@ -52,9 +52,9 @@ pub(crate) struct ChunkFeedback {
     /// `batchQuota` (`i`): fractional chunks banked toward the next batch.
     batch_quota: f32,
     /// `unacknowledgedBatches` (`j`): batches sent whose Finished the client
-    /// has not answered yet. Vanilla decrements literally, so extra
-    /// acknowledgements can drive it negative; the `== 0` quota reset only
-    /// fires on the exact landing.
+    /// has not answered yet. Clamped at zero on unsolicited acknowledgements
+    /// so `0x08` spam cannot drive it negative or defeat `max_unacked` and
+    /// `ACK_TIMEOUT`.
     unacked: i32,
     /// `maxUnacknowledgedBatches` (`k`): 1 until the first ack arms 10.
     max_unacked: i32,
@@ -191,26 +191,33 @@ impl ChunkFeedback {
     }
 
     /// `onChunkBatchReceivedByClient`: Chunk Batch Received carries the
-    /// client's desired chunks-per-tick as a big-endian f32. Vanilla applies
-    /// it literally — NaN maps to the minimum, everything else clamps into
-    /// `[0.01, 64]`, and the batch counters update unconditionally.
-    pub(crate) fn acknowledge(&mut self, body: &[u8]) -> Result<(), &'static str> {
+    /// client's desired chunks-per-tick as a big-endian f32. NaN maps to the
+    /// minimum and everything else clamps into `[0.01, 64]`. Returns
+    /// `Ok(true)` when an outstanding batch was acknowledged and `Ok(false)`
+    /// when `unacked` was already `<= 0` (clamping `unacked` at `0` so
+    /// unsolicited `0x08` spam cannot build negative credit, arm `max_unacked`
+    /// early, or defeat `ACK_TIMEOUT`).
+    pub(crate) fn acknowledge(&mut self, body: &[u8]) -> Result<bool, &'static str> {
         if body.len() != 4 {
             return Err("invalid chunk batch acknowledgement size");
         }
         let rate = f32::from_be_bytes(body.try_into().unwrap());
-        self.unacked -= 1;
         self.desired = if rate.is_nan() {
             MIN_CHUNKS_PER_TICK
         } else {
             rate.clamp(MIN_CHUNKS_PER_TICK, MAX_CHUNKS_PER_TICK)
         };
+        if self.unacked <= 0 {
+            self.unacked = 0;
+            return Ok(false);
+        }
+        self.unacked -= 1;
         if self.unacked == 0 {
             self.batch_quota = 1.0;
         }
         self.max_unacked = MAX_UNACKNOWLEDGED_BATCHES;
         self.last_progress = Instant::now();
-        Ok(())
+        Ok(true)
     }
 
     /// The batch's Chunk Batch Finished went out; the send-side counters were
@@ -392,5 +399,34 @@ mod tests {
         assert!(f.timed_out(now + ACK_TIMEOUT + Duration::from_millis(1)));
         f.acknowledge(&ack(9.0)).unwrap();
         assert!(!f.timed_out(now + ACK_TIMEOUT * 2));
+    }
+
+    #[test]
+    fn unsolicited_acknowledgements_cannot_underflow_unacked_or_bypass_backpressure() {
+        let mut f = ChunkFeedback::new(9);
+        // Spamming ChunkBatchReceived before any batch is sent must never
+        // drive `unacked` negative or arm `max_unacked` early.
+        for _ in 0..32 {
+            assert_eq!(f.acknowledge(&ack(64.0)), Ok(false));
+            assert_eq!(f.unacked, 0);
+            assert_eq!(f.max_unacked, 1);
+            assert!(!f.in_flight());
+        }
+        // Sending one batch still hits the initial cap of 1 and arms timeout.
+        feed(&mut f, &[(0, 0), (1, 0)]);
+        let b0 = f.select_batch((0, 0), 0, all_ready);
+        let after_send = Instant::now();
+        assert_eq!(b0.len(), 2);
+        assert_eq!(f.unacked, 1);
+        assert!(f.awaiting());
+        assert!(f.timed_out(after_send + ACK_TIMEOUT + Duration::from_millis(1)));
+        // One legitimate ack clears the outstanding batch; extra unsolicited
+        // acks afterwards clamp at 0 and return Ok(false).
+        assert_eq!(f.acknowledge(&ack(30.0)), Ok(true));
+        assert_eq!(f.unacked, 0);
+        for _ in 0..16 {
+            assert_eq!(f.acknowledge(&ack(30.0)), Ok(false));
+            assert_eq!(f.unacked, 0);
+        }
     }
 }

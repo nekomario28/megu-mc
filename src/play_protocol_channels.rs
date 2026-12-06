@@ -20,16 +20,22 @@ fn play_c2s_keepalive(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCon
 fn play_c2s_chunk_batch_received(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     // Java 1.21.1 Chunk Batch Received: desired chunks per tick, four
-    // big-endian f32 bytes. Answering it opens the next batch.
+    // big-endian f32 bytes. Answering an outstanding batch opens the next
+    // batch; unsolicited acks when no batch is in flight do not pump.
     let acked = {
         let mut ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
         ack.acknowledge(b)
     };
-    if let Err(why) = acked {
-        eprintln!("[spine] {} disconnected: {why}", me.name);
-        return PlayPacketControl::Break;
+    match acked {
+        Ok(true) => {
+            *cx.retry_chunks = pump_client_chunks(&me, false);
+        }
+        Ok(false) => {}
+        Err(why) => {
+            eprintln!("[spine] {} disconnected: {why}", me.name);
+            return PlayPacketControl::Break;
+        }
     }
-    *cx.retry_chunks = pump_client_chunks(&me, false);
     PlayPacketControl::Handled
 }
 

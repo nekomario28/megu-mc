@@ -603,12 +603,13 @@ fn play_c2s_use_entity_interact(
     if live_mod_match_entity_interact_rule(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
+    let dim = *lk(&me.dim);
     let cart_uuid = generated_content()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .carts
         .iter()
-        .find(|c| c.eid == target)
+        .find(|c| c.eid == target && c.dim() == dim)
         .and_then(|c| c.uuid().ok());
     if let Some(uuid) = cart_uuid {
         if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 3 {
@@ -1161,10 +1162,12 @@ fn player_melee_critical(me: &Client, charge: f32) -> bool {
     });
     let blind = lk(&me.effs).iter().any(|effect| effect.id == 14);
     let fall_from = *lk(&me.fall_from);
+    let on_ground = grounded || ac_server_supported(dim, (px, py, pz));
+    let falling = fall_from - py > 0.0625;
     melee_critical_allowed(
         charge,
-        grounded,
-        py < fall_from,
+        on_ground,
+        falling,
         *lk(&me.fall_fly),
         *lk(&me.sprinting),
         in_water,
@@ -1310,6 +1313,7 @@ fn sweep_players_for_melee(
             || other.eid == primary_eid
             || *lk(&other.dim) != dim
             || !matches!(*lk(&other.gm), 0 | 2)
+            || *lk(&other.hp) <= 0.0
         {
             continue;
         }
@@ -1364,16 +1368,33 @@ fn player_melee_shield_block(
 }
 
 fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> PlayPacketControl {
+    if me.is_spectator() || *lk(&me.hp) <= 0.0 || target == me.eid {
+        return PlayPacketControl::Skip;
+    }
+    // Cancel active blocking / eating / bow-draw state on melee attack so
+    // a player cannot remain permanently shielded or using an item while attacking.
+    *lk(&me.blocking) = false;
+    *lk(&me.eat_start) = None;
+    *lk(&me.bow_draw) = None;
     // Universal mod gate: a registered `AttackEntityCallback` /
     // `AttackEntityEvent` hook may cancel the hit before any damage is
     // computed. One relaxed atomic load when no mod registered anything.
     if live_mod_dispatch_entity_attack_pre(target) == LIVE_ENTITY_ATTACK_CANCEL {
         return PlayPacketControl::Skip;
     }
+    let attacker_dim = *lk(&me.dim);
     // attack
     // `LeashFenceKnotEntity.hurt`: the knot breaks and every
     // tether it anchored detaches with its lead.
-    if break_leash_knot(target) {
+    if let Some(same_dim) = leash_knots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target)
+        .map(|&(kdim, _)| kdim == attacker_dim)
+    {
+        if same_dim {
+            break_leash_knot(target);
+        }
         return PlayPacketControl::Skip;
     }
     // `Player.attack` on a large fireball: melee contact does
@@ -1417,7 +1438,17 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     // PvP: target may be another player
     if target != me.eid {
         let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
-        if gm != 3 && break_generated_cart(target, gm != 1) {
+        if let Some(cdim) = generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .carts
+            .iter()
+            .find(|c| c.eid == target)
+            .map(generated_content::Cart::dim)
+        {
+            if cdim == attacker_dim && gm != 3 {
+                break_generated_cart(target, gm != 1);
+            }
             return PlayPacketControl::Skip;
         }
         // `ItemFrame.hurt`: pop the framed stack or break the frame.
@@ -1438,9 +1469,8 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     .cloned()
             };
             if let Some(v) = vic.as_ref() {
-                let attacker_dim = *lk(&me.dim);
                 let victim_dim = *lk(&v.dim);
-                if attacker_dim != victim_dim {
+                if attacker_dim != victim_dim || *lk(&v.hp) <= 0.0 {
                     return PlayPacketControl::Skip;
                 }
                 if matches!(*v.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3) {
@@ -1513,6 +1543,9 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     }
                     *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.1;
                     let mut h = v.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    if *h <= 0.0 {
+                        return PlayPacketControl::Skip;
+                    }
                     *h = (*h
                         - if vb {
                             0.0
@@ -2023,10 +2056,14 @@ fn play_c2s_use_entity_action(
 ) -> PlayPacketControl {
     let me = Arc::clone(me);
     let target = interact.target();
+    if me.is_spectator() || *lk(&me.hp) <= 0.0 || target == me.eid {
+        return PlayPacketControl::Skip;
+    }
     let at = interact.hit_offset();
     let attack = interact.action_ordinal() == 1;
-    // vanilla entity_interaction_range = 3.0; gate all attack/interact
-    // uses so distant entities can't be hit/sheared/bred cross-map.
+    // Vanilla `Player.canInteractWithEntity(entity.getBoundingBox(), 1.0)`:
+    // attribute-aware `player.entity_interaction_range` (3.0 survival / 5.0 creative)
+    // + 1.0 server latency tolerance measured against the target's AABB.
     {
         let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
         let vt: Option<Arc<Client>> = {
@@ -2041,16 +2078,18 @@ fn play_c2s_use_entity_action(
         if vt.as_ref().is_some_and(|v| *lk(&v.dim) != dim) {
             return PlayPacketControl::Skip;
         }
+        // `(tx, ty, tz, half_w, height)` in world coordinates.
         let tp = vt
             .map(|v| {
                 let p = *v.pos.lock().unwrap_or_else(|e| e.into_inner());
-                (p.0, p.1, p.2, false)
+                (p.0, p.1, p.2, 0.3_f64, 1.8_f64)
             })
             .or_else(|| {
                 let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
                 ms.iter().find(|m| m.eid == target && m.dim == dim).map(|m| {
                     let p = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    (p.0, p.1, p.2, false)
+                    let (w, h) = entity_dimensions_1211(m.etype);
+                    (p.0, p.1, p.2, f64::from(w) * 0.5, f64::from(h))
                 })
             })
             .or_else(|| {
@@ -2059,80 +2098,96 @@ fn play_c2s_use_entity_action(
                     .unwrap_or_else(|e| e.into_inner());
                 gen.carts
                     .iter()
-                    .find(|c| c.eid == target)
+                    .find(|c| c.eid == target && c.dim() == dim)
                     .and_then(|c| c.pos().ok())
-                    .map(|p| (p[0], p[1], p[2], true))
+                    .map(|p| (p[0], p[1], p[2], 0.49_f64, 0.7_f64))
             })
             .or_else(|| {
                 leash_knots()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&target)
-                    .map(|&(_, p)| (p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5, false))
+                    .filter(|&&(kdim, _)| kdim == dim)
+                    .map(|&(_, p)| {
+                        (
+                            p.0 as f64 + 0.5,
+                            p.1 as f64 + 0.25,
+                            p.2 as f64 + 0.5,
+                            0.25_f64,
+                            0.5_f64,
+                        )
+                    })
             });
+        let Some((tx, ty, tz, half_w, height)) = tp else {
+            return PlayPacketControl::Skip;
+        };
         let eye_y = client_eye_y(&me, dim, px, py, pz);
-        let ok = tp
-            .map(|(tx, ty, tz, is_cart)| {
-                let center_y = ty + if is_cart { 0.35 } else { 0.9 };
-                let (dx, dy, dz) = (tx - px, center_y - eye_y, tz - pz);
-                dx * dx + dy * dy + dz * dz <= 3.2 * 3.2
-            })
-            .unwrap_or(false);
-        if !ok {
+        let base_range = attr_of(&format!("p:{}", me.name), "player.entity_interaction_range");
+        let range = if *lk(&me.gm) == 1 {
+            base_range.max(5.0)
+        } else {
+            base_range
+        }
+        .clamp(0.0, 64.0);
+        let max_reach = range + 1.0;
+        let dx = (tx - half_w - px).max(0.0).max(px - (tx + half_w));
+        let dy = (ty - eye_y).max(0.0).max(eye_y - (ty + height));
+        let dz = (tz - half_w - pz).max(0.0).max(pz - (tz + half_w));
+        if dx * dx + dy * dy + dz * dz > max_reach * max_reach {
             return PlayPacketControl::Skip;
         }
-        // The centre rule above is Megu's stand-in for vanilla's
-        // `isWithinEntityInteractionRange(entity.getBoundingBox(), 1.0)`. An
-        // INTERACT_AT also names the point the crosshair hit, so that point must
-        // be inside the same reach the box rule would accept: vanilla inflates the
-        // box by `1.0` before measuring, which is the furthest a point on the
-        // entity's surface can sit from the centre rule and still be a legal hit.
-        // Without this the packet's `Vec3` was decoded and then ignored.
+        // In 1.21.1 `ServerboundInteractPacket` `INTERACT_AT`, `at` is
+        // entity-relative (`hitPos - entity.position()`). Validate local bounds
+        // against entity dimensions, then check world-space eye-to-point reach.
         if let Some([ax, ay, az]) = at {
-            let (dx, dy, dz) = (
-                f64::from(ax) - px,
-                f64::from(ay) - eye_y,
-                f64::from(az) - pz,
-            );
-            if dx * dx + dy * dy + dz * dz > 4.2 * 4.2 {
+            if !ax.is_finite() || !ay.is_finite() || !az.is_finite() {
+                return PlayPacketControl::Skip;
+            }
+            let (ax, ay, az) = (f64::from(ax), f64::from(ay), f64::from(az));
+            let local_margin = 0.5;
+            if ax.abs() > half_w + local_margin
+                || az.abs() > half_w + local_margin
+                || ay < -local_margin
+                || ay > height + local_margin
+            {
+                return PlayPacketControl::Skip;
+            }
+            let (dx, dy, dz) = (tx + ax - px, ty + ay - eye_y, tz + az - pz);
+            if dx * dx + dy * dy + dz * dz > max_reach * max_reach {
                 return PlayPacketControl::Skip;
             }
         }
         if attack {
-            if let Some((tx, ty, tz, is_cart)) = tp {
-                let target_center = [tx, ty + if is_cart { 0.35 } else { 0.9 }, tz];
-                if !ac_check_attack(&me, dim, target_center, target) {
-                    return PlayPacketControl::Skip;
-                }
-                // Persistent claims: damaging an entity inside a
-                // claim needs the entity-attack permission.
-                if !can_player_damage_entity(
-                    dim,
-                    tx.floor() as i32,
-                    tz.floor() as i32,
-                    &uuid_text(&me.uuid),
-                    &me.name,
-                    client_permission_level(&me) >= 4,
-                ) {
-                    return PlayPacketControl::Skip;
-                }
+            let target_center = [tx, ty + height * 0.5, tz];
+            if !ac_check_attack(&me, dim, target_center, target) {
+                return PlayPacketControl::Skip;
+            }
+            // Persistent claims: damaging an entity inside a
+            // claim needs the entity-attack permission.
+            if !can_player_damage_entity(
+                dim,
+                tx.floor() as i32,
+                tz.floor() as i32,
+                &uuid_text(&me.uuid),
+                &me.name,
+                client_permission_level(&me) >= 4,
+            ) {
+                return PlayPacketControl::Skip;
             }
         }
         if !attack {
-            if let Some((tx, _ty, tz, _is_cart)) = tp {
-                // Persistent claims: interacting with an entity
-                // inside a claim needs the entity-interact
-                // permission.
-                if !can_player_interact_entity(
-                    *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
-                    tx.floor() as i32,
-                    tz.floor() as i32,
-                    &uuid_text(&me.uuid),
-                    &me.name,
-                    client_permission_level(&me) >= 4,
-                ) {
-                    return PlayPacketControl::Skip;
-                }
+            // Persistent claims: interacting with an entity
+            // inside a claim needs the entity-interact
+            // permission.
+            if !can_player_interact_entity(
+                dim,
+                tx.floor() as i32,
+                tz.floor() as i32,
+                &uuid_text(&me.uuid),
+                &me.name,
+                client_permission_level(&me) >= 4,
+            ) {
+                return PlayPacketControl::Skip;
             }
         }
     }
@@ -2172,6 +2227,179 @@ mod melee_dimension_tests {
         lk(clients()).retain(|c| c.eid != victim.eid);
         assert_eq!(cross_dim, (hp, 0));
         assert!(*lk(&victim.hp) < hp);
+    }
+
+    #[test]
+    fn spectator_dead_and_self_target_attacks_are_rejected() {
+        let _guard = world_guard();
+        let (attacker, _a) = crate::effect_tests::client_pair();
+        let (mut victim, _v) = crate::effect_tests::client_pair();
+        victim.eid = 899_021;
+        let attacker = Arc::new(attacker);
+        let victim = Arc::new(victim);
+        lk(clients()).push(Arc::clone(&victim));
+        let hp = *lk(&victim.hp);
+
+        // Spectator attacker cannot damage victim.
+        *lk(&attacker.gm) = 3;
+        play_c2s_use_entity_action(
+            &attacker,
+            0,
+            ServerboundInteract::Attack {
+                target: victim.eid,
+                using_secondary_action: false,
+            },
+        );
+        assert_eq!(*lk(&victim.hp), hp);
+
+        // Dead attacker cannot damage victim.
+        *lk(&attacker.gm) = 0;
+        *lk(&attacker.hp) = 0.0;
+        play_c2s_use_entity_action(
+            &attacker,
+            0,
+            ServerboundInteract::Attack {
+                target: victim.eid,
+                using_secondary_action: false,
+            },
+        );
+        assert_eq!(*lk(&victim.hp), hp);
+
+        // Self-target cannot damage self.
+        *lk(&attacker.hp) = 20.0;
+        play_c2s_use_entity_action(
+            &attacker,
+            0,
+            ServerboundInteract::Attack {
+                target: attacker.eid,
+                using_secondary_action: false,
+            },
+        );
+        assert_eq!(*lk(&attacker.hp), 20.0);
+
+        // Dead PvP victim is skipped before applying damage or invulnerability.
+        *lk(&victim.hp) = 0.0;
+        *lk(&victim.invulnerable) = 0;
+        play_c2s_use_entity_attack(&attacker, victim.eid, 0);
+        assert_eq!(*lk(&victim.hp), 0.0);
+        assert_eq!(*lk(&victim.invulnerable), 0);
+
+        lk(clients()).retain(|c| c.eid != victim.eid);
+    }
+
+    #[test]
+    fn melee_attack_clears_blocking_eating_and_bow_draw() {
+        let _guard = world_guard();
+        let (attacker, _a) = crate::effect_tests::client_pair();
+        let (mut victim, _v) = crate::effect_tests::client_pair();
+        victim.eid = 899_022;
+        let attacker = Arc::new(attacker);
+        let victim = Arc::new(victim);
+        lk(clients()).push(Arc::clone(&victim));
+
+        *lk(&attacker.blocking) = true;
+        *lk(&attacker.eat_start) = Some(Instant::now());
+        *lk(&attacker.bow_draw) = Some(Instant::now());
+
+        play_c2s_use_entity_attack(&attacker, victim.eid, 0);
+
+        assert!(!*lk(&attacker.blocking));
+        assert!(lk(&attacker.eat_start).is_none());
+        assert!(lk(&attacker.bow_draw).is_none());
+
+        lk(clients()).retain(|c| c.eid != victim.eid);
+    }
+
+    #[test]
+    fn cross_dim_leash_knot_and_cart_cannot_be_broken() {
+        let _guard = world_guard();
+        let (attacker, _a) = crate::effect_tests::client_pair();
+        let attacker = Arc::new(attacker);
+        *lk(&attacker.dim) = DimId::Nether;
+
+        let knot_eid = 899_031;
+        lk(leash_knots()).insert(knot_eid, (DimId::Overworld, (0, 70, 0)));
+        play_c2s_use_entity_attack(&attacker, knot_eid, 0);
+        assert!(lk(leash_knots()).contains_key(&knot_eid));
+        lk(leash_knots()).remove(&knot_eid);
+
+        let cart_eid = 899_032;
+        lk(generated_content()).carts.push(generated_content::Cart::new_in_dim(
+            cart_eid,
+            [7u8; 16],
+            (0, 70, 0),
+            0,
+            DimId::Overworld,
+        ));
+        play_c2s_use_entity_attack(&attacker, cart_eid, 0);
+        assert!(lk(generated_content()).carts.iter().any(|c| c.eid == cart_eid));
+        lk(generated_content()).carts.retain(|c| c.eid != cart_eid);
+    }
+
+    #[test]
+    fn flat_ground_packet_critical_is_rejected() {
+        let _guard = world_guard();
+        let (attacker, _a) = crate::effect_tests::client_pair();
+        // Spoofed grounded=false with tiny micro-hop fall distance <= 0.0625.
+        *lk(&attacker.pos) = (0.0, 70.0, 0.0, 0.0, 0.0, false);
+        *lk(&attacker.fall_from) = 70.05;
+        assert!(!player_melee_critical(&attacker, 1.0));
+    }
+
+    #[test]
+    fn interact_at_uses_entity_relative_coords_and_validates_bounds() {
+        let _guard = world_guard();
+        let (me, _rx) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *lk(&me.pos) = (1000.0, 64.0, -500.0, 0.0, 0.0, true);
+        let cart_eid = 899_033;
+        lk(generated_content()).carts.push(generated_content::Cart::new_in_dim(
+            cart_eid,
+            [9u8; 16],
+            (1000, 64, -500),
+            0,
+            DimId::Overworld,
+        ));
+
+        // Non-finite or out-of-local-bounds offset is rejected.
+        play_c2s_use_entity_action(
+            &me,
+            0,
+            ServerboundInteract::InteractAt {
+                target: cart_eid,
+                at: [f32::NAN, 0.0, 0.0],
+                hand: 0,
+                using_secondary_action: false,
+            },
+        );
+        assert!(lk(&me.open_chest).is_none());
+
+        play_c2s_use_entity_action(
+            &me,
+            0,
+            ServerboundInteract::InteractAt {
+                target: cart_eid,
+                at: [5.0, 0.0, 0.0],
+                hand: 0,
+                using_secondary_action: false,
+            },
+        );
+        assert!(lk(&me.open_chest).is_none());
+
+        // Valid entity-relative offset far from world origin is accepted.
+        play_c2s_use_entity_action(
+            &me,
+            0,
+            ServerboundInteract::InteractAt {
+                target: cart_eid,
+                at: [0.1, 0.3, -0.1],
+                hand: 0,
+                using_secondary_action: false,
+            },
+        );
+        assert!(lk(&me.open_chest).is_some());
+
+        lk(generated_content()).carts.retain(|c| c.eid != cart_eid);
     }
 }
 

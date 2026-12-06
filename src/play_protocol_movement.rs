@@ -203,6 +203,9 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
     let me = Arc::clone(cx.me);
     // look: yaw,pitch only
     if b.len() >= 9 {
+        if !cx.move_guard.allow_tick(TICK.load(Ordering::Relaxed)) {
+            return PlayPacketControl::Skip;
+        }
         let (Some(yaw_b), Some(pitch_b)) = (
             b.first_chunk::<4>(),
             b.get(4..).and_then(|s| s.first_chunk::<4>()),
@@ -225,24 +228,24 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
-        let at = {
-            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            (p.0, p.1, p.2)
-        };
-        let gnd = ac_effective_ground(&me, at, b[8] != 0);
+        let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let gnd = ac_effective_ground(&me, (before.0, before.1, before.2), b[8] != 0);
         let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
         let prev_gnd = p.5;
         p.3 = yaw;
         p.4 = pitch;
         p.5 = gnd;
-        let (px, py, pz, g) = (p.0, p.1, p.2, p.5);
+        let after = *p;
         drop(p);
         drop(teleport);
         landing::player_move(&me, prev_gnd);
-        broadcast_seen(me.eid, |_c| {
-            (0x70, entity_teleport(me.eid, px, py, pz, yaw, pitch, g))
-        });
-        broadcast_seen(me.eid, |_c| (0x48, head_rot(me.eid, yaw)));
+        if ingress_guard::movement_pose_changed(before, after) {
+            let (px, py, pz, g) = (after.0, after.1, after.2, after.5);
+            broadcast_seen(me.eid, |_c| {
+                (0x70, entity_teleport(me.eid, px, py, pz, yaw, pitch, g))
+            });
+            broadcast_seen(me.eid, |_c| (0x48, head_rot(me.eid, yaw)));
+        }
     }
     PlayPacketControl::Handled
 }
@@ -299,6 +302,9 @@ fn play_c2s_player_flying(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
     let me = Arc::clone(cx.me);
     // flying: onGround only
     if !b.is_empty() {
+        if !cx.move_guard.allow_tick(TICK.load(Ordering::Relaxed)) {
+            return PlayPacketControl::Skip;
+        }
         if awaiting_teleport_gate(&me) {
             return PlayPacketControl::Skip;
         }
@@ -327,7 +333,9 @@ fn play_c2s_move_vehicle(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     // vehicle. `step_live_vehicle` runs the vanilla speed gate and
     // credits the carry to anti-cheat, so riding never trips the
     // mover checks.
-    //
+    if !cx.move_guard.allow_tick(TICK.load(Ordering::Relaxed)) {
+        return PlayPacketControl::Skip;
+    }
     // `handleMoveVehicle` starts with the same `updateAwaitingTeleport`
     // gate the foot frames take, so a vehicle frame cannot move anything
     // while the client is still being placed.

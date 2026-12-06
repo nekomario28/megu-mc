@@ -732,6 +732,18 @@ fn ac_block_name(state: u32) -> &'static str {
         .unwrap_or("")
 }
 
+fn ac_riptide_active(has_riptide: bool, in_water: bool, is_overworld_rain: bool) -> bool {
+    has_riptide && (in_water || is_overworld_rain)
+}
+
+fn ac_soul_speed_effective(enchant_lvl: i64, on_soul_block: bool) -> i64 {
+    if on_soul_block {
+        enchant_lvl
+    } else {
+        0
+    }
+}
+
 fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     let mut s = AcMoverState::vanilla();
     if let Some(map) = attrs().lock().unwrap_or_else(|e| e.into_inner()).get(&format!("p:{}", me.name)) {
@@ -763,22 +775,26 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
             _ => {}
         }
     }
-    {
+    let (soul_speed_lvl, has_riptide) = {
         let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let held = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut soul_lvl = 0;
         if let Some((_, _, comps)) = inv.get(&8) {
             s.depth_strider = enchant_level(comps, 7);
-            s.soul_speed = enchant_level(comps, 35);
+            soul_lvl = enchant_level(comps, 35);
         }
-        s.riptide = [36 + held, 45]
+        let riptide = [36 + held, 45]
             .iter()
             .filter_map(|slot| inv.get(slot))
             .any(|(_, _, comps)| enchant_level(comps, 31) > 0);
-    }
+        (soul_lvl, riptide)
+    };
     s.gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     s.game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let mut in_water = false;
+    let mut on_soul_block = false;
     for dy in [-1.0f64, 0.0, 1.0] {
         let raw_name = ac_block_name(block_at_dim(dim, bx, (y + dy).floor() as i32, bz));
         if !raw_name.is_empty() && !raw_name.starts_with("minecraft:") {
@@ -789,13 +805,22 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
         if dy < 0.5 && name.contains("ice") {
             s.slippery = true;
         }
+        if dy < 0.5 && (name == "soul_sand" || name == "soul_soil") {
+            on_soul_block = true;
+        }
         if name == "slime_block" || name.ends_with("_bed") || name == "honey_block" {
             s.bouncy = true;
         }
         if dy > -0.5 && (name == "water" || name == "lava" || name == "bubble_column") {
             s.in_fluid = true;
+            if name == "water" || name == "bubble_column" {
+                in_water = true;
+            }
         }
     }
+    let is_overworld_rain = dim == DimId::Overworld && RAINING.load(Ordering::Relaxed) > 0;
+    s.riptide = ac_riptide_active(has_riptide, in_water, is_overworld_rain);
+    s.soul_speed = ac_soul_speed_effective(soul_speed_lvl, on_soul_block);
     // Under the feet for a step or two: slime/beds bounce from below; modded blocks
     // (belts/elevators/contraptions) keep generous transport allowance.
     let below = ac_block_name(block_at_dim(dim, bx, (y - 2.0).floor() as i32, bz));
@@ -821,6 +846,7 @@ struct AcMoveState {
     bonus_until: Option<Instant>,
     grace_until: Option<Instant>,
     slippery_until: Option<Instant>,
+    riptide_until: Option<Instant>,
     mod_transport_until: Option<Instant>,
     carried_until: Option<Instant>,
     last: Option<Instant>,
@@ -835,6 +861,7 @@ impl Default for AcMoveState {
             bonus_until: None,
             grace_until: None,
             slippery_until: None,
+            riptide_until: None,
             mod_transport_until: None,
             carried_until: None,
             last: None,
@@ -1275,31 +1302,20 @@ impl LagCompensationState {
         self.consecutive_spike_ticks <= MAX_CONSECUTIVE_LAG_SPIKES
     }
 
-    /// The envelope multiplier for `tick_ms`/`player_rtt_ms` under this state's
-    /// spike history: exactly 1.0 when nothing is lagging, proportional to the
-    /// missed ticks while lagging, hard-capped, and collapsed back to 1.0 once
-    /// the consecutive-spike window runs out.
-    fn multiplier(&self, tick_ms: u32, player_rtt_ms: u32) -> f64 {
-        if tick_ms <= LAG_TICK_HEALTHY_MS && player_rtt_ms <= LAG_RTT_HEALTHY_MS {
-            return 1.0;
-        }
-        if tick_ms > LAG_TICK_HEALTHY_MS && !self.spike_window_open() {
+    /// The envelope multiplier for server `tick_ms` under this state's spike
+    /// history: exactly 1.0 when the server tick is healthy, proportional to
+    /// the missed ticks while lagging, hard-capped, and collapsed back to 1.0
+    /// once the consecutive-spike window runs out. Client-controlled KeepAlive
+    /// RTT never inflates sustained movement rates (it widens `burst_ticks`
+    /// via [`ac_rtt_burst_ticks`] instead).
+    fn multiplier(&self, tick_ms: u32, _player_rtt_ms: u32) -> f64 {
+        if tick_ms <= LAG_TICK_HEALTHY_MS || !self.spike_window_open() {
             return 1.0;
         }
         // One missed tick per 50 ms of overrun: a 150 ms tick admits ~3x burst.
         // Past `LAG_TICK_SPIKE_MAX_MS` the hard cap is already saturated.
-        let tick_mult = if tick_ms > LAG_TICK_HEALTHY_MS {
-            tick_ms.min(LAG_TICK_SPIKE_MAX_MS) as f64 / 50.0
-        } else {
-            1.0
-        };
-        // One burst tick per 200 ms of round-trip: 600 ms admits ~3x burst.
-        let rtt_mult = if player_rtt_ms > LAG_RTT_HEALTHY_MS {
-            player_rtt_ms.min(LAG_RTT_SPIKE_MAX_MS) as f64 / 200.0
-        } else {
-            1.0
-        };
-        tick_mult.max(rtt_mult).min(MAX_LAG_COMP_MULTIPLIER)
+        let tick_mult = tick_ms.min(LAG_TICK_SPIKE_MAX_MS) as f64 / 50.0;
+        tick_mult.min(MAX_LAG_COMP_MULTIPLIER)
     }
 
     /// `base_max_speed` widened by `multiplier`: returned untouched (exact
@@ -1364,6 +1380,20 @@ fn ac_rtts() -> &'static Mutex<HashMap<i32, u32>> {
 /// Record a player's measured round-trip (ms) for lag compensation.
 fn ac_note_player_rtt_ms(eid: i32, rtt_ms: u32) {
     ac_rtts().lock().unwrap_or_else(|e| e.into_inner()).insert(eid, rtt_ms);
+}
+
+/// Maximum extra `burst_ticks` granted for client-reported KeepAlive RTT.
+const LAG_RTT_BURST_MAX_TICKS: f64 = 20.0;
+
+/// Extra `burst_ticks` tolerance for a player's measured KeepAlive RTT.
+/// Returns `0.0` on a healthy connection (`<= LAG_RTT_HEALTHY_MS`), and scales
+/// up to [`LAG_RTT_BURST_MAX_TICKS`] without inflating sustained speed rates.
+fn ac_rtt_burst_ticks(player_rtt_ms: u32) -> f64 {
+    if player_rtt_ms <= LAG_RTT_HEALTHY_MS {
+        return 0.0;
+    }
+    let bounded_ms = player_rtt_ms.min(LAG_RTT_SPIKE_MAX_MS.saturating_mul(2)) as f64;
+    (bounded_ms / 50.0).min(LAG_RTT_BURST_MAX_TICKS)
 }
 
 fn ac_player_rtt_ms(eid: i32) -> u32 {
@@ -1937,6 +1967,48 @@ fn ac_resync_block(me: &Client, dim: DimId, (x, y, z): BlockPos) {
 
 // ---------- ground and movement ----------
 
+fn ac_is_fluid_or_climbable_name(name: &str) -> bool {
+    matches!(
+        name,
+        "water"
+            | "lava"
+            | "bubble_column"
+            | "cobweb"
+            | "powder_snow"
+            | "scaffolding"
+            | "ladder"
+            | "vine"
+    ) || name.ends_with("_vines")
+        || name.ends_with("_vines_plant")
+}
+
+/// Only boats, chest boats, and shulkers have solid top collision surfaces a
+/// player can stand on in vanilla 1.21.1 (`Entity.canBeCollidedWith`).
+fn ac_etype_is_collidable_platform(etype: i64) -> bool {
+    entity_spec_by_id(etype).is_some_and(|spec| {
+        matches!(
+            spec.name.strip_prefix("minecraft:").unwrap_or(spec.name),
+            "boat" | "chest_boat" | "shulker"
+        )
+    })
+}
+
+fn ac_on_aeronautics_subworld(eid: i32) -> bool {
+    #[cfg(feature = "create-offload")]
+    {
+        crate::aeronautics_bridge_raw()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passengers
+            .contains_key(&eid)
+    }
+    #[cfg(not(feature = "create-offload"))]
+    {
+        let _ = eid;
+        false
+    }
+}
+
 /// Server-side on-ground: a collision box under the player's feet (with a small margin
 /// for edges and latency), or a fluid/climbable cell that cancels fall damage anyway.
 fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
@@ -1953,19 +2025,7 @@ fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
                     continue;
                 }
                 let name = reg.name_of(st).trim_start_matches("minecraft:");
-                if matches!(
-                    name,
-                    "water"
-                        | "lava"
-                        | "bubble_column"
-                        | "cobweb"
-                        | "powder_snow"
-                        | "scaffolding"
-                        | "ladder"
-                        | "vine"
-                ) || name.ends_with("_vines")
-                    || name.ends_with("_vines_plant")
-                {
+                if ac_is_fluid_or_climbable_name(name) {
                     return true;
                 }
                 for (bmin, bmax) in reg.collision_boxes(st) {
@@ -1986,13 +2046,207 @@ fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
             }
         }
     }
-    // Boats, minecarts, shulkers and the like can carry a player.
+    // Collidable platform entities (boats, chest boats, shulkers) can support a player.
     mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| {
-        m.dim == dim && {
+        m.dim == dim && ac_etype_is_collidable_platform(m.etype) && {
             let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
             (mx - x).abs() < 1.6 && (mz - z).abs() < 1.6 && my <= y + 0.1 && my >= y - 2.5
         }
     })
+}
+
+/// Pure geometry probe for [`ac_solid_ground_underfoot`]: checks a tight 0.05-block
+/// slice directly beneath the player's footprint against non-fluid, non-climbable
+/// solid collision boxes.
+fn ac_solid_ground_underfoot_with<F, I>((x, y, z): (f64, f64, f64), mut solid_boxes_at: F) -> bool
+where
+    F: FnMut(i32, i32, i32) -> Option<I>,
+    I: IntoIterator<Item = ([f64; 3], [f64; 3])>,
+{
+    let min = [x - 0.3, y - 0.05, z - 0.3];
+    let max = [x + 0.3, y + 1.0e-4, z + 0.3];
+    for by in (min[1].floor() as i32 - 1)..=(max[1].floor() as i32) {
+        for bz in (min[2].floor() as i32)..=(max[2].floor() as i32) {
+            for bx in (min[0].floor() as i32)..=(max[0].floor() as i32) {
+                let Some(boxes) = solid_boxes_at(bx, by, bz) else {
+                    continue;
+                };
+                for (bmin, bmax) in boxes {
+                    let wmin = [
+                        bx as f64 + bmin[0],
+                        by as f64 + bmin[1],
+                        bz as f64 + bmin[2],
+                    ];
+                    let wmax = [
+                        bx as f64 + bmax[0],
+                        by as f64 + bmax[1],
+                        bz as f64 + bmax[2],
+                    ];
+                    if (0..3).all(|i| wmin[i] < max[i] && wmax[i] > min[i]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a solid (non-fluid, non-climbable) block lies directly beneath the
+/// player's footprint, used to override spoofed `on_ground = false` claims.
+fn ac_solid_ground_underfoot(dim: DimId, pos: (f64, f64, f64)) -> bool {
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    ac_solid_ground_underfoot_with(pos, |bx, by, bz| {
+        let st = block_at_dim(dim, bx, by, bz);
+        if reg.is_air(st) {
+            return None;
+        }
+        let name = reg.name_of(st).trim_start_matches("minecraft:");
+        if ac_is_fluid_or_climbable_name(name) {
+            return None;
+        }
+        Some(reg.collision_boxes(st))
+    })
+}
+
+/// Whether the destination pose AABB (shrunk by `1e-3`) intersects any solid
+/// block collision box in a cell that the `from` AABB did not already intersect.
+/// Exempting cells already overlapping `from` prevents false flags when pistons,
+/// doors, trapdoors, or falling blocks close around a player.
+fn ac_aabb_collides_new_solid<F, I>(
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    height: f64,
+    mut boxes_at: F,
+) -> bool
+where
+    F: FnMut(i32, i32, i32) -> I,
+    I: IntoIterator<Item = ([f64; 3], [f64; 3])>,
+{
+    const EPS: f64 = 1.0e-3;
+    let half = 0.3 - EPS;
+    let h = (height - EPS).max(EPS);
+    let to_min = [to.0 - half, to.1 + EPS, to.2 - half];
+    let to_max = [to.0 + half, to.1 + h, to.2 + half];
+    let from_min = [from.0 - half, from.1 + EPS, from.2 - half];
+    let from_max = [from.0 + half, from.1 + h, from.2 + half];
+
+    let min_bx = to_min[0].floor() as i32;
+    let max_bx = to_max[0].floor() as i32;
+    let min_by = to_min[1].floor() as i32 - 1;
+    let max_by = to_max[1].floor() as i32;
+    let min_bz = to_min[2].floor() as i32;
+    let max_bz = to_max[2].floor() as i32;
+
+    // O(1) cell bound around the player's pose box.
+    if (max_bx - min_bx) > 3 || (max_by - min_by) > 4 || (max_bz - min_bz) > 3 {
+        return false;
+    }
+
+    for by in min_by..=max_by {
+        for bz in min_bz..=max_bz {
+            for bx in min_bx..=max_bx {
+                let mut hits_to = false;
+                let mut hits_from = false;
+                for (bmin, bmax) in boxes_at(bx, by, bz) {
+                    let wmin = [
+                        bx as f64 + bmin[0],
+                        by as f64 + bmin[1],
+                        bz as f64 + bmin[2],
+                    ];
+                    let wmax = [
+                        bx as f64 + bmax[0],
+                        by as f64 + bmax[1],
+                        bz as f64 + bmax[2],
+                    ];
+                    if (0..3).all(|i| wmin[i] < to_max[i] && wmax[i] > to_min[i]) {
+                        hits_to = true;
+                    }
+                    if (0..3).all(|i| wmin[i] < from_max[i] && wmax[i] > from_min[i]) {
+                        hits_from = true;
+                    }
+                }
+                if hits_to && !hits_from {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ac_player_pose_height(me: &Client, dim: DimId, from: (f64, f64, f64), state: &AcMoverState) -> f64 {
+    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sprinting = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    if state.gliding || state.riptide || (sprinting && state.in_fluid) {
+        return 0.6;
+    }
+    if sneaking {
+        return if player_pose_fits(dim, from.0, from.1, from.2, 1.5) {
+            1.5
+        } else {
+            0.6
+        };
+    }
+    if player_pose_fits(dim, from.0, from.1, from.2, 1.8) {
+        1.8
+    } else if player_pose_fits(dim, from.0, from.1, from.2, 1.5) {
+        1.5
+    } else {
+        0.6
+    }
+}
+
+fn ac_dest_collides_solid(
+    me: &Client,
+    dim: DimId,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    state: &AcMoverState,
+) -> bool {
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    let height = ac_player_pose_height(me, dim, from, state);
+    ac_aabb_collides_new_solid(from, to, height, |bx, by, bz| {
+        let st = block_at_dim(dim, bx, by, bz);
+        if reg.is_air(st) {
+            None
+        } else {
+            Some(reg.collision_boxes(st))
+        }
+        .into_iter()
+        .flatten()
+    })
+}
+
+/// Whether moving from `from` to `to` violates the live world border
+/// `(min_x, min_z, max_x, max_z)` beyond a `0.5`-block margin. If the player is
+/// already outside a shrinking border, strictly inward recovery moves are allowed.
+fn ac_world_border_violation(
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    bounds: (f64, f64, f64, f64),
+) -> bool {
+    const MARGIN: f64 = 0.5;
+    let (min_x, min_z, max_x, max_z) = bounds;
+    let to_dx = (min_x - to.0).max(to.0 - max_x).max(0.0);
+    let to_dz = (min_z - to.2).max(to.2 - max_z).max(0.0);
+    if to_dx <= MARGIN && to_dz <= MARGIN {
+        return false;
+    }
+    let from_dx = (min_x - from.0).max(from.0 - max_x).max(0.0);
+    let from_dz = (min_z - from.2).max(from.2 - max_z).max(0.0);
+    if (from_dx > MARGIN || from_dz > MARGIN)
+        && to_dx <= from_dx + 1.0e-6
+        && to_dz <= from_dz + 1.0e-6
+        && (to_dx + to_dz) < (from_dx + from_dz) - 1.0e-6
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2005,11 +2259,15 @@ enum AcMoveVerdict {
 
 /// On-ground for packets that carry no position (look / status-only).
 fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool {
-    if !claimed || ac_policy(AcCheckId::NoFall, ac_checked_preset(me)).is_none() {
+    if ac_policy(AcCheckId::NoFall, ac_checked_preset(me)).is_none() {
         return claimed;
     }
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    claimed && ac_server_supported(dim, pos)
+    if claimed {
+        ac_server_supported(dim, pos)
+    } else {
+        ac_solid_ground_underfoot(dim, pos)
+    }
 }
 
 fn ac_check_move(
@@ -2027,33 +2285,67 @@ fn ac_check_move(
         };
     }
     let now = Instant::now();
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let on_subworld = ac_on_aeronautics_subworld(me.eid);
     if let Some(p) = movement {
+        let allow_flight = live_allow_flight();
+        let bounds = world_border()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bounds(border_now_ms());
+        if ac_world_border_violation(from, to, bounds)
+            && ac_flag(me, AcCheckId::Movement, 2.0, "moved outside world border")
+        {
+            return AcMoveVerdict::Setback;
+        }
         let mut state = ac_capture(me, to);
-        let (slippery, mod_transport) = ac_with_player(me, |ac| {
+        let (slippery, riptide, mod_transport, carried, in_grace) = ac_with_player(me, |ac| {
             if state.slippery {
                 ac.moves.slippery_until = Some(now + Duration::from_secs(2));
+            }
+            if state.riptide {
+                ac.moves.riptide_until = Some(now + Duration::from_millis(1500));
             }
             if state.mod_transport {
                 ac.moves.mod_transport_until = Some(now + Duration::from_millis(1500));
             }
             (
                 ac.moves.slippery_until.is_some_and(|t| now < t),
+                ac.moves.riptide_until.is_some_and(|t| now < t),
                 ac.moves.mod_transport_until.is_some_and(|t| now < t),
+                ac.moves.carried_until.is_some_and(|t| now < t),
+                ac.moves.fresh || ac.moves.grace_until.is_some_and(|t| now < t),
             )
         });
         state.slippery = slippery;
+        state.riptide = riptide;
         if mod_transport {
             state.mod_transport = true;
             state.unknown_modifiers = true;
         }
+        // Solid-block collision check: exempt spectators, Aeronautics/subworld
+        // contraption riders, allow-flight servers, carried/grace frames, and
+        // any block cell the `from` AABB already intersected.
+        let collision_exempt = state.game_mode == 3
+            || state.mod_transport
+            || carried
+            || on_subworld
+            || allow_flight
+            || in_grace
+            || vehicle_of(me.eid).is_some();
+        if !collision_exempt
+            && ac_dest_collides_solid(me, dim, from, to, &state)
+            && ac_flag(me, AcCheckId::Movement, 1.5, "moved into solid block")
+        {
+            return AcMoveVerdict::Setback;
+        }
         let allowance = AcAllowance::from_state(&state);
-        // Lag compensation: a measured tick spike or latency burst widens the
-        // burst envelope by the missed ticks (hard-capped and time-bounded, so
-        // a real speed hack still runs out). A healthy server and a quiet
-        // connection leave the allowance bit-exact.
+        // Lag compensation: a measured server tick spike widens the allowance
+        // by the missed ticks (hard-capped and time-bounded). Client-reported
+        // KeepAlive RTT never inflates sustained speed rates — it only widens
+        // `burst_ticks` (capped at 20.0).
         let allowance = {
-            let lag =
-                ac_effective_speed_allowance(1.0, ac_last_tick_ms(), ac_player_rtt_ms(me.eid));
+            let lag = ac_effective_speed_allowance(1.0, ac_last_tick_ms(), 0);
             if lag > 1.0 {
                 AcAllowance {
                     horizontal: allowance.horizontal * lag,
@@ -2064,11 +2356,20 @@ fn ac_check_move(
                 allowance
             }
         };
+        let mut policy = p;
+        policy.burst_ticks += ac_rtt_burst_ticks(ac_player_rtt_ms(me.eid));
         let need = [
             (to.0 - from.0).hypot(to.2 - from.2),
             (to.1 - from.1).max(0.0),
             (from.1 - to.1).max(0.0),
         ];
+        // When `allow_flight` is on or the player is on an Aeronautics subworld,
+        // exempt vertical flight/elevator motion (still catching >64b/t crashers).
+        let eval_need = if (allow_flight || on_subworld) && need[1] <= 64.0 && need[2] <= 64.0 {
+            [need[0], 0.0, 0.0]
+        } else {
+            need
+        };
         // v2 strict 1-tick envelope over the same mover state, per elapsed
         // tick, honoring the live `AcModGrantToken`. A move the token
         // bucket absorbed but the deterministic predictor calls impossible
@@ -2076,7 +2377,9 @@ fn ac_check_move(
         let (v2_exempt, verdict) = ac_with_player(me, |ac| {
             let exempt = ac.moves.fresh
                 || ac.moves.grace_until.is_some_and(|t| now < t)
-                || state.unknown_modifiers;
+                || state.unknown_modifiers
+                || allow_flight
+                || on_subworld;
             let ticks = ac
                 .moves
                 .last
@@ -2102,7 +2405,11 @@ fn ac_check_move(
                 levitation_level: state.levitation_level,
                 flying: matches!(state.game_mode, 1 | 3),
             };
-            let per_tick = [need[0] / ticks, need[1] / ticks, need[2] / ticks];
+            let per_tick = [
+                eval_need[0] / ticks,
+                eval_need[1] / ticks,
+                eval_need[2] / ticks,
+            ];
             let verdict = megu_core::anticheat_v2::PhysicsPredictionStep::evaluate(
                 &env,
                 per_tick,
@@ -2116,7 +2423,7 @@ fn ac_check_move(
             }
             (exempt, verdict)
         });
-        let excess = ac_with_player(me, |ac| ac.moves.evaluate(now, &allowance, &p, need));
+        let excess = ac_with_player(me, |ac| ac.moves.evaluate(now, &allowance, &policy, eval_need));
         if let Some(excess) = excess {
             let detail = format!(
                 "moved h={:.2} up={:.2} down={:.2}, {excess:.2} over limit {:.2}/{:.2}/{:.2} per tick",
@@ -2152,23 +2459,27 @@ fn ac_check_move(
         );
     }
     let mut ground = claimed_ground;
-    if nofall.is_some() && claimed_ground {
-        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let carried = ac_with_player(me, |ac| {
-            ac.moves.carried_until.is_some_and(|t| now < t)
-        });
-        let supported = carried || ac_server_supported(dim, to);
-        if !supported {
-            ground = false;
-            let falling = from.1 - to.1 > 0.05;
-            let report =
-                falling && ac_with_player(me, |ac| !std::mem::replace(&mut ac.nofall_reported, true));
-            if report && !ac_flag(me, AcCheckId::NoFall, 2.0, "claimed on-ground while falling") {
-                // dry run: leave the client's claim alone
-                ground = claimed_ground;
+    if nofall.is_some() {
+        if claimed_ground {
+            let carried = ac_with_player(me, |ac| {
+                ac.moves.carried_until.is_some_and(|t| now < t)
+            });
+            let supported = carried || on_subworld || ac_server_supported(dim, to);
+            if !supported {
+                ground = false;
+                let falling = from.1 - to.1 > 0.05;
+                let report = falling
+                    && ac_with_player(me, |ac| !std::mem::replace(&mut ac.nofall_reported, true));
+                if report && !ac_flag(me, AcCheckId::NoFall, 2.0, "claimed on-ground while falling")
+                {
+                    // dry run: leave the client's claim alone
+                    ground = claimed_ground;
+                }
+            } else {
+                ac_with_player(me, |ac| ac.nofall_reported = false);
             }
-        } else {
-            ac_with_player(me, |ac| ac.nofall_reported = false);
+        } else if to.1 <= from.1 + 1.0e-4 && ac_solid_ground_underfoot(dim, to) {
+            ground = true;
         }
     }
     AcMoveVerdict::Accept { ground }
@@ -2412,10 +2723,38 @@ pub(crate) struct AcCreativeSanitize {
     pub components_removed: usize,
 }
 
+/// Sanitize a structured 1.21.1 `minecraft:attribute_modifiers` (`12`)
+/// component payload for non-OP creative players: drop non-finite (`NaN`/`Inf`)
+/// entries, clamp finite amounts into `±AC_ATTR_AMOUNT_MAX`, and fail closed
+/// (`None`) on unparseable or oversized payloads.
+fn ac_sanitize_attr_modifiers_component(data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > AC_NBT_MAX_PAYLOAD {
+        return None;
+    }
+    let mut comp = attr_modifiers_parse(data)?;
+    let mut changed = false;
+    comp.modifiers.retain_mut(|m| {
+        if !m.amount.is_finite() {
+            changed = true;
+            return false;
+        }
+        let clamped = m.amount.clamp(-AC_ATTR_AMOUNT_MAX, AC_ATTR_AMOUNT_MAX);
+        if clamped != m.amount {
+            m.amount = clamped;
+            changed = true;
+        }
+        true
+    });
+    if !changed {
+        return Some(data.to_vec());
+    }
+    Some(attr_modifiers_data(&comp))
+}
+
 /// Creative `set_creative_slot` hardening. The count clamp applies to
-/// every submitter; the NBT strip applies only to non-operators
-/// (`perm_level < 2`), so creative clients cannot paste command blocks,
-/// spawners, spawn data or 100k-damage attribute modifiers into items.
+/// every submitter; the NBT and structured attribute-modifier strip applies
+/// only to non-operators (`perm_level < 2`), so creative clients cannot paste
+/// command blocks, spawners, spawn data or 100k-damage attribute modifiers.
 pub(crate) fn ac_sanitize_creative_item(st: &mut Stack, perm_level: u8) -> AcCreativeSanitize {
     let mut out = AcCreativeSanitize::default();
     let max = item_stack_max(st.0, &st.2);
@@ -2440,6 +2779,19 @@ pub(crate) fn ac_sanitize_creative_item(st: &mut Stack, perm_level: u8) -> AcCre
     for (ty, data) in std::mem::take(&mut st.2) {
         if AC_NBT_COMPONENTS.contains(&ty) {
             match ac_sanitize_nbt_payload(&data) {
+                Some(clean) => {
+                    if clean != data {
+                        out.was_sanitized = true;
+                    }
+                    kept.push((ty, clean));
+                }
+                None => {
+                    out.components_removed += 1;
+                    out.was_sanitized = true;
+                }
+            }
+        } else if ty == COMP_ATTRIBUTE_MODIFIERS {
+            match ac_sanitize_attr_modifiers_component(&data) {
                 Some(clean) => {
                     if clean != data {
                         out.was_sanitized = true;
@@ -2753,15 +3105,16 @@ mod anticheat_unit_tests {
         assert_eq!(ac_effective_speed_allowance(0.5, 150, 0), 1.5);
         assert_eq!(ac_effective_speed_allowance(0.5, 500, 0), 1.5);
         assert_eq!(ac_effective_speed_allowance(0.5, 60_000, 0), 1.5);
-        // rtt_ms/200: 300 ms admits 1.5x, 600 ms hits the cap.
-        assert_eq!(ac_effective_speed_allowance(0.5, 0, 300), 0.75);
-        assert_eq!(ac_effective_speed_allowance(0.5, 0, 600), 1.5);
-        assert_eq!(ac_effective_speed_allowance(0.5, 0, 999_999), 1.5);
-        // Sources take the max under the cap, never multiply together past it.
+        // Client-reported RTT never inflates sustained movement rates; it only
+        // adds capped burst_ticks tolerance via `ac_rtt_burst_ticks`.
+        assert_eq!(ac_effective_speed_allowance(0.5, 0, 300), 0.5);
+        assert_eq!(ac_effective_speed_allowance(0.5, 0, 600), 0.5);
+        assert_eq!(ac_effective_speed_allowance(0.5, 0, 999_999), 0.5);
         assert_eq!(ac_effective_speed_allowance(0.5, 500, 600), 1.5);
-        // Just inside the transient bands still helps a little.
         assert!(ac_effective_speed_allowance(0.5, 60, 0) > 0.5);
-        assert!(ac_effective_speed_allowance(0.5, 0, 250) > 0.5);
+        assert_eq!(ac_rtt_burst_ticks(150), 0.0);
+        assert!(ac_rtt_burst_ticks(250) > 0.0);
+        assert_eq!(ac_rtt_burst_ticks(999_999), LAG_RTT_BURST_MAX_TICKS);
     }
 
     /// The consecutive-spike window bounds abuse: once spikes run past
@@ -2810,14 +3163,16 @@ mod anticheat_unit_tests {
         assert_eq!(ac_player_rtt_ms(eid), 300);
         assert_eq!(
             ac_effective_speed_allowance(0.5, 50, ac_player_rtt_ms(eid)),
-            0.75
+            0.5
         );
+        assert_eq!(ac_rtt_burst_ticks(ac_player_rtt_ms(eid)), 6.0);
         ac_forget(eid);
         assert_eq!(ac_player_rtt_ms(eid), 0);
         assert_eq!(
             ac_effective_speed_allowance(0.5, 50, ac_player_rtt_ms(eid)),
             0.5
         );
+        assert_eq!(ac_rtt_burst_ticks(ac_player_rtt_ms(eid)), 0.0);
         ops2_reset_lag();
     }
 
@@ -3088,5 +3443,141 @@ mod anticheat_unit_tests {
             }
         }
         assert!(count <= 2, "40 hits in 3.2 s may page at most twice: {count}");
+    }
+
+    #[test]
+    fn w7_solid_block_collision_exempts_from_cells_and_flags_new_walls() {
+        let full_cube = [([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])];
+        let wall_at_x2 = |bx: i32, by: i32, _bz: i32| {
+            if bx == 2 && (by == 64 || by == 65) {
+                full_cube.as_slice().iter().copied()
+            } else {
+                [].as_slice().iter().copied()
+            }
+        };
+        // Walking cleanly up to x = 1.7 (player right edge touches x = 2.0) is clear.
+        assert!(!ac_aabb_collides_new_solid(
+            (1.4, 64.0, 0.5),
+            (1.7, 64.0, 0.5),
+            1.8,
+            wall_at_x2
+        ));
+        // Phasing into the solid wall at x = 2.0 is caught.
+        assert!(ac_aabb_collides_new_solid(
+            (1.5, 64.0, 0.5),
+            (1.9, 64.0, 0.5),
+            1.8,
+            wall_at_x2
+        ));
+        // If `from` already overlapped that cell (piston/door/falling block), exempt it.
+        assert!(!ac_aabb_collides_new_solid(
+            (1.85, 64.0, 0.5),
+            (1.95, 64.0, 0.5),
+            1.8,
+            wall_at_x2
+        ));
+    }
+
+    #[test]
+    fn w7_world_border_allows_margin_and_strictly_inward_recovery() {
+        let bounds = (-100.0, -100.0, 100.0, 100.0);
+        // Inside or within the 0.5-block edge margin is allowed.
+        assert!(!ac_world_border_violation((99.5, 64.0, 0.0), (100.4, 64.0, 0.0), bounds));
+        // Crossing beyond the 0.5-block margin from inside is rejected.
+        assert!(ac_world_border_violation((99.5, 64.0, 0.0), (101.0, 64.0, 0.0), bounds));
+        // Already outside a shrinking border: strictly inward recovery is allowed.
+        assert!(!ac_world_border_violation((105.0, 64.0, 0.0), (104.5, 64.0, 0.0), bounds));
+        // Already outside: moving further outward or sideways is rejected.
+        assert!(ac_world_border_violation((105.0, 64.0, 0.0), (105.5, 64.0, 0.0), bounds));
+        assert!(ac_world_border_violation((105.0, 64.0, 0.0), (105.0, 64.0, 1.0), bounds));
+    }
+
+    #[test]
+    fn w7_symmetric_nofall_solid_underfoot_excludes_fluids_and_airborne() {
+        let full_cube = [([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])];
+        let floor_at_63 = |_bx: i32, by: i32, _bz: i32| {
+            if by == 63 {
+                Some(full_cube.as_slice().iter().copied())
+            } else {
+                None
+            }
+        };
+        // Standing directly on stone at y = 64.0 -> underfoot is solid (blocks spoofed false).
+        assert!(ac_solid_ground_underfoot_with((0.5, 64.0, 0.5), floor_at_63));
+        // Airborne 0.25 blocks above the floor -> NOT solid underfoot (legit crits/falls).
+        assert!(!ac_solid_ground_underfoot_with((0.5, 64.25, 0.5), floor_at_63));
+        // Fluids and climbables are excluded from solid ground override.
+        assert!(ac_is_fluid_or_climbable_name("water"));
+        assert!(ac_is_fluid_or_climbable_name("ladder"));
+        assert!(ac_is_fluid_or_climbable_name("weeping_vines_plant"));
+        assert!(!ac_is_fluid_or_climbable_name("stone"));
+    }
+
+    #[test]
+    fn w7_riptide_and_soul_speed_gated_on_environment() {
+        // Dry land in clear weather: Riptide and Soul Speed must stay inactive.
+        assert!(!ac_riptide_active(true, false, false));
+        assert!(ac_riptide_active(true, true, false));
+        assert!(ac_riptide_active(true, false, true));
+        assert!(!ac_riptide_active(false, true, true));
+        assert_eq!(ac_soul_speed_effective(3, false), 0);
+        assert_eq!(ac_soul_speed_effective(3, true), 3);
+    }
+
+    #[test]
+    fn w7_creative_structured_attribute_modifiers_clamped_and_nan_dropped() {
+        let stone = name_to_item("stone").unwrap();
+        let comp = AttributeModifiersComponent {
+            modifiers: vec![
+                ItemAttributeModifier {
+                    attribute_id: 0,
+                    modifier_id: "minecraft:sane".to_owned(),
+                    amount: 5.0,
+                    operation: ItemAttrOp::AddValue,
+                    slot: ItemAttrSlotGroup::MainHand,
+                },
+                ItemAttributeModifier {
+                    attribute_id: 0,
+                    modifier_id: "minecraft:huge".to_owned(),
+                    amount: 100_000.0,
+                    operation: ItemAttrOp::AddValue,
+                    slot: ItemAttrSlotGroup::MainHand,
+                },
+                ItemAttributeModifier {
+                    attribute_id: 0,
+                    modifier_id: "minecraft:nan".to_owned(),
+                    amount: f64::NAN,
+                    operation: ItemAttrOp::AddValue,
+                    slot: ItemAttrSlotGroup::MainHand,
+                },
+                ItemAttributeModifier {
+                    attribute_id: 0,
+                    modifier_id: "minecraft:inf".to_owned(),
+                    amount: f64::INFINITY,
+                    operation: ItemAttrOp::AddValue,
+                    slot: ItemAttrSlotGroup::MainHand,
+                },
+            ],
+            show_in_tooltip: true,
+        };
+        let payload = attr_modifiers_data(&comp);
+        let mut st: Stack = (stone, 1, vec![(COMP_ATTRIBUTE_MODIFIERS, payload.clone())]);
+        let r = ac_sanitize_creative_item(&mut st, 0);
+        assert!(r.was_sanitized);
+        assert_eq!(r.components_removed, 0);
+        let parsed = attr_modifiers_parse(&st.2[0].1).expect("sanitized component parses");
+        assert_eq!(parsed.modifiers.len(), 2, "NaN and Inf dropped, finite kept");
+        assert_eq!(parsed.modifiers[0].amount, 5.0);
+        assert_eq!(parsed.modifiers[1].amount, AC_ATTR_AMOUNT_MAX);
+        // Malformed structured component payload is dropped fail-closed for non-OP.
+        let mut bad: Stack = (stone, 1, vec![(COMP_ATTRIBUTE_MODIFIERS, vec![0xff, 0xff])]);
+        let r_bad = ac_sanitize_creative_item(&mut bad, 0);
+        assert_eq!(r_bad.components_removed, 1);
+        assert!(bad.2.is_empty());
+        // OP keeps structured attribute modifiers untouched.
+        let mut op_st: Stack = (stone, 1, vec![(COMP_ATTRIBUTE_MODIFIERS, payload.clone())]);
+        let r_op = ac_sanitize_creative_item(&mut op_st, 2);
+        assert!(!r_op.was_sanitized);
+        assert_eq!(op_st.2[0].1, payload);
     }
 }

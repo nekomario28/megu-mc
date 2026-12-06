@@ -1,14 +1,37 @@
+/// Cancel any active item use (shield blocking, eating, bow/crossbow/trident
+/// draw, and their tick/hand tracking) when the player switches hotbar slots,
+/// matching vanilla `ServerGamePacketListenerImpl::handleSetCarriedItem`.
+fn cancel_active_item_use(me: &Client) {
+    *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
+    me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
+    item_use_start_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&me.eid);
+    use_item_hand_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&me.eid);
+}
+
 fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     let mut held_slot = *cx.held_slot;
     // held_item_slot: i16 — `EntityEquipment.setChanged` for the
     // new main hand is emitted by the loop-head equipment diff.
-    if let Some(raw) = b.get(..2).and_then(|s| <[u8; 2]>::try_from(s).ok()) {
-        held_slot = i16::from_be_bytes(raw).clamp(0, 8);
-        *me.held.lock().unwrap_or_else(|e| e.into_inner()) = held_slot;
-        // `MapItem.inventoryTick` needs no help here: the per-tick pass in
-        // `map_inventory_tick` already tracks the map in this slot, and the
-        // selection change only decides which slot it reads next tick.
+    if let Ok(raw) = <[u8; 2]>::try_from(b) {
+        let next_slot = i16::from_be_bytes(raw);
+        if (0..=8).contains(&next_slot) {
+            if next_slot != held_slot {
+                cancel_active_item_use(&me);
+            }
+            held_slot = next_slot;
+            *me.held.lock().unwrap_or_else(|e| e.into_inner()) = held_slot;
+            // `MapItem.inventoryTick` needs no help here: the per-tick pass in
+            // `map_inventory_tick` already tracks the map in this slot, and the
+            // selection change only decides which slot it reads next tick.
+        }
     }
     *cx.held_slot = held_slot;
     PlayPacketControl::Handled
@@ -16,7 +39,11 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
 
 fn play_c2s_pick_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
+    if me.is_spectator() || *me.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        return PlayPacketControl::Handled;
+    }
     let mut held_slot = *cx.held_slot;
+    let prev_held = held_slot;
     // ServerboundPickItemPacket: one VarInt `slot` — an
     // `Inventory.items` index the client already resolved
     // (0..=8 hotbar, 9..=35 main inventory). The server runs
@@ -24,6 +51,9 @@ fn play_c2s_pick_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCon
     let mut sl = b;
     if let Some(slot) = read_varint(&mut sl) {
         pick_item(&me, &mut held_slot, slot);
+        if held_slot != prev_held {
+            cancel_active_item_use(&me);
+        }
     }
     *cx.held_slot = held_slot;
     PlayPacketControl::Handled
@@ -106,8 +136,11 @@ fn creative_drop_throttle_allows(eid: i32) -> bool {
 
 fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    // set_creative_slot: slot i16 + slot data (creative only)
-    if b.len() >= 3 && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    // set_creative_slot: slot i16 + slot data (alive creative only)
+    if b.len() >= 3
+        && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+        && *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+    {
         let Some((slot, mut st)) = slot_read_wire(b) else {
             return PlayPacketControl::Skip;
         };
@@ -695,8 +728,15 @@ fn play_c2s_window_click_mode0(
                     } else {
                         match sv {
                             None => {
-                                *m = (cv.0, 1.min(slot_cap(&cv)), cv.2.clone());
-                                *cur = (cv.0, cv.1 - 1, cv.2);
+                                let placed = 1.min(slot_cap(&cv));
+                                if placed > 0 {
+                                    *m = (cv.0, placed, cv.2.clone());
+                                    *cur = if cv.1 > placed {
+                                        (cv.0, cv.1 - placed, cv.2)
+                                    } else {
+                                        (0, 0, Vec::new())
+                                    };
+                                }
                             }
                             Some((si, sc, _cc)) => {
                                 if si == cv.0
@@ -704,7 +744,11 @@ fn play_c2s_window_click_mode0(
                                     && sc < slot_cap(&cv)
                                 {
                                     *m = (si, sc + 1, _cc);
-                                    *cur = (cv.0, cv.1 - 1, cv.2);
+                                    *cur = if cv.1 > 1 {
+                                        (cv.0, cv.1 - 1, cv.2)
+                                    } else {
+                                        (0, 0, Vec::new())
+                                    };
                                 }
                             }
                         }
@@ -757,6 +801,9 @@ fn play_c2s_window_click_mode0(
         return PlayPacketControl::Skip;
     }
     if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+        if slot != -999 && !(0..=45).contains(&slot) {
+            return PlayPacketControl::Skip;
+        }
         let mut grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
@@ -2041,6 +2088,9 @@ fn play_c2s_window_click_mode14(
         return PlayPacketControl::Skip;
     }
     // inventory window: 5-8 armor | 45 offhand | 1-4 craft | 9-44 inv
+    if !(0..=45).contains(&slot) {
+        return PlayPacketControl::Handled;
+    }
     {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
@@ -2229,7 +2279,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             return PlayPacketControl::Skip;
         };
         let click_tail = sl;
-        if me.is_spectator() {
+        if me.is_spectator() || *me.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             resend_container_content(&me, wid);
             return PlayPacketControl::Skip;
         }
@@ -2576,6 +2626,7 @@ fn play_c2s_window_click_mode5_clone(
         return PlayPacketControl::Handled;
     }
     let carried = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let slot_valid = (button & 3) != 1 || open_window_slot_stack(me, slot).is_some();
     let mut drag = me.drag.lock().unwrap_or_else(|e| e.into_inner());
     let mut painted = None;
     match button & 3 {
@@ -2589,7 +2640,7 @@ fn play_c2s_window_click_mode5_clone(
         }
         // QUICKCRAFT_HEADER_CONTINUE
         1 => {
-            if drag.0 == QUICKCRAFT_CLONE_START && !drag.1.contains(&slot) {
+            if drag.0 == QUICKCRAFT_CLONE_START && slot_valid && !drag.1.contains(&slot) {
                 drag.1.push(slot);
             }
         }
@@ -2980,6 +3031,237 @@ mod clone_click_tests {
         assert_eq!(
             *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
             (-1, Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod ac_hotbar_inventory_tests {
+    use super::*;
+
+    fn click_packet(window: u8, slot: i16, button: u8, mode: i32) -> Vec<u8> {
+        let mut body = vec![window];
+        write_varint(&mut body, 0);
+        body.extend_from_slice(&slot.to_be_bytes());
+        body.push(button);
+        write_varint(&mut body, i64::from(mode));
+        body
+    }
+
+    #[test]
+    fn hotbar_switch_cancels_active_item_use_and_rejects_out_of_range_slot() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let now = Instant::now();
+        *me.held.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        note_item_use_start(&me);
+        remember_use_item_hand(&me, 0);
+
+        let mut held_slot = 0i16;
+        let mut retry_chunks = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut keepalive_sent_at = None;
+        let mut view = 2i32;
+        let mut chat_throttle = connection_limits::ChatThrottle::new(now);
+        let mut move_guard = ingress_guard::MovementFloodGuard::new();
+        let mut cx = PlayPacketContext {
+            me: &me,
+            retry_chunks: &mut retry_chunks,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut keepalive_sent_at,
+            view: &mut view,
+            held_slot: &mut held_slot,
+            chat_throttle: &mut chat_throttle,
+            move_guard: &mut move_guard,
+        };
+
+        // Re-selecting the current slot preserves active item use (no vanilla false positive).
+        play_c2s_held_item_slot(&mut cx, &0i16.to_be_bytes());
+        assert_eq!(*cx.held_slot, 0);
+        assert!(*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+
+        // Out-of-range hotbar indices are dropped fail-closed, never clamped.
+        for bad in [-1i16, 9, i16::MIN, i16::MAX] {
+            play_c2s_held_item_slot(&mut cx, &bad.to_be_bytes());
+            assert_eq!(*cx.held_slot, 0);
+            assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 0);
+            assert!(*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+
+        // Switching to a different valid hotbar slot cancels all active item use.
+        play_c2s_held_item_slot(&mut cx, &2i16.to_be_bytes());
+        assert_eq!(*cx.held_slot, 2);
+        assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 2);
+        assert!(!*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(!item_use_start_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&me.eid));
+        assert!(!use_item_hand_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&me.eid));
+    }
+
+    #[test]
+    fn dead_and_spectator_players_cannot_swap_offhand_or_click_inventory() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let main_stack: Stack = (1, 16, Vec::new());
+        let offhand_stack: Stack = (2, 8, Vec::new());
+        {
+            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            inv.insert(36, main_stack.clone());
+            inv.insert(OFFHAND_MENU_SLOT, offhand_stack.clone());
+        }
+        let now = Instant::now();
+        let mut held_slot = 0i16;
+        let mut retry_chunks = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut keepalive_sent_at = None;
+        let mut view = 2i32;
+        let mut chat_throttle = connection_limits::ChatThrottle::new(now);
+        let mut move_guard = ingress_guard::MovementFloodGuard::new();
+        let mut cx = PlayPacketContext {
+            me: &me,
+            retry_chunks: &mut retry_chunks,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut keepalive_sent_at,
+            view: &mut view,
+            held_slot: &mut held_slot,
+            chat_throttle: &mut chat_throttle,
+            move_guard: &mut move_guard,
+        };
+        let swap_offhand = click_packet(0, 36, 40, 2);
+
+        // Dead player: offhand swap rejected.
+        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        assert_eq!(
+            play_c2s_window_click(&mut cx, &swap_offhand),
+            PlayPacketControl::Skip
+        );
+        assert_eq!(
+            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            Some(&main_stack)
+        );
+        assert_eq!(
+            me.inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&OFFHAND_MENU_SLOT),
+            Some(&offhand_stack)
+        );
+
+        // Spectator: offhand swap rejected.
+        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        assert_eq!(
+            play_c2s_window_click(&mut cx, &swap_offhand),
+            PlayPacketControl::Skip
+        );
+        assert_eq!(
+            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            Some(&main_stack)
+        );
+
+        // Alive survival player: offhand swap succeeds.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        assert_eq!(
+            play_c2s_window_click(&mut cx, &swap_offhand),
+            PlayPacketControl::Handled
+        );
+        assert_eq!(
+            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            Some(&offhand_stack)
+        );
+        assert_eq!(
+            me.inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&OFFHAND_MENU_SLOT),
+            Some(&main_stack)
+        );
+    }
+
+    #[test]
+    fn creative_slot_rejects_non_creative_and_dead_players() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        let now = Instant::now();
+        let mut held_slot = 0i16;
+        let mut retry_chunks = false;
+        let mut keepalive = connection_limits::KeepaliveState::new(now);
+        let mut keepalive_sent_at = None;
+        let mut view = 2i32;
+        let mut chat_throttle = connection_limits::ChatThrottle::new(now);
+        let mut move_guard = ingress_guard::MovementFloodGuard::new();
+        let mut cx = PlayPacketContext {
+            me: &me,
+            retry_chunks: &mut retry_chunks,
+            keepalive: &mut keepalive,
+            keepalive_sent_at: &mut keepalive_sent_at,
+            view: &mut view,
+            held_slot: &mut held_slot,
+            chat_throttle: &mut chat_throttle,
+            move_guard: &mut move_guard,
+        };
+        let mut pkt = 36i16.to_be_bytes().to_vec();
+        pkt.extend_from_slice(&slot_wire(&(1, 1, Vec::new())));
+
+        // Survival cannot set creative slots.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        play_c2s_set_creative_slot(&mut cx, &pkt);
+        assert!(!me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&36));
+
+        // Dead creative player cannot set creative slots.
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        play_c2s_set_creative_slot(&mut cx, &pkt);
+        assert!(!me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&36));
+    }
+
+    #[test]
+    fn clone_drag_continue_ignores_out_of_range_slots() {
+        let _guard = crate::world_guard();
+        let (me, _peer) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (1, 64, Vec::new());
+
+        play_c2s_window_click_mode5_clone(&me, 0, true, -999, 8);
+        for bad in [-5i16, 46, 1000] {
+            play_c2s_window_click_mode5_clone(&me, 0, true, bad, 9);
+        }
+        assert!(
+            me.drag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .is_empty(),
+            "out-of-range slots must not accumulate in clone drag state"
+        );
+        play_c2s_window_click_mode5_clone(&me, 0, true, 36, 9);
+        assert_eq!(
+            me.drag.lock().unwrap_or_else(|e| e.into_inner()).1,
+            vec![36]
         );
     }
 }

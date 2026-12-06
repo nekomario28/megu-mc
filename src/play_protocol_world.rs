@@ -124,7 +124,7 @@ fn play_c2s_set_command_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         let _ = apply_set_command_block(
             client_permission_level(&me),
             *me.gm.lock().unwrap_or_else(|e| e.into_inner()),
-            true,
+            command_blocks_enabled(),
             dim,
             update,
         );
@@ -141,7 +141,7 @@ fn play_c2s_set_command_minecart(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
         let _ = apply_set_command_minecart(
             client_permission_level(&me),
             *me.gm.lock().unwrap_or_else(|e| e.into_inner()),
-            true,
+            command_blocks_enabled(),
             dim,
             update,
         );
