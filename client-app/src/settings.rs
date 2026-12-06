@@ -3777,7 +3777,7 @@ mod tests {
         settings.visual.stellar_night_sky = true;
         settings.locale = "ja_jp".to_owned();
         settings.smooth_zoom = true;
-        settings.custom_skin_path = Some("/home/yuu/skins/megumin.png".to_owned());
+        settings.custom_skin_path = Some("/home/alice/skins/megumin.png".to_owned());
         settings.skin_model = "slim".to_owned();
 
         let toml = settings.to_toml();
@@ -3788,7 +3788,7 @@ mod tests {
         assert!(parsed.smooth_zoom);
         assert_eq!(
             parsed.custom_skin_path.as_deref(),
-            Some("/home/yuu/skins/megumin.png")
+            Some("/home/alice/skins/megumin.png")
         );
         assert_eq!(parsed.skin_model, "slim");
 

@@ -127,8 +127,8 @@ fn assert_version_json(mc_dir: &Path, version_id: &str, inherits: &str) -> Json 
 #[test]
 fn official_launcher_install_upgrade_uninstall_across_windows_macos_linux_paths() {
     // -- Deterministic detection across the three OSes ----------------------
-    let home = Path::new("/home/u");
-    let appdata = Path::new("C:\\Users\\u\\AppData\\Roaming");
+    let home = Path::new("/home/user");
+    let appdata = Path::new("C:\\Users\\user\\AppData\\Roaming");
     assert_eq!(
         installer::detect_minecraft_dir_for_os(OsKind::Windows, home, Some(appdata)),
         appdata.join(".minecraft")
@@ -283,8 +283,8 @@ fn official_launcher_install_upgrade_uninstall_across_windows_macos_linux_paths(
 #[test]
 fn prism_instance_install_creates_valid_cfg_mmc_pack_and_standard_client_folders() {
     // -- Deterministic detection, including XDG and the Flatpak fallback ----
-    let home = Path::new("/home/u");
-    let appdata = Path::new("C:\\Users\\u\\AppData\\Roaming");
+    let home = Path::new("/home/user");
+    let appdata = Path::new("C:\\Users\\user\\AppData\\Roaming");
     let xdg = Path::new("/xdg-data");
     assert_eq!(
         installer::detect_prism_instances_dir_for_os(OsKind::Windows, home, Some(appdata), None),

@@ -254,6 +254,10 @@ python3 tools/opt_wiring_audit.py
 # channel that exists on only one side, any save tag with no read path, and
 # any bridge-module entrypoint with zero production callers fails here unless
 # it is waived with a reason in audit/wiring_connectivity_waivers.json.
+python3 tests/client_wiring_audit_test.py
+python3 tools/client_wiring_audit.py
+python3 tests/server_parity_audit_test.py
+python3 tools/server_parity_audit.py
 python3 tests/wiring_connectivity_audit_test.py
 python3 tools/wiring_connectivity_audit.py
 # The play wire round-trip audit is a real gate, not a report: any 1.21.1 play
@@ -435,6 +439,8 @@ timeout 180 python3 tests/live_parity_e2e_wire.py "$binary"
 timeout 180 python3 tests/network_limits_wire.py "$binary"
 timeout 180 python3 tests/protocol_fuzz_wire.py "$binary"
 timeout 180 python3 tests/creative_parity_wire.py "$binary"
+timeout 180 python3 tests/real_play_parity_wire.py --server-bin "$binary" --probe all
+timeout 180 python3 tests/real_play_parity_wire_ext.py --server-bin "$binary" --probe all
 timeout 180 python3 tests/neoforge_config_handshake_wire.py "$binary"
 # Ratchet: tolerate list is empty (LD3 fixed); drop tolerated ids as fixes land.
 timeout 180 python3 tests/wire_minimality_test.py "$binary" --tolerate ''

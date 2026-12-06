@@ -2256,13 +2256,9 @@ fn tick_environment_players(
                             false
                         } else {
                             if raw_in_lava && !fire_immune {
-                                let burn = server_ticks(300) as i32;
-                                let cur = timers.entry(c.eid).or_insert(0);
-                                *cur = (*cur).max(burn);
+                                note_player_fire_ticks(&mut timers, c.eid, server_ticks(300) as i32);
                             } else if raw_in_fire && !fire_immune {
-                                let burn = server_ticks(160) as i32;
-                                let cur = timers.entry(c.eid).or_insert(0);
-                                *cur = (*cur).max(burn);
+                                note_player_fire_ticks(&mut timers, c.eid, server_ticks(160) as i32);
                             }
                             if let Some(&cur) = timers.get(&c.eid) {
                                 let (remaining, fire_damage) =
@@ -2398,8 +2394,9 @@ fn tick_environment_players(
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
+                    let bst = feet_st;
                     if t.is_multiple_of(server_ticks(20))
-                        && block_name_is(feet_st, "minecraft:sweet_berry_bush")
+                        && block_name_is(bst, "minecraft:sweet_berry_bush")
                     {
                         drop(h);
                         if live_env_damage(c, 0.5, "sweet_berry_bush").is_some() {
@@ -6990,9 +6987,24 @@ fn w1_wool_colors() -> &'static Mutex<HashMap<i32, u8>> {
     WOOL.get_or_init(Mutex::default)
 }
 
+const MAX_PLAYER_FIRE_TICKS: usize = 4096;
+
 fn player_fire_ticks() -> &'static Mutex<HashMap<i32, i32>> {
     static FIRE: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
     FIRE.get_or_init(Mutex::default)
+}
+
+fn note_player_fire_ticks(timers: &mut HashMap<i32, i32>, eid: i32, burn: i32) {
+    if !timers.contains_key(&eid) && timers.len() >= MAX_PLAYER_FIRE_TICKS {
+        timers.retain(|_, &mut left| left > 0);
+        if timers.len() >= MAX_PLAYER_FIRE_TICKS {
+            if let Some(&evict_key) = timers.keys().next() {
+                timers.remove(&evict_key);
+            }
+        }
+    }
+    let cur = timers.entry(eid).or_insert(0);
+    *cur = (*cur).max(burn);
 }
 
 fn block_name_is(state: u32, name: &str) -> bool {
@@ -20821,9 +20833,21 @@ static FALLING: OnceLock<Mutex<Vec<Fall>>> = OnceLock::new();
 fn falling() -> &'static Mutex<Vec<Fall>> {
     FALLING.get_or_init(|| Mutex::new(Vec::new()))
 }
+const MAX_FALL_START_Y: usize = 16_384;
+
 fn fall_start_y() -> &'static Mutex<HashMap<i32, f64>> {
     static START_Y: OnceLock<Mutex<HashMap<i32, f64>>> = OnceLock::new();
     START_Y.get_or_init(Mutex::default)
+}
+
+fn note_fall_start_y(eid: i32, y: f64) {
+    let mut map = fall_start_y().lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&eid) && map.len() >= MAX_FALL_START_Y {
+        if let Some(&evict_key) = map.keys().next() {
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(eid, y);
 }
 
 /// Whether a falling block can replace this block on landing (vanilla
@@ -20926,10 +20950,7 @@ fn spawn_fall_dim(dim: DimId, px: i32, py: i32, pz: i32, st: u32) {
         note_block_update_dim(dim, px, py, pz, 0);
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         set_entity_dim(eid, dim);
-        fall_start_y()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(eid, py as f64);
+        note_fall_start_y(eid, py as f64);
         falling()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -21201,10 +21222,7 @@ fn falling_tick() {
                 let mut rest = fa;
                 rest.y = (top + 1) as f64;
                 rest.dy = 0.0;
-                fall_start_y()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(rest.eid, start_y);
+                note_fall_start_y(rest.eid, start_y);
                 falling()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -30331,13 +30349,14 @@ fn live_anvil_save_tick_if_enabled() {
     #[cfg(not(test))]
     let dir = {
         static CACHED_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-        CACHED_DIR.get_or_init(anvil_world_dir_from_env).as_deref()
+        CACHED_DIR
+            .get_or_init(anvil_world_dir_from_env)
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
     };
     #[cfg(test)]
-    let dir_owned = anvil_world_dir_from_env();
-    #[cfg(test)]
-    let dir = dir_owned.as_deref();
-    let Some(dir) = dir else {
+    let dir = anvil_world_dir_from_env().map(std::borrow::Cow::Owned);
+    let Some(dir) = dir.as_deref() else {
         return;
     };
     every_ms(&ANVIL_AUTOSAVE_AT, secs.saturating_mul(1000), || {

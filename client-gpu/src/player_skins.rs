@@ -604,10 +604,9 @@ impl PlayerSkinCache {
     ) -> Result<&ResolvedPlayerSkin, String> {
         let skin = load_local_custom_skin(uuid, path.as_ref(), model_override)?;
         self.local_overrides.insert(uuid, skin);
-        Ok(self
-            .local_overrides
+        self.local_overrides
             .get(&uuid)
-            .expect("local custom skin just inserted"))
+            .ok_or_else(|| "local custom skin missing after insert".to_owned())
     }
 
     /// Clear any local custom PNG skin override for `uuid`, restoring Mojang /
@@ -640,12 +639,6 @@ impl PlayerSkinCache {
         }
         let key = self.latest.get(&uuid)?;
         self.resolved.get(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&mut self, skin: ResolvedPlayerSkin) {
-        let key = (skin.uuid, String::new());
-        self.insert_with_result(key, skin, true);
     }
 
     /// The validated on-disk location for a texture URL, useful for cache
@@ -1111,5 +1104,12 @@ mod tests {
             Some(SkinSource::VanillaDefault { .. })
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    impl super::PlayerSkinCache {
+        pub(crate) fn insert_for_test(&mut self, skin: super::ResolvedPlayerSkin) {
+            let key = (skin.uuid, String::new());
+            self.insert_with_result(key, skin, true);
+        }
     }
 }

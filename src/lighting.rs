@@ -1348,36 +1348,6 @@ impl IncrementalLighting {
         chunk.sky_top[column] = top;
     }
 
-    /// Replaces one complete chunk for the standalone engine tests.
-    #[cfg(test)]
-    pub fn load_chunk(
-        &mut self,
-        cx: i32,
-        cz: i32,
-        cells: impl IntoIterator<Item = (Position, LightBlock)>,
-    ) {
-        let mut blocks = vec![LightBlock::default(); self.height as usize * 256];
-        for (p, block) in cells {
-            if p.chunk() == (cx, cz) {
-                if let Some(i) = self.index(p) {
-                    blocks[i] = block;
-                }
-            }
-        }
-        self.chunks.insert(
-            (cx, cz),
-            LightingChunk::new(self.min_y, self.height, blocks),
-        );
-        self.rebuild();
-    }
-
-    #[cfg(test)]
-    pub fn unload_chunk(&mut self, cx: i32, cz: i32) {
-        if self.chunks.remove(&(cx, cz)).is_some() {
-            self.rebuild();
-        }
-    }
-
     /// Adds chunks the live engine does not cover yet, then re-derives the
     /// light field once. The game layer uses this when the edit halo outgrows
     /// the engine's chunk set: the already-loaded neighbours stay, so only the
@@ -1657,19 +1627,6 @@ impl IncrementalLighting {
         }
     }
 
-    #[cfg(test)]
-    pub fn edit(&mut self, p: Position, block: LightBlock) -> Option<LightUpdate> {
-        self.cell(p)?;
-        let (cx, cz) = p.chunk();
-        let targets: Vec<_> = self
-            .chunks
-            .keys()
-            .copied()
-            .filter(|(x, z)| (x - cx).abs() <= 1 && (z - cz).abs() <= 1)
-            .collect();
-        Some(self.edit_batch([(p, block)], targets))
-    }
-
     /// Packed 16x16x16 sections, including one guard section below and above
     /// the dimension. The section at index zero begins at `min_y - 16`.
     pub fn sections(&self, chunk: Chunk, kind: LightKind) -> Vec<[u8; 2048]> {
@@ -1707,6 +1664,48 @@ mod incremental_lighting_tests {
 
     fn slab(half: Half) -> LightBlock {
         LightBlock::with_occlusion(0, 0, FaceOcclusion::slab(half))
+    }
+
+    impl IncrementalLighting {
+        /// Replaces one complete chunk for the standalone engine tests.
+        pub fn load_chunk(
+            &mut self,
+            cx: i32,
+            cz: i32,
+            cells: impl IntoIterator<Item = (Position, LightBlock)>,
+        ) {
+            let mut blocks = vec![LightBlock::default(); self.height as usize * 256];
+            for (p, block) in cells {
+                if p.chunk() == (cx, cz) {
+                    if let Some(i) = self.index(p) {
+                        blocks[i] = block;
+                    }
+                }
+            }
+            self.chunks.insert(
+                (cx, cz),
+                LightingChunk::new(self.min_y, self.height, blocks),
+            );
+            self.rebuild();
+        }
+
+        pub fn unload_chunk(&mut self, cx: i32, cz: i32) {
+            if self.chunks.remove(&(cx, cz)).is_some() {
+                self.rebuild();
+            }
+        }
+
+        pub fn edit(&mut self, p: Position, block: LightBlock) -> Option<LightUpdate> {
+            self.cell(p)?;
+            let (cx, cz) = p.chunk();
+            let targets: Vec<_> = self
+                .chunks
+                .keys()
+                .copied()
+                .filter(|(x, z)| (x - cx).abs() <= 1 && (z - cz).abs() <= 1)
+                .collect();
+            Some(self.edit_batch([(p, block)], targets))
+        }
     }
 
     fn stair(half: Half, facing: Facing) -> LightBlock {

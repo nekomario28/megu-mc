@@ -36,6 +36,16 @@ STATIC_GATES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("server_parity_audit", "python", "tools/server_parity_audit.py", ()),
     ("server_parity_audit_test", "python", "tests/server_parity_audit_test.py", ()),
     ("wiring_connectivity_audit", "python", "tools/wiring_connectivity_audit.py", ()),
+    ("general_defect_audit", "python", "tools/general_defect_audit.py", ()),
+    ("live_runtime_seam_audit", "python", "tools/live_runtime_seam_audit.py", ()),
+    ("lock_order_audit", "python", "tools/lock_order_audit.py", ()),
+    (
+        "vanilla_block_hook_completeness_audit",
+        "python",
+        "tools/vanilla_block_hook_completeness_audit.py",
+        (),
+    ),
+    ("cfg_fork_audit", "python", "tools/cfg_fork_audit.py", ()),
     ("debt_ratchet", "bash", "tools/debt_ratchet.sh", ()),
 )
 

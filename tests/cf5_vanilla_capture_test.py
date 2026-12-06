@@ -1158,6 +1158,10 @@ class DemoSectionTest(unittest.TestCase):
             )
             self.assertTrue(touching, cell)
 
+    @unittest.skipUnless(
+        vc.BLOCK_STATES_ASSET.is_file(),
+        "assets/block_states_1211.json not present in clean-room CI",
+    )
     def test_block_ids_come_from_the_extracted_registry(self):
         wanted = vc.verify_demo_block_ids()
         self.assertEqual(wanted, sorted(wanted))
@@ -1168,7 +1172,6 @@ class DemoSectionTest(unittest.TestCase):
                          | {vc.DEMO_SUPPORT_BLOCK_ID})
 
     def test_registry_pin_and_missing_ids_fail_closed(self):
-        names = vc.registry_block_names()
         with tempfile.TemporaryDirectory(prefix="megu-cf5-registry-") as tmp:
             path = Path(tmp) / "blocks.json"
             path.write_text(json.dumps({
@@ -1186,8 +1189,10 @@ class DemoSectionTest(unittest.TestCase):
                 vc.registry_block_names(path)
             self.assertIn("pinned server jar", str(raised.exception))
         # The real artifact lists every id the generator emits.
-        for block_id in vc.DEMO_BLOCK_IDS.values():
-            self.assertIn(block_id, names)
+        if vc.BLOCK_STATES_ASSET.is_file():
+            names = vc.registry_block_names()
+            for block_id in vc.DEMO_BLOCK_IDS.values():
+                self.assertIn(block_id, names)
 
 
 # --- camera transform ----------------------------------------------------------
@@ -1857,6 +1862,13 @@ class GalleryOrchestrationTest(PinnedJarFixture):
         self._patch("focus_client_window", side_effect=lambda *a, **k: "1")
         self._patch("press_keys", side_effect=self._record_press)
         self._patch("capture_frame_png", side_effect=self._fake_frame)
+        if not vc.BLOCK_STATES_ASSET.is_file():
+            self._patch(
+                "verify_demo_block_ids",
+                return_value=sorted(
+                    set(vc.DEMO_BLOCK_IDS.values()) | {vc.DEMO_SUPPORT_BLOCK_ID}
+                ),
+            )
         self.stack.enter_context(
             unittest.mock.patch("subprocess.Popen", side_effect=self._fake_client)
         )

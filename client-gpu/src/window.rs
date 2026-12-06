@@ -19923,16 +19923,6 @@ fn overlay_tint_projection(overlay: [f32; 4]) -> [f32; 3] {
     overlay_mix(overlay, NEUTRAL_ENTITY_TINT)
 }
 
-/// Deterministic vibrant colour for the fox's held mouth item. This is a
-/// test-only input for the mouth-prism builder, keyed on the item id so
-/// distinct pickups exercise distinct prism colours; it is not an entity
-/// tint.
-#[cfg(test)]
-fn mouth_item_rgb(item_id: i32) -> [u8; 3] {
-    let hue = (f64::from(item_id as u32) * 0.618_033_988_749_895).fract() as f32;
-    hsv_to_rgb_f32(hue, 0.85, 0.95).map(|c| (c * 255.0).round() as u8)
-}
-
 /// One staged entity draw ref: entity id, world origin, albedo tint, the single
 /// packed `(block_light, sky_light)` Vanilla samples per entity — the value
 /// [`entity_packed_light`] resolves once and every layer of the entity shares —
@@ -25181,6 +25171,10 @@ mod tests {
             held_key, bare_key,
             "held item id must invalidate the mesh cache"
         );
+        let mouth_item_rgb = |item_id: i32| -> [u8; 3] {
+            let hue = (f64::from(item_id as u32) * 0.618_033_988_749_895).fract() as f32;
+            hsv_to_rgb_f32(hue, 0.85, 0.95).map(|c| (c * 255.0).round() as u8)
+        };
         let held = build_entity_rig_mesh_with_mouth_item(spec, pose, Some(mouth_item_rgb(5)));
         assert_eq!(
             held.quads.len(),

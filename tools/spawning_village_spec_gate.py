@@ -1159,7 +1159,7 @@ INVARIANTS = [
             ),
             (
                 PROD,
-                rf"MOON_BRIGHTNESS_PER_PHASE\[\(TICK\.load\(Ordering::Relaxed\) / "
+                rf"MOON_BRIGHTNESS_PER_PHASE\[\(WORLD_TIME\.load\(Ordering::Relaxed\) / "
                 rf"{SPEC['moon_brightness']['day_ticks']} % 8\) as usize\]",
                 "the phase index is (time / 24000) % 8",
             ),

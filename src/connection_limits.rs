@@ -865,12 +865,6 @@ impl PacketCoalescer {
         }
     }
 
-    /// Bytes queued for the next `flush`.
-    #[cfg(test)]
-    pub(crate) fn buffered(&self) -> usize {
-        self.buf.len()
-    }
-
     /// Queue `frame` for the next flush. Flushes first when appending would
     /// exceed the capacity; a frame larger than the whole buffer is written
     /// through directly so the buffer stays bounded.
@@ -972,13 +966,6 @@ impl SharedBroadcastFrame {
                 }
             }
         }
-    }
-
-    /// How many wire forms were actually built. A broadcast that served every
-    /// client at one compression mode keeps this at 1.
-    #[cfg(test)]
-    pub(crate) fn encode_count(&self) -> usize {
-        self.encode_count
     }
 }
 
@@ -1112,12 +1099,6 @@ impl ClientTxQueue {
         let mut inner = lock(&self.inner);
         inner.queue.clear();
         inner.queued_bytes = 0;
-    }
-
-    /// Bytes currently queued — the budget `try_enqueue` enforces.
-    #[cfg(test)]
-    pub(crate) fn queued_bytes(&self) -> usize {
-        lock(&self.inner).queued_bytes
     }
 
     /// Block until a frame is queued or the queue is closed. `false` means
@@ -2003,6 +1984,28 @@ pub(crate) fn catch_panic<F: FnOnce()>(f: F) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    impl PacketCoalescer {
+        /// Bytes queued for the next `flush`.
+        pub(crate) fn buffered(&self) -> usize {
+            self.buf.len()
+        }
+    }
+
+    impl SharedBroadcastFrame {
+        /// How many wire forms were actually built. A broadcast that served every
+        /// client at one compression mode keeps this at 1.
+        pub(crate) fn encode_count(&self) -> usize {
+            self.encode_count
+        }
+    }
+
+    impl ClientTxQueue {
+        /// Bytes currently queued — the budget `try_enqueue` enforces.
+        pub(crate) fn queued_bytes(&self) -> usize {
+            lock(&self.inner).queued_bytes
+        }
+    }
 
     #[test]
     fn compression_frames_round_trip_and_reject_forged_lengths() {

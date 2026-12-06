@@ -25787,31 +25787,6 @@ fn mob_bucket_stack(mob: &Arc<Mob>) -> Option<Stack> {
     Some((item, 1, comps))
 }
 
-/// `minecraft:block_state`: `{property: value}` overrides applied to the
-/// placed block state, like vanilla `BlockItem.updateCustomBlockEntityTag`'s
-/// state application.
-#[cfg(all(test, megu_vanilla_data))]
-fn item_block_state_override(st: &Stack, base: u32) -> u32 {
-    let Some(reg) = breg() else { return base };
-    let Some(data) = comp_get(&st.2, COMP_BLOCK_STATE) else {
-        return base;
-    };
-    let mut p = 0;
-    let Ok(n) = usize::try_from(slot_read_varint(data, &mut p).unwrap_or(0)) else {
-        return base;
-    };
-    let mut state = base;
-    for _ in 0..n.min(256) {
-        let (Some(name), Some(value)) =
-            (comp_read_string(data, &mut p), comp_read_string(data, &mut p))
-        else {
-            return state;
-        };
-        state = reg.with_prop(state, &name, &value);
-    }
-    state
-}
-
 /// `minecraft:bees`: `(entity NBT, ticks_in_hive, min_ticks_in_hive)`.
 fn beehive_bees(st: &Stack) -> Vec<(crate::nbt::Tag, i64, i64)> {
     let mut out = Vec::new();
@@ -27880,6 +27855,31 @@ mod v1211_comp_tests {
         // The block-level evaluator answers the same question directly.
         assert!(block_predicates_allow(&predicate_payload(stone_id), stone_state, reg));
         assert!(!block_predicates_allow(&predicate_payload(stone_id), dirt_state, reg));
+    }
+
+    /// `minecraft:block_state`: `{property: value}` overrides applied to the
+    /// placed block state, like vanilla `BlockItem.updateCustomBlockEntityTag`'s
+    /// state application.
+    #[cfg(megu_vanilla_data)]
+    fn item_block_state_override(st: &Stack, base: u32) -> u32 {
+        let Some(reg) = breg() else { return base };
+        let Some(data) = comp_get(&st.2, COMP_BLOCK_STATE) else {
+            return base;
+        };
+        let mut p = 0;
+        let Ok(n) = usize::try_from(slot_read_varint(data, &mut p).unwrap_or(0)) else {
+            return base;
+        };
+        let mut state = base;
+        for _ in 0..n.min(256) {
+            let (Some(name), Some(value)) =
+                (comp_read_string(data, &mut p), comp_read_string(data, &mut p))
+            else {
+                return state;
+            };
+            state = reg.with_prop(state, &name, &value);
+        }
+        state
     }
 
     #[test]

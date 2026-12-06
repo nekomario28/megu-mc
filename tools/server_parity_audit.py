@@ -33,7 +33,7 @@ import sys
 
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
 
-# Ratchet ceilings pinned to the measured `/home/yuu/mc-spine/src` baseline.
+# Ratchet ceilings pinned to the measured `src/` baseline.
 # Lower these constants as legacy sites are migrated; never raise them.
 DEFAULT_WORLD_SPAWN_RATCHET = 23
 DEFAULT_DEAD_CODE_RATCHET = 5

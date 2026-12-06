@@ -16388,16 +16388,6 @@ mod block_overlay {
             .cloned()
     }
 
-    /// Mod-facing removal: clears the overlay on `pos`, answering what was
-    /// there.
-    #[cfg(test)]
-    pub(crate) fn block_overlay_remove(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
-        block_overlay_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_overlay(dim, pos)
-    }
-
     /// Chunk-unload hook: drop every overlay in chunk `(cx, cz)` of `dim`.
     pub(crate) fn block_overlay_clear_chunk(dim: DimId, cx: i32, cz: i32) {
         block_overlay_store()
@@ -16617,6 +16607,13 @@ mod block_overlay {
     mod block_overlay_weather_tests {
         use super::*;
         use crate::worldgen::DimId;
+
+        fn block_overlay_remove(dim: DimId, pos: BlockPos) -> Option<BlockOverlayEntry> {
+            block_overlay_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_overlay(dim, pos)
+        }
 
         fn entry(id: &str, layers: u8) -> BlockOverlayEntry {
             BlockOverlayEntry {

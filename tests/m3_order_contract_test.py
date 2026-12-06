@@ -105,7 +105,8 @@ class OrderContractFixture(unittest.TestCase):
     """Shared builders for the contract scenarios."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/data/tmp")
+        tmp_dir = "/data/tmp" if Path("/data/tmp").is_dir() else None
+        self.tmp = tempfile.TemporaryDirectory(dir=tmp_dir)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 

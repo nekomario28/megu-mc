@@ -17966,11 +17966,7 @@ fn safe_dismount_pos(dim: DimId, primary: [f64; 3], base: [f64; 3]) -> [f64; 3] 
     let fits = |pos: [f64; 3]| -> bool {
         let min = [pos[0] - HALF_W, pos[1], pos[2] - HALF_W];
         let max = [pos[0] + HALF_W, pos[1] + HEIGHT, pos[2] + HALF_W];
-        if dim == DimId::Overworld {
-            !aabb_collides_blocks(min, max)
-        } else {
-            !aabb_collides_blocks_dim(dim, min, max)
-        }
+        !aabb_collides_blocks_dim(dim, min, max)
     };
     let candidates = [
         primary,
@@ -18042,13 +18038,15 @@ fn live_mount_forget(eid: i32) {
         base
     };
     for (passenger, at) in freed {
-        if let Some(client) = clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|c| c.eid == passenger)
-            .cloned()
-        {
+        let client = {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|c| c.eid == passenger)
+                .cloned()
+        };
+        if let Some(client) = client {
             let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
             let safe = safe_dismount_pos(dim, at, vehicle_base.unwrap_or(at));
             let (yaw, pitch) = {

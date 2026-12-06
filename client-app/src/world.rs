@@ -7719,11 +7719,6 @@ impl WorldState {
     }
 }
 
-#[cfg(test)]
-fn read_nibble(bytes: &[u8; LIGHT_BYTES], idx: usize) -> u8 {
-    (bytes[idx / 2] >> ((idx & 1) * 4)) & 0x0f
-}
-
 fn section_light_updates(
     light: &DecodedLightData,
     light_section: usize,
@@ -9453,6 +9448,9 @@ mod tests {
         let engine_light = engine
             .section(0, 0, LightKind::Block, 1)
             .expect("engine holds the column");
+        let read_nibble = |bytes: &[u8; LIGHT_BYTES], idx: usize| -> u8 {
+            (bytes[idx / 2] >> ((idx & 1) * 4)) & 0x0f
+        };
         assert_eq!(
             read_nibble(&engine_light, section_index(8, 8, 8)),
             15,

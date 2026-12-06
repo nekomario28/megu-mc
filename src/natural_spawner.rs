@@ -1947,7 +1947,7 @@ fn spawn_nightly_hostile(tick: u64) {
 /// Per-tick Overworld hostile spawning pass matching vanilla's every-tick
 /// monster attempt cadence without stalling the 50 ms tick budget. Skips the
 /// phase tick that `tick_environment_spawns` already runs.
-fn live_overworld_hostile_spawn_tick(tick: u64) {
+fn live_hostile_spawn_tick_dim(tick: u64, dim: DimId) {
     if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 || DIFFICULTY.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -1962,7 +1962,7 @@ fn live_overworld_hostile_spawn_tick(tick: u64) {
     with_spawn_scratch(|scratch| {
         spawn_nightly_hostile_scratch_bounded(
             tick,
-            DimId::Overworld,
+            dim,
             scratch,
             Some(HOSTILE_CHUNKS_PER_TICK),
         )
@@ -2943,7 +2943,7 @@ pub(crate) fn live_overworld_passive_spawn_tick(tick: u64) {
     }
     // Run the bounded per-tick hostile attempt pass every game tick (matching
     // vanilla's per-tick Monster cadence instead of waiting 200 ticks).
-    live_overworld_hostile_spawn_tick(tick);
+    live_hostile_spawn_tick_dim(tick, DimId::Overworld);
     let creature_tick = tick.is_multiple_of(server_ticks(400));
     let ambient_tick = tick.is_multiple_of(server_ticks(200));
     if !creature_tick && !ambient_tick {

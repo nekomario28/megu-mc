@@ -7971,20 +7971,15 @@ fn df_run_from(
                     pc += 1;
                 }
                 Op::Push2(k) => {
-                    // SAFETY: `k < n2` is invariant under `DfCols` compilation
-                    // (`emit_hoisted` hands out dense slots), and the column
-                    // callers all run with `v2.len() >= n2`. `DfProg` programs
-                    // never carry this op.
-                    debug_assert!((k as usize) < v2.len());
-                    st[sp] = unsafe { *v2.get_unchecked(k as usize) };
+                    // `k < n2` is invariant under `DfCols` compilation (`emit_hoisted`
+                    // hands out dense slots), and column callers run with `v2.len() >= n2`.
+                    st[sp] = v2[k as usize];
                     sp += 1;
                     pc += 1;
                 }
                 Op::Store2(k) => {
                     sp -= 1;
-                    // SAFETY: as `Op::Push2`.
-                    debug_assert!((k as usize) < v2.len());
-                    unsafe { *v2.get_unchecked_mut(k as usize) = st[sp] };
+                    v2[k as usize] = st[sp];
                     pc += 1;
                 }
                 Op::Done => {
@@ -8525,8 +8520,12 @@ fn trilinear_x8(cells: &[f64], cc: &ChunkCols, x: i32, y: i32, z: i32) -> Option
         if df4_avx2() {
             // SAFETY: `df4_avx2` proved AVX2. `lx0` is 8-aligned and `cell_w` is 4, so
             // both halves start at a cell-aligned run that `trilinear_x4` accepts.
-            let a = unsafe { trilinear_x4(cells, cc, x, y, z)? };
-            let b = unsafe { trilinear_x4(cells, cc, x + DF4 as i32, y, z)? };
+            let (a, b) = unsafe {
+                (
+                    trilinear_x4(cells, cc, x, y, z)?,
+                    trilinear_x4(cells, cc, x + DF4 as i32, y, z)?,
+                )
+            };
             return Some(std::array::from_fn(
                 |k| if k < DF4 { a[k] } else { b[k - DF4] },
             ));
@@ -8638,7 +8637,7 @@ unsafe fn finish4_scalar_from(
     let mut lane_st = [[0.0f64; DF4_SLOTS]; DF4];
     for (slot, item) in st.iter().enumerate().take(sp) {
         // SAFETY: slots `0..sp` were initialized before reaching the branch.
-        let vals = v4_to_arr(unsafe { item.assume_init() });
+        let vals = v4_to_arr(item.assume_init());
         for k in 0..DF4 {
             lane_st[k][slot] = vals[k];
         }
@@ -8676,6 +8675,7 @@ unsafe fn finish4_scalar_from(
 /// # Safety
 /// The caller must have checked `is_x86_feature_detected!("avx2")`, and `prog.slots` must be
 /// at most `DF4_SLOTS` (checked by the caller too: a deeper program would overrun `st`).
+// SAFETY: caller verified `is_x86_feature_detected!("avx2")` and `prog.slots <= DF4_SLOTS`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn run4_avx2(
@@ -8689,7 +8689,7 @@ unsafe fn run4_avx2(
     let st = [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
     // SAFETY: `avx2` is enabled by this function's `target_feature`, `sp = 0` requires no
     // initialized slots, and the caller guaranteed `prog.slots <= DF4_SLOTS`.
-    unsafe { run4_avx2_from(prog, g, cc, x, y, z, st, 0, 0) }
+    run4_avx2_from(prog, g, cc, x, y, z, st, 0, 0)
 }
 
 /// Four-lane AVX2 interpreter resuming from `(sp, pc)` with `st[0..sp]` already populated.
@@ -8699,6 +8699,7 @@ unsafe fn run4_avx2(
 /// # Safety
 /// `is_x86_feature_detected!("avx2")` must hold, `prog.slots <= DF4_SLOTS`, and slots
 /// `0..sp` of `st` must be initialized.
+// SAFETY: caller verified AVX2, `prog.slots <= DF4_SLOTS`, and `st[0..sp]` initialized.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[expect(clippy::too_many_arguments)]
@@ -8714,6 +8715,8 @@ unsafe fn run4_avx2_from(
     mut pc: usize,
 ) -> Option<[f64; DF4]> {
     use std::arch::x86_64::*;
+    // SAFETY: `avx2` target_feature is active and compile-time stack depth guarantees
+    // every `rd!` slot was written by an earlier `wr!` (or initialized in `0..sp`).
     unsafe {
         // Written before it is read: the program's compile-time depth and its runtime depth
         // agree (`DfProg::run` relies on the same invariant), so slot `sp` always holds a
@@ -27164,10 +27167,15 @@ mod wg_tests {
             }
             #[cfg(target_arch = "x86_64")]
             if df4_avx2() {
-                let d_lo = unsafe { run4_avx2(&prog, &g, None, x, y, z) }
-                    .expect("run4_avx2 must handle divergent branches directly");
-                let d_hi = unsafe { run4_avx2(&prog, &g, None, x + DF4 as i32, y, z) }
-                    .expect("run4_avx2 must handle divergent branches directly");
+                // SAFETY: `df4_avx2()` verified AVX2 and test program fits in `DF4_SLOTS`.
+                let (d_lo, d_hi) = unsafe {
+                    (
+                        run4_avx2(&prog, &g, None, x, y, z)
+                            .expect("run4_avx2 must handle divergent branches directly"),
+                        run4_avx2(&prog, &g, None, x + DF4 as i32, y, z)
+                            .expect("run4_avx2 must handle divergent branches directly"),
+                    )
+                };
                 for k in 0..DF4 {
                     assert_eq!(want[k].to_bits(), d_lo[k].to_bits(), "{what} run4 lo {k}");
                     assert_eq!(
@@ -27179,6 +27187,7 @@ mod wg_tests {
             }
             #[cfg(target_arch = "x86_64")]
             if df8_avx512() {
+                // SAFETY: `df8_avx512()` verified AVX-512F/DQ and test program fits in `DF4_SLOTS`.
                 let direct = unsafe { run8_avx512(&prog, &g, None, x, y, z) }
                     .expect("run8_avx512 must handle divergent branches directly");
                 for k in 0..DF8 {

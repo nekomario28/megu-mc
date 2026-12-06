@@ -28,6 +28,7 @@ fn cmd_anchor() -> u8 {
 
 /// Side-table recording `victim_eid -> last_attacker_eid` for
 /// `LivingEntity#getLastHurtByMob` (`execute on attacker`).
+const MAX_LAST_HURT_BY: usize = 4096;
 static LAST_HURT_BY: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
 fn last_hurt_by_store() -> &'static Mutex<HashMap<i32, i32>> {
     LAST_HURT_BY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -48,7 +49,7 @@ pub(crate) fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
     let mut map = last_hurt_by_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 4096 && !map.contains_key(&victim_eid) {
+    if map.len() >= MAX_LAST_HURT_BY && !map.contains_key(&victim_eid) {
         map.clear();
     }
     map.insert(victim_eid, attacker_eid);
