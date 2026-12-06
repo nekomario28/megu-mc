@@ -708,22 +708,46 @@ fn orthonormal_gate_axes(
     (right, up, n)
 }
 
-/// Gate-local offsets of `point` in `from`, re-expressed in `to` with the
-/// depth axis negated — the standard portalling transform, applied to a free
-/// vector (forward/up/velocity).
+/// Right-handed orthonormal `(right, up)` axes for a unit `forward` vector and
+/// an `up_hint` vector, guaranteeing `right × up == -forward`
+/// (`det([right, up, -forward]) == +1`) even when `up_hint` is degenerate or
+/// collinear with `forward`.
+fn orthonormal_camera_axes(forward: [f32; 3], up_hint: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut right = cross3(forward, up_hint);
+    if len3(right) <= GATE_EPSILON {
+        let fallback_up = if forward[1].abs() < 0.9 {
+            GATE_WORLD_UP
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        right = cross3(forward, fallback_up);
+    }
+    let right = normalize3_or(right, [1.0, 0.0, 0.0]);
+    let up = normalize3_or(cross3(right, forward), [0.0, 1.0, 0.0]);
+    (right, up)
+}
+
+/// Rigid (`det = +1`) portal rotation of a free vector (forward/up/velocity)
+/// from `from`'s frame into `to`'s frame.
+///
+/// Both `GateFrame` bases are right-handed orthonormal (`right × up == normal`,
+/// `det = +1`). Negating both the lateral (`right`) and depth (`normal`) axes
+/// applies `D · diag(-1, +1, -1) · S^T ∈ SO(3)`, which has determinant `+1`:
+/// walking into `-from.normal` emerges along `+to.normal` while preserving
+/// right-handedness and backface winding across every portal facing pair.
 fn gate_direction_to_destination(from: &GateFrame, to: &GateFrame, dir: [f32; 3]) -> [f32; 3] {
     let a = dot3(dir, from.right);
     let b = dot3(dir, from.up);
     let c = dot3(dir, from.normal);
     [
-        a * to.right[0] + b * to.up[0] - c * to.normal[0],
-        a * to.right[1] + b * to.up[1] - c * to.normal[1],
-        a * to.right[2] + b * to.up[2] - c * to.normal[2],
+        -a * to.right[0] + b * to.up[0] - c * to.normal[0],
+        -a * to.right[1] + b * to.up[1] - c * to.normal[1],
+        -a * to.right[2] + b * to.up[2] - c * to.normal[2],
     ]
 }
 
-/// `point` re-expressed in `to`'s frame from `from`'s, depth axis negated and
-/// lateral offsets scaled by `scale`.
+/// `point` re-expressed in `to`'s frame from `from`'s via the rigid (`det = +1`)
+/// portal rotation `D · diag(-1, +1, -1) · S^T`, scaled by `scale`.
 fn gate_point_to_destination(
     from: &GateFrame,
     to: &GateFrame,
@@ -734,7 +758,7 @@ fn gate_point_to_destination(
     let mut out = to.center;
     for (axis, component) in out.iter_mut().enumerate() {
         *component += scale
-            * (u * f64::from(to.right[axis]) + v * f64::from(to.up[axis])
+            * (-u * f64::from(to.right[axis]) + v * f64::from(to.up[axis])
                 - w * f64::from(to.normal[axis]));
     }
     out
@@ -1219,20 +1243,23 @@ pub struct PortalVirtualCamera {
 /// Transform a viewer's camera from the source side of `gate` into the
 /// destination dimension's coordinate frame.
 ///
-/// The transform is exact and mirror-in-depth, the standard portal transform:
+/// The transform is an exact rigid rotation (`det = +1`, preserving
+/// right-handedness and backface winding across every portal facing pair):
 ///
 /// 1. decompose the eye's offset from the source rectangle into
 ///    gate-local `(right, up, normal)`;
-/// 2. re-express those offsets in the destination frame with the **depth axis
-///    negated** and every gate-local offset (depth included) scaled by
+/// 2. re-express those offsets in the destination frame via
+///    `D · diag(-1, +1, -1) · S^T ∈ SO(3)` (negating both the lateral and depth
+///    axes — a 180° turn about the portal's `up` axis between the two local
+///    frames) and scale every gate-local offset by
 ///    [`SeamlessGateSpec::scale_ratio`], so a viewer standing in front of the
 ///    source gate becomes a viewer behind the destination gate looking through
 ///    it — the window illusion — and a viewer who has just crossed lands
 ///    continuously on the destination's front side;
-/// 3. apply the same depth-negating re-expression to `forward`/`up`, then
-///    re-orthonormalize.
+/// 3. apply the same rigid `det = +1` rotation to `forward`/`up`, then
+///    re-orthonormalize into a right-handed camera basis (`right × up == -forward`).
 ///
-/// At the crossing plane the mirrored depth is zero, so position and direction
+/// At the crossing plane the depth offset is zero, so position and direction
 /// are continuous: nothing snaps, and a caller never has to blend two cameras.
 /// Everything is total: a malformed gate falls back to a canonical `+Z`
 /// rectangle and non-finite camera input is sanitized, never propagated.
@@ -1261,8 +1288,7 @@ pub fn portal_virtual_camera(
         [0.0, 0.0, -1.0],
     );
     let up_hint = gate_direction_to_destination(&source, &destination, sanitize_f32x3(cam_up));
-    let right = normalize3_or(cross3(forward, up_hint), [1.0, 0.0, 0.0]);
-    let up = normalize3_or(cross3(right, forward), [0.0, 1.0, 0.0]);
+    let (right, up) = orthonormal_camera_axes(forward, up_hint);
 
     // The destination gate plane, in this camera's view space. View space here
     // is wgpu's: +x right, +y up, -z forward, so the plane's normal components
@@ -1957,6 +1983,20 @@ pub const MAX_PORTAL_RECURSION_DEPTH: u8 = 3;
 /// pre-allocated destination targets hold.
 pub const MAX_RECURSIVE_PORTAL_VIEWS: usize = 24;
 
+/// Maximum Euclidean distance, in blocks, from an observer eye to the nearest
+/// point on a portal rectangle before [`plan_recursive_portal_views`] culls it
+/// so distant portals never consume render passes or VRAM.
+pub const MAX_PORTAL_RENDER_DISTANCE: f64 = 128.0;
+
+/// Conservative vertical half-FOV (degrees) for view-frustum culling in
+/// [`plan_recursive_portal_views`], covering vanilla's `30°..=110°` FOV range
+/// without false-culling visible portals.
+const PORTAL_FRUSTUM_HALF_VFOV_DEG: f64 = 55.0;
+
+/// Conservative horizontal-to-vertical tangent ratio (16:9 widescreen) paired
+/// with [`PORTAL_FRUSTUM_HALF_VFOV_DEG`] for frustum-plane culling.
+const PORTAL_FRUSTUM_ASPECT: f64 = 16.0 / 9.0;
+
 /// Distance, in blocks, under which an observer counts as standing *on* a gate
 /// plane rather than in front of it.
 const GATE_VIEW_PLANE_EPSILON: f64 = 1.0e-3;
@@ -2032,13 +2072,80 @@ fn is_immediate_re_entry(candidate: &SeamlessGateSpec, emerged_through: &Seamles
         <= GATE_REENTRY_EPSILON * GATE_REENTRY_EPSILON
 }
 
+/// Whether the nearest point on `frame`'s finite rectangle lies within
+/// `max_distance` blocks of `eye`.
+fn gate_within_render_distance(frame: &GateFrame, eye: [f64; 3], max_distance: f64) -> bool {
+    let [u, v, w] = frame.local(eye);
+    let du = (u.abs() - f64::from(frame.half_width)).max(0.0);
+    let dv = (v.abs() - f64::from(frame.half_height)).max(0.0);
+    du * du + dv * dv + w * w <= max_distance * max_distance
+}
+
+/// Exact separating-plane frustum test for a portal rectangle's four corners
+/// against the observer's camera plane and four side frustum planes.
+///
+/// By convexity, if all four corners lie strictly outside any single plane
+/// (behind the camera plane, or outside the left, right, bottom, or top
+/// frustum half-space), the entire rectangle is off-screen and can be culled
+/// without false positives.
+fn gate_intersects_view_frustum(
+    frame: &GateFrame,
+    eye: [f64; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    cam_forward: [f32; 3],
+    tan_half_h: f64,
+    tan_half_v: f64,
+) -> bool {
+    let hw = f64::from(frame.half_width);
+    let hh = f64::from(frame.half_height);
+    let mut all_behind = true;
+    let mut all_left = true;
+    let mut all_right = true;
+    let mut all_below = true;
+    let mut all_above = true;
+    for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = [
+            frame.center[0]
+                + su * hw * f64::from(frame.right[0])
+                + sv * hh * f64::from(frame.up[0]),
+            frame.center[1]
+                + su * hw * f64::from(frame.right[1])
+                + sv * hh * f64::from(frame.up[1]),
+            frame.center[2]
+                + su * hw * f64::from(frame.right[2])
+                + sv * hh * f64::from(frame.up[2]),
+        ];
+        let rel = sub_pos(corner, eye);
+        let x = dot_pos_dir(rel, cam_right);
+        let y = dot_pos_dir(rel, cam_up);
+        let z = dot_pos_dir(rel, cam_forward);
+        if z > GATE_VIEW_PLANE_EPSILON {
+            all_behind = false;
+        }
+        if x >= -z * tan_half_h {
+            all_left = false;
+        }
+        if x <= z * tan_half_h {
+            all_right = false;
+        }
+        if y >= -z * tan_half_v {
+            all_below = false;
+        }
+        if y <= z * tan_half_v {
+            all_above = false;
+        }
+    }
+    !(all_behind || all_left || all_right || all_below || all_above)
+}
+
 /// Plan the bounded stack of nested destination views a root camera sees
 /// through the active gates.
 ///
 /// Breadth-first from the root stance: for every node still inside its depth
 /// budget, each gate sourced in the node's own dimension is tested and, when it
 /// is a real window from there, turned into one child node whose camera is
-/// [`portal_virtual_camera`]'s exact depth-mirroring transform of the node's
+/// [`portal_virtual_camera`]'s exact rigid (`det = +1`) transform of the node's
 /// camera through that gate. Recursion stops at
 /// `max_depth.min(`[`MAX_PORTAL_RECURSION_DEPTH`]`)`, at the gate's own
 /// `max_recursion` budget (a gate granting `n` nested views may only appear at
@@ -2052,6 +2159,10 @@ fn is_immediate_re_entry(candidate: &SeamlessGateSpec, emerged_through: &Seamles
 /// * either half extent is degenerate (a line, not a window),
 /// * the observer is not strictly on the gate's front side, or is looking
 ///   away from it — the gate shows its back,
+/// * its nearest point is farther than [`MAX_PORTAL_RENDER_DISTANCE`] blocks
+///   from the observer,
+/// * all four corners lie behind the camera plane or strictly outside any side
+///   of the observer's view frustum,
 /// * it is the window the observer just emerged from
 ///   ([`is_immediate_re_entry`]).
 ///
@@ -2076,6 +2187,8 @@ pub fn plan_recursive_portal_views(
     let root_position = sanitize_f64x3(position);
     let root_forward = normalize3_or(sanitize_f32x3(forward), [0.0, 0.0, -1.0]);
     let root_up = sanitize_f32x3(up);
+    let tan_half_v = PORTAL_FRUSTUM_HALF_VFOV_DEG.to_radians().tan();
+    let tan_half_h = tan_half_v * PORTAL_FRUSTUM_ASPECT;
 
     let mut pending: Vec<PendingPortalView> = Vec::new();
     let mut frontier: Vec<Option<usize>> = Vec::with_capacity(MAX_RECURSIVE_PORTAL_VIEWS + 1);
@@ -2102,6 +2215,7 @@ pub fn plan_recursive_portal_views(
         if depth >= depth_cap || pending.len() >= MAX_RECURSIVE_PORTAL_VIEWS {
             continue;
         }
+        let (cam_right, cam_up) = orthonormal_camera_axes(look, eye_up);
         let emerged = observer.map(|index| pending[index].gate_index);
         let view_depth = depth.saturating_add(1);
         for (gate_index, gate) in gates.iter().enumerate() {
@@ -2126,6 +2240,20 @@ pub fn plan_recursive_portal_views(
                 continue;
             }
             if dot3(look, source.normal) >= -GATE_VIEW_FACING_EPSILON {
+                continue;
+            }
+            if !gate_within_render_distance(&source, eye, MAX_PORTAL_RENDER_DISTANCE) {
+                continue;
+            }
+            if !gate_intersects_view_frustum(
+                &source,
+                eye,
+                cam_right,
+                cam_up,
+                look,
+                tan_half_h,
+                tan_half_v,
+            ) {
                 continue;
             }
             if emerged.is_some_and(|parent_gate| is_immediate_re_entry(gate, &gates[parent_gate])) {
@@ -3805,9 +3933,9 @@ mod tests {
         // with the kept side positive.
         assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -2.0]));
 
-        // The identity-destination gate keeps the eye's lateral offset and
-        // mirrors its depth: a viewer at +Z of the source becomes a viewer at
-        // -Z of the destination, i.e. behind the window.
+        // Same-normal destination (`+Z → +Z`) rotates the viewer 180° about +Y
+        // (det = +1 rigid transform): lateral +1.5 right becomes -1.5 in world X
+        // while facing +Z out of the destination window, preserving handedness.
         let identity = SeamlessGateSpec {
             target_normal: [0.0, 0.0, 1.0],
             yaw_delta_deg: 0.0,
@@ -3819,7 +3947,10 @@ mod tests {
             [0.0, 1.0, 0.0],
             &identity,
         );
-        assert_eq!(camera.pos, [101.5, 65.0, -2.0]);
+        assert_eq!(camera.pos, [98.5, 65.0, -2.0]);
+        assert!(close3(camera.forward, [0.0, 0.0, 1.0]));
+        assert!(close3(camera.up, [0.0, 1.0, 0.0]));
+        assert!(close3(camera.right, [-1.0, 0.0, 0.0]));
         assert!(close4(camera.near_clip_plane_view, [0.0, 0.0, -1.0, -2.0]));
 
         // scale_ratio is the destination/source size ratio, so a 1:2 gate
@@ -3871,6 +4002,174 @@ mod tests {
         {
             assert!(v.is_finite(), "virtual camera leaked a non-finite value");
         }
+    }
+
+    fn det3(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3]) -> f32 {
+        dot3(cross3(c0, c1), c2)
+    }
+
+    #[test]
+    fn portal_virtual_camera_is_rigid_det_plus_one_and_round_trips() {
+        // Every N/S/E/W wall facing with its right-handed `(normal, right, yaw)`.
+        let wall_facings: [([f32; 3], [f32; 3], f32); 4] = [
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.0),    // South (+Z)
+            ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], 90.0),  // East (+X)
+            ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], 180.0), // North (-Z)
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], -90.0), // West (-X)
+        ];
+
+        // Non-trivial off-axis camera basis to catch any lateral mirroring.
+        let cam_pos = [1.25, 65.5, 2.75];
+        let cam_forward = normalize3_or([0.35, -0.2, -0.9], [0.0, 0.0, -1.0]);
+        let (cam_right, cam_up) = orthonormal_camera_axes(cam_forward, [0.0, 1.0, 0.0]);
+        assert!(close(
+            det3(cam_right, cam_up, [-cam_forward[0], -cam_forward[1], -cam_forward[2]]),
+            1.0
+        ));
+
+        for &(s_norm, s_right, s_yaw) in &wall_facings {
+            for &(t_norm, _t_right, t_yaw) in &wall_facings {
+                let mut yaw_delta = t_yaw - s_yaw;
+                if yaw_delta > 180.0 {
+                    yaw_delta -= 360.0;
+                } else if yaw_delta < -180.0 {
+                    yaw_delta += 360.0;
+                }
+                let gate = SeamlessGateSpec {
+                    source_normal: s_norm,
+                    source_right: s_right,
+                    source_up: [0.0, 1.0, 0.0],
+                    target_center: [250.0, 80.0, -40.0],
+                    target_normal: t_norm,
+                    yaw_delta_deg: yaw_delta,
+                    scale_ratio: 1.0,
+                    ..sample_gate()
+                };
+
+                // Verify the spatial direction transform matrix M ∈ SO(3):
+                // orthonormal columns and det(M) == +1.
+                let sf = gate.source_frame();
+                let df = gate.destination_frame();
+                let mx = gate_direction_to_destination(&sf, &df, [1.0, 0.0, 0.0]);
+                let my = gate_direction_to_destination(&sf, &df, [0.0, 1.0, 0.0]);
+                let mz = gate_direction_to_destination(&sf, &df, [0.0, 0.0, 1.0]);
+                assert!(close(det3(mx, my, mz), 1.0));
+                assert!(close(dot3(mx, mx), 1.0));
+                assert!(close(dot3(my, my), 1.0));
+                assert!(close(dot3(mz, mz), 1.0));
+                assert!(close(dot3(mx, my), 0.0));
+                assert!(close(dot3(my, mz), 0.0));
+                assert!(close(dot3(mz, mx), 0.0));
+
+                // Virtual camera basis must have det([right, up, -forward]) == +1
+                // and preserve lateral offset direction (M(cam_right) == right).
+                let vcam = portal_virtual_camera(cam_pos, cam_forward, cam_up, &gate);
+                let neg_fwd = [-vcam.forward[0], -vcam.forward[1], -vcam.forward[2]];
+                assert!(close(det3(vcam.right, vcam.up, neg_fwd), 1.0));
+                assert!(close3(
+                    gate_direction_to_destination(&sf, &df, cam_right),
+                    vcam.right
+                ));
+
+                // Round-trip through the paired reverse gate must recover the
+                // exact original camera stance.
+                let reverse = SeamlessGateSpec {
+                    source_center: df.center,
+                    source_normal: df.normal,
+                    source_right: df.right,
+                    source_up: df.up,
+                    target_center: sf.center,
+                    target_normal: sf.normal,
+                    yaw_delta_deg: -yaw_delta,
+                    scale_ratio: 1.0,
+                    ..sample_gate()
+                };
+                let back = portal_virtual_camera(vcam.pos, vcam.forward, vcam.up, &reverse);
+                assert!((back.pos[0] - cam_pos[0]).abs() <= 1e-5);
+                assert!((back.pos[1] - cam_pos[1]).abs() <= 1e-5);
+                assert!((back.pos[2] - cam_pos[2]).abs() <= 1e-5);
+                assert!(close3(back.forward, cam_forward));
+                assert!(close3(back.up, cam_up));
+                assert!(close3(back.right, cam_right));
+            }
+        }
+
+        // Floor (+Y) → Ceiling (-Y) and Floor (+Y) → Wall (-Z) portals also
+        // preserve det = +1 and round-trip cleanly.
+        let floor_to_ceiling = SeamlessGateSpec {
+            source_normal: [0.0, 1.0, 0.0],
+            source_right: [1.0, 0.0, 0.0],
+            source_up: [0.0, 0.0, -1.0],
+            target_center: [100.0, 96.0, 0.0],
+            target_normal: [0.0, -1.0, 0.0],
+            yaw_delta_deg: 180.0,
+            ..sample_gate()
+        };
+        let vcam = portal_virtual_camera(cam_pos, cam_forward, cam_up, &floor_to_ceiling);
+        assert!(close(
+            det3(
+                vcam.right,
+                vcam.up,
+                [-vcam.forward[0], -vcam.forward[1], -vcam.forward[2]]
+            ),
+            1.0
+        ));
+        let fdf = floor_to_ceiling.destination_frame();
+        let fsf = floor_to_ceiling.source_frame();
+        let ceiling_to_floor = SeamlessGateSpec {
+            source_center: fdf.center,
+            source_normal: fdf.normal,
+            source_right: fdf.right,
+            source_up: fdf.up,
+            target_center: fsf.center,
+            target_normal: fsf.normal,
+            yaw_delta_deg: -180.0,
+            ..sample_gate()
+        };
+        let back = portal_virtual_camera(vcam.pos, vcam.forward, vcam.up, &ceiling_to_floor);
+        assert!((back.pos[0] - cam_pos[0]).abs() <= 1e-5);
+        assert!((back.pos[1] - cam_pos[1]).abs() <= 1e-5);
+        assert!((back.pos[2] - cam_pos[2]).abs() <= 1e-5);
+        assert!(close3(back.forward, cam_forward));
+
+        let floor_to_wall = SeamlessGateSpec {
+            source_normal: [0.0, 1.0, 0.0],
+            source_right: [1.0, 0.0, 0.0],
+            source_up: [0.0, 0.0, -1.0],
+            target_center: [100.0, 64.0, 0.0],
+            target_normal: [0.0, 0.0, -1.0],
+            yaw_delta_deg: 0.0,
+            ..sample_gate()
+        };
+        let vcam = portal_virtual_camera(cam_pos, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], &floor_to_wall);
+        assert!(close(
+            det3(
+                vcam.right,
+                vcam.up,
+                [-vcam.forward[0], -vcam.forward[1], -vcam.forward[2]]
+            ),
+            1.0
+        ));
+
+        // Collinear forward/up input still yields a proper det = +1 camera basis.
+        let straight_down = portal_virtual_camera(
+            [0.0, 66.0, 2.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            &opposite_gate(1.0),
+        );
+        assert!(close(
+            det3(
+                straight_down.right,
+                straight_down.up,
+                [
+                    -straight_down.forward[0],
+                    -straight_down.forward[1],
+                    -straight_down.forward[2]
+                ]
+            ),
+            1.0
+        ));
     }
 
     /// Row-major, right-handed wgpu perspective: view space looks down `-Z`,
@@ -4261,6 +4560,87 @@ mod tests {
 
         // Neither cap ever escapes: the view set stays inside the bound.
         assert!(plan(&three_deep_chain(), 9).len() <= MAX_RECURSIVE_PORTAL_VIEWS);
+    }
+
+    #[test]
+    fn recursive_portal_views_cull_off_screen_behind_camera_and_out_of_range() {
+        let eye = [0.0, 64.0, 2.0];
+        let forward = [0.0, 0.0, -1.0];
+        let up = [0.0, 1.0, 0.0];
+        let plan = |gates: &[SeamlessGateSpec]| {
+            plan_recursive_portal_views(eye, forward, up, "minecraft:overworld", gates, 3)
+        };
+
+        // 1. Visible, in-range, in-frustum portal is planned.
+        let visible = chain_gate(
+            10,
+            "minecraft:overworld",
+            [0.0, 64.0, -8.0],
+            "minecraft:the_nether",
+            [100.0, 64.0, 0.0],
+            2,
+        );
+        let planned = plan(std::slice::from_ref(&visible));
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].gate_id, 10);
+
+        // 2. Behind the camera plane even when the observer lies on the
+        // portal's +normal half-space and looks toward its infinite plane
+        // (tilted portal placed behind z = 2).
+        let mut tilted_behind = visible.clone();
+        tilted_behind.gate_id = 11;
+        tilted_behind.source_center = [10.0, 64.0, 8.0];
+        tilted_behind.source_normal = [-0.707_106_77, 0.0, 0.707_106_77];
+        tilted_behind.source_right = [0.707_106_77, 0.0, 0.707_106_77];
+        assert!(tilted_behind.source_frame().signed_distance(eye) > 0.0);
+        assert!(dot3(forward, tilted_behind.source_frame().normal) < 0.0);
+        assert!(plan(&[tilted_behind]).is_empty());
+
+        // 3. Off-screen outside the left, right, top, and bottom frustum
+        // planes (still on the front side and facing the camera, within range).
+        for (id, center) in [
+            (12, [40.0, 64.0, -2.0]),  // far right
+            (13, [-40.0, 64.0, -2.0]), // far left
+            (14, [0.0, 94.0, -2.0]),   // far above
+            (15, [0.0, 34.0, -2.0]),   // far below
+        ] {
+            let mut offscreen = visible.clone();
+            offscreen.gate_id = id;
+            offscreen.source_center = center;
+            assert!(
+                plan(&[offscreen]).is_empty(),
+                "off-screen gate {id} at {center:?} should be culled"
+            );
+        }
+
+        // 4. Out-of-range portal beyond MAX_PORTAL_RENDER_DISTANCE is culled,
+        // even when dead ahead and facing the camera.
+        let mut too_far = visible.clone();
+        too_far.gate_id = 16;
+        too_far.source_center = [0.0, 64.0, 2.0 - (MAX_PORTAL_RENDER_DISTANCE + 10.0)];
+        assert!(plan(&[too_far.clone()]).is_empty());
+
+        // 5. Partially visible portal (center slightly off-screen to the right,
+        // but its left edge enters the frustum) is NOT falsely culled.
+        let mut partial = visible.clone();
+        partial.gate_id = 17;
+        partial.source_center = [12.0, 64.0, -2.0];
+        partial.half_width = 4.0;
+        let partial_views = plan(&[partial.clone()]);
+        assert_eq!(partial_views.len(), 1);
+        assert_eq!(partial_views[0].gate_id, 17);
+
+        // 6. Mixed batch: only the visible gates survive; culled ones do not
+        // consume render passes.
+        let mut far_right = visible.clone();
+        far_right.gate_id = 18;
+        far_right.source_center = [40.0, 64.0, -2.0];
+        let mut back_facing = visible.clone();
+        back_facing.gate_id = 19;
+        back_facing.source_normal = [0.0, 0.0, -1.0];
+        let mixed = plan(&[too_far, far_right, back_facing, visible, partial]);
+        let ids: Vec<u64> = mixed.iter().map(|v| v.gate_id).collect();
+        assert_eq!(ids, vec![10, 17]);
     }
 
     #[test]
