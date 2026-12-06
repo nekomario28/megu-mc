@@ -63,8 +63,8 @@ def synthetic_packs(root):
 
     pack = packs / "e4live"
     put(pack, "pack.mcmeta", json.dumps({"pack": {"pack_format": 48, "description": "E4-16 live wire"}}))
-    put(pack, "data/e4/tags/function/load.json", json.dumps({"values": ["e4:startup"]}))
-    put(pack, "data/e4/tags/function/tick.json", json.dumps({"values": ["e4:heartbeat"]}))
+    put(pack, "data/minecraft/tags/function/load.json", json.dumps({"values": ["e4:startup"]}))
+    put(pack, "data/minecraft/tags/function/tick.json", json.dumps({"values": ["e4:heartbeat"]}))
     put(pack, "data/e4/function/startup.mcfunction", "\n".join((
         "scoreboard objectives add e4life dummy",
         "scoreboard players set Loaded e4life 1",

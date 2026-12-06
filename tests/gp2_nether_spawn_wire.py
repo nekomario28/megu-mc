@@ -111,7 +111,8 @@ def exercise(game, rcon):
         nether(f"summon minecraft:strider {X+0.5} {FLOOR-2} {Z+0.5}")
     with NetherClient(game) as client:
         client.login(view=2)
-        client.until_id(0x40, "Overworld login teleport")
+        if client.pos is None:
+            client.until_id(0x40, "Overworld login teleport")
         command(f"gamemode creative {client.name}", "creative")
         nether(f"tp {client.name} {X+0.5} {Y} {Z+0.5}")
         client.until_id(0x47, "Nether respawn packet")

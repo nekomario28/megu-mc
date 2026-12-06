@@ -1135,6 +1135,8 @@ fn case_range(j: &J, key: &str) -> [i32; 2] {
 /// than silently reading generated terrain. The last fixture column is the oracle's
 /// post-placement `nextInt(1000)` triple, so a draw that changes no cell still fails.
 fn generic_feature_cases(cases_json: &str, fixture: &str) {
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
     // The air box is the volume the scene is *defined* over: everything inside it that no ply
     // covers is written as air, so the port never reads generated terrain. A tall feature
     // (`huge_fungus` reaches dy 26) declares its own with `"box"`.

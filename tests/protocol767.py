@@ -332,6 +332,10 @@ def local_server(binary, root=None, extra_env=None):
                          ("assets", ROOT / "assets")):
         if not (root / link).exists():
             (root / link).symlink_to(target, target_is_directory=target.is_dir())
+    vanilla_pack = ROOT / "datapacks/vanilla"
+    if vanilla_pack.is_dir() and not (root / "datapacks").exists():
+        (root / "datapacks").mkdir()
+        (root / "datapacks/vanilla").symlink_to(vanilla_pack, target_is_directory=True)
     game = port()
     env = dict(os.environ, MEGU_PORT=str(game), MEGU_BIND_ADDR="127.0.0.1",
                MEGU_WG="old", MEGU_RESOURCE_PACK_URL="")

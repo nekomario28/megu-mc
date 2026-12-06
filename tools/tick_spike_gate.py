@@ -67,7 +67,17 @@ def live_lines(server_bin, live_seconds, listen_deadline=30.0):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             env[var] = str(sock.getsockname()[1])
+    repo_root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="megu-tickgate-") as workdir:
+        workpath = Path(workdir)
+        for name in ("config_packets.bin", "assets"):
+            target = repo_root / name
+            if target.exists() and not (workpath / name).exists():
+                (workpath / name).symlink_to(target, target_is_directory=target.is_dir())
+        vanilla_pack = repo_root / "datapacks/vanilla"
+        if vanilla_pack.is_dir() and not (workpath / "datapacks").exists():
+            (workpath / "datapacks").mkdir()
+            (workpath / "datapacks/vanilla").symlink_to(vanilla_pack, target_is_directory=True)
         proc = subprocess.Popen(
             [str(server_bin)], cwd=workdir, env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,

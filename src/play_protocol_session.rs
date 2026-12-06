@@ -1032,8 +1032,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     }
     let mut tm = Vec::new();
     tm.extend_from_slice(&0i64.to_be_bytes());
-    tm.extend_from_slice(&6000i64.to_be_bytes());
-    tm.push(u8::from(gamerule_live_value("doDaylightCycle") != 0));
+    let day_time = if gamerule_live_value("doDaylightCycle") != 0 {
+        6000i64
+    } else {
+        -6000i64
+    };
+    tm.extend_from_slice(&day_time.to_be_bytes());
     let _ = send_packet(&mut s, 0x64, tm);
     let spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     let _ = send_packet(&mut s, 0x56, spawn_position_packet(spawn));

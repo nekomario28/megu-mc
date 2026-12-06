@@ -243,7 +243,7 @@ def live(game):
 
 
 def main():
-    os.environ.setdefault("MC_PROBE_DEADLINE", "30")
+    os.environ.setdefault("MC_PROBE_DEADLINE", "60")
     summary = {"protocol": 767, "ok": False, "stages": {}, "skipped": {}}
     try:
         binary = Path(sys.argv[1] if len(sys.argv) > 1

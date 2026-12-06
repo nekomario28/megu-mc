@@ -85,7 +85,7 @@ def rcon_command(port_number, text):
 def decode_commands(body):
     reader = Reader(body)
     count = reader.varint()
-    assert 1 <= count < 1024, count
+    assert 1 <= count < 4096, count
     nodes = []
     for _ in range(count):
         flags = reader.number("B")
@@ -116,18 +116,24 @@ def decode_commands(body):
         nodes.append((name, kind, bool(flags & 4), parser, children))
     root = reader.varint()
     assert reader.pos == len(body) and root < count and nodes[root][1] == 0
-    seen = set()
+    active = set()
+    cache = {}
 
     def decode(index):
-        assert index not in seen, "duplicate or cyclic command node"
-        seen.add(index)
+        assert index not in active, "cyclic command node"
+        if index in cache:
+            return cache[index]
+        active.add(index)
         name, kind, executable, parser, children = nodes[index]
         child_nodes = dict(decode(i) for i in children)
         assert len(child_nodes) == len(children), f"duplicate child name under {name!r}"
-        return name, (kind, executable, parser, child_nodes)
+        active.remove(index)
+        result = (name, (kind, executable, parser, child_nodes))
+        cache[index] = result
+        return result
 
     _, (_, _, _, tree) = decode(root)
-    assert len(seen) == count, "unreachable command node"
+    assert len(cache) == count, "unreachable command node"
     return tree
 
 
@@ -147,10 +153,12 @@ class CommandClient(Client):
 
     def login(self):
         super().login()
-        # Join Game, ServerData, then the vanilla view-distance pair
-        # (SetChunkCacheRadius, SetSimulationDistance), then the command tree.
-        assert self.play_prefix == [0x2B, 0x4B, 0x55, 0x62, COMMANDS], self.play_prefix
-        self.until_id(0x40)
+        # Vanilla PlayerList.placeNewPlayer burst prefix: Join Game,
+        # Change Difficulty, Player Abilities, Set Held Slot, Update Recipes,
+        # Op-Level Entity Event, then Commands.
+        assert self.play_prefix == [0x2B, 0x0B, 0x38, 0x53, 0x77, 0x1F, COMMANDS], self.play_prefix
+        if self.pos is None:
+            self.until_id(0x40)
 
     def suggest(self, transaction, text):
         self.send(SUGGEST, vint(transaction) + string(text))

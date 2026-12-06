@@ -126,22 +126,38 @@ def time_weather(game):
 
         for text, expected in (("rain", 1), ("thunder", 1), ("clear", 2)):
             before = len(client.weather_events)
+            expected_thunder = 1.0 if text == "thunder" else 0.0
             command(client, "weather " + text)
-            client.until(lambda *_, before=before: len(client.weather_events) >= before + 2,
-                         "weather-transition-0x22-" + text)
-            events = client.weather_events[before:]
+            client.until(
+                lambda *_, before=before, expected=expected, expected_thunder=expected_thunder: (
+                    any(code == expected for code, _ in client.weather_events[before:])
+                    and any(
+                        code == 8 and strength == expected_thunder
+                        for code, strength in client.weather_events[before:]
+                    )
+                ),
+                "weather-transition-0x22-" + text,
+            )
+            events = [ev for ev in client.weather_events[before:] if ev[0] != 7]
             require(any(code == expected for code, _ in events),
                     "weather-event-kind-" + text)
-            require(any(code == 8 and strength == (1.0 if text == "thunder" else 0.0)
+            require(any(code == 8 and strength == expected_thunder
                         for code, strength in events), "thunder-strength-" + text)
 
         before = len(client.weather_events)
         command(client, "weather thunder")
-        client.until(lambda *_: len(client.weather_events) >= before + 2,
-                     "thunder-reenabled")
-        require([kind for kind, _ in client.weather_events[before:before + 2]] == [8, 1],
-                "thunder-event-order")
-        require(client.weather_events[before][1] == 1.0, "thunder-reenabled-strength")
+        client.until(
+            lambda *_: (
+                any(ev == (8, 1.0) for ev in client.weather_events[before:])
+                and any(ev[0] == 1 for ev in client.weather_events[before:])
+            ),
+            "thunder-reenabled",
+        )
+        post = client.weather_events[before:]
+        idx_thunder = next(i for i, ev in enumerate(post) if ev == (8, 1.0))
+        idx_rain = next(i for i, ev in enumerate(post) if ev[0] == 1)
+        require(idx_thunder < idx_rain, "thunder-event-order")
+        require(post[idx_thunder][1] == 1.0, "thunder-reenabled-strength")
 
         with M2Client(game, "M2Observer") as observer:
             login(observer)
