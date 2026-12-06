@@ -3071,6 +3071,9 @@ pub struct GpuApp {
     /// immediately before `render_frame` derives the view camera — the
     /// late-latch: input sampled as close to the draw as possible.
     pending_mouse_delta: (f64, f64),
+    /// Last window-space cursor position observed while grabbed with
+    /// `raw_mouse_input == false`, used to derive smooth cursor deltas.
+    last_grabbed_cursor_pos: Option<(f64, f64)>,
     /// Armed whenever a session attaches: the next live frame on any
     /// `GpuRenderer` that has not seen a full strategy push applies the
     /// session's connect-time `ComputeStrategy` (GPU indirect/Hi-Z/MDI
@@ -4358,6 +4361,7 @@ impl GpuApp {
             vanilla_ascii_loaded: false,
             vanilla_unifont_loaded: false,
             pending_mouse_delta: (0.0, 0.0),
+            last_grabbed_cursor_pos: None,
             last_subworld_helm: None,
             live_strategy_pending: true,
             ui_draw_list: UiDrawList::new(),
@@ -5970,6 +5974,7 @@ impl GpuApp {
         player_skins: Option<&crate::player_skins::PlayerSkinCache>,
         glint_enabled: bool,
         entity_shadows: bool,
+        entity_distance_scaling: f64,
         eye: [f64; 3],
         planes: &[[f32; 4]],
         camera_basis: [[f32; 3]; 2],
@@ -6006,7 +6011,14 @@ impl GpuApp {
                 continue;
             }
             if Some(eid) != ridden
-                && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+                && !entity_passes_scaled_render_gate(
+                    eye,
+                    pos,
+                    spec.width,
+                    spec.height,
+                    planes,
+                    entity_distance_scaling,
+                )
             {
                 continue;
             }
@@ -6034,7 +6046,14 @@ impl GpuApp {
                 continue;
             }
             if Some(eid) != ridden
-                && !entity_passes_render_gate(eye, pos, spec.width, spec.height, planes)
+                && !entity_passes_scaled_render_gate(
+                    eye,
+                    pos,
+                    spec.width,
+                    spec.height,
+                    planes,
+                    entity_distance_scaling,
+                )
             {
                 continue;
             }
@@ -8048,6 +8067,9 @@ impl GpuApp {
         if let Some(active) = &mut self.active {
             active.renderer.set_gamma_pct(settings.gamma_pct);
             active.renderer.set_smooth_lighting(video.smooth_lighting);
+            active
+                .renderer
+                .set_mipmap_levels(settings.vanilla.mipmap_levels);
             if desired_shaderpack != self.active_shaderpack_path {
                 if let Some(path) = desired_shaderpack.as_deref() {
                     active.renderer.load_shaderpack(std::path::Path::new(path));
@@ -8118,6 +8140,11 @@ impl GpuApp {
                 self.camera.position,
                 &mut active.renderer,
             );
+        }
+        if let Some(live) = &mut self.live {
+            live.set_vanilla_gameplay_options(&settings.vanilla);
+            live.world
+                .set_biome_blend_radius(settings.vanilla.biome_blend_radius);
         }
         // `3D Blocks & Skins` owns the inventory-icon raster: a flip re-stages
         // the retained vanilla atlas pixels on the next frame instead of
@@ -8257,10 +8284,12 @@ impl GpuApp {
                 .ok();
             active.window.set_cursor_visible(false);
             self.cursor_grabbed = true;
+            self.last_grabbed_cursor_pos = None;
         } else if !grab && self.cursor_grabbed {
             active.window.set_cursor_grab(CursorGrabMode::None).ok();
             active.window.set_cursor_visible(true);
             self.cursor_grabbed = false;
+            self.last_grabbed_cursor_pos = None;
         }
     }
 
@@ -14018,6 +14047,8 @@ impl GpuApp {
                 // Vanilla's `Options.entityShadows` — the `renderShadow`
                 // block scan's own gate.
                 self.ui.settings.video.entity_shadows,
+                // Vanilla's `Options.entityDistanceScaling` (`0.5..=5.0`).
+                self.ui.settings.vanilla.entity_distance_scaling,
                 camera.position.map(f64::from),
                 &planes,
                 // `EntityRenderDispatcher.cameraOrientation()`: the basis every
@@ -17080,6 +17111,18 @@ impl ApplicationHandler for GpuApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x as i32, position.y as i32);
+                if self.cursor_grabbed
+                    && !self.paused
+                    && !self.ui.settings.vanilla.raw_mouse_input
+                {
+                    if let Some((prev_x, prev_y)) = self.last_grabbed_cursor_pos {
+                        self.pending_mouse_delta.0 += position.x - prev_x;
+                        self.pending_mouse_delta.1 += position.y - prev_y;
+                    }
+                    self.last_grabbed_cursor_pos = Some((position.x, position.y));
+                } else {
+                    self.last_grabbed_cursor_pos = None;
+                }
                 if self.ui_wants_input() {
                     let actions = self.ui.handle_input(UiInputEvent::MouseMove {
                         x: position.x as i32,
@@ -17236,23 +17279,16 @@ impl ApplicationHandler for GpuApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                    winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.y / 40.0) as f32,
+                let delta_y = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y / 40.0,
                 };
-                if lines.is_finite() {
-                    if lines != 0.0
-                        && self.scroll_accum_y != 0.0
-                        && lines.signum() != self.scroll_accum_y.signum()
-                    {
-                        self.scroll_accum_y = 0.0;
-                    }
-                    self.scroll_accum_y += lines;
-                }
-                let steps = self.scroll_accum_y.trunc() as i32;
-                if steps != 0 {
-                    self.scroll_accum_y -= steps as f32;
-                }
+                let steps = resolve_scroll_steps(
+                    &mut self.scroll_accum_y,
+                    delta_y,
+                    self.ui.settings.vanilla.mouse_wheel_sensitivity,
+                    self.ui.settings.vanilla.discrete_mouse_scroll,
+                );
                 if steps != 0 && self.chat_bar.is_some() {
                     if steps > 0 {
                         self.ui.chat_scroll.scroll_back(steps as usize);
@@ -17360,7 +17396,7 @@ impl ApplicationHandler for GpuApp {
         // the top of the frame, so a 1000 Hz motion stream during a
         // WaitUntil sleep costs zero camera math until the pose is read.
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.cursor_grabbed && !self.paused {
+            if self.cursor_grabbed && !self.paused && self.ui.settings.vanilla.raw_mouse_input {
                 self.pending_mouse_delta.0 += delta.0;
                 self.pending_mouse_delta.1 += delta.1;
             }
@@ -18138,6 +18174,69 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.custom_skin_path = ui.custom_skin_path.clone();
     out.skin_model = ui.skin_model.clone();
     out
+}
+
+/// Convert a raw vertical wheel/trackpad scroll delta into discrete integer
+/// steps honoring vanilla's `mouseWheelSensitivity` (`0.01..=10.0`) and
+/// `discreteMouseScroll` (snapping fractional deltas to `±1` before scaling).
+fn resolve_scroll_steps(
+    accum: &mut f32,
+    delta_y: f64,
+    sensitivity: f64,
+    discrete: bool,
+) -> i32 {
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return 0;
+    }
+    let sens = if sensitivity.is_finite() {
+        sensitivity.clamp(0.01, 10.0)
+    } else {
+        1.0
+    };
+    let raw = if discrete { delta_y.signum() } else { delta_y };
+    let scaled = (raw * sens) as f32;
+    if !scaled.is_finite() || scaled == 0.0 {
+        return 0;
+    }
+    if *accum != 0.0 && scaled.signum() != accum.signum() {
+        *accum = 0.0;
+    }
+    *accum += scaled;
+    let steps = accum.trunc() as i32;
+    if steps != 0 {
+        *accum -= steps as f32;
+    }
+    steps
+}
+
+/// Clamp vanilla's `Options.entityDistanceScaling` into its legal `0.5..=5.0`
+/// range (falling back to `1.0` for non-finite values).
+fn clamp_entity_distance_scaling(scaling: f64) -> f64 {
+    if scaling.is_finite() {
+        scaling.clamp(0.5, 5.0)
+    } else {
+        1.0
+    }
+}
+
+/// Vanilla `EntityRenderDispatcher` distance + frustum gate with
+/// `Options.entityDistanceScaling` (`0.5..=5.0`) applied to the distance radius
+/// while keeping the frustum-plane test against the entity's true world AABB.
+fn entity_passes_scaled_render_gate(
+    eye: [f64; 3],
+    pos: [f64; 3],
+    width: f32,
+    height: f32,
+    planes: &[[f32; 4]],
+    distance_scaling: f64,
+) -> bool {
+    let scale = clamp_entity_distance_scaling(distance_scaling);
+    let scaled_eye = [
+        pos[0] + (eye[0] - pos[0]) / scale,
+        pos[1] + (eye[1] - pos[1]) / scale,
+        pos[2] + (eye[2] - pos[2]) / scale,
+    ];
+    entity_passes_render_gate(scaled_eye, pos, width, height, planes)
 }
 
 /// Deterministic per-session splash seed: FNV-1a over the launch
@@ -30426,5 +30525,54 @@ mod set_window_2_consumer_tests {
         assert!(!app.clipboard_chord(KeyCode::KeyW, ElementState::Pressed));
         // Release events never count.
         assert!(!app.clipboard_chord(KeyCode::KeyC, ElementState::Released));
+    }
+
+    #[test]
+    fn resolve_scroll_steps_honors_sensitivity_discrete_and_reversal() {
+        let mut accum = 0.0f32;
+        // Fractional trackpad delta accumulates until reaching 1 step.
+        assert_eq!(resolve_scroll_steps(&mut accum, 0.4, 1.0, false), 0);
+        assert_eq!(resolve_scroll_steps(&mut accum, 0.4, 1.0, false), 0);
+        assert_eq!(resolve_scroll_steps(&mut accum, 0.4, 1.0, false), 1);
+
+        // Direction reversal clears stale remainder.
+        assert_eq!(resolve_scroll_steps(&mut accum, -0.6, 1.0, false), 0);
+        assert_eq!(resolve_scroll_steps(&mut accum, -0.6, 1.0, false), -1);
+
+        // Sensitivity scales step magnitude; non-finite falls back to 1.0.
+        accum = 0.0;
+        assert_eq!(resolve_scroll_steps(&mut accum, 1.0, 3.0, false), 3);
+        assert_eq!(resolve_scroll_steps(&mut accum, 1.0, f64::NAN, false), 1);
+
+        // Discrete mode snaps any fractional delta to ±1 before sensitivity.
+        accum = 0.0;
+        assert_eq!(resolve_scroll_steps(&mut accum, 0.15, 1.0, true), 1);
+        assert_eq!(resolve_scroll_steps(&mut accum, -0.05, 2.0, true), -2);
+        assert_eq!(resolve_scroll_steps(&mut accum, f64::NAN, 1.0, true), 0);
+    }
+
+    #[test]
+    fn entity_distance_scaling_shrinks_and_extends_render_gate() {
+        // Player-sized entity (0.6 x 1.8) has AABB mean size = 1.0 -> base limit 64.0 blocks.
+        let eye = [0.0, 64.0, 0.0];
+        let planes: [[f32; 4]; 0] = [];
+        let at_40 = [40.0, 64.0, 0.0];
+        let at_100 = [100.0, 64.0, 0.0];
+
+        // At 0.5x (limit 32 blocks): 40 blocks is culled.
+        assert!(!entity_passes_scaled_render_gate(
+            eye, at_40, 0.6, 1.8, &planes, 0.5
+        ));
+        // At 1.0x (limit 64 blocks): 40 passes, 100 is culled.
+        assert!(entity_passes_scaled_render_gate(
+            eye, at_40, 0.6, 1.8, &planes, 1.0
+        ));
+        assert!(!entity_passes_scaled_render_gate(
+            eye, at_100, 0.6, 1.8, &planes, 1.0
+        ));
+        // At 2.0x (limit 128 blocks): 100 passes.
+        assert!(entity_passes_scaled_render_gate(
+            eye, at_100, 0.6, 1.8, &planes, 2.0
+        ));
     }
 }

@@ -3343,6 +3343,15 @@ pub struct LiveSession {
     attack_cooldown: f32,
     attack_speed: f32,
     hurt_flash_alpha: f32,
+    /// Vanilla `Options.autoJump`: triggers a jump when walking horizontally
+    /// into a 1-block solid obstacle with 2 blocks of headroom above it.
+    auto_jump: bool,
+    /// Vanilla `Options.simulationDistance` (`5..=32` chunks, default `12`):
+    /// bounds client-side particle/ambient/entity simulation radius.
+    simulation_distance: u8,
+    /// Vanilla `Options.prioritizeChunkUpdates` (`0 = None`, `1 = Nearby`,
+    /// `2 = Threaded / Player-Affected`).
+    prioritize_chunk_updates: u8,
     /// Local player's `Entity.ticksFrozen` (`DATA_TICKS_FROZEN`, metadata
     /// index 7, `0..=140`). Vanilla derives both frost channels from it:
     /// `getPercentFrozen()` (`Gui`'s powder-snow camera outline) and
@@ -4907,6 +4916,9 @@ impl LiveSession {
             attack_cooldown: 1.0,
             attack_speed: 4.0,
             hurt_flash_alpha: 0.0,
+            auto_jump: false,
+            simulation_distance: 12,
+            prioritize_chunk_updates: 0,
             ticks_frozen: 0,
             local_hurt: None,
             thunder_flash: 0.0,
@@ -7657,13 +7669,14 @@ impl LiveSession {
                 .copied()
                 .unwrap_or(0.0);
             let boosted = (dist2.sqrt() - boost).max(0.0);
-            (outside, (boosted * boosted).to_bits() as u64)
+            let tier = self.chunk_update_priority_tier(dist2);
+            (tier, outside, (boosted * boosted).to_bits() as u64)
         });
         // The D-UCB bandit's selected drain profile bounds this poll's
         // submissions: conservative through burst, all bounded by
-        // `ducb_submit_cap` so a saturated queue still leaves the tail
-        // to the inline lane next poll.
-        let submit_cap = ducb_submit_cap(self.ducb_arm_selected);
+        // `ducb_submit_cap` and `prioritize_chunk_updates` so a saturated
+        // queue still leaves the tail to the inline lane next poll.
+        let submit_cap = self.chunk_update_submit_cap(ducb_submit_cap(self.ducb_arm_selected));
         let mut submitted = 0usize;
         for coord in order {
             if submitted >= submit_cap {
@@ -10775,13 +10788,14 @@ impl LiveSession {
             ultra_warm: self.world.dimension.name == "minecraft:the_nether",
             ..self.physics_state
         };
+        let auto_jumped = self.try_auto_jump(base.feet, yaw, forward, sneak, jump);
         let world = &self.world;
         let result = step_player_physics(
             state,
             PlayerInputState {
                 forward,
                 strafe,
-                jump,
+                jump: jump || auto_jumped,
                 sneak,
                 sprint: self.sprinting,
                 yaw_deg: yaw,
@@ -10800,6 +10814,104 @@ impl LiveSession {
             yaw,
             pitch,
         })
+    }
+
+    /// Sync gameplay-side `VanillaOptions` (`auto_jump`, `simulation_distance`,
+    /// `prioritize_chunk_updates`) from `UiSettings::vanilla`.
+    pub fn set_vanilla_gameplay_options(
+        &mut self,
+        opts: &megu_ui::vanilla_options::VanillaOptions,
+    ) {
+        self.auto_jump = opts.auto_jump;
+        self.simulation_distance = opts.simulation_distance.clamp(5, 32);
+        self.prioritize_chunk_updates = opts.prioritize_chunk_updates.min(2);
+    }
+
+    /// Vanilla `LocalPlayer.updateAutoJump` heuristic: when `auto_jump` is
+    /// enabled and the player is walking forward on dry ground (not sneaking
+    /// or already jumping) into a 1-block solid obstacle with 2 blocks of
+    /// passable headroom above both the obstacle and the player, return `true`.
+    fn try_auto_jump(
+        &self,
+        feet: [f64; 3],
+        yaw_deg: f32,
+        forward: f32,
+        sneak: bool,
+        jump: bool,
+    ) -> bool {
+        if !self.auto_jump
+            || jump
+            || sneak
+            || forward <= 0.0
+            || !self.physics_state.on_ground
+            || self.physics_state.is_creative_flying
+            || self.physics_state.in_water
+            || self.physics_state.in_lava
+            || self.no_physics()
+        {
+            return false;
+        }
+        let yaw_rad = f64::from(yaw_deg).to_radians();
+        let probe_x = (feet[0] - yaw_rad.sin() * 0.55).floor() as i32;
+        let probe_z = (feet[2] + yaw_rad.cos() * 0.55).floor() as i32;
+        let cur_x = feet[0].floor() as i32;
+        let cur_z = feet[2].floor() as i32;
+        if probe_x == cur_x && probe_z == cur_z {
+            return false;
+        }
+        let foot_y = feet[1].floor() as i32;
+        let is_solid = |x: i32, y: i32, z: i32| -> bool {
+            let Some(st) = self.world.get_block_state(x, y, z) else {
+                return false;
+            };
+            if st == 0 {
+                return false;
+            }
+            let mut boxes = Vec::new();
+            self.world.blocks.push_collision_aabbs(st, x, y, z, &mut boxes);
+            !boxes.is_empty()
+        };
+        is_solid(probe_x, foot_y, probe_z)
+            && !is_solid(probe_x, foot_y + 1, probe_z)
+            && !is_solid(probe_x, foot_y + 2, probe_z)
+            && !is_solid(cur_x, foot_y + 2, cur_z)
+    }
+
+    /// Vanilla `Options.simulationDistance` (`5..=32` chunks) gate: returns
+    /// `true` when `(x, z)` lies within `simulation_distance` chunks
+    /// (Chebyshev distance) of the local player pose (or before a pose exists).
+    pub fn within_simulation_distance(&self, x: f64, z: f64) -> bool {
+        let Some(pose) = self.pose else {
+            return true;
+        };
+        let pcx = (pose.feet[0].floor() as i64).div_euclid(16);
+        let pcz = (pose.feet[2].floor() as i64).div_euclid(16);
+        let cx = (x.floor() as i64).div_euclid(16);
+        let cz = (z.floor() as i64).div_euclid(16);
+        let radius = i64::from(self.simulation_distance.clamp(5, 32));
+        (cx - pcx).abs().max((cz - pcz).abs()) <= radius
+    }
+
+    /// Priority tier (`0` = high priority, `1` = normal) for off-thread
+    /// section mesh scheduling under `prioritize_chunk_updates`:
+    /// `0 = None`, `1 = Nearby` (<= 2 chunks), `2 = Player-Affected / Threaded`
+    /// (<= 1 chunk).
+    fn chunk_update_priority_tier(&self, dist2: f32) -> u8 {
+        match self.prioritize_chunk_updates {
+            1 if dist2 <= 4.0 => 0,
+            2 if dist2 <= 2.0 => 0,
+            _ => 1,
+        }
+    }
+
+    /// Adjust per-poll off-thread section mesh submission cap for
+    /// `prioritize_chunk_updates`.
+    fn chunk_update_submit_cap(&self, base_cap: usize) -> usize {
+        match self.prioritize_chunk_updates {
+            1 => base_cap.saturating_add(2),
+            2 => base_cap.saturating_mul(2).max(base_cap.saturating_add(2)),
+            _ => base_cap,
+        }
     }
 
     /// Entity under the crosshair ray (vanilla 3.0-block survival / 5.0-block
@@ -14997,15 +15109,17 @@ impl LiveSession {
                 } else {
                     small_particle_id
                 };
-                if let Ok(protocol_id) = u8::try_from(particle_id) {
-                    let seed = self.next_particle_seed([x, y, z]);
-                    self.vanilla_particles.spawn_protocol(
-                        protocol_id,
-                        center,
-                        [1.0, 0.0, 0.0],
-                        seed,
-                        VanillaParticlePayload::None,
-                    );
+                if self.within_simulation_distance(x, z) {
+                    if let Ok(protocol_id) = u8::try_from(particle_id) {
+                        let seed = self.next_particle_seed([x, y, z]);
+                        self.vanilla_particles.spawn_protocol(
+                            protocol_id,
+                            center,
+                            [1.0, 0.0, 0.0],
+                            seed,
+                            VanillaParticlePayload::None,
+                        );
+                    }
                 }
                 let pitch = explosion_sound_pitch(self.next_particle_seed([x, y, z]));
                 match (sound_name, sound_id) {
@@ -15780,10 +15894,12 @@ impl LiveSession {
                     ]
                 })
                 .collect();
-            let sprite = self.block_particle_sprite(state);
-            let seed = self.next_particle_seed(center.map(f64::from));
-            self.vanilla_particles
-                .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
+            if self.within_simulation_distance(f64::from(pos[0]), f64::from(pos[2])) {
+                let sprite = self.block_particle_sprite(state);
+                let seed = self.next_particle_seed(center.map(f64::from));
+                self.vanilla_particles
+                    .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
+            }
             return;
         }
         if matches!(event, 1505 | 2005) {
@@ -20533,6 +20649,96 @@ mod tests {
         assert_eq!(surface_kind_by_name("minecraft:weeping_vines"), SurfaceKind::Vine);
         assert_eq!(surface_kind_by_name("create:brass_ladder"), SurfaceKind::Ladder);
         assert_eq!(surface_kind_by_name("minecraft:stone"), SurfaceKind::Normal);
+    }
+
+    #[test]
+    fn w17_auto_jump_triggers_on_one_block_step_and_suppresses_when_blocked_or_sneaking() {
+        let mut live = LiveSession::offline_with_null_audio();
+        let state_count = live.world.state_count.max(4);
+        live.world.state_count = state_count;
+        seed_air_column(&mut live, state_count);
+        live.physics_state.on_ground = true;
+        // Place a 1-block solid obstacle at (0, 64, 1) in front of yaw=0 (+Z).
+        live.world.apply_block_update([0, 64, 1], 1).unwrap();
+
+        let feet = [0.5, 64.0, 0.7];
+        assert!(!live.try_auto_jump(feet, 0.0, 1.0, false, false), "disabled by default");
+
+        let opts = megu_ui::vanilla_options::VanillaOptions {
+            auto_jump: true,
+            ..Default::default()
+        };
+        live.set_vanilla_gameplay_options(&opts);
+
+        assert!(
+            live.try_auto_jump(feet, 0.0, 1.0, false, false),
+            "auto_jump must trigger for a 1-block solid step with open headroom"
+        );
+        assert!(
+            !live.try_auto_jump(feet, 0.0, 1.0, true, false),
+            "sneaking suppresses auto_jump"
+        );
+        assert!(
+            !live.try_auto_jump(feet, 0.0, 1.0, false, true),
+            "explicit jump suppresses duplicate auto_jump"
+        );
+
+        // Blocking headroom at (0, 65, 1) suppresses auto_jump.
+        live.world.apply_block_update([0, 65, 1], 1).unwrap();
+        assert!(
+            !live.try_auto_jump(feet, 0.0, 1.0, false, false),
+            "2-block wall must not trigger auto_jump"
+        );
+    }
+
+    #[test]
+    fn w17_within_simulation_distance_respects_clamped_chunk_radius() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.pose = Some(PlayerPose {
+            feet: [8.0, 64.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+
+        let mut opts = megu_ui::vanilla_options::VanillaOptions {
+            simulation_distance: 6,
+            ..Default::default()
+        };
+        live.set_vanilla_gameplay_options(&opts);
+
+        assert!(live.within_simulation_distance(6.0 * 16.0 + 4.0, 8.0));
+        assert!(!live.within_simulation_distance(7.0 * 16.0 + 4.0, 8.0));
+
+        // Values below 5 clamp to 5.
+        opts.simulation_distance = 2;
+        live.set_vanilla_gameplay_options(&opts);
+        assert_eq!(live.simulation_distance, 5);
+        assert!(live.within_simulation_distance(5.0 * 16.0 + 1.0, 8.0));
+        assert!(!live.within_simulation_distance(6.0 * 16.0 + 1.0, 8.0));
+    }
+
+    #[test]
+    fn w17_prioritize_chunk_updates_adjusts_tier_and_submit_cap() {
+        let mut live = LiveSession::offline_with_null_audio();
+        let mut opts = megu_ui::vanilla_options::VanillaOptions {
+            prioritize_chunk_updates: 0,
+            ..Default::default()
+        };
+        live.set_vanilla_gameplay_options(&opts);
+        assert_eq!(live.chunk_update_priority_tier(1.0), 1);
+        assert_eq!(live.chunk_update_submit_cap(4), 4);
+
+        opts.prioritize_chunk_updates = 1;
+        live.set_vanilla_gameplay_options(&opts);
+        assert_eq!(live.chunk_update_priority_tier(4.0), 0);
+        assert_eq!(live.chunk_update_priority_tier(9.0), 1);
+        assert_eq!(live.chunk_update_submit_cap(4), 6);
+
+        opts.prioritize_chunk_updates = 2;
+        live.set_vanilla_gameplay_options(&opts);
+        assert_eq!(live.chunk_update_priority_tier(2.0), 0);
+        assert_eq!(live.chunk_update_priority_tier(4.0), 1);
+        assert_eq!(live.chunk_update_submit_cap(4), 8);
     }
 
     /// OVL-5 regression: the vignette channel is a `Gui.vignetteBrightness`

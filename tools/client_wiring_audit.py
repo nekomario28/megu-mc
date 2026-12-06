@@ -35,7 +35,7 @@ import re
 import sys
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VANILLA_UNWIRED_RATCHET = 15
+DEFAULT_VANILLA_UNWIRED_RATCHET = 0
 
 # Explicitly non-persisted fields (nested containers whose leaf fields are
 # checked separately, runtime-only UI mirrors, or legacy aliases).

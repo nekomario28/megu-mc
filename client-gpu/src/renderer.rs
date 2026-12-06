@@ -4867,6 +4867,20 @@ const UI_QUAD_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuf
 /// Owns device-independent state for one color format (`target_format`):
 /// the swapchain path passes the surface format, the offscreen path passes
 /// [`OFFSCREEN_FORMAT`].
+/// Build a block-atlas sampler descriptor honoring Vanilla
+/// `Options.mipmapLevels` (`0..=4`). Level `0` disables mip blending
+/// (`Nearest` + `lod_max_clamp = 0.0`); levels `1..=4` keep linear mipmap
+/// filtering clamped to that LOD.
+pub fn block_atlas_sampler_for_mipmap_levels(levels: u8) -> wgpu::SamplerDescriptor<'static> {
+    let clamped = levels.min(4);
+    let mut desc = block_atlas_sampler();
+    desc.lod_max_clamp = f32::from(clamped);
+    if clamped == 0 {
+        desc.mipmap_filter = wgpu::MipmapFilterMode::Nearest;
+    }
+    desc
+}
+
 pub struct GpuRenderer {
     ctx: GpuDevice,
     target_format: wgpu::TextureFormat,
@@ -5580,6 +5594,8 @@ pub struct GpuRenderer {
     /// User brightness multiplier, `50..=200` percent.
     gamma_pct: u16,
     smooth_lighting: bool,
+    /// Vanilla `Options.mipmapLevels` (`0..=4`), clamped on setter.
+    mipmap_levels: u8,
     /// Sky-light daylight factor for the `Shadows: Off` entity/BER
     /// fallback tint — refreshed every composed frame in
     /// [`Self::prepare_shadow`] from the live light map's full-block-light
@@ -14097,7 +14113,7 @@ impl GpuRenderer {
             );
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&block_atlas_sampler());
+        let sampler = device.create_sampler(&block_atlas_sampler_for_mipmap_levels(self.mipmap_levels));
         let rects_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("block-atlas-rects"),
             size: (rects.len() * 16) as u64,
@@ -15310,6 +15326,7 @@ impl GpuRenderer {
             },
             gamma_pct: 100,
             smooth_lighting: true,
+            mipmap_levels: 4,
             entity_light_daylight: 1.0,
             light_texture: crate::lightmap::LightTexture::default(),
             comfort_exposure: true,
@@ -17517,6 +17534,34 @@ impl GpuRenderer {
     /// Existing section meshes are re-dirtied by the owning live session.
     pub fn set_smooth_lighting(&mut self, enabled: bool) {
         self.smooth_lighting = enabled;
+    }
+
+    /// Current block-atlas mipmap level cap (`0..=4`).
+    pub fn mipmap_levels(&self) -> u8 {
+        self.mipmap_levels
+    }
+
+    /// Apply Vanilla `Options.mipmapLevels` (`0..=4`) to the block atlas
+    /// sampler without recreating GPU objects when the clamped value is
+    /// unchanged.
+    pub fn set_mipmap_levels(&mut self, levels: u8) {
+        let clamped = levels.min(4);
+        if self.mipmap_levels == clamped {
+            return;
+        }
+        self.mipmap_levels = clamped;
+        let desc = block_atlas_sampler_for_mipmap_levels(clamped);
+        self.composite.atlas.sampler = self.ctx.device.create_sampler(&desc);
+        self.composite.env_bg = self
+            .composite
+            .atlas
+            .bind_group(&self.ctx.device, &self.composite);
+        self.particle_terrain_env_bg = visual_env_bind_group(
+            &self.ctx.device,
+            &self.composite,
+            &self.composite.atlas.texture,
+        );
+        self.atlas_epoch += 1;
     }
 
     /// Store the Settings -> Video lighting toggles. `prepare_shadow`
@@ -28934,5 +28979,21 @@ mod color_space_boundary_tests {
         // a pose regression can't hide behind the held-map path.
         let (framed, _) = item_frame_map_quads(&[], &parent, [1.0, 1.0, 1.0]);
         assert_eq!(framed.len(), 6);
+    }
+
+    #[test]
+    fn block_atlas_sampler_respects_mipmap_levels_option() {
+        use crate::renderer::block_atlas_sampler_for_mipmap_levels;
+        let off = block_atlas_sampler_for_mipmap_levels(0);
+        assert_eq!(off.lod_max_clamp, 0.0);
+        assert_eq!(off.mipmap_filter, wgpu::MipmapFilterMode::Nearest);
+
+        let mid = block_atlas_sampler_for_mipmap_levels(2);
+        assert_eq!(mid.lod_max_clamp, 2.0);
+        assert_eq!(mid.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+
+        let clamped = block_atlas_sampler_for_mipmap_levels(9);
+        assert_eq!(clamped.lod_max_clamp, 4.0);
+        assert_eq!(clamped.mipmap_filter, wgpu::MipmapFilterMode::Linear);
     }
 }

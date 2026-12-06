@@ -43,6 +43,16 @@ pub const INVENTORY_PAPER_DOLL_H: i32 = 70;
 const EMPTY_SLOT_INDEX: i16 = -999;
 const PLAYER_INVENTORY_COLS: i16 = 9;
 
+/// Vanilla `CreativeModeInventoryScreen.hasPermissions` +
+/// `Options.operatorItemsTab()`: the Operator Utilities creative tab is shown
+/// only when the player has operator permissions AND enabled the option.
+pub fn operator_items_tab_visible(
+    is_op: bool,
+    opts: &crate::vanilla_options::VanillaOptions,
+) -> bool {
+    is_op && opts.operator_items_tab
+}
+
 /// Cursor-tracked orientation and viewport rect for the vanilla
 /// `InventoryScreen` 3D player paper-doll preview (`26..75, 8..78`).
 ///
@@ -2664,6 +2674,17 @@ impl ContainerScreenState {
         let rect = self.inventory_paper_doll_rect(viewport_w, viewport_h)?;
         let ptr = self.pointer.map(|(x, y)| (x as f32, y as f32));
         Some(PlayerPaperDollView::from_rect_and_pointer(rect, ptr))
+    }
+
+    /// `true` when this screen is in creative mode (`has_infinite_materials`)
+    /// and the Operator Utilities tab should be shown (`is_op &&
+    /// opts.operator_items_tab`).
+    pub fn shows_operator_items_tab(
+        &self,
+        is_op: bool,
+        opts: &crate::vanilla_options::VanillaOptions,
+    ) -> bool {
+        self.has_infinite_materials && operator_items_tab_visible(is_op, opts)
     }
 
     /// Fill ratio (`0.0..=1.0`) of one runtime [`DynamicBarDef`], read from
@@ -6272,5 +6293,21 @@ mod tests {
         assert!(extreme.head_pitch_deg.is_finite() && extreme.head_pitch_deg.abs() <= 35.0);
         let nan = PlayerPaperDollView::from_rect_and_pointer(rect, Some((f32::NAN, f32::INFINITY)));
         assert_eq!((nan.head_yaw_deg, nan.head_pitch_deg, nan.body_yaw_deg), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn operator_items_tab_requires_op_creative_and_option() {
+        let mut opts = crate::vanilla_options::VanillaOptions::default();
+        assert!(!opts.operator_items_tab);
+        assert!(!operator_items_tab_visible(true, &opts));
+        opts.operator_items_tab = true;
+        assert!(!operator_items_tab_visible(false, &opts));
+        assert!(operator_items_tab_visible(true, &opts));
+
+        let mut screen = ContainerScreenState::new(menu_schema(2).unwrap(), 1, 0, "Chest");
+        assert!(!screen.shows_operator_items_tab(true, &opts));
+        screen.set_infinite_materials(true);
+        assert!(screen.shows_operator_items_tab(true, &opts));
+        assert!(!screen.shows_operator_items_tab(false, &opts));
     }
 }

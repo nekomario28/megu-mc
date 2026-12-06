@@ -1213,9 +1213,9 @@ impl HudWidgetsRenderer {
         ctx.effects(&snapshot.status_effects);
         ctx.debug(&snapshot.debug);
         ctx.bossbars(&snapshot.bossbars);
-        ctx.actionbar(snapshot.title.actionbar.as_ref());
+        ctx.actionbar_with_options(snapshot.title.actionbar.as_ref(), options);
         ctx.vitals(&snapshot.vitals);
-        let chat_anchor = ctx.chat_chrome(&snapshot.chat);
+        let chat_anchor = ctx.chat_chrome_with_options(&snapshot.chat, options);
         ctx.tab_list(&snapshot.tab_list);
         ctx.title_block(&snapshot.title);
         ctx.scoreboard(&snapshot.scoreboard);
@@ -1229,6 +1229,69 @@ impl HudWidgetsRenderer {
             })
             .collect();
     }
+
+    /// Render the vanilla bottom-right `"Saving World..."` indicator when
+    /// `saving` is true and `options.show_autosave_indicator` is enabled.
+    pub fn render_autosave_indicator(
+        &self,
+        saving: bool,
+        options: &crate::vanilla_options::VanillaOptions,
+        viewport_w: u32,
+        viewport_h: u32,
+        out: &mut UiDrawList,
+    ) -> HudRegionReport {
+        let mut report = HudRegionReport::default();
+        if !saving || !options.show_autosave_indicator {
+            return report;
+        }
+        let s = compute_gui_scale(viewport_w, viewport_h, self.gui_scale);
+        let lw = viewport_w / s;
+        let lh = viewport_h / s;
+        if lw < 96 || lh < 96 {
+            return report;
+        }
+        let mut ctx = Ctx {
+            out,
+            s,
+            w: lw as i32,
+            h: lh as i32,
+            claims: Vec::new(),
+            top_left_reserve: 0,
+        };
+        const LABEL: &str = "Saving World...";
+        let tw = crate::draw::text_width(LABEL, 1) as i32;
+        let w = (tw + 8).min(ctx.w - 2 * EDGE);
+        let h = ROW_H + 2;
+        let x = (ctx.w - EDGE - w).max(EDGE);
+        let y = (ctx.h - EDGE - h).max(EDGE);
+        ctx.fill(x, y, w, h, ROW_BACK);
+        ctx.emit(x + 4, y + 1, 1, palette::TEXT, LABEL);
+        ctx.claim("autosave_indicator", x, y, w, h);
+        report.regions = ctx
+            .claims
+            .iter()
+            .map(|(name, r)| HudRegion {
+                name,
+                rect: ctx.phys(*r),
+            })
+            .collect();
+        report
+    }
+}
+
+/// Scale a raw screen-effect overlay intensity (vignette, portal swirl,
+/// nausea, freeze frost) by `options.screen_effect_scale`, clamped to
+/// `0.0..=1.0`.
+pub fn scaled_screen_effect_intensity(
+    raw_intensity: f32,
+    options: &crate::vanilla_options::VanillaOptions,
+) -> f32 {
+    if !raw_intensity.is_finite() || raw_intensity <= 0.0 || !options.screen_effect_scale.is_finite()
+    {
+        return 0.0;
+    }
+    let scale = options.screen_effect_scale.clamp(0.0, 1.0) as f32;
+    (raw_intensity.clamp(0.0, 1.0) * scale).clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2258,8 +2321,14 @@ impl Ctx<'_> {
         self.claim("title", x0, top, block_w + 1, block_h + 1);
     }
 
-    /// Actionbar: one centered line in the band above the vitals.
-    fn actionbar(&mut self, actionbar: Option<&TimedText>) {
+    /// Actionbar: one centered line in the band above the vitals. When
+    /// `options.background_for_chat_only` is `false`, paints a translucent
+    /// text backdrop scaled by `text_background_opacity`.
+    fn actionbar_with_options(
+        &mut self,
+        actionbar: Option<&TimedText>,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+    ) {
         let Some(t) = actionbar.filter(|t| t.is_visible()) else {
             return;
         };
@@ -2273,6 +2342,15 @@ impl Ctx<'_> {
         let cx = self.w / 2;
         let y = self.h - ACTIONBAR_LIFT;
         let x = (cx - tw / 2).clamp(EDGE, (self.w - EDGE - tw).max(EDGE));
+        if let Some(opts) = options {
+            let bg_alpha = crate::sign_and_chat::non_chat_background_alpha(opts);
+            if bg_alpha > 0.0 {
+                let a = (bg_alpha * t.alpha() * 255.0).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    self.fill(x - 2, y - 1, tw + 5, ROW_H, ROW_BACK.with_alpha(a));
+                }
+            }
+        }
         self.shadow(x, y, 1, palette::TEXT.with_alpha(alpha), &text);
         // +1 covers the drop shadow's right/bottom pixel.
         self.claim("actionbar", x, y, tw + 1, 9);
@@ -2494,7 +2572,11 @@ impl Ctx<'_> {
 impl Ctx<'_> {
     /// Chat input box + completion popup. Returns the y the scrollback
     /// stack should hang from (`None` when nothing chat-related drew).
-    fn chat_chrome(&mut self, chat: &ChatInputOverlay) -> Option<i32> {
+    fn chat_chrome_with_options(
+        &mut self,
+        chat: &ChatInputOverlay,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+    ) -> Option<i32> {
         let mut anchor = None;
         if chat.open {
             let hb_left = self.w / 2 - HOTBAR_W / 2;
@@ -2517,7 +2599,12 @@ impl Ctx<'_> {
             }
             // Completion popup directly above the input box (or above
             // the actionbar band when the box itself did not fit).
-            if !chat.completions.is_empty() {
+            // Passive `/...` auto-suggestions are gated by
+            // `options.auto_suggest_commands`; explicit Tab selection still shows.
+            let allow_popup = options.is_none_or(|opts| {
+                opts.auto_suggest_commands || !chat.text.starts_with('/')
+            });
+            if allow_popup && !chat.completions.is_empty() {
                 let bottom = anchor.unwrap_or(self.h - ACTIONBAR_LIFT - 2);
                 // Popup height is rows*ROW_H + 2, so the row budget must
                 // leave room for the 2-px chrome inside the viewport.
@@ -2833,5 +2920,45 @@ mod hotbar_attack_indicator_tests {
             .max()
             .unwrap_or(0);
         assert!(max_w <= 46, "narrow chat_width must bound row width: {max_w}");
+    }
+
+    #[test]
+    fn autosave_indicator_and_screen_effect_scale_respect_options() {
+        let renderer = HudWidgetsRenderer::with_gui_scale(1);
+        // Autosave indicator renders only when saving && show_autosave_indicator.
+        let mut opts = crate::vanilla_options::VanillaOptions {
+            show_autosave_indicator: true,
+            ..Default::default()
+        };
+        let mut list = UiDrawList::new();
+        let rep = renderer.render_autosave_indicator(true, &opts, 854, 480, &mut list);
+        assert_eq!(rep.regions.len(), 1);
+        assert_eq!(rep.regions[0].name, "autosave_indicator");
+
+        opts.show_autosave_indicator = false;
+        let mut list = UiDrawList::new();
+        let rep_off = renderer.render_autosave_indicator(true, &opts, 854, 480, &mut list);
+        assert!(rep_off.is_empty());
+
+        // screen_effect_scale scales and clamps overlay intensity.
+        opts.screen_effect_scale = 0.5;
+        assert!((scaled_screen_effect_intensity(0.8, &opts) - 0.4).abs() < 1e-5);
+        opts.screen_effect_scale = 0.0;
+        assert_eq!(scaled_screen_effect_intensity(0.8, &opts), 0.0);
+        assert_eq!(scaled_screen_effect_intensity(f32::NAN, &opts), 0.0);
+
+        // auto_suggest_commands gates passive `/...` completion popup.
+        let mut snap = HudSnapshot::default();
+        snap.chat.open = true;
+        snap.chat.text = "/give".into();
+        snap.chat.completions = vec!["/give".into()];
+        opts.auto_suggest_commands = false;
+        let mut list = UiDrawList::new();
+        let rep_no_sug = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
+        assert!(rep_no_sug.regions.iter().all(|r| r.name != "chat.completion"));
+        opts.auto_suggest_commands = true;
+        let mut list = UiDrawList::new();
+        let rep_sug = renderer.render_with_options(&snap, &opts, 854, 480, &mut list);
+        assert!(rep_sug.regions.iter().any(|r| r.name == "chat.completion"));
     }
 }

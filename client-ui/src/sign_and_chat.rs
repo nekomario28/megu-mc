@@ -1052,6 +1052,18 @@ pub fn chat_background_alpha(text_background_opacity: f64) -> u8 {
     (op * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+/// Vanilla `Options.backgroundForChatOnly`: returns `0.0` for non-chat HUD
+/// text backdrops (actionbar, subtitles, overlays) when
+/// `background_for_chat_only` is enabled, or the normalized
+/// `text_background_opacity` (`0.0..=1.0`) when backdrops apply everywhere.
+pub fn non_chat_background_alpha(opts: &crate::vanilla_options::VanillaOptions) -> f32 {
+    if opts.background_for_chat_only {
+        0.0
+    } else {
+        f32::from(chat_background_alpha(opts.text_background_opacity)) / 255.0
+    }
+}
+
 /// Resolved vanilla chat layout and opacity parameters derived from
 /// [`crate::vanilla_options::VanillaOptions`] (`ChatOptionsScreen` and
 /// `AccessibilityOptionsScreen`).
@@ -1065,6 +1077,10 @@ pub struct ChatRenderOptions {
     pub line_step_px: i32,
     pub text_alpha: u8,
     pub background_alpha: u8,
+    pub chat_delay_secs: f64,
+    pub auto_suggest_commands: bool,
+    pub hide_matched_names: bool,
+    pub non_chat_bg_alpha: f32,
 }
 
 impl ChatRenderOptions {
@@ -1094,6 +1110,14 @@ impl ChatRenderOptions {
             ),
             text_alpha: chat_text_alpha(opts.chat_opacity),
             background_alpha: chat_background_alpha(opts.text_background_opacity),
+            chat_delay_secs: if opts.chat_delay.is_finite() {
+                opts.chat_delay.clamp(0.0, 6.0)
+            } else {
+                0.0
+            },
+            auto_suggest_commands: opts.auto_suggest_commands,
+            hide_matched_names: opts.hide_matched_names,
+            non_chat_bg_alpha: non_chat_background_alpha(opts),
         }
     }
 
@@ -1134,6 +1158,35 @@ impl ChatRenderOptions {
             .strip_prefix('<')
             .is_some_and(|rest| rest.contains('>'));
         self.visibility.allows(!is_player_chat)
+    }
+
+    /// Number of chat entries released for display after `chat_delay_secs`
+    /// seconds on the display tick clock.
+    pub fn released_entries(&self, now_tick: u64, stamps: &[u64], len: usize) -> usize {
+        released_chat_entries(self.chat_delay_secs, now_tick, stamps, len)
+    }
+
+    /// `true` when `line` survives both `chat_visibility` and
+    /// `hide_matched_names` against `hidden_senders`.
+    pub fn allows_line_with_hidden<'a>(
+        &self,
+        line: &str,
+        hidden_senders: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        if !self.allows_line(line) {
+            return false;
+        }
+        if self.hide_matched_names && hides_matched_sender(line, hidden_senders) {
+            return false;
+        }
+        true
+    }
+
+    /// `true` when the command auto-suggestion popup should show for `input`.
+    /// Explicit Tab requests always open suggestions; passive typing of `/...`
+    /// is gated on `auto_suggest_commands`.
+    pub fn should_show_suggestions(&self, input: &str, explicit_tab: bool) -> bool {
+        explicit_tab || self.auto_suggest_commands || !input.starts_with('/')
     }
 }
 
@@ -1290,5 +1343,44 @@ mod chat_option_policy_tests {
         let hidden = ChatRenderOptions::from_vanilla(&opts, 10, 600);
         assert!(hidden.is_hidden());
         assert_eq!(hidden.max_visible_lines(true), 0);
+    }
+
+    #[test]
+    fn chat_delay_auto_suggest_hide_matched_and_background_for_chat_only_wire() {
+        let mut opts = crate::vanilla_options::VanillaOptions {
+            chat_delay: 1.0,
+            auto_suggest_commands: false,
+            hide_matched_names: true,
+            background_for_chat_only: true,
+            text_background_opacity: 0.5,
+            ..Default::default()
+        };
+
+        let resolved = ChatRenderOptions::from_vanilla(&opts, 10, 600);
+        // chat_delay: 1s = 20 ticks before entry stamped at tick 10 is released.
+        assert_eq!(resolved.released_entries(20, &[10, 10], 2), 0);
+        assert_eq!(resolved.released_entries(30, &[10, 10], 2), 2);
+
+        // auto_suggest_commands = false suppresses passive `/...` suggestions,
+        // while explicit Tab still opens them.
+        assert!(!resolved.should_show_suggestions("/give", false));
+        assert!(resolved.should_show_suggestions("/give", true));
+        opts.auto_suggest_commands = true;
+        assert!(ChatRenderOptions::from_vanilla(&opts, 10, 600).should_show_suggestions("/give", false));
+
+        // hide_matched_names filters hidden senders only when enabled.
+        let hidden = vec!["Griefer".to_string()];
+        assert!(!resolved.allows_line_with_hidden("<Griefer> spam", &hidden));
+        assert!(resolved.allows_line_with_hidden("<Friend> hi", &hidden));
+        opts.hide_matched_names = false;
+        assert!(
+            ChatRenderOptions::from_vanilla(&opts, 10, 600)
+                .allows_line_with_hidden("<Griefer> spam", &hidden)
+        );
+
+        // background_for_chat_only zeroes non-chat HUD backdrop alpha.
+        assert_eq!(non_chat_background_alpha(&opts), 0.0);
+        opts.background_for_chat_only = false;
+        assert!((non_chat_background_alpha(&opts) - 128.0 / 255.0).abs() < 1e-4);
     }
 }

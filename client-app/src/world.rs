@@ -488,11 +488,10 @@ fn climate_fallback_tint(kind: BiomeTintKind, temperature: f32, downfall: f32) -
     (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
 }
 
-/// Vanilla `options.biomeBlendRadius()` default (`2`). The ring carries one
-/// quart cell of context per side, which covers radii `0..=4`; vanilla's
-/// option allows up to 7, so larger settings clamp here rather than sample
-/// past the ring (a second quart ring would be needed).
-pub const MAX_BIOME_BLEND_RADIUS: i32 = 4;
+/// Vanilla `options.biomeBlendRadius()` range (`0..=7`, 1×1 through 15×15
+/// block box) and default (`2`, 5×5). Two quart cells of context per XZ side
+/// (`-2..=5`) cover the full vanilla range without out-of-bounds sampling.
+pub const MAX_BIOME_BLEND_RADIUS: i32 = 7;
 pub const DEFAULT_BIOME_BLEND_RADIUS: i32 = 2;
 
 /// Resolves optional asset colormaps using the biome's vanilla temperature
@@ -641,9 +640,10 @@ impl BiomeTintResolver {
     }
 }
 
-/// Quart cells per ring side: the section's own 4 plus one cell of context on
-/// each side.
-const RING_SIDE: usize = 6;
+/// Quart cells of XZ context on each side of the section's own 4×4 quart grid.
+/// Two quart cells (8 blocks) cover vanilla's maximum `biomeBlendRadius` of 7.
+const RING_PAD: usize = 2;
+const RING_SIDE: usize = 4 + 2 * RING_PAD;
 const RING_CELLS: usize = RING_SIDE * RING_SIDE;
 const RING_QUART_Y: usize = 4;
 
@@ -685,9 +685,10 @@ impl BiomeTintRing {
     ) -> Self {
         let mut ring = Self::new(resolver.blend_radius());
         let mut resolved: Vec<(u32, [u32; 3])> = Vec::new();
+        let pad = RING_PAD as i32;
         for quart_y in 0..RING_QUART_Y {
-            for qz in -1..RING_SIDE as i32 - 1 {
-                for qx in -1..RING_SIDE as i32 - 1 {
+            for qz in -pad..(4 + pad) {
+                for qx in -pad..(4 + pad) {
                     let Some(biome) = biome_of(quart_y, qx, qz) else {
                         continue;
                     };
@@ -728,9 +729,11 @@ impl BiomeTintRing {
         .map(|kind| resolver.resolve(biome_id, kind, biome_tint_default(kind)))
     }
 
-    /// Ring slot for a quart-cell offset in `-1..=4` on one XZ axis.
+    /// Ring slot for a quart-cell offset in `-RING_PAD..=(3 + RING_PAD)` on one XZ axis.
     fn slot(quart: i32) -> usize {
-        usize::try_from(quart + 1).unwrap_or(0)
+        usize::try_from(quart + RING_PAD as i32)
+            .unwrap_or(0)
+            .min(RING_SIDE - 1)
     }
 
     pub(crate) fn set(&mut self, quart_y: usize, qx: i32, qz: i32, color: [u32; 3]) {
@@ -755,14 +758,20 @@ impl BiomeTintRing {
             BiomeTintKind::Foliage => 1,
             BiomeTintKind::Water => 2,
         };
+        if self.radius == 0 {
+            let qx = (lx >> 2) + RING_PAD;
+            let qz = (lz >> 2) + RING_PAD;
+            return row[qz * RING_SIDE + qx][channel];
+        }
+        let pad = RING_PAD as i32;
         let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
         for dz in -self.radius..=self.radius {
             for dx in -self.radius..=self.radius {
                 // `(lx + dx) >> 2` is the vanilla `QuartPos.fromBlock` of the
-                // sample relative to this section: -1 or 4 reach into the ring,
-                // 0..=3 are the section itself.
-                let qx = ((lx as i32 + dx) >> 2) + 1;
-                let qz = ((lz as i32 + dz) >> 2) + 1;
+                // sample relative to this section: -2..-1 or 4..=5 reach into
+                // the context ring, 0..=3 are the section itself.
+                let qx = ((lx as i32 + dx) >> 2) + pad;
+                let qz = ((lz as i32 + dz) >> 2) + pad;
                 let color = row[(qz * RING_SIDE as i32 + qx) as usize][channel];
                 red += (color >> 16) & 0xff;
                 green += (color >> 8) & 0xff;
@@ -798,6 +807,14 @@ impl BlockTable {
 
     pub fn biome_tint_resolver(&self) -> &BiomeTintResolver {
         &self.biome_tints
+    }
+
+    pub fn biome_blend_radius(&self) -> u8 {
+        self.biome_tints.blend_radius() as u8
+    }
+
+    pub fn set_biome_blend_radius(&mut self, radius: u8) {
+        self.biome_tints.set_blend_radius(i32::from(radius));
     }
 }
 
@@ -4446,6 +4463,48 @@ impl WorldState {
 
     /// Apply live biome-registry climate updates and invalidate every loaded
     /// section whose biome cells reference one of the updated biome ids.
+    /// Current biome blend radius (`0..=7`, matching vanilla `Options.biomeBlendRadius`).
+    pub fn biome_blend_radius(&self) -> u8 {
+        self.blocks.biome_blend_radius()
+    }
+
+    /// Update vanilla `Options.biomeBlendRadius` (`0..=7`, where `0` is an
+    /// instant 1-block lookup and `1..=7` blends a `(2r+1)²` box). Re-dirties
+    /// loaded non-air sections only when the clamped radius actually changes.
+    pub fn set_biome_blend_radius(&mut self, radius: u8) -> bool {
+        let clamped = radius.min(MAX_BIOME_BLEND_RADIUS as u8);
+        if self.blocks.biome_blend_radius() == clamped {
+            return false;
+        }
+        self.blocks.set_biome_blend_radius(clamped);
+        let min_sy = self.dimension.min_section_y();
+        let mut affected = Vec::new();
+        for (&(cx, cz), column) in &self.columns {
+            for (index, section) in column.sections.iter().enumerate() {
+                if section.has_non_air {
+                    affected.push(SectionCoord(cx, min_sy + index as i32, cz));
+                }
+            }
+        }
+        for coord in affected {
+            let Some(column) = self.columns.get(&(coord.0, coord.2)) else {
+                continue;
+            };
+            let Some(section) = column.sections.get((coord.1 - min_sy) as usize) else {
+                continue;
+            };
+            let ring = self.biome_tint_ring(coord);
+            let mesh_sec = section.to_compressed_mesh_section(
+                &self.blocks,
+                self.dynamic_overlay(coord),
+                &ring,
+            );
+            self.mesh_cache.insert_compressed(coord, mesh_sec);
+            self.mesh_cache.mark_dirty(coord);
+        }
+        true
+    }
+
     /// Future chunk inserts use the updated resolver automatically.
     pub fn update_biome_climates_from_registry(&mut self, entries: &[BiomeClimateEntry]) -> usize {
         let accepted = self.blocks.update_biome_climates_from_registry(entries);
@@ -8310,6 +8369,53 @@ mod tests {
         assert_eq!(point.blend(BiomeTintKind::Water, 4, 0, 0), 0x607080);
         assert_eq!(point.blend(BiomeTintKind::Water, 3, 0, 0), 0x102030);
         assert!(BiomeTintRing::uniform(&blocks.biome_tints, 2).is_uniform());
+    }
+
+    #[test]
+    fn biome_blend_radius_supports_full_vanilla_range_0_to_7() {
+        let mut blocks = BlockTable::builtin();
+        blocks.biome_tints.set_water_color(1, 0x00_00_00);
+        blocks.biome_tints.set_water_color(2, 0xff_ff_ff);
+
+        // Two-quart-wide border: qx < 2 is biome 1, qx >= 2 is biome 2.
+        let states = [1; SECTION_CELLS];
+        let mut dynamic = BTreeMap::new();
+        let mut section = StoredSection::from_states(
+            &states,
+            [0; LIGHT_BYTES],
+            [0; LIGHT_BYTES],
+            &blocks,
+            blocks.state_count(),
+            &mut dynamic,
+        )
+        .unwrap();
+        for qy in 0..4 {
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    section.biomes[qy * 16 + qz * 4 + qx] = if qx < 2 { 1 } else { 2 };
+                }
+            }
+        }
+
+        // Radius 0: instant 1-block lookup with no cross-border blend.
+        blocks.set_biome_blend_radius(0);
+        assert_eq!(blocks.biome_blend_radius(), 0);
+        let r0 = BiomeTintRing::from_section(&blocks.biome_tints, &section);
+        assert_eq!(r0.blend(BiomeTintKind::Water, 7, 0, 0), 0x00_00_00);
+        assert_eq!(r0.blend(BiomeTintKind::Water, 8, 0, 0), 0xff_ff_ff);
+
+        // Radius 7 (15x15 box): samples across both sides of the border at lx=0 and lx=15 without panicking.
+        blocks.set_biome_blend_radius(99);
+        assert_eq!(blocks.biome_blend_radius(), 7);
+        let r7 = BiomeTintRing::from_section(&blocks.biome_tints, &section);
+        let border_blend = r7.blend(BiomeTintKind::Water, 7, 0, 0);
+        assert!(
+            border_blend > 0x00_00_00 && border_blend < 0xff_ff_ff,
+            "radius 7 must blend across the border, got {border_blend:#08x}"
+        );
+        // Corners (0, 0) and (15, 15) must stay in-bounds for the 8x8 quart ring.
+        let _ = r7.blend(BiomeTintKind::Water, 0, 0, 0);
+        let _ = r7.blend(BiomeTintKind::Water, 15, 15, 15);
     }
 
     #[test]
