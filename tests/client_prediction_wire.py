@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -67,17 +68,27 @@ class PredictionClient(Client):
         self.teleports = []
         self.entity_pos_q = {}
         self.last_move_packet = None
+        self.chunk_update_start = {}
+        self.in_chunk_batch = False
 
     def read(self, timeout):
         packet, body = super().read(timeout)
         if self.phase == "play":
             if packet == 0x2b:
                 self.entity_id = struct.unpack(">i", body[:4])[0]
+            elif packet == 0x0d:
+                self.in_chunk_batch = True
+            elif packet == 0x0c:
+                self.in_chunk_batch = False
+            elif packet == 0x27:
+                self.chunk_update_start[struct.unpack(">ii", body[:8])] = len(self.updates)
             elif packet == 0x40:
                 self.position_syncs.append(self.pos)
             elif packet == 0x47:
                 self.tracked.clear()
                 self.entity_pos_q.clear()
+                self.chunk_update_start.clear()
+                self.in_chunk_batch = False
             elif packet == 0x01:
                 reader = Reader(body)
                 eid = reader.varint()
@@ -141,12 +152,32 @@ def require_layout(client, layout):
              client.has_skylight) == layout, f"section-layout:{layout[0]}")
 
 
-def inspect_chunks(client, layout=OVERWORLD):
+def pump_ready(client):
+    """Non-blockingly drain any ready packets so idle peers answer KeepAlive/batches."""
+    while select.select([client.socket], [], [], 0.0)[0]:
+        client.read(0.05)
+
+
+def inspect_chunks(client, layout=OVERWORLD, idle_peers=()):
     require_layout(client, layout)
     _, _, _, count, skylight = layout
     if client.pos is None:
         client.until(lambda *_: client.pos is not None, "initial-position-sync")
-    client.until_chunks(chunk_window(client.pos), "complete-vanilla-chunk-window")
+    expected = chunk_window(client.pos)
+
+    def chunks_ready(*_):
+        for peer in idle_peers:
+            pump_ready(peer)
+        return expected <= set(client.chunks)
+
+    client.until(chunks_ready, "complete-vanilla-chunk-window")
+    # Finish reading the closing 0x0c ChunkBatchFinished for the last batch so
+    # Client.read sends 0x08 ChunkBatchReceived instead of leaving an unacked
+    # batch open while another client logs in.
+    if client.in_chunk_batch:
+        client.until_id(0x0c, "chunk-batch-finished")
+    for peer in idle_peers:
+        pump_ready(peer)
     # Independently re-decode raw 0x27 packets with protocol767's 1.21.1
     # PalettedContainer implementation (64-bit words, no cross-word entries).
     for coord, raw in client.raw_chunk.items():
@@ -155,6 +186,15 @@ def inspect_chunks(client, layout=OVERWORLD):
         require(got_coord == coord, "paletted-chunk-coordinates")
         require(len(sections) == count and all(len(section) == 4096 for section in sections),
                 f"paletted-{count}-by-4096")
+        # Live 0x09/0x49 updates (e.g. leaf decay during paced chunk streaming)
+        # mutate client.chunks[coord] after raw_chunk[coord] was captured; replay
+        # those exact post-0x27 updates onto the independently decoded sections.
+        start = client.chunk_update_start.get(coord, len(client.updates))
+        for (bx, by, bz), state in client.updates[start:]:
+            if (bx // 16, bz // 16) == coord:
+                sections[(by - client.min_y) // 16][
+                    ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)
+                ] = state
         require(sections == client.chunks[coord], "independent-chunk-decode")
     return len(client.chunks)
 
@@ -346,7 +386,7 @@ def decode_single_water_update(actor, cell):
     return probe.block(*cell)
 
 
-def exercise_water(game, actor, x, y, z):
+def exercise_water(game, actor, x, y, z, idle_peers=()):
     # A sealed tank of sources keeps the flow vector zero around the player.
     chat_command(actor, f"fill {x - 2} {y - 1} {z - 2} {x + 2} {y + 3} {z + 2} minecraft:stone")
     cells = [(x, py, z) for py in range(y, y + 4)]
@@ -360,7 +400,7 @@ def exercise_water(game, actor, x, y, z):
 
     with PredictionClient(game, "WaterObserver") as observer:
         observer.login(view=2)
-        inspect_chunks(observer)
+        inspect_chunks(observer, idle_peers=(actor, *idle_peers))
         require(all_states(observer, cells, WATER_SOURCE), "observer-water-0x27-palette")
         start = (x + 0.5, y + 1.5, z + 0.5)
         observer.move(*start)
@@ -410,7 +450,8 @@ def exercise_dimensions(actor, observer, x, overworld_floor, z):
             require(not (client.chunks or client.raw_chunk or client.chunk_light), "respawn-clears-chunks")
             client.until_id(0x40, "position-sync-after-respawn")
             require(client.pos == start, "respawn-position-drift")
-            inspect_chunks(client, layout)
+        for client, peer in ((actor, observer), (observer, actor)):
+            inspect_chunks(client, layout, idle_peers=(peer,))
             require(client.block(x, floor, z) == STONE_STATE, "dimension-floor-from-palette")
             require(all(client.block(x, py, z) in AIR_STATES for py in range(floor + 1, floor + 5)),
                     "dimension-air-above-floor-from-palette")
@@ -432,14 +473,23 @@ def exercise_dimensions(actor, observer, x, overworld_floor, z):
 
 
 def exercise(game, gravity_ticks, horizontal_ticks):
-    with PredictionClient(game, "ClientPredictor") as actor, \
-            PredictionClient(game, "ClientObserver") as observer:
+    with PredictionClient(game, "ClientPredictor") as actor:
         actor.login(view=2)
         require(actor.entity_id is not None, "actor-join-0x2b")
         actor_chunks = inspect_chunks(actor)
-        observer.login(view=2)
-        require(observer.entity_id is not None, "observer-join-0x2b")
-        observer_chunks = inspect_chunks(observer)
+        # Open the observer TCP socket only after actor's initial chunk window
+        # finishes so the server's handshake timeout does not close an idle
+        # pre-handshake socket while actor is streaming chunks.
+        with PredictionClient(game, "ClientObserver") as observer:
+            observer.login(view=2)
+            require(observer.entity_id is not None, "observer-join-0x2b")
+            observer_chunks = inspect_chunks(observer, idle_peers=(actor,))
+            return _exercise_pair(game, actor, actor_chunks, observer, observer_chunks,
+                                  gravity_ticks, horizontal_ticks)
+
+
+def _exercise_pair(game, actor, actor_chunks, observer, observer_chunks,
+                   gravity_ticks, horizontal_ticks):
 
         spawn_x, _, spawn_z = actor.pos
         x, z = math.floor(spawn_x), math.floor(spawn_z)
@@ -506,7 +556,8 @@ def exercise(game, gravity_ticks, horizontal_ticks):
         require(len(observer.position_syncs) == 1, "no-observer-correction-0x40")
 
         authoritative_movements = sum(entry[0] == actor.entity_id for entry in observer.teleports)
-        water = exercise_water(game, actor, x + 8, floor_y + 12, z)
+        water = exercise_water(game, actor, x + 8, floor_y + 12, z, idle_peers=(observer,))
+        pump_ready(observer)
         dimensions = exercise_dimensions(actor, observer, x, floor_y, z)
 
         return {

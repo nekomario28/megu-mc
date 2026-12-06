@@ -15548,6 +15548,7 @@ mod audit1_advancement_tests {
             AdvancementExtras {
                 requirements: vec![vec!["recipe".to_string(), "cobblestone".to_string()]],
                 predicates: HashMap::new(),
+                announce_to_chat: None,
             },
         );
         adv_event(pname, "tick", None);

@@ -708,22 +708,46 @@ def wire_session(binary, extra_env):
     """One isolated server (temp dir, ephemeral port, killed on exit) driven
     through login and the paced spawn-window delivery. Returns what the wire
     actually delivered so two framing modes can be compared packet for packet."""
+    from wire_smoke import rcon_frame, rcon_response
+
     observed = {}
-    with local_server(binary, extra_env=extra_env) as game, Client(game) as client:
-        client.login()
-        client.until_chunks(spawn_window(), "spawn-window")
-        if client.pos is None:
-            client.until_id(0x40, "spawn-teleport")
-        require(client.chunk_batches, "chunk-batch-finished")
-        observed.update(
-            threshold=client.compression_threshold,
-            compressed_frames=getattr(client, "compressed_frames", 0),
-            uncompressed_frames=getattr(client, "uncompressed_frames", 0),
-            chunks=set(client.chunks),
-            raw_chunks=dict(client.raw_chunk),
-            batches=list(client.chunk_batches),
-            pos=client.pos,
-        )
+    rcon_port = port()
+    env = dict(extra_env or {})
+    env.setdefault("MEGU_RCON_PORT", str(rcon_port))
+    env.setdefault("MEGU_RCON_BIND_ADDR", "127.0.0.1")
+    env.setdefault("MEGU_RCON_PASS", "parity-probe")
+    with local_server(binary, extra_env=env) as game:
+        # Disable random block ticks (e.g. asynchronous leaf decay across ~180
+        # ticks of debug-build chunk delivery) so separate server processes
+        # deliver byte-identical chunks for seed 0.
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", rcon_port), timeout=5) as rc:
+                    rc.settimeout(5)
+                    rc.sendall(rcon_frame(1, 3, "parity-probe"))
+                    rcon_response(rc)
+                    rc.sendall(rcon_frame(2, 2, "gamerule randomTickSpeed 0"))
+                    rcon_response(rc)
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("rcon did not become ready")
+        with Client(game) as client:
+            client.login()
+            client.until_chunks(spawn_window(), "spawn-window")
+            if client.pos is None:
+                client.until_id(0x40, "spawn-teleport")
+            require(client.chunk_batches, "chunk-batch-finished")
+            observed.update(
+                threshold=client.compression_threshold,
+                compressed_frames=getattr(client, "compressed_frames", 0),
+                uncompressed_frames=getattr(client, "uncompressed_frames", 0),
+                chunks=set(client.chunks),
+                raw_chunks=dict(client.raw_chunk),
+                batches=list(client.chunk_batches),
+                pos=client.pos,
+            )
     return observed
 
 
@@ -756,8 +780,26 @@ def live_wire_parity(binary):
 
     # A fresh world always resolves seed 0, so the three sessions generated the
     # same spawn area: the transport must not change a single delivered byte.
-    require(wrapped["raw_chunks"] == compressed["raw_chunks"], "0x03-high-payload-parity")
-    require(plain["raw_chunks"] == compressed["raw_chunks"], "uncompressed-payload-parity")
+    # Each session stops once the 5x5 spawn window arrives; the +1 bounding ring
+    # arrives asynchronously, so compare the full spawn window plus every shared
+    # ring chunk rather than requiring identical ring-overshoot counts.
+    window = spawn_window()
+    require(
+        all(wrapped["raw_chunks"][k] == compressed["raw_chunks"][k] for k in window)
+        and all(
+            wrapped["raw_chunks"][k] == compressed["raw_chunks"][k]
+            for k in wrapped["raw_chunks"].keys() & compressed["raw_chunks"].keys()
+        ),
+        "0x03-high-payload-parity",
+    )
+    require(
+        all(plain["raw_chunks"][k] == compressed["raw_chunks"][k] for k in window)
+        and all(
+            plain["raw_chunks"][k] == compressed["raw_chunks"][k]
+            for k in plain["raw_chunks"].keys() & compressed["raw_chunks"].keys()
+        ),
+        "uncompressed-payload-parity",
+    )
     require(plain["pos"] == compressed["pos"], "spawn-position-parity")
 
 

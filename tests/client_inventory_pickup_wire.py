@@ -58,6 +58,13 @@ def pickup(kind, binary, jar, matching, scratch):
                 client.login()
                 until(client, lambda: client.pos is not None and (0, 0) in client.chunks,
                       "initial Play and origin chunk")
+                # Fence until the server's Play loop is active and the player is
+                # registered in the online player list before RCON targets them.
+                client.send(SUGGEST, vint(0) + string("/time "))
+                client.until(
+                    lambda pid, payload: pid == SUGGESTIONS and Reader(payload).varint() == 0,
+                    "Play suggestion barrier before RCON fixture",
+                )
                 command(rcon_port, f"gamemode survival {client.name}")
                 command(rcon_port, f"give {client.name} minecraft:oak_log 1")
                 until(client, lambda: any(row["slot"] == 36 and row["stack"] == OAK_LOG

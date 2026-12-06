@@ -68,8 +68,8 @@ def click(client, window, state_id, slot, contract):
 
 
 def open_and_read_offers(client, entity_id):
-    # Interact (action=0), main hand (0).
-    client.send(0x16, vint(entity_id) + vint(0) + vint(0))
+    # Interact (action=0), main hand (0), using_secondary_action=false (0).
+    client.send(0x16, vint(entity_id) + vint(0) + vint(0) + b"\x00")
     screen = Reader(client.until_id(0x33, "merchant-open-screen"))
     window, menu = screen.varint(), screen.varint()
     body = client.until_id(0x2d, "merchant-offers-packet")

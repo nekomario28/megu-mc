@@ -1302,74 +1302,88 @@ def run_wave2(srv, cases, problems, notes, clients):
     pool = ["FzMv00", "FzMv01", "FzMv02", "FzMv03", "FzMv04", "FzMv05",
             "FzMv06", "FzMv07"]
     n_reject = n_survive = 0
-    for idx, case in enumerate(cases):
-        name = pool[idx % len(pool)]
-        c = None
-        try:
-            c = Client(game, name)
-            clients.append(c)
-            c.login()
-            c.until_id(0x40)
-            c.send(case["pid"], case["body"])
-            time.sleep(0.1)
-            if case["expect"] == "reject":
-                n_reject += 1
-                # Generous window: the play loop interleaves chunk pumping
-                # with packet reads, so a disconnect can lag the send by
-                # a beat under load. client_alive returns the moment the
-                # peer closes, so the wait only costs time on real bugs.
-                if client_alive(c, 2.5):
-                    problems.append(
-                        f"w2[{idx}] {case['meta']}: invalid movement frame "
-                        f"{case['pid']:#x} body={case['body'][:24].hex()}... "
-                        f"was NOT rejected")
-            else:
-                n_survive += 1
-                if not client_alive(c, 0.4):
-                    problems.append(
-                        f"w2[{idx}] {case['meta']}: valid movement "
-                        f"{case['pid']:#x} killed the connection")
-                else:
-                    try:
-                        c.chat(f"w2-alive-{idx}")
-                        deadline = time.monotonic() + 3
-                        echoed = False
-                        needle = f"w2-alive-{idx}".encode()
-                        while time.monotonic() < deadline and not echoed:
-                            try:
-                                pid, body = c.read(
-                                    max(0.05, deadline - time.monotonic()))
-                            except (socket.timeout, TimeoutError,
-                                    AssertionError, OSError):
-                                break
-                            if pid in (0x6C, 0x39) and needle in body:
-                                echoed = True
-                            if any(f"w2-alive-{idx}" in m
-                                   for m in c.messages):
-                                echoed = True
-                        if not echoed:
-                            problems.append(
-                                f"w2[{idx}] {case['meta']}: connection open "
-                                f"but server never echoed chat")
-                    except (OSError, AssertionError) as exc:
+    c = None
+
+    def close_client():
+        nonlocal c
+        if c is not None:
+            try:
+                c.socket.close()
+            except OSError:
+                pass
+            if c in clients:
+                clients.remove(c)
+            c = None
+
+    try:
+        for idx, case in enumerate(cases):
+            name = pool[idx % len(pool)]
+            try:
+                if c is None:
+                    c = Client(game, name)
+                    clients.append(c)
+                    c.login()
+                    if c.pos is None:
+                        c.until_id(0x40)
+                c.send(case["pid"], case["body"])
+                time.sleep(0.05)
+                if case["expect"] == "reject":
+                    n_reject += 1
+                    # Generous window: the play loop interleaves chunk pumping
+                    # with packet reads, so a disconnect can lag the send by
+                    # a beat under load. client_alive returns the moment the
+                    # peer closes, so the wait only costs time on real bugs.
+                    if client_alive(c, 2.5):
                         problems.append(
-                            f"w2[{idx}] {case['meta']}: post-move chat "
-                            f"failed: {exc}")
-        except (OSError, AssertionError, TimeoutError) as exc:
-            if srv["proc"].poll() is not None:
-                problems.append(f"w2[{idx}] {case['meta']}: SERVER EXITED "
-                                f"rc={srv['proc'].returncode}")
-                return
-            problems.append(f"w2[{idx}] {case['meta']}: client error "
-                            f"{type(exc).__name__}: {exc}")
-        finally:
-            if c is not None:
-                try:
-                    c.socket.close()
-                except OSError:
-                    pass
-                if c in clients:
-                    clients.remove(c)
+                            f"w2[{idx}] {case['meta']}: invalid movement frame "
+                            f"{case['pid']:#x} body={case['body'][:24].hex()}... "
+                            f"was NOT rejected")
+                    close_client()
+                else:
+                    n_survive += 1
+                    if not client_alive(c, 0.2):
+                        problems.append(
+                            f"w2[{idx}] {case['meta']}: valid movement "
+                            f"{case['pid']:#x} killed the connection")
+                        close_client()
+                    else:
+                        try:
+                            c.chat(f"w2-alive-{idx}")
+                            deadline = time.monotonic() + 3
+                            echoed = False
+                            needle = f"w2-alive-{idx}".encode()
+                            while time.monotonic() < deadline and not echoed:
+                                try:
+                                    pid, body = c.read(
+                                        max(0.05, deadline - time.monotonic()))
+                                except (socket.timeout, TimeoutError,
+                                        AssertionError, OSError):
+                                    break
+                                if pid in (0x6C, 0x39) and needle in body:
+                                    echoed = True
+                                if any(f"w2-alive-{idx}" in m
+                                       for m in c.messages):
+                                    echoed = True
+                            if not echoed:
+                                problems.append(
+                                    f"w2[{idx}] {case['meta']}: connection open "
+                                    f"but server never echoed chat")
+                                close_client()
+                        except (OSError, AssertionError) as exc:
+                            problems.append(
+                                f"w2[{idx}] {case['meta']}: post-move chat "
+                                f"failed: {exc}")
+                            close_client()
+            except (OSError, AssertionError, TimeoutError) as exc:
+                close_client()
+                if srv["proc"].poll() is not None:
+                    problems.append(f"w2[{idx}] {case['meta']}: SERVER EXITED "
+                                    f"rc={srv['proc'].returncode}")
+                    return
+                problems.append(f"w2[{idx}] {case['meta']}: client error "
+                                f"{type(exc).__name__}: {exc}")
+    finally:
+        close_client()
     notes.append(f"wave2: {n_reject} reject-expected, {n_survive} "
                  f"survive-expected movement cases")
 
@@ -1392,7 +1406,8 @@ def run_wave3(srv, cases, problems, notes, clients):
             c = Client(game, name)
             clients.append(c)
             c.login()
-            c.until_id(0x40)
+            if c.pos is None:
+                c.until_id(0x40)
             sessions[name] = c
             baselines[name] = rcon_try(rcon, f"data get entity {name} Inventory")
         return sessions[name]
@@ -1513,7 +1528,8 @@ def run_wave4(srv, cases, problems, notes, clients):
             c = Client(game, name)
             clients.append(c)
             c.login()
-            c.until_id(0x40)
+            if c.pos is None:
+                c.until_id(0x40)
             batch_failed = False
             for case in batch:
                 meta = case["meta"]
@@ -1545,23 +1561,26 @@ def run_wave4(srv, cases, problems, notes, clients):
                 deadline = time.monotonic() + 1.0
                 quiet_since = time.monotonic()
                 saw_reply = False
+                last_msg_count = before
                 while time.monotonic() < deadline:
                     try:
-                        c.read(0.15)
+                        c.read(0.1)
                     except (socket.timeout, TimeoutError):
                         pass
                     except (AssertionError, OSError):
                         break
-                    if len(c.messages) > before:
+                    if len(c.messages) > last_msg_count:
+                        last_msg_count = len(c.messages)
                         saw_reply = True
                         quiet_since = time.monotonic()
-                    elif saw_reply and time.monotonic() - quiet_since > 0.25:
+                    elif saw_reply and time.monotonic() - quiet_since > 0.1:
                         break
-                    elif not saw_reply and time.monotonic() - quiet_since > 0.6:
+                    elif not saw_reply and time.monotonic() - quiet_since > 0.35:
                         break
                 for text in c.messages[before:]:
                     replies.append((meta, text))
-                if not client_alive(c, 0.25):
+                alive_window = 0.05 if saw_reply and not case.get("disconnect_ok") else 0.25
+                if not client_alive(c, alive_window):
                     if case.get("disconnect_ok"):
                         notes.append(f"w4[{idx}] {meta}: rejected as "
                                      f"expected (disconnect)")
@@ -1612,7 +1631,8 @@ def run_wave5(srv, cases, problems, notes, clients):
             c = Client(game, name)
             clients.append(c)
             c.login()
-            c.until_id(0x40)
+            if c.pos is None:
+                c.until_id(0x40)
             sessions.append(c)
         for c in sessions:
             c.send(P_LOOK, look_body(0.0, -90.0))
@@ -1752,6 +1772,7 @@ def health_barrier(srv, problems):
 
 
 def run_fuzz(binary, seed, total):
+    os.environ.setdefault("MC_PROBE_DEADLINE", "30")
     problems, notes = [], []
     tmp_parent = Path.cwd() / "target" / "tmp"
     tmp_parent.mkdir(parents=True, exist_ok=True)

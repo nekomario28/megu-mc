@@ -174,7 +174,7 @@ def advancement_update(reader):
                         for _ in range(reader.varint())]
         require(reader.number("B") == 1, "core-advancement-telemetry")
         definitions[name] = parent, requirements, display
-    require(reader.varint() == 0, "advancement-empty-removals")
+    removed = [reader.string() for _ in range(reader.varint())]
     progress = {}
     for _ in range(reader.varint()):
         name = reader.string()
@@ -184,16 +184,24 @@ def advancement_update(reader):
             criteria[criterion] = reader.number(">q") if reader.number("B") else None
         progress[name] = criteria
     end(reader, "advancement")
-    return reset, definitions, progress
+    return reset, definitions, removed, progress
 
 
 def advancements(game):
     root = "minecraft:story/root"
     with GameplayClient(game, "AdvTester") as client:
         client.login()
-        reset, definitions, progress = advancement_update(Reader(client.await_packet(0x74)))
-        require(reset and not progress and definitions[root][:2] == (None, [["crafting_table"]]),
-                "advancement-initial-definitions")
+        # Vanilla `AdvancementVisibilityEvaluator`: a fresh player with no
+        # progress receives reset=True with no visible definitions yet.
+        reset, definitions, removed, progress = advancement_update(Reader(client.await_packet(0x74)))
+        require(reset and not definitions and not removed and not progress,
+                "advancement-initial-empty-visible")
+        earliest = int(time.time() * 1000) - 1000
+        reader = client.command("advancement grant @s only story/root", "Granted 1 advancement", 0x74)
+        reset, definitions, removed, progress = advancement_update(reader)
+        require(not reset and not removed and root in definitions
+                and definitions[root][:2] == (None, [["crafting_table"]]),
+                "advancement-grant-definitions")
         root_display = definitions[root][2]
         require(root_display is not None
                 and root_display["title"].get("translate") == "advancements.story.root.title"
@@ -202,16 +210,15 @@ def advancements(game):
                 and root_display["background"] == "minecraft:textures/gui/advancements/backgrounds/stone.png"
                 and root_display["x"] == 0.0 and root_display["y"] == 0.0,
                 "advancement-root-display")
-        earliest = int(time.time() * 1000) - 1000
-        reader = client.command("advancement grant @s only story/root", "Granted 1 advancement", 0x74)
-        reset, definitions, progress = advancement_update(reader)
         timestamp = progress.get(root, {}).get("crafting_table")
-        require(not reset and not definitions and timestamp is not None
+        require(timestamp is not None
                 and earliest <= timestamp <= int(time.time() * 1000) + 1000,
                 "advancement-grant-timestamp")
         reader = client.command("advancement revoke @s only story/root crafting_table",
                                 "Revoked 1 advancement", 0x74)
-        require(advancement_update(reader) == (False, {}, {root: {"crafting_table": None}}),
+        reset, definitions, removed, progress = advancement_update(reader)
+        require(not reset and not definitions and root in removed
+                and progress == {root: {"crafting_table": None}},
                 "advancement-revoked-criterion")
 
 
@@ -290,13 +297,13 @@ def hunger(game):
     with GameplayClient(game, "FoodTester") as client:
         client.login()
         require(decode_health(client.await_packet(0x5D)) == (20, 20, 5), "food-defaults")
-        client.command("gamerule doMobSpawning false", "Gamerule doMobSpawning is now set to: false")
+        client.command("gamerule doMobSpawning false", "doMobSpawning false")
         client.command("gamemode survival", "Set FoodTester's gamemode to survival")
         client.command("difficulty normal", "Set difficulty to normal")
         client.command("damage @s 4", "Applied 4 damage")
         client.track_health(lambda v: v == (16, 20, 5), "food-healing-start")
         client.track_health(lambda v: 16 < v[0] < 17 and v[1:] == (20, 5), "fractional-natural-regen")
-        client.command("gamerule naturalRegeneration false", "Gamerule naturalRegeneration is now set to: false")
+        client.command("gamerule naturalRegeneration false", "naturalRegeneration false")
         health_before_drain = decode_health(client.play[0x5D][-1])[0]
         client.command("difficulty peaceful", "Set difficulty to peaceful")
         effect = client.command("effect give @s hunger 15 255", "Applied effect to 1 target", 0x76)

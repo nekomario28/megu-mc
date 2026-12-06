@@ -2817,6 +2817,7 @@ struct AdvancementTracker {
     definitions: &'static [AdvancementDefinition],
     progress: HashMap<String, PlayerAdvancementProgress>,
     sent_progress: HashMap<String, PlayerAdvancementProgress>,
+    sent_visible: HashMap<String, std::collections::HashSet<&'static str>>,
 }
 
 impl Default for AdvancementTracker {
@@ -2831,6 +2832,7 @@ impl Default for AdvancementTracker {
             definitions: CORE_ADVANCEMENTS,
             progress: HashMap::new(),
             sent_progress: HashMap::new(),
+            sent_visible: HashMap::new(),
         }
     }
 }
@@ -3102,16 +3104,38 @@ impl AdvancementTracker {
         } else {
             self.sent_progress.insert(player.to_owned(), visible);
         }
-        (reset || !delta.progress.is_empty()).then_some(delta)
+        if reset {
+            self.sent_visible.remove(player);
+        } else if self.sent_visible.contains_key(player) {
+            let now_defs = self.visible_definitions(player);
+            let now_set: std::collections::HashSet<&'static str> =
+                now_defs.iter().map(|d| d.id).collect();
+            if let Some(prev_visible) = self.sent_visible.get(player) {
+                for def in now_defs {
+                    if !prev_visible.contains(def.id) {
+                        delta.added.push(def);
+                    }
+                }
+                for &id in prev_visible {
+                    if !now_set.contains(id) {
+                        delta.removed.push(id);
+                    }
+                }
+            }
+            self.sent_visible.insert(player.to_owned(), now_set);
+        }
+        (reset
+            || !delta.added.is_empty()
+            || !delta.removed.is_empty()
+            || !delta.progress.is_empty())
+        .then_some(delta)
     }
 
-    /// Vanilla `PlayerAdvancements` first flush (`akz.b` -> `afz` with
-    /// `isFirstPacket`): `AdvancementVisibilityEvaluator` (`alq`) walks each
-    /// root's tree — a node is visible when its own subtree contains a
-    /// completed advancement, or when the SHOW rule sits within the top three
-    /// stacked ancestor rules before any HIDE. Only visible definitions are
-    /// added; progress rides for visible definitions that hold a record.
-    fn join_advancement_packet(&mut self, player: &str) -> (i64, Vec<u8>) {
+    /// `AdvancementVisibilityEvaluator` (`alq`) walks each root's tree — a node
+    /// is visible when its own subtree contains a completed advancement, or
+    /// when the SHOW rule sits within the top three stacked ancestor rules
+    /// before any HIDE.
+    fn visible_definitions(&self, player: &str) -> Vec<&'static AdvancementDefinition> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Rule {
             Show,
@@ -3151,7 +3175,6 @@ impl AdvancementTracker {
             id: &'static str,
             stack: &mut Vec<Rule>,
             adds: &mut Vec<&'static AdvancementDefinition>,
-            progress: &mut Vec<(&'static AdvancementDefinition, AdvancementCriteriaProgress)>,
         ) -> bool {
             let Some(definition) = tracker.definition(id) else {
                 return false;
@@ -3161,22 +3184,13 @@ impl AdvancementTracker {
             let mut subtree_done = done;
             if let Some(kids) = children.get(id) {
                 for child in kids {
-                    subtree_done |=
-                        eval(tracker, player, children, child.id, stack, adds, progress);
+                    subtree_done |= eval(tracker, player, children, child.id, stack, adds);
                 }
             }
             let visible = subtree_done || stack_shows(stack);
             stack.pop();
             if visible {
                 adds.push(definition);
-                if let Some(criteria) = tracker
-                    .progress
-                    .get(player)
-                    .and_then(|rows| rows.get(definition.id))
-                    .filter(|criteria| !criteria.is_empty())
-                {
-                    progress.push((definition, criteria.clone()));
-                }
             }
             subtree_done
         }
@@ -3189,7 +3203,6 @@ impl AdvancementTracker {
         }
         let mut stack = vec![Rule::Undecided; 3];
         let mut adds = Vec::new();
-        let mut progress = Vec::new();
         for definition in self
             .definitions
             .iter()
@@ -3202,8 +3215,28 @@ impl AdvancementTracker {
                 definition.id,
                 &mut stack,
                 &mut adds,
-                &mut progress,
             );
+        }
+        adds
+    }
+
+    /// Vanilla `PlayerAdvancements` first flush (`akz.b` -> `afz` with
+    /// `isFirstPacket`): only visible definitions are added; progress rides for
+    /// visible definitions that hold a record.
+    fn join_advancement_packet(&mut self, player: &str) -> (i64, Vec<u8>) {
+        let adds = self.visible_definitions(player);
+        self.sent_visible
+            .insert(player.to_owned(), adds.iter().map(|d| d.id).collect());
+        let mut progress = Vec::new();
+        for &definition in &adds {
+            if let Some(criteria) = self
+                .progress
+                .get(player)
+                .and_then(|rows| rows.get(definition.id))
+                .filter(|criteria| !criteria.is_empty())
+            {
+                progress.push((definition, criteria.clone()));
+            }
         }
         let packet = AdvancementDelta {
             reset: true,

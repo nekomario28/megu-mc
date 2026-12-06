@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -26,6 +27,7 @@ from client_prediction_wire import (
     PredictionClient,
     chat_command,
     chunk_window,
+    drain,
     set_creative_stone,
 )
 from protocol767 import (
@@ -194,6 +196,13 @@ def sprint(actor, observer, enabled):
     observer.until(flags, "server-sprint-metadata-0x58")
 
 
+def paced_step(move, delta):
+    # MovementFloodGuard drops the 11th move packet a client sends within one
+    # 50ms server tick; pace steps at ~1 tick like a live client.
+    time.sleep(0.055)
+    return move.step(delta)
+
+
 def exercise_dry(move, game, x, y, z):
     actor = move.actor
     wall = (x + 2, y, z)
@@ -203,7 +212,7 @@ def exercise_dry(move, game, x, y, z):
     snapshot(actor, game, "PlacedStone", wall)
 
     for _ in range(6):
-        result = move.step((0.215, -0.08, 0.0))
+        result = paced_step(move, (0.215, -0.08, 0.0))
         require(move.grounded, "walk-grounded")
     require(result.flags & abi.HORIZONTAL and move.coords[0] == wall[0] - 0.3,
             "walk-stops-at-placed-wall")
@@ -214,7 +223,7 @@ def exercise_dry(move, game, x, y, z):
 
     sprint(actor, move.observer, True)
     for _ in range(6):
-        result = move.step((0.28, -0.08, 0.0))
+        result = paced_step(move, (0.28, -0.08, 0.0))
         require(move.grounded and result.delta[0] == 0.28, "sprint-unobstructed")
     sprint(actor, move.observer, False)
     require(move.coords[0] > wall[0] + 1, "sprint-crosses-removed-wall")
@@ -223,7 +232,7 @@ def exercise_dry(move, game, x, y, z):
     landed_tick = 0
     for tick in range(16):
         landed_tick = tick + 1
-        move.step((0.0, velocity, 0.0))
+        paced_step(move, (0.0, velocity, 0.0))
         apex = max(apex, move.coords[1])
         if move.grounded:
             break
@@ -237,7 +246,7 @@ def exercise_dry(move, game, x, y, z):
     delta = (0.22, -0.08, 0.0)
     for _ in range(3):
         without_step = move.collision(delta, step_height=0.0)
-        stepped = move.step(delta).flags & abi.STEPPED_UP
+        stepped = paced_step(move, delta).flags & abi.STEPPED_UP
         if stepped:
             require(without_step.flags & abi.HORIZONTAL and without_step.delta[1] == 0.0,
                     "slab-blocks-without-step-up")
@@ -262,6 +271,7 @@ def exercise_water(move, x, y, z):
             f"water-gradient-states:{states}")
 
     start = (x + 2.5, y + 0.1, z + 0.5)
+    time.sleep(0.055)
     move.send(start, False)
     move.coords, move.grounded = start, False
     velocity = (0.0, 0.0, 0.0)
@@ -271,7 +281,7 @@ def exercise_water(move, x, y, z):
         require(fluid.push[0] > 0.0 and fluid.push[1] == fluid.push[2] == 0.0,
                 "water-pushes-east")
         delta = tuple(v + push for v, push in zip(velocity, fluid.push))
-        move.step(delta)
+        paced_step(move, delta)
         velocity = (delta[0] * WATER_VERTICAL_DRAG,
                     (0.0 if move.grounded else delta[1]) * WATER_VERTICAL_DRAG - 0.08 / 16,
                     delta[2] * WATER_VERTICAL_DRAG)
@@ -279,69 +289,80 @@ def exercise_water(move, x, y, z):
 
 
 def exercise_wire(game, kernel):
-    with KernelClient(game, "KernelActor", kernel) as actor, \
-            PredictionClient(game, "KernelObserver") as observer:
+    with KernelClient(game, "KernelActor", kernel) as actor:
         login(actor)
         window = chunk_window(actor.pos)
         actor.until_chunks(window, "actor-initial-chunk-window")
+        # Drain and acknowledge any trailing 0x0c chunk batch before opening
+        # observer so actor does not trip the chunk-batch ack timeout while
+        # observer streams its own initial chunk window.
+        drain(actor)
         require(actor.initial_sections == len(window) * actor.section_count, "initial-section-count")
         require(0 in actor.wire_widths and any(4 <= bits <= 8 for bits in actor.wire_widths),
                 "live-single-and-indirect-palettes")
-        login(observer)
-        observer.until_chunks(window, "observer-initial-chunk-window")
+        # Open the observer TCP socket only after actor's initial chunk window
+        # finishes so the server's handshake timeout does not close an idle
+        # pre-handshake socket while actor is streaming chunks.
+        with PredictionClient(game, "KernelObserver") as observer:
+            login(observer)
+            observer.until_chunks(window, "observer-initial-chunk-window")
+            drain(observer)
 
-        spawn = tuple(map(math.floor, actor.pos))
-        column = [(spawn[0], y, spawn[2]) for y in range(spawn[1] - 12, spawn[1] + 3)]
-        states = [actor.block(*cell) for cell in column]
-        require(states == [observer.block(*cell) for cell in column], "spawn-column-from-two-clients")
-        require(any(st in AIR_STATES for st in states) and any(st not in AIR_STATES for st in states),
-                f"spawn-column-terrain-and-air:{spawn}")
+            spawn = tuple(map(math.floor, actor.pos))
+            column = [(spawn[0], y, spawn[2]) for y in range(spawn[1] - 12, spawn[1] + 3)]
+            states = [actor.block(*cell) for cell in column]
+            require(states == [observer.block(*cell) for cell in column], "spawn-column-from-two-clients")
+            require(any(st in AIR_STATES for st in states) and any(st not in AIR_STATES for st in states),
+                    f"spawn-column-terrain-and-air:{spawn}")
 
-        x, y, z = spawn[0] // 16 * 16 + 2, 241, spawn[2] // 16 * 16 + 4
-        require(actor.block(x, y, z) == BLOCKS["air"], "empty-arena-from-0x27")
-        chat_command(actor, f"fill {x - 1} {y - 1} {z - 1} {x + 6} {y - 1} {z + 1} minecraft:stone")
-        wait_block(actor, (x, y - 1, z), STONE, 0x49, "arena-floor")
-        observer.move(x + 0.5, y, z + 0.5)
-        actor.move(x + 0.5, y, z + 0.5)
-        observer.until(lambda *_: actor.entity_id in observer.tracked, "observer-tracks-actor")
-        # An acknowledged sprint stop also drains any setup movement broadcasts.
-        sprint(actor, observer, False)
-        move = Movement(actor, observer, (x + 0.5, y, z + 0.5))
+            x, y, z = spawn[0] // 16 * 16 + 2, 241, spawn[2] // 16 * 16 + 4
+            require(actor.block(x, y, z) == BLOCKS["air"], "empty-arena-from-0x27")
+            chat_command(actor, f"fill {x - 1} {y - 1} {z - 1} {x + 6} {y - 1} {z + 1} minecraft:stone")
+            wait_block(actor, (x, y - 1, z), STONE, 0x49, "arena-floor")
+            observer.move(x + 0.5, y, z + 0.5)
+            actor.move(x + 0.5, y, z + 0.5)
+            observer.until(lambda *_: actor.entity_id in observer.tracked, "observer-tracks-actor")
+            # An acknowledged sprint stop also drains any setup movement broadcasts.
+            sprint(actor, observer, False)
+            move = Movement(actor, observer, (x + 0.5, y, z + 0.5))
 
-        exercise_barrel(actor, game, (x, y, z - 1))
-        jump_ticks = exercise_dry(move, game, x, y, z)
-        exercise_water(move, x + 5, y, z + 5)
+            exercise_barrel(actor, game, (x, y, z - 1))
+            jump_ticks = exercise_dry(move, game, x, y, z)
+            exercise_water(move, x + 5, y, z + 5)
 
-        # A command response on each socket is a barrier after movement.
-        for client in (actor, observer):
-            chat_command(client, "time query daytime")
-            client.until(
-                lambda pid, _, client=client: pid == 0x6C
-                and client.messages[-1].startswith("The time is "),
-                "post-movement-roundtrip",
-            )
-        unexpected = len(actor.position_syncs) + len(observer.position_syncs) - 2
-        require(unexpected == 0, f"unexpected-0x40-resyncs:{unexpected}")
-        require(actor.update_counts[0x09] >= 4, "live-single-cell-updates")
-        print(f"protocol=767 chunks={len(actor.palettes)} sections={actor.initial_sections} "
-              f"palette_widths={sorted(actor.wire_widths)} live_0x09={actor.update_counts[0x09]} "
-              f"live_0x49_cells={actor.update_counts[0x49]}")
-        print(f"walk/sprint/jump/slab/flow: {move.samples} server samples, jump_ticks={jump_ticks}, "
-              f"position_drift={move.max_drift:.6f}, unexpected_0x40={unexpected}")
+            # A command response on each socket is a barrier after movement.
+            for client in (actor, observer):
+                chat_command(client, "time query daytime")
+                client.until(
+                    lambda pid, _, client=client: pid == 0x6C
+                    and client.messages[-1].startswith("The time is "),
+                    "post-movement-roundtrip",
+                )
+            unexpected = len(actor.position_syncs) + len(observer.position_syncs) - 2
+            require(unexpected == 0, f"unexpected-0x40-resyncs:{unexpected}")
+            require(actor.update_counts[0x09] >= 4, "live-single-cell-updates")
+            print(f"protocol=767 chunks={len(actor.palettes)} sections={actor.initial_sections} "
+                  f"palette_widths={sorted(actor.wire_widths)} live_0x09={actor.update_counts[0x09]} "
+                  f"live_0x49_cells={actor.update_counts[0x49]}")
+            print(f"walk/sprint/jump/slab/flow: {move.samples} server samples, jump_ticks={jump_ticks}, "
+                  f"position_drift={move.max_drift:.6f}, unexpected_0x40={unexpected}")
 
 
 def main():
-    tmp = ROOT / "target/tmp"
+    tmp = Path(os.environ.get("TMPDIR", str(ROOT / "target/tmp")))
     tmp.mkdir(parents=True, exist_ok=True)
     os.environ.update(TMPDIR=str(tmp), MEGU_WG="old", MEGU_SEED="4242",
                       MEGU_ALLOW_PLAYER_ADMIN_COMMANDS="1")
-    for args, target in (([], ROOT / "target"),
-                         (["--manifest-path", "client-kernel/Cargo.toml", "--release"],
-                          ROOT / "client-kernel/target")):
-        subprocess.run(["cargo", "build", "--offline", "--locked", *args], cwd=ROOT, check=True,
-                       env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
     library = ROOT / "client-kernel/target/release/libmegu_kernel.so"
-    server = ROOT / "target/debug/megu"
+    server = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/megu"
+    if not server.is_file():
+        subprocess.run(["cargo", "build", "--offline", "--locked"], cwd=ROOT, check=True,
+                       env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target")))
+    if not library.is_file():
+        subprocess.run(["cargo", "build", "--offline", "--locked",
+                        "--manifest-path", "client-kernel/Cargo.toml", "--release"],
+                       cwd=ROOT, check=True,
+                       env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "client-kernel/target")))
     for artifact in (library, server):
         with artifact.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()

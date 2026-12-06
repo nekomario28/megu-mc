@@ -65,12 +65,12 @@ fn kick_duplicate_login_sessions(uuid: &[u8; 16]) {
         .collect();
     for c in matches {
         c.clear_play_backlog();
-        // The socket lock is held only for the Disconnect frame plus shutdown;
-        // a peer that stopped reading is bounded by the socket write timeout.
+        // Release the socket lock after enqueueing Disconnect so the background
+        // play writer flushes `0x1D` before shutting down the socket.
         if let Ok(mut w) = c.sock.lock() {
             play_disconnect_key(&mut w, "multiplayer.disconnect.duplicate_login");
-            let _ = w.shutdown(std::net::Shutdown::Both);
         }
+        c.close_play_writer();
     }
 }
 

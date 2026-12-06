@@ -200,8 +200,10 @@ def main(binary):
         client.login()
         if client.pos is None:
             client.until_id(0x40, "initial-player-position")
-        client.command("gamerule doMobSpawning false", "doMobSpawning is now set to: false")
-        client.command("gamerule doDaylightCycle false", "doDaylightCycle is now set to: false")
+        # Vanilla `GameRuleCommand` sends translatable `commands.gamerule.set`
+        # whose `with` args decode via `protocol767._nbt_text` as "<rule> <val>".
+        client.command("gamerule doMobSpawning false", "doMobSpawning false")
+        client.command("gamerule doDaylightCycle false", "doDaylightCycle false")
         client.command("difficulty normal")
         client.command("time set 18000")
         client.command("gamerule doWeatherCycle false")

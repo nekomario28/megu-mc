@@ -94,24 +94,41 @@ def duplicate_login(binary):
     with server(binary) as (game, _proc, log):
         with Client(game, "Twin") as first:
             first.login()
-            dup = raw_login_start(game, "Twin")
-            sock_len = recv_vint(dup)
-            body = recv_exact(dup, sock_len)
-            assert body[0] == 0 and b"already logged in" in body, body
-            assert closes_within(dup, 3), "duplicate must be closed"
-            dup.close()
-            # the first session is unaffected
-            first.move(0.5, 80.0, 0.5)
-            # a different name is fine
-            with Client(game, "Other") as other:
-                other.login()
-        # once the first session has logged out the name is free again
+            # Vanilla PlayerList.disconnectAllPlayersWithProfile: a second login
+            # with the same identity kicks the live session with play Disconnect
+            # (0x1D, translatable multiplayer.disconnect.duplicate_login) and
+            # admits the new session once the old teardown releases LoginGuard.
+            with Client(game, "Twin") as second:
+                second.login()
+                # Drain the kicked session and verify it received 0x1D with the
+                # duplicate_login translation key before closing.
+                kicked_reason = None
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        pid, body = first.read(max(0.05, deadline - time.monotonic()))
+                    except (EOFError, OSError, AssertionError, TimeoutError):
+                        break
+                    if pid == 0x1D:
+                        kicked_reason = body
+                        break
+                assert (
+                    kicked_reason is not None
+                    and b"multiplayer.disconnect.duplicate_login" in kicked_reason
+                ), f"expected 0x1D duplicate_login disconnect, got {kicked_reason!r}"
+                assert closes_within(first.socket, 3), "kicked session must be closed"
+                # the replacement session is live and unaffected
+                second.move(0.5, 80.0, 0.5)
+                # a different name is fine
+                with Client(game, "Other") as other:
+                    other.login()
+        # once the replacement session has logged out the name is free again
         time.sleep(1.0)
         with Client(game, "Twin") as again:
             again.login()
         text = log_text(log)
-        assert "duplicate login refused for Twin from 127.0.0.1" in text, text[-1500:]
-        assert "Twin joined from 127.0.0.1" in text
+        assert text.count("Twin joined from 127.0.0.1") >= 3, text[-1500:]
+        assert text.count("Twin left (from 127.0.0.1)") >= 2, text[-1500:]
     print("duplicate login: PASS")
 
 

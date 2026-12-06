@@ -1005,7 +1005,6 @@ fn run_session_inner(
         last_chunk_at: None,
     };
 
-    let expected_window = ((2 * i32::from(cfg.view_distance) + 1) as usize).pow(2);
     // Generous bound: an integrated server may still be generating the spawn
     // chunk window when the session starts. The loop exits as soon as the
     // window is ready, so a healthy server never waits this long.
@@ -1033,13 +1032,22 @@ fn run_session_inner(
         if shutdown.is_some_and(crate::shutdown::ShutdownFlag::is_requested) {
             return Err("session shutdown requested".into());
         }
+        let effective_view = runner
+            .client
+            .requested_view_distance
+            .map_or(i32::from(cfg.view_distance), |r| {
+                r.min(i32::from(cfg.view_distance))
+            })
+            .max(0);
+        let effective_window = ((2 * effective_view + 1) as usize).pow(2);
         let ready = runner.play_ok
             && runner.initial_spawn_done
-            && (runner.world.loaded_chunks() >= expected_window
+            && (runner.world.loaded_chunks() >= effective_window
                 || (runner.world.loaded_chunks() > 0
+                    && runner.chunk_batches > 0
                     && runner
                         .last_chunk_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))));
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))));
         if ready {
             break;
         }

@@ -379,8 +379,10 @@ def combat_hit_or_damage(attacker, rcon_port):
     command(rcon_port, "gamerule naturalRegeneration false")
     with ParityClient(attacker.game, "ParityVictim") as victim:
         victim.login()
-        until(victim, lambda: victim.entity_id is not None and victim.pos is not None,
-              "victim join and spawn")
+        until(victim, lambda: victim.entity_id is not None and victim.pos is not None
+              and (0, 0) in victim.chunks and bool(victim.chunk_batches),
+              "victim join and spawn", timeout=30)
+        read_for(victim, 0.2)
         command(rcon_port, f"gamemode survival {attacker.name}")
         command(rcon_port, f"gamemode survival {victim.name}")
         attacker.send(0x2f, struct.pack(">h", 8))  # Empty hotbar slot for a bare-hand hit.

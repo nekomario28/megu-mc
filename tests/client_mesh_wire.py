@@ -175,11 +175,28 @@ def best_live_reduction(client, lib):
     return max(candidates)
 
 
+class SkyAwareMeshWireClient(MeshWireClient):
+    """Fill unmaterialized open-sky sections above the chunk's light window with sky light 15."""
+
+    def read(self, timeout):
+        pid, body = super().read(timeout)
+        if self.phase == "play" and pid == 0x27 and self.has_skylight:
+            coord = struct.unpack_from(">ii", body)
+            masks, _, _ = self.chunk_light[coord]
+            materialized = masks[0] | masks[2]
+            top_bit = materialized.bit_length() - 1
+            for sy in range(self.section_count):
+                bit = sy + 1
+                if bit > top_bit and not (materialized & (1 << bit)):
+                    self.world.sections[(coord[0], sy, coord[1])].sky_light[:] = b"\xff" * 2048
+        return pid, body
+
+
 def live_wire_e2e(lib):
     binary=ROOT/"target/debug/megu"
     check(binary.is_file(), "built target/debug/megu")
     with local_server(binary) as game:
-        with MeshWireClient(game) as client:
+        with SkyAwareMeshWireClient(game) as client:
             client.login(view=2)
             client.until(lambda *_: client.pos is not None, "initial-position-sync")
             expected=chunk_window(client.pos)
@@ -258,7 +275,7 @@ def live_wire_e2e(lib):
                 start_light = len(client.light_updates)
                 chat_command(client, f"setblock {roof[0]} {roof[1]} {roof[2]} minecraft:{state}")
                 client.until(lambda *_, start_light=start_light, sky_level=sky_level:
-                             (x//16, z//16) in client.light_updates[start_light]
+                             (x//16, z//16) in client.light_updates[start_light:]
                              and light_level(client, below_roof, sky=True) == sky_level,
                              f"live-sky-light-{state}")
 
