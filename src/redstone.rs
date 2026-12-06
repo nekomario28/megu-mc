@@ -6036,6 +6036,7 @@ mod redstone_tests {
 
     /// The boundary vibration must still *activate* the sensor: the power the
     /// phase gate sees is 1, not 0.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn a_boundary_vibration_still_activates_a_sculk_sensor() {
         let _guard = crate::world_guard();
@@ -6070,6 +6071,7 @@ mod redstone_tests {
     /// a sensor must leave both unpressed. Pre-fix the entity rows carried only
     /// an AABB (indistinguishable from a player's) and the sculk evaluator had
     /// no emitter flag.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn a_spectator_emitter_presses_neither_a_tripwire_nor_a_sculk_sensor() {
         use RsTripwireCell::{Hook, Wire};
@@ -8719,6 +8721,7 @@ mod p6c_redstone_parity_tests {
         assert_eq!(grid.redstone_block(RsPos(2, 0, 0)), RsBlock::Air);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn p6c_parity_sensors_route_through_canonical_engine() {
         // Touches process-global server state; serialized on the world guard.

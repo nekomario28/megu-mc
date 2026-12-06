@@ -10272,6 +10272,7 @@ mod support_shape_matrix_tests {
     /// `igloo/bottom.nbt` — a `oak_wall_sign` whose front text is
     /// `["", "<----", "---->", ""]` and a brewing stand holding a splash potion of
     /// weakness in slot 1.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn a_template_sign_and_brewing_stand_carry_their_payloads() {
         let reg = breg().expect("vanilla block data");

@@ -3417,6 +3417,7 @@ mod animal_interaction_tests {
     /// `brushOffScute` — one `armadillo_scute` drop plus sixteen durability
     /// points on the brush. A baby refuses (`brushOffScute` checks `isBaby`)
     /// and the click falls through to `Mob.mobInteract`.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn brushing_an_adult_armadillo_drops_a_scute() {
         let _guard = world_guard();

@@ -11,6 +11,7 @@ fn merge_outcome(items: Vec<Drop>) -> Vec<(i32, i64, u8)> {
     let (old_hot, old_warm) = test_region();
     forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((0, 0));
     *drops().lock().unwrap_or_else(|e| e.into_inner()) = items;
+    DROPS_MERGE_DIRTY.store(true, Ordering::Release);
     // One tick isolates the merge. More ticks would advance ages and merge again,
     // which is a separate concern covered by the entity-life gate.
     game_tick(|_, tick| tick());
@@ -21,6 +22,7 @@ fn merge_outcome(items: Vec<Drop>) -> Vec<(i32, i64, u8)> {
         .map(|d| (d.eid, d.item, d.cnt))
         .collect();
     *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
+    DROPS_MERGE_DIRTY.store(true, Ordering::Release);
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
