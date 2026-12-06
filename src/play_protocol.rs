@@ -36644,10 +36644,12 @@ mod interest_sync_tests {
         Instant::now() + Duration::from_secs(2)
     }
 
+    #[cfg(megu_vanilla_data)]
     fn materializations() -> usize {
         SPAWN_DESCRIPTOR_MATERIALIZATIONS.with(|count| count.get())
     }
 
+    #[cfg(megu_vanilla_data)]
     fn typed_entity(dim: DimId, eid: i32, x: f64, z: f64) -> TrackedSpawn {
         TrackedSpawn {
             dim,
