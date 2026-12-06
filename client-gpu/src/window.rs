@@ -1227,7 +1227,9 @@ fn compute_vanilla_fov_modifier(inputs: &FovModifierInputs) -> f32 {
         1.0
     };
     if inputs.sprinting {
-        speed += SPRINT_SPEED_RATIO_STEP;
+        // Vanilla `SPEED_MODIFIER_SPRINTING` is `ADD_MULTIPLIED_TOTAL` (+0.30),
+        // so sprinting scales the attribute speed multiplicatively (`* 1.3`).
+        speed *= 1.0 + SPRINT_SPEED_RATIO_STEP;
     }
     modifier *= (speed + 1.0) * 0.5;
     // Vanilla falls back to a neutral modifier when the walking speed is
@@ -2716,6 +2718,8 @@ pub struct GpuApp {
     gui_left_held: bool,
     gui_right_held: bool,
     last_container_click: Option<(Instant, i16)>,
+    /// Fractional vertical scroll accumulator for smooth trackpad deltas.
+    scroll_accum_y: f32,
     /// `F3 + H` state the container/inventory slots were last filled with —
     /// a toggle has to re-decorate already-rendered stacks, and the
     /// `state_id` gate alone would keep the old tooltips.
@@ -4220,6 +4224,7 @@ impl GpuApp {
             gui_left_held: false,
             gui_right_held: false,
             last_container_click: None,
+            scroll_accum_y: 0.0,
             container_tooltip_advanced: false,
             screenshot_pending: false,
             screenshot_sequence: 0,
@@ -8041,11 +8046,32 @@ impl GpuApp {
                 );
             }
             live.set_chat_history_limit(settings.qol.chat_history_lines);
-            live.vanilla_plus_cfg.three_d.enabled = settings.visual.blocks_and_skins_3d
-                || settings.visual.cubic_3d_flora
-                || settings.visual.cubic_3d_blocks;
+            let skins_and_blocks_3d = settings.visual.blocks_and_skins_3d;
+            let flora_3d = settings.visual.cubic_3d_flora;
+            let blocks_3d = settings.visual.cubic_3d_blocks;
+            live.vanilla_plus_cfg.three_d.enabled =
+                skins_and_blocks_3d || flora_3d || blocks_3d;
+            live.vanilla_plus_cfg.three_d.crops_and_flora =
+                skins_and_blocks_3d || flora_3d;
+            live.vanilla_plus_cfg.three_d.crystals_and_clusters =
+                skins_and_blocks_3d || blocks_3d;
+            live.vanilla_plus_cfg.three_d.rails_and_ladders =
+                skins_and_blocks_3d || blocks_3d;
+            live.vanilla_plus_cfg.three_d.fixtures_and_chains =
+                skins_and_blocks_3d || blocks_3d;
+            live.vanilla_plus_cfg.three_d.ores_3d_relief =
+                skins_and_blocks_3d || blocks_3d;
+            live.vanilla_plus_cfg.three_d.celestial_3d = skins_and_blocks_3d;
+            live.vanilla_plus_cfg.visuals.block_relief_3d =
+                skins_and_blocks_3d || blocks_3d;
+            live.vanilla_plus_cfg.visuals.skin_3d_layers = skins_and_blocks_3d;
             live.vanilla_plus_cfg.nature.enabled =
                 settings.visual.world_effects || settings.visual.hybrid_cubic_clouds;
+            live.vanilla_plus_cfg.nature.layered_voxel_clouds =
+                settings.visual.hybrid_cubic_clouds;
+            live.vanilla_plus_cfg.nature.nature_ambience = settings.visual.world_effects;
+            live.vanilla_plus_cfg.nature.gentle_wind_sway = settings.visual.world_effects;
+            live.vanilla_plus_cfg.nature.emissive_mob_eyes = settings.visual.world_effects;
             live.vanilla_plus_cfg.nature.cloud_layers = cloud_layers_for_settings(settings);
             let detail = &settings.visual.world_effects_detail;
             let tactile = live.tactile_config().clone();
@@ -11581,7 +11607,19 @@ impl GpuApp {
                         }
                         return true;
                     }
-                    if screen
+                    if button_id == 0
+                        && self.gui_modifiers & 3 == 0
+                        && self.last_container_click.is_some_and(|(at, previous)| {
+                            previous == slot_index && at.elapsed() <= Duration::from_millis(300)
+                        })
+                    {
+                        self.last_container_click = None;
+                        if let Some(action) = screen.click_mode(slot_index, 0, 6) {
+                            if let Some(live) = &mut self.live {
+                                Self::forward_click_action(live, action);
+                            }
+                        }
+                    } else if screen
                         .cursor
                         .as_ref()
                         .is_some_and(|stack| !stack.is_empty())
@@ -11601,18 +11639,6 @@ impl GpuApp {
                         && !panel.contains(lx, ly)
                     {
                         if let Some(action) = screen.drag_start(-999, button_id) {
-                            if let Some(live) = &mut self.live {
-                                Self::forward_click_action(live, action);
-                            }
-                        }
-                    } else if button_id == 0
-                        && self.gui_modifiers & 3 == 0
-                        && self.last_container_click.is_some_and(|(at, previous)| {
-                            previous == slot_index && at.elapsed() <= Duration::from_millis(300)
-                        })
-                    {
-                        self.last_container_click = None;
-                        if let Some(action) = screen.click_mode(slot_index, 0, 6) {
                             if let Some(live) = &mut self.live {
                                 Self::forward_click_action(live, action);
                             }
@@ -16925,7 +16951,19 @@ impl ApplicationHandler for GpuApp {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.y / 40.0) as f32,
                 };
-                let steps = lines.round() as i32;
+                if lines.is_finite() {
+                    if lines != 0.0
+                        && self.scroll_accum_y != 0.0
+                        && lines.signum() != self.scroll_accum_y.signum()
+                    {
+                        self.scroll_accum_y = 0.0;
+                    }
+                    self.scroll_accum_y += lines;
+                }
+                let steps = self.scroll_accum_y.trunc() as i32;
+                if steps != 0 {
+                    self.scroll_accum_y -= steps as f32;
+                }
                 if steps != 0 && self.chat_bar.is_some() {
                     if steps > 0 {
                         self.ui.chat_scroll.scroll_back(steps as usize);
@@ -27617,7 +27655,7 @@ mod tests {
             .world
             .apply_block_update([0, 65, 3], 0)
             .unwrap();
-        window_test_add_entity(app.live.as_mut().unwrap(), 42, 124, [0.0, 64.0, 3.5]);
+        window_test_add_entity(app.live.as_mut().unwrap(), 42, 124, [0.0, 64.0, 2.5]);
         app.world_mouse_input(ElementState::Pressed, MouseButton::Right);
         let mut commands = Vec::new();
         while let Ok(command) = rx.try_recv() {

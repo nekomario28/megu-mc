@@ -2243,6 +2243,8 @@ pub struct AudioRuntime {
     /// command ring (Gate P3), while `pump`/`pump_frames` stay intact for
     /// the synchronous path.
     mix_thread: Option<AudioMixThread>,
+    /// Active spatialization preset (`Off` = pure vanilla default, zero cost).
+    spatial_preset: SpatialAudioPreset,
     /// Shared acoustic environment for the dedicated mix thread (humidity,
     /// snow absorption, terrain echo probes). The synchronous `SoundMixer`
     /// owns its own environment hint path; this feeds `AudioMixCore`.
@@ -2278,7 +2280,9 @@ impl AudioRuntime {
             eprintln!("megu-client audio: {w}");
         }
         let label = sink.label();
-        let mut mixer = SoundMixer::new(MIX_SAMPLE_RATE, SpatialAudioPreset::Realistic);
+        // Default audio path is pure Vanilla (`SpatialAudioPreset::Off`):
+        // opt-in 3D spatialization/reverb is zero-cost when off.
+        let mut mixer = SoundMixer::new(MIX_SAMPLE_RATE, SpatialAudioPreset::Off);
         mixer.set_world(Box::new(OpenAirWorld));
         mixer.limiter.set_max_volume_cap(cfg.max_volume_cap);
         mixer
@@ -2337,6 +2341,7 @@ impl AudioRuntime {
             next_ingest_order: 0,
             pending_decode_stops: VecDeque::new(),
             mix_thread: None,
+            spatial_preset: SpatialAudioPreset::Off,
             acoustic_environment: AcousticEnvironment::default(),
             next_foley_seed: 0,
         }
@@ -2406,6 +2411,31 @@ impl AudioRuntime {
             self.library = lib.map(|l| Arc::new(RwLock::new(l)));
         }
         self.library.clone()
+    }
+
+    /// Drop the cached sound library and optionally update `assets_dir` /
+    /// `asset_index` so the next sound event reloads the vanilla index and
+    /// enabled resource-pack / mod sound layers cleanly.
+    pub fn reload_sound_library(
+        &mut self,
+        assets_dir: Option<PathBuf>,
+        asset_index: Option<String>,
+    ) {
+        if assets_dir.is_some() {
+            self.assets_dir = assets_dir;
+        }
+        if asset_index.is_some() {
+            self.asset_index = asset_index;
+        }
+        self.library = None;
+        self.library_tried = false;
+    }
+
+    /// Record the active spatialization preset (`Off` = pure vanilla) and
+    /// forward it to the dedicated mix thread if running.
+    pub fn set_spatial_preset(&mut self, preset: SpatialAudioPreset) {
+        self.spatial_preset = preset;
+        let _ = self.submit_cmd_nonblocking(AudioCmd::SetPreset { preset });
     }
 
     /// Install the `minecraft:sound_event` registry table captured from
@@ -2798,6 +2828,26 @@ impl AudioRuntime {
             label: ev.label,
         }) {
             self.mixer.stats.queue_dropped += 1;
+            return;
+        }
+        if !is_2d && self.spatial_preset.enabled() {
+            let hint = self.mixer.environment_hint();
+            let reverb_send = hint.cave_reverb_mix.clamp(0.0, 1.0);
+            let occlusion_db = (hint.rain_eaves_occlusion.clamp(0.0, 1.0)) * 12.0;
+            if reverb_send > 0.0 || occlusion_db > 0.0 {
+                let rt60_s = if reverb_send > 0.0 {
+                    let scale = reverb_send.clamp(0.15, 1.0);
+                    [1.6 * scale, 1.2 * scale, 0.7 * scale]
+                } else {
+                    [0.0; 3]
+                };
+                let _ = self.submit_cmd_nonblocking(AudioCmd::ApplyAcousticResult {
+                    voice_id,
+                    occlusion_db,
+                    reverb_send,
+                    rt60_s,
+                });
+            }
         }
     }
 
@@ -3080,7 +3130,7 @@ impl AudioRuntime {
         let thread = AudioMixThread::spawn(
             sink,
             &AudioMixThreadOptions {
-                preset: SpatialAudioPreset::Realistic,
+                preset: self.spatial_preset,
                 sample_rate: MIX_SAMPLE_RATE,
                 max_volume_cap: self.mixer.limiter.max_volume_cap(),
                 max_concurrent_same_sound: self.mixer.limiter.max_concurrent_same_sound(),
@@ -3260,6 +3310,9 @@ struct PendingVoice {
     looping: bool,
     /// Sound-event label — `StopSound` name matching and subtitle cues.
     label: String,
+    /// Optional `ApplyAcousticResult` payload that arrived before admission:
+    /// `(occlusion_db, reverb_send, rt60_s)`.
+    acoustic_override: Option<(f32, f32, [f32; 3])>,
 }
 
 /// Lightweight commands the Render Thread posts to the Audio Mix Thread
@@ -3402,6 +3455,9 @@ pub enum AudioCmd {
         occlusion_db: f32,
         /// Late-reverb send level `0..=1`.
         reverb_send: f32,
+        /// Room decay times `[low, mid, high]` in seconds for the shared FDN
+        /// bus (zeros derive a room curve from `reverb_send` when nonzero).
+        rt60_s: [f32; 3],
     },
     /// Flip the loop flag of one queued or sounding voice — the mixer-level
     /// mirror of `SoundInstance.isLooping()` changing while the voice plays
@@ -3911,6 +3967,8 @@ pub struct AudioMixCore {
     sink_failed: bool,
     slots: [MixVoiceSlot; AUDIO_MIX_VOICE_SLOTS],
     reverb_bus: SharedListenerFdnBus,
+    /// Current shared FDN decay times `[low, mid, high]` in seconds.
+    bus_rt60: [f32; 3],
     listener: ListenerPose,
     /// Latest pose per tracked entity — `UpdateEntityPos` writes it,
     /// `PlayDecoded` reads it to bind entity voices that arrive first.
@@ -3961,6 +4019,7 @@ impl AudioMixCore {
             sink_failed: false,
             slots: std::array::from_fn(|_| MixVoiceSlot::empty()),
             reverb_bus: SharedListenerFdnBus::new(opts.sample_rate),
+            bus_rt60: [0.0; 3],
             listener: ListenerPose::default(),
             entities: BTreeMap::new(),
             pending: VecDeque::with_capacity(AUDIO_CMD_RING_CAPACITY),
@@ -4057,6 +4116,7 @@ impl AudioMixCore {
                     category,
                     looping: false,
                     label,
+                    acoustic_override: None,
                 });
             }
             AudioCmd::PlayDecodedLooping {
@@ -4084,6 +4144,7 @@ impl AudioMixCore {
                     category,
                     looping: true,
                     label,
+                    acoustic_override: None,
                 });
             }
             AudioCmd::SetVolumes {
@@ -4091,7 +4152,13 @@ impl AudioMixCore {
                 categories,
                 max_volume_cap,
             } => self.set_voice_volumes(master, categories, max_volume_cap),
-            AudioCmd::SetPreset { preset } => self.preset = preset,
+            AudioCmd::SetPreset { preset } => {
+                self.preset = preset;
+                if !preset.enabled() {
+                    self.bus_rt60 = [0.0; 3];
+                    self.reverb_bus.set_rt60([0.0; 3]);
+                }
+            }
             AudioCmd::SetEnvironment { environment } => self.set_acoustic_environment(environment),
             AudioCmd::UpdateEntityPos {
                 entity_id,
@@ -4106,7 +4173,8 @@ impl AudioMixCore {
                 voice_id,
                 occlusion_db,
                 reverb_send,
-            } => self.apply_acoustic_result(voice_id, occlusion_db, reverb_send),
+                rt60_s,
+            } => self.apply_acoustic_result(voice_id, occlusion_db, reverb_send, rt60_s),
             AudioCmd::SetVoiceLooping { voice_id, looping } => {
                 self.set_voice_looping(voice_id, looping);
             }
@@ -4353,30 +4421,89 @@ impl AudioMixCore {
         }
     }
 
+    /// Update the shared listener FDN's RT60 from the elementwise max across
+    /// active spatialized voice scenes — mirrors `SoundMixer::update_bus_rt60`.
+    fn update_bus_rt60(&mut self) {
+        let mut rt = [0.0_f32; 3];
+        for slot in &self.slots {
+            if !slot.active {
+                continue;
+            }
+            if let Some(engine) = &slot.engine {
+                let s = engine.scene();
+                rt[0] = rt[0].max(s.rt60_low_s);
+                rt[1] = rt[1].max(s.rt60_mid_s);
+                rt[2] = rt[2].max(s.rt60_high_s);
+            }
+        }
+        if rt.iter().any(|&r| r > 0.0) {
+            self.bus_rt60 = rt;
+        }
+        self.reverb_bus.set_rt60(self.bus_rt60);
+    }
+
+    fn apply_acoustic_to_engine(
+        engine: &mut SpatialAudioEngine,
+        listener: ListenerPose,
+        occlusion_db: f32,
+        reverb_send: f32,
+        rt60_s: [f32; 3],
+    ) {
+        let mut scene = engine.scene().clone();
+        scene.occlusion.transmission_loss_db = if occlusion_db.is_finite() {
+            occlusion_db.max(0.0)
+        } else {
+            0.0
+        };
+        scene.wet_gain = if reverb_send.is_finite() {
+            reverb_send.clamp(0.0, 1.0)
+        } else {
+            scene.wet_gain
+        };
+        let clean_rt = rt60_s.map(|r| if r.is_finite() { r.clamp(0.0, 10.0) } else { 0.0 });
+        if clean_rt.iter().any(|&r| r > 0.0) {
+            scene.rt60_low_s = clean_rt[0];
+            scene.rt60_mid_s = clean_rt[1];
+            scene.rt60_high_s = clean_rt[2];
+        } else if scene.wet_gain > 0.0 {
+            let scale = scene.wet_gain.clamp(0.15, 1.0);
+            scene.rt60_low_s = 1.6 * scale;
+            scene.rt60_mid_s = 1.2 * scale;
+            scene.rt60_high_s = 0.7 * scale;
+        }
+        engine.set_scene(scene);
+        engine.set_listener(listener);
+    }
+
     /// `ApplyAcousticResult`: fold a Lane B raycast result into the
-    /// running voice's scene, then nudge the engine with the current
-    /// listener so geometry targets recompute (`set_scene` alone only
-    /// restores RT60s).
-    fn apply_acoustic_result(&mut self, voice_id: u64, occlusion_db: f32, reverb_send: f32) {
-        if let Some(engine) = self
+    /// running (or still-pending) voice's scene, nudge the engine with the
+    /// current listener, and propagate the resulting RT60s to the shared FDN
+    /// reverb bus via `set_rt60`.
+    fn apply_acoustic_result(
+        &mut self,
+        voice_id: u64,
+        occlusion_db: f32,
+        reverb_send: f32,
+        rt60_s: [f32; 3],
+    ) {
+        if let Some(pending) = self.pending.iter_mut().find(|v| v.voice_id == voice_id) {
+            pending.acoustic_override = Some((occlusion_db, reverb_send, rt60_s));
+            return;
+        }
+        let listener = self.listener;
+        let updated = if let Some(engine) = self
             .slots
             .iter_mut()
             .find(|s| s.active && s.voice_id == voice_id)
             .and_then(|s| s.engine.as_mut())
         {
-            let mut scene = engine.scene().clone();
-            scene.occlusion.transmission_loss_db = if occlusion_db.is_finite() {
-                occlusion_db.max(0.0)
-            } else {
-                0.0
-            };
-            scene.wet_gain = if reverb_send.is_finite() {
-                reverb_send.clamp(0.0, 1.0)
-            } else {
-                scene.wet_gain
-            };
-            engine.set_scene(scene);
-            engine.set_listener(self.listener);
+            Self::apply_acoustic_to_engine(engine, listener, occlusion_db, reverb_send, rt60_s);
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.update_bus_rt60();
         }
     }
 
@@ -4507,9 +4634,19 @@ impl AudioMixCore {
             };
             engine.set_acoustic_class(acoustic_class);
             engine.set_source(SoundSource { position, velocity });
-            // Default open-air scene until a Lane B worker posts
-            // `ApplyAcousticResult` — the engine never raycasts here.
-            engine.set_listener(self.listener);
+            if let Some((occlusion_db, reverb_send, rt60_s)) = voice.acoustic_override {
+                Self::apply_acoustic_to_engine(
+                    &mut engine,
+                    self.listener,
+                    occlusion_db,
+                    reverb_send,
+                    rt60_s,
+                );
+            } else {
+                // Default open-air scene until a Lane B worker posts
+                // `ApplyAcousticResult` — the engine never raycasts here.
+                engine.set_listener(self.listener);
+            }
             Some(engine)
         };
         // Subtitle cue — the mix-thread mirror of `SoundMixer::admit`'s
@@ -4558,6 +4695,9 @@ impl AudioMixCore {
             release_gain: 1.0,
             release_step: 0.0,
         };
+        if voice.acoustic_override.is_some() {
+            self.update_bus_rt60();
+        }
         telemetry.voices_started.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -4674,7 +4814,7 @@ impl Default for AudioMixThreadOptions {
     fn default() -> Self {
         Self {
             sample_rate: MIX_SAMPLE_RATE,
-            preset: SpatialAudioPreset::Realistic,
+            preset: SpatialAudioPreset::Off,
             max_volume_cap: 1.0,
             max_concurrent_same_sound: DEFAULT_MAX_CONCURRENT_SAME_SOUND,
             environment: AcousticEnvironment::default(),
@@ -5840,6 +5980,7 @@ mod tests {
 
         // The synchronous runtime path applies the same conversion.
         let mut rt = foley_runtime(1.0);
+        rt.mixer = SoundMixer::new(MIX_SAMPLE_RATE, SpatialAudioPreset::Realistic);
         rt.update_listener([0.0, 64.0, 0.0], Some(90.0), Some(45.0));
         // Drive one subtitle/spatial evaluation through the mixer to prove
         // the stored pose reached the engine convention: a source dead
@@ -6040,6 +6181,7 @@ mod tests {
         let mut core = AudioMixCore::new(
             Box::new(NullSink::default()),
             &AudioMixThreadOptions {
+                preset: SpatialAudioPreset::Realistic,
                 environment: env,
                 ..AudioMixThreadOptions::default()
             },
@@ -6193,6 +6335,9 @@ mod tests {
     #[test]
     fn entity_bound_voice_admits_at_tracked_pose_and_follows_updates() {
         let (mut core, _captured, ring, telemetry) = capturing_core();
+        assert!(ring.try_push(AudioCmd::SetPreset {
+            preset: SpatialAudioPreset::Realistic,
+        }));
         assert!(ring.try_push(AudioCmd::UpdateListener {
             pos: [0.0, 64.0, 0.0],
             vel: [0.0; 3],

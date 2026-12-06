@@ -6289,7 +6289,6 @@ fn hud_screen_overlay(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
         (overlay.underwater_alpha, UiColor::rgb(20, 70, 180)),
         (overlay.portal_alpha, UiColor::rgb(110, 20, 150)),
         (overlay.freezing_alpha, UiColor::rgb(120, 210, 255)),
-        (overlay.vignette_alpha, UiColor::rgb(0, 0, 0)),
     ] {
         let a = (alpha.clamp(0.0, 1.0) * 100.0) as u8;
         if a > 0 {
@@ -6590,7 +6589,19 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
     };
     let offhand_item = hotbar.offhand_item_rect(main_hand_right);
     if let Some(item) = &hud.offhand {
-        slot_cell(ctx, offhand, offhand_item, Some(item), None);
+        let offhand_sprite = if main_hand_right {
+            "hud/hotbar_offhand_left"
+        } else {
+            "hud/hotbar_offhand_right"
+        };
+        let offhand_skinned = ctx.hud_sprite(
+            offhand_sprite,
+            offhand.x,
+            offhand.y,
+            offhand.w as i32,
+            offhand.h as i32,
+        );
+        slot_cell(ctx, offhand, offhand_item, Some(item), None, offhand_skinned);
         if let Some(frac) = hud.item_cooldowns.get(item) {
             // Both branches draw the offhand item on the shared `h - 19` row,
             // exactly like the hotbar cells — never from the frame's own top
@@ -6609,6 +6620,7 @@ fn hud_hotbar(ctx: &mut Ctx, hud: &HudState, hotbar: HotbarLayout) {
             icon,
             item.as_ref(),
             selected.then(|| hotbar.selection_rect(i)),
+            _hotbar_skinned,
         );
         if let Some(frac) = item.as_ref().and_then(|n| hud.item_cooldowns.get(n)) {
             slot_cooldown_wipe(ctx, icon.x, icon.y, *frac);
@@ -8022,24 +8034,23 @@ pub fn hud_occupied_rects_into(state: &UiState, width: u32, height: u32, rects: 
 }
 
 /// Paint one hotbar cell: the procedural slot fill/border when the host
-/// has not bound the vanilla hotbar sprite, the `24×23` moving selection
-/// frame when this cell is the selected one, and the two-cell item label.
+/// has not bound the vanilla frame sprite, the `24×23` moving selection
+/// frame when this cell is the selected one, and the 16×16 `ItemIcon`
+/// (which renders the JAR item sprite when an `ItemIconAtlas` is bound, or
+/// its deterministic swatch+monogram fallback otherwise).
 ///
 /// `item_origin` is the cell's 16×16 item cell — `HotbarLayout::item_rect` for
-/// a hotbar slot, `HotbarLayout::offhand_item_rect` for the offhand frame — so
-/// the fallback label sits on the icon column for either hand.
+/// a hotbar slot, `HotbarLayout::offhand_item_rect` for the offhand frame.
 fn slot_cell(
     ctx: &mut Ctx,
     frame: UiRect,
     item_origin: UiRect,
     item: Option<&String>,
     selection: Option<UiRect>,
+    frame_skinned: bool,
 ) {
     let (x, y, w, h) = (frame.x, frame.y, frame.w as i32, frame.h as i32);
-    let hotbar_frame = ctx
-        .gui_atlas
-        .is_some_and(|atlas| atlas.has_named_sprite(hud_sprite_ids::HOTBAR));
-    if !hotbar_frame {
+    if !frame_skinned {
         ctx.fill(x, y, w, h, pal::SLOT);
         ctx.border(
             x,
@@ -8064,8 +8075,9 @@ fn slot_cell(
         }
     }
     if let Some(name) = item {
-        // Two cells max: three glyphs would spill into the next slot.
-        ctx.hud_text(item_origin.x, y + 7, 1, pal::TEXT_DIM, name, 2);
+        if let Some(r) = ctx.vis(item_origin) {
+            ctx.list.item_icon_str(ctx.phys(r), name);
+        }
     }
 }
 
@@ -9351,17 +9363,15 @@ mod tests {
                 )),
                 "main_hand_right={main_hand_right}: frame also painted at {other:?}"
             );
-            // The fallback item label starts on the icon column, not the frame.
-            let label = logical_rect_to_physical(item, scale);
+            // The offhand ItemIcon sits on the 16×16 icon column, not the frame.
+            let icon_rect = logical_rect_to_physical(item, scale);
             assert!(
                 draw.commands.iter().any(|cmd| matches!(
                     cmd,
-                    UiCommand::Text { x, y, text, .. }
-                        if *x == label.x
-                            && *y == (frame.y + 7) * scale
-                            && text.as_str() == "Sh"
+                    UiCommand::ItemIcon { rect, item_id }
+                        if *rect == icon_rect && item_id.as_str() == "Shield"
                 )),
-                "main_hand_right={main_hand_right}: offhand label off the item column"
+                "main_hand_right={main_hand_right}: offhand ItemIcon off the item column"
             );
             // The cooldown wipe covers the item cell's bottom half (at `h - 19`),
             // not the frame's own top edge one pixel higher.

@@ -1937,10 +1937,10 @@ fn render_into_reuses_draw_list_buffers_and_recycles_text_heaps() {
     let mut list = UiDrawList::new();
     ui.render_into(1280, 720, &mut list);
     let first_commands = list.commands.clone();
-    // The demo HUD emits text commands whose payloads can be recycled.
+    // The demo HUD emits text and item-icon commands whose string payloads can be recycled.
     let text_count = first_commands
         .iter()
-        .filter(|c| matches!(c, UiCommand::Text { .. }))
+        .filter(|c| matches!(c, UiCommand::Text { .. } | UiCommand::ItemIcon { .. }))
         .count();
     assert!(text_count > 0);
 

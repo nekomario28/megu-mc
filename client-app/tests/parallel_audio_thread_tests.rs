@@ -86,6 +86,7 @@ fn p3_dedicated_audio_mix_thread_64_voices_nonblocking_submit_zero_underruns() {
         voice_id: 2,
         occlusion_db: 6.0,
         reverb_send: 0.4,
+        rt60_s: [0.6, 0.5, 0.4],
     }));
     let submit_elapsed = submit_start.elapsed();
     eprintln!("P3 submission latency (67 cmds): {submit_elapsed:?}");

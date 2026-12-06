@@ -287,7 +287,7 @@ impl PlayerPhysics {
 
     pub fn step(&mut self, world: &WorldState, input: TickInput) -> Result<StepOutcome, String> {
         self.yaw = (self.yaw + input.yaw_delta) % 360.0;
-        self.pitch = (self.pitch + input.pitch_delta).clamp(-89.0, 89.0);
+        self.pitch = (self.pitch + input.pitch_delta).clamp(-90.0, 90.0);
 
         let bx = self.pos[0].floor() as i32;
         let bz = self.pos[2].floor() as i32;

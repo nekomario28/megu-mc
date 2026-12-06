@@ -6277,9 +6277,11 @@ pub fn decode_resource_pack_push(body: &[u8]) -> Result<ResourcePackOffer, Strin
 }
 
 /// `http`/`https` scheme guard for server-pushed pack URLs, plus a
-/// fail-closed `..` path-segment check so a crafted URL cannot traverse
-/// out of the download directory. Anything else (`file:`, `ftp:`,
-/// `javascript:`, whitespace/control bytes) is rejected.
+/// fail-closed SSRF host check (rejects loopback, RFC1918 private, link-local /
+/// cloud-metadata, ULA, unspecified, multicast, CGNAT, and userinfo credentials)
+/// and a `..` path-segment check so a crafted URL cannot probe internal
+/// services or traverse out of the download directory. Anything else (`file:`,
+/// `ftp:`, `javascript:`, whitespace/control bytes) is rejected.
 pub fn resource_pack_url_allowed(url: &str) -> bool {
     if url.is_empty() || url.len() > 4096 {
         return false;
@@ -6303,10 +6305,109 @@ pub fn resource_pack_url_allowed(url: &str) -> bool {
     {
         return false;
     }
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if !resource_pack_authority_allowed(authority) {
+        return false;
+    }
     // Path-traversal guard on the URL path (before any `?`/`#` suffix).
     let path_end = after_scheme.find(['?', '#']).unwrap_or(after_scheme.len());
     let path = &after_scheme[..path_end];
     !path.split('/').any(|seg| seg == "..")
+}
+
+/// Fail-closed authority/host guard for server-pushed resource pack URLs.
+/// Rejects embedded credentials (`@`), malformed ports, loopback hostnames,
+/// non-public IPv4/IPv6 literals (loopback, RFC1918, link-local/metadata,
+/// ULA, CGNAT, unspecified, broadcast, multicast, IPv4-mapped IPv6), and
+/// obfuscated numeric-only hostnames (decimal/octal/hex IPv4 encodings).
+fn resource_pack_authority_allowed(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host_raw = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after_bracket = &rest[end + 1..];
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return false;
+            }
+        }
+        &rest[..end]
+    } else if let Some((host_part, port_str)) = authority.split_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().ok().is_none_or(|p| p == 0) {
+            return false;
+        }
+        host_part
+    } else {
+        authority
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "ip6-localhost"
+        || host == "ip6-loopback"
+        || host == "metadata.google.internal"
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return resource_pack_ip_allowed(ip);
+    }
+    // Reject obfuscated integer/octal/hex IPv4 forms like `2130706433`,
+    // `0x7f000001`, or `0177.0.0.1` where every label is numeric/hex-only.
+    let all_numeric_labels = host.split('.').all(|label| {
+        !label.is_empty()
+            && (label.bytes().all(|b| b.is_ascii_digit())
+                || label
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+    });
+    !all_numeric_labels
+}
+
+/// `true` only for globally routable IPv4/IPv6 addresses.
+fn resource_pack_ip_allowed(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => resource_pack_ipv4_allowed(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return resource_pack_ipv4_allowed(mapped);
+            }
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local)
+        }
+    }
+}
+
+fn resource_pack_ipv4_allowed(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_this_network = octets[0] == 0;
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    !(v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_this_network
+        || is_cgnat)
 }
 
 /// Case-insensitive scheme strip that never splits a UTF-8 boundary.
@@ -10784,6 +10885,24 @@ mod tests {
             "",
             "https://",
             "https:///path-only.zip",
+            "http://127.0.0.1/pack.zip",
+            "http://127.0.0.1:8080/pack.zip",
+            "https://localhost/pack.zip",
+            "https://sub.localhost./pack.zip",
+            "http://[::1]/pack.zip",
+            "http://[::ffff:127.0.0.1]/pack.zip",
+            "http://10.0.0.1/pack.zip",
+            "http://172.16.0.1/pack.zip",
+            "http://192.168.1.1/pack.zip",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[fe80::1]/pack.zip",
+            "http://[fc00::1]/pack.zip",
+            "http://[fd12:3456::1]/pack.zip",
+            "http://0.0.0.0/pack.zip",
+            "http://2130706433/pack.zip",
+            "http://0x7f000001/pack.zip",
+            "https://example.com@127.0.0.1/pack.zip",
         ] {
             assert!(!resource_pack_url_allowed(bad), "accepted {bad:?}");
         }

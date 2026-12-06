@@ -135,7 +135,10 @@ fn rich_audio_2d_ui_bgm_bypass_stays_dry_and_stereo() {
         Box::new(CaptureSink {
             blocks: Arc::clone(&captured),
         }),
-        &AudioMixThreadOptions::default(),
+        &AudioMixThreadOptions {
+            preset: SpatialAudioPreset::Realistic,
+            ..AudioMixThreadOptions::default()
+        },
     ));
     let ring = AudioCmdRing::new(AUDIO_CMD_RING_CAPACITY);
     let telemetry = AudioMixTelemetry::default();
@@ -536,7 +539,10 @@ fn rich_audio_3d_voice_returns_the_reverb_bus_to_zero_cost_idle() {
         Box::new(CaptureSink {
             blocks: Arc::clone(&captured),
         }),
-        &AudioMixThreadOptions::default(),
+        &AudioMixThreadOptions {
+            preset: SpatialAudioPreset::Realistic,
+            ..AudioMixThreadOptions::default()
+        },
     ));
     let ring = AudioCmdRing::new(AUDIO_CMD_RING_CAPACITY);
     let telemetry = AudioMixTelemetry::default();
@@ -570,6 +576,7 @@ fn rich_audio_3d_voice_returns_the_reverb_bus_to_zero_cost_idle() {
         voice_id: 11,
         occlusion_db: 6.0,
         reverb_send: 0.6,
+        rt60_s: [0.2, 0.2, 0.2],
     }));
     core.step_one_block(&ring, &telemetry);
     assert!(
@@ -581,7 +588,7 @@ fn rich_audio_3d_voice_returns_the_reverb_bus_to_zero_cost_idle() {
     // clear so the next idle block is free. The extra blocks cover the longest
     // FDN delay line (90 ms), which still holds real signal after the last
     // send — a tail that short must not be declared silent early.
-    for _ in 0..(FS as usize / AUDIO_MIX_BLOCK_FRAMES) + 64 {
+    for _ in 0..(FS as usize / AUDIO_MIX_BLOCK_FRAMES) + 256 {
         core.step_one_block(&ring, &telemetry);
     }
     assert_eq!(

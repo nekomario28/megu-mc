@@ -490,32 +490,74 @@ pub fn step_player_physics(
         abilities_flying: state.is_creative_flying,
     };
     state.pose = movement_pose_for_state(pose_input, fits);
-    let mut sample_fluids = |bounds| {
-        let mut sample = |kind| {
-            fluid_impulse(
-                bounds,
-                FluidQuery {
-                    kind,
-                    ultra_warm: state.ultra_warm,
-                    pushed_by_fluid: true,
-                    is_player: true,
-                    velocity: state.vel,
-                },
-                &mut fluid_at,
-            )
-        };
-        Ok::<_, Error>((sample(FluidKind::Water)?, sample(FluidKind::Lava)?))
-    };
-    let (mut water, mut lava) = sample_fluids(state.aabb())?;
+    let (mut water, mut lava) = (
+        fluid_impulse(
+            state.aabb(),
+            FluidQuery {
+                kind: FluidKind::Water,
+                ultra_warm: state.ultra_warm,
+                pushed_by_fluid: true,
+                is_player: true,
+                velocity: state.vel,
+            },
+            &mut fluid_at,
+        )?,
+        fluid_impulse(
+            state.aabb(),
+            FluidQuery {
+                kind: FluidKind::Lava,
+                ultra_warm: state.ultra_warm,
+                pushed_by_fluid: true,
+                is_player: true,
+                velocity: state.vel,
+            },
+            &mut fluid_at,
+        )?,
+    );
     state.in_water = water.in_fluid;
     state.in_lava = lava.in_fluid;
+    let pre_eye_height = f64::from(state.pose.dimensions().eye_height);
+    let pre_eye_bounds = Aabb {
+        min: [
+            state.pos[0] - 0.01,
+            state.pos[1] + pre_eye_height - 0.01,
+            state.pos[2] - 0.01,
+        ],
+        max: [
+            state.pos[0] + 0.01,
+            state.pos[1] + pre_eye_height + 0.01,
+            state.pos[2] + 0.01,
+        ],
+    };
+    state.eye_in_water = fluid_impulse(
+        pre_eye_bounds,
+        FluidQuery {
+            kind: FluidKind::Water,
+            ultra_warm: state.ultra_warm,
+            pushed_by_fluid: false,
+            is_player: true,
+            velocity: state.vel,
+        },
+        &mut fluid_at,
+    )?
+    .in_fluid;
     if !state.in_water && !state.in_lava && !state.on_ground && input.start_elytra {
         state.elytra_flying = true;
     }
     if state.on_ground || state.in_water || state.in_lava || state.is_creative_flying {
         state.elytra_flying = false;
     }
-    state.swimming = state.in_water && (input.sprint || state.swimming) && !state.on_ground;
+    // Vanilla 1.21.1 `Player.updateSwimming` / `Entity.updateSwimming`:
+    // flying clears swimming; continuing requires sprinting while in water
+    // (even when grazing the seabed); entering requires sprinting while
+    // submerged (`isUnderWater()` / `eye_in_water`) and in water.
+    state.swimming = if state.is_creative_flying {
+        false
+    } else if was_swimming {
+        input.sprint && state.in_water
+    } else {
+        input.sprint && state.in_water && state.eye_in_water
+    };
 
     if state.swimming != was_swimming || state.elytra_flying != was_flying {
         state.pose = movement_pose_for_state(
@@ -526,9 +568,56 @@ pub fn step_player_physics(
             },
             fits,
         );
-        (water, lava) = sample_fluids(state.aabb())?;
+        let new_bounds = state.aabb();
+        water = fluid_impulse(
+            new_bounds,
+            FluidQuery {
+                kind: FluidKind::Water,
+                ultra_warm: state.ultra_warm,
+                pushed_by_fluid: true,
+                is_player: true,
+                velocity: state.vel,
+            },
+            &mut fluid_at,
+        )?;
+        lava = fluid_impulse(
+            new_bounds,
+            FluidQuery {
+                kind: FluidKind::Lava,
+                ultra_warm: state.ultra_warm,
+                pushed_by_fluid: true,
+                is_player: true,
+                velocity: state.vel,
+            },
+            &mut fluid_at,
+        )?;
         state.in_water = water.in_fluid;
         state.in_lava = lava.in_fluid;
+        let post_eye_height = f64::from(state.pose.dimensions().eye_height);
+        let post_eye_bounds = Aabb {
+            min: [
+                state.pos[0] - 0.01,
+                state.pos[1] + post_eye_height - 0.01,
+                state.pos[2] - 0.01,
+            ],
+            max: [
+                state.pos[0] + 0.01,
+                state.pos[1] + post_eye_height + 0.01,
+                state.pos[2] + 0.01,
+            ],
+        };
+        state.eye_in_water = fluid_impulse(
+            post_eye_bounds,
+            FluidQuery {
+                kind: FluidKind::Water,
+                ultra_warm: state.ultra_warm,
+                pushed_by_fluid: false,
+                is_player: true,
+                velocity: state.vel,
+            },
+            &mut fluid_at,
+        )?
+        .in_fluid;
     }
     let bounds = state.aabb();
     let eye_height = f64::from(state.pose.dimensions().eye_height);
@@ -540,30 +629,6 @@ pub fn step_player_physics(
     } else {
         EYE_HEIGHT_JUMP_THRESHOLD
     };
-    let eye_bounds = Aabb {
-        min: [
-            state.pos[0] - 0.01,
-            state.pos[1] + eye_height - 0.01,
-            state.pos[2] - 0.01,
-        ],
-        max: [
-            state.pos[0] + 0.01,
-            state.pos[1] + eye_height + 0.01,
-            state.pos[2] + 0.01,
-        ],
-    };
-    state.eye_in_water = fluid_impulse(
-        eye_bounds,
-        FluidQuery {
-            kind: FluidKind::Water,
-            ultra_warm: state.ultra_warm,
-            pushed_by_fluid: false,
-            is_player: true,
-            velocity: state.vel,
-        },
-        &mut fluid_at,
-    )?
-    .in_fluid;
     if state.eye_in_water && !state.is_creative_flying {
         state.air_supply = state.air_supply.saturating_sub(1).max(0);
     } else {
@@ -578,7 +643,14 @@ pub fn step_player_physics(
     let was_falling = state.vel[1] <= 0.0;
 
     if input.jump {
-        if state.in_water || state.in_lava {
+        // Vanilla 1.21.1 `LivingEntity.aiStep`: standing on the ground in
+        // shallow fluid (`fluidHeight <= getFluidJumpThreshold()`) performs a
+        // normal ground jump instead of only adding the +0.04 swim impulse.
+        let deep_water =
+            state.in_water && (!state.on_ground || water.max_height > fluid_jump_threshold);
+        let deep_lava =
+            state.in_lava && (!state.on_ground || lava.max_height > fluid_jump_threshold);
+        if deep_water || deep_lava {
             state.vel[1] += 0.04;
         } else if state.on_ground && state.jump_cooldown == 0 && !state.is_creative_flying {
             state.vel[1] = JUMP_VELOCITY * surface.jump_factor();

@@ -812,13 +812,13 @@ CHECKS = [
      "requirements": [
          _call("baked_mesh_fingerprint"),
          {"kind": "result_consumed",
-          "patterns": [r"content_meshes\.get_or_build", r"baked\.push"]},
+          "patterns": [r"content_meshes\.(?:get_or_build|get)\(", r"baked\.push"]},
      ]},
     {"id": "opt-mesh-dedupe-worker-lane",
-     "summary": "off-thread SectionMesh lane dedupes on worker_mesh_fingerprint",
+     "summary": "off-thread SectionMesh lane dedupes on section_mesh_input_fingerprint",
      "file": MESH_POOL_RS,
      "requirements": [
-         _call("worker_mesh_fingerprint"),
+         _call_any("section_mesh_input_fingerprint", "worker_mesh_fingerprint"),
          {"kind": "result_consumed",
           "patterns": [r"dedupe\.get\(fp\)", r"dedupe\.insert"]},
      ]},

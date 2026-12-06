@@ -3475,13 +3475,25 @@ impl ContainerScreenState {
             text.push('|');
         }
         out.text(field.x + 3, field.y + 2, 1, palette::TEXT, text);
+        // Vanilla 1.21.1 `AnvilScreen.renderLabels`: hide footer when `cost <= 0`;
+        // show "Too Expensive!" only when `cost >= 40` outside creative mode.
         let cost = self.property(0);
-        let (footer, color) = if cost > 0 {
-            (format!("Enchantment Cost: {cost}"), palette::ACCENT)
-        } else {
-            (tr(self.ui_language, "Too Expensive!", "高すぎます！").to_owned(), palette::DANGER)
-        };
-        out.text(px + 8, py + 76, 1, color, clip_text(&footer, panel.w as i32 - 20));
+        if cost > 0 {
+            let (footer, color) = if cost >= 40 && !self.has_infinite_materials {
+                (
+                    tr(self.ui_language, "Too Expensive!", "高すぎます！").to_owned(),
+                    palette::DANGER,
+                )
+            } else {
+                let can_afford = self.has_infinite_materials
+                    || self.player_experience_level.is_none_or(|lvl| lvl >= i32::from(cost));
+                (
+                    format!("Enchantment Cost: {cost}"),
+                    if can_afford { palette::ACCENT } else { palette::DANGER },
+                )
+            };
+            out.text(px + 8, py + 76, 1, color, clip_text(&footer, panel.w as i32 - 20));
+        }
     }
 
     /// Whether a beacon picker entry is the current primary/secondary choice.

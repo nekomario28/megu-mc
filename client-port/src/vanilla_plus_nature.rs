@@ -2091,19 +2091,24 @@ fn megu_wind_sway(local_pos: vec3<f32>, block_phase: f32, time_sec: f32,
     let phase = time_sec * 1.4 + block_phase;
     let s0 = sin(phase);
     let s1 = sin(phase * 0.63 + 1.3);
-    var attach = clamp(local_pos.y, 0.0, 1.0);
+    // Anchor sway weight to the per-block fractional Y (`0..1`) rather than
+    // section-local Y (`0..16`), so plant roots stay pinned on all 16 Y-layers.
+    let block_y = fract(local_pos.y);
+    var attach = block_y;
     var amp = strength * 0.12;
     if (kind == 2u) {
         attach = 1.0;
         amp = strength * 0.05;
     } else if (kind == 3u) {
-        attach = clamp(1.0 - local_pos.y, 0.0, 1.0);
+        attach = 1.0 - block_y;
         amp = strength * 0.10;
     }
     if (kind == 2u) {
-        return vec3<f32>(amp * sin(phase * 1.7 + local_pos.x * 3.1),
-                         amp * 0.4 * cos(phase * 1.9 + local_pos.y * 2.3),
-                         amp * sin(phase * 1.6 + local_pos.z * 2.7));
+        // Purely continuous phase-driven rustle so adjacent leaf faces share
+        // identical vertex offsets across block and section boundaries.
+        return vec3<f32>(amp * sin(phase * 1.7),
+                         amp * 0.4 * cos(phase * 1.9 + 0.8),
+                         amp * sin(phase * 1.6 + 1.7));
     }
     return vec3<f32>(amp * attach * s0, 0.0, amp * attach * s1 * 0.6);
 }

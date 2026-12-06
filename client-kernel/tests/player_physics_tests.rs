@@ -868,6 +868,7 @@ fn swim_vertical_control_needs_fluid_above_or_a_jump() {
             },
             PlayerInputState {
                 jump,
+                sprint: true,
                 pitch_deg: -45.0,
                 ..PlayerInputState::default()
             },
@@ -880,15 +881,16 @@ fn swim_vertical_control_needs_fluid_above_or_a_jump() {
     };
     // Only row 0 is wet, so the gate block (floor(0.5 + 0.9) = 1) is air while
     // the feet still sit inside the source block's 8/9 height.
+    // Swimming requires `sprint: true`, which suppresses the `-gravity / 16` sink.
     let gate_closed = swim(&[0], false);
     assert!(
-        (gate_closed.vel[1] + 0.005).abs() < 1e-9,
+        gate_closed.vel[1].abs() < 1e-9,
         "the swim blend must not fire without fluid above, got {}",
         gate_closed.vel[1]
     );
     // Fluid at the gate block lets the same look pull the velocity up.
     let gate_open = swim(&[0, 1], false);
-    let expected = LOOK_45 * 0.06 * 0.8 - 0.005;
+    let expected = LOOK_45 * 0.06 * 0.8;
     assert!(
         (gate_open.vel[1] - expected).abs() < 1e-7,
         "expected {expected}, got {}",
@@ -914,6 +916,7 @@ fn swim_dive_blends_harder_than_the_ascent() {
                 ..PlayerPhysicsState::default()
             },
             PlayerInputState {
+                sprint: true,
                 pitch_deg: pitch,
                 ..PlayerInputState::default()
             },
@@ -925,12 +928,12 @@ fn swim_dive_blends_harder_than_the_ascent() {
         .state
     };
     // Positive pitch looks down, so `look.y` is negative and the dive blend is
-    // 0.085; looking up uses 0.06. Both then take the 0.8 water drag and the
-    // `gravity / 16` sink term.
+    // 0.085; looking up uses 0.06. Both then take the 0.8 water drag (sprinting
+    // suppresses the `-gravity / 16` sink term).
     let dive = step(45.0);
     let rise = step(-45.0);
-    let expected_dive = (-LOOK_45 * 0.085) * 0.8 - 0.005;
-    let expected_rise = (LOOK_45 * 0.06) * 0.8 - 0.005;
+    let expected_dive = (-LOOK_45 * 0.085) * 0.8;
+    let expected_rise = (LOOK_45 * 0.06) * 0.8;
     assert!(
         (dive.vel[1] - expected_dive).abs() < 1e-7,
         "dive {}",

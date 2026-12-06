@@ -181,11 +181,21 @@ fn main() -> ExitCode {
     // ProtocolClient when it connects. `off` leaves the runtime absent;
     // `auto`/`pipewire`/`alsa` fail closed to the null sink when no
     // playback tool exists or the child dies.
+    let resolved_asset_index = cfg
+        .asset_index
+        .clone()
+        .or_else(|| std::env::var("MEGU_ASSET_INDEX").ok())
+        .unwrap_or_else(|| "17".to_string());
+    let resolved_assets_dir = cfg
+        .assets_dir
+        .clone()
+        .or_else(|| std::env::var_os("MEGU_ASSETS_DIR").map(std::path::PathBuf::from))
+        .or_else(|| discover_local_assets_dir(&resolved_asset_index, cfg.game_dir.as_deref()));
     megu_client::audio_out::install_session_audio_config(
         megu_client::audio_out::AudioSessionConfig {
             sink: cfg.audio_sink.clone(),
-            assets_dir: cfg.assets_dir.clone(),
-            asset_index: cfg.asset_index.clone(),
+            assets_dir: resolved_assets_dir,
+            asset_index: Some(resolved_asset_index),
             game_dir: cfg.game_dir.clone(),
             max_volume_cap: cfg.client_settings.qol.max_volume_cap,
             max_concurrent_same_sound: cfg.client_settings.qol.max_concurrent_same_sound,
@@ -218,6 +228,46 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Probe standard local Minecraft asset trees for `indexes/<index_id>.json`
+/// and `objects/` when `--assetsDir` / `MEGU_ASSETS_DIR` was not passed.
+fn discover_local_assets_dir(
+    index_id: &str,
+    game_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if index_id.is_empty()
+        || !index_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = game_dir {
+        candidates.push(dir.join("assets"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let xdg = std::path::PathBuf::from(xdg);
+        candidates.push(xdg.join("minecraft").join("assets"));
+        candidates.push(xdg.join("PrismLauncher").join("assets"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = std::path::PathBuf::from(home);
+        candidates.push(home.join(".minecraft").join("assets"));
+        candidates.push(home.join(".local/share/PrismLauncher/assets"));
+        candidates.push(
+            home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/assets"),
+        );
+        candidates.push(home.join("Library/Application Support/minecraft/assets"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(appdata).join(".minecraft").join("assets"));
+    }
+    let index_file = format!("{index_id}.json");
+    candidates.into_iter().find(|dir| {
+        dir.join("indexes").join(&index_file).is_file() && dir.join("objects").is_dir()
+    })
 }
 
 /// `--ping <host[:port]>`: query the server's status in `cfg.mc_version`'s

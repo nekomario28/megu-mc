@@ -2040,20 +2040,21 @@ fn level_event_sound(event: i32, _data: i32) -> Option<(&'static str, i32, f32, 
         1020 => ("minecraft:entity.zombie.attack_iron_door", 5, 1.0, 1.0),
         1021 => ("minecraft:entity.zombie.break_wooden_door", 5, 1.0, 1.0),
         1022 => ("minecraft:entity.wither.break_block", 5, 1.0, 1.0),
-        1023 => ("minecraft:entity.wither.shoot", 5, 1.0, 1.0),
-        1024 => ("minecraft:entity.bat.takeoff", 6, 1.0, 1.0),
-        1025 => ("minecraft:entity.zombie.infect", 5, 1.0, 1.0),
-        1026 => ("minecraft:entity.zombie_villager.converted", 6, 1.0, 1.0),
-        1027 => ("minecraft:entity.ender_dragon.death", 5, 1.0, 1.0),
-        1028 => ("minecraft:block.anvil.destroy", 4, 1.0, 1.0),
-        1029 => ("minecraft:block.anvil.use", 4, 1.0, 1.0),
-        1030 => ("minecraft:block.anvil.land", 4, 1.0, 1.0),
-        1031 => ("minecraft:block.portal.travel", 7, 1.0, 1.0),
-        1032 => ("minecraft:block.chorus_flower.grow", 4, 1.0, 1.0),
-        1033 => ("minecraft:block.chorus_flower.death", 4, 1.0, 1.0),
-        1034 => ("minecraft:block.brewing_stand.brew", 4, 1.0, 1.0),
-        1035 => ("minecraft:block.iron_trapdoor.open", 4, 1.0, 1.0),
+        1023 => ("minecraft:entity.wither.spawn", 5, 1.0, 1.0),
+        1024 => ("minecraft:entity.wither.shoot", 5, 1.0, 1.0),
+        1025 => ("minecraft:entity.bat.takeoff", 6, 1.0, 1.0),
+        1026 => ("minecraft:entity.zombie.infect", 5, 1.0, 1.0),
+        1027 => ("minecraft:entity.zombie_villager.converted", 6, 1.0, 1.0),
+        1028 => ("minecraft:entity.ender_dragon.death", 5, 1.0, 1.0),
+        1029 => ("minecraft:block.anvil.destroy", 4, 1.0, 1.0),
+        1030 => ("minecraft:block.anvil.use", 4, 1.0, 1.0),
+        1031 => ("minecraft:block.anvil.land", 4, 1.0, 1.0),
+        1032 => ("minecraft:block.portal.travel", 7, 1.0, 1.0),
+        1033 => ("minecraft:block.chorus_flower.grow", 4, 1.0, 1.0),
+        1034 => ("minecraft:block.chorus_flower.death", 4, 1.0, 1.0),
+        1035 => ("minecraft:block.brewing_stand.brew", 4, 1.0, 1.0),
         1036 => ("minecraft:block.iron_trapdoor.close", 4, 1.0, 1.0),
+        1037 => ("minecraft:block.iron_trapdoor.open", 4, 1.0, 1.0),
         1039 => ("minecraft:entity.phantom.bite", 5, 1.0, 1.0),
         1041 => ("minecraft:entity.zombie.converted_to_drowned", 5, 1.0, 1.0),
         1042 => ("minecraft:block.grindstone.use", 4, 1.0, 1.0),
@@ -4830,16 +4831,22 @@ impl LiveSession {
         };
         let world = WorldState::new(DimensionMeta::default(), blocks);
         let acoustic_world = WorldAcousticSnapshot::new(&world);
-        // Launcher `--assetsDir`/`--assetIndex` win over the env fallbacks;
-        // the resolved pair is what `SoundLibrary::load` actually opens.
+        // Launcher `--assetsDir`/`--assetIndex` win over env fallbacks; when
+        // omitted, default to the 1.21.1 asset index ("17") and probe local
+        // Minecraft asset trees so real OGG sounds load automatically.
+        let resolved_index_id = paths
+            .asset_index
+            .clone()
+            .or_else(|| std::env::var("MEGU_ASSET_INDEX").ok())
+            .unwrap_or_else(|| "17".to_string());
         let resolved_assets_dir = paths
             .assets_dir
             .clone()
-            .or_else(|| std::env::var_os("MEGU_ASSETS_DIR").map(Into::into));
-        let resolved_asset_index = paths
-            .asset_index
-            .clone()
-            .or_else(|| std::env::var("MEGU_ASSET_INDEX").ok());
+            .or_else(|| std::env::var_os("MEGU_ASSETS_DIR").map(Into::into))
+            .or_else(|| {
+                crate::vanilla_bootstrap::discover_local_assets_dir(&resolved_index_id, &paths)
+            });
+        let resolved_asset_index = Some(resolved_index_id);
         let mut audio = AudioRuntime::new(&AudioSessionConfig {
             sink,
             assets_dir: resolved_assets_dir.clone(),
@@ -6612,10 +6619,10 @@ impl LiveSession {
             megu_client::session::SoundMixer::new(self.audio.mixer.sample_rate(), preset);
         mixer.set_world(Box::new(self.acoustic_world.clone()));
         self.audio.mixer = mixer;
-        // Mirror the retune onto the dedicated mix thread — its DSP keeps
-        // the spawn preset otherwise (`AudioCmd::SetPreset` applies to
-        // voices admitted after the command drains).
-        self.submit_audio_cmd_nonblocking(AudioCmd::SetPreset { preset });
+        // Mirror the retune onto `AudioRuntime` and the dedicated mix thread —
+        // its DSP keeps the spawn preset otherwise (`AudioCmd::SetPreset`
+        // applies to voices admitted after the command drains).
+        self.audio.set_spatial_preset(preset);
     }
 
     /// `ClientLevelData.is_flat` from the latest login/respawn spawn
@@ -7955,7 +7962,7 @@ impl LiveSession {
                     }
                 }
                 self.was_on_ground = self.physics_state.on_ground;
-                self.eye_height = if creative_flying {
+                let target_eye_height = if creative_flying {
                     // `Player.updatePlayerPose` skips CROUCHING while
                     // `abilities.flying`, so shift is a pure descent input and
                     // the eye keeps the standing height.
@@ -7967,6 +7974,8 @@ impl LiveSession {
                 } else {
                     1.62
                 };
+                // Vanilla `Camera.tick()`: `eyeHeight += (target - eyeHeight) * 0.5F`.
+                self.eye_height += (target_eye_height - self.eye_height) * 0.5;
                 let movement = PlayerMovement {
                     pose,
                     strafe,
@@ -8524,12 +8533,12 @@ impl LiveSession {
             let state = self
                 .world
                 .get_block_state(target.0[0], target.0[1], target.0[2]);
-            if state != self.mining.state_id || state.is_none() {
-                self.mining = MiningState::default();
-                return false;
-            }
-            if state == Some(0) {
-                self.mining = MiningState::default();
+            if state != self.mining.state_id || state.is_none() || state == Some(0) {
+                let cooldown = self.mining.cooldown;
+                self.mining = MiningState {
+                    cooldown,
+                    ..MiningState::default()
+                };
                 return false;
             }
         } else if let Some((pos, face)) = current_target {
@@ -8553,6 +8562,9 @@ impl LiveSession {
             self.dig_finish(pos, face);
             self.mining.progress = 1.0;
             self.mining.complete = true;
+            // Vanilla `MultiPlayerGameMode.continueDestroyBlock`: 5-tick
+            // `destroyDelay` (0.25 s at 20 Hz) before starting the next block.
+            self.mining.cooldown = 0.25;
             return true;
         }
         false
@@ -10684,8 +10696,9 @@ impl LiveSession {
         })
     }
 
-    /// Entity under the crosshair ray (vanilla 4.5-block attack reach,
-    /// matching `GameRenderer.pick` entity hit testing).
+    /// Entity under the crosshair ray (vanilla 3.0-block survival / 5.0-block
+    /// creative attack reach, matching `Player.entityInteractionRange` /
+    /// `GameRenderer.pick`).
     pub fn crosshair_entity(&self) -> Option<(i32, f64)> {
         self.crosshair_entity_hit()
             .map(|hit| (hit.entity_id, hit.distance))
@@ -10724,7 +10737,8 @@ impl LiveSession {
                 },
             ));
         }
-        raycast_entities(eye, direction, 4.5, &targets)
+        let reach = if self.hud.game_mode == 1 { 5.0 } else { 3.0 };
+        raycast_entities(eye, direction, reach, &targets)
     }
 
     /// Block under the crosshair ray (`raycast_blocks`) using the live pose's
@@ -11223,6 +11237,23 @@ impl LiveSession {
     /// every layer and newly discovered textures upload seamlessly.
     pub fn refresh_asset_layers(&mut self) {
         self.asset_bundle_tried = false;
+        let index_id = self
+            .session_paths
+            .asset_index
+            .clone()
+            .or_else(|| std::env::var("MEGU_ASSET_INDEX").ok())
+            .unwrap_or_else(|| "17".to_string());
+        let assets_dir = self
+            .session_paths
+            .assets_dir
+            .clone()
+            .or_else(|| std::env::var_os("MEGU_ASSETS_DIR").map(Into::into))
+            .or_else(|| {
+                crate::vanilla_bootstrap::discover_local_assets_dir(&index_id, &self.session_paths)
+            });
+        self.resolved_assets_dir = assets_dir.clone();
+        self.resolved_asset_index = Some(index_id.clone());
+        self.audio.reload_sound_library(assets_dir, Some(index_id));
     }
 
     /// Scan `assets/*/optifine/cem/*.jem|*.jpm` in the loaded pack and register
@@ -15236,7 +15267,7 @@ impl LiveSession {
         // The local player's render mirror decays hurt/swing state the
         // packet path never delivers — refresh it on the frame clock.
         self.sync_local_player_render();
-        self.attack_cooldown = (self.attack_cooldown + dt * self.attack_speed / 0.9).min(1.0);
+        self.attack_cooldown = (self.attack_cooldown + dt * self.attack_speed).min(1.0);
         self.hud.attack_cooldown = self.attack_cooldown;
         self.hurt_flash_alpha = (self.hurt_flash_alpha - dt * 1.8).max(0.0);
         if let Some(hurt) = &mut self.local_hurt {

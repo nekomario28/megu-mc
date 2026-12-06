@@ -4,7 +4,20 @@
 use megu_client::protocol::{
     decode_chunk_packet, ClientPlayEvent, PlayEvent, TeleportSync, WireSoundEvent,
 };
+use megu_client::spatial_audio::{SpatialAudioPreset, SpatialSubtitleCue};
 use megu_client_gpu::live_session::LiveSession;
+
+fn pump_until_subtitles(session: &mut LiveSession) -> Vec<SpatialSubtitleCue> {
+    for _ in 0..200 {
+        session.pump_audio_frames(480);
+        let cues = session.drain_subtitle_cues();
+        if !cues.is_empty() {
+            return cues;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Vec::new()
+}
 
 fn varint(bytes: &mut Vec<u8>, mut value: u32) {
     loop {
@@ -65,6 +78,7 @@ fn sound_event() -> WireSoundEvent {
 fn sound_loudness_through_chunk(state: u32) -> f32 {
     let mut session = LiveSession::offline_with_null_audio();
     assert_eq!(session.audio_sink_label(), "null");
+    session.set_spatial_audio_preset(SpatialAudioPreset::Realistic);
     session
         .apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
             x: -2.0,
@@ -84,8 +98,7 @@ fn sound_loudness_through_chunk(state: u32) -> f32 {
     assert_eq!(session.world.loaded_chunks(), 1);
 
     session.ingest_sound_event(sound_event());
-    session.pump_audio_frames(480);
-    let cues = session.drain_subtitle_cues();
+    let cues = pump_until_subtitles(&mut session);
     assert_eq!(cues.len(), 1, "live sound must feed the subtitle UI");
     assert!(cues[0].loudness.is_finite());
     assert!(cues[0].distance_m > 19.0);
@@ -127,13 +140,13 @@ fn tactile_environment_hint_reaches_live_audio_mix() {
 #[test]
 fn entity_sound_uses_tracked_position() {
     let mut session = LiveSession::offline_with_null_audio();
+    session.set_spatial_audio_preset(SpatialAudioPreset::Realistic);
     session.set_entity_position(67, [12.0, 4.0, 8.0]);
     let mut event = sound_event();
     event.position = None;
     event.entity_id = Some(67);
     session.ingest_sound_event(event);
-    session.pump_audio_frames(480);
-    let cues = session.drain_subtitle_cues();
+    let cues = pump_until_subtitles(&mut session);
     assert_eq!(cues.len(), 1);
     assert!(cues[0].distance_m > 10.0);
     assert_eq!(session.audio_stats().entity_pos_unresolved, 0);

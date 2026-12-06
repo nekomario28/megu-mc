@@ -2467,7 +2467,8 @@ impl VolumetricFrame {
 /// absorption. Writes `rgba16float` scattering radiance.
 ///
 /// Bindings: `0` uniforms, `1` `texture_depth_2d_array` CSM, `2`
-/// `sampler_comparison`, `3` `rgba16float` storage output.
+/// `sampler_comparison`, `3` `rgba16float` storage output, `4` full-res
+/// `texture_depth_2d` scene depth for terrain/wall occlusion.
 pub const VOLUMETRIC_RAYMARCH_WGSL: &str = r#"
 struct VolumetricUniforms {
     light_view_proj: array<mat4x4<f32>, 3>,
@@ -2491,6 +2492,7 @@ struct VolumetricUniforms {
 @group(0) @binding(1) var shadow_depth: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_compare: sampler_comparison;
 @group(0) @binding(3) var out_scatter: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var depth_tex: texture_depth_2d;
 
 // Interleaved-gradient noise: the cheap blue-noise-class dither that
 // decorrelates both the per-pixel sub-texel offset and the per-step
@@ -2638,7 +2640,29 @@ fn cs_volumetric(@builtin(global_invocation_id) id: vec3<u32>) {
     let ro = u.camera_pos.xyz;
     let g = clamp(u.march_params.z, -0.95, 0.95);
     let near = max(u.march_params.w, 0.0);
-    let far = max(u.march_params.y, near + 0.25);
+    var far = max(u.march_params.y, near + 0.25);
+    // Occlude volumetric godrays against the scene depth buffer so shafts
+    // never bleed through solid terrain or walls.
+    let depth_dims = vec2<i32>(textureDimensions(depth_tex));
+    let depth_px = clamp(
+        vec2<i32>(((px + vec2<f32>(0.5)) / vec2<f32>(dims)) * vec2<f32>(depth_dims)),
+        vec2<i32>(0),
+        depth_dims - vec2<i32>(1),
+    );
+    let raw_depth = textureLoad(depth_tex, depth_px, 0);
+    if (u.camera_params.z > 0.0 && u.camera_params.w > u.camera_params.z && raw_depth < 0.99999) {
+        let cam_near = u.camera_params.z;
+        let cam_far = u.camera_params.w;
+        let view_z = (cam_near * cam_far)
+            / max(cam_far - raw_depth * (cam_far - cam_near), 1.0e-4);
+        let max_t = view_z / max(dot(rd, u.forward.xyz), 1.0e-4);
+        far = min(far, max_t);
+        if (far <= near) {
+            textureStore(out_scatter, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+    let camera_underwater = u.camera_pos.y < u.medium_params.x + 0.35;
     let step_count = u32(clamp(u.march_params.x, 1.0, 16.0));
     let step_len = (far - near) / f32(step_count);
     var transmittance = vec3<f32>(1.0);
@@ -2668,11 +2692,14 @@ fn cs_volumetric(@builtin(global_invocation_id) id: vec3<u32>) {
                         exp(-u.absorption.rgb * depth_below), uw);
                 inscatter += transmittance * beam_rgb
                     * (vis * phase * d * step_len * fade);
-                // Sun-focused caustic web, only where the column is wet.
-                let caus = caustics_2layer(p, u.camera_pos.w)
-                    * u.caustic_params.x * uw;
-                inscatter += transmittance * u.sun_color.rgb * u.sun_dir.w
-                    * (vis * caus * d * step_len * fade * 6.0);
+                // Sun-focused caustic web: guarded behind camera-submerged
+                // and sample-underwater checks so dry land pays zero cost.
+                if (camera_underwater && uw > 0.001 && u.caustic_params.x > 0.001) {
+                    let caus = caustics_2layer(p, u.camera_pos.w)
+                        * u.caustic_params.x * uw;
+                    inscatter += transmittance * u.sun_color.rgb * u.sun_dir.w
+                        * (vis * caus * d * step_len * fade * 6.0);
+                }
             }
         }
         // Extinction: faint grey air haze, strong channel-split water
@@ -2852,6 +2879,16 @@ impl VolumetricLightPass {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: wgpu::TextureFormat::Rgba16Float,
                             view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
@@ -3054,10 +3091,51 @@ impl VolumetricLightPass {
         target: &wgpu::TextureView,
         target_load: wgpu::LoadOp<wgpu::Color>,
     ) {
+        self.encode_with_clip_planes(
+            device,
+            encoder,
+            queue,
+            frame,
+            shadow_depth,
+            shadow_compare,
+            scene_depth,
+            target,
+            target_load,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// Like [`Self::encode`], also forwarding the camera perspective clip
+    /// planes `(camera_near, camera_far)` so `cs_volumetric` linearizes
+    /// `scene_depth` and clamps the raymarch distance against solid walls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_clip_planes(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        frame: &VolumetricFrame,
+        shadow_depth: &wgpu::TextureView,
+        shadow_compare: &wgpu::Sampler,
+        scene_depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        target_load: wgpu::LoadOp<wgpu::Color>,
+        camera_near: f32,
+        camera_far: f32,
+    ) {
         if frame.config.resolve().is_inert() {
             return;
         }
-        let uniforms = frame.to_uniforms();
+        let mut uniforms = frame.to_uniforms();
+        if camera_near.is_finite()
+            && camera_far.is_finite()
+            && camera_near > 0.0
+            && camera_far > camera_near
+        {
+            uniforms.camera_params[2] = camera_near;
+            uniforms.camera_params[3] = camera_far;
+        }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
 
         let ray_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3079,6 +3157,10 @@ impl VolumetricLightPass {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&self.scatter_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(scene_depth),
                 },
             ],
         });

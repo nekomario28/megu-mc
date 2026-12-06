@@ -2087,9 +2087,11 @@ fn shadow_visibility_open(world: vec3<f32>, n: vec3<f32>, sky_open: f32) -> f32 
     if (dot(n, shadow_caster_direction()) <= 0.0) { return 0.0; }
     // Interleaved-gradient hash chooses a fixed 45-degree rotation once
     // per fragment, even when a cascade blend needs two PCF evaluations.
-    let hash = fract(52.9829189 * fract(dot(world.xz,
-                                          vec2<f32>(0.06711056, 0.00583715))));
-    let axis = SHADOW_ROTATIONS[u32(hash * 8.0)];
+    // Include world.y so vertical walls vary across height, and mask with
+    // `& 7u` so floating-point rounding near 1.0 can never index OOB `8u`.
+    let hash = fract(52.9829189 * fract(dot(world,
+                                          vec3<f32>(0.06711056, 0.04393123, 0.00583715))));
+    let axis = SHADOW_ROTATIONS[u32(hash * 8.0) & 7u];
     let disk_rot = mat2x2<f32>(axis, vec2<f32>(-axis.y, axis.x));
     let distance_along_view = dot(world - shadow.camera_position.xyz,
                                     shadow.camera_forward.xyz);
@@ -3424,27 +3426,31 @@ fn megu_wind_sway(local_pos: vec3<f32>, block_phase: f32, time_sec: f32,
     let phase = time_sec * 1.4 + block_phase;
     let s0 = sin(phase);
     let s1 = sin(phase * 0.63 + 1.3);
-    var attach = clamp(local_pos.y, 0.0, 1.0);
+    // Anchor sway weight to the per-block fractional Y (`0..1`) rather than
+    // section-local Y (`0..16`), so plant roots stay pinned on all 16 Y-layers.
+    let block_y = fract(local_pos.y);
+    var attach = block_y;
     var amp = strength * 0.12;
     if (kind == 2u) {
         attach = 1.0;
         amp = strength * 0.05;
     } else if (kind == 3u) {
-        attach = clamp(1.0 - local_pos.y, 0.0, 1.0);
+        attach = 1.0 - block_y;
         amp = strength * 0.10;
     }
     if (kind == 2u) {
-        return vec3<f32>(amp * sin(phase * 1.7 + local_pos.x * 3.1),
-                         amp * 0.4 * cos(phase * 1.9 + local_pos.y * 2.3),
-                         amp * sin(phase * 1.6 + local_pos.z * 2.7));
+        // Purely continuous phase-driven rustle so adjacent leaf faces share
+        // identical vertex offsets across block and section boundaries.
+        return vec3<f32>(amp * sin(phase * 1.7),
+                         amp * 0.4 * cos(phase * 1.9 + 0.8),
+                         amp * sin(phase * 1.6 + 1.7));
     }
     return vec3<f32>(amp * attach * s0, 0.0, amp * attach * s1 * 0.6);
 }
 
-// Per-block sway phase so neighbouring leaves never move in lockstep.
+// Continuous world-position sway phase so neighbouring faces never crack.
 fn cutout_block_phase(block: vec3<f32>) -> f32 {
-    return fract(sin(dot(floor(block), vec3<f32>(31.0, 17.0, 13.0)))
-                 * 43758.55) * 6.2831853;
+    return dot(block, vec3<f32>(0.73, 0.41, 0.59));
 }
 
 fn cutout_tiled_uv(p: vec3<f32>, direction: u32) -> vec2<f32> {

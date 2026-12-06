@@ -4523,6 +4523,7 @@ struct UiBundleKey {
     index_count: u32,
     vertex_capacity: u64,
     index_capacity: u64,
+    crosshair_index_range: Option<(u32, u32)>,
 }
 
 /// Unique emitted-section count over one region's bucket records using
@@ -4664,6 +4665,9 @@ fn ui_quad_wgsl(target_format: wgpu::TextureFormat) -> String {
 /// vertex/index buffers carrying `tessellate_draw_list` output.
 struct UiQuadGpu {
     pipeline: wgpu::RenderPipeline,
+    /// Vanilla crosshair invert-blend pipeline (`ONE_MINUS_DST_COLOR` /
+    /// `ONE_MINUS_SRC_COLOR`) matching `Gui.renderCrosshair`.
+    invert_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     _font_texture: wgpu::Texture,
@@ -4709,6 +4713,12 @@ struct UiQuadGpu {
     icon_quads: u32,
     /// Font-sheet/white-tile quads in the uploaded mesh (text, fills, borders).
     solid_quads: u32,
+    /// Biased sprite-atlas UV rect `[u_min - 4, v_min, u_max - 4, v_max]` for
+    /// `hud/crosshair` populated when the GUI sprite atlas uploads.
+    crosshair_uv: Option<[f32; 4]>,
+    /// Index slice `(start, end)` of the crosshair quad in the current UI mesh,
+    /// drawn with `invert_pipeline` to match vanilla's inverted crosshair blend.
+    crosshair_index_range: Option<(u32, u32)>,
 }
 
 /// One uploaded title-branding texture (wordmark or patched
@@ -8939,19 +8949,6 @@ fn stage_particle_instances(
     }
 }
 
-/// Digest of the staged billboard instance ring — the instanced twin of
-/// [`dynamic_geometry_digest`] for the per-cascade shadow bundle key.
-fn particle_instance_digest(ring: &Option<ParticleInstanceRing>) -> u64 {
-    let mut hash = 0u64;
-    if let Some(r) = ring {
-        hash ^= u64::from(r.count) << 1;
-        hash = hash
-            .wrapping_mul(0x100_0000_01b3)
-            .wrapping_add(r.capacity as u64);
-    }
-    hash
-}
-
 fn append_dynamic_quad(
     vertices: &mut Vec<TerrainVertex>,
     indices: &mut Vec<u32>,
@@ -12246,6 +12243,8 @@ fn record_shadow_cascade<'a>(
     if !cutout_sections.is_empty() {
         let cutout = shadow.cutout.as_ref().expect("cutout ensured");
         pass.set_pipeline(&cutout.pipeline);
+        pass.set_bind_group(0, Some(&shadow.caster_bgs[layer as usize]), &[]);
+        pass.set_bind_group(2, Some(&shadow.draw_bg), &[0]);
         pass.set_bind_group(3, Some(&cutout.bind_group), &[]);
         for coord in cutout_sections {
             let min = [
@@ -12263,9 +12262,7 @@ fn record_shadow_cascade<'a>(
                 continue;
             }
             let section = &live_sections[coord];
-            pass.set_bind_group(0, Some(&shadow.caster_bgs[layer as usize]), &[]);
             pass.set_bind_group(1, Some(&section.bind_group), &[]);
-            pass.set_bind_group(2, Some(&shadow.draw_bg), &[0]);
             pass.set_vertex_buffer(0, Some(section.terrain.opaque_vertices.slice(..)));
             pass.set_index_buffer(
                 section.terrain.cutout_indices.slice(..),
@@ -14467,6 +14464,51 @@ impl GpuRenderer {
                 multiview_mask: None,
                 cache: pipeline_cache.as_ref(),
             });
+        // Vanilla `Gui.renderCrosshair` uses invert blending
+        // (`ONE_MINUS_DST_COLOR` / `ONE_MINUS_SRC_COLOR`, alpha `ONE` / `ZERO`)
+        // so the crosshair stays readable over both dark and bright scenes.
+        let ui_quad_invert_pipeline =
+            ctx.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("ui-quad-invert-pipeline"),
+                    layout: Some(&ui_quad_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &ui_quad_module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(UI_QUAD_VERTEX_LAYOUT)],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..wgpu::PrimitiveState::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &ui_quad_module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target_format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::OneMinusDst,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::Zero,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
+                });
         let ui_quad_uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui-quad-uniform"),
             size: 16,
@@ -14569,6 +14611,7 @@ impl GpuRenderer {
         });
         let ui_quad = UiQuadGpu {
             pipeline: ui_quad_pipeline,
+            invert_pipeline: ui_quad_invert_pipeline,
             bind_group: ui_quad_bind_group,
             uniform: ui_quad_uniform,
             _font_texture: ui_font_texture,
@@ -14588,6 +14631,8 @@ impl GpuRenderer {
             sprite_quads: 0,
             icon_quads: 0,
             solid_quads: 0,
+            crosshair_uv: None,
+            crosshair_index_range: None,
         };
         // Runtime `MEGU EDITION` title branding: two quads (wordmark +
         // edition strip) reusing the `ui_quad` pipeline with their own
@@ -21242,6 +21287,11 @@ impl GpuRenderer {
                 .max(self.world_env_cave_amount)
                 .clamp(0.0, 1.0);
         }
+        // Zero-cost dry-land guard: disable underwater caustics unless the
+        // camera is actually submerged in water.
+        if self.world_env_camera_fluid != crate::atmosphere::CameraFluid::Water {
+            frame.caustics.strength = 0.0;
+        }
         frame
     }
 
@@ -21438,7 +21488,7 @@ impl GpuRenderer {
                     let camera = self.window_camera.get().expect("window camera set");
                     let aspect = width as f32 / height as f32;
                     let frame = self.volumetric_frame(&camera, world_time_ticks, aspect);
-                    volumetric.encode(
+                    volumetric.encode_with_clip_planes(
                         &self.ctx.device,
                         &mut encoder,
                         &self.ctx.queue,
@@ -21448,6 +21498,8 @@ impl GpuRenderer {
                         depth_view,
                         &hdr_view,
                         wgpu::LoadOp::Load,
+                        camera.near,
+                        camera.far,
                     );
                 }
             } else {
@@ -21815,6 +21867,9 @@ impl GpuRenderer {
         self.ui_quad.sprite_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ui_quad._sprite_texture = texture;
         self.ui_quad.sprite_atlas_bound = true;
+        self.ui_quad.crosshair_uv = atlas
+            .named_sprite(megu_ui::draw::hud_sprite_ids::CROSSHAIR)
+            .map(|e| [e.uv_min[0] - 4.0, e.uv_min[1], e.uv_max[0] - 4.0, e.uv_max[1]]);
         self.rebuild_ui_quad_bind_group();
     }
 
@@ -21893,10 +21948,27 @@ impl GpuRenderer {
         let mut sprite_quads = 0u32;
         let mut icon_quads = 0u32;
         let mut solid_quads = 0u32;
-        for quad in vertices.as_chunks::<4>().0 {
+        let mut crosshair_index_range = None;
+        let crosshair_uv = self.ui_quad.crosshair_uv;
+        for (quad_idx, quad) in vertices.as_chunks::<4>().0.iter().enumerate() {
             let u = quad[0].uv[0];
             if u < -3.0 {
                 sprite_quads += 1;
+                if crosshair_index_range.is_none() {
+                    if let Some(ch) = crosshair_uv {
+                        if (quad[0].uv[0] - ch[0]).abs() < 1e-5
+                            && (quad[0].uv[1] - ch[1]).abs() < 1e-5
+                            && (quad[2].uv[0] - ch[2]).abs() < 1e-5
+                            && (quad[2].uv[1] - ch[3]).abs() < 1e-5
+                        {
+                            let start = (quad_idx * 6) as u32;
+                            let end = start + 6;
+                            if end <= self.ui_quad.index_count {
+                                crosshair_index_range = Some((start, end));
+                            }
+                        }
+                    }
+                }
             } else if u < -1.0 {
                 icon_quads += 1;
             } else {
@@ -21906,6 +21978,7 @@ impl GpuRenderer {
         self.ui_quad.sprite_quads = sprite_quads;
         self.ui_quad.icon_quads = icon_quads;
         self.ui_quad.solid_quads = solid_quads;
+        self.ui_quad.crosshair_index_range = crosshair_index_range;
         if self.ui_quad.index_count == 0 {
             return;
         }
@@ -21957,6 +22030,7 @@ impl GpuRenderer {
             index_count: self.ui_quad.index_count,
             vertex_capacity: self.ui_quad.vertex_capacity,
             index_capacity: self.ui_quad.index_capacity,
+            crosshair_index_range: self.ui_quad.crosshair_index_range,
         };
         if self.ui_bundle_key == Some(key) {
             if let Some(bundle) = &self.ui_bundle {
@@ -21975,11 +22049,24 @@ impl GpuRenderer {
                     sample_count: 1,
                     multiview: None,
                 });
-        bundle_encoder.set_pipeline(&self.ui_quad.pipeline);
         bundle_encoder.set_bind_group(0, Some(&self.ui_quad.bind_group), &[]);
         bundle_encoder.set_vertex_buffer(0, Some(self.ui_quad.vertices.slice(..)));
         bundle_encoder.set_index_buffer(self.ui_quad.indices.slice(..), wgpu::IndexFormat::Uint32);
-        bundle_encoder.draw_indexed(0..self.ui_quad.index_count, 0, 0..1);
+        if let Some((start, end)) = self.ui_quad.crosshair_index_range {
+            if start > 0 {
+                bundle_encoder.set_pipeline(&self.ui_quad.pipeline);
+                bundle_encoder.draw_indexed(0..start, 0, 0..1);
+            }
+            bundle_encoder.set_pipeline(&self.ui_quad.invert_pipeline);
+            bundle_encoder.draw_indexed(start..end, 0, 0..1);
+            if end < self.ui_quad.index_count {
+                bundle_encoder.set_pipeline(&self.ui_quad.pipeline);
+                bundle_encoder.draw_indexed(end..self.ui_quad.index_count, 0, 0..1);
+            }
+        } else {
+            bundle_encoder.set_pipeline(&self.ui_quad.pipeline);
+            bundle_encoder.draw_indexed(0..self.ui_quad.index_count, 0, 0..1);
+        }
         let bundle = bundle_encoder.finish(&wgpu::RenderBundleDescriptor {
             label: Some("ui-quad-bundle"),
         });
@@ -23529,11 +23616,6 @@ impl GpuRenderer {
             }
         }
         fnv1a_u64(&mut casters, dynamic_geometry_digest(&self.entity_ber));
-        fnv1a_u64(&mut casters, dynamic_geometry_digest(&self.particles));
-        fnv1a_u64(
-            &mut casters,
-            particle_instance_digest(&self.particle_instances),
-        );
         // Buffer replacement under identical content — the epoch covers
         // every sync that touched real GPU objects.
         fnv1a_u64(&mut casters, self.subworld_gpu_epoch);
@@ -23661,7 +23743,7 @@ impl GpuRenderer {
                         view: depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Discard,
+                            store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
                     }),
