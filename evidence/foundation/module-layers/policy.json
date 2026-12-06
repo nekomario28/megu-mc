@@ -73,6 +73,7 @@
       "trace_env",
       "chunkprof",
       "lockprof",
+      "log_filter",
       "loopprof",
       "net_reactor",
       "registry_cell",
@@ -359,6 +360,10 @@
     ],
     [
       "main",
+      "log_filter"
+    ],
+    [
+      "main",
       "loopprof"
     ],
     [
@@ -628,6 +633,10 @@
     [
       "worldgen",
       "block_registry"
+    ],
+    [
+      "worldgen",
+      "connection_limits"
     ],
     [
       "worldgen",

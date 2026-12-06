@@ -8732,7 +8732,11 @@ fn ender_chest_named(st: u32) -> bool {
 // `BuiltInRegistries.MENU`). `src/` does not link `megu-proto`, so the five ids
 // this file needs live here once; `menu_type_ids_match_the_protocol_registry`
 // re-derives them from that table so the literals cannot drift.
+const MENU_TYPE_GENERIC_9X1: i64 = 0;
+const MENU_TYPE_GENERIC_9X2: i64 = 1;
 const MENU_TYPE_GENERIC_9X3: i64 = 2;
+const MENU_TYPE_GENERIC_9X4: i64 = 3;
+const MENU_TYPE_GENERIC_9X5: i64 = 4;
 const MENU_TYPE_GENERIC_9X6: i64 = 5;
 const MENU_TYPE_GENERIC_3X3: i64 = 6;
 const MENU_TYPE_HOPPER: i64 = 16;
@@ -8743,6 +8747,8 @@ const MENU_TYPE_SHULKER_BOX: i64 = 20;
 enum BlockMenu {
     /// `ChestMenu`: `generic_9x3` (27) or `generic_9x6` for a double chest (54).
     Chest { wide: bool },
+    /// Variable-row generic container (`generic_9x1` .. `generic_9x6`, 9..=54 slots).
+    GenericRows { rows: u8 },
     /// `ShulkerBoxMenu`: `shulker_box`, 27 slots at the shulker origin.
     ShulkerBox,
     /// `HopperMenu`: `hopper`, 5 slots.
@@ -8751,12 +8757,25 @@ enum BlockMenu {
     Dispenser,
 }
 
+fn generic_rows_block_menu(rows: u8) -> BlockMenu {
+    BlockMenu::GenericRows {
+        rows: rows.clamp(1, 6),
+    }
+}
+const _: fn(u8) -> BlockMenu = generic_rows_block_menu;
+
 impl BlockMenu {
     /// The protocol `MenuType` id the open-window packet carries.
     fn menu_type(self) -> i64 {
         match self {
             Self::Chest { wide: true } => MENU_TYPE_GENERIC_9X6,
             Self::Chest { wide: false } => MENU_TYPE_GENERIC_9X3,
+            Self::GenericRows { rows: 1 } => MENU_TYPE_GENERIC_9X1,
+            Self::GenericRows { rows: 2 } => MENU_TYPE_GENERIC_9X2,
+            Self::GenericRows { rows: 3 } => MENU_TYPE_GENERIC_9X3,
+            Self::GenericRows { rows: 4 } => MENU_TYPE_GENERIC_9X4,
+            Self::GenericRows { rows: 5 } => MENU_TYPE_GENERIC_9X5,
+            Self::GenericRows { .. } => MENU_TYPE_GENERIC_9X6,
             Self::ShulkerBox => MENU_TYPE_SHULKER_BOX,
             Self::Hopper => MENU_TYPE_HOPPER,
             Self::Dispenser => MENU_TYPE_GENERIC_3X3,
@@ -8766,7 +8785,7 @@ impl BlockMenu {
     /// The block name whose `Container.getContainerSize()` is the container half.
     fn block_name(self) -> &'static str {
         match self {
-            Self::Chest { .. } => "minecraft:chest",
+            Self::Chest { .. } | Self::GenericRows { .. } => "minecraft:chest",
             Self::ShulkerBox => "minecraft:shulker_box",
             Self::Hopper => "minecraft:hopper",
             Self::Dispenser => "minecraft:dispenser",
@@ -8777,6 +8796,9 @@ impl BlockMenu {
     /// chest's `CompoundContainer`. `None` when the behaviour facts are absent,
     /// which the loader has already reported.
     fn container_slots(self) -> Option<i16> {
+        if let Self::GenericRows { rows } = self {
+            return Some(i16::from(rows.clamp(1, 6)) * 9);
+        }
         let slots = i16::try_from(block_behaviour_facts()?.block(self.block_name())?.container_slots)
             .ok()?;
         if slots == 0 {
@@ -8795,6 +8817,7 @@ impl BlockMenu {
         match self {
             Self::Chest { wide: true } => "Large Chest",
             Self::Chest { wide: false } => "Chest",
+            Self::GenericRows { .. } => "Container",
             Self::ShulkerBox => "Shulker Box",
             Self::Hopper => "Hopper",
             Self::Dispenser => "Dispenser",
@@ -32896,11 +32919,27 @@ mod container_window_tests {
                 .position(|candidate| *candidate == name)
                 .map(|index| index as i64)
         };
+        assert_eq!(id("minecraft:generic_9x1"), Some(MENU_TYPE_GENERIC_9X1));
+        assert_eq!(id("minecraft:generic_9x2"), Some(MENU_TYPE_GENERIC_9X2));
         assert_eq!(id("minecraft:generic_9x3"), Some(MENU_TYPE_GENERIC_9X3));
+        assert_eq!(id("minecraft:generic_9x4"), Some(MENU_TYPE_GENERIC_9X4));
+        assert_eq!(id("minecraft:generic_9x5"), Some(MENU_TYPE_GENERIC_9X5));
         assert_eq!(id("minecraft:generic_9x6"), Some(MENU_TYPE_GENERIC_9X6));
         assert_eq!(id("minecraft:generic_3x3"), Some(MENU_TYPE_GENERIC_3X3));
         assert_eq!(id("minecraft:hopper"), Some(MENU_TYPE_HOPPER));
         assert_eq!(id("minecraft:shulker_box"), Some(MENU_TYPE_SHULKER_BOX));
+        for (rows, expected_id, expected_slots) in [
+            (1u8, MENU_TYPE_GENERIC_9X1, 9i16),
+            (2, MENU_TYPE_GENERIC_9X2, 18),
+            (3, MENU_TYPE_GENERIC_9X3, 27),
+            (4, MENU_TYPE_GENERIC_9X4, 36),
+            (5, MENU_TYPE_GENERIC_9X5, 45),
+            (6, MENU_TYPE_GENERIC_9X6, 54),
+        ] {
+            let menu = generic_rows_block_menu(rows);
+            assert_eq!(menu.menu_type(), expected_id);
+            assert_eq!(menu.container_slots(), Some(expected_slots));
+        }
     }
 
     /// The slot counts are `Container.getContainerSize()` from the behaviour

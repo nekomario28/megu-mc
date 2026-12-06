@@ -1611,6 +1611,16 @@ fn read_login_frame_cap(
     for i in 0..3 {
         let mut b = [0u8; 1];
         read_before(s, &mut b, deadline)?;
+        // Legacy Server List Ping (0xFE): raw unframed byte starting Beta 1.8 /
+        // 1.4-1.5 / 1.6 status queries before any VarInt length prefix.
+        if i == 0 && b[0] == 0xfe && compression.is_none() {
+            let prev = s.read_timeout().ok().flatten();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut tail = [0u8; 64];
+            let n = s.read(&mut tail).unwrap_or(0);
+            let _ = s.set_read_timeout(prev);
+            return Some((0xfe, tail[..n].to_vec()));
+        }
         len |= ((b[0] & 0x7f) as u64) << (7 * i);
         if b[0] & 0x80 == 0 {
             done = true;
@@ -8627,7 +8637,7 @@ fn config_next_frame(
             }
             ConfigPoll::Serviced
         }
-        CONFIG_C2S_CUSTOM_PAYLOAD_ID => {
+        0x02 => {
             // The loader handshake's answers: the `neoforge:register` query
             // reply, and the frozen-registry completion. `config_neo_handle_payload`
             // owns the reply bodies and the rejection disconnect.

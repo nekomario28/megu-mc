@@ -101,7 +101,8 @@ use megu_proto::seamless_portal::{
     SEAMLESS_PORTAL_CHANNEL,
 };
 use megu_ui::container_screen::{
-    menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState, GuiSpace,
+    menu_schema, menu_schema_or_generic, ContainerScreenState, ContainerSlotHotkey, DragState,
+    GuiSpace,
     InventorySortState, MenuScreenKind, MenuScreenSchema, MerchantOfferView, SlotDef, SlotKind,
     UiItemStack, WorkstationAction,
 };
@@ -11077,10 +11078,14 @@ impl GpuApp {
         let previous_merchant_signature = self.merchant_offer_signature;
         let snap = self.live.as_ref().and_then(|live| {
             let open = live.open_screen.as_ref()?;
-            // Modded `menu_type` ids (outside Vanilla's 0..=24 table) fall
+            // Resolve all 25 Vanilla 1.21.1 menus (`0..=24`) directly through
+            // `menu_schema`; modded `menu_type` ids outside that table fall
             // back to the closest generic 9×N grid sized by the server's
             // `container_set_content` count, instead of dropping the screen.
-            let schema = menu_schema_or_generic(open.menu_type, open.content_slot_count)?;
+            let schema = u32::try_from(open.menu_type)
+                .ok()
+                .and_then(menu_schema)
+                .or_else(|| menu_schema_or_generic(open.menu_type, open.content_slot_count))?;
             let window_id = u8::try_from(open.window_id).ok()?;
             let merchant_panel = live.world.merchant_panels.get(&window_id);
             let merchant_signature = merchant_panel.map(|panel| merchant_signature(&panel.offers));
@@ -30663,5 +30668,18 @@ mod set_window_2_consumer_tests {
         assert!(entity_passes_scaled_render_gate(
             eye, at_100, 0.6, 1.8, &planes, 2.0
         ));
+    }
+
+    #[test]
+    fn all_25_vanilla_menus_resolve_directly_via_menu_schema() {
+        for menu_id in 0..=24u32 {
+            let schema = menu_schema(menu_id);
+            assert!(schema.is_some(), "vanilla menu_id {menu_id} must resolve via menu_schema");
+            if let Some(s) = schema {
+                assert_eq!(s.menu_id, menu_id);
+            }
+        }
+        assert!(menu_schema(99).is_none());
+        assert!(menu_schema_or_generic(99, Some(27)).is_some());
     }
 }

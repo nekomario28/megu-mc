@@ -1076,8 +1076,33 @@ const SKY_KIND_END: f32 = 2.0;
 const VANILLA_MIN_BUILD_Y: i32 = -64;
 
 /// The `SkyFogOutput` the frame UBO, the clear colour and the sky dome are all
-/// built from, resolved once per frame.
+/// built from, resolved once per frame. Falls back to the kernel's
+/// `evaluate_sky_and_fog` sanitizer if any upstream channel is non-finite so
+/// GPU frame uniforms can never be poisoned with `NaN`/`Inf`.
 fn frame_sky_output(state: &crate::atmosphere::VanillaSkyState, day_time: i64) -> SkyFogOutput {
+    let finite_rgb = |rgb: [f32; 3]| rgb.iter().all(|c| c.is_finite());
+    if !finite_rgb(state.sky_rgb)
+        || !finite_rgb(state.fog_rgb)
+        || !state.fog_range.0.is_finite()
+        || !state.fog_range.1.is_finite()
+    {
+        return megu_kernel::entity_interp::evaluate_sky_and_fog(
+            &megu_kernel::entity_interp::SkyFogInput {
+                day_time,
+                rain_level: 0.0,
+                thunder_level: 0.0,
+                view_distance: 192.0,
+                biome_fog_color: [0.75, 0.85, 1.0],
+                biome_fog_color_next: [0.75, 0.85, 1.0],
+                biome_blend: 0.0,
+                underwater: false,
+                in_lava: false,
+                powder_snow: false,
+                blindness: 0.0,
+                darkness: 0.0,
+            },
+        );
+    }
     SkyFogOutput {
         celestial_angle: day_time.rem_euclid(24_000) as f32 / 24_000.0,
         star_brightness: crate::world_env_pass::vanilla_star_brightness(
@@ -28995,5 +29020,23 @@ mod color_space_boundary_tests {
         let clamped = block_atlas_sampler_for_mipmap_levels(9);
         assert_eq!(clamped.lod_max_clamp, 4.0);
         assert_eq!(clamped.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+    }
+
+    #[test]
+    fn frame_sky_output_falls_back_to_kernel_on_non_finite_state() {
+        use crate::atmosphere::{resolve_vanilla_sky, VanillaAtmosphereInput};
+        let valid = resolve_vanilla_sky(VanillaAtmosphereInput::default());
+        let out = super::frame_sky_output(&valid, 6_000);
+        assert_eq!(out.sky_rgb, valid.sky_rgb);
+        assert_eq!(out.fog_rgb, valid.fog_rgb);
+        assert_eq!(out.fog_start, valid.fog_range.0);
+        assert_eq!(out.fog_end, valid.fog_range.1);
+
+        let mut poisoned = valid;
+        poisoned.fog_rgb = [f32::NAN, 0.5, 0.5];
+        let recovered = super::frame_sky_output(&poisoned, 6_000);
+        assert!(recovered.sky_rgb.iter().all(|c| c.is_finite()));
+        assert!(recovered.fog_rgb.iter().all(|c| c.is_finite()));
+        assert!(recovered.fog_start.is_finite() && recovered.fog_end.is_finite());
     }
 }

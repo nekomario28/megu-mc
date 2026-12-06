@@ -4407,6 +4407,13 @@ pub(crate) fn datapack_worldgen_entry(kind: WorldgenRegistryKind, id: &str) -> O
         .map(str::to_owned)
 }
 
+pub(crate) fn datapack_worldgen_json_bytes(kind: &str, id: &str) -> Option<Vec<u8>> {
+    let reg_kind = WorldgenRegistryKind::ALL
+        .into_iter()
+        .find(|k| k.dir_name() == kind)?;
+    datapack_worldgen_entry(reg_kind, id).map(String::into_bytes)
+}
+
 /// Snapshot all merged `(id, raw_json)` entries for one worldgen registry kind.
 pub(crate) fn datapack_worldgen_entries(
     kind: WorldgenRegistryKind,

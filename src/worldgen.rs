@@ -680,6 +680,14 @@ pub(crate) fn dim_has_ceiling(dim: DimId) -> bool {
 /// answers yes, the Nether and the End no, and a custom dimension whatever its row
 /// declares — the same answer [`dimension_facts`] gives, so a caller never has to spell
 /// the vanilla dimension list out again.
+type DpWgFallback = fn(&str, &str) -> Option<Vec<u8>>;
+
+static DP_WG_FALLBACK: OnceLock<DpWgFallback> = OnceLock::new();
+
+pub(crate) fn set_datapack_worldgen_fallback(f: DpWgFallback) {
+    let _ = DP_WG_FALLBACK.set(f);
+}
+
 pub(crate) fn dim_bed_works(dim: DimId) -> bool {
     dimension_facts(dim).bed_works
 }
@@ -5394,11 +5402,8 @@ impl Gen {
             return Some(bytes);
         }
         if extension == "json" {
-            if let Some(reg_kind) = crate::WorldgenRegistryKind::ALL
-                .into_iter()
-                .find(|k| k.dir_name() == kind)
-            {
-                return crate::datapack_worldgen_entry(reg_kind, id).map(String::into_bytes);
+            if let Some(fallback) = DP_WG_FALLBACK.get() {
+                return fallback(kind, id);
             }
         }
         None

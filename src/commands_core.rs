@@ -1439,6 +1439,7 @@ fn reload_datapacks(
     {
         eprintln!("[spine] {error}");
     }
+    worldgen::set_datapack_worldgen_fallback(datapack_worldgen_json_bytes);
     let _ = reload_worldgen_registries(base);
     if run_load_functions {
         for function in loads {

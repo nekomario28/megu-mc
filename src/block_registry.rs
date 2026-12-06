@@ -1512,7 +1512,7 @@ impl BReg {
                 let mut k: Option<i8> = None;
                 let mut disagree = false;
                 for &t in &ht {
-                    if let Some(kd) = crate::item_tool_kind(t) {
+                    if let Some(kd) = breg_harvest_tool_kind(t) {
                         match k {
                             None => k = Some(kd),
                             Some(prev) if prev != kd => disagree = true,
@@ -3686,6 +3686,47 @@ const _: fn(&BReg) -> Option<&create_adapter::blockstates::CreateBlockRegistry> 
 const BREG_MISSING: usize = std::mem::align_of::<BReg>();
 static BREG: crate::registry_cell::OptRegistryCell<BReg> =
     crate::registry_cell::OptRegistryCell::new(BREG_MISSING);
+
+fn breg_harvest_tool_kind(item_id: i64) -> Option<i8> {
+    static MAP: std::sync::OnceLock<HashMap<i64, i8>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut out = HashMap::new();
+        let Ok(bytes) = std::fs::read("assets/item_facts_1211.json") else {
+            return out;
+        };
+        let Some(doc) = jparse(&bytes) else {
+            return out;
+        };
+        let Some(items) = jarr(&doc, "items") else {
+            return out;
+        };
+        for row in items {
+            let J::Arr(cols) = row else { continue };
+            let (Some(J::Num(id)), Some(J::Str(name))) = (cols.first(), cols.get(1)) else {
+                continue;
+            };
+            let bare = name.strip_prefix("minecraft:").unwrap_or(name.as_str());
+            let kind = if bare.ends_with("_sword") {
+                Some(0i8)
+            } else if bare.ends_with("_shovel") {
+                Some(1)
+            } else if bare.ends_with("_pickaxe") {
+                Some(2)
+            } else if bare.ends_with("_axe") {
+                Some(3)
+            } else if bare.ends_with("_hoe") {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                out.insert(*id as i64, kind);
+            }
+        }
+        out
+    });
+    map.get(&item_id).copied()
+}
 
 pub(crate) fn breg() -> Option<&'static BReg> {
     BREG.get_or_init(|| BReg::load().map(Box::new))

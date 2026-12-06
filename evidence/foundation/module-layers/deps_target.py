@@ -25,7 +25,7 @@ layers = [
     # do not depend on generation or runtime owners. brigadier is a leaf library too: the
     # Brigadier port owns its own reader/tree/dispatcher and references no other crate module.
     ["ingress_guard", "tick_stats", "chunk_ack", "connection_limits", "trace_env",
-     "async_chunk_delivery", "chunkprof", "lockprof", "loopprof", "net_reactor",
+     "async_chunk_delivery", "chunkprof", "lockprof", "log_filter", "loopprof", "net_reactor",
      "registry_cell", "tickprof",
      "brigadier"],
 ]
@@ -72,7 +72,7 @@ graph = d.ModuleGraph(
         ("pack_source", "json"),
         ("block_registry", "json"), ("block_registry", "pack_source"), ("block_registry", "registry_cell"),
         ("worldgen", "json"), ("worldgen", "pack_source"), ("worldgen", "generation_math"),
-        ("worldgen", "block_registry"),
+        ("worldgen", "block_registry"), ("worldgen", "connection_limits"),
         ("feature", "trace_env"), ("worldgen", "trace_env"),
         ("effects", "json"), ("effects", "structure_transform"), ("effects", "tickprof"),
     ],

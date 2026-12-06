@@ -76,9 +76,9 @@ use megu_client_mesh::tactile_effects::{
 use megu_client_mesh::vanilla_block_models::{parse_block_state_name, VanillaBlockModelCatalog};
 use megu_client_mesh::vanilla_plus_3d::ExtrudedQuad;
 use megu_client_mesh::vanilla_plus_nature::{
-    compute_cloud_lighting, generate_layered_voxel_clouds_with_atmosphere, tick_nature_ambience,
-    ActiveSeasonKind, CloudLighting, NatureAmbienceEnv, NatureAmbienceState, NatureModRegistry,
-    SeasonAmbienceInput, CLOUD_CELL_BLOCKS, CLOUD_SCROLL_BLOCKS_PER_TICK,
+    compute_cloud_lighting, generate_layered_voxel_clouds, tick_nature_ambience, ActiveSeasonKind,
+    CloudLighting, NatureAmbienceEnv, NatureAmbienceState, NatureModRegistry, SeasonAmbienceInput,
+    CLOUD_CELL_BLOCKS, CLOUD_SCROLL_BLOCKS_PER_TICK,
 };
 use megu_client_mesh::{
     box_in_frustum, section_index, BakedTerrainFace, BuiltSectionMesh, Direction, DirectionBuckets,
@@ -11755,14 +11755,11 @@ impl LiveSession {
                 self.cloud_mesh_reuses += 1;
                 continue;
             }
-            let cells = generate_layered_voxel_clouds_with_atmosphere(
-                &nature,
-                cam_x,
-                cam_z,
-                canon_ticks,
-                density,
-                has_skylight,
-            );
+            let cells = if has_skylight && density.is_finite() && density >= 0.15 {
+                generate_layered_voxel_clouds(&nature, cam_x, cam_z, canon_ticks)
+            } else {
+                Vec::new()
+            };
             if cells.is_empty() {
                 self.subworlds.remove(spec.id);
                 self.cloud_deck_cache[deck] = CloudDeckCache::default();
@@ -28826,6 +28823,21 @@ mod ride_pose_owner_tests {
         assert!(
             (-140.0 - clamped_neg + 75.0).abs() < 1e-3,
             "body yaw must lead head by at most 75 deg, got {clamped_neg}"
+        );
+    }
+
+    #[test]
+    fn layered_voxel_clouds_default_disabled_and_opt_in_generates_cells() {
+        let mut cfg = megu_client_mesh::vanilla_plus_nature::VanillaPlusNatureConfig::default();
+        assert!(
+            generate_layered_voxel_clouds(&cfg, 0.0, 0.0, 6_000).is_empty(),
+            "vanilla default (enabled=false) must emit zero voxel cloud cells"
+        );
+        cfg.enabled = true;
+        cfg.cloud_layers = 3;
+        assert!(
+            !generate_layered_voxel_clouds(&cfg, 0.0, 0.0, 6_000).is_empty(),
+            "opt-in voxel clouds must generate cloud cells"
         );
     }
 }

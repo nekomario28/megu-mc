@@ -169,8 +169,6 @@ pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
 /// `(Configuration, Clientbound, "custom_payload", 0x01)` entry of the shared
 /// protocol table, the same owner the play-phase id comes from.
 const CONFIG_S2C_CUSTOM_PAYLOAD_ID: i64 = 0x01;
-/// Configuration serverbound `custom_payload` id (`0x02`).
-const CONFIG_C2S_CUSTOM_PAYLOAD_ID: i64 = 0x02;
 /// Configuration clientbound `ping` (`0x05`), whose id the prologue sets to 0.
 const CONFIG_S2C_PING_ID: i64 = 0x05;
 /// The ping id `startConfiguration` sends.
@@ -779,6 +777,132 @@ impl std::ops::Drop for MagicPlayerLease {
     }
 }
 
+/// Encode a Vanilla Legacy Server List Ping (`0xFF`) kick/status packet:
+/// - `modern == false` (Beta 1.8–1.3): `<motd>§<online>§<max>`
+/// - `modern == true` (1.4–1.6): `§1\0127\01.21.1\0<motd>\0<online>\0<max>`
+///
+/// Payload is `0xFF`, 2-byte big-endian UTF-16 code-unit count, then UTF-16BE.
+fn encode_legacy_server_list_ping_reply(
+    motd: &str,
+    online: usize,
+    max: usize,
+    modern: bool,
+) -> Vec<u8> {
+    let clean_motd = motd.replace(['\0', '\r', '\n'], " ");
+    let text = if modern {
+        format!("\u{00a7}1\0127\01.21.1\0{clean_motd}\0{online}\0{max}")
+    } else {
+        format!("{clean_motd}\u{00a7}{online}\u{00a7}{max}")
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let len = u16::try_from(units.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(3 + usize::from(len) * 2);
+    out.push(0xff);
+    out.extend_from_slice(&len.to_be_bytes());
+    for unit in units.into_iter().take(usize::from(len)) {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out
+}
+
+/// Answer a raw `0xFE` Legacy Server List Ping and close the socket cleanly.
+fn handle_handshake_legacy_ping(s: &mut TcpStream, payload: &[u8]) {
+    let online = clients().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let max = live_max_players();
+    let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".to_owned());
+    let modern = payload.first().copied() == Some(0x01);
+    let reply = encode_legacy_server_list_ping_reply(&motd, online, max, modern);
+    let _ = s.write_all(&reply);
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Both);
+}
+
+/// Read the initial Handshake frame, servicing `0xfe` Legacy Server List Ping
+/// before modern VarInt-framed `0x00` intention handshakes.
+fn read_handshake_frame(
+    s: &mut TcpStream,
+    deadline: Instant,
+    rate: &mut connection_limits::PacketRateLimit,
+) -> Option<(i64, Vec<u8>)> {
+    let (id, hs) = read_preplay_frame(s, deadline, None, rate)?;
+    if id == 0xfe {
+        handle_handshake_legacy_ping(s, &hs);
+        return None;
+    }
+    Some((id, hs))
+}
+
+/// Opt-in Login-phase cookie exchange (`0x05 cookie_request` S2C ->
+/// `0x04 cookie_response` C2S), driven by `;`-delimited keys in
+/// `MEGU_LOGIN_COOKIE_REQUEST`. Zero extra traffic when unset.
+fn exchange_login_cookies(
+    s: &mut TcpStream,
+    deadline: Instant,
+    compression: Option<usize>,
+    rate: &mut connection_limits::PacketRateLimit,
+    out: &mut HashMap<String, Option<Vec<u8>>>,
+) -> bool {
+    let Ok(keys) = std::env::var("MEGU_LOGIN_COOKIE_REQUEST") else {
+        return true;
+    };
+    for raw_key in keys.split(';') {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut req = Vec::new();
+        write_str(&mut req, key);
+        if send_packet(s, 0x05, req).is_err() {
+            return false;
+        }
+        let (cid, cbody) = match read_preplay_frame(s, deadline, compression, rate) {
+            Some(frame) => frame,
+            None => return false,
+        };
+        if cid == 0x04 {
+            if let Some((resp_key, payload)) = decode_cookie_response(&cbody) {
+                if out.contains_key(&resp_key) || out.len() < COOKIE_MAX_PER_PLAYER {
+                    out.insert(resp_key, payload);
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse an opt-in `host:port` transfer target for Configuration `0x0b transfer`.
+fn parse_config_transfer_target(raw: &str) -> Option<(&str, u16)> {
+    let trimmed = raw.trim();
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let host = host.trim();
+    if host.is_empty() || host.len() > 255 {
+        return None;
+    }
+    let port: u16 = port_str.trim().parse().ok()?;
+    (port > 0).then_some((host, port))
+}
+
+/// Opt-in Configuration-phase `0x0b transfer` (`MEGU_CONFIG_TRANSFER=host:port`).
+/// Returns `true` when the client was transferred and the session should close.
+fn maybe_send_config_transfer(s: &mut TcpStream, compression: Option<usize>) -> bool {
+    let Ok(raw) = std::env::var("MEGU_CONFIG_TRANSFER") else {
+        return false;
+    };
+    let Some((host, port)) = parse_config_transfer_target(&raw) else {
+        return false;
+    };
+    let _ = compression;
+    let mut body = Vec::new();
+    write_str(&mut body, host);
+    write_varint(&mut body, i64::from(port));
+    let _ = send_packet(s, 0x0b, body);
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Both);
+    true
+}
+
 fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     s.set_nodelay(true).ok();
     let mut peer = s
@@ -792,7 +916,7 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // This budget spans handshake, login and configuration, rather than
     // starting only after the client reaches play state.
     let mut preplay_rate = connection_limits::PacketRateLimit::new(Instant::now());
-    let (id, hs) = read_preplay_frame(&mut s, login_deadline, None, &mut preplay_rate)?;
+    let (id, hs) = read_handshake_frame(&mut s, login_deadline, &mut preplay_rate)?;
     if id != 0 {
         return None;
     }
@@ -968,18 +1092,23 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
         return None;
     };
     let compression = usize::try_from(threshold).ok();
+    let mut login_cookies = HashMap::new();
+    if !exchange_login_cookies(
+        &mut s,
+        login_deadline,
+        compression,
+        &mut preplay_rate,
+        &mut login_cookies,
+    ) {
+        return None;
+    }
     let mut ls = Vec::new();
     ls.extend_from_slice(&uuid);
     write_str(&mut ls, &name);
     write_varint(&mut ls, 0);
     ls.push(0);
     // Login success (`0x02`) ends the login phase; the client answers
-    // `login_acknowledged` (`0x03`) and the configuration phase begins. Two
-    // clientbound packets are deliberately never sent along the way: login
-    // `cookie_request` (`0x05`) and configuration `transfer` (`0x0b`). Both act
-    // before a player is in the world, and the redirect this server supports is
-    // the operator-driven play-phase `/transfer` (`0x73`). See "Clientbound
-    // packets this server never sends" in `docs/operator-guide.md`.
+    // `login_acknowledged` (`0x03`) and the configuration phase begins.
     if send_packet(&mut s, 2, ls).is_err() {
         return None;
     }
@@ -990,6 +1119,9 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // ---- config ----
     let mut client_view: i32 = 8;
     let cfg = load_config_packets();
+    if maybe_send_config_transfer(&mut s, compression) {
+        return None;
+    }
     // The phase runs on the shared exchange: the captured stream replays up
     // to `select_known_packs`, the `0x07`/`0x03` answers are awaited while the
     // `ConfigLink` keep-alive cadence, pong/cookie/pack-response servicing
@@ -997,6 +1129,7 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // bare replay. `rx` buffers partial frames across the poll timeouts.
     let mut rx = RxBuf::new(compression);
     let mut link = ConfigLink::new(client_view);
+    link.cookies.extend(login_cookies);
     // The loader prologue and its answers are `run_config_exchange`'s: it owns
     // the phase's order, including where the frozen-registry task runs.
     if !run_config_exchange(
@@ -2210,6 +2343,8 @@ mod set_clientinfo_1_session_tests {
 #[cfg(test)]
 mod config_negotiation_session_tests {
     use super::*;
+    /// Configuration serverbound `custom_payload` id (`0x02`).
+    const CONFIG_C2S_CUSTOM_PAYLOAD_ID: i64 = 0x02;
     use megu_proto::channel_router::decode_register_payload;
     use megu_proto::neoforge_negotiation::{
         ConnectionProtocol, ModdedNetworkQueryComponent, ModdedNetworkQueryGroup,
@@ -3117,5 +3252,45 @@ mod config_neo_handshake_tests {
     fn local_table_is_empty_without_mods() {
         assert!(config_neo_local_table().is_empty());
         assert!(config_neo_begin().is_none());
+    }
+}
+
+#[cfg(test)]
+mod w25_v767_protocol_tests {
+    use super::*;
+
+    fn decode_utf16be(bytes: &[u8]) -> String {
+        let (chunks, _) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_be_bytes(c)).collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn legacy_server_list_ping_encodes_beta_and_modern_utf16be_replies() {
+        let beta = encode_legacy_server_list_ping_reply("megu", 2, 20, false);
+        assert_eq!(beta[0], 0xff);
+        let beta_len = u16::from_be_bytes([beta[1], beta[2]]) as usize;
+        assert_eq!(beta.len(), 3 + beta_len * 2);
+        assert_eq!(decode_utf16be(&beta[3..]), "megu\u{00a7}2\u{00a7}20");
+
+        let modern = encode_legacy_server_list_ping_reply("megu", 3, 20, true);
+        assert_eq!(modern[0], 0xff);
+        let modern_len = u16::from_be_bytes([modern[1], modern[2]]) as usize;
+        assert_eq!(modern.len(), 3 + modern_len * 2);
+        assert_eq!(
+            decode_utf16be(&modern[3..]),
+            "\u{00a7}1\x00127\x001.21.1\x00megu\x003\x0020"
+        );
+    }
+
+    #[test]
+    fn config_transfer_target_parser_validates_host_and_port() {
+        assert_eq!(
+            parse_config_transfer_target("play.example.org:25565"),
+            Some(("play.example.org", 25565))
+        );
+        assert_eq!(parse_config_transfer_target("bad:0"), None);
+        assert_eq!(parse_config_transfer_target(":25565"), None);
+        assert_eq!(parse_config_transfer_target("no_port"), None);
     }
 }
