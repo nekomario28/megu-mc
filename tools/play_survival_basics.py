@@ -168,9 +168,12 @@ def exercise(game):
             # block below the hole to fill it.
             go_creative(client)
             creative_slot(client, 36, plain_stack(1, 1))  # item 1 = stone
+            before_place = len(client.updates)
             place_block(client, (target[0], target[1] - 1, target[2]))
             client.until(
-                lambda *_: any(pos == target and st != 0 for pos, st in client.updates),
+                lambda *_: any(
+                    pos == target and st != 0 for pos, st in client.updates[before_place:]
+                ),
                 "place-confirm",
             )
             require(client.block(*target) != 0, "placed-state")
