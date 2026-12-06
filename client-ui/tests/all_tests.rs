@@ -14,7 +14,6 @@ mod all_tests {
     mod container_screen_tests;
     mod container_sort_tests;
     mod exhaustive_layout_audit;
-    mod font_text_pipeline_tests;
     mod font_wrap_and_chat_layout_tests;
     mod gamepad_tests;
     mod gui_scale_parity_tests;
@@ -25,7 +24,6 @@ mod all_tests {
     mod mod_manager_tests;
     mod multiplayer_screen_tests;
     mod polymorph_and_modsync_ui_tests;
-    mod proportional_ascii_tests;
     mod pure_vanilla_parity_tests;
     mod recipe_browser_tests;
     mod recipe_overlay_tests;

@@ -3025,7 +3025,7 @@ pub struct GpuApp {
     /// the first-person viewmodel pass. The fingerprint dedups the
     /// per-frame skin refresh without depending on remote-player
     /// appearance revisions.
-    viewmodel_arm_skin_uploaded: Option<([u8; 16], u64)>,
+    viewmodel_arm_skin_uploaded: Option<([u8; 16], u64, bool)>,
     /// `InteractionHand` ordinal (`LiveSession::MAIN_HAND`/`OFF_HAND`)
     /// of the most recent local arm swing and item use. The session keeps
     /// one shared animation clock, so the window attributes it to the
@@ -4092,8 +4092,7 @@ impl GpuApp {
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("options.txt");
             if let Ok(text) = std::fs::read_to_string(&options_path) {
-                persisted_settings =
-                    megu_client::settings::ClientSettings::import_vanilla_options_txt(&text);
+                persisted_settings.apply_vanilla_options_txt(&text);
                 startup_status.push(format!("Imported settings from {}", options_path.display()));
             }
         }
@@ -4203,7 +4202,7 @@ impl GpuApp {
         } else {
             Screen::Title
         };
-        if ui.screen == Screen::InGameHud {
+        if config.offline_demo {
             ui.hud = megu_ui::state::HudState::demo();
         }
         let mut app = Self {
@@ -4728,6 +4727,8 @@ impl GpuApp {
         });
         if let Some(skin_dir) = skin_dir {
             self.player_skin_cache = Some(crate::player_skins::PlayerSkinCache::new(skin_dir));
+            let settings_snapshot = self.ui.settings.clone();
+            self.sync_local_skin_settings(&settings_snapshot);
         }
         self.vanilla_runtime_assets = Some(runtime);
         self.rebuild_entity_appearance();
@@ -4866,84 +4867,109 @@ impl GpuApp {
         renderer.upload_particle_texture_atlas(&assets.particle_atlas);
     }
 
-    /// Queue official texture lookups for the current tab-list players.
-    /// Requests and result polling are non-blocking; network and disk work
-    /// stay on the cache worker thread.
+    /// Queue official texture lookups for the current tab-list players and the
+    /// local account UUID. Requests and result polling are non-blocking;
+    /// network and disk work stay on the cache worker thread.
     fn refresh_player_skin_requests(&mut self) {
-        let players = self.live.iter().flat_map(|live| live.player_info.values());
+        let local_uuid = self.local_player_uuid();
+        let mut local_textures_prop: Option<String> = None;
         if let Some(cache) = self.player_skin_cache.as_mut() {
-            for entry in players.clone() {
-                let textures = entry
-                    .properties
-                    .iter()
-                    .find(|(name, _, _)| name == "textures")
-                    .map(|(_, value, _)| value.as_str());
-                cache.request_skin_for_uuid(entry.uuid, textures);
+            if let Some(live) = self.live.as_ref() {
+                for entry in live.player_info.values() {
+                    let textures = entry
+                        .properties
+                        .iter()
+                        .find(|(name, _, _)| name == "textures")
+                        .map(|(_, value, _)| value.as_str());
+                    if entry.uuid == local_uuid {
+                        local_textures_prop = textures.map(str::to_owned);
+                    }
+                    cache.request_skin_for_uuid(entry.uuid, textures);
+                }
             }
+            // Always queue the local account UUID so authenticated online UUIDs
+            // still resolve their Mojang skin even on offline/singleplayer
+            // servers whose `player_info` omits or remaps the entry.
+            cache.request_skin_for_uuid(local_uuid, local_textures_prop.as_deref());
             cache.poll_completed();
+        }
+        if let Some(live) = self.live.as_mut() {
+            // Keep F5 self-model aligned with the same UUID that first-person
+            // viewmodel and skin cache resolve against.
+            live.set_local_player_uuid(local_uuid);
         }
         if let (Some(cache), Some(appearance)) = (
             self.player_skin_cache.as_ref(),
             self.entity_appearance.as_mut(),
         ) {
-            for entry in players {
-                if let Some(skin) = cache.get_skin(entry.uuid) {
-                    appearance.upsert_player_skin(entry.uuid, skin);
+            if let Some(live) = self.live.as_ref() {
+                for entry in live.player_info.values() {
+                    if let Some(skin) = cache.get_skin(entry.uuid) {
+                        appearance.upsert_player_skin(entry.uuid, skin);
+                    }
                 }
+            }
+            if let Some(skin) = cache.get_skin(local_uuid) {
+                appearance.upsert_player_skin(local_uuid, skin);
             }
         }
         self.upload_entity_appearance_if_dirty();
         self.refresh_viewmodel_arm_skin();
     }
 
-    /// RGBA sheet for the local player's first-person arm: the resolved
-    /// session skin when the cache has one, else the official default
-    /// Steve/Alex skin for the uuid. `None` keeps the built-in fallback
-    /// arm. Remote lookups stay on the cache worker; this only reads
-    /// already-resolved pixels.
-    fn viewmodel_arm_skin_rgba(&self, uuid: [u8; 16]) -> Option<(u32, u32, &[u8])> {
+    /// RGBA sheet and `slim` flag for the local player's first-person arm: the
+    /// resolved session skin when the cache has one, else the official default
+    /// Steve/Alex skin for the uuid. `None` keeps the built-in fallback arm.
+    /// Remote lookups stay on the cache worker; this only reads already-resolved
+    /// pixels.
+    fn viewmodel_arm_skin_rgba(&self, uuid: [u8; 16]) -> Option<(u32, u32, &[u8], bool)> {
+        let slim = resolve_player_slim_arms(uuid, self.player_skin_cache.as_ref());
         if let Some(skin) = self
             .player_skin_cache
             .as_ref()
             .and_then(|cache| cache.get_skin(uuid))
             .filter(|skin| !skin.skin_rgba.is_empty())
         {
-            return Some((skin.width, skin.height, skin.skin_rgba.as_slice()));
+            return Some((skin.width, skin.height, skin.skin_rgba.as_slice(), slim));
         }
-        let (name, slim) = crate::vanilla_official_extras::default_skin_for_uuid(uuid);
+        let (name, default_slim) = crate::vanilla_official_extras::default_skin_for_uuid(uuid);
         self.vanilla_official_extras
             .as_ref()?
-            .skin_rgba(name, slim)
-            .map(|image| (image.width, image.height, image.rgba.as_slice()))
+            .skin_rgba(name, default_slim)
+            .map(|image| (image.width, image.height, image.rgba.as_slice(), slim))
     }
 
-    /// Push the resolved arm skin to the renderer's bare-arm texture.
-    /// Dedup is a content fingerprint so remote-player appearance
-    /// revisions can neither starve nor spam the upload; only the
-    /// 64×64 sheet layout the arm UVs are authored for is accepted.
+    /// Push the resolved arm skin and `ArmModel` to the renderer's bare-arm
+    /// textures (main hand + offhand). Dedup is a content fingerprint + `slim`
+    /// flag so remote-player appearance revisions can neither starve nor spam
+    /// the upload; only the 64×64 sheet layout the arm UVs are authored for is
+    /// accepted.
     fn refresh_viewmodel_arm_skin(&mut self) {
         let uuid = self.local_player_uuid();
         let key = self
             .viewmodel_arm_skin_rgba(uuid)
-            .filter(|(width, height, _)| *width == 64 && *height == 64)
-            .map(|(width, height, rgba)| (width, height, arm_skin_fingerprint(rgba)));
-        let Some((width, height, fingerprint)) = key else {
+            .filter(|(width, height, _, _)| *width == 64 && *height == 64)
+            .map(|(width, height, rgba, slim)| {
+                (width, height, arm_skin_fingerprint(rgba), slim)
+            });
+        let Some((width, height, fingerprint, slim)) = key else {
             return;
         };
-        if self.viewmodel_arm_skin_uploaded == Some((uuid, fingerprint)) {
+        if self.viewmodel_arm_skin_uploaded == Some((uuid, fingerprint, slim)) {
             return;
         }
         let rgba = self
             .viewmodel_arm_skin_rgba(uuid)
-            .map(|(_, _, pixels)| pixels.to_vec());
+            .map(|(_, _, pixels, _)| pixels.to_vec());
         let Some(rgba) = rgba else {
             return;
         };
+        let arm_model = if slim { ArmModel::Slim } else { ArmModel::Wide };
         if let Some(active) = self.active.as_mut() {
             active
                 .renderer
-                .upload_viewmodel_arm_skin(width, height, &rgba);
-            self.viewmodel_arm_skin_uploaded = Some((uuid, fingerprint));
+                .upload_viewmodel_arm_skin(width, height, &rgba, arm_model);
+            self.viewmodel_arm_skin_uploaded = Some((uuid, fingerprint, slim));
         }
     }
 
@@ -4964,6 +4990,44 @@ impl GpuApp {
             }
         }
         megu_client::protocol::offline_uuid(&self.config.username)
+    }
+
+    /// Sync persisted custom PNG skin path and arm-width model override into
+    /// `player_skin_cache`, refresh `<game_dir>/skins/*.png` UI candidates, and
+    /// immediately re-upload the first-person arm model/texture.
+    fn sync_local_skin_settings(&mut self, settings: &UiSettings) {
+        if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
+            self.ui.custom_skin_candidates =
+                crate::player_skins::discover_local_skins(&game_dir.join("skins"))
+                    .into_iter()
+                    .filter_map(|p| p.to_str().map(str::to_owned))
+                    .collect();
+        }
+        let uuid = self.local_player_uuid();
+        let model = crate::player_skins::SkinModelOverride::from_setting(&settings.skin_model);
+        if let Some(cache) = self.player_skin_cache.as_mut() {
+            cache.set_skin_model_override(uuid, model);
+            match settings.custom_skin_path.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    let resolved = std::path::PathBuf::from(raw);
+                    let path = if resolved.is_absolute() {
+                        resolved
+                    } else if let Some(game_dir) = self.session_paths.game_dir.as_deref() {
+                        game_dir.join("skins").join(resolved)
+                    } else {
+                        resolved
+                    };
+                    if let Err(err) = cache.set_local_custom_skin(uuid, &path, model) {
+                        eprintln!("[client-gpu] custom skin load failed ({}): {err}", path.display());
+                    }
+                }
+                _ => {
+                    cache.clear_local_custom_skin(uuid);
+                }
+            }
+        }
+        self.viewmodel_arm_skin_uploaded = None;
+        self.refresh_viewmodel_arm_skin();
     }
 
     /// Non-blocking resolved remote skin lookup for entity render adapters.
@@ -7893,6 +7957,7 @@ impl GpuApp {
         let video = &settings.video;
         let smooth_lighting_changed = self.render_config.smooth_lighting != video.smooth_lighting;
         self.ui.ui_scale = settings.gui_scale.min(4);
+        self.sync_local_skin_settings(settings);
         self.camera_controller
             .set_smooth_zoom(settings.qol.smooth_zoom);
         self.apply_camera_settings(
@@ -17692,6 +17757,9 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.inventory_drag_controls = src.inventory_drag_controls;
     ui.qol_inventory_sort = src.builtin_inventory_sort;
     ui.zsh_command_bar = src.zsh_command_bar;
+    ui.qol.show_support_links = src.show_support_links;
+    ui.qol.show_subtitles = src.show_subtitles;
+    ui.plamo_auto_translation_pack = src.plamo_auto_translation_pack;
     ui.qol.compact_debug_hud.enabled = src.compact_debug_hud_enabled;
     ui.qol.compact_debug_hud.show_fps = src.compact_debug_hud_segments & (1 << 0) != 0;
     ui.qol.compact_debug_hud.show_coords = src.compact_debug_hud_segments & (1 << 1) != 0;
@@ -17764,6 +17832,7 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
     ui.zoom_divisor_tenths = (src.qol.zoom_divisor * 10.0).round() as u16;
     ui.qol.tool_warn_percent = src.qol.tool_warn_percent;
     ui.qol.prevent_tool_break = src.qol.prevent_tool_break;
+    ui.qol.smooth_zoom = src.smooth_zoom;
     ui.qol.chat_history_lines = src.qol.chat_history_lines;
     ui.qol.retain_chat_on_reconnect = src.qol.retain_chat_on_reconnect;
     ui.qol.recipe_overlay_enabled = src.seamless_qol.recipe_overlay_enabled;
@@ -17798,6 +17867,38 @@ fn apply_client_settings_to_ui(src: &ClientSettings, ui: &mut UiSettings) {
         HostPlayerRadarScope::None => PlayerRadarScope::None,
     };
     ui.fair_play.allow_waypoint_teleport = src.map_fair_play.allow_waypoint_teleport;
+    ui.visual.preset = match src.visual.preset {
+        megu_client::settings::ClientVisualPreset::Vanilla => VisualStylePreset::Vanilla,
+        megu_client::settings::ClientVisualPreset::MeguNatural => VisualStylePreset::MeguNatural,
+    };
+    ui.visual.blocks_and_skins_3d = src.visual.blocks_and_skins_3d;
+    ui.visual.world_effects = src.visual.world_effects;
+    ui.visual.world_effects_detail.water_splash = src.visual.world_effects_detail.water_splash;
+    ui.visual.world_effects_detail.ripples = src.visual.world_effects_detail.ripples;
+    ui.visual.world_effects_detail.cherry_leaves = src.visual.world_effects_detail.cherry_leaves;
+    ui.visual.world_effects_detail.autumn_leaves = src.visual.world_effects_detail.autumn_leaves;
+    ui.visual.world_effects_detail.cold_breath = src.visual.world_effects_detail.cold_breath;
+    ui.visual.world_effects_detail.night_sky = src.visual.world_effects_detail.night_sky;
+    ui.visual.spatial_audio_3d = src.visual.spatial_audio_3d;
+    ui.visual.camera_micro_motion = src.visual.camera_micro_motion;
+    ui.visual.cubic_3d_flora = src.visual.cubic_3d_flora;
+    ui.visual.cubic_3d_blocks = src.visual.cubic_3d_blocks;
+    ui.visual.hybrid_cubic_clouds = src.visual.hybrid_cubic_clouds;
+    ui.visual.stellar_night_sky = src.visual.stellar_night_sky;
+    if let Some(locale) = megu_core::i18n::parse_locale_code(&src.locale) {
+        ui.locale = locale;
+        ui.language = match locale {
+            megu_core::i18n::BuiltinLocale::JaJp => megu_ui::state::LanguageSetting::Japanese,
+            megu_core::i18n::BuiltinLocale::EnUs
+                if ui.language != megu_ui::state::LanguageSetting::Auto =>
+            {
+                megu_ui::state::LanguageSetting::English
+            }
+            _ => megu_ui::state::LanguageSetting::Auto,
+        };
+    }
+    ui.custom_skin_path = src.custom_skin_path.clone();
+    ui.skin_model = src.skin_model.clone();
 }
 
 /// `MEGU_DIRECTIONAL_SHADOW_LIGHT` value for the integrated/hosted
@@ -17878,6 +17979,9 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.inventory_drag_controls = ui.inventory_drag_controls;
     out.builtin_inventory_sort = ui.qol_inventory_sort;
     out.zsh_command_bar = ui.zsh_command_bar;
+    out.show_support_links = ui.qol.show_support_links;
+    out.show_subtitles = ui.qol.show_subtitles;
+    out.plamo_auto_translation_pack = ui.plamo_auto_translation_pack;
     let compact_debug_hud = &ui.qol.compact_debug_hud;
     out.compact_debug_hud_enabled = compact_debug_hud.enabled;
     out.compact_debug_hud_segments = u16::from(compact_debug_hud.show_fps)
@@ -17975,6 +18079,7 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
     out.qol.zoom_divisor = f32::from(ui.zoom_divisor_tenths) / 10.0;
     out.qol.tool_warn_percent = ui.qol.tool_warn_percent;
     out.qol.prevent_tool_break = ui.qol.prevent_tool_break;
+    out.smooth_zoom = ui.qol.smooth_zoom;
     out.qol.chat_history_lines = ui.qol.chat_history_lines;
     out.qol.retain_chat_on_reconnect = ui.qol.retain_chat_on_reconnect;
     out.seamless_qol.recipe_overlay_enabled = ui.qol.recipe_overlay_enabled;
@@ -18011,6 +18116,27 @@ fn ui_to_client_settings(ui: &UiSettings, base: &ClientSettings) -> ClientSettin
         PlayerRadarScope::None => HostPlayerRadarScope::None,
     };
     out.map_fair_play.allow_waypoint_teleport = ui.fair_play.allow_waypoint_teleport;
+    out.visual.preset = match ui.visual.preset {
+        VisualStylePreset::Vanilla => megu_client::settings::ClientVisualPreset::Vanilla,
+        VisualStylePreset::MeguNatural => megu_client::settings::ClientVisualPreset::MeguNatural,
+    };
+    out.visual.blocks_and_skins_3d = ui.visual.blocks_and_skins_3d;
+    out.visual.world_effects = ui.visual.world_effects;
+    out.visual.world_effects_detail.water_splash = ui.visual.world_effects_detail.water_splash;
+    out.visual.world_effects_detail.ripples = ui.visual.world_effects_detail.ripples;
+    out.visual.world_effects_detail.cherry_leaves = ui.visual.world_effects_detail.cherry_leaves;
+    out.visual.world_effects_detail.autumn_leaves = ui.visual.world_effects_detail.autumn_leaves;
+    out.visual.world_effects_detail.cold_breath = ui.visual.world_effects_detail.cold_breath;
+    out.visual.world_effects_detail.night_sky = ui.visual.world_effects_detail.night_sky;
+    out.visual.spatial_audio_3d = ui.visual.spatial_audio_3d;
+    out.visual.camera_micro_motion = ui.visual.camera_micro_motion;
+    out.visual.cubic_3d_flora = ui.visual.cubic_3d_flora;
+    out.visual.cubic_3d_blocks = ui.visual.cubic_3d_blocks;
+    out.visual.hybrid_cubic_clouds = ui.visual.hybrid_cubic_clouds;
+    out.visual.stellar_night_sky = ui.visual.stellar_night_sky;
+    out.locale = ui.locale.code().to_owned();
+    out.custom_skin_path = ui.custom_skin_path.clone();
+    out.skin_model = ui.skin_model.clone();
     out
 }
 
@@ -18735,7 +18861,37 @@ fn entity_swing_progress(tracked: Option<&TrackedEntity>, remaining_ticks: u8) -
     elapsed / duration
 }
 
+/// Resolve whether a player UUID uses slim (3 px) arms: prefers the
+/// downloaded/selected skin's `slim` flag when present, falling back to
+/// vanilla's UUID-parity default.
+fn resolve_player_slim_arms(
+    uuid: [u8; 16],
+    player_skins: Option<&crate::player_skins::PlayerSkinCache>,
+) -> bool {
+    if let Some(cache) = player_skins {
+        match cache.skin_model_override(uuid) {
+            crate::player_skins::SkinModelOverride::Wide => return false,
+            crate::player_skins::SkinModelOverride::Slim => return true,
+            crate::player_skins::SkinModelOverride::Auto => {}
+        }
+        if let Some(skin) = cache.get_skin(uuid) {
+            return skin.slim;
+        }
+    }
+    default_skin_for_uuid(uuid).1
+}
+
+#[cfg(test)]
 fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>) -> EntityRigPose {
+    entity_rig_pose_with_skins(live, eid, tracked, None)
+}
+
+fn entity_rig_pose_with_skins(
+    live: &LiveSession,
+    eid: i32,
+    tracked: Option<&TrackedEntity>,
+    player_skins: Option<&crate::player_skins::PlayerSkinCache>,
+) -> EntityRigPose {
     let mut pose = EntityRigPose::from(live_entity_pose(live, eid, tracked));
     // `HumanoidArmorLayer.setPartVisibility` / `ElytraLayer.render` equipment
     // facts: the four armor wire slots decoded in the session, through the
@@ -18774,10 +18930,11 @@ fn entity_rig_pose(live: &LiveSession, eid: i32, tracked: Option<&TrackedEntity>
         | trim(EQUIPMENT_SLOT_CHEST, ARMOR_SLOT_CHEST)
         | trim(EQUIPMENT_SLOT_LEGS, ARMOR_SLOT_LEGS)
         | trim(EQUIPMENT_SLOT_FEET, ARMOR_SLOT_FEET);
-    // `PlayerModel(boolean slim)` arm selection: the same UUID hash
-    // `default_skin_for_uuid`/`resolve_player` reads picks `player_slim`.
+    // `PlayerModel(boolean slim)` arm selection: prefers the resolved skin's
+    // `slim` flag when cached, falling back to `default_skin_for_uuid` parity.
     // Only `EntityRigSpec::is_player` rigs consume the flag.
-    pose.base.slim_arms = tracked.is_some_and(|entity| default_skin_for_uuid(entity.uuid).1);
+    pose.base.slim_arms =
+        tracked.is_some_and(|entity| resolve_player_slim_arms(entity.uuid, player_skins));
     // `PlayerRenderer.setModelProperties` (`gpo` 79-100): for the local
     // player the announced `client_information` options own the
     // `PlayerModelPart` mask and the main hand — the same facts the
@@ -19653,7 +19810,7 @@ fn stage_live_entity(
         return;
     }
     let sample = interpolate_entity(cache, eid, pos, tracked, dt);
-    let mut pose = entity_rig_pose(live, eid, tracked);
+    let mut pose = entity_rig_pose_with_skins(live, eid, tracked, player_skins);
     // `CapeLayer` (`gnv`): the cloak trails the body — the interpolation
     // lag (`position − target_position`) is the same sign Vanilla's
     // cloak-position delta produces. Visibility rides the resolved skin's
@@ -23257,6 +23414,63 @@ mod tests {
                 .base
                 .slim_arms
         );
+    }
+
+    #[test]
+    fn rig_pose_slim_arms_prefers_resolved_skin_over_uuid_parity() {
+        let mut live = LiveSession::offline_with_null_audio();
+        let slim_uuid = [0u8; 16];
+        let wide_uuid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        assert!(default_skin_for_uuid(slim_uuid).1, "hash 0 defaults slim");
+        assert!(!default_skin_for_uuid(wide_uuid).1, "hash 9 defaults wide");
+
+        let (slim_eid, wide_eid) = (41, 42);
+        window_test_add_entity(&mut live, slim_eid, 128, [0.0, 64.0, 0.0]);
+        window_test_add_entity(&mut live, wide_eid, 128, [8.0, 64.0, 0.0]);
+        live.world.entities.get_mut(&slim_eid).unwrap().uuid = slim_uuid;
+        live.world.entities.get_mut(&wide_eid).unwrap().uuid = wide_uuid;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "megu-slim-override-test-{}",
+            std::process::id()
+        ));
+        let mut skins = crate::player_skins::PlayerSkinCache::new(&tmp);
+        skins.insert_for_test(crate::player_skins::ResolvedPlayerSkin {
+            uuid: slim_uuid,
+            skin_rgba: vec![255; 64 * 64 * 4],
+            width: 64,
+            height: 64,
+            slim: false,
+            cape_rgba: None,
+            source: crate::player_skins::SkinSource::DiskCache,
+        });
+        skins.insert_for_test(crate::player_skins::ResolvedPlayerSkin {
+            uuid: wide_uuid,
+            skin_rgba: vec![255; 64 * 64 * 4],
+            width: 64,
+            height: 64,
+            slim: true,
+            cape_rgba: None,
+            source: crate::player_skins::SkinSource::DiskCache,
+        });
+
+        let slim_tracked = live.world.entities.get(&slim_eid);
+        let wide_tracked = live.world.entities.get(&wide_eid);
+        assert!(
+            !entity_rig_pose_with_skins(&live, slim_eid, slim_tracked, Some(&skins))
+                .base
+                .slim_arms,
+            "wide resolved skin must override slim UUID parity"
+        );
+        assert!(
+            entity_rig_pose_with_skins(&live, wide_eid, wide_tracked, Some(&skins))
+                .base
+                .slim_arms,
+            "slim resolved skin must override wide UUID parity"
+        );
+        assert!(!resolve_player_slim_arms(slim_uuid, Some(&skins)));
+        assert!(resolve_player_slim_arms(wide_uuid, Some(&skins)));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// `PlayerModel.createMesh` (`fwp` 268-380) builds the six

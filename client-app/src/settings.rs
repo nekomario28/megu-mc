@@ -1225,6 +1225,82 @@ pub struct ClientSeamlessQolSettings {
 
 /// Everything a player can tune. Fields are self-documenting; the TOML file
 /// mirrors them 1:1.
+/// Persisted built-in visual style preset (`vanilla` by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientVisualPreset {
+    #[default]
+    Vanilla,
+    MeguNatural,
+}
+
+impl ClientVisualPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::MeguNatural => "megu_natural",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vanilla" => Some(Self::Vanilla),
+            "megu_natural" | "megu-natural" | "natural" => Some(Self::MeguNatural),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted sub-toggles under `world_effects`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientWorldEffectsDetail {
+    pub water_splash: bool,
+    pub ripples: bool,
+    pub cherry_leaves: bool,
+    pub autumn_leaves: bool,
+    pub cold_breath: bool,
+    pub night_sky: bool,
+}
+
+impl Default for ClientWorldEffectsDetail {
+    fn default() -> Self {
+        Self {
+            water_splash: true,
+            ripples: true,
+            cherry_leaves: true,
+            autumn_leaves: true,
+            cold_breath: true,
+            night_sky: true,
+        }
+    }
+}
+
+/// Persisted Megu visual-style preset and opt-in experience toggles.
+/// Every opt-in toggle defaults to `false` (`Vanilla` preset) so fresh
+/// installations stay on the zero-cost Pure Vanilla render path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientVisualSettings {
+    pub preset: ClientVisualPreset,
+    pub blocks_and_skins_3d: bool,
+    pub world_effects: bool,
+    pub world_effects_detail: ClientWorldEffectsDetail,
+    pub spatial_audio_3d: bool,
+    pub camera_micro_motion: bool,
+    pub cubic_3d_flora: bool,
+    pub cubic_3d_blocks: bool,
+    pub hybrid_cubic_clouds: bool,
+    pub stellar_night_sky: bool,
+}
+
+/// Normalized skin-model selector (`"auto"` / `"wide"` / `"slim"`).
+pub fn normalize_skin_model(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "wide" | "classic" | "steve" => Some("wide"),
+        "slim" | "alex" => Some("slim"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientSettings {
     pub preset: QualityPreset,
@@ -1323,6 +1399,9 @@ pub struct ClientSettings {
     pub inventory_drag_controls: bool,
     pub builtin_inventory_sort: bool,
     pub zsh_command_bar: bool,
+    pub show_support_links: bool,
+    pub show_subtitles: bool,
+    pub plamo_auto_translation_pack: bool,
     pub compact_debug_hud_enabled: bool,
     pub compact_debug_hud_segments: u16,
     /// Optional `profile.<NAME>` inside the pack's `shaders.properties`
@@ -1365,6 +1444,16 @@ pub struct ClientSettings {
     /// Actions with a legacy [`KeyBindings`] slot are stored there instead,
     /// so each binding has exactly one owner.
     pub extra_keybinds: BTreeMap<String, String>,
+    /// Persisted Megu visual-style preset and experience toggles (`[visual]`).
+    pub visual: ClientVisualSettings,
+    /// Persisted UI locale code (e.g. `"en_us"`, `"ja_jp"`).
+    pub locale: String,
+    /// Smooth camera zoom easing (`false` = instant vanilla Optifine-style snap).
+    pub smooth_zoom: bool,
+    /// Optional local custom skin PNG path (`None` = Mojang/default skin).
+    pub custom_skin_path: Option<String>,
+    /// Player arm model override (`"auto"`, `"wide"`, or `"slim"`).
+    pub skin_model: String,
 }
 
 impl Default for ClientSettings {
@@ -1543,6 +1632,7 @@ define_setting_key_handlers! {
         ("gpu_backend", gpu_backend, RenderBackendPreference),
         ("crash_report_mode", crash_report_mode, CrashReportMode),
         ("player_radar_scope", map_fair_play.player_radar_scope, HostPlayerRadarScope),
+        ("visual_preset", visual.preset, ClientVisualPreset),
     }
     bool_keys {
         ("smooth_lighting", smooth_lighting),
@@ -1562,10 +1652,14 @@ define_setting_key_handlers! {
         ("builtin_looking_at_hud", builtin_looking_at_hud),
         ("builtin_inventory_sort", builtin_inventory_sort),
         ("zsh_command_bar", zsh_command_bar),
+        ("show_support_links", show_support_links),
+        ("show_subtitles", show_subtitles),
+        ("plamo_auto_translation_pack", plamo_auto_translation_pack),
         ("allow_cave_map", map_fair_play.allow_cave_map),
         ("allow_waypoint_teleport", map_fair_play.allow_waypoint_teleport),
         ("prevent_tool_break", qol.prevent_tool_break),
         ("retain_chat_on_reconnect", qol.retain_chat_on_reconnect),
+        ("smooth_zoom", smooth_zoom),
         ("auto_reconnect", seamless_qol.auto_reconnect),
         ("auto_replenish", seamless_qol.auto_replenish),
         ("quick_stack_nearby", seamless_qol.quick_stack_nearby),
@@ -1575,6 +1669,20 @@ define_setting_key_handlers! {
         ("toast_notifications", seamless_qol.toast_notifications),
         ("recipe_overlay_enabled", seamless_qol.recipe_overlay_enabled),
         ("seamless_portals", seamless_qol.seamless_portals),
+        ("blocks_and_skins_3d", visual.blocks_and_skins_3d),
+        ("world_effects", visual.world_effects),
+        ("world_effects_water_splash", visual.world_effects_detail.water_splash),
+        ("world_effects_ripples", visual.world_effects_detail.ripples),
+        ("world_effects_cherry_leaves", visual.world_effects_detail.cherry_leaves),
+        ("world_effects_autumn_leaves", visual.world_effects_detail.autumn_leaves),
+        ("world_effects_cold_breath", visual.world_effects_detail.cold_breath),
+        ("world_effects_night_sky", visual.world_effects_detail.night_sky),
+        ("spatial_audio_3d", visual.spatial_audio_3d),
+        ("camera_micro_motion", visual.camera_micro_motion),
+        ("cubic_3d_flora", visual.cubic_3d_flora),
+        ("cubic_3d_blocks", visual.cubic_3d_blocks),
+        ("hybrid_cubic_clouds", visual.hybrid_cubic_clouds),
+        ("stellar_night_sky", visual.stellar_night_sky),
     }
     bool_aliases {
         ("inventory_drag_controls", "builtin_mouse_tweaks", inventory_drag_controls),
@@ -1656,6 +1764,9 @@ impl ClientSettings {
             inventory_drag_controls: false,
             builtin_inventory_sort: false,
             zsh_command_bar: false,
+            show_support_links: false,
+            show_subtitles: false,
+            plamo_auto_translation_pack: false,
             compact_debug_hud_enabled: false,
             compact_debug_hud_segments: 0b1_1111,
             shader_profile: None,
@@ -1670,6 +1781,11 @@ impl ClientSettings {
             gui_scale: 0,
             keys: KeyBindings::default(),
             extra_keybinds: BTreeMap::new(),
+            visual: ClientVisualSettings::default(),
+            locale: "en_us".to_owned(),
+            smooth_zoom: false,
+            custom_skin_path: None,
+            skin_model: "auto".to_owned(),
         };
         match preset {
             QualityPreset::Fast => {
@@ -1757,6 +1873,15 @@ impl ClientSettings {
         ));
         shader_lines.push_str(&format!("zsh_command_bar = {}\n", self.zsh_command_bar));
         shader_lines.push_str(&format!(
+            "show_support_links = {}\n",
+            self.show_support_links
+        ));
+        shader_lines.push_str(&format!("show_subtitles = {}\n", self.show_subtitles));
+        shader_lines.push_str(&format!(
+            "plamo_auto_translation_pack = {}\n",
+            self.plamo_auto_translation_pack
+        ));
+        shader_lines.push_str(&format!(
             "compact_debug_hud_enabled = {}\n",
             self.compact_debug_hud_enabled
         ));
@@ -1840,7 +1965,8 @@ impl ClientSettings {
              chat_scroll_lock = {}\n\
              toast_notifications = {}\n\
              recipe_overlay_enabled = {}\n\
-             seamless_portals = {}\n",
+             seamless_portals = {}\n\
+             smooth_zoom = {}\n",
             self.preset.as_str(),
             self.view_distance,
             self.distant_horizon.as_str(),
@@ -1901,7 +2027,8 @@ impl ClientSettings {
             self.seamless_qol.toast_notifications,
             self.seamless_qol.recipe_overlay_enabled,
             self.seamless_qol.seamless_portals,
-        ) + &format!(
+            self.smooth_zoom,
+        ) + &self.to_toml_visual_and_profile() + &format!(
             "\n[keys]\nforward = \"{}\"\nback = \"{}\"\nleft = \"{}\"\nright = \"{}\"\njump = \"{}\"\nsneak = \"{}\"\nsprint = \"{}\"\ninventory = \"{}\"\ndrop = \"{}\"\nswap_offhand = \"{}\"\nchat = \"{}\"\ncommand = \"{}\"\nzoom = \"{}\"\ncamera_toggle = \"{}\"\nfullscreen = \"{}\"\nadvancements = \"{}\"\nsort_inventory = \"{}\"\n",
             self.keys.forward,
             self.keys.back,
@@ -1921,6 +2048,55 @@ impl ClientSettings {
             self.keys.advancements,
             self.keys.sort_inventory,
         ) + &self.to_toml_keybinds()
+    }
+
+    /// The `[visual]` table plus locale and player skin preferences.
+    fn to_toml_visual_and_profile(&self) -> String {
+        let v = &self.visual;
+        let d = &v.world_effects_detail;
+        let mut out = format!(
+            "\n[visual]\n\
+             visual_preset = \"{}\"\n\
+             blocks_and_skins_3d = {}\n\
+             world_effects = {}\n\
+             world_effects_water_splash = {}\n\
+             world_effects_ripples = {}\n\
+             world_effects_cherry_leaves = {}\n\
+             world_effects_autumn_leaves = {}\n\
+             world_effects_cold_breath = {}\n\
+             world_effects_night_sky = {}\n\
+             spatial_audio_3d = {}\n\
+             camera_micro_motion = {}\n\
+             cubic_3d_flora = {}\n\
+             cubic_3d_blocks = {}\n\
+             hybrid_cubic_clouds = {}\n\
+             stellar_night_sky = {}\n\
+             locale = \"{}\"\n\
+             skin_model = \"{}\"\n",
+            v.preset.as_str(),
+            v.blocks_and_skins_3d,
+            v.world_effects,
+            d.water_splash,
+            d.ripples,
+            d.cherry_leaves,
+            d.autumn_leaves,
+            d.cold_breath,
+            d.night_sky,
+            v.spatial_audio_3d,
+            v.camera_micro_motion,
+            v.cubic_3d_flora,
+            v.cubic_3d_blocks,
+            v.hybrid_cubic_clouds,
+            v.stellar_night_sky,
+            self.locale,
+            normalize_skin_model(&self.skin_model).unwrap_or("auto"),
+        );
+        if let Some(path) = &self.custom_skin_path {
+            if !path.is_empty() && !path.chars().any(|c| c == '"' || c.is_control()) {
+                out.push_str(&format!("custom_skin_path = \"{path}\"\n"));
+            }
+        }
+        out
     }
 
     /// The `[keybinds]` table: quoted canonical `key.*` ids mapped to their
@@ -1988,6 +2164,9 @@ impl ClientSettings {
                     self.map_fair_play.allow_mob_radar = document.map_fair_play.allow_mob_radar;
                 }
                 "report_endpoint" => self.report_endpoint = document.report_endpoint.clone(),
+                "locale" => self.locale = document.locale.clone(),
+                "custom_skin_path" => self.custom_skin_path = document.custom_skin_path.clone(),
+                "skin_model" => self.skin_model = document.skin_model.clone(),
                 _ => {}
             }
         }
@@ -2178,6 +2357,37 @@ impl ClientSettings {
                         settings.map_fair_play.allow_entity_radar = b;
                         settings.map_fair_play.allow_mob_radar = b;
                         seen.push("allow_mob_radar");
+                    }
+                    None => invalid_toml_value(key, value, &mut warnings),
+                },
+                "locale" => {
+                    if !value.is_empty()
+                        && value.len() <= 16
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        settings.locale = value.to_ascii_lowercase();
+                        seen.push("locale");
+                    } else {
+                        invalid_toml_value(key, value, &mut warnings);
+                    }
+                }
+                "custom_skin_path" => {
+                    if value.is_empty() {
+                        settings.custom_skin_path = None;
+                        seen.push("custom_skin_path");
+                    } else if !value.chars().any(|c| c == '"' || c.is_control()) {
+                        settings.custom_skin_path = Some(value.to_owned());
+                        seen.push("custom_skin_path");
+                    } else {
+                        invalid_toml_value(key, value, &mut warnings);
+                    }
+                }
+                "skin_model" => match normalize_skin_model(value) {
+                    Some(model) => {
+                        settings.skin_model = model.to_owned();
+                        seen.push("skin_model");
                     }
                     None => invalid_toml_value(key, value, &mut warnings),
                 },
@@ -2811,6 +3021,9 @@ mod tests {
             inventory_drag_controls: false,
             builtin_inventory_sort: false,
             zsh_command_bar: false,
+            show_support_links: false,
+            show_subtitles: false,
+            plamo_auto_translation_pack: false,
             compact_debug_hud_enabled: true,
             compact_debug_hud_segments: 0b101_001_011,
             shader_profile: Some("HIGH".to_owned()),
@@ -2857,6 +3070,7 @@ mod tests {
                 "key.zzzmod.toggle_jetpack".to_owned(),
                 "KeyG".to_owned(),
             )]),
+            ..ClientSettings::default()
         };
         let text = s.to_toml();
         let (back, warnings) = ClientSettings::from_toml(&text);
@@ -3545,5 +3759,46 @@ mod tests {
             "minecraft"
         );
         assert_eq!(mod_id_from_translation_key("key.zzzmod.fly"), "zzzmod");
+    }
+
+    #[test]
+    fn visual_locale_smooth_zoom_and_skin_fields_round_trip_toml() {
+        let mut settings = ClientSettings::default();
+        settings.visual.preset = ClientVisualPreset::MeguNatural;
+        settings.visual.blocks_and_skins_3d = true;
+        settings.visual.world_effects = true;
+        settings.visual.world_effects_detail.water_splash = false;
+        settings.visual.world_effects_detail.cold_breath = false;
+        settings.visual.spatial_audio_3d = true;
+        settings.visual.camera_micro_motion = true;
+        settings.visual.cubic_3d_flora = true;
+        settings.visual.cubic_3d_blocks = true;
+        settings.visual.hybrid_cubic_clouds = true;
+        settings.visual.stellar_night_sky = true;
+        settings.locale = "ja_jp".to_owned();
+        settings.smooth_zoom = true;
+        settings.custom_skin_path = Some("/home/yuu/skins/megumin.png".to_owned());
+        settings.skin_model = "slim".to_owned();
+
+        let toml = settings.to_toml();
+        let (parsed, warnings) = ClientSettings::from_toml(&toml);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed.visual, settings.visual);
+        assert_eq!(parsed.locale, "ja_jp");
+        assert!(parsed.smooth_zoom);
+        assert_eq!(
+            parsed.custom_skin_path.as_deref(),
+            Some("/home/yuu/skins/megumin.png")
+        );
+        assert_eq!(parsed.skin_model, "slim");
+
+        // Backwards compatibility: an older TOML without the new keys keeps defaults.
+        let (legacy, legacy_warnings) = ClientSettings::from_toml("view_distance = 10\n");
+        assert!(legacy_warnings.is_empty());
+        assert_eq!(legacy.visual, ClientVisualSettings::default());
+        assert_eq!(legacy.locale, "en_us");
+        assert!(!legacy.smooth_zoom);
+        assert_eq!(legacy.custom_skin_path, None);
+        assert_eq!(legacy.skin_model, "auto");
     }
 }

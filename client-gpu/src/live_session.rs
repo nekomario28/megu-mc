@@ -10404,13 +10404,11 @@ impl LiveSession {
             return;
         };
         let vel = self.physics_state.vel;
-        // `yBodyRot` chases the movement heading and holds while idle —
-        // the same rule `Entity.aiStep` applies; the render-side
-        // interpolation owns the turn smoothing from there.
-        if vel[0].hypot(vel[2]) > 0.001 {
-            self.local_body_yaw_deg = Some(((-vel[0]).atan2(vel[2])).to_degrees() as f32);
-        }
-        let body_yaw = self.local_body_yaw_deg.unwrap_or(pose.yaw);
+        // Vanilla `LivingEntity.tickHeadTurn`: align torso to movement heading,
+        // flipping 180° when walking backward relative to `pose.yaw`, and clamp
+        // torso yaw within ±75° of head yaw so backing up never twists the neck.
+        let body_yaw = Self::tick_local_body_yaw(self.local_body_yaw_deg, pose.yaw, vel[0], vel[2]);
+        self.local_body_yaw_deg = Some(body_yaw);
         let held_stack = |slot: i32| {
             self.player_inventory
                 .get(&slot)
@@ -10437,6 +10435,15 @@ impl LiveSession {
                 }
             }
         }
+        let local_animation = if self.swinging {
+            let duration = i32::from(megu_client::world::ARM_SWING_TICKS);
+            let remaining = (duration - self.swing_time.max(0)).clamp(1, duration) as u8;
+            self.world.entity_animation_ticks.insert(eid, remaining);
+            Some(0u8)
+        } else {
+            self.world.entity_animation_ticks.remove(&eid);
+            None
+        };
         self.local_player_tracked = Some(TrackedEntity {
             eid,
             uuid: self.local_player_uuid.unwrap_or([0; 16]),
@@ -10454,10 +10461,44 @@ impl LiveSession {
                 .local_hurt
                 .as_ref()
                 .map_or(0, |hurt| (hurt.progress() * 10.0).round() as u8),
-            last_animation: None,
+            last_animation: local_animation,
             equipment_slots: equipment_mask,
             spawn_data: 0,
         });
+    }
+
+    /// Vanilla `LivingEntity.tickHeadTurn` (`yBodyRot` update): aligns torso yaw
+    /// with movement heading (flipping 180° when walking backward relative to
+    /// `head_yaw`) and clamps torso yaw within ±75° of `head_yaw`.
+    fn tick_local_body_yaw(prev_body_yaw: Option<f32>, head_yaw: f32, vx: f64, vz: f64) -> f32 {
+        fn wrap_deg(mut deg: f32) -> f32 {
+            deg %= 360.0;
+            if deg >= 180.0 {
+                deg -= 360.0;
+            }
+            if deg < -180.0 {
+                deg += 360.0;
+            }
+            deg
+        }
+        let mut body_yaw = prev_body_yaw.unwrap_or(head_yaw);
+        if vx.hypot(vz) > 0.001 {
+            let move_yaw = ((-vx).atan2(vz)).to_degrees() as f32;
+            let diff = wrap_deg(move_yaw - head_yaw);
+            let target_yaw = if diff.abs() > 90.0 {
+                wrap_deg(move_yaw + 180.0)
+            } else {
+                move_yaw
+            };
+            body_yaw = wrap_deg(body_yaw + wrap_deg(target_yaw - body_yaw) * 0.3);
+        }
+        let rel = wrap_deg(head_yaw - body_yaw);
+        if rel < -75.0 {
+            body_yaw = head_yaw + 75.0;
+        } else if rel > 75.0 {
+            body_yaw = head_yaw - 75.0;
+        }
+        wrap_deg(body_yaw)
     }
 
     /// `set_local_player_uuid` — inject the account uuid for sessions not
@@ -28348,6 +28389,29 @@ mod ride_pose_owner_tests {
             (total - expected).abs() < 1e-6,
             "the ride camera must advance by the mount's own motion \
              ({total} vs {expected}) — twice that is a double-applied tick"
+        );
+    }
+
+    #[test]
+    fn tick_local_body_yaw_clamps_within_75_deg_and_flips_backward_walk() {
+        // Walking straight backward (head facing +Z yaw=0, velocity along -Z):
+        // torso stays aligned forward instead of twisting 180 deg backwards.
+        let body = LiveSession::tick_local_body_yaw(Some(0.0), 0.0, 0.0, -0.2);
+        assert!(
+            body.abs() <= 1.0,
+            "backward walk must keep torso facing head yaw, got {body}"
+        );
+
+        // Turning head sharply while idle clamps body yaw within ±75 deg of head yaw.
+        let clamped_pos = LiveSession::tick_local_body_yaw(Some(0.0), 140.0, 0.0, 0.0);
+        assert!(
+            (140.0 - clamped_pos - 75.0).abs() < 1e-3,
+            "body yaw must trail head by at most 75 deg, got {clamped_pos}"
+        );
+        let clamped_neg = LiveSession::tick_local_body_yaw(Some(0.0), -140.0, 0.0, 0.0);
+        assert!(
+            (-140.0 - clamped_neg + 75.0).abs() < 1e-3,
+            "body yaw must lead head by at most 75 deg, got {clamped_neg}"
         );
     }
 }

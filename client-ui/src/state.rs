@@ -1705,6 +1705,10 @@ pub struct UiSettings {
     /// sub-screens (`fri`/`frf`/`frb`/`fra`/`fsz`), persisted through
     /// `options.txt`'s own key/value codec.
     pub vanilla: VanillaOptions,
+    /// Optional local custom skin PNG path (`None` = Mojang/default skin).
+    pub custom_skin_path: Option<String>,
+    /// Player arm model override (`"auto"`, `"wide"`, or `"slim"`).
+    pub skin_model: String,
 }
 
 impl Default for UiSettings {
@@ -1733,6 +1737,8 @@ impl Default for UiSettings {
             locale: BuiltinLocale::EnUs,
             visual: VisualStyleSettings::default(),
             vanilla: VanillaOptions::default(),
+            custom_skin_path: None,
+            skin_model: "auto".to_owned(),
         }
     }
 }
@@ -1811,6 +1817,17 @@ impl UiSettings {
                         applied = true;
                     }
                 }
+                "lang" => {
+                    if let Some(locale) = megu_core::i18n::parse_locale_code(value) {
+                        self.locale = locale;
+                        self.language = match locale {
+                            BuiltinLocale::EnUs => LanguageSetting::English,
+                            BuiltinLocale::JaJp => LanguageSetting::Japanese,
+                            _ => LanguageSetting::Auto,
+                        };
+                        applied = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1818,7 +1835,8 @@ impl UiSettings {
     }
 
     /// `options.txt` export for the five vanilla options sub-screens:
-    /// [`VanillaOptions::merge_options_txt`] plus the two aliased keys,
+    /// [`VanillaOptions::merge_options_txt`] plus the aliased keys
+    /// (`showSubtitles`, `menuBackgroundBlurriness`, `lang`),
     /// replacing owned keys in place and preserving everything else.
     pub fn merge_options_txt(&self, existing: &str) -> String {
         let mut body = self.vanilla.merge_options_txt(existing);
@@ -1831,11 +1849,12 @@ impl UiSettings {
                 "false"
             },
         );
-        options_txt_upsert(
+        body = options_txt_upsert(
             &body,
             "menuBackgroundBlurriness",
             &self.video.menu_background_blurriness.to_string(),
-        )
+        );
+        options_txt_upsert(&body, "lang", self.locale.code())
     }
 
     pub fn set_fov_deg(&mut self, value: u16) {
@@ -3728,6 +3747,10 @@ pub enum WidgetId {
     /// (`fri`/`frf`/`frb`/`fra`). Carries the [`VanillaOpt`] so click and
     /// keyboard adjust share one dispatch.
     VanillaOpt(VanillaOpt),
+    /// Cycle the local skin arm-width override (`auto` / `wide` / `slim`).
+    SkinModel,
+    /// Cycle the local custom PNG skin path (`None` + discovered `<game_dir>/skins/*.png`).
+    CustomSkin,
     /// `fsz` footer buttons: privacy statement / feedback URLs and the
     /// telemetry-data screen entry (`ad.k().a(...)` — Megu has no
     /// telemetry data screen, so `TelemetryShowData` is painted but
@@ -3999,6 +4022,8 @@ impl WidgetId {
                 | Self::FriendsShareMode
                 | Self::FriendSelected(_)
                 | Self::VanillaOpt(_)
+                | Self::SkinModel
+                | Self::CustomSkin
         )
     }
 
@@ -4654,6 +4679,9 @@ pub struct UiState {
     pub chat_session: ChatSession,
     /// Vertical scroll offsets for scrollable menu screens.
     pub menu_scroll: MenuScrollState,
+    /// Discovered local custom PNG skin paths (`<game_dir>/skins/*.png`) cycled
+    /// by `WidgetId::CustomSkin`.
+    pub custom_skin_candidates: Vec<String>,
 
     invite_counter: u64,
     fps_field_focused: bool,
@@ -4727,6 +4755,7 @@ impl Default for UiState {
             chat_scroll: crate::qol_helpers::ChatScrollLockState::default(),
             chat_session: ChatSession::default(),
             menu_scroll: MenuScrollState::default(),
+            custom_skin_candidates: Vec::new(),
             invite_counter: 0,
             fps_field_focused: false,
             fps_field_text: String::new(),
@@ -5596,8 +5625,9 @@ impl UiState {
             VanillaPage::Language => {
                 OPT_SUB_FIRST_ROW_Y + ALL_BUILTIN_LOCALES.len() as i32 * OPT_LANG_ROW_H
             }
-            // `fri` rows 0..=3 (7 parts + main hand, two per row).
-            VanillaPage::SkinCustomization => opt_sub_row_bottom(3, OPT_ROW_H),
+            // `fri` rows 0..=3 (7 parts + main hand, two per row) plus Megu's
+            // Skin Model / Custom Skin row (row 4) and hint line (row 5).
+            VanillaPage::SkinCustomization => opt_sub_row_bottom(5, OPT_ROW_H),
             // `frf` row 0 only.
             VanillaPage::Online => opt_sub_row_bottom(0, OPT_ROW_H),
             // `frb`'s 17 options fill rows 0..=8.
@@ -6890,6 +6920,50 @@ impl UiState {
                     .then(|| ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0));
                 let prior = self.settings.clone();
                 if opt.apply_activation(&mut self.settings, frac) {
+                    self.push_settings_undo(prior);
+                    vec![UiAction::SettingsChanged]
+                } else {
+                    Vec::new()
+                }
+            }
+            WidgetId::SkinModel => {
+                let prior = self.settings.clone();
+                self.settings.skin_model = match self
+                    .settings
+                    .skin_model
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "wide" | "classic" | "steve" => "slim".to_owned(),
+                    "slim" | "alex" => "auto".to_owned(),
+                    _ => "wide".to_owned(),
+                };
+                self.push_settings_undo(prior);
+                vec![UiAction::SettingsChanged]
+            }
+            WidgetId::CustomSkin => {
+                let prior = self.settings.clone();
+                let next = if self.custom_skin_candidates.is_empty() {
+                    None
+                } else {
+                    match self.settings.custom_skin_path.as_deref() {
+                        None => self.custom_skin_candidates.first().cloned(),
+                        Some(cur) => match self
+                            .custom_skin_candidates
+                            .iter()
+                            .position(|p| p == cur)
+                        {
+                            Some(idx) if idx + 1 < self.custom_skin_candidates.len() => {
+                                Some(self.custom_skin_candidates[idx + 1].clone())
+                            }
+                            Some(_) => None,
+                            None => self.custom_skin_candidates.first().cloned(),
+                        },
+                    }
+                };
+                if next != self.settings.custom_skin_path {
+                    self.settings.custom_skin_path = next;
                     self.push_settings_undo(prior);
                     vec![UiAction::SettingsChanged]
                 } else {
@@ -9819,5 +9893,21 @@ mod vanilla_option_settings_tests {
         assert_eq!(session.released_chat_entries(1.0), 0);
         session.advance_display_clock(20);
         assert_eq!(session.released_chat_entries(1.0), 2);
+    }
+
+    #[test]
+    fn options_txt_persists_and_restores_lang_locale() {
+        let settings = UiSettings {
+            locale: BuiltinLocale::JaJp,
+            language: LanguageSetting::Japanese,
+            ..UiSettings::default()
+        };
+        let merged = settings.merge_options_txt("fov:0.0\n");
+        assert!(merged.contains("lang:ja_jp"), "{merged}");
+
+        let mut restored = UiSettings::default();
+        assert!(restored.apply_options_txt(&merged));
+        assert_eq!(restored.locale, BuiltinLocale::JaJp);
+        assert_eq!(restored.language, LanguageSetting::Japanese);
     }
 }
