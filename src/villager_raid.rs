@@ -9148,6 +9148,7 @@ mod villager_raid_tests {
     /// `SnowGolem.aiStep`'s melt check is `getBiome(pos).is(BiomeTags.
     /// SNOW_GOLEM_MELTS)`; the tag data — hot overworld biomes and every
     /// vanilla nether biome — comes from the loaded packs, not a list.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn snow_golem_melts_tag_carries_hot_and_nether_biomes() {
         crate::test_support::require_vanilla_data();

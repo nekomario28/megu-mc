@@ -417,8 +417,8 @@ def case_rejected(binary, root):
         # And the socket ends rather than stalling the login thread.
         try:
             rest = client.socket.recv(1)
-        except socket.timeout:
-            raise ContractFailure("rejection-must-close-the-socket")
+        except socket.timeout as err:
+            raise ContractFailure("rejection-must-close-the-socket") from err
         require(rest == b"", f"rejection-trailing-bytes-{rest!r}")
 
         require(
