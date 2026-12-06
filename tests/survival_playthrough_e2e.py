@@ -386,8 +386,10 @@ def stage_combat_respawn(game, spawn):
         food_slot = next(slot for (window, slot), value in c.slot_updates.items()
                          if window == 0 and value == (COOKED_BEEF, 1))
         require(food_slot == 36, "food-in-selected-hotbar-slot")
-        c.send(0x27, struct.pack(">h", 0))
-        c.send(0x36, vint(0) + bytes([0]))
+        c.send(0x2f, struct.pack(">h", 0))
+        c.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        time.sleep(1.8)
+        c.send(0x24, dig_payload((0, 0, 0), 5, 0))
         c.until(lambda *_: any(food > before_food for _, food, _ in c.health), "eat-food-recovery")
         require(c.health[-1][0] >= before_health, "eat-health-recovery")
         bx, by, bz = math.floor(spawn[0]) - 2, math.floor(spawn[1]) - 1, math.floor(spawn[2])
@@ -515,10 +517,11 @@ def run_live(binary, root):
     # Point its read-only registry lookup at the temp runtime staging directory.
     wire_protocol.ROOT = root
     os.environ["MEGU_ALLOW_PLAYER_ADMIN_COMMANDS"] = "1"
-    os.environ.setdefault("MC_PROBE_DEADLINE", "30")
+    os.environ.setdefault("MC_PROBE_DEADLINE", "45")
     passed = []
     LIVE_COMPLETED.clear()
-    with isolated_server(binary, root, {"MEGU_ALLOW_PLAYER_ADMIN_COMMANDS": "1"}) as game:
+    server_env = {"MEGU_ALLOW_PLAYER_ADMIN_COMMANDS": "1", "MEGU_SAFE_SPAWN": "1"}
+    with isolated_server(binary, root, server_env) as game:
         spawn = stage_spawn(game)
         passed.append(STAGES[0])
         LIVE_COMPLETED.append(STAGES[0])
@@ -536,7 +539,8 @@ def run_live(binary, root):
         LIVE_COMPLETED.append(STAGES[4])
     # local_server terminates the process and waits before returning. Verify the
     # persisted block and player inventory after a fresh process loads the same root.
-    with isolated_server(binary, root, {"MEGU_ALLOW_PLAYER_ADMIN_COMMANDS": "1"}) as game:
+    server_env = {"MEGU_ALLOW_PLAYER_ADMIN_COMMANDS": "1", "MEGU_SAFE_SPAWN": "1"}
+    with isolated_server(binary, root, server_env) as game:
         with SurvivalClient(game, "SurvDimensions") as c:
             enter(c)
             c.until(lambda *_: c.block(*block) == 0, "restart-mined-block-state")

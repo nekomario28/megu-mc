@@ -667,9 +667,9 @@ check "a placed gravity block is scheduled by its own cell" \
   every_falling_block_becomes_an_entity_and_lands
 
 check "scheduled falling conversion queues air, not a ghost" \
-  src/main.rs '        note_block_update(px, py, pz, 0);
+  src/main.rs '        note_block_update_dim(dim, px, py, pz, 0);
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);' \
-  '        note_block_update(px, py, pz, st);
+  '        note_block_update_dim(dim, px, py, pz, st);
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);' \
   placing_unsupported_sand_queues_air_not_a_ghost
 
@@ -712,8 +712,7 @@ check "the light packet assembles spill into its floors" \
   registry_tests::sky_light_assembly_lights_through_an_opening_and_stops_at_a_barrier
 
 check "a knocked-out gravity block becomes an entity" \
-  src/main.rs '        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-        falling()
+  src/main.rs '        falling()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Fall {
@@ -725,7 +724,7 @@ check "a knocked-out gravity block becomes an entity" \
                 state: st,
                 time: 0,
             });' \
-  '        let _eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);' \
+  '        let _ = (eid, px, py, pz, st);' \
   concurrent_knockout_and_falling_conserve_blocks
 check "light sections start one below the world" \
   src/main.rs 'const LIGHT_MIN_Y: i32 = MIN_Y - 16;' \
@@ -744,10 +743,10 @@ check "a falling block passes through replaceable blocks" \
 # falsely covered; a cascade that can still exceed the depth would need its own
 # test and entry.
 check "a passing entity must not suppress a new block in the same cell" \
-  src/main.rs '        if !set_block_if(px, py, pz, 0, Some(st)) {
+  src/main.rs '        if !set_block_if_dim(dim, px, py, pz, 0, Some(st)) {
             return;
         }' \
-  '        if falling().lock().unwrap().iter().any(|f| f.x.floor() == px as f64 && f.y.floor() == py as f64 && f.z.floor() == pz as f64) { return; } if !set_block_if(px, py, pz, 0, Some(st)) {
+  '        if falling().lock().unwrap().iter().any(|f| f.x.floor() == px as f64 && f.y.floor() == py as f64 && f.z.floor() == pz as f64) { return; } if !set_block_if_dim(dim, px, py, pz, 0, Some(st)) {
             return;
         }' \
   a_new_block_in_a_passing_entity_cell_still_falls
@@ -765,8 +764,8 @@ check "gravity is 0.04 per tick, not doubled" \
   sand_falls_under_vanilla_gravity_until_it_lands
 
 check "a landed block is placed on the support's top face" \
-  src/main.rs '                landings.push((f, bx, support + 1, bz));' \
-  '                landings.push((f, bx, support + 2, bz));' \
+  src/main.rs '                landings.push((f, dim, bx, support + 1, bz));' \
+  '                landings.push((f, dim, bx, support + 2, bz));' \
   sand_falls_under_vanilla_gravity_until_it_lands
 
 check "a fast fall sweeps for a thin platform" \
@@ -801,7 +800,7 @@ check "a block that drops twice keeps its second drop" \
   a_potted_plant_drops_both_entries_the_asset_lists
 
 check "a falling block does not move in a cold chunk" \
-  src/main.rs '            if !region.is_warm(f.x as i32, f.z as i32) {
+  src/main.rs '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }' \
@@ -821,7 +820,9 @@ check "a knockout and a save in one tick conserve the column" \
   a_knockout_and_a_save_in_the_same_tick_conserve_the_block
 
 check "adjacent knockouts conserve every block" \
-  src/main.rs '            if fallable_state(current) && set_block_if(bx, top, bz, fa.state, Some(current)) {' \
+  src/main.rs '            if fallable_state(current)
+                && set_block_if_dim(dim, bx, top, bz, place_state, Some(current))
+            {' \
   '            if false {' \
   two_knockouts_of_adjacent_supports_conserve_every_block
 
@@ -831,11 +832,11 @@ check "a conversion does not leave a second drop behind" \
   a_save_during_entity_conversion_has_no_duplicate_drop
 
 check "a block in a cold chunk keeps its position across ticks" \
-  src/main.rs '            if !region.is_warm(f.x as i32, f.z as i32) {
+  src/main.rs '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
                 keep.push(f);
                 continue;
             }' \
-  '            if !region.is_warm(f.x as i32, f.z as i32) {
+  '            if dim == DimId::Overworld && !region.is_warm(f.x as i32, f.z as i32) {
             }' \
   region_change_mid_fall_keeps_the_entity
 check "breaking a chest drops the slots it owned" \
