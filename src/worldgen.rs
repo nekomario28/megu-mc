@@ -7726,6 +7726,7 @@ impl DfProg {
 /// one instruction set and one dispatch. `Push2`/`Store2`/`Done` appear only in
 /// `DfCols` lists, where every slot index was proved `< n2` at compile time.
 #[expect(clippy::too_many_arguments)]
+#[inline]
 fn df_run(
     ops: &[Op],
     g: &Gen,
@@ -7735,11 +7736,29 @@ fn df_run(
     z: i32,
     st: &mut [f64],
     v2: &mut [f64],
+    cm: Option<&mut FlatMemo>,
+) -> f64 {
+    df_run_from(ops, g, cc, x, y, z, st, v2, cm, 0, 0)
+}
+
+/// Scalar stack-machine resume from `(sp, pc)` with `st[0..sp]` already populated.
+/// Used by [`df_run`] (`sp = 0, pc = 0`) and by SIMD lane-divergence split-continue
+/// so divergent lanes never recompute instructions `0..pc`.
+#[expect(clippy::too_many_arguments)]
+fn df_run_from(
+    ops: &[Op],
+    g: &Gen,
+    cc: Option<&ChunkCols>,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: &mut [f64],
+    v2: &mut [f64],
     mut cm: Option<&mut FlatMemo>,
+    mut sp: usize,
+    mut pc: usize,
 ) -> f64 {
     {
-        let mut sp = 0usize;
-        let mut pc = 0usize;
         macro_rules! bin {
             ($e:expr) => {{
                 sp -= 1;
@@ -8462,8 +8481,141 @@ fn trilinear_x8(cells: &[f64], cc: &ChunkCols, x: i32, y: i32, z: i32) -> Option
     }))
 }
 
-/// The four-lane interpreter: `DfProg::run` with `__m256d` slots. `None` means a conditional
-/// jump found the lanes disagreeing, and the caller has to finish them one at a time.
+/// Maximum instructions per arm to predicate and blend inline on a divergent SIMD branch.
+#[cfg(target_arch = "x86_64")]
+const DF_MAX_PREDICATE_OPS: usize = 16;
+
+/// Check whether `slice` is a short, pure vector-arithmetic sequence whose stack depth
+/// starts at `base_sp + init_rel`, never reads below `base_sp`, never exceeds `DF4_SLOTS`,
+/// and ends at `base_sp + 1`.
+#[cfg(target_arch = "x86_64")]
+fn df_pure_slice_valid(slice: &[Op], base_sp: usize, init_rel: usize) -> bool {
+    let mut rel = init_rel;
+    for &op in slice {
+        let (need, add): (usize, isize) = match op {
+            Op::Push(_) | Op::Grad { .. } => (0, 1),
+            Op::Neg
+            | Op::Abs
+            | Op::Sq
+            | Op::Cube
+            | Op::HNeg
+            | Op::QNeg
+            | Op::Squeeze
+            | Op::Clamp { .. }
+            | Op::AddC(_)
+            | Op::MulC(_)
+            | Op::MinC(_)
+            | Op::MaxC(_) => (1, 0),
+            Op::Drop => (1, -1),
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max => (2, -1),
+            Op::Lerp => (3, -2),
+            _ => return false,
+        };
+        if rel < need {
+            return false;
+        }
+        let next = (rel as isize + add) as usize;
+        if base_sp + next > DF4_SLOTS {
+            return false;
+        }
+        rel = next;
+    }
+    rel == 1
+}
+
+/// Recognize a short pure-arithmetic diamond rooted at conditional branch `pc` jumping to
+/// `target`: `ops[pc+1 .. target-1]` ends with `Op::Jump(join)` and both arms
+/// (`ops[pc+1 .. target-1]` and `ops[target .. join]`) are pure vector ops producing one
+/// value at `st[base_sp]` without touching `st[..base_sp]`. Returns `Some(join)` on match.
+#[cfg(target_arch = "x86_64")]
+fn df_pure_diamond_join(
+    ops: &[Op],
+    pc: usize,
+    target: usize,
+    base_sp: usize,
+    init_rel: usize,
+) -> Option<usize> {
+    if target <= pc + 1 || target >= ops.len() {
+        return None;
+    }
+    let Op::Jump(join_u32) = ops[target - 1] else {
+        return None;
+    };
+    let join = join_u32 as usize;
+    if join <= target || join >= ops.len() {
+        return None;
+    }
+    let fall = &ops[pc + 1..target - 1];
+    let taken = &ops[target..join];
+    if fall.len() > DF_MAX_PREDICATE_OPS || taken.len() > DF_MAX_PREDICATE_OPS {
+        return None;
+    }
+    if df_pure_slice_valid(fall, base_sp, init_rel)
+        && df_pure_slice_valid(taken, base_sp, init_rel)
+    {
+        Some(join)
+    } else {
+        None
+    }
+}
+
+/// Finish four lanes in scalar [`df_run_from`] starting from a divergent branch at `sp`,
+/// reusing the already-computed stack `st[0..sp]` without restarting from instruction 0.
+///
+/// # Safety
+/// Slots `0..sp` of `st` must be initialized, and `prog.slots <= DF4_SLOTS`.
+#[cfg(target_arch = "x86_64")]
+#[expect(clippy::too_many_arguments)]
+unsafe fn finish4_scalar_from(
+    prog: &DfProg,
+    g: &Gen,
+    cc: Option<&ChunkCols>,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: &[std::mem::MaybeUninit<std::arch::x86_64::__m256d>; DF4_SLOTS],
+    sp: usize,
+    taken_mask: i32,
+    fall_pc: usize,
+    taken_pc: usize,
+) -> [f64; DF4] {
+    let mut lane_st = [[0.0f64; DF4_SLOTS]; DF4];
+    for (slot, item) in st.iter().enumerate().take(sp) {
+        // SAFETY: slots `0..sp` were initialized before reaching the branch.
+        let vals = v4_to_arr(unsafe { item.assume_init() });
+        for k in 0..DF4 {
+            lane_st[k][slot] = vals[k];
+        }
+    }
+    let slots = prog.slots;
+    let mut out = [0.0f64; DF4];
+    for (k, o) in out.iter_mut().enumerate() {
+        let lane_pc = if (taken_mask & (1 << k)) != 0 {
+            taken_pc
+        } else {
+            fall_pc
+        };
+        *o = df_run_from(
+            &prog.ops,
+            g,
+            cc,
+            x + k as i32,
+            y,
+            z,
+            &mut lane_st[k][..slots],
+            &mut [],
+            None,
+            sp,
+            lane_pc,
+        );
+    }
+    out
+}
+
+/// The four-lane interpreter: `DfProg::run` with `__m256d` slots. Divergent conditional
+/// branches predicate and blend short pure-arithmetic diamonds in-place with
+/// `_mm256_blendv_pd`, and otherwise split-continue each lane in scalar [`df_run_from`]
+/// from the branch point without recomputing instructions `0..pc`.
 ///
 /// # Safety
 /// The caller must have checked `is_x86_feature_detected!("avx2")`, and `prog.slots` must be
@@ -8478,13 +8630,38 @@ unsafe fn run4_avx2(
     y: i32,
     z: i32,
 ) -> Option<[f64; DF4]> {
+    let st = [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
+    // SAFETY: `avx2` is enabled by this function's `target_feature`, `sp = 0` requires no
+    // initialized slots, and the caller guaranteed `prog.slots <= DF4_SLOTS`.
+    unsafe { run4_avx2_from(prog, g, cc, x, y, z, st, 0, 0) }
+}
+
+/// Four-lane AVX2 interpreter resuming from `(sp, pc)` with `st[0..sp]` already populated.
+/// Called both by [`run4_avx2`] (`sp = 0, pc = 0`) and by [`run8_avx512`] when an 8-lane
+/// divergence leaves a uniform 4-lane half that can continue in AVX2 without restarting.
+///
+/// # Safety
+/// `is_x86_feature_detected!("avx2")` must hold, `prog.slots <= DF4_SLOTS`, and slots
+/// `0..sp` of `st` must be initialized.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(clippy::too_many_arguments)]
+unsafe fn run4_avx2_from(
+    prog: &DfProg,
+    g: &Gen,
+    cc: Option<&ChunkCols>,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut st: [std::mem::MaybeUninit<std::arch::x86_64::__m256d>; DF4_SLOTS],
+    mut sp: usize,
+    mut pc: usize,
+) -> Option<[f64; DF4]> {
     use std::arch::x86_64::*;
     unsafe {
         // Written before it is read: the program's compile-time depth and its runtime depth
         // agree (`DfProg::run` relies on the same invariant), so slot `sp` always holds a
         // value pushed earlier in the same evaluation.
-        let mut st: [std::mem::MaybeUninit<__m256d>; DF4_SLOTS] =
-            [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
         macro_rules! rd {
             ($i:expr) => {
                 st[$i].assume_init()
@@ -8497,8 +8674,6 @@ unsafe fn run4_avx2(
         }
         let lane_x = [x as f64, (x + 1) as f64, (x + 2) as f64, (x + 3) as f64];
         let yv = _mm256_set1_pd(y as f64);
-        let mut sp = 0usize;
-        let mut pc = 0usize;
         /// Two lane operands through one floating-point instruction.
         macro_rules! binop {
             ($f:ident) => {{
@@ -8542,6 +8717,145 @@ unsafe fn run4_avx2(
                 let r = _mm256_blendv_pd(r, _mm256_and_pd(a, b), _mm256_cmp_pd(a, b, _CMP_EQ_OQ));
                 let r = _mm256_blendv_pd(r, a, _mm256_cmp_pd(b, b, _CMP_UNORD_Q));
                 _mm256_blendv_pd(r, b, _mm256_cmp_pd(a, a, _CMP_UNORD_Q))
+            }};
+        }
+        /// Evaluate a verified pure-arithmetic arm `ops[start..end]` starting at `init_sp`
+        /// and return its top-of-stack result.
+        macro_rules! eval_pure_slice {
+            ($start:expr, $end:expr, $init_sp:expr) => {{
+                let mut psp: usize = $init_sp;
+                for &pop in &prog.ops[$start..$end] {
+                    match pop {
+                        Op::Push(v) => {
+                            wr!(psp, _mm256_set1_pd(v));
+                            psp += 1;
+                        }
+                        Op::Add => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm256_add_pd(a, b));
+                        }
+                        Op::Sub => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm256_sub_pd(a, b));
+                        }
+                        Op::Mul => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm256_mul_pd(a, b));
+                        }
+                        Op::Div => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm256_div_pd(a, b));
+                        }
+                        Op::Min => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, minv!(a, b));
+                        }
+                        Op::Max => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, maxv!(a, b));
+                        }
+                        Op::Neg => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm256_xor_pd(a, _mm256_set1_pd(-0.0)));
+                        }
+                        Op::Abs => {
+                            let a = rd!(psp - 1);
+                            let mask = _mm256_castsi256_pd(_mm256_set1_epi64x(
+                                0x7fff_ffff_ffff_ffffu64 as i64,
+                            ));
+                            wr!(psp - 1, _mm256_and_pd(a, mask));
+                        }
+                        Op::Sq => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm256_mul_pd(a, a));
+                        }
+                        Op::Cube => {
+                            let a = rd!(psp - 1);
+                            let sq = _mm256_mul_pd(a, a);
+                            wr!(psp - 1, _mm256_mul_pd(sq, a));
+                        }
+                        Op::HNeg => {
+                            let a = rd!(psp - 1);
+                            let half = _mm256_mul_pd(a, _mm256_set1_pd(0.5));
+                            let pos = _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_GT_OQ);
+                            wr!(psp - 1, _mm256_blendv_pd(half, a, pos));
+                        }
+                        Op::QNeg => {
+                            let a = rd!(psp - 1);
+                            let quarter = _mm256_mul_pd(a, _mm256_set1_pd(0.25));
+                            let pos = _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_GT_OQ);
+                            wr!(psp - 1, _mm256_blendv_pd(quarter, a, pos));
+                        }
+                        Op::Squeeze => {
+                            let a = rd!(psp - 1);
+                            let v = clampv!(a, -1.0, 1.0);
+                            let cube = _mm256_mul_pd(_mm256_mul_pd(v, v), v);
+                            let half = _mm256_div_pd(v, _mm256_set1_pd(2.0));
+                            let over = _mm256_div_pd(cube, _mm256_set1_pd(24.0));
+                            wr!(psp - 1, _mm256_sub_pd(half, over));
+                        }
+                        Op::Clamp { lo, hi } => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, clampv!(a, lo, hi));
+                        }
+                        Op::Lerp => {
+                            let s = rd!(psp - 1);
+                            let f = rd!(psp - 2);
+                            let a = rd!(psp - 3);
+                            psp -= 2;
+                            wr!(
+                                psp - 1,
+                                _mm256_add_pd(f, _mm256_mul_pd(a, _mm256_sub_pd(s, f)))
+                            );
+                        }
+                        Op::AddC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm256_add_pd(a, _mm256_set1_pd(c)));
+                        }
+                        Op::MulC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm256_mul_pd(a, _mm256_set1_pd(c)));
+                        }
+                        Op::MinC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, minv!(a, _mm256_set1_pd(c)));
+                        }
+                        Op::MaxC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, maxv!(a, _mm256_set1_pd(c)));
+                        }
+                        Op::Grad { fc, fv, tc, tv } => {
+                            let denom = _mm256_set1_pd(tc - fc);
+                            let t = _mm256_div_pd(_mm256_sub_pd(yv, _mm256_set1_pd(fc)), denom);
+                            let t = clampv!(t, 0.0, 1.0);
+                            wr!(
+                                psp,
+                                _mm256_add_pd(
+                                    _mm256_set1_pd(fv),
+                                    _mm256_mul_pd(t, _mm256_set1_pd(tv - fv))
+                                )
+                            );
+                            psp += 1;
+                        }
+                        Op::Drop => {
+                            psp -= 1;
+                        }
+                        _ => unreachable!("df_pure_diamond_join verified pure op"),
+                    }
+                }
+                rd!(psp - 1)
             }};
         }
         /// Eight `f64`s out of (or into) the stack, for the ops that have to be scalar.
@@ -8778,42 +9092,103 @@ unsafe fn run4_avx2(
                     let v = rd!(sp - 1);
                     let lo = _mm256_cmp_pd(v, _mm256_set1_pd(mi), _CMP_GE_OQ);
                     let hi = _mm256_cmp_pd(v, _mm256_set1_pd(ma), _CMP_LT_OQ);
-                    match _mm256_movemask_pd(_mm256_and_pd(lo, hi)) {
-                        0xF => {
-                            sp -= 1;
-                            pc += 1;
-                        }
-                        0 => {
-                            sp -= 1;
-                            pc = target as usize;
-                        }
-                        _ => return None, // lanes disagree: caller finishes scalar
+                    let in_range_vec = _mm256_and_pd(lo, hi);
+                    let in_range_mask = _mm256_movemask_pd(in_range_vec);
+                    sp -= 1;
+                    if in_range_mask == 0xF {
+                        pc += 1;
+                    } else if in_range_mask == 0 {
+                        pc = target as usize;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp, 0)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(sp, _mm256_blendv_pd(res_taken, res_fall, in_range_vec));
+                        sp += 1;
+                        pc = join;
+                    } else {
+                        let taken_mask = (!in_range_mask) & 0xF;
+                        return Some(finish4_scalar_from(
+                            prog,
+                            g,
+                            cc,
+                            x,
+                            y,
+                            z,
+                            &st,
+                            sp,
+                            taken_mask,
+                            pc + 1,
+                            target as usize,
+                        ));
                     }
                 }
                 Op::BranchLt { t, target } => {
                     let v = rd!(sp - 1);
-                    let mask = _mm256_movemask_pd(_mm256_cmp_pd(v, _mm256_set1_pd(t), _CMP_LT_OQ));
+                    let lt_vec = _mm256_cmp_pd(v, _mm256_set1_pd(t), _CMP_LT_OQ);
+                    let mask = _mm256_movemask_pd(lt_vec);
                     sp -= 1;
                     if mask == 0xF {
                         pc = target as usize;
                     } else if mask == 0 {
                         pc += 1;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp, 0)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(sp, _mm256_blendv_pd(res_fall, res_taken, lt_vec));
+                        sp += 1;
+                        pc = join;
                     } else {
-                        return None;
+                        return Some(finish4_scalar_from(
+                            prog,
+                            g,
+                            cc,
+                            x,
+                            y,
+                            z,
+                            &st,
+                            sp,
+                            mask,
+                            pc + 1,
+                            target as usize,
+                        ));
                     }
                 }
                 Op::BranchZero { target } => {
                     let v = rd!(sp - 1);
                     // `== 0.0` is true for both zeros and false for NaN, which is
                     // what the ordered-equal compare answers too.
-                    let mask =
-                        _mm256_movemask_pd(_mm256_cmp_pd(v, _mm256_setzero_pd(), _CMP_EQ_OQ));
+                    let eq_vec = _mm256_cmp_pd(v, _mm256_setzero_pd(), _CMP_EQ_OQ);
+                    let mask = _mm256_movemask_pd(eq_vec);
                     if mask == 0xF {
                         pc = target as usize;
                     } else if mask == 0 {
                         pc += 1;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp - 1, 1)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        wr!(sp - 1, v);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(sp - 1, _mm256_blendv_pd(res_fall, res_taken, eq_vec));
+                        pc = join;
                     } else {
-                        return None;
+                        return Some(finish4_scalar_from(
+                            prog,
+                            g,
+                            cc,
+                            x,
+                            y,
+                            z,
+                            &st,
+                            sp,
+                            mask,
+                            pc + 1,
+                            target as usize,
+                        ));
                     }
                 }
                 Op::Jump(target) => pc = target as usize,
@@ -8833,9 +9208,12 @@ unsafe fn run4_avx2(
     }
 }
 
-/// The eight-lane interpreter: `DfProg::run` with `__m512d` slots (layer A2-c). `None`
-/// means a conditional jump found the lanes disagreeing, and the caller finishes the group
-/// through two `eval_x4` calls. Every arithmetic op is the plain IEEE-754 operation (NO FMA),
+/// The eight-lane interpreter: `DfProg::run` with `__m512d` slots (layer A2-c). Divergent
+/// conditional branches predicate and blend short pure-arithmetic diamonds in-place with
+/// `_mm512_mask_blend_pd`; otherwise the live stack is split into its lower and upper
+/// four-lane halves at the branch point without restarting from instruction 0, continuing any
+/// uniform half in 4-wide AVX2 (`run4_avx2_from`) and any still-mixed half in scalar
+/// (`finish4_scalar_from`). Every arithmetic op is the plain IEEE-754 operation (NO FMA),
 /// and the compare/blend sequences mirror `run4_avx2` exactly, so the eight results are the
 /// eight `DfProg::run` results bit for bit - including the two zeros and NaN.
 ///
@@ -8935,6 +9313,208 @@ unsafe fn run8_avx512(
                 let b = v8_to_arr(rd!(sp - 2));
                 let a = v8_to_arr(rd!(sp - 3));
                 (a, b, c)
+            }};
+        }
+        /// Evaluate a verified pure-arithmetic arm `ops[start..end]` starting at `init_sp`
+        /// and return its top-of-stack result.
+        macro_rules! eval_pure_slice {
+            ($start:expr, $end:expr, $init_sp:expr) => {{
+                let mut psp: usize = $init_sp;
+                for &pop in &prog.ops[$start..$end] {
+                    match pop {
+                        Op::Push(v) => {
+                            wr!(psp, _mm512_set1_pd(v));
+                            psp += 1;
+                        }
+                        Op::Add => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm512_add_pd(a, b));
+                        }
+                        Op::Sub => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm512_sub_pd(a, b));
+                        }
+                        Op::Mul => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm512_mul_pd(a, b));
+                        }
+                        Op::Div => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, _mm512_div_pd(a, b));
+                        }
+                        Op::Min => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, minv!(a, b));
+                        }
+                        Op::Max => {
+                            let b = rd!(psp - 1);
+                            let a = rd!(psp - 2);
+                            psp -= 1;
+                            wr!(psp - 1, maxv!(a, b));
+                        }
+                        Op::Neg => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm512_xor_pd(a, negzero));
+                        }
+                        Op::Abs => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm512_and_pd(a, abs_mask));
+                        }
+                        Op::Sq => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm512_mul_pd(a, a));
+                        }
+                        Op::Cube => {
+                            let a = rd!(psp - 1);
+                            let sq = _mm512_mul_pd(a, a);
+                            wr!(psp - 1, _mm512_mul_pd(sq, a));
+                        }
+                        Op::HNeg => {
+                            let a = rd!(psp - 1);
+                            let half = _mm512_mul_pd(a, _mm512_set1_pd(0.5));
+                            let pos = _mm512_cmp_pd_mask(a, zero, _CMP_GT_OQ);
+                            wr!(psp - 1, _mm512_mask_blend_pd(pos, half, a));
+                        }
+                        Op::QNeg => {
+                            let a = rd!(psp - 1);
+                            let quarter = _mm512_mul_pd(a, _mm512_set1_pd(0.25));
+                            let pos = _mm512_cmp_pd_mask(a, zero, _CMP_GT_OQ);
+                            wr!(psp - 1, _mm512_mask_blend_pd(pos, quarter, a));
+                        }
+                        Op::Squeeze => {
+                            let a = rd!(psp - 1);
+                            let v = clampv!(a, -1.0, 1.0);
+                            let cube = _mm512_mul_pd(_mm512_mul_pd(v, v), v);
+                            let half = _mm512_div_pd(v, _mm512_set1_pd(2.0));
+                            let over = _mm512_div_pd(cube, _mm512_set1_pd(24.0));
+                            wr!(psp - 1, _mm512_sub_pd(half, over));
+                        }
+                        Op::Clamp { lo, hi } => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, clampv!(a, lo, hi));
+                        }
+                        Op::Lerp => {
+                            let s = rd!(psp - 1);
+                            let f = rd!(psp - 2);
+                            let a = rd!(psp - 3);
+                            psp -= 2;
+                            wr!(
+                                psp - 1,
+                                _mm512_add_pd(f, _mm512_mul_pd(a, _mm512_sub_pd(s, f)))
+                            );
+                        }
+                        Op::AddC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm512_add_pd(a, _mm512_set1_pd(c)));
+                        }
+                        Op::MulC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, _mm512_mul_pd(a, _mm512_set1_pd(c)));
+                        }
+                        Op::MinC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, minv!(a, _mm512_set1_pd(c)));
+                        }
+                        Op::MaxC(c) => {
+                            let a = rd!(psp - 1);
+                            wr!(psp - 1, maxv!(a, _mm512_set1_pd(c)));
+                        }
+                        Op::Grad { fc, fv, tc, tv } => {
+                            let denom = _mm512_set1_pd(tc - fc);
+                            let t = _mm512_div_pd(_mm512_sub_pd(yv, _mm512_set1_pd(fc)), denom);
+                            let t = clampv!(t, 0.0, 1.0);
+                            wr!(
+                                psp,
+                                _mm512_add_pd(
+                                    _mm512_set1_pd(fv),
+                                    _mm512_mul_pd(t, _mm512_set1_pd(tv - fv))
+                                )
+                            );
+                            psp += 1;
+                        }
+                        Op::Drop => {
+                            psp -= 1;
+                        }
+                        _ => unreachable!("df_pure_diamond_join verified pure op"),
+                    }
+                }
+                rd!(psp - 1)
+            }};
+        }
+        /// Split the 8-lane live stack `st[0..sp]` into lower and upper 4-lane halves at a
+        /// divergent branch, continuing any uniform 4-lane half in AVX2 (`run4_avx2_from`)
+        /// and any still-mixed half in scalar (`finish4_scalar_from`) without restarting
+        /// from instruction 0.
+        macro_rules! split_continue_8 {
+            ($taken_mask:expr, $fall_pc:expr, $taken_pc:expr) => {{
+                let taken_mask: u8 = $taken_mask;
+                let fall_pc: usize = $fall_pc;
+                let taken_pc: usize = $taken_pc;
+                let mut st_lo: [std::mem::MaybeUninit<__m256d>; DF4_SLOTS] =
+                    [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
+                let mut st_hi: [std::mem::MaybeUninit<__m256d>; DF4_SLOTS] =
+                    [std::mem::MaybeUninit::uninit(); DF4_SLOTS];
+                for slot in 0..sp {
+                    let a = v8_to_arr(rd!(slot));
+                    st_lo[slot] =
+                        std::mem::MaybeUninit::new(v4_from_arr([a[0], a[1], a[2], a[3]]));
+                    st_hi[slot] =
+                        std::mem::MaybeUninit::new(v4_from_arr([a[4], a[5], a[6], a[7]]));
+                }
+                let lo_mask = taken_mask & 0x0F;
+                let hi_mask = taken_mask >> 4;
+                let has_avx2 = df4_avx2();
+                let lo = if lo_mask == 0x0F && has_avx2 {
+                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, sp, taken_pc)?
+                } else if lo_mask == 0x00 && has_avx2 {
+                    run4_avx2_from(prog, g, cc, x, y, z, st_lo, sp, fall_pc)?
+                } else {
+                    finish4_scalar_from(
+                        prog,
+                        g,
+                        cc,
+                        x,
+                        y,
+                        z,
+                        &st_lo,
+                        sp,
+                        i32::from(lo_mask),
+                        fall_pc,
+                        taken_pc,
+                    )
+                };
+                let hi = if hi_mask == 0x0F && has_avx2 {
+                    run4_avx2_from(prog, g, cc, x + DF4 as i32, y, z, st_hi, sp, taken_pc)?
+                } else if hi_mask == 0x00 && has_avx2 {
+                    run4_avx2_from(prog, g, cc, x + DF4 as i32, y, z, st_hi, sp, fall_pc)?
+                } else {
+                    finish4_scalar_from(
+                        prog,
+                        g,
+                        cc,
+                        x + DF4 as i32,
+                        y,
+                        z,
+                        &st_hi,
+                        sp,
+                        i32::from(hi_mask),
+                        fall_pc,
+                        taken_pc,
+                    )
+                };
+                return Some(std::array::from_fn(|k| {
+                    if k < DF4 { lo[k] } else { hi[k - DF4] }
+                }));
             }};
         }
         loop {
@@ -9149,20 +9729,29 @@ unsafe fn run8_avx512(
                 Op::BranchOut { mi, ma, target } => {
                     // `t >= mi && t < ma` with ordered-quiet compares, exactly as in
                     // `run4_avx2` and the scalar `run`: NaN answers false in both, so it
-                    // takes the "out of range" branch. The eight lanes must all agree.
+                    // takes the "out of range" branch.
                     let v = rd!(sp - 1);
                     let lo = _mm512_cmp_pd_mask(v, _mm512_set1_pd(mi), _CMP_GE_OQ);
                     let hi = _mm512_cmp_pd_mask(v, _mm512_set1_pd(ma), _CMP_LT_OQ);
-                    match lo & hi {
-                        0xFF => {
-                            sp -= 1;
-                            pc += 1;
-                        }
-                        0 => {
-                            sp -= 1;
-                            pc = target as usize;
-                        }
-                        _ => return None, // lanes disagree: caller finishes on eval_x4
+                    let in_range_mask = lo & hi;
+                    sp -= 1;
+                    if in_range_mask == 0xFF {
+                        pc += 1;
+                    } else if in_range_mask == 0 {
+                        pc = target as usize;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp, 0)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(
+                            sp,
+                            _mm512_mask_blend_pd(in_range_mask, res_taken, res_fall)
+                        );
+                        sp += 1;
+                        pc = join;
+                    } else {
+                        split_continue_8!(!in_range_mask, pc + 1, target as usize);
                     }
                 }
                 Op::BranchLt { t, target } => {
@@ -9173,8 +9762,16 @@ unsafe fn run8_avx512(
                         pc = target as usize;
                     } else if mask == 0 {
                         pc += 1;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp, 0)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(sp, _mm512_mask_blend_pd(mask, res_fall, res_taken));
+                        sp += 1;
+                        pc = join;
                     } else {
-                        return None;
+                        split_continue_8!(mask, pc + 1, target as usize);
                     }
                 }
                 Op::BranchZero { target } => {
@@ -9186,8 +9783,16 @@ unsafe fn run8_avx512(
                         pc = target as usize;
                     } else if mask == 0 {
                         pc += 1;
+                    } else if let Some(join) =
+                        df_pure_diamond_join(&prog.ops, pc, target as usize, sp - 1, 1)
+                    {
+                        let res_fall = eval_pure_slice!(pc + 1, target as usize - 1, sp);
+                        wr!(sp - 1, v);
+                        let res_taken = eval_pure_slice!(target as usize, join, sp);
+                        wr!(sp - 1, _mm512_mask_blend_pd(mask, res_fall, res_taken));
+                        pc = join;
                     } else {
-                        return None;
+                        split_continue_8!(mask, pc + 1, target as usize);
                     }
                 }
                 Op::Jump(target) => pc = target as usize,
@@ -17261,6 +17866,83 @@ pub fn terrain_section(
     terrain_section_dim(active_dim(), cx, sy, cz, populate)
 }
 
+/// One 16³ section's block-state rows returned by [`terrain_column_sections_dim`]:
+/// either borrowing an unmodified cached `Arc` from `terr_c` (avoiding a 16 KiB copy
+/// when no feature overrides touch this section) or owning a freshly filled /
+/// feature-overridden `Box`.
+pub enum TerrainSectionRows {
+    Shared(std::sync::Arc<[u32; 4096]>),
+    Owned(Box<[u32; 4096]>),
+}
+
+impl std::ops::Deref for TerrainSectionRows {
+    type Target = [u32; 4096];
+
+    fn deref(&self) -> &[u32; 4096] {
+        match self {
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Owned(boxed) => boxed.as_ref(),
+        }
+    }
+}
+
+/// Apply feature-layer overrides for section offset `first` onto `rows`, copying a
+/// [`TerrainSectionRows::Shared`] `Arc` only if at least one override falls inside
+/// `[first, first + 4096)`.
+fn apply_feat_bucket(
+    rows: TerrainSectionRows,
+    bucket: Option<&CoordMap<u32, u32>>,
+    first: u32,
+) -> TerrainSectionRows {
+    let Some(bucket) = bucket else {
+        return rows;
+    };
+    if bucket.is_empty() {
+        return rows;
+    }
+    match rows {
+        TerrainSectionRows::Owned(mut arr) => {
+            if bucket.capacity() < arr.len() {
+                for (&k, &st) in bucket {
+                    if let Some(cell) = arr.get_mut(k.wrapping_sub(first) as usize) {
+                        *cell = st;
+                    }
+                }
+            } else {
+                for (i, cell) in arr.iter_mut().enumerate() {
+                    if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
+                        *cell = st;
+                    }
+                }
+            }
+            TerrainSectionRows::Owned(arr)
+        }
+        TerrainSectionRows::Shared(arc) => {
+            let mut owned: Option<Box<[u32; 4096]>> = None;
+            if bucket.capacity() < 4096 {
+                for (&k, &st) in bucket {
+                    let idx = k.wrapping_sub(first) as usize;
+                    if idx < 4096 {
+                        let arr = owned.get_or_insert_with(|| Box::new(*arc.as_ref()));
+                        arr[idx] = st;
+                    }
+                }
+            } else {
+                for i in 0..4096usize {
+                    if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
+                        let arr = owned.get_or_insert_with(|| Box::new(*arc.as_ref()));
+                        arr[i] = st;
+                    }
+                }
+            }
+            match owned {
+                Some(arr) => TerrainSectionRows::Owned(arr),
+                None => TerrainSectionRows::Shared(arc),
+            }
+        }
+    }
+}
+
 /// [`terrain_section`] for one dimension: the streaming seam.
 ///
 /// The section a caller serves belongs to a dimension, and that dimension's generator is the
@@ -17282,18 +17964,54 @@ pub fn terrain_section_dim(
     gg.as_mut()?.terrain_section_at(cx, sy, cz, populate).into()
 }
 
+/// Batch [`terrain_section_dim`] for an entire chunk column `min_y..top` (step 16),
+/// acquiring `gen_lock_dim(dimension)` once instead of once per section and returning
+/// [`TerrainSectionRows::Shared`] directly whenever no feature overrides mutate a cached
+/// `terr_c` section.
+pub fn terrain_column_sections_dim(
+    dimension: DimId,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    top: i32,
+    populate: impl FnMut(&mut Gen, i32, i32),
+) -> Option<Vec<(i32, TerrainSectionRows)>> {
+    if min_y >= top {
+        return Some(Vec::new());
+    }
+    if let Some(first_sec) = custom_terrain_section(dimension, cx, min_y, cz) {
+        let cap = ((top - min_y) / 16) as usize;
+        let mut out = Vec::with_capacity(cap);
+        out.push((min_y, TerrainSectionRows::Owned(first_sec)));
+        let mut sy = min_y + 16;
+        while sy < top {
+            if let Some(sec) = custom_terrain_section(dimension, cx, sy, cz) {
+                out.push((sy, TerrainSectionRows::Owned(sec)));
+            }
+            sy += 16;
+        }
+        return Some(out);
+    }
+    ensure_dim_generator(dimension);
+    let mut gg = gen_lock_dim(dimension);
+    Some(
+        gg.as_mut()?
+            .terrain_column_sections_at(cx, cz, min_y, top, populate),
+    )
+}
+
 impl Gen {
-    /// [`terrain_section`] for one generator, without taking the registry's lock. The two
-    /// halves are described there; this is the same body so a test can compare a prefetched
-    /// arm and a serial arm on two independent generators.
-    pub(crate) fn terrain_section_at(
+    /// Shared per-section implementation returning [`TerrainSectionRows`]: borrows an
+    /// unmodified cached `Arc` from `terr_c` when no feature overrides touch this section,
+    /// and otherwise produces an owned `Box<[u32; 4096]>`.
+    fn terrain_section_rows_at(
         &mut self,
         cx: i32,
         sy: i32,
         cz: i32,
-        mut populate: impl FnMut(&mut Gen, i32, i32),
-    ) -> Box<[u32; 4096]> {
-        let mut arr: Box<[u32; 4096]> = match self.terr_c.get(&(cx, sy, cz)) {
+        populate: &mut impl FnMut(&mut Gen, i32, i32),
+    ) -> TerrainSectionRows {
+        let rows = match self.terr_c.get(&(cx, sy, cz)) {
             Some(rows) => {
                 // M3 P1a M2/M4: the store answered, so this section's fill is not repeated and
                 // the row is no longer "waiting for its consumer".
@@ -17301,16 +18019,13 @@ impl Gen {
                 if m3_on() {
                     self.terr_pending.remove(&(cx, sy, cz));
                 }
-                // P1b: the store, the worker that built the row and any other consumer share
-                // the array; the feature pass below writes into it, so this is the one copy
-                // out of the `Arc` (16 KiB per served section, against a fresh fill).
-                Box::new(*rows.as_ref())
+                TerrainSectionRows::Shared(std::sync::Arc::clone(rows))
             }
             None => {
                 // M4: the owner filled a section the store did not have. At `jobs=1` a prefetch
                 // round always installs, so this counts genuinely-missed sections only.
                 m3_inc(M3_TERR_MISS);
-                match self.cols(cx, cz) {
+                let arr = match self.cols(cx, cz) {
                     Some(cc) => {
                         let mut arr = Box::new([0; 4096]);
                         let marks = self.base_section_rows(&cc, cx, sy, cz, &mut arr);
@@ -17318,34 +18033,20 @@ impl Gen {
                         arr
                     }
                     None => Box::new([0u32; 4096]),
-                }
+                };
+                TerrainSectionRows::Owned(arr)
             }
         };
         // Once population is settled, reading the section neither dispatches nor
         // evicts anything. Apply the chunk's overrides without the per-cell lookups
         // of the population latch and outer chunk map.
         let key = (cx, cz);
+        let first = ((sy - self.min_y) as u32) << 8;
         if self.pop_region.is_none()
             && self.pop_done.contains(&key)
             && self.feat_ord.len() <= FEATURE_BUCKET_BOUND
         {
-            if let Some(bucket) = self.feat_c.get(&key) {
-                let first = ((sy - self.min_y) as u32) << 8;
-                if bucket.capacity() < arr.len() {
-                    for (&k, &st) in bucket {
-                        if let Some(cell) = arr.get_mut(k.wrapping_sub(first) as usize) {
-                            *cell = st;
-                        }
-                    }
-                } else {
-                    for (i, cell) in arr.iter_mut().enumerate() {
-                        if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
-                            *cell = st;
-                        }
-                    }
-                }
-            }
-            return arr;
+            return apply_feat_bucket(rows, self.feat_c.get(&key), first);
         }
         // The first `feat_state` call settles this chunk's population - its own pass
         // plus the 3x3 writers `populate_request_box` covers, or the whole
@@ -17361,28 +18062,49 @@ impl Gen {
         loop {
             // The first cell's own answer is discarded on purpose: the bucket pass
             // below writes the same value at the same index.
-            let _ = self.feat_state(x0, y0, z0, &mut populate);
+            let _ = self.feat_state(x0, y0, z0, &mut *populate);
             if self.pop_done.contains(&key) {
                 break;
             }
         }
-        if let Some(bucket) = self.feat_c.get(&key) {
-            let first = ((sy - self.min_y) as u32) << 8;
-            if bucket.capacity() < arr.len() {
-                for (&k, &st) in bucket {
-                    if let Some(cell) = arr.get_mut(k.wrapping_sub(first) as usize) {
-                        *cell = st;
-                    }
-                }
-            } else {
-                for (i, cell) in arr.iter_mut().enumerate() {
-                    if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
-                        *cell = st;
-                    }
-                }
-            }
+        apply_feat_bucket(rows, self.feat_c.get(&key), first)
+    }
+
+    /// [`terrain_section`] for one generator, without taking the registry's lock. The two
+    /// halves are described there; this is the same body so a test can compare a prefetched
+    /// arm and a serial arm on two independent generators.
+    pub(crate) fn terrain_section_at(
+        &mut self,
+        cx: i32,
+        sy: i32,
+        cz: i32,
+        mut populate: impl FnMut(&mut Gen, i32, i32),
+    ) -> Box<[u32; 4096]> {
+        match self.terrain_section_rows_at(cx, sy, cz, &mut populate) {
+            TerrainSectionRows::Owned(arr) => arr,
+            TerrainSectionRows::Shared(arc) => Box::new(*arc.as_ref()),
         }
-        arr
+    }
+
+    /// Batch [`terrain_section_rows_at`] across an entire chunk column `min_y..top` (step 16)
+    /// under one mutable borrow of `self`.
+    pub(crate) fn terrain_column_sections_at(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        min_y: i32,
+        top: i32,
+        mut populate: impl FnMut(&mut Gen, i32, i32),
+    ) -> Vec<(i32, TerrainSectionRows)> {
+        let cap = ((top - min_y).max(0) / 16) as usize;
+        let mut out = Vec::with_capacity(cap);
+        let mut sy = min_y;
+        while sy < top {
+            let rows = self.terrain_section_rows_at(cx, sy, cz, &mut populate);
+            out.push((sy, rows));
+            sy += 16;
+        }
+        out
     }
 }
 
@@ -26324,8 +27046,9 @@ mod wg_tests {
         }
     }
 
-    /// A lane-divergent conditional must bail out of the 8-lane arm; the two `eval_x4` halves
-    /// it falls back to must still answer all eight positions bit for bit.
+    /// Lane-divergent conditionals in `run4_avx2` and `run8_avx512` (both early-halt
+    /// split-continue and pure-arithmetic diamond predication + blend) must return
+    /// `Some(...)` directly and match scalar `DfProg::eval` bit for bit.
     #[test]
     fn a2c_run8_mixed_branches_fall_back_to_eval_x4_bit_for_bit() {
         // Touches process-global server state; serialized on the world guard.
@@ -26365,19 +27088,52 @@ mod wg_tests {
                 assert_eq!(
                     want[k].to_bits(),
                     got[k].to_bits(),
-                    "{what} fallback lane {k}"
+                    "{what} eval_x8 lane {k}"
+                );
+            }
+            let got_lo = prog.eval_x4(&g, None, x, y, z);
+            let got_hi = prog.eval_x4(&g, None, x + DF4 as i32, y, z);
+            for k in 0..DF4 {
+                assert_eq!(
+                    want[k].to_bits(),
+                    got_lo[k].to_bits(),
+                    "{what} eval_x4 lo lane {k}"
+                );
+                assert_eq!(
+                    want[k + DF4].to_bits(),
+                    got_hi[k].to_bits(),
+                    "{what} eval_x4 hi lane {k}"
                 );
             }
             #[cfg(target_arch = "x86_64")]
+            if df4_avx2() {
+                let d_lo = unsafe { run4_avx2(&prog, &g, None, x, y, z) }
+                    .expect("run4_avx2 must handle divergent branches directly");
+                let d_hi = unsafe { run4_avx2(&prog, &g, None, x + DF4 as i32, y, z) }
+                    .expect("run4_avx2 must handle divergent branches directly");
+                for k in 0..DF4 {
+                    assert_eq!(want[k].to_bits(), d_lo[k].to_bits(), "{what} run4 lo {k}");
+                    assert_eq!(
+                        want[k + DF4].to_bits(),
+                        d_hi[k].to_bits(),
+                        "{what} run4 hi {k}"
+                    );
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
             if df8_avx512() {
-                let direct = unsafe { run8_avx512(&prog, &g, None, x, y, z) };
-                assert!(
-                    direct.is_none(),
-                    "{what}: mixed lanes must bail out of run8"
-                );
+                let direct = unsafe { run8_avx512(&prog, &g, None, x, y, z) }
+                    .expect("run8_avx512 must handle divergent branches directly");
+                for k in 0..DF8 {
+                    assert_eq!(
+                        want[k].to_bits(),
+                        direct[k].to_bits(),
+                        "{what} run8 direct lane {k}"
+                    );
+                }
             }
         };
-        // BranchLt with a cut strictly between the lane values.
+        // BranchLt with a cut strictly between the lane values (early-halt split-continue).
         check(
             vec![
                 Op::Push(0.0),
@@ -26394,9 +27150,9 @@ mod wg_tests {
                 Op::Push(0.0),
                 Op::Halt,
             ],
-            "branch_lt",
+            "branch_lt_halt",
         );
-        // BranchOut with a lower bound strictly between the lane values.
+        // BranchOut with a lower bound strictly between the lane values (early-halt split-continue).
         check(
             vec![
                 Op::Push(0.0),
@@ -26417,9 +27173,9 @@ mod wg_tests {
                 Op::Push(0.0),
                 Op::Halt,
             ],
-            "branch_out",
+            "branch_out_halt",
         );
-        // BranchZero: subtract lane 0's value so exactly that lane becomes +0.0.
+        // BranchZero: subtract lane 0's value so exactly that lane becomes +0.0 (early-halt).
         check(
             vec![
                 Op::Push(0.0),
@@ -26439,7 +27195,126 @@ mod wg_tests {
                 Op::Push(0.0),
                 Op::Halt,
             ],
-            "branch_zero",
+            "branch_zero_halt",
+        );
+        // Pure-arithmetic diamond BranchOut with live value underneath on the stack and
+        // post-join arithmetic (exercises in-place blend without leaving SIMD).
+        check(
+            vec![
+                Op::Push(10.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Noise {
+                    ni: 0,
+                    xzs: 1.0,
+                    ys: 0.0,
+                },
+                Op::BranchOut {
+                    mi: mid,
+                    ma: 1.0e9,
+                    target: 9,
+                },
+                Op::Push(2.5),
+                Op::AddC(0.25),
+                Op::Jump(11),
+                Op::Push(-3.0),
+                Op::MulC(0.5),
+                Op::Add,
+                Op::Halt,
+            ],
+            "branch_out_diamond",
+        );
+        // Pure-arithmetic diamond BranchLt with post-join arithmetic.
+        check(
+            vec![
+                Op::Push(5.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Noise {
+                    ni: 0,
+                    xzs: 1.0,
+                    ys: 0.0,
+                },
+                Op::BranchLt { t: mid, target: 9 },
+                Op::Push(4.0),
+                Op::Sq,
+                Op::Jump(11),
+                Op::Push(-2.0),
+                Op::Cube,
+                Op::Sub,
+                Op::Halt,
+            ],
+            "branch_lt_diamond",
+        );
+        // Pure-arithmetic diamond BranchZero (emit_div shape): lane 0 has divisor +0.0,
+        // other lanes divide 7.5 by their non-zero divisor, followed by post-join Add.
+        check(
+            vec![
+                Op::Push(1.25),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Noise {
+                    ni: 0,
+                    xzs: 1.0,
+                    ys: 0.0,
+                },
+                Op::AddC(-vals[0]),
+                Op::BranchZero { target: 10 },
+                Op::Push(7.5),
+                Op::Div,
+                Op::Jump(12),
+                Op::Drop,
+                Op::Push(0.0),
+                Op::Add,
+                Op::Halt,
+            ],
+            "branch_zero_div_diamond",
+        );
+        // Non-diamond divergent branch with Noise inside an arm and a live pre-branch stack
+        // value, plus half-uniform split when cut separates lower 4 or upper 4 lanes.
+        let lo4_max = vals[..DF4]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let hi4_min = vals[DF4..].iter().copied().fold(f64::INFINITY, f64::min);
+        let split_cut = if lo4_max < hi4_min {
+            lo4_max + (hi4_min - lo4_max) * 0.5
+        } else {
+            mid
+        };
+        check(
+            vec![
+                Op::Push(3.5),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Noise {
+                    ni: 0,
+                    xzs: 1.0,
+                    ys: 0.0,
+                },
+                Op::BranchLt {
+                    t: split_cut,
+                    target: 12,
+                },
+                Op::Push(1.0),
+                Op::Push(0.0),
+                Op::Push(0.0),
+                Op::Noise {
+                    ni: 0,
+                    xzs: 0.5,
+                    ys: 0.0,
+                },
+                Op::AddC(1.0),
+                Op::Jump(13),
+                Op::Push(-4.25),
+                Op::Add,
+                Op::Halt,
+            ],
+            "branch_lt_noise_split_continue",
         );
         // A NaN is "out of range" for both ordered compares, so every lane takes the
         // branch - the same answer the scalar `>= mi && < ma` gives. This pins the
@@ -26462,6 +27337,38 @@ mod wg_tests {
         for (k, &lane_v) in got.iter().enumerate() {
             assert_eq!(want.to_bits(), lane_v.to_bits(), "NaN branch_out lane {k}");
         }
+    }
+
+    /// `terrain_column_sections_at` must match per-section `terrain_section_at` block for block
+    /// across an entire chunk column, borrowing cached `terr_c` `Arc`s without copying when no
+    /// feature overrides touch a section.
+    #[test]
+    fn terrain_column_sections_at_matches_per_section_bit_for_bit() {
+        let mut g_single =
+            Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
+        let mut g_batch =
+            Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld).unwrap();
+        let (cx, cz) = (0, 0);
+        let min_y = g_single.min_y;
+        let top = min_y + g_single.height;
+        let batch = g_batch.terrain_column_sections_at(
+            cx,
+            cz,
+            min_y,
+            top,
+            crate::feature::populate,
+        );
+        let mut sy = min_y;
+        let mut idx = 0usize;
+        while sy < top {
+            let want = g_single.terrain_section_at(cx, sy, cz, crate::feature::populate);
+            let (got_sy, ref got_rows) = batch[idx];
+            assert_eq!(got_sy, sy);
+            assert_eq!(&**got_rows, &*want, "section mismatch at sy={sy}");
+            sy += 16;
+            idx += 1;
+        }
+        assert_eq!(idx, batch.len());
     }
 
     /// The main A2-c identity: `block_density_x8` (full 8-lane arm or the 4-lane fallback)

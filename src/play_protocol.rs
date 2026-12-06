@@ -8577,11 +8577,14 @@ fn run_config_exchange(
     link: &mut ConfigLink,
     reset_chat_chain: bool,
 ) -> bool {
-    // The NeoForge loader prologue goes out before vanilla's first frame, which
-    // is what makes a modded client answer the query (and become NEOFORGE)
-    // before it sees the brand it would otherwise treat as a vanilla server.
-    // Vanilla peers receive four frames they already parse or discard.
-    link.neo = config_neo_begin();
+    // The NeoForge loader prologue goes out before vanilla's first frame when
+    // mods are active, which is what makes a modded client answer the query
+    // (and become NEOFORGE) before it sees the brand it would otherwise treat
+    // as a vanilla server. When 0 mods are loaded `config_neo_begin()` returns
+    // `None`, skipping the prologue and its 250 ms wait for vanilla logins.
+    if link.neo.is_none() {
+        link.neo = config_neo_begin();
+    }
     if link.neo.is_some() {
         link.last_pong = None;
         if send_config_neo_prologue(s, compression).is_err() {

@@ -215,20 +215,43 @@ struct ConfigNeoHandshake {
     setup: megu_proto::neoforge_negotiation::ModdedNetworkPayload,
 }
 
+/// Whether a live NeoForge JVM runtime is active in this process.
+fn config_neo_has_active_jvm() -> bool {
+    #[cfg(feature = "neoforge-events")]
+    {
+        java_compat::NEOFORGE.get().is_some()
+    }
+    #[cfg(not(feature = "neoforge-events"))]
+    {
+        false
+    }
+}
+
 /// The local payload table: every channel a `mod-suite` JVM registered, plus
-/// the `neoforge:frozen_registry*` trio this server always implements. A
-/// default build registers no mod channels at all, so the trio is the table.
+/// the `neoforge:frozen_registry*` trio when at least one mod channel or live
+/// NeoForge JVM is active. When 0 mods are loaded, returns an empty table so
+/// vanilla logins skip the NeoForge prologue and its 250 ms wait.
 fn config_neo_local_table() -> Vec<megu_proto::neoforge_negotiation::LocalPayloadRegistration> {
     let mut local = live_mod_loader_payload_registrations();
+    let has_mod_channels = local.iter().any(|registration| {
+        !megu_proto::neoforge_negotiation::is_builtin_pre_negotiation_channel(&registration.id)
+    });
+    if !has_mod_channels && !config_neo_has_active_jvm() {
+        return Vec::new();
+    }
     local.extend(megu_proto::neoforge_negotiation::frozen_registry_sync_registrations());
     local
 }
 
-/// `Some` when the table validates; `None` means the phase keeps the plain
-/// vanilla sequence (an invalid local table is a build defect, and inventing
-/// channels for it would be worse than not negotiating).
-fn config_neo_begin() -> Option<ConfigNeoHandshake> {
-    let table = config_neo_local_table();
+/// Build a loader handshake from an explicit local payload table. Returns
+/// `None` when the table is empty (0 mods loaded -> plain vanilla sequence) or
+/// fails validation.
+fn config_neo_begin_with_table(
+    table: Vec<megu_proto::neoforge_negotiation::LocalPayloadRegistration>,
+) -> Option<ConfigNeoHandshake> {
+    if table.is_empty() {
+        return None;
+    }
     match megu_proto::neoforge_negotiation::NeoForgeNegotiation::new(table) {
         Ok(negotiation) => Some(ConfigNeoHandshake {
             negotiation,
@@ -242,6 +265,12 @@ fn config_neo_begin() -> Option<ConfigNeoHandshake> {
             None
         }
     }
+}
+
+/// `Some` when mods are active and the local table validates; `None` means the
+/// phase keeps the plain vanilla sequence with zero NeoForge prologue stall.
+fn config_neo_begin() -> Option<ConfigNeoHandshake> {
+    config_neo_begin_with_table(config_neo_local_table())
 }
 
 /// Write one configuration `custom_payload` (`0x01`): `VarInt(len) + channel`
@@ -368,6 +397,15 @@ fn config_neo_seed_setup_protocols(
     }
 }
 
+/// Whether `channel` is an optional Fabric or common (`c:*`) configuration
+/// channel that clients may send before or outside `neoforge:register`.
+fn is_optional_loader_config_channel(channel: &str) -> bool {
+    megu_proto::neoforge_negotiation::is_loader_protocol_channel(channel)
+        || channel.starts_with("fabric:")
+        || channel.starts_with("fabric-")
+        || channel.starts_with("c:")
+}
+
 /// Answer one serverbound `custom_payload` (`0x02`) inside the configuration
 /// phase. Returns `false` when the connection is over (the disconnect was
 /// written here), `true` when the phase may continue.
@@ -379,17 +417,42 @@ fn config_neo_handle_payload(
     payload: &[u8],
 ) -> bool {
     use megu_proto::neoforge_negotiation::{
-        ConnectionProtocol, ModdedNetworkQueryPayload,
+        CommonRegisterPayload, CommonVersionPayload, ConnectionProtocol, ModdedNetworkQueryPayload,
+        COMMON_REGISTER_CHANNEL, COMMON_VERSION_CHANNEL,
         NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, NEOFORGE_NETWORK_CHANNEL,
         NEOFORGE_REGISTER_CHANNEL, NEOFORGE_SETUP_FAILED_CHANNEL,
     };
 
     let Some(neo) = link.neo.as_mut() else {
-        // The prologue never went out (a local table that failed validation),
-        // so no answer is owed and nothing here may be trusted.
+        // The prologue never went out (0 mods loaded or a local table that
+        // failed validation), so no answer is owed and optional client
+        // configuration payloads are ignored cleanly.
         return true;
     };
     match channel {
+        COMMON_VERSION_CHANNEL => {
+            match CommonVersionPayload::decode(payload) {
+                Ok(remote) => {
+                    if let Err(error) = neo.negotiation.accept_common_version(&remote) {
+                        eprintln!(
+                            "[spine] ignoring incompatible {COMMON_VERSION_CHANNEL} payload ({error})"
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[spine] ignoring malformed {COMMON_VERSION_CHANNEL} payload ({error})"
+                    );
+                }
+            }
+            true
+        }
+        COMMON_REGISTER_CHANNEL => {
+            if let Err(error) = CommonRegisterPayload::decode(payload) {
+                eprintln!("[spine] ignoring malformed {COMMON_REGISTER_CHANNEL} payload ({error})");
+            }
+            true
+        }
         NEOFORGE_REGISTER_CHANNEL => {
             if neo.state != ConfigNeoState::Querying {
                 return true;
@@ -467,65 +530,145 @@ fn config_neo_handle_payload(
             true
         }
         _ => {
-            // `NetworkRegistry.isModdedPayload` is "not in the `minecraft`
-            // namespace": vanilla traffic on this id (the client's own
-            // `minecraft:brand`, the register/unregister pair the prologue
-            // announces) is not a channel violation and is ignored here.
-            if channel.starts_with("minecraft:") {
+            // Vanilla traffic (`minecraft:brand`, `minecraft:register`,
+            // `minecraft:unregister`), negotiated configuration channels, and
+            // known NeoForge/Fabric common loader channels are accepted
+            // silently. Any other optional non-`minecraft:` configuration
+            // channel is logged and ignored instead of disconnecting the peer.
+            if channel.starts_with("minecraft:")
+                || neo
+                    .setup
+                    .channel_version(ConnectionProtocol::Configuration, channel)
+                    .is_some()
+                || is_optional_loader_config_channel(channel)
+            {
                 return true;
             }
-            // `handleModdedPayload`: a modded channel that is not in the setup
-            // is a protocol violation, not a payload to drop silently.
             eprintln!(
-                "[spine] configuration payload on unnegotiated channel {channel}; disconnecting"
+                "[spine] ignoring unnegotiated configuration payload on channel {channel}"
             );
-            send_config_disconnect(
-                s,
-                compression,
-                "Received a modded payload on an unknown or unaccepted channel.",
-            );
-            false
+            true
         }
     }
 }
 
-/// The `SyncRegistries` task bodies, in upstream order: the sync start naming
-/// exactly the registries that follow, one `neoforge:frozen_registry` per
-/// registry, then the completion marker.
-///
-/// Only `minecraft:item` is published. Its ids are the protocol-767 item table
-/// this server already encodes item stacks with, so the snapshot states the
-/// server's own id space and every value is an entry a vanilla client has
-/// (`RegistryManager.applySnapshot` disconnects on an entry the client does not
-/// know, so a registry this server cannot state exactly is left out rather than
-/// guessed). `minecraft:block` is deliberately absent: this server owns
-/// blockstate ids, not block ids, and `RegistrySnapshot` carries registry entry
-/// ids (see `FrozenRegistryPayload`'s codec note).
-fn config_neo_frozen_sync_frames() -> Vec<(&'static str, Vec<u8>)> {
+/// Collect any additional custom/modded frozen registries registered by an
+/// active mod runtime (excluding `minecraft:item`, which is always seeded from
+/// the protocol-767 item table, and `minecraft:block`, whose server table
+/// carries blockstate ids rather than block entry ids).
+fn config_neo_extra_frozen_registries(
+) -> Vec<(String, megu_proto::neoforge_negotiation::RegistrySnapshot)> {
+    #[cfg(all(feature = "mod-suite", feature = "neoforge-events"))]
+    {
+        let Some(runtime) = java_compat::NEOFORGE.get() else {
+            return Vec::new();
+        };
+        let Ok(census) = live_mod_registration_census_from_wire(runtime.registration_census())
+        else {
+            return Vec::new();
+        };
+        let mut extra = Vec::new();
+        for &registry in &census.order {
+            if registry == "minecraft:item" || registry == "minecraft:block" {
+                continue;
+            }
+            let entries = census.entries_for(registry);
+            if entries.is_empty() {
+                continue;
+            }
+            let mut ids = std::collections::BTreeMap::new();
+            for (index, name) in entries.iter().enumerate() {
+                let Ok(id) = i32::try_from(index) else {
+                    break;
+                };
+                ids.insert(id, name.clone());
+            }
+            extra.push((
+                registry.to_owned(),
+                megu_proto::neoforge_negotiation::RegistrySnapshot {
+                    ids,
+                    aliases: std::collections::BTreeMap::new(),
+                },
+            ));
+        }
+        extra
+    }
+    #[cfg(not(all(feature = "mod-suite", feature = "neoforge-events")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Build the `SyncRegistries` task bodies in upstream order from
+/// `minecraft:item` plus any additional custom/modded registries: one
+/// `neoforge:frozen_registry_sync_start` naming the exact registries that
+/// follow, one `neoforge:frozen_registry` per registry, then the unit
+/// completion marker.
+fn config_neo_frozen_sync_frames_from(
+    extra_registries: &[(String, megu_proto::neoforge_negotiation::RegistrySnapshot)],
+) -> Vec<(&'static str, Vec<u8>)> {
     use megu_proto::neoforge_negotiation::{
         vanilla_item_registry_snapshot, FrozenRegistryPayload, FrozenRegistrySyncStartPayload,
         NEOFORGE_FROZEN_REGISTRY_CHANNEL, NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
         NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
     };
 
-    let registry = "minecraft:item".to_owned();
-    let start = FrozenRegistrySyncStartPayload {
-        registries: vec![registry.clone()],
-    };
-    let snapshot = FrozenRegistryPayload {
-        registry,
+    let mut encoded: Vec<(String, Vec<u8>)> = Vec::with_capacity(1 + extra_registries.len());
+    let mut seen = std::collections::BTreeSet::new();
+
+    let item_registry = "minecraft:item".to_owned();
+    let item_snapshot = FrozenRegistryPayload {
+        registry: item_registry.clone(),
         snapshot: vanilla_item_registry_snapshot(),
     };
-    let mut frames = Vec::with_capacity(3);
+    if let Ok(body) = item_snapshot.encode() {
+        seen.insert(item_registry.clone());
+        encoded.push((item_registry, body));
+    }
+
+    for (registry, snapshot) in extra_registries {
+        if !seen.insert(registry.clone()) {
+            continue;
+        }
+        let payload = FrozenRegistryPayload {
+            registry: registry.clone(),
+            snapshot: snapshot.clone(),
+        };
+        if let Ok(body) = payload.encode() {
+            encoded.push((registry.clone(), body));
+        } else {
+            seen.remove(registry);
+        }
+    }
+
+    let start = FrozenRegistrySyncStartPayload {
+        registries: encoded.iter().map(|(name, _)| name.clone()).collect(),
+    };
+    let mut frames = Vec::with_capacity(encoded.len() + 2);
     if let Ok(body) = start.encode() {
         frames.push((NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL, body));
-    }
-    if let Ok(body) = snapshot.encode() {
-        frames.push((NEOFORGE_FROZEN_REGISTRY_CHANNEL, body));
+        for (_, body) in encoded {
+            frames.push((NEOFORGE_FROZEN_REGISTRY_CHANNEL, body));
+        }
     }
     // `FrozenRegistrySyncCompletedPayload` is `StreamCodec.unit`: an empty body.
     frames.push((NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL, Vec::new()));
     frames
+}
+
+/// The `SyncRegistries` task bodies, in upstream order: the sync start naming
+/// exactly the registries that follow, one `neoforge:frozen_registry` per
+/// registry, then the completion marker.
+///
+/// Always publishes `minecraft:item` (the protocol-767 item table this server
+/// already encodes item stacks with) and appends any additional registered
+/// custom/modded registries if present. `minecraft:block` is deliberately
+/// absent: this server owns blockstate ids, not block ids, and
+/// `RegistrySnapshot` carries registry entry ids (see `FrozenRegistryPayload`'s
+/// codec note).
+fn config_neo_frozen_sync_frames() -> Vec<(&'static str, Vec<u8>)> {
+    let extra = config_neo_extra_frozen_registries();
+    config_neo_frozen_sync_frames_from(&extra)
 }
 
 /// `NetworkRegistry.hasChannel` over a negotiated setup: `true` when every
@@ -2156,7 +2299,9 @@ mod config_negotiation_session_tests {
             .set_read_timeout(Some(Duration::from_millis(250)))
             .ok();
         let mut link = ConfigLink::new(8);
-        link.neo = config_neo_begin();
+        link.neo = config_neo_begin_with_table(
+            megu_proto::neoforge_negotiation::frozen_registry_sync_registrations(),
+        );
         (
             link,
             RxBuf::new(None),
@@ -2463,6 +2608,120 @@ mod config_negotiation_session_tests {
         assert_eq!(
             link.neo.expect("handshake ran").state,
             ConfigNeoState::Synced
+        );
+    }
+
+    /// With 0 mods loaded, `run_config_exchange` skips the NeoForge prologue
+    /// completely so vanilla clients never receive loader frames or pay the
+    /// 250 ms prologue wait.
+    #[cfg(all(not(feature = "mod-suite"), not(feature = "neoforge-events")))]
+    #[test]
+    fn run_config_exchange_skips_neoforge_prologue_when_zero_mods() {
+        let (mut server, mut peer) = loopback_pair();
+        server
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .ok();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut link = ConfigLink::new(8);
+        let mut rx = RxBuf::new(None);
+        let mut rate = connection_limits::PacketRateLimit::new(Instant::now());
+
+        let mut brand_pkt = Vec::new();
+        write_varint(&mut brand_pkt, 0x01);
+        write_str(&mut brand_pkt, "minecraft:brand");
+        write_str(&mut brand_pkt, "megu");
+        let mut known_packs_pkt = Vec::new();
+        write_varint(&mut known_packs_pkt, 0x0e);
+        write_varint(&mut known_packs_pkt, 0);
+        let cfg = vec![(0x01_i64, brand_pkt), (0x0e_i64, known_packs_pkt)];
+
+        let peer_lane = std::thread::spawn(move || {
+            // First frame must be vanilla's `minecraft:brand`, not the NeoForge prologue.
+            let (channel, _) = read_custom_payload(&mut peer);
+            assert_eq!(channel, "minecraft:brand");
+            let (id, _) = read_frame(&mut peer).expect("known packs");
+            assert_eq!(id, CONFIG_S2C_SELECT_KNOWN_PACKS_767);
+            peer.write_all(&config_frame(0x07, &[0]))
+                .expect("known packs reply");
+            let (id, _) = read_frame(&mut peer).expect("finish configuration");
+            assert_eq!(id, 0x03);
+            peer.write_all(&config_frame(0x03, &[]))
+                .expect("finish ack");
+        });
+
+        let started = Instant::now();
+        assert!(run_config_exchange(
+            &mut server,
+            &mut rx,
+            &cfg,
+            None,
+            &mut rate,
+            &mut link,
+            false
+        ));
+        let elapsed = started.elapsed();
+        peer_lane.join().expect("peer lane completes");
+        assert!(link.neo.is_none(), "0-mod login must not arm NeoForge");
+        assert!(
+            elapsed < Duration::from_millis(CONFIG_NEO_PROLOGUE_WAIT_MS),
+            "0-mod login must not pay the 250 ms NeoForge prologue wait (took {elapsed:?})"
+        );
+    }
+
+    /// Real NeoForge and Fabric clients send `c:version`, `c:register`, and
+    /// optional Fabric/mod config payloads during configuration; all must be
+    /// tolerated without disconnecting the peer.
+    #[test]
+    fn config_neo_handle_payload_tolerates_common_and_fabric_channels() {
+        let (mut server, mut peer) = loopback_pair();
+        let (mut link, mut rx, mut rate) = linked(&mut server);
+
+        let version_body = megu_proto::neoforge_negotiation::CommonVersionPayload::supported()
+            .encode()
+            .expect("common version encodes");
+        let register_body = megu_proto::neoforge_negotiation::CommonRegisterPayload::new(
+            megu_proto::neoforge_negotiation::ConnectionProtocol::Play,
+            vec!["fabric:attachment_sync_v1".to_owned()],
+        )
+        .expect("common register validates")
+        .encode()
+        .expect("common register encodes");
+
+        for (channel, payload) in [
+            (
+                megu_proto::neoforge_negotiation::COMMON_VERSION_CHANNEL,
+                version_body,
+            ),
+            (
+                megu_proto::neoforge_negotiation::COMMON_REGISTER_CHANNEL,
+                register_body,
+            ),
+            ("fabric:attachment_sync_v1", vec![1, 2, 3]),
+            ("fabric-networking-api-v1:ping", vec![]),
+            ("somemod:optional_config", vec![0x42]),
+        ] {
+            peer.write_all(&config_frame(
+                CONFIG_C2S_CUSTOM_PAYLOAD_ID,
+                &custom_payload_body(channel, &payload),
+            ))
+            .expect("peer config payload");
+            assert!(
+                matches!(
+                    config_next_frame(&mut server, &mut rx, None, &mut rate, &mut link),
+                    ConfigPoll::Serviced
+                ),
+                "channel {channel} must be accepted without disconnecting"
+            );
+        }
+
+        assert_eq!(
+            link.neo
+                .as_ref()
+                .expect("handshake armed")
+                .negotiation
+                .common_version(),
+            Some(1),
+            "c:version must record the negotiated common networking version"
         );
     }
 
@@ -2801,14 +3060,62 @@ mod config_neo_handshake_tests {
         assert!(config_neo_setup_speaks_frozen_sync(&setup));
     }
 
-    /// A build with no JVM declares exactly the trio, so the handshake runs on a
-    /// plain server too.
-    #[cfg(not(feature = "mod-suite"))]
+    /// Additional registered custom/modded registries are included after
+    /// `minecraft:item` in `FrozenRegistrySyncStartPayload` and as matching
+    /// `neoforge:frozen_registry` frames, while duplicate `minecraft:item`
+    /// entries are skipped.
     #[test]
-    fn local_table_is_the_frozen_registry_trio_without_a_jvm() {
-        let mut table = config_neo_local_table();
-        assert_eq!(table.len(), 3);
-        let expected = frozen_registry_sync_registrations();
-        assert_eq!(std::mem::take(&mut table), expected);
+    fn frozen_sync_frames_include_additional_custom_registries() {
+        let mut custom_ids = std::collections::BTreeMap::new();
+        custom_ids.insert(0, "mymod:fireball".to_owned());
+        custom_ids.insert(1, "mymod:frostbolt".to_owned());
+        let extra = vec![
+            (
+                "minecraft:item".to_owned(),
+                megu_proto::neoforge_negotiation::RegistrySnapshot::default(),
+            ),
+            (
+                "mymod:spells".to_owned(),
+                megu_proto::neoforge_negotiation::RegistrySnapshot {
+                    ids: custom_ids.clone(),
+                    aliases: std::collections::BTreeMap::new(),
+                },
+            ),
+        ];
+        let frames = config_neo_frozen_sync_frames_from(&extra);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(channel, _)| *channel)
+                .collect::<Vec<_>>(),
+            vec![
+                NEOFORGE_FROZEN_REGISTRY_SYNC_START_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_CHANNEL,
+                NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED_CHANNEL,
+            ]
+        );
+        let start =
+            FrozenRegistrySyncStartPayload::decode(&frames[0].1).expect("a sync-start body");
+        assert_eq!(
+            start.registries,
+            vec!["minecraft:item".to_owned(), "mymod:spells".to_owned()]
+        );
+        let item_snapshot = FrozenRegistryPayload::decode(&frames[1].1).expect("item snapshot");
+        assert_eq!(item_snapshot.registry, "minecraft:item");
+        let custom_snapshot = FrozenRegistryPayload::decode(&frames[2].1).expect("custom snapshot");
+        assert_eq!(custom_snapshot.registry, "mymod:spells");
+        assert_eq!(custom_snapshot.snapshot.ids, custom_ids);
+        assert!(frames[3].1.is_empty());
+    }
+
+    /// With 0 mods loaded (no mod channels and no active NeoForge JVM), the
+    /// local table is empty and `config_neo_begin()` returns `None` so vanilla
+    /// logins skip the 250 ms NeoForge prologue.
+    #[cfg(all(not(feature = "mod-suite"), not(feature = "neoforge-events")))]
+    #[test]
+    fn local_table_is_empty_without_mods() {
+        assert!(config_neo_local_table().is_empty());
+        assert!(config_neo_begin().is_none());
     }
 }

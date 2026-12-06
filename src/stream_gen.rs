@@ -837,30 +837,31 @@ fn section_worker_loop(shared: Arc<SectionShared>) {
     }
 }
 
-/// The per-section half of the old serial commit, unchanged in what it
-/// publishes: `terrain_section_dim` asked for one section at a time (a fresh
-/// short generator-lock acquisition per call, exactly like the send loop's
-/// own), then pack, band rows and the section store — band first because it
-/// borrows the packed section.
+/// Batch-fetch an entire chunk column under a single generator-lock acquisition
+/// via `terrain_column_sections_dim` (borrowing cached `terr_c` `Arc`s directly
+/// when no feature overrides touch a section), then pack, install band rows,
+/// and publish each section outside the lock — band first because it borrows
+/// the packed section.
 fn publish_chunk_sections(dim: DimId, cx: i32, cz: i32) -> bool {
-    let mut sy = dim.min_y();
-    let top = dim.min_y() + dim.height();
-    while sy < top {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(rows) =
-                worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
-            {
+    let min_y = dim.min_y();
+    let top = min_y + dim.height();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(sections) = worldgen::terrain_column_sections_dim(
+            dim,
+            cx,
+            cz,
+            min_y,
+            top,
+            crate::feature::populate,
+        ) {
+            for (sy, rows) in sections {
                 let sec = crate::pack_section(&rows);
                 crate::install_band_rows(dim, cx, cz, sy, &sec);
                 crate::publish_section(dim, cx, cz, sy, std::sync::Arc::new(sec));
             }
-        }));
-        if r.is_err() {
-            return false;
         }
-        sy += 16;
-    }
-    true
+    }));
+    r.is_ok()
 }
 
 // ---------- the global queue + counters ----------
