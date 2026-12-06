@@ -231,22 +231,22 @@ Two vanilla 1.21.1 clientbound packets are **unimplemented by design**: both
 act before a player is in the world, and the redirect Megu supports is the
 operator-driven play-phase `/transfer`, not a pre-join handoff.
 
-| Phase | Packet | Why it never goes out |
+| Protocol state | Packet | Why it never goes out |
 | :--- | :--- | :--- |
-| Login | `cookie_request` (`0x05`) | Login-phase cookies carry proxy/network state through login. Nothing here needs a value back from the client, so the exchange ends at `login_success` (`0x02`) and a client is never asked for `cookie_response` (`0x04`). |
-| Configuration | `transfer` (`0x0b`) | Megu never redirects a client during configuration; the supported redirect is `/transfer` (`0x73`) once the player is in play. |
+| Login | `cookie_request` | Login-phase cookies carry proxy/network state through login. Nothing here needs a value back from the client, so the exchange ends at `login_success` and a client is never asked for `cookie_response`. |
+| Configuration | `transfer` | Megu never redirects a client during configuration; the supported redirect is `/transfer` once the player is in play. |
 
 What *is* implemented, so you use the supported mechanism instead:
 
-- **Login:** `disconnect` (`0x00`), `encryption_request` (`0x01`),
-  `login_success` (`0x02`), `set_compression` (`0x03`) and
-  `login_plugin_request` (`0x04`, the Velocity modern-forwarding channel).
-- **Configuration:** cookies go out as `cookie_request` (`0x00`) and
-  `store_cookie` (`0x0a`) under `MEGU_COOKIE_REQUEST` / `MEGU_STORE_COOKIE`,
-  resource packs as `add_resource_pack` (`0x09`), and the client's answers
-  are serviced before `finish_configuration` (`0x03`).
-- **Play:** `cookie_request` (`0x16`), `store_cookie` (`0x6b`) and
-  `transfer` (`0x73`, the `/transfer` command).
+- **Login:** `disconnect`, `encryption_request`, `login_success`,
+  `set_compression`, and `login_plugin_request` (the Velocity
+  modern-forwarding channel).
+- **Configuration:** cookies go out as `cookie_request` and `store_cookie`
+  under `MEGU_COOKIE_REQUEST` / `MEGU_STORE_COOKIE`, resource packs as
+  `add_resource_pack`, and the client's answers are serviced before
+  `finish_configuration`.
+- **Play:** `cookie_request`, `store_cookie`, and `transfer` (the `/transfer`
+  command).
 
 Nothing is left hanging: a vanilla client never receives either packet, so
 no client waits on a reply that will not come. A proxy or mod that expects
@@ -256,7 +256,7 @@ configuration- or play-phase form above instead.
 ## Quick start: operator commands and safety
 
 ```text
-/transfer <hostname> [<port>] [<players>]        # level 3; native 1.21.1 transfer (0x73)
+/transfer <hostname> [<port>] [<players>]        # level 3; native 1.21.1 transfer
 /megu policy list|get <key>|set <key> <value>|reset   # level 4
 /megu audit [player] [radius]                    # level 4; live block audit ring
 /megu rollback <player> <radius> [max_blocks]    # level 4
@@ -527,7 +527,8 @@ python3 tools/build_mini_jre.py --out ./mini-jre \
 
 `minimal` is the smaller profile. The output path must be new, and the
 tool installs nothing until invoked. A built JRE is a delegate runtime
-component; a real third-party modpack run still requires Wave 3 E2E proof.
+component; real third-party modpack compatibility still requires end-to-end
+verification on the target pack.
 
 ## 3. Running the server
 

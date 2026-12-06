@@ -175,7 +175,7 @@ to remote guests.
 | `FRL3` handshakes, record layer, `megu-id:`, identity persistence, friends store | implemented (`proto/src/frl_e2ee.rs`, `client-app/src/friends_store.rs`) |
 | host/guest `FRL3` sessions, allowlist refresh, verified guest id | implemented (`client-app/src/friend_client.rs`) |
 | loopback-only integrated host, dedicated-port guard, world-path validation | implemented (`client-app/src/integrated.rs`) |
-| tests | `proto/tests/friend_relay_e2ee.rs`, `client-app/tests/friend_and_sync.rs` |
+| tests | `proto/tests/all_tests/friend_relay_e2ee.rs`, `client-app/tests/all_tests/friend_and_sync.rs` |
 | CLI flags for pairing / share modes (`--join-code` is still the FRL2 path) | **not wired yet** |
 | in-game friend list UI (`FriendLiveWorldEntry` is defined but unused) | **not wired yet** |
 

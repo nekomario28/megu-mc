@@ -132,10 +132,10 @@ installed result against the installer's own contracts. See
 python3 tools/release_bundle.py build \
     --binary target/release/megu \
     --out-dir dist \
-    --version 0.1.0-beta.1 \
+    --version 0.1.0-beta.3 \
     --target x86_64-unknown-linux-gnu
 python3 tools/release_bundle.py verify \
-    --bundle dist/megu-0.1.0-beta.1-x86_64-unknown-linux-gnu.tar.gz \
+    --bundle dist/megu-0.1.0-beta.3-x86_64-unknown-linux-gnu.tar.gz \
     --manifest dist/release-manifest.json \
     --sums dist/SHA256SUMS
 ```
@@ -156,7 +156,7 @@ Build from a checkout that carries the compile-time tables - the dev tree,
 or the export after step 3:
 
 ```sh
-docker build -f docker/Dockerfile -t megu:0.1.0-beta.1 .
+docker build -f docker/Dockerfile -t megu:0.1.0-beta.3 .
 ```
 
 [docker/Dockerfile](../docker/Dockerfile) is multi-stage: the Rust 1.98.0
@@ -170,15 +170,15 @@ Gate the EULA behaviour before publishing - both must exit non-zero and
 never start the server:
 
 ```sh
-docker run --rm megu:0.1.0-beta.1; test $? -ne 0
-docker run --rm -e EULA=FALSE megu:0.1.0-beta.1; test $? -ne 0
+docker run --rm megu:0.1.0-beta.3; test $? -ne 0
+docker run --rm -e EULA=FALSE megu:0.1.0-beta.3; test $? -ne 0
 ```
 
 Run:
 
 ```sh
 docker run --name megu -e EULA=TRUE -p 25565:25565 \
-    -v megu-data:/data megu:0.1.0-beta.1
+    -v megu-data:/data megu:0.1.0-beta.3
 ```
 
 [docker/entrypoint.sh](../docker/entrypoint.sh) refuses to start without
@@ -207,12 +207,12 @@ On a throwaway world, with a vanilla 1.21.1 client:
 - [ ] die, respawn, disconnect, reconnect
 - [ ] `stop`, restart: world, inventory and position restore
 
-The automated [Alpha smoke harness](../tests/alpha_release_smoke.py)
+The automated [release smoke harness](../tests/alpha_release_smoke.py)
 covers these seven steps, including `stop` → restart persistence. Its recorded
 run passed 7/7 checks. The boxes above remain open for a fresh run against
 the final candidate SHA.
 
-26.3 remains a tooling/migration target in beta.1, not an accepted game-listener
+26.3 remains a tooling/migration target in Beta, not an accepted game-listener
 protocol: verify `megu-init --mc-version 26.3`, `megu-world-migrate`, and
 `megu-client --mc-version 26.3 --ping` instead of a vanilla 26.3 play session.
 
@@ -234,39 +234,38 @@ protocol: verify `megu-init --mc-version 26.3`, `megu-world-migrate`, and
 - Point operators at [SECURITY_NOTES.md](../SECURITY_NOTES.md) for the
   bind/allowlist posture; in the image the published port, not the bind
   address, decides exposure.
-- State the bounded strict Vanilla parity audit results (`ceaf3849`) explicitly:
+- State the bounded strict Vanilla parity audit results explicitly:
   58/58 C2S Play, 51/51 GameRules, 89/89 command roots, 30/30 behavioral
-  matrix; `eddeea93` records 12/12 MATCH against live Vanilla 1.21.1 cases.
-  The updated live S2C Play emissions audit reports **107/124 (86.3%)** and
-  **0 dead mechanisms**. The remaining S2C surface and whole-world M2 parity
-  remain open.
+  matrix, and 12/12 MATCH against live Vanilla 1.21.1 cases.
+  The live S2C Play emissions audit reports **107/124 (86.3%)** and
+  **0 dead mechanisms**. The remaining S2C surface and full general-seed
+  worldgen parity remain open.
 - State that the strict NeoForge 1.21.1 / Fabric 1.21.1 repository self-audit
-  is 53/53 overall (50/50 per loader, `ceaf3849`), while Wave 3 real
-  third-party modpack E2E remains unverified. The debt ratchet is at its
-  lock/rwlock unwrap ceiling of 19/19, with 0 wall-clock reads.
-- Link the [mod/shader author guide](mod-author-guide.md) (`008a42c9`).
+  is 53/53 overall (50/50 per loader), while real third-party modpack E2E
+  remains unverified. The debt ratchet is at its lock/rwlock unwrap ceiling of
+  19/19, with 0 wall-clock reads.
+- Link the [mod/shader author guide](mod-author-guide.md).
   External shaderpack handling covers Classic OptiFine, Iris 1.7–1.11+,
   DistantHorizons `dh_shadow`/`dh_terrain`/`dh_water`, `megu-shader.toml`,
   a GLSL 120–460 reflector, CLI/TOML/RenderGraph and a `client-ui` shader
-  screen (`469a15f5`, `11e82fb8`, `001de852`, `a079e1d6`). The native
-  WGSL path has a legacy-GPU-safe fallback. `client-gpu` implements a real
-  `winit` + `wgpu` window and offscreen rendering, with a recorded non-blank
-  Vulkan offscreen render on AMD Radeon RX 7800 XT (RADV). No third-party
-  shaders are bundled; live third-party server/modpack shader visual fidelity
-  and end-to-end compatibility remain unverified.
+  screen. The native WGSL path has a legacy-GPU-safe fallback. `client-gpu`
+  implements a real `winit` + `wgpu` window and offscreen rendering, with a
+  recorded non-blank Vulkan offscreen render on AMD Radeon RX 7800 XT (RADV).
+  No third-party shaders are bundled; live third-party server/modpack shader
+  visual fidelity and end-to-end compatibility remain unverified.
 - The [release workflow](../.github/workflows/release.yml) builds and verifies
   eight release binaries (`megu` plus seven companion binaries, including
   `megu-client-gpu` via `--extra-binary`) across Linux, macOS and Windows,
   including archive manifest/checksum verification. A passing workflow
   definition does not replace same-SHA release-candidate execution evidence.
 
-## 8. Phase 2 / 3 / 4 Alpha ship gates
+## 8. Release-candidate ship gates
 
 Record results for the **same release-candidate SHA**. These are pending
 checks until run on that SHA; a code path or unit test alone does not satisfy
 a live interoperability gate.
 
-**Phase 2 — documentation and implementation surface**
+**Documentation and implementation surface**
 
 - [ ] `README.md`, `docs/architecture.md`, `docs/operator-guide.md`, and this
   checklist agree with the 12 standalone crates and their actual entry points.
@@ -279,7 +278,7 @@ a live interoperability gate.
   `client-ui`, and the separate `client-gpu` `winit` + `wgpu` window backend,
   including the limits of the available Vulkan offscreen hardware proof.
 
-**Phase 3 — integration and portability**
+**Integration and portability**
 
 - [ ] Build and smoke-test **Linux**, **macOS**, and **Windows** separately;
   record platform, target triple, compiler, startup and test evidence for each.
@@ -289,16 +288,16 @@ a live interoperability gate.
 - [ ] Check the client FPS cap (`10..=2000` / `Unlimited`), frame budget,
   bounded volume, headless 3D model/atlas/Hi-Z/WGSL pipeline, and client UI
   against the supported entry points.
-- [ ] Run Wave 3 **real third-party modpack E2E** before claiming third-party
+- [ ] Run **real third-party modpack E2E** before claiming third-party
   Mod compatibility. Record which mods needed the optional Tier 3 mini-JRE
   delegate and which remained unsupported.
 
-**Phase 4 — candidate, distribution and optional crash relay**
+**Candidate, distribution, and optional crash relay**
 
-- [ ] Complete [`P4-1`](../specs/ROADMAP.md) on the same SHA, including
-  the live/representative M3 evidence, export verification, and release gates.
-  Existing unit and offline results do not establish full M2 parity or
-  equal-work live performance.
+- [ ] Complete the [Roadmap](../specs/ROADMAP.md) release-candidate gates on
+  the same SHA, including live/representative performance evidence, export
+  verification, and release gates. Existing unit and offline results do not
+  establish full worldgen parity or equal-work live performance.
 - [ ] Verify the clean public export, playable data regeneration, bundle
   manifest/checksums, container EULA check, and live client smoke in §§2–6.
 - [ ] For an enabled crash relay, provision the Cloudflare free-tier Pages

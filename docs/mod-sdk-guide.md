@@ -136,20 +136,19 @@ assert_eq!(receipt.mod_id, "ruby_starter");
 ```
 
 テストハーネスの実例は
-[mod-adapter-core/tests/cross_mod_interop_tests.rs](../mod-adapter-core/tests/cross_mod_interop_tests.rs)
+[mod-adapter-core/tests/all_tests/cross_mod_interop_tests.rs](../mod-adapter-core/tests/all_tests/cross_mod_interop_tests.rs)
 （`BlockCapabilityBus` と `UnifiedTagIndex` を跨ぐ end-to-end）と
 `unified_bundle.rs` 内の `magic_bundle_tests` です。どちらも
 「bundle を作る → `to_json()` → `from_json()` で往復 → runtime に登録」
 という同じ形で、ラウンドトリップと登録結果を同時に固定します。
 
-> **状態 / status:** 独立クレート `sdk/megu-mod-sdk`（`ModTestHarness` を持つ
-> 予定のファサード）は**このツリーにはまだ存在しません**。現時点の型付き
-> ビルダーは `mod-adapter-core` の公開型で、ハーネスは上記の統合テストです。
-> このガイドは実在する API だけを案内します。
+> **状態 / status:** 独立ファサードクレート [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk) が
+> ツリーに含まれています。基盤となる型付きビルダーと検証器は引き続き `mod-adapter-core`
+> の公開型として提供されます。
 >
-> The standalone `sdk/megu-mod-sdk` facade crate (with `ModTestHarness`) is
-> **not in this tree yet**; today the typed builders are `mod-adapter-core`
-> public types and the harness is the integration-test pattern above.
+> The standalone [`sdk/megu-mod-sdk`](../sdk/megu-mod-sdk) facade crate is
+> available in this tree, built on top of `mod-adapter-core`'s public typed
+> builders and validator.
 
 ## 5. クロス Mod 相互運用 / Cross-mod interop
 

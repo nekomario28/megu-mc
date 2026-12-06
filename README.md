@@ -53,7 +53,14 @@ Prebuilt installers and universal bundles (`megu`, `megu-client-gpu`, `megu-inst
 | **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-linux-arm64.tar.gz) |
 | **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-prism-1.21.1.zip) | Bridge mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.3/megu-integrated.jar) |
 
-Additional targets (`musl`, FreeBSD, RISC-V 64, Windows ARM64) are listed in the [Platform Support Matrix](docs/PLATFORMS.md).
+Additional targets (`musl`, FreeBSD, RISC-V 64, Windows ARM64) are listed in the [Platform Support Matrix](docs/PLATFORMS.md). Verify any release archive against `SHA256SUMS-all.txt` before running:
+
+```sh
+TAG=v0.1.0-beta.3; TARGET=linux-x64; ARCHIVE="megu-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/${ARCHIVE}"
+curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/SHA256SUMS-all.txt"
+grep "  ${ARCHIVE}$" SHA256SUMS-all.txt | sha256sum -c - && tar -xzf "${ARCHIVE}" && "./megu-${TAG}-${TARGET}/megu-installer"
+```
 
 ### Run a Server
 

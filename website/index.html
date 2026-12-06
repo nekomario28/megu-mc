@@ -24,12 +24,12 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt"
-        content="Megu — Native Rust + wgpu Minecraft 1.21.1 engine, 9.6x less RAM, LGPL-3.0">
+        content="Megu — Native Rust + wgpu Minecraft 1.21.1 engine, 70% less server RAM, LGPL-3.0">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title"
         content="Megu — Native Rust + wgpu Minecraft 1.21.1 Engine">
   <meta name="twitter:description"
-        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 engine in Rust + wgpu — 9.6× less measured server RAM.">
+        content="Open-source LGPL-3.0 Minecraft: Java Edition 1.21.1 server &amp; native wgpu client — 70% less measured server RAM, zero JVM, zero OpenGL.">
   <meta name="twitter:image" content="https://megu.megumin.tech/og-card.png">
   <script type="application/ld+json">
   {
@@ -84,7 +84,7 @@
     <!-- Hero -->
     <section id="top" class="hero">
       <div class="eyebrow">
-        <span data-cfg="statusBadge">Experimental Alpha</span>
+        <span data-cfg="statusBadge">Beta</span>
         <span class="sep" aria-hidden="true">/</span>
         <span class="pills" id="target-pills"><span class="pill">1.21.1</span></span>
         <a class="release-tag" id="latest-release-pill"
@@ -98,7 +98,7 @@
       </div>
       <p class="hero-sub" data-i18n="hero_sub">Minecraft: Java Edition 1.21.1 client &amp; server in Rust</p>
       <p class="hero-lead" data-i18n="hero_lead">
-        A Java-free 1.21.1 dedicated server and native Vulkan / DX12 / Metal client. Supports Fabric / NeoForge mods.
+        Java-free, OpenGL-free 1.21.1 server &amp; native Vulkan / DX12 / Metal client. Pure Vanilla by default, with opt-in Rich visuals, Immersive Portals, and zero-JVM mod support.
       </p>
 
       <div class="hero-actions">
@@ -111,7 +111,7 @@
       <dl class="fact-strip">
         <div>
           <dt data-i18n="fact_ram_k">Server RAM</dt>
-          <dd><strong>122 MiB</strong> <span data-i18n="fact_ram_v">(vs 1,168 MiB Vanilla)</span></dd>
+          <dd><strong>331 MiB</strong> <span data-i18n="fact_ram_v">(vs 1,122 MiB Vanilla · ~122 MiB idle)</span></dd>
         </div>
         <div>
           <dt data-i18n="fact_gpu_k">Graphics</dt>
@@ -124,47 +124,47 @@
       </dl>
     </section>
 
-    <!-- What it is (3 concise pillars, Paper / Horizon cadence) -->
+    <!-- What it is -->
     <section id="overview" class="band">
       <div class="pillars">
         <div class="pillar">
           <h2 data-i18n="p1_title">Native wgpu client</h2>
           <p data-i18n="p1_body">
-            Pure Rust + wgpu across Linux, Windows, and macOS with zero OpenGL and zero JVM. Reuses an existing Vanilla 1.21.1 install when present, or verifies and bootstraps required assets on first launch.
+            Pure Rust + wgpu (Vulkan / DX12 / Metal) — zero OpenGL, zero JVM. Pure Vanilla by default with zero post-processing overhead, plus opt-in Rich visuals/audio and Immersive Portals. Reuses existing 1.21.1 installs or verifies assets from Mojang CDN.
           </p>
         </div>
         <div class="pillar">
-          <h2 data-i18n="p2_title">Single-binary server</h2>
+          <h2 data-i18n="p2_title">Lightweight server</h2>
           <p data-i18n="p2_body">
-            Protocol 767 dedicated server with online-mode AES-CFB8 auth, Velocity Modern Forwarding, persistent land claims, RCON, Pure-Rust TUI console, and systemd integration.
+            Protocol 767 dedicated server with async chunk delivery, Aeronautics-friendly Anti-Cheat defaults, online-mode auth, Velocity Modern Forwarding, reversible Anvil world import/export, TTY TUI / --cli, and systemd / Docker support.
           </p>
         </div>
         <div class="pillar">
-          <h2 data-i18n="p3_title">Mods &amp; WGSL shaders</h2>
+          <h2 data-i18n="p3_title">Zero-JVM mods &amp; SDK</h2>
           <p data-i18n="p3_body">
-            Data-driven Fabric / NeoForge adaptation, Rust-native Create kinetic/belt/fluid offload, 54 auto-skipped performance mods, JVM-free JAR inspection, and native WGSL shaders.
+            Drop data-driven mods into mods/ with no Java, run tiered Fabric / NeoForge packs (Create offload, 54 auto-skipped perf mods, JVM-free JAR check), or build native .mmod / sandboxed WASM mods and WGSL shaders.
           </p>
         </div>
       </div>
     </section>
 
-    <!-- Measured RAM Benchmark (honest data only — no dummy placeholders) -->
+    <!-- Measured Performance -->
     <section id="benchmarks" class="band">
       <div class="sec-head">
-        <h2 data-i18n="bench_title">Measured memory</h2>
-        <span class="mono-note">Linux x86_64 · seed 0 · rd 4 · 9.6× lower</span>
+        <h2 data-i18n="bench_title">Measured footprint</h2>
+        <span class="mono-note">Linux x86_64 · seed 0 · rd 4 · −70% RAM · −37% CPU</span>
       </div>
 
       <div class="bench-box">
         <div class="bench-row">
           <span class="bench-label">Megu</span>
-          <div class="bar-track"><div class="bar-fill megu" style="width:10.45%;"></div></div>
-          <span class="bench-val" id="valMegu">122 MiB</span>
+          <div class="bar-track"><div class="bar-fill megu" style="width:29.5%;"></div></div>
+          <span class="bench-val" id="valMegu">331 MiB</span>
         </div>
         <div class="bench-row">
           <span class="bench-label muted">Vanilla 1.21.1</span>
           <div class="bar-track"><div class="bar-fill vanilla"></div></div>
-          <span class="bench-val muted" id="valVanilla">1,168 MiB</span>
+          <span class="bench-val muted" id="valVanilla">1,122 MiB</span>
         </div>
 
         <div class="bench-footer">
@@ -173,12 +173,12 @@
             <strong id="instanceCount">1</strong>
             <input type="range" id="instanceSlider" min="1" max="8" value="1">
           </label>
-          <span class="bench-saved" id="benchDiff">−1,046 MiB</span>
+          <span class="bench-saved" id="benchDiff">−791 MiB</span>
         </div>
       </div>
 
       <p class="footnote" data-i18n="bench_cond">
-        tools/load_compare.sh · 20s movement · 3-run avg · v0.1.0-beta.3. Experimental Alpha implements fewer vanilla systems than server.jar, so this is not an equal-feature comparison.
+        WARM=1 bash tools/load_compare.sh 20 0 · 20s moving-viewer load (3.42 s vs 5.39 s CPU, 16 vs 66 threads, ~122 MiB idle) · v0.1.0-beta.3. Megu is a beta implementing fewer vanilla subsystems, so part of the gap reflects less work rather than strictly cheaper work.
       </p>
     </section>
 
@@ -587,23 +587,23 @@ tar -xzf "${ARCHIVE}"
       nav_check: "Modpack 検査",
       nav_docs: "ドキュメント",
       hero_sub: "Rust 製の Minecraft: Java Edition 1.21.1 クライアント & サーバー",
-      hero_lead: "Java 不要で動く 1.21.1 互換の専用サーバーと、Vulkan / DX12 / Metal 対応のクライアント。Fabric / NeoForge Mod にも対応。",
+      hero_lead: "Java・OpenGL 不要の 1.21.1 専用サーバー＆ネイティブ Vulkan / DX12 / Metal クライアント。Pure Vanilla 既定＋オプトインの Rich 描画・Immersive Portals・JVM なし Mod 互換。",
       hero_cta_dl: "ダウンロード",
       hero_cta_gh: "GitHub で見る ↗",
       hero_cta_check: "Modpack を検査する →",
       fact_ram_k: "サーバー RAM",
-      fact_ram_v: "（Vanilla 1,168 MiB 比）",
+      fact_ram_v: "（Vanilla 1,122 MiB 比 · アイドル約 122 MiB）",
       fact_gpu_k: "描画 API",
       fact_lic_k: "ライセンス",
       p1_title: "ネイティブ wgpu クライアント",
-      p1_body: "Linux / Windows / macOS で動く純 Rust + wgpu クライアント（OpenGL・JVM 不要）。既存の Vanilla 1.21.1 を再利用するか、初回起動時に必要アセットを検証取得します。",
-      p2_title: "単体バイナリサーバー",
-      p2_body: "Protocol 767 対応。online-mode 認証、Velocity Modern Forwarding、土地保護、RCON、Pure-Rust TUI コンソール、systemd 連携を単体バイナリに収録。",
-      p3_title: "Mod・WGSL シェーダー",
-      p3_body: "データ駆動型 Fabric / NeoForge 適応、Create の動力・ベルト・流体 Rust 処理、54 種の軽量化 Mod 自動スキップ、JVM 不要の JAR 検査、ネイティブ WGSL シェーダー。",
-      bench_title: "サーバーメモリ実測",
+      p1_body: "純 Rust + wgpu（Vulkan / DX12 / Metal、OpenGL・JVM 不要）。ポストプロセス負荷ゼロの Pure Vanilla 既定パスに加え、オプトインの Rich 描画・音声切替や Immersive Portals に対応。既存 1.21.1 環境の再利用または Mojang CDN からの検証取得を行います。",
+      p2_title: "軽量専用サーバー",
+      p2_body: "Protocol 767 対応。非同期チャンク配信、Aeronautics 等の物理 Mod に配慮したアンチチート既定値、online-mode 認証、Velocity 転送、可逆 Anvil インポート／エクスポート、TTY TUI / --cli、systemd / Docker に対応。",
+      p3_title: "JVM 不要 Mod & SDK",
+      p3_body: "データ駆動 Mod は mods/ に置くだけ。段階的 Fabric / NeoForge 互換（Create オフロード、54 種の軽量化 Mod 自動スキップ、JVM 不要 JAR 検査）、ネイティブ .mmod / サンドボックス WASM Mod・WGSL シェーダーに対応。",
+      bench_title: "実測フットプリント",
       bench_instances: "台数",
-      bench_cond: "tools/load_compare.sh · 20 秒移動負荷 · 3 回平均 · v0.1.0-beta.3。Alpha 版は本家より未実装機能があるため同等機能比較ではありません。",
+      bench_cond: "WARM=1 bash tools/load_compare.sh 20 0 · 20 秒移動負荷（CPU 3.42 秒 vs 5.39 秒、スレッド 16 vs 66、アイドル約 122 MiB）· v0.1.0-beta.3。未実装サブシステムが残る Beta 版のため、差の一部は処理対象が少ないことにも由来します。",
       dl_title: "ダウンロード",
       dl_tabs_aria: "配布ターゲットを選択",
       tab_client: "クライアント",
@@ -708,12 +708,12 @@ tar -xzf "${ARCHIVE}"
     function updateBenchmark() {
       if (!instanceSlider) return;
       var n = Number(instanceSlider.value) || 1;
-      var meguTotal = 122 * n;
-      var vanillaTotal = 1168 * n;
+      var meguTotal = 331 * n;
+      var vanillaTotal = 1122 * n;
       instanceCount.textContent = String(n);
-      valMegu.textContent = n === 1 ? "122 MiB" : formatMem(meguTotal);
-      valVanilla.textContent = n === 1 ? "1,168 MiB" : formatMem(vanillaTotal);
-      benchDiff.textContent = n === 1 ? "−1,046 MiB" : "−" + formatMem(vanillaTotal - meguTotal);
+      valMegu.textContent = n === 1 ? "331 MiB" : formatMem(meguTotal);
+      valVanilla.textContent = n === 1 ? "1,122 MiB" : formatMem(vanillaTotal);
+      benchDiff.textContent = n === 1 ? "−791 MiB" : "−" + formatMem(vanillaTotal - meguTotal);
     }
     if (instanceSlider) {
       instanceSlider.addEventListener("input", updateBenchmark);

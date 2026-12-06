@@ -318,7 +318,7 @@ is normally one-way data loss. Megu keeps the bytes:
 - The capability bus models item/fluid/energy transfer. Mods that depend on
   other Forge capability types need those reached through data or a dedicated
   adapter.
-- **Loot table overlays & Global Loot Modifiers (Alpha 5 merged):** Mod
+- **Loot table overlays & Global Loot Modifiers:** Mod
   JAR `data/<ns>/loot_table(s)/**.json` parsing, NeoForge/Forge
   `data/<ns>/loot_modifiers/*.json` + `global_loot_modifiers.json` ordering,
   live server overlay wiring, and Vanilla → Mod overwrite Provenance Diff
@@ -326,7 +326,7 @@ is normally one-way data loss. Megu keeps the bytes:
   `src/live_mod_bridge.rs`. Mods that alter chest loot purely through Java
   bytecode hooks (such as Fabric `LootTableEvents.MODIFY` lambdas without JSON)
   are surfaced honestly in the mod inspector rather than silently ignored.
-- **On-demand Mod translation & soft reload (Alpha 5 merged):** Optional
+- **On-demand Mod translation & soft reload:** Optional
   Japanese auto-translation via Preferred Networks' **PLaMo 3 Translate** GGUF
   models (`0.8B` / `2B` recommended / `8B`, never bundled; downloaded directly
   from Hugging Face only after explicit consent under the PLaMo Community
@@ -337,10 +337,10 @@ is normally one-way data loss. Megu keeps the bytes:
   reload change-summary Diff toasts, and one-click transactional mod-profile
   rollback, this is integrated in `client-gpu` and `client-ui`.
 
-## 7. Structural Generic Mod Compatibility Architecture (Loader- & Version-Agnostic Roadmap)
+## 7. Structural Generic Mod Compatibility Architecture (Loader- & Version-Agnostic)
 
 Rather than scaling by writing one bespoke adapter per popular mod, Megu's
-post-Alpha-5 compatibility architecture lowers **every loader** (NeoForge,
+generic compatibility architecture lowers **every loader** (NeoForge,
 Fabric, Quilt, native `.mmod`, and WASM `.mplugin`) and **every supported game
 version** (`1.21.1`, `26.3`, …) onto **one canonical Rust runtime boundary**
 (`WorldTxn` + `CapabilityBus` + `Minimal Facade ABI` + `RenderCommandBridge`):

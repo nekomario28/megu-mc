@@ -36,16 +36,14 @@
   // ---------------------------------------------------------------------
 
   var DEFAULT_CONFIG = {
-    projectName: "megu",
+    projectName: "Megu",
     cliPrefix: "megu",
-    tagline: "Experimental Rust Minecraft runtime and standalone CLI tools",
-    statusBadge: "Experimental Alpha",
+    tagline: "Clean-room Rust server & native GPU client for Minecraft: Java Edition 1.21.1",
+    statusBadge: "Beta",
     valueProp:
-      "An experimental Rust Minecraft runtime with 12 standalone crates " +
-      "(including isolated winit/wgpu client-gpu), five CLI tools, bounded JVM-free " +
-      "NeoForge/Fabric JAR adaptation, external shaderpack planning, and declarative " +
-      "Magic/VFX/Animation/Combat-Motion engines. Full parity remains unverified.",
-    mcTargets: ["1.21.1", "26.3"],
+      "A Java-free, OpenGL-free Minecraft 1.21.1 server and native wgpu client " +
+      "with Pure Vanilla defaults, opt-in Rich visuals, and zero-JVM mod support.",
+    mcTargets: ["1.21.1"],
     githubUrl: "https://github.com/nekomario28/megu-mc",
     reportApiUrl: "",
     latestApiUrl: "",

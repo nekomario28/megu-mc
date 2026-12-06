@@ -1,6 +1,6 @@
 # Release & Distribution Plan — Megu (megu)
 
-`v0.1.0-alpha.x` 系列の公開に向けた、ライセンス・配布経路・公式サイト・
+`v0.1.0-beta.x` 系列の公開に向けた、ライセンス・配布経路・公式サイト・
 スポンサーシップ・ローンチチェックリストの実践ガイド。
 対象読者は日本在住の学生開発者。英語の技術用語はそのまま使う。
 
@@ -263,7 +263,7 @@ BOOTH BOOST     ← 国内向け。無料配布 mod/resourcepack に「BOOST」�
       ※これは一般的な情報であり、最終的な判断は**必ず税務署または
       保護者・税理士に確認**すること。
 - [ ] **開設タイミング**: GitHub Sponsors は repo に `.github/FUNDING.yml`
-      を置くだけでボタンが出る。コードが動く段階（v0.1.0-alpha.1）で
+      を置くだけでボタンが出る。コードが動く段階で
       開設し、「開発中です」と正直に書く。
 - [ ] **特商法表記**: 継続的に販売（BOOTH での有料物販）を行う場合は
       特定商取引法に基づく表記が必要になる場合がある。投げ銭・BOOST・
@@ -285,7 +285,7 @@ Donation is optional and does not affect features or roadmap.
 
 ---
 
-## 5. v0.1.0-alpha.1 Launch Checklist
+## 5. Beta Launch Checklist
 
 [release-checklist.md](release-checklist.md) の全工程に加え、
 **タグを打つ前**に以下を全て green にする。全て fail-closed。
@@ -318,22 +318,22 @@ Donation is optional and does not affect features or roadmap.
 
 - [ ] `python3 tools/export_public_branch.sh --out ../megu-public --verify`
 - [ ] `python3 tools/release_bundle.py build --binary target/release/megu
-      --out-dir dist --version 0.1.0-alpha.1 --target <triple>`
+      --out-dir dist --version 0.1.0-beta.3 --target <triple>`
       + companion `--extra-binary`（client/mod-check/world-migrate/init/gpu）
 - [ ] `python3 tools/release_bundle.py verify` — manifest + SHA256SUMS +
       per-member records 一致、purity guard 通過
 - [ ] CycloneDX SBOM 生成・添付
-- [ ] `docker build -f docker/Dockerfile -t megu:0.1.0-alpha.1 .`
+- [ ] `docker build -f docker/Dockerfile -t megu:0.1.0-beta.3 .`
       + EULA negative test 2 件
 
 ### 5.3 Publish
 
-- [ ] `git tag -s v0.1.0-alpha.1`（署名推奨）→ push
+- [ ] `git tag -s v0.1.0-beta.3`（署名推奨）→ push
 - [ ] GitHub Release 作成（draft → 公開）。Notes に:
   - clean-room statement（Mojang assets 非同梱、operator が
     `tools/vanilla_data/gen_vanilla_data.sh` で再生成）
   - 対応 MC version（1.21.1 LTS / 26.3）
-  - 既知の制限（bounded parity audit 結果、Wave 3 未検証など
+  - 既知の制限（bounded parity audit 結果、実サードパーティ Modpack E2E 未検証など
     [release-checklist.md §7](release-checklist.md) の表現をそのまま使用）
   - SBOM + SHA256SUMS + manifest リンク
 - [ ] GHCR へコンテナイメージ push
@@ -349,7 +349,7 @@ Donation is optional and does not affect features or roadmap.
 - [ ] BOOTH 開設（BOOST 用）
 - [ ] Discussions カテゴリ整備（Help / Mod compat / Ideas）
 - [ ] `.github/ISSUE_TEMPLATE/*` が意図通りレンダリングされるか確認
-- [ ] 日本語 README セクション or `README.ja.md` 追加検討
+- [x] `README.ja.md` 追加済み（内容の最新化を継続）
 
 ### 5.5 Post-launch
 

@@ -16,23 +16,20 @@
     // Display name of the project (hero, nav, footer, <title>).
     projectName: "Megu",
 
-    // Prefix every CLI binary shares: `<cliPrefix>-init`,
-    // `<cliPrefix>-mod-check`, `<cliPrefix>-world-migrate`,
-    // `<cliPrefix>-client`, and the bare `<cliPrefix>` server binary.
-    // Kept at "megu" while binaries/packages remain on the development
-    // codename (provisional brand preview only).
+    // Prefix every CLI binary shares: `megu`, `megu-client-gpu`,
+    // `megu-installer`, `megu-mod-check`, etc.
     cliPrefix: "megu",
 
     // Short line under the project name in the nav/hero.
-    tagline: "A Minecraft-compatible engine written in Rust (codename: megu)",
+    tagline: "Clean-room Rust server & native GPU client for Minecraft: Java Edition 1.21.1",
 
     // Badge shown next to the project name.
-    statusBadge: "Experimental Alpha",
+    statusBadge: "Beta",
 
     // One-sentence value proposition in the hero.
     valueProp:
-      "A Rust-native Minecraft server & client runtime with tiered " +
-      "NeoForge/Fabric mod compatibility and Velocity forwarding support.",
+      "A Java-free, OpenGL-free Minecraft 1.21.1 server and native wgpu client " +
+      "with Pure Vanilla defaults, opt-in Rich visuals, and zero-JVM mod support.",
 
     // Minecraft versions this runtime targets. Currently focused on 1.21.1.
     mcTargets: ["1.21.1"],
