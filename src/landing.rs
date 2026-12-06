@@ -641,6 +641,491 @@ fn landing_reaches_the_world(game_mode: u8) -> bool {
     game_mode != 3
 }
 
+/// Vanilla 1.21.1 `BubbleColumnBlock.entityInside` vertical velocity update
+/// (`Entity.onAboveBubbleCol` when air sits above the column, otherwise
+/// `Entity.onInsideBubbleColumn`).
+pub fn bubble_column_vertical_velocity(current_vy: f64, drag_down: bool, above_is_air: bool) -> f64 {
+    if !current_vy.is_finite() {
+        return 0.0;
+    }
+    match (above_is_air, drag_down) {
+        (true, true) => (current_vy - 0.03).max(-0.9),
+        (true, false) => (current_vy + 0.1).min(1.8),
+        (false, true) => (current_vy - 0.03).max(-0.3),
+        (false, false) => (current_vy + 0.06).min(0.7),
+    }
+}
+
+/// Vanilla 1.21.1 `HoneyBlock.isSlidingDown` + `doSlideMovement`: an airborne
+/// entity descending faster than `-0.08` while brushing a honey block face is
+/// clamped to `-0.05` downward velocity and scales horizontal drift proportionally
+/// when faster than `-0.13`.
+pub fn honey_slide_velocity(
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    ground: bool,
+    touching_honey_side: bool,
+) -> Option<[f64; 3]> {
+    if ground || !touching_honey_side || !vy.is_finite() || vy >= -0.08 {
+        return None;
+    }
+    if vy < -0.13 {
+        let scale = -0.05 / vy;
+        Some([vx * scale, -0.05, vz * scale])
+    } else {
+        Some([vx, -0.05, vz])
+    }
+}
+
+/// Vanilla 1.21.1 `Entity.makeStuckInBlock` speed multipliers for blocks whose
+/// `entityInside` slows movement (`WebBlock`, `SweetBerryBushBlock`,
+/// `PowderSnowBlock`). `MobEffects.WEAVING` loosens cobwebs to `(0.5, 0.25, 0.5)`.
+pub fn stuck_speed_multiplier(block_name: &str, has_weaving: bool) -> Option<[f64; 3]> {
+    match block_name {
+        "minecraft:cobweb" => Some(if has_weaving {
+            [0.5, 0.25, 0.5]
+        } else {
+            [0.25, 0.05, 0.25]
+        }),
+        "minecraft:sweet_berry_bush" => Some([0.8, 0.75, 0.8]),
+        "minecraft:powder_snow" => Some([0.9, 1.5, 0.9]),
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 `SweetBerryBushBlock.entityInside`: bushes at `age > 0` deal
+/// `1.0` damage whenever horizontal displacement reaches `0.003` blocks.
+pub fn sweet_berry_bush_damage(age: u8, dx: f64, dz: f64) -> Option<f32> {
+    if age > 0 && (dx.abs() >= 0.003 || dz.abs() >= 0.003) {
+        Some(1.0)
+    } else {
+        None
+    }
+}
+
+/// Vanilla 1.21.1 `CampfireBlock.entityInside`: lit campfires deal `1.0`
+/// (`campfire`) or `2.0` (`soul_campfire`) fire damage unless fire-immune.
+pub fn campfire_contact_damage(block_name: &str, lit: bool, fire_immune: bool) -> Option<f32> {
+    if !lit || fire_immune {
+        return None;
+    }
+    match block_name {
+        "minecraft:campfire" => Some(1.0),
+        "minecraft:soul_campfire" => Some(2.0),
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 `CactusBlock.entityInside`: `1.0` contact damage.
+pub fn cactus_contact_damage(block_name: &str) -> Option<f32> {
+    (block_name == "minecraft:cactus").then_some(1.0)
+}
+
+/// Vanilla 1.21.1 `WitherRoseBlock.entityInside`: `40` game ticks (2s) of
+/// Wither I for any non-invulnerable living entity.
+pub fn wither_rose_effect_ticks(block_name: &str, invulnerable: bool) -> Option<i32> {
+    (block_name == "minecraft:wither_rose" && !invulnerable).then_some(40)
+}
+
+/// Vanilla 1.21.1 `SlimeBlock.stepOn`: when `|vy| < 0.1` and the entity is not
+/// stepping carefully (sneaking), horizontal motion scales by `0.4 + |vy| * 0.2`.
+pub fn slime_step_on_speed_scale(abs_vy: f64, stepping_carefully: bool) -> Option<f64> {
+    if !abs_vy.is_finite() || abs_vy >= 0.1 || stepping_carefully {
+        return None;
+    }
+    Some(0.4 + abs_vy * 0.2)
+}
+
+/// Vanilla 1.21.1 `SlimeBlock.updateEntityAfterFallOn`: bouncing reverses the
+/// downward impact speed (`sqrt(2 * g * fall_distance)` with `g = 0.08` b/t^2),
+/// suppressed when sneaking or on trivial drops.
+pub fn slime_bounce_velocity(fall_distance: f64, suppressing_bounce: bool) -> Option<f64> {
+    if suppressing_bounce || !fall_distance.is_finite() || fall_distance <= 0.5 {
+        return None;
+    }
+    Some((2.0 * 0.08 * fall_distance).sqrt().min(3.5))
+}
+
+/// Vanilla 1.21.1 `MagmaBlock.stepOn`: `1.0` `hot_floor` damage unless sneaking,
+/// wearing Frost Walker, or fire-immune.
+pub fn magma_step_on_damage(
+    sneaking: bool,
+    has_frost_walker: bool,
+    fire_immune: bool,
+) -> Option<f32> {
+    if sneaking || has_frost_walker || fire_immune {
+        None
+    } else {
+        Some(1.0)
+    }
+}
+
+/// Vanilla 1.21.1 `BlockBehaviour.Properties.speedFactor` for slow-walking
+/// surfaces (`soul_sand` and `honey_block` both use `0.4`).
+pub fn block_speed_factor(block_name: &str) -> f32 {
+    match block_name {
+        "minecraft:soul_sand" | "minecraft:honey_block" => 0.4,
+        _ => 1.0,
+    }
+}
+
+/// Vanilla 1.21.1 `TurtleEggBlock.destroyEgg`: `1 / chance` roll (`100` for
+/// `stepOn`, `3` for `fallOn`) when not stepping carefully and destruction is
+/// permitted.
+pub fn turtle_egg_destroy_roll(
+    chance: u32,
+    roll: u32,
+    stepping_carefully: bool,
+    can_destroy: bool,
+) -> bool {
+    can_destroy && !stepping_carefully && chance > 0 && roll.is_multiple_of(chance)
+}
+
+/// Decrements the `eggs` property (`4 -> 3 -> 2 -> 1 -> None` for air).
+pub fn turtle_egg_next_count(eggs: u8) -> Option<u8> {
+    (eggs > 1).then_some(eggs - 1)
+}
+
+/// Vanilla 1.21.1 `PowderSnowBlock.fallOn` sound selection (`getFallSounds`).
+pub fn powder_snow_fall_sound(damage: f32) -> &'static str {
+    if damage as i32 > 4 {
+        "entity.player.big_fall"
+    } else {
+        "entity.player.small_fall"
+    }
+}
+
+fn velocity_axis_i16(value: f64) -> i16 {
+    (value.clamp(-3.9, 3.9) * 8000.0).round() as i16
+}
+
+fn send_player_velocity(me: &Client, vx: f64, vy: f64, vz: f64) {
+    let pkt = velocity_pkt(
+        me.eid,
+        velocity_axis_i16(vx),
+        velocity_axis_i16(vy),
+        velocity_axis_i16(vz),
+    );
+    if let Ok(mut sock) = me.sock.lock() {
+        let _ = send_packet(&mut sock, 0x5a, pkt);
+    }
+}
+
+fn apply_hook_damage(me: &Client, amount: f32, damage_type: &str) {
+    let was_alive = *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+    if let Some(current) = live_env_damage(me, amount, damage_type) {
+        if was_alive && current <= 0.0 {
+            drop_player_items_on_death(me);
+            player_death_broadcast(me.name.as_str(), damage_type);
+        }
+    }
+}
+
+fn player_effect_flags(me: &Client) -> (bool, bool) {
+    let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fire_immune = false;
+    let mut has_weaving = false;
+    for eff in effects.iter() {
+        match crate::effects::effect_registry_name(eff.id + 1) {
+            Some("fire_resistance") => fire_immune = true,
+            Some("weaving") => has_weaving = true,
+            _ => {}
+        }
+    }
+    (fire_immune, has_weaving)
+}
+
+fn destroy_turtle_egg(dim: DimId, pos: (i32, i32, i32), state: u32) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    if reg.name_of(state) != "minecraft:turtle_egg" {
+        return false;
+    }
+    let eggs: u8 = reg
+        .get_prop(state, "eggs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let next = match turtle_egg_next_count(eggs) {
+        Some(remaining) => reg.with_prop(state, "eggs", &remaining.to_string()),
+        None => reg.state_of("minecraft:air", None),
+    };
+    if next != state && set_block_if_dim(dim, pos.0, pos.1, pos.2, next, Some(state)) {
+        note_block_update_dim(dim, pos.0, pos.1, pos.2, next);
+        play_world_sound(
+            dim,
+            "entity.turtle.egg_break",
+            SOUND_SOURCE_BLOCKS,
+            pos.0 as f64 + 0.5,
+            pos.1 as f64 + 0.5,
+            pos.2 as f64 + 0.5,
+            0.7,
+            0.9,
+        );
+        true
+    } else {
+        false
+    }
+}
+
+struct MoveStep {
+    dim: DimId,
+    pos: (f64, f64, f64),
+    delta: (f64, f64, f64),
+    ground: bool,
+    game_mode: u8,
+    sneaking: bool,
+}
+
+/// Vanilla 1.21.1 `BlockBehaviour.entityInside` dispatcher for player movement:
+/// covers `BubbleColumnBlock`, `HoneyBlock` wall-slide, `WebBlock`,
+/// `SweetBerryBushBlock`, `CampfireBlock`, `CactusBlock`, `WitherRoseBlock`,
+/// `LavaCauldronBlock`, and `LayeredCauldronBlock`. Returns `true` when the
+/// block resets fall distance (for example honey sliding).
+fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let (x, y, z) = step.pos;
+    let (dx, dy, dz) = step.delta;
+    let dim = step.dim;
+    let ground = step.ground;
+    let bx = x.floor() as i32;
+    let by = y.floor() as i32;
+    let bz = z.floor() as i32;
+    let feet_name = reg.name_of(feet);
+    let (fire_immune, has_weaving) = player_effect_flags(me);
+    let invulnerable = step.game_mode == 1;
+    let fire_damage_enabled = GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0;
+    let mut reset_fall = false;
+
+    match feet_name {
+        "minecraft:bubble_column" => {
+            let drag_down = reg.get_prop(feet, "drag").as_deref() == Some("true");
+            let above_is_air = block_at_loaded_dim(dim, bx, by + 1, bz)
+                .is_none_or(|st| reg.is_air(st));
+            let next_vy = bubble_column_vertical_velocity(dy, drag_down, above_is_air);
+            // Vanilla refills breath inside any bubble column.
+            let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
+            let mut air = me.air.lock().unwrap_or_else(|e| e.into_inner());
+            *air = (*air + 4).min(max_air);
+            drop(air);
+            send_player_velocity(me, dx, next_vy, dz);
+            reset_fall = true;
+        }
+        "minecraft:cobweb" => {
+            if !invulnerable {
+                if let Some(mult) = stuck_speed_multiplier(feet_name, has_weaving) {
+                    if !ground || dx.abs() > 0.05 || dz.abs() > 0.05 {
+                        send_player_velocity(me, dx * mult[0], dy * mult[1], dz * mult[2]);
+                    }
+                }
+            }
+            reset_fall = true;
+        }
+        "minecraft:sweet_berry_bush" => {
+            if !invulnerable {
+                if let Some(mult) = stuck_speed_multiplier(feet_name, false) {
+                    if dx.abs() > 0.08 || dz.abs() > 0.08 {
+                        send_player_velocity(me, dx * mult[0], dy * mult[1], dz * mult[2]);
+                    }
+                }
+                let age: u8 = reg
+                    .get_prop(feet, "age")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if let Some(dmg) = sweet_berry_bush_damage(age, dx, dz) {
+                    apply_hook_damage(me, dmg, "sweet_berry_bush");
+                }
+            }
+            reset_fall = true;
+        }
+        "minecraft:campfire" | "minecraft:soul_campfire" => {
+            if !invulnerable && fire_damage_enabled {
+                let lit = reg.get_prop(feet, "lit").as_deref() == Some("true");
+                if let Some(dmg) = campfire_contact_damage(feet_name, lit, fire_immune) {
+                    apply_hook_damage(me, dmg, "campfire");
+                }
+            }
+        }
+        "minecraft:cactus" => {
+            if !invulnerable {
+                if let Some(dmg) = cactus_contact_damage(feet_name) {
+                    apply_hook_damage(me, dmg, "cactus");
+                }
+            }
+        }
+        "minecraft:wither_rose" => {
+            if let Some(ticks) = wither_rose_effect_ticks(feet_name, invulnerable) {
+                if let Some(wither_id) = crate::effects::effect_registry_id("wither")
+                    .and_then(crate::effects::effect_internal_id)
+                {
+                    w_be_grant_effect(me, wither_id, 0, ticks);
+                }
+            }
+        }
+        "minecraft:lava_cauldron" => {
+            if !invulnerable && !fire_immune && fire_damage_enabled && y - f64::from(by) < 0.9375 {
+                let burn = server_ticks(300) as i32;
+                let mut timers = player_fire_ticks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cur = timers.entry(me.eid).or_insert(0);
+                *cur = (*cur).max(burn);
+                drop(timers);
+                apply_hook_damage(me, 4.0, "lava");
+            }
+        }
+        "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron"
+            if y - f64::from(by) < 0.9375 =>
+        {
+            let extinguished = {
+                let mut timers = player_fire_ticks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                timers.remove(&me.eid).is_some_and(|ticks| ticks > 0)
+            };
+            if extinguished {
+                let level: u8 = reg
+                    .get_prop(feet, "level")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let next = if level > 1 {
+                    reg.with_prop(feet, "level", &(level - 1).to_string())
+                } else {
+                    reg.state_of("minecraft:cauldron", None)
+                };
+                if next != feet && set_block_if_dim(dim, bx, by, bz, next, Some(feet)) {
+                    note_block_update_dim(dim, bx, by, bz, next);
+                }
+                play_world_sound(
+                    dim,
+                    "entity.generic.extinguish_fire",
+                    SOUND_SOURCE_PLAYERS,
+                    x,
+                    y,
+                    z,
+                    0.7,
+                    1.6,
+                );
+            }
+        }
+        _ => {}
+    }
+
+    // `HoneyBlock.entityInside`: sliding down any horizontally adjacent honey
+    // block clamps descent to `-0.05` and resets fall distance.
+    if !ground && dy < -0.08 {
+        let touching_honey = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(ox, oz)| {
+                let nbx = bx + ox;
+                let nbz = bz + oz;
+                let close_x = (x - (f64::from(nbx) + 0.5)).abs() <= 0.80;
+                let close_z = (z - (f64::from(nbz) + 0.5)).abs() <= 0.80;
+                close_x
+                    && close_z
+                    && block_at_loaded_dim(dim, nbx, by, nbz)
+                        .is_some_and(|st| reg.name_of(st) == "minecraft:honey_block")
+            });
+        if let Some(slide) = honey_slide_velocity(dx, dy, dz, ground, touching_honey) {
+            send_player_velocity(me, slide[0], slide[1], slide[2]);
+            reset_fall = true;
+        }
+    }
+
+    reset_fall
+}
+
+/// Vanilla 1.21.1 `Block.stepOn` dispatcher for grounded player movement:
+/// covers `SlimeBlock`, `MagmaBlock`, `RedStoneOreBlock`, `TurtleEggBlock`,
+/// `SculkSensorBlock`, and `SoulSandBlock`/`HoneyBlock` speed factors.
+fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u32) {
+    let Some(reg) = breg() else {
+        return;
+    };
+    let dim = step.dim;
+    let sneaking = step.sneaking;
+    let (dx, dy, dz) = step.delta;
+    let name = reg.name_of(state);
+    let moved_horiz = dx.abs() > 1.0e-3 || dz.abs() > 1.0e-3;
+    let invulnerable = step.game_mode == 1;
+
+    match name {
+        "minecraft:slime_block" => {
+            if !invulnerable && moved_horiz {
+                if let Some(scale) = slime_step_on_speed_scale(dy.abs(), sneaking) {
+                    send_player_velocity(me, dx * scale, dy, dz * scale);
+                }
+            }
+        }
+        "minecraft:magma_block" => {
+            if !invulnerable && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+                let (fire_immune, _) = player_effect_flags(me);
+                let has_frost_walker = {
+                    let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                    iv.get(&8i16)
+                        .is_some_and(|v| enchant_level(&v.2, 14) > 0)
+                };
+                if let Some(dmg) = magma_step_on_damage(sneaking, has_frost_walker, fire_immune) {
+                    apply_hook_damage(me, dmg, "hot_floor");
+                }
+            }
+        }
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
+            if !sneaking && reg.get_prop(state, "lit").as_deref() == Some("false") {
+                let lit = reg.with_prop(state, "lit", "true");
+                if lit != state && set_block_if_dim(dim, pos.0, pos.1, pos.2, lit, Some(state)) {
+                    note_block_update_dim(dim, pos.0, pos.1, pos.2, lit);
+                }
+            }
+        }
+        "minecraft:turtle_egg" => {
+            if moved_horiz {
+                let roll = (crate::world_rng::next_u64() >> 32) as u32;
+                if turtle_egg_destroy_roll(100, roll, sneaking, true) {
+                    let _ = destroy_turtle_egg(dim, pos, state);
+                }
+            }
+        }
+        "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
+            if !sneaking
+                && moved_horiz
+                && reg.get_prop(state, "sculk_sensor_phase").as_deref() == Some("inactive")
+            {
+                let active = reg.with_prop(
+                    reg.with_prop(state, "sculk_sensor_phase", "active"),
+                    "power",
+                    "1",
+                );
+                if active != state
+                    && set_block_if_dim(dim, pos.0, pos.1, pos.2, active, Some(state))
+                {
+                    note_block_update_dim(dim, pos.0, pos.1, pos.2, active);
+                    play_world_sound(
+                        dim,
+                        "block.sculk_sensor.clicking",
+                        SOUND_SOURCE_BLOCKS,
+                        f64::from(pos.0) + 0.5,
+                        f64::from(pos.1) + 0.5,
+                        f64::from(pos.2) + 0.5,
+                        1.0,
+                        1.0,
+                    );
+                }
+            }
+        }
+        "minecraft:soul_sand" | "minecraft:honey_block" => {
+            let factor = f64::from(block_speed_factor(name));
+            if !invulnerable && moved_horiz && (dx.hypot(dz) > 0.25) {
+                send_player_velocity(me, dx * factor, dy, dz * factor);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
     // A spectator's move never lands on anything, so no trample, no fall
     // damage and no fall bookkeeping runs for them — the client still reports
@@ -653,6 +1138,9 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return;
     }
+    let (lx, ly, lz) = *me.lastp.lock().unwrap_or_else(|e| e.into_inner());
+    let (dx, dy, dz) = (x - lx, y - ly, z - lz);
+    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let water = name_to_state("water").unwrap_or(u32::MAX);
     // Block containing a point in the player's current dimension. Uses the
@@ -662,6 +1150,16 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         block_at_loaded_dim(dim, px.floor() as i32, py.floor() as i32, pz.floor() as i32)
             .unwrap_or(0)
     };
+    let step = MoveStep {
+        dim,
+        pos: (x, y, z),
+        delta: (dx, dy, dz),
+        ground,
+        game_mode,
+        sneaking,
+    };
+    let feet = block_containing(x, y, z);
+    let inside_resets_fall = dispatch_entity_inside(me, &step, feet);
     let gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     let mut peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
     if !ground && y > *peak {
@@ -672,9 +1170,9 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         // liquid, stuck in a speed-multiplying block, or on a climbable. The two
         // positions the existing liquid probes already sample cover the rest of
         // that set (cobweb/powder snow/sweet berries and the vine family).
-        let feet = block_containing(x, y, z);
         let head = block_containing(x, y + 1.0, z);
         let resets = gliding
+            || inside_resets_fall
             || feet == water
             || head == water
             || block_resets_fall_distance(feet)
@@ -682,6 +1180,13 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         if resets {
             *peak = y;
         }
+    }
+    if ground {
+        let step_pos = (x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
+        let step_state = block_at_loaded_dim(dim, step_pos.0, step_pos.1, step_pos.2).unwrap_or(0);
+        drop(peak);
+        dispatch_step_on(me, &step, step_pos, step_state);
+        peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
     }
     if !ground || previous_ground {
         return;
@@ -694,7 +1199,7 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
     let wet = block_containing(x, y - 0.5, z) == water || block_containing(x, y, z) == water;
     let height = if gliding {
         0.6
-    } else if *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) {
+    } else if sneaking {
         1.5
     } else {
         1.8
@@ -720,11 +1225,36 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
             }
         }
     }
+    // `TurtleEggBlock.fallOn`: 1-in-3 destroy roll on landing when not sneaking.
+    if distance > 0.5
+        && breg().is_some_and(|reg| reg.name_of(state) == "minecraft:turtle_egg")
+    {
+        let roll = (crate::world_rng::next_u64() >> 32) as u32;
+        if turtle_egg_destroy_roll(3, roll, sneaking, true) {
+            let _ = destroy_turtle_egg(dim, position, state);
+        }
+    }
+    // `SlimeBlock.updateEntityAfterFallOn`: bounce upward unless sneaking.
+    if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:slime_block") {
+        if let Some(bounce_vy) = slime_bounce_velocity(distance, sneaking) {
+            send_player_velocity(me, dx, bounce_vy, dz);
+            play_world_sound(
+                dim,
+                "block.slime_block.fall",
+                SOUND_SOURCE_BLOCKS,
+                x,
+                y,
+                z,
+                1.0,
+                1.0,
+            );
+        }
+    }
     // Cancellation changes farmland conversion only; the existing damage path still runs.
     // Creative (`abilities.invulnerable`) lands without fall damage — the same
     // mode read the no-physics gate above already took.
     if !wet && game_mode != 1 && GR_FALL_DAMAGE.load(Ordering::Relaxed) != 0 {
-        let suppressing_bounce = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+        let suppressing_bounce = sneaking;
         // Jump Boost's safe-fall-distance modifier is part of the vanilla
         // `calculateFallDamage` attribute total, so read it under the effects
         // lock and release that lock before the kernel takes an attribute-table
@@ -752,7 +1282,10 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         // override the fall-sound pair to `entity.player.*`; `damage > 4`
         // (the integer-truncated damage, like vanilla's `if_icmple`) picks the
         // big variant.
-        let fall_sound = if impact.damage as i32 > 4 {
+        let fall_sound = if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:powder_snow")
+        {
+            powder_snow_fall_sound(impact.damage)
+        } else if impact.damage as i32 > 4 {
             "entity.player.big_fall"
         } else {
             "entity.player.small_fall"
@@ -1487,5 +2020,161 @@ mod tests {
             after_ow, 4286,
             "nether trample must not mutate Overworld farmland at the same coordinates"
         );
+    }
+
+    #[test]
+    fn bubble_column_velocity_matches_vanilla_1_21_1_caps() {
+        // Inside column: soul sand lifts (+0.06, cap 0.7), magma drags (-0.03, floor -0.3).
+        assert!((bubble_column_vertical_velocity(0.0, false, false) - 0.06).abs() < 1e-12);
+        assert!((bubble_column_vertical_velocity(0.68, false, false) - 0.7).abs() < 1e-12);
+        assert!((bubble_column_vertical_velocity(0.0, true, false) - (-0.03)).abs() < 1e-12);
+        assert!((bubble_column_vertical_velocity(-0.29, true, false) - (-0.3)).abs() < 1e-12);
+
+        // Surface (air above): higher launch (+0.1, cap 1.8) and stronger whirlpool (-0.03, floor -0.9).
+        assert!((bubble_column_vertical_velocity(0.0, false, true) - 0.1).abs() < 1e-12);
+        assert!((bubble_column_vertical_velocity(1.75, false, true) - 1.8).abs() < 1e-12);
+        assert!((bubble_column_vertical_velocity(-0.89, true, true) - (-0.9)).abs() < 1e-12);
+        assert_eq!(bubble_column_vertical_velocity(f64::NAN, false, false), 0.0);
+    }
+
+    #[test]
+    fn honey_slide_clamps_descent_and_scales_horizontal_drift() {
+        assert_eq!(honey_slide_velocity(0.2, -0.2, 0.0, true, true), None);
+        assert_eq!(honey_slide_velocity(0.2, -0.2, 0.0, false, false), None);
+        assert_eq!(honey_slide_velocity(0.2, -0.05, 0.0, false, true), None);
+
+        // Between -0.13 and -0.08: clamps vy to -0.05 without scaling horizontal drift.
+        assert_eq!(
+            honey_slide_velocity(0.2, -0.10, -0.1, false, true),
+            Some([0.2, -0.05, -0.1])
+        );
+        // Faster than -0.13: scales horizontal velocity by -0.05 / vy.
+        let fast = honey_slide_velocity(0.4, -0.20, -0.2, false, true).expect("fast slide");
+        assert!((fast[0] - 0.1).abs() < 1e-12);
+        assert!((fast[1] - (-0.05)).abs() < 1e-12);
+        assert!((fast[2] - (-0.05)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn entity_inside_slow_and_hazard_hooks_match_vanilla_1_21_1() {
+        assert_eq!(
+            stuck_speed_multiplier("minecraft:cobweb", false),
+            Some([0.25, 0.05, 0.25])
+        );
+        assert_eq!(
+            stuck_speed_multiplier("minecraft:cobweb", true),
+            Some([0.5, 0.25, 0.5])
+        );
+        assert_eq!(
+            stuck_speed_multiplier("minecraft:sweet_berry_bush", false),
+            Some([0.8, 0.75, 0.8])
+        );
+        assert_eq!(
+            stuck_speed_multiplier("minecraft:powder_snow", false),
+            Some([0.9, 1.5, 0.9])
+        );
+        assert_eq!(stuck_speed_multiplier("minecraft:stone", false), None);
+
+        // Sweet berry bush: saplings (age 0) and stationary players take no damage.
+        assert_eq!(sweet_berry_bush_damage(0, 0.1, 0.0), None);
+        assert_eq!(sweet_berry_bush_damage(2, 0.001, 0.002), None);
+        assert_eq!(sweet_berry_bush_damage(1, 0.003, 0.0), Some(1.0));
+        assert_eq!(sweet_berry_bush_damage(3, 0.0, -0.05), Some(1.0));
+
+        // Campfire & soul campfire: lit only, fire resistance immune.
+        assert_eq!(campfire_contact_damage("minecraft:campfire", true, false), Some(1.0));
+        assert_eq!(campfire_contact_damage("minecraft:soul_campfire", true, false), Some(2.0));
+        assert_eq!(campfire_contact_damage("minecraft:campfire", false, false), None);
+        assert_eq!(campfire_contact_damage("minecraft:soul_campfire", true, true), None);
+
+        // Cactus and wither rose.
+        assert_eq!(cactus_contact_damage("minecraft:cactus"), Some(1.0));
+        assert_eq!(cactus_contact_damage("minecraft:sand"), None);
+        assert_eq!(wither_rose_effect_ticks("minecraft:wither_rose", false), Some(40));
+        assert_eq!(wither_rose_effect_ticks("minecraft:wither_rose", true), None);
+    }
+
+    #[test]
+    fn step_on_and_fall_on_hooks_cover_slime_magma_soul_sand_and_turtle_eggs() {
+        // SlimeBlock.stepOn + bounce.
+        let slow = slime_step_on_speed_scale(0.05, false).expect("slime slow");
+        assert!((slow - 0.41).abs() < 1e-12);
+        assert_eq!(slime_step_on_speed_scale(0.05, true), None);
+        assert_eq!(slime_step_on_speed_scale(0.15, false), None);
+        assert!(slime_bounce_velocity(4.0, false).is_some_and(|v| (v - 0.8).abs() < 1e-12));
+        assert_eq!(slime_bounce_velocity(4.0, true), None);
+        assert_eq!(slime_bounce_velocity(0.4, false), None);
+
+        // MagmaBlock.stepOn: sneaking, Frost Walker, and fire immunity protect.
+        assert_eq!(magma_step_on_damage(false, false, false), Some(1.0));
+        assert_eq!(magma_step_on_damage(true, false, false), None);
+        assert_eq!(magma_step_on_damage(false, true, false), None);
+        assert_eq!(magma_step_on_damage(false, false, true), None);
+
+        // Soul sand & honey block speed factor.
+        assert_eq!(block_speed_factor("minecraft:soul_sand"), 0.4);
+        assert_eq!(block_speed_factor("minecraft:honey_block"), 0.4);
+        assert_eq!(block_speed_factor("minecraft:stone"), 1.0);
+
+        // TurtleEggBlock destroy rolls & egg count decrement.
+        assert!(turtle_egg_destroy_roll(100, 0, false, true));
+        assert!(!turtle_egg_destroy_roll(100, 1, false, true));
+        assert!(!turtle_egg_destroy_roll(100, 0, true, true));
+        assert!(turtle_egg_destroy_roll(3, 6, false, true));
+        assert_eq!(turtle_egg_next_count(4), Some(3));
+        assert_eq!(turtle_egg_next_count(2), Some(1));
+        assert_eq!(turtle_egg_next_count(1), None);
+
+        // PowderSnowBlock.fallOn sound selection.
+        assert_eq!(powder_snow_fall_sound(4.0), "entity.player.small_fall");
+        assert_eq!(powder_snow_fall_sound(5.0), "entity.player.big_fall");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn live_step_on_and_entity_inside_dispatchers_update_world_and_player() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry loaded");
+        let (client, _peer) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        let pos = (814, 71, 814);
+        let orig = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+
+        // RedStoneOreBlock.stepOn lights unlit ore when not sneaking.
+        let unlit_ore = reg.with_prop(reg.state_of("minecraft:redstone_ore", None), "lit", "false");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, unlit_ore);
+        let step = MoveStep {
+            dim: DimId::Overworld,
+            pos: (f64::from(pos.0) + 0.5, f64::from(pos.1) + 1.0, f64::from(pos.2) + 0.5),
+            delta: (0.1, 0.0, 0.0),
+            ground: true,
+            game_mode: 0,
+            sneaking: false,
+        };
+        dispatch_step_on(&client, &step, pos, unlit_ore);
+        let lit_after = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        assert_eq!(
+            reg.get_prop(lit_after, "lit").as_deref(),
+            Some("true"),
+            "stepping on redstone ore must light it"
+        );
+
+        // TurtleEggBlock destroy_turtle_egg decrements eggs 2 -> 1 -> air.
+        let two_eggs = reg.with_prop(reg.state_of("minecraft:turtle_egg", None), "eggs", "2");
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, two_eggs);
+        assert!(destroy_turtle_egg(DimId::Overworld, pos, two_eggs));
+        let one_egg = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
+        assert_eq!(reg.get_prop(one_egg, "eggs").as_deref(), Some("1"));
+        assert!(destroy_turtle_egg(DimId::Overworld, pos, one_egg));
+        assert!(reg.is_air(block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2)));
+
+        // BubbleColumnBlock.entityInside refills player air supply.
+        let bubble = reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false");
+        *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 100;
+        let reset = dispatch_entity_inside(&client, &step, bubble);
+        assert!(reset, "bubble column must reset fall distance");
+        assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
+
+        set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, orig);
     }
 }

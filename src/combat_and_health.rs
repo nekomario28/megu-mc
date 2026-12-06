@@ -2756,6 +2756,19 @@ fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
     }
 }
 
+/// Verifies that `c` actually holds a `minecraft:shield` item in either the
+/// offhand (slot 45) or currently selected mainhand hotbar slot.
+fn client_holds_shield(c: &Client) -> bool {
+    let Some(shield_id) = name_to_item("shield") else {
+        return false;
+    };
+    let main_slot = 36 + (*lk(&c.held)).clamp(0, 8);
+    let inv = lk(&c.inv);
+    [45i16, main_slot]
+        .into_iter()
+        .any(|slot| inv.get(&slot).is_some_and(|st| st.0 == shield_id && st.1 > 0))
+}
+
 /// Builds the pure attack context for a hit on `c` from `attacker`: the
 /// wall-clock cooldown flag and the two horizontally-normalized direction
 /// vectors vanilla compares.
@@ -2782,7 +2795,7 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
     };
     ShieldAttackCtx {
         cooldown_active: lk(&c.shield_cd).elapsed() <= SHIELD_DISABLE_DUR,
-        unblockable: false,
+        unblockable: !client_holds_shield(c),
         look,
         to_attacker,
         attacker_can_disable: false,
@@ -6407,16 +6420,19 @@ fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> B
     // item, instead of one entity per block.
     for (item, count) in coalesce_drop_counts(&counts) {
         if let Some(&[px, py, pz]) = first_pos.get(&item) {
-            drop_spawn(
-                px as f64 + 0.5,
-                py as f64 + 0.5,
-                pz as f64 + 0.5,
-                item,
-                count as u8,
-                Vec::new(),
-                0,
-                None,
-                None,
+            drop_spawn_in_dim(
+                dim,
+                DropSpawn {
+                    x: px as f64 + 0.5,
+                    y: py as f64 + 0.5,
+                    z: pz as f64 + 0.5,
+                    item,
+                    cnt: count as u8,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                },
             );
         }
     }
@@ -9544,6 +9560,7 @@ mod p1_combat_tests {
         let (mut victim, _rxv) = client_pair();
         victim.eid = 4242;
         *lk(&victim.pos) = (0.0, 64.0, 0.0, 0.0, 0.0, true);
+        lk(&victim.inv).insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
         *lk(&victim.blocking) = true;
         let victim = Arc::new(victim);
         let mut calc = MeleeAttackCalc {
@@ -11469,6 +11486,9 @@ mod vanilla_combat2_tests {
         // A raised shield is blocked from its first tick: the state tick keeps no
         // raise clock, because `isDamageSourceBlocked` has no raise-time term.
         *lk(&c.blocking) = true;
+        // Without a shield item in mainhand or offhand, blocking is rejected.
+        assert!(!evaluate_shield_block(&shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0)).blocked);
+        lk(&c.inv).insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
         let ctx = shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0);
         assert!(!ctx.cooldown_active);
         assert!(evaluate_shield_block(&ctx).blocked);

@@ -8365,11 +8365,14 @@ fn kelp_random_tick(
         .get_prop(st, "age")
         .and_then(|a| a.parse().ok())
         .unwrap_or(0);
-    let above_is_water_source = fluid_from_block(block_at_dim(dim, x, y + 1, z))
-        .is_some_and(|f| f.kind == flowing_fluid::Kind::Water && f.source());
+    // Vanilla `KelpBlock.canGrowInto`: any `minecraft:water` state (both
+    // source `level=0` and flowing `level>0`) is a valid growth target, and
+    // replacing it with `kelp` turns the cell into an inherent water source.
+    let above_is_water = fluid_from_block(block_at_dim(dim, x, y + 1, z))
+        .is_some_and(|f| f.kind == flowing_fluid::Kind::Water);
     match eval_kelp_random_tick(KelpTickInput {
         age,
-        above_is_water_source,
+        above_is_water_source: above_is_water,
     }) {
         KelpTickResult::NoChange => {}
         KelpTickResult::GrowIntoWater { new_age } => {
@@ -8378,9 +8381,12 @@ fn kelp_random_tick(
                 "age",
                 &new_age.to_string(),
             );
+            let body = reg.state_of("minecraft:kelp_plant", None);
             set_block_dim(dim, x, y + 1, z, head);
             note_block_update_dim(dim, x, y + 1, z, head);
-            set_block_dim(dim, x, y, z, reg.state_of("minecraft:kelp_plant", None));
+            schedule_waterlogged_source(dim, (x, y + 1, z));
+            set_block_dim(dim, x, y, z, body);
+            note_block_update_dim(dim, x, y, z, body);
         }
     }
 }
@@ -12889,6 +12895,17 @@ mod p2_parity_world_tests {
             reg.is_air(block_at(8, 101, 0)),
             "kelp must not grow into air"
         );
+
+        // Vanilla 1.21.1 `KelpBlock.canGrowInto`: kelp also grows upward into
+        // flowing water (`level > 0`), turning the new head into kelp (water
+        // source) and the previous tip into `kelp_plant`.
+        let flowing_water = reg.with_prop(water, "level", "5");
+        cells.set(12, 100, 0, reg.with_prop(kelp, "age", "3"));
+        cells.set(12, 101, 0, flowing_water);
+        kelp_random_tick(reg, DimId::Overworld, 12, 100, 0, block_at(12, 100, 0));
+        assert_eq!(reg.name_of(block_at(12, 101, 0)), "minecraft:kelp");
+        assert_eq!(prop(reg, block_at(12, 101, 0), "age").as_deref(), Some("4"));
+        assert_eq!(reg.name_of(block_at(12, 100, 0)), "minecraft:kelp_plant");
     }
 
     #[test]

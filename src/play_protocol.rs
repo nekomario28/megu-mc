@@ -2490,6 +2490,7 @@ struct Sleeping {
     bed: (i32, i32, i32),
     ticks: u32,
     last_hurt: f32,
+    had_bed: bool,
 }
 
 impl Client {
@@ -3282,11 +3283,63 @@ fn broadcast_sleep_pose(me: &Client, sleeping: bool, bed: (i32, i32, i32)) {
     }
 }
 
-/// Wake the player if they are in a bed: clear the state and restore the pose
-/// for observers. Returns true when the player was sleeping.
+/// Toggle the `occupied` block-state property on both halves of a bed and
+/// broadcast the block update to dimension trackers.
+fn set_bed_occupied(dim: DimId, bed: (i32, i32, i32), occupied: bool) {
+    let Some(reg) = block_registry::breg() else {
+        return;
+    };
+    let state = block_at_dim(dim, bed.0, bed.1, bed.2);
+    if !is_bed_state(state) {
+        return;
+    }
+    let val = if occupied { "true" } else { "false" };
+    if let (Some(part), Some(facing)) = (
+        reg.get_prop(state, "part"),
+        reg.get_prop(state, "facing"),
+    ) {
+        if let Some((head, foot)) = bed_head_and_foot(bed.0, bed.1, bed.2, &part, &facing) {
+            for (bx, by, bz) in [head, foot] {
+                let st = block_at_dim(dim, bx, by, bz);
+                if is_bed_state(st) {
+                    let nst = reg.with_prop(st, "occupied", val);
+                    if nst != st {
+                        set_block_dim(dim, bx, by, bz, nst);
+                        note_block_update_dim(dim, bx, by, bz, nst);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let nst = reg.with_prop(state, "occupied", val);
+    if nst != state {
+        set_block_dim(dim, bed.0, bed.1, bed.2, nst);
+        note_block_update_dim(dim, bed.0, bed.1, bed.2, nst);
+    }
+}
+
+/// Protocol 767 S2C `0x03` Animate (`LEAVE_BED` = 2): notify observers and the
+/// waking player to leave the bed pose.
+fn broadcast_leave_bed_animate(me: &Client) {
+    let mut pkt = Vec::with_capacity(6);
+    write_varint(&mut pkt, i64::from(me.eid));
+    pkt.push(2u8); // LEAVE_BED
+    broadcast_seen_packet(me.eid, 0x03, &pkt);
+    if let Ok(mut sock) = me.sock.lock() {
+        let _ = send_packet(&mut sock, 0x03, pkt);
+    }
+}
+
+/// Wake the player if they are in a bed: clear the state, unmark bed occupancy,
+/// restore the pose, and broadcast `0x03` Animate (`LEAVE_BED`). Returns true
+/// when the player was sleeping.
 fn wake_if_sleeping(me: &Client) -> bool {
     if let Some(state) = me.sleeping.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        set_bed_occupied(dim, state.bed, false);
         broadcast_sleep_pose(me, false, state.bed);
+        broadcast_leave_bed_animate(me);
         true
     } else {
         false
@@ -3323,33 +3376,35 @@ fn skip_night() {
         RAINING.store(0, Ordering::Relaxed);
         THUNDERING.store(0, Ordering::Relaxed);
     }
-    let sleepers: Vec<Arc<Client>> = client_snapshot()
-        .into_iter()
-        .filter(|c| {
-            c.sleeping
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-        })
-        .collect();
-    let mut tm = Vec::new();
-    tm.extend_from_slice(&0i64.to_be_bytes());
-    tm.extend_from_slice(&morning.to_be_bytes());
-    let mut rain = vec![2u8]; // END_RAINING
-    rain.extend_from_slice(&0f32.to_be_bytes());
-    for sleeper in sleepers {
-        let bed = sleeper.sleeping.lock().unwrap_or_else(|e| e.into_inner()).take().map_or((0, 0, 0), |s| s.bed);
-        broadcast_sleep_pose(&sleeper, false, bed);
-        if let Ok(mut w) = sleeper.sock.lock() {
-            if daylight_cycle {
-                let _ = send_packet(&mut w, 0x64, tm.clone());
-            }
-            if weather_cycle {
-                let _ = send_packet(&mut w, 0x22, rain.clone());
+    let all_clients = client_snapshot();
+    let world_age = TICK_IDX.load(Ordering::Relaxed) as i64;
+    let mut tm = Vec::with_capacity(16);
+    tm.extend_from_slice(&world_age.to_be_bytes());
+    tm.extend_from_slice(&(morning as i64).to_be_bytes());
+    let mut end_rain = vec![2u8]; // END_RAINING
+    end_rain.extend_from_slice(&0f32.to_be_bytes());
+    let mut rain_level = vec![7u8]; // RAIN_LEVEL_CHANGE(0.0)
+    rain_level.extend_from_slice(&0f32.to_be_bytes());
+    let mut thunder_level = vec![8u8]; // THUNDER_LEVEL_CHANGE(0.0)
+    thunder_level.extend_from_slice(&0f32.to_be_bytes());
+    for c in &all_clients {
+        let is_overworld = *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld;
+        if is_overworld {
+            if let Ok(mut w) = c.sock.lock() {
+                if daylight_cycle {
+                    let _ = send_packet(&mut w, 0x64, tm.clone());
+                }
+                if weather_cycle {
+                    let _ = send_packet(&mut w, 0x22, end_rain.clone());
+                    let _ = send_packet(&mut w, 0x22, rain_level.clone());
+                    let _ = send_packet(&mut w, 0x22, thunder_level.clone());
+                }
             }
         }
-        let line = system_chat(&format!("{} slept through the night", sleeper.name));
-        broadcast_packet(-1, 0x6c, &line);
+        if wake_if_sleeping(c) {
+            let line = system_chat(&format!("{} slept through the night", c.name));
+            broadcast_packet(-1, 0x6c, &line);
+        }
     }
 }
 
@@ -3401,16 +3456,22 @@ fn sleep_tick() {
     let clients = client_snapshot();
     let mut any_ready = false;
     for c in &clients {
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
         let mut sl = c.sleeping.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut state) = *sl else {
             continue;
         };
         let last_hurt = *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner());
-        if last_hurt > state.last_hurt {
-            let bed = state.bed;
+        let bed = state.bed;
+        let bed_broken = state.had_bed && !is_bed_state(block_at_dim(dim, bed.0, bed.1, bed.2));
+        if last_hurt > state.last_hurt || bed_broken {
             *sl = None;
             drop(sl);
+            if !bed_broken {
+                set_bed_occupied(dim, bed, false);
+            }
             broadcast_sleep_pose(c, false, bed);
+            broadcast_leave_bed_animate(c);
             continue;
         }
         state.ticks = state.ticks.saturating_add(1);
@@ -3445,10 +3506,16 @@ fn sleep_tick() {
 /// observers see the lying-down animation. Actual time travel happens in
 /// `sleep_tick` after 100 slept ticks.
 fn enter_bed(me: &Client, x: i32, y: i32, z: i32) {
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let had_bed = is_bed_state(block_at_dim(dim, x, y, z));
+    if had_bed {
+        set_bed_occupied(dim, (x, y, z), true);
+    }
     *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sleeping {
         bed: (x, y, z),
         ticks: 0,
         last_hurt: *me.last_hurt.lock().unwrap_or_else(|e| e.into_inner()),
+        had_bed,
     });
     broadcast_sleep_pose(me, true, (x, y, z));
 }
@@ -5283,6 +5350,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     if live_progression_denies_break(me, dim, x, y, z) {
         return;
     }
+    let replacement = break_replacement_state(old);
     #[cfg(feature = "neoforge-events")]
     if java_compat::NEOFORGE.get().is_some() {
         let result = neoforge_event(me, java_compat::S1Event::BlockBreak {
@@ -5292,16 +5360,19 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
             player: (me.eid, me.name.clone()),
             exp_to_drop: 0,
         });
-        if result.is_err() || !set_block_if_dim(dim, x, y, z, 0, Some(old)) {
+        if result.is_err() || !set_block_if_dim(dim, x, y, z, replacement, Some(old)) {
             neoforge_resync_block(me, dim, (x, y, z));
             return;
         }
     } else {
-        set_block_dim(dim, x, y, z, 0);
+        set_block_dim(dim, x, y, z, replacement);
     }
     #[cfg(not(feature = "neoforge-events"))]
-    set_block_dim(dim, x, y, z, 0);
-    note_block_update_dim(dim, x, y, z, 0);
+    set_block_dim(dim, x, y, z, replacement);
+    note_block_update_dim(dim, x, y, z, replacement);
+    if replacement != 0 {
+        schedule_water_source_tick(dim, (x, y, z));
+    }
     // `World.breakBlock` -> `syncWorldEvent(2001, pos, Block.getRawIdFromState
     // (state))`: the client turns the level event into the break particles and
     // the `SoundType.getBreakSound()` event, so the server only has to carry
@@ -12777,7 +12848,8 @@ fn switch_client_dimension_with_data_kept(
     view: i32,
     data_kept: u8,
 ) {
-    let old_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    player_dismount(me, false);
+    wake_if_sleeping(me);
     close_live_menu(me, true, true);
     let had_furnace = me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
     if had_furnace {
@@ -12795,10 +12867,10 @@ fn switch_client_dimension_with_data_kept(
             remove_entities_payload(&removed),
         );
     }
-    if old_dim != new_dim {
-        me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        me.gen_sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    // A vanilla 1.21.1 client constructs a fresh `ClientLevel` on every `0x47`
+    // Respawn even within the same dimension, so always clear cached chunks.
+    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    me.gen_sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let teleport_id = {
         let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
         let id = teleport.begin();
@@ -14887,7 +14959,8 @@ fn enter_portal(
                     // returns the Overworld's shared spawn, not whatever
                     // `spawn_dim` last recorded.
                     let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-                    (DimId::Overworld, w.0, w.1, w.2)
+                    let safe = resolve_safe_world_spawn_pos(DimId::Overworld, w);
+                    (DimId::Overworld, safe.0, safe.1, safe.2)
                 }
             };
             switch_client_dimension(me, sdim, (sx, sy, sz, yaw, pitch), view);
@@ -17050,7 +17123,7 @@ fn water_touch_states() -> &'static Mutex<HashMap<i32, WaterTouchState>> {
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn drop_player_items_on_death(player: &Arc<Client>) {
+fn drop_player_items_on_death(player: &Client) {
     if *player.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
         return;
     }
@@ -17869,21 +17942,53 @@ fn vehicle_of(eid: i32) -> Option<i32> {
     mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.vehicle_of.get(&eid).copied()
 }
 
-/// Dismount a riding player, re-seat them at the offset vanilla
-/// `Entity.stopRiding` computes, and tell the vehicle's trackers.
+/// Pick a non-colliding dismount position near the vehicle, falling back to the
+/// primary offset if every candidate intersects solid blocks.
+fn safe_dismount_pos(dim: DimId, primary: [f64; 3], base: [f64; 3]) -> [f64; 3] {
+    const HALF_W: f64 = 0.3;
+    const HEIGHT: f64 = 1.8;
+    let fits = |pos: [f64; 3]| -> bool {
+        let min = [pos[0] - HALF_W, pos[1], pos[2] - HALF_W];
+        let max = [pos[0] + HALF_W, pos[1] + HEIGHT, pos[2] + HALF_W];
+        if dim == DimId::Overworld {
+            !aabb_collides_blocks(min, max)
+        } else {
+            !aabb_collides_blocks_dim(dim, min, max)
+        }
+    };
+    let candidates = [
+        primary,
+        [base[0] + 0.7, base[1], base[2]],
+        [base[0] - 0.7, base[1], base[2]],
+        [base[0], base[1], base[2] + 0.7],
+        [base[0], base[1], base[2] - 0.7],
+        [base[0], base[1] + 1.0, base[2]],
+    ];
+    candidates.into_iter().find(|&c| fits(c)).unwrap_or(primary)
+}
+
+/// Dismount a riding player, re-seat them at a non-colliding offset near the
+/// vehicle, and tell the vehicle's trackers.
 fn player_dismount(me: &Arc<Client>, reposition: bool) {
     let Some(vehicle) = vehicle_of(me.eid) else {
         return;
     };
-    let at = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.dismount(me.eid);
+    let (base, at) = {
+        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let base = live.registry.positions.get(&vehicle).copied();
+        let at = live.registry.dismount(me.eid);
+        (base, at)
+    };
     let Some(at) = at else { return };
     if reposition {
+        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let safe = safe_dismount_pos(dim, at, base.unwrap_or(at));
         let (yaw, pitch) = {
             let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
             (p.3, p.4)
         };
         let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-        teleport_in_dimension(me, &mut sock, (at[0], at[1], at[2], yaw, pitch));
+        teleport_in_dimension(me, &mut sock, (safe[0], safe[1], safe[2], yaw, pitch));
     } else {
         let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
         let (yaw, pitch, ground) = (p.3, p.4, p.5);
@@ -17899,8 +18004,9 @@ fn player_dismount(me: &Arc<Client>, reposition: bool) {
 fn live_mount_forget(eid: i32) {
     let mut freed: Vec<(i32, [f64; 3])> = Vec::new();
     let mut updated: Vec<i32> = Vec::new();
-    {
+    let vehicle_base = {
         let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let base = live.registry.positions.get(&eid).copied();
         let seats = live.registry.passengers_of(eid).to_vec();
         if !seats.is_empty() {
             for passenger in seats {
@@ -17917,7 +18023,8 @@ fn live_mount_forget(eid: i32) {
         }
         live.paddling.remove(&eid);
         live.steering.remove(&eid);
-    }
+        base
+    };
     for (passenger, at) in freed {
         if let Some(client) = clients()
             .lock()
@@ -17926,9 +18033,14 @@ fn live_mount_forget(eid: i32) {
             .find(|c| c.eid == passenger)
             .cloned()
         {
-            let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let (yaw, pitch, ground) = (p.3, p.4, p.5);
-            *p = (at[0], at[1], at[2], yaw, pitch, ground);
+            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let safe = safe_dismount_pos(dim, at, vehicle_base.unwrap_or(at));
+            let (yaw, pitch) = {
+                let p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                (p.3, p.4)
+            };
+            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            teleport_in_dimension(&client, &mut sock, (safe[0], safe[1], safe[2], yaw, pitch));
         }
     }
     updated.sort_unstable();
@@ -22691,10 +22803,25 @@ fn play_c2s_world_interaction(
                     0 | 2005 | 2006 | 2007 | 2075 | 2077 | 10756 | 5772..=5779
                 );
                 if (item == 909 || item == 910) && replaceable {
-                    let st = if item == 909 { 80 } else { 96 };
-                    if !place((tx, ty, tz), st) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                        return PlayPacketControl::Skip;
+                    if item == 909 && dim_ultrawarm(dim) {
+                        if !can_player_modify_block(
+                            dim,
+                            tx,
+                            tz,
+                            &me.name,
+                            client_permission_level(&me),
+                        ) {
+                            ac_resync_block(&me, dim, (tx, ty, tz));
+                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                            return PlayPacketControl::Skip;
+                        }
+                        evaporate_water_in_ultrawarm(dim, (tx, ty, tz));
+                    } else {
+                        let st = if item == 909 { 80 } else { 96 };
+                        if !place((tx, ty, tz), st) {
+                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                            return PlayPacketControl::Skip;
+                        }
                     }
                     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
                         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());

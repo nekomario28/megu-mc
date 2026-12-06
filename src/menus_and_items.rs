@@ -1236,6 +1236,7 @@ fn drop_spawn_in_dim(dim: DimId, spawn: DropSpawn) -> i32 {
 /// pass can collapse a spawn burst inside the same tick.
 // Cross-module callers retain this positional helper contract; changing it
 // would require edits outside the assigned RUNTIME lane.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn drop_spawn(
     x: f64,
@@ -4423,6 +4424,7 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         }
     };
     let item_name = item_to_name(stack.0).unwrap_or("");
+    let mut changed: Vec<BlockPos> = Vec::new();
 
     if is_dropper {
         // `DropperBlock.dispense`: `HopperBlockEntity.getContainerAt` on the
@@ -4430,10 +4432,14 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         // else fall back to the default eject.
         if dispense_container_insert(dim, front, &(stack.0, 1, stack.2.clone())) {
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+            changed.push(front);
         } else {
             dispense_eject(dim, front, fy != 0, &stack);
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
         }
+        wake_comparator_output_signals(dim, &changed);
         return true;
     }
 
@@ -4450,12 +4456,14 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                         }
                     }
                 }
+                changed.push((dx, dy, dz));
             }
         }
         DispenseKind::BoneMeal => {
             // `applyBonemeal` shrinks the stack itself on success only.
             if try_bonemeal_growth(dim, front.0, front.1, front.2) {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
             }
         }
         DispenseKind::Tnt => {
@@ -4466,10 +4474,12 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                 f64::from(front.2) + 0.5,
             );
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
         }
         DispenseKind::Projectile(entity) => {
             dispense_launch_projectile(dim, front, (fx, fy, fz), entity);
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
         }
         DispenseKind::Ignite => {
             // `hurtAndBreak(1)` damages durability; on failure vanilla leaves
@@ -4482,6 +4492,7 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                     slot,
                     if broke { None } else { Some(damaged) },
                 );
+                changed.push((dx, dy, dz));
             }
         }
         DispenseKind::Shears => {
@@ -4493,17 +4504,23 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                     slot,
                     if broke { None } else { Some(damaged) },
                 );
+                changed.push((dx, dy, dz));
             }
         }
         DispenseKind::ShulkerBox => {
             if dispense_shulker_box(dim, front, item_name, &stack) {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
             }
         }
         DispenseKind::Eject => {
             dispense_eject(dim, front, fy != 0, &stack);
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
         }
+    }
+    if !changed.is_empty() {
+        wake_comparator_output_signals(dim, &changed);
     }
     true
 }
@@ -8820,22 +8837,41 @@ fn container_menu_slots(dim: DimId, pos: BlockPos, menu: BlockMenu) -> Option<Ve
     Some(out)
 }
 
-/// One [`Slot.set`] on a store-backed window: an emptied slot drops the store
-/// entry rather than keeping a zero-count stack.
-fn container_menu_set_slot(
+/// Atomically read, mutate, and write back all slots of a store-backed
+/// `LiveMenu::Container` under a single `chests()` lock acquisition. Prevents
+/// multi-viewer TOCTOU duplication where two clients concurrently read the same
+/// container stack before either writes its update back.
+fn container_menu_with_slots_mut<R>(
     dim: DimId,
     pos: BlockPos,
-    slot: i16,
-    stack: &Stack,
-) {
+    menu: BlockMenu,
+    f: impl FnOnce(&mut [Stack]) -> R,
+) -> Option<R> {
+    let slots = menu.container_slots()?;
     let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
     let mut stores = chests().lock().unwrap_or_else(|e| e.into_inner());
-    let store = stores.entry(key).or_default();
-    if stack.1 == 0 {
-        store.remove(&slot);
-    } else {
-        store.insert(slot, stack.clone());
+    let mut stacks = vec![(0, 0, Vec::new()); slots as usize];
+    if let Some(store) = stores.get(&key) {
+        for (index, stack) in stacks.iter_mut().enumerate() {
+            let slot = index as i16;
+            if let Some(stored) = store.get(&slot) {
+                if stored.1 > 0 {
+                    *stack = stored.clone();
+                }
+            }
+        }
     }
+    let result = f(&mut stacks);
+    let store = stores.entry(key).or_default();
+    for (index, stack) in stacks.into_iter().enumerate() {
+        let slot = index as i16;
+        if stack.1 == 0 {
+            store.remove(&slot);
+        } else {
+            store.insert(slot, stack);
+        }
+    }
+    Some(result)
 }
 
 // ---------- chest world state (ChestBlock / ChestBlockEntity, 1.21.1) ----------
@@ -18720,30 +18756,38 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 .cloned()
                 .unwrap_or_default();
             if let LiveMenu::Container(menu) = session.menu {
-                // `SWAP`/`CLONE`/`THROW` on a container slot: the slot's stack
-                // is the store's, so the click runs on a copy and the result is
-                // written back.
+                // `SWAP`/`CLONE`/`THROW` on a container slot: mutate atomically
+                // under a single `chests()` lock so concurrent viewers cannot
+                // clone items, deferring any world-item throw until after unlock.
                 let Some((dim, x, y, z)) = session.anchor else { return };
-                let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
-                    return;
-                };
-                let Some(target) = stacks.get_mut(slot as usize) else {
-                    return;
-                };
                 let limit = stack_max_of(&source) as u8;
-                live_slot_click(
-                    target,
-                    &mut cursor,
-                    &mut inventory,
-                    click,
-                    button,
-                    limit,
-                    creative,
-                    selected,
-                    &mut drop_item,
-                );
-                let after = target.clone();
-                container_menu_set_slot(dim, (x, y, z), slot, &after);
+                let mut thrown: Vec<Stack> = Vec::new();
+                let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
+                    let Some(target) = stacks.get_mut(slot as usize) else {
+                        return false;
+                    };
+                    let mut defer_drop = |stack: Stack| thrown.push(stack);
+                    live_slot_click(
+                        target,
+                        &mut cursor,
+                        &mut inventory,
+                        click,
+                        button,
+                        limit,
+                        creative,
+                        selected,
+                        &mut defer_drop,
+                    );
+                    true
+                }) else {
+                    return;
+                };
+                for stack in thrown {
+                    drop_item(stack);
+                }
+                if !updated {
+                    return;
+                }
                 container_changed = true;
             } else {
                 let index = slot as usize;
@@ -18780,16 +18824,18 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         } else if (0..slots).contains(&slot) {
             if let LiveMenu::Container(menu) = session.menu {
                 let Some((dim, x, y, z)) = session.anchor else { return };
-                let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
+                let Some(gathered) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
+                    if stacks.get(slot as usize).is_none_or(|st| st.1 == 0) {
+                        let mut targets: Vec<&mut Stack> = stacks.iter_mut().collect();
+                        pickup_all_into_cursor(&mut targets, &mut inventory, &mut cursor, button);
+                        true
+                    } else {
+                        false
+                    }
+                }) else {
                     return;
                 };
-                if stacks.get(slot as usize).is_none_or(|st| st.1 == 0) {
-                    let mut targets: Vec<&mut Stack> = stacks.iter_mut().collect();
-                    pickup_all_into_cursor(&mut targets, &mut inventory, &mut cursor, button);
-                    drop(targets);
-                    for (index, stack) in stacks.iter().enumerate() {
-                        container_menu_set_slot(dim, (x, y, z), index as i16, stack);
-                    }
+                if gathered {
                     container_changed = true;
                 }
             } else {
@@ -18992,32 +19038,31 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 }
             }
         } else if let LiveMenu::Container(menu) = session.menu {
-            // `HopperMenu`/`DispenserMenu` container slots: the store owns the
-            // stack, so the click runs on it directly.
+            // `HopperMenu`/`DispenserMenu` container slots: mutate atomically
+            // under a single `chests()` lock so concurrent viewers cannot dupe.
             let Some((dim, x, y, z)) = session.anchor else { return };
             let Some(slots_len) = menu.container_slots() else { return };
             if !(0..slots_len).contains(&slot) {
                 return;
             }
-            let Some(mut stacks) = container_menu_slots(dim, (x, y, z), menu) else {
+            let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
+                let Some(target) = stacks.get_mut(slot as usize) else {
+                    return false;
+                };
+                if click == ClickType::Pickup {
+                    let limit = stack_max_of(&cursor) as u8;
+                    click_live_input(target, &mut cursor, button, limit);
+                } else {
+                    pickup_into_inventory(&mut inventory, selected, false, target);
+                }
+                true
+            }) else {
                 return;
             };
-            let Some(target) = stacks.get_mut(slot as usize) else {
+            if !updated {
                 return;
-            };
-            if click == ClickType::Pickup {
-                let limit = stack_max_of(&cursor) as u8;
-                click_live_input(target, &mut cursor, button, limit);
-            } else {
-                pickup_into_inventory(
-                    &mut inventory,
-                    *c.held.lock().unwrap_or_else(|e| e.into_inner()),
-                    false,
-                    target,
-                );
             }
-            let after = target.clone();
-            container_menu_set_slot(dim, (x, y, z), slot, &after);
             container_changed = true;
         } else {
             // Vanilla `StonecutterMenu.slotsChanged`: a different input item

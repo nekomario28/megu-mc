@@ -3505,11 +3505,41 @@ fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> (DimId, i32, i32) {
     (dim, x.div_euclid(16), z.div_euclid(16))
 }
 
+fn has_any_operators() -> bool {
+    if !lock_recover(ops_registry()).entries.is_empty() {
+        return true;
+    }
+    !lock_recover(&OPERATORS).is_empty()
+}
+
+/// Vanilla 1.21.1 `DedicatedServer.isUnderSpawnProtection(ServerLevel, BlockPos, Player)`:
+/// applies only in the Overworld when `spawn_protection_radius > 0`, the
+/// server's operator list is non-empty, the player is not an operator
+/// (`op_level == 0`; any op level 1..=4 bypasses), and the Chebyshev distance
+/// `max(|x - spawn_x|, |z - spawn_z|) <= radius`.
+fn is_under_spawn_protection(dim: DimId, x: i32, z: i32, op_level: u8) -> bool {
+    if dim != DimId::Overworld || op_level >= 1 {
+        return false;
+    }
+    let radius = live_spawn_protect_radius();
+    if radius <= 0 || !has_any_operators() {
+        return false;
+    }
+    let spawn = *lock_recover(&WORLD_SPAWN);
+    let spawn_x = spawn.0.floor() as i32;
+    let spawn_z = spawn.2.floor() as i32;
+    let dx = (i64::from(x) - i64::from(spawn_x)).abs();
+    let dz = (i64::from(z) - i64::from(spawn_z)).abs();
+    dx.max(dz) <= i64::from(radius)
+}
+
 /// May `player_name` at `op_level` modify the block column at (x, z) in `dim`?
-/// OP level 4 always may (the admin override). Inside an armed spawn-protect
-/// radius on the Overworld nobody below OP-4 may, claim or not — the vanilla
-/// spawn-protection semantic. Otherwise a claimed chunk admits only its owner
-/// and trusted allies; unclaimed chunks are open to everyone.
+/// OP level 4 always may (the admin override). Inside an armed Overworld
+/// spawn-protection square (non-empty ops list, radius > 0, Chebyshev distance
+/// <= radius), non-operators (`op_level == 0`) are blocked, claim or not; any
+/// operator (`op_level >= 1`) bypasses spawn protection per vanilla 1.21.1
+/// `DedicatedServer.isUnderSpawnProtection`. Otherwise a claimed chunk admits
+/// only its owner and trusted allies; unclaimed chunks are open to everyone.
 ///
 /// The live record answers first — it is the exact per-chunk trust view the
 /// `/megu claim` commands write. A chunk the map does not key but the
@@ -3526,14 +3556,8 @@ fn can_player_modify_block(
     if op_level >= 4 {
         return true;
     }
-    let radius = live_spawn_protect_radius();
-    if radius > 0 && dim == DimId::Overworld {
-        let spawn = *lock_recover(&WORLD_SPAWN);
-        let dx = f64::from(x) - spawn.0;
-        let dz = f64::from(z) - spawn.2;
-        if dx * dx + dz * dz <= f64::from(radius) * f64::from(radius) {
-            return false;
-        }
+    if is_under_spawn_protection(dim, x, z, op_level) {
+        return false;
     }
     let key = claim_chunk_key(dim, x, z);
     let claims = lock_recover(live_claims());
@@ -6114,6 +6138,108 @@ mod operator_ux_admin_core_tests {
         assert!(text.contains("Survival mods: 5"), "{text}");
         let lines = text.lines().count();
         assert!((2..=4).contains(&lines), "one screen, not a wall:\n{text}");
+    }
+
+    struct SpawnProtectStateGuard {
+        prev_radius: i32,
+        prev_spawn: (f64, f64, f64, f32),
+        prev_ops_registry: OpsRegistry,
+        prev_operators: std::collections::BTreeSet<String>,
+    }
+
+    impl SpawnProtectStateGuard {
+        fn capture() -> Self {
+            let prev_radius = live_spawn_protect_radius();
+            let prev_spawn = *lock_recover(&WORLD_SPAWN);
+            let prev_ops_registry = lock_recover(ops_registry()).clone();
+            let prev_operators = lock_recover(&OPERATORS).clone();
+            lock_recover(live_claims()).clear();
+            lock_recover(ops_registry()).entries.clear();
+            lock_recover(&OPERATORS).clear();
+            Self {
+                prev_radius,
+                prev_spawn,
+                prev_ops_registry,
+                prev_operators,
+            }
+        }
+    }
+
+    impl std::ops::Drop for SpawnProtectStateGuard {
+        fn drop(&mut self) {
+            let _ = set_live_spawn_protect_radius(self.prev_radius);
+            *lock_recover(&WORLD_SPAWN) = self.prev_spawn;
+            *lock_recover(ops_registry()) = self.prev_ops_registry.clone();
+            *lock_recover(&OPERATORS) = self.prev_operators.clone();
+            lock_recover(live_claims()).clear();
+        }
+    }
+
+    #[test]
+    fn spawn_protection_allows_non_ops_when_ops_list_is_empty() {
+        let _world = world_guard();
+        let _state = SpawnProtectStateGuard::capture();
+        *lock_recover(&WORLD_SPAWN) = (10.5, 64.0, -20.5, 0.0);
+        set_live_spawn_protect_radius(16).expect("valid radius");
+
+        // Vanilla quirk: with an empty ops list, spawn protection is inactive.
+        assert!(can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
+
+        // Adding any op activates spawn protection for non-ops inside the radius.
+        lock_recover(ops_registry()).set("server_op", 1, false);
+        assert!(!can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
+
+        // Legacy OPERATORS set alone also counts as a non-empty ops list.
+        lock_recover(ops_registry()).entries.clear();
+        assert!(can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
+        lock_recover(&OPERATORS).insert("legacy_op".to_owned());
+        assert!(!can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
+    }
+
+    #[test]
+    fn spawn_protection_any_op_level_one_through_four_bypasses() {
+        let _world = world_guard();
+        let _state = SpawnProtectStateGuard::capture();
+        *lock_recover(&WORLD_SPAWN) = (0.5, 64.0, 0.5, 0.0);
+        set_live_spawn_protect_radius(16).expect("valid radius");
+        lock_recover(ops_registry()).set("admin", 4, false);
+
+        assert!(!can_player_modify_block(DimId::Overworld, 0, 0, "regular", 0));
+        for op_level in 1..=4 {
+            assert!(
+                can_player_modify_block(DimId::Overworld, 0, 0, "operator", op_level),
+                "op level {op_level} must bypass vanilla spawn protection"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_protection_uses_chebyshev_distance_and_overworld_only() {
+        let _world = world_guard();
+        let _state = SpawnProtectStateGuard::capture();
+        *lock_recover(&WORLD_SPAWN) = (0.5, 64.0, 0.5, 0.0);
+        set_live_spawn_protect_radius(16).expect("valid radius");
+        lock_recover(ops_registry()).set("admin", 4, false);
+
+        // Square corners at Chebyshev distance == 16 must be protected
+        // (Euclidean distance sqrt(512) > 16 would have missed them).
+        assert!(!can_player_modify_block(DimId::Overworld, 16, 16, "bob", 0));
+        assert!(!can_player_modify_block(DimId::Overworld, -16, -16, "bob", 0));
+        assert!(!can_player_modify_block(DimId::Overworld, 16, 0, "bob", 0));
+        assert!(!can_player_modify_block(DimId::Overworld, 0, -16, "bob", 0));
+
+        // Chebyshev distance == 17 is outside the protected square.
+        assert!(can_player_modify_block(DimId::Overworld, 17, 0, "bob", 0));
+        assert!(can_player_modify_block(DimId::Overworld, 0, 17, "bob", 0));
+        assert!(can_player_modify_block(DimId::Overworld, -17, -16, "bob", 0));
+
+        // Non-Overworld dimensions are never under spawn protection.
+        assert!(can_player_modify_block(DimId::Nether, 0, 0, "bob", 0));
+        assert!(can_player_modify_block(DimId::End, 0, 0, "bob", 0));
+
+        // Radius 0 disables spawn protection even with ops present.
+        set_live_spawn_protect_radius(0).expect("disable radius");
+        assert!(can_player_modify_block(DimId::Overworld, 0, 0, "bob", 0));
     }
 }
 }

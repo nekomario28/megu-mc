@@ -14352,20 +14352,41 @@ fn fluid_from_block(st: u32) -> Option<flowing_fluid::Fluid> {
     }
 }
 
-/// SimpleWaterloggedBlock reports a WATER source without becoming LiquidBlock.
+/// SimpleWaterloggedBlock and inherently water-filled plants/columns
+/// (`kelp`, `kelp_plant`, `seagrass`, `tall_seagrass`, `bubble_column`)
+/// report a WATER source without becoming a `LiquidBlock`.
 fn waterlogged_source(st: u32) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return false;
     };
     reg.has_water(st)
-        && reg.get_prop(st, "waterlogged").as_deref() == Some("true")
         && reg.fluid_name(st) == "minecraft:water"
+        && (reg.get_prop(st, "waterlogged").as_deref() == Some("true")
+            || matches!(
+                reg.name_of(st),
+                "minecraft:kelp"
+                    | "minecraft:kelp_plant"
+                    | "minecraft:seagrass"
+                    | "minecraft:tall_seagrass"
+                    | "minecraft:bubble_column"
+            ))
 }
 
-fn schedule_waterlogged_source(dim: DimId, p: BlockPos) {
-    if !waterlogged_source(block_at_dim(dim, p.0, p.1, p.2)) {
-        return;
+/// `Block.onDestroyedByPlayer` / `Level.setBlock(pos, fluidState.createLegacyBlock())`:
+/// breaking a `waterlogged=true` block or an inherently water-filled block
+/// (`kelp`, `kelp_plant`, `seagrass`, `tall_seagrass`, `bubble_column`) leaves
+/// `minecraft:water[level=0]` instead of air.
+fn break_replacement_state(old: u32) -> u32 {
+    if waterlogged_source(old) {
+        crate::block_registry::breg()
+            .map(|reg| reg.state_of("minecraft:water", None))
+            .unwrap_or(80)
+    } else {
+        0
     }
+}
+
+fn schedule_water_source_tick(dim: DimId, p: BlockPos) {
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     with_fluid_owner(dim, |owner| {
         owner.schedule(
@@ -14375,9 +14396,16 @@ fn schedule_waterlogged_source(dim: DimId, p: BlockPos) {
                 level: 0,
             },
             now,
-            false, // Native SimpleWaterloggedBlock books a water tick 5 GT later.
+            false, // Native SimpleWaterloggedBlock / water source books a water tick 5 GT later.
         );
     });
+}
+
+fn schedule_waterlogged_source(dim: DimId, p: BlockPos) {
+    if !waterlogged_source(block_at_dim(dim, p.0, p.1, p.2)) {
+        return;
+    }
+    schedule_water_source_tick(dim, p);
 }
 
 /// Schedule already-read waterlogged sources. Do not re-read the six neighbor
@@ -18604,8 +18632,9 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
 }
 
 fn redstone_component(reg: &BReg, state: u32) -> bool {
+    let name = reg.name_of(state);
     matches!(
-        reg.name_of(state),
+        name,
         "minecraft:redstone_wire"
             | "minecraft:redstone_block"
             | "minecraft:redstone_torch"
@@ -18623,28 +18652,49 @@ fn redstone_component(reg: &BReg, state: u32) -> bool {
             | "minecraft:sticky_piston"
             | "minecraft:tnt"
             | "minecraft:note_block"
-    ) || is_target_name(reg.name_of(state))
+            | "minecraft:tripwire_hook"
+            | "minecraft:trapped_chest"
+            | "minecraft:crafter"
+            | "minecraft:lectern"
+            | "minecraft:lightning_rod"
+            | "minecraft:jukebox"
+            | "minecraft:sculk_sensor"
+            | "minecraft:calibrated_sculk_sensor"
+    ) || name.ends_with("copper_bulb")
+        || is_target_name(name)
         || reg.in_tag(state, "minecraft:buttons")
+        || reg.in_tag(state, "minecraft:pressure_plates")
         || reg.in_tag(state, "minecraft:doors")
         || reg.in_tag(state, "minecraft:trapdoors")
         || reg.in_tag(state, "minecraft:fence_gates")
 }
 
 fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
-    // Live devices are in the edit overlay. Check that small neighborhood
-    // before asking the generator for conductor and support states.
+    // Live devices are usually in the edit overlay; check that small
+    // neighborhood first and fall back to `block_at_dim` when the overlay
+    // chunk is missing (e.g., worldgen-placed temple/city/chamber redstone).
     for dx in -2..=2 {
         for dz in -2..=2 {
-            let (x, z) = (x + dx, z + dz);
-            let key = (dim, x >> 4, z >> 4);
-            let edits = world().read(&key);
-            if let Some(chunk) = edits.get(&key) {
-                if (-2..=2).any(|dy| {
-                    chunk
-                        .get(&local_idx(x, y + dy, z))
-                        .is_some_and(|&state| redstone_component(reg, state))
-                }) {
-                    return true;
+            let (nx, nz) = (x + dx, z + dz);
+            let key = (dim, nx >> 4, nz >> 4);
+            let overlay_hit = {
+                let edits = world().read(&key);
+                edits.get(&key).map(|chunk| {
+                    (-2..=2).any(|dy| {
+                        chunk
+                            .get(&local_idx(nx, y + dy, nz))
+                            .is_some_and(|&state| redstone_component(reg, state))
+                    })
+                })
+            };
+            match overlay_hit {
+                Some(true) => return true,
+                Some(false) => {}
+                None => {
+                    if (-2..=2).any(|dy| redstone_component(reg, block_at_dim(dim, nx, y + dy, nz)))
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -19779,6 +19829,13 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
         return up_sturdy(below);
     }
     match name {
+        "minecraft:kelp" => {
+            let below_name = reg.name_of(below);
+            reg.name_of(ctx.target_old) == "minecraft:water"
+                && below_name != "minecraft:magma_block"
+                && (matches!(below_name, "minecraft:kelp" | "minecraft:kelp_plant")
+                    || up_sturdy(below))
+        }
         "minecraft:redstone_wire" | "minecraft:repeater" | "minecraft:comparator" => {
             up_sturdy(below) || reg.name_of(below) == "minecraft:hopper"
         }
@@ -19990,7 +20047,7 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
     let world = placement_world(reg, ctx.dim);
     let mut st = st0;
     if reg.has_prop(&full, "waterlogged") {
-        let wet = reg.fluid_name(ctx.target_old) == "water";
+        let wet = reg.fluid_name(ctx.target_old) == "minecraft:water";
         st = reg.with_prop(st, "waterlogged", if wet { "true" } else { "false" });
     }
     // (x,y) within the target cell for click-point rules.
@@ -20278,6 +20335,10 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
         let powered = placement_powered(&world, (tx, ty, tz));
         st = reg.with_prop(st, "powered", if powered { "true" } else { "false" });
         st = reg.with_prop(st, "lit", "false");
+    } else if n == "kelp" {
+        if reg.name_of(get((tx, ty - 1, tz))) == "minecraft:kelp" {
+            extra.push(((tx, ty - 1, tz), reg.state_of("minecraft:kelp_plant", None)));
+        }
     } else if reg.has_prop(&full, "axis") {
         let axis = match fdir.axis() {
             RsAxis::X => "x",
@@ -20500,7 +20561,14 @@ fn try_live_block_placement(
         return false;
     }
     if slab_absorbs(reg, clicked_st, &name, &ctx) {
-        let doubled = reg.with_prop(clicked_st, "type", "double");
+        if !can_player_modify_block(dim, x, z, &c.name, client_permission_level(c)) {
+            ac_resync_block(c, dim, (x, y, z));
+            return true;
+        }
+        let mut doubled = reg.with_prop(clicked_st, "type", "double");
+        if reg.has_prop(reg.name_of(doubled), "waterlogged") {
+            doubled = reg.with_prop(doubled, "waterlogged", "false");
+        }
         with_save_guard(|| {
             if set_block_if_inner_dim(dim, x, y, z, doubled, Some(clicked_st)) {
                 note_block_update_dim(dim, x, y, z, doubled);
@@ -20552,6 +20620,29 @@ fn try_live_block_placement(
         }
         return true;
     }
+    let perm = client_permission_level(c);
+    if writes
+        .iter()
+        .any(|((wx, _, wz), _)| !can_player_modify_block(dim, *wx, *wz, &c.name, perm))
+    {
+        for &((wx, wy, wz), _) in &writes {
+            ac_resync_block(c, dim, (wx, wy, wz));
+        }
+        let slot_idx = held_player_menu_slot(held);
+        let stack = c
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot_idx)
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        let mut p = vec![0u8];
+        write_varint(&mut p, i64::from(inv_state_next(c)));
+        p.extend_from_slice(&slot_idx.to_be_bytes());
+        p.extend_from_slice(&slot_wire(&stack));
+        let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
+        return true;
+    }
     // Vanilla `Block.canPlace`/`Level.isUnobstructed`: a state whose collision
     // shape intersects a living entity's bounding box cannot be placed —
     // the item is never consumed and nothing is written. Collisionless states
@@ -20598,7 +20689,11 @@ fn try_live_block_placement(
         for ((wx, wy, wz), state) in &writes {
             let old = block_at_dim(dim, *wx, *wy, *wz);
             if set_block_if_inner_dim(dim, *wx, *wy, *wz, *state, Some(old)) {
-                note_block_update_dim(dim, *wx, *wy, *wz, block_at_dim(dim, *wx, *wy, *wz));
+                let committed = block_at_dim(dim, *wx, *wy, *wz);
+                note_block_update_dim(dim, *wx, *wy, *wz, committed);
+                if waterlogged_source(committed) {
+                    schedule_waterlogged_source(dim, (*wx, *wy, *wz));
+                }
                 wrote = true;
             }
         }
@@ -20897,6 +20992,7 @@ fn place_block_dim(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
                     for &(cx, cy, cz) in &cells {
                         if block_at_dim(dim, cx, cy, cz) != target {
                             set_block_dim(dim, cx, cy, cz, target);
+                            note_block_update_dim(dim, cx, cy, cz, target);
                         }
                     }
                 }
@@ -20927,6 +21023,27 @@ fn end_falling_tick(processed: &std::collections::HashSet<i32>, keep: Vec<Fall>)
     let mut f = falling().lock().unwrap_or_else(|e| e.into_inner());
     f.retain(|e| !processed.contains(&e.eid));
     f.extend(keep);
+}
+
+/// Vanilla `ConcretePowderBlock.onLand` + `SimpleWaterloggedBlock` landing:
+/// a `*_concrete_powder` landing into water hydrates into the matching
+/// `*_concrete`, and a waterloggable falling block (e.g. `pointed_dripstone`)
+/// landing into source water preserves `waterlogged=true`.
+fn falling_land_state(reg: &BReg, place_state: u32, current: u32) -> u32 {
+    let name = reg.name_of(place_state);
+    if reg.has_water(current) {
+        if let Some(prefix) = name.strip_suffix("_concrete_powder") {
+            let concrete = format!("{prefix}_concrete");
+            let hydrated = reg.state_of(&concrete, None);
+            if reg.name_of(hydrated) == concrete {
+                return hydrated;
+            }
+        }
+    }
+    if reg.fluid_name(current) == "minecraft:water" && reg.has_prop(name, "waterlogged") {
+        return reg.with_prop(place_state, "waterlogged", "true");
+    }
+    place_state
 }
 
 fn falling_tick() {
@@ -21049,10 +21166,13 @@ fn falling_tick() {
             // Revalidate and replace the landing cell atomically: a connection thread can
             // place a block after the check, and `set_block` would overwrite it.
             let current = block_at_dim(dim, bx, top, bz);
+            let landed_state = breg()
+                .map(|reg| falling_land_state(reg, place_state, current))
+                .unwrap_or(place_state);
             if fallable_state(current)
-                && set_block_if_dim(dim, bx, top, bz, place_state, Some(current))
+                && set_block_if_dim(dim, bx, top, bz, landed_state, Some(current))
             {
-                note_block_update_dim(dim, bx, top, bz, place_state);
+                note_block_update_dim(dim, bx, top, bz, landed_state);
                 clear_entity_dim(fa.eid);
                 broadcast_seen_destroy(fa.eid);
             } else if breg().is_some_and(|reg| reg.collision_boxes(current).next().is_none()) {
@@ -39062,6 +39182,105 @@ mod hardcode_fix_generic_rules_tests {
         assert!(!slab_absorbs(reg, spruce, "oak_slab", &ctx));
         assert!(!slab_absorbs(reg, oak, "stone_slab", &ctx));
     }
+
+    #[test]
+    fn w8_waterlogged_source_and_break_replacement_cover_kelp_and_waterlogged() {
+        crate::test_support::require_vanilla_data();
+        let Some(reg) = crate::block_registry::breg() else {
+            return;
+        };
+        let water_source = reg.state_of("minecraft:water", None);
+        if reg.name_of(water_source) != "minecraft:water" {
+            return;
+        }
+        for name in [
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+            "minecraft:bubble_column",
+        ] {
+            let st = reg.state_of(name, None);
+            assert!(
+                waterlogged_source(st),
+                "{name} must report as a waterlogged source"
+            );
+            assert_eq!(
+                break_replacement_state(st),
+                water_source,
+                "breaking {name} must leave minecraft:water[level=0]"
+            );
+        }
+        let wet_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "waterlogged", "true");
+        let dry_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "waterlogged", "false");
+        let stone = reg.state_of("minecraft:stone", None);
+        assert!(waterlogged_source(wet_slab));
+        assert_eq!(break_replacement_state(wet_slab), water_source);
+        assert!(!waterlogged_source(dry_slab));
+        assert_eq!(break_replacement_state(dry_slab), 0);
+        assert!(!waterlogged_source(stone));
+        assert_eq!(break_replacement_state(stone), 0);
+    }
+
+    #[test]
+    fn w8_kelp_placement_requires_water_converts_lower_kelp_and_schedules_fluid() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let Some(reg) = crate::block_registry::breg() else {
+            return;
+        };
+        let kelp = reg.state_of("minecraft:kelp", None);
+        if reg.name_of(kelp) != "minecraft:kelp" {
+            return;
+        }
+        let kelp_plant = reg.state_of("minecraft:kelp_plant", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let magma = reg.state_of("minecraft:magma_block", None);
+        let water_src = reg.state_of("minecraft:water", None);
+        let water_flow = reg.with_prop(water_src, "level", "3");
+
+        let pos = (4012, 70, 4012);
+        let below = (pos.0, pos.1 - 1, pos.2);
+        let saved_below = block_at(below.0, below.1, below.2);
+        let saved_pos = block_at(pos.0, pos.1, pos.2);
+
+        let mk_ctx = |target_old: u32| PlacementCtx {
+            dim: DimId::Overworld,
+            clicked: below,
+            face: 1,
+            cursor: (0.5, 1.0, 0.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+            target: pos,
+            target_old,
+        };
+
+        set_block(below.0, below.1, below.2, stone);
+        assert!(placement_can_survive(reg, DimId::Overworld, &mk_ctx(water_flow), kelp));
+        assert!(placement_can_survive(reg, DimId::Overworld, &mk_ctx(water_src), kelp));
+        assert!(!placement_can_survive(reg, DimId::Overworld, &mk_ctx(0), kelp));
+
+        set_block(below.0, below.1, below.2, magma);
+        assert!(!placement_can_survive(reg, DimId::Overworld, &mk_ctx(water_src), kelp));
+
+        set_block(below.0, below.1, below.2, kelp);
+        let ctx_stack = mk_ctx(water_flow);
+        assert!(placement_can_survive(reg, DimId::Overworld, &ctx_stack, kelp));
+        let writes = placement_states(reg, "kelp", &ctx_stack).expect("kelp placement writes");
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, pos);
+        assert_eq!(reg.name_of(writes[0].1), "minecraft:kelp");
+        assert_eq!(writes[1], (below, kelp_plant));
+
+        set_block(pos.0, pos.1, pos.2, kelp);
+        schedule_waterlogged_source(DimId::Overworld, pos);
+        let scheduled = with_fluid_owner(DimId::Overworld, |owner| owner.owned.contains(&pos));
+        assert!(scheduled, "placing kelp must schedule a water fluid tick");
+
+        set_block(pos.0, pos.1, pos.2, saved_pos);
+        set_block(below.0, below.1, below.2, saved_below);
+    }
 }
 
 #[cfg(test)]
@@ -41526,5 +41745,108 @@ mod thunder_hit_live_tests {
             "ArmorStand.thunderHit never reaches the base fire path"
         );
         remove_test_mob(&stand);
+    }
+}
+
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w10_root_parity_main_tests {
+    use super::*;
+
+    #[test]
+    fn placement_states_waterlogs_blocks_in_source_water_only() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        let water_src = reg.state_of("minecraft:water", None);
+        let water_flow = reg.with_prop(water_src, "level", "1");
+        let ctx_src = PlacementCtx {
+            dim: DimId::Overworld,
+            clicked: (0, 63, 0),
+            face: 1,
+            cursor: (0.5, 1.0, 0.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+            target: (0, 64, 0),
+            target_old: water_src,
+        };
+        let writes = placement_states(reg, "oak_stairs", &ctx_src).expect("stairs placement");
+        assert_eq!(
+            reg.get_prop(writes[0].1, "waterlogged").as_deref(),
+            Some("true"),
+            "waterloggable blocks placed into source water must be waterlogged"
+        );
+
+        let ctx_flow = PlacementCtx {
+            target_old: water_flow,
+            ..ctx_src
+        };
+        let writes_flow =
+            placement_states(reg, "oak_stairs", &ctx_flow).expect("stairs placement in flow");
+        assert_eq!(
+            reg.get_prop(writes_flow[0].1, "waterlogged").as_deref(),
+            Some("false"),
+            "flowing water must not waterlog placed blocks"
+        );
+    }
+
+    #[test]
+    fn redstone_component_includes_vanilla_devices() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        for name in [
+            "minecraft:oak_pressure_plate",
+            "minecraft:stone_pressure_plate",
+            "minecraft:tripwire_hook",
+            "minecraft:trapped_chest",
+            "minecraft:crafter",
+            "minecraft:lectern",
+            "minecraft:lightning_rod",
+            "minecraft:jukebox",
+            "minecraft:sculk_sensor",
+            "minecraft:calibrated_sculk_sensor",
+            "minecraft:copper_bulb",
+            "minecraft:oxidized_copper_bulb",
+            "minecraft:waxed_weathered_copper_bulb",
+        ] {
+            let st = reg.state_of(name, None);
+            assert!(
+                redstone_component(reg, st),
+                "{name} must be recognized as a redstone component"
+            );
+        }
+    }
+
+    #[test]
+    fn falling_land_state_hydrates_concrete_powder_and_waterlogs_dripstone() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        let water_src = reg.state_of("minecraft:water", None);
+        let water_flow = reg.with_prop(water_src, "level", "2");
+
+        let powder = reg.state_of("minecraft:red_concrete_powder", None);
+        let hydrated = falling_land_state(reg, powder, water_flow);
+        assert_eq!(
+            reg.name_of(hydrated),
+            "minecraft:red_concrete",
+            "concrete powder landing in water must hydrate to concrete"
+        );
+
+        let dripstone = reg.state_of("minecraft:pointed_dripstone", None);
+        let wet_drip = falling_land_state(reg, dripstone, water_src);
+        assert_eq!(
+            reg.get_prop(wet_drip, "waterlogged").as_deref(),
+            Some("true"),
+            "pointed_dripstone landing in source water must become waterlogged"
+        );
+        let dry_drip = falling_land_state(reg, dripstone, water_flow);
+        assert_eq!(
+            reg.get_prop(dry_drip, "waterlogged").as_deref(),
+            Some("false"),
+            "pointed_dripstone landing in flowing water must stay dry"
+        );
     }
 }

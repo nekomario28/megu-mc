@@ -1780,7 +1780,10 @@ impl MountRegistry {
             target[2] - pos[2],
         ];
         let step = (delta[0] * delta[0] + delta[2] * delta[2]).sqrt();
-        if step > kind.max_step(env) + 1.0e-9 {
+        // Keep vertical vehicle motion friendly to Aeronautics airships,
+        // contraptions, slime launchers, and bubble-column boat elevators,
+        // while still rejecting extreme single-tick VClip crasher leaps.
+        if step > kind.max_step(env) + 1.0e-9 || delta[1].abs() > 64.0 + 1.0e-9 {
             return Err(VehicleReject::TooQuickly);
         }
         self.positions.insert(vehicle, target);
@@ -2762,6 +2765,26 @@ mod workstations_and_mounts_tests {
         let far = MoveVehiclePacket { x: 3.0, y: 62.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
         assert_eq!(ride.step_vehicle_move(1, &far, &water), Err(VehicleReject::TooQuickly));
         assert_eq!(ride.positions[&1], [0.3, 62.0, 0.0]);
+        // Vertical motion for airships/contraptions/slime launchers is allowed,
+        // while extreme single-tick VClip crasher leaps (> 64 b/t) are rejected.
+        let lift = MoveVehiclePacket { x: 0.3, y: 64.5, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        assert_eq!(
+            ride.step_vehicle_move(1, &lift, &water).unwrap().carry_delta,
+            (0.0, 2.5, 0.0)
+        );
+        let vclip_up = MoveVehiclePacket { x: 0.3, y: 2.0e7, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        assert_eq!(
+            ride.step_vehicle_move(1, &vclip_up, &water),
+            Err(VehicleReject::TooQuickly)
+        );
+        let vclip_down = MoveVehiclePacket { x: 0.3, y: -2.0e7, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        assert_eq!(
+            ride.step_vehicle_move(1, &vclip_down, &water),
+            Err(VehicleReject::TooQuickly)
+        );
+        // Reset boat back to y = 62.0 for the dismount check below.
+        let settle = MoveVehiclePacket { x: 0.3, y: 62.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        ride.step_vehicle_move(1, &settle, &water).unwrap();
         // Attribute-scaled mount: a 0.2-speed horse allows ~0.48 b/t.
         let mut stable = MountRegistry::default();
         stable.register_vehicle(5, VehicleKind::Horse, [0.0, 64.0, 0.0]);
