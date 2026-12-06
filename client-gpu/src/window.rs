@@ -11479,6 +11479,14 @@ impl GpuApp {
             self.right_click_delay.on_release();
             return;
         }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(LiveSession::is_using_continuous_item)
+        {
+            self.use_repeat_accum = 0.0;
+            return;
+        }
         self.use_repeat_accum += dt.clamp(0.0, 0.25);
         let mut repeat = false;
         let mut steps = 0;
@@ -13029,6 +13037,17 @@ impl GpuApp {
         // even while occluded so a minimized client still protects
         // itself, and never pre-allocates anything.
         self.poll_host_ram_guard(dt * 1000.0);
+        // Clear `portal_world` on dimension change *before* draining/applying
+        // this frame's MSP1 payloads so newly synced `RegisterGate` packets
+        // arriving on frame 1 are never wiped out afterward during render.
+        if let Some(live) = self.live.as_ref() {
+            let dim = live.world.dimension.name.as_str();
+            if self.portal_world_dim.as_deref() != Some(dim) {
+                self.portal_world.clear();
+                self.portal_world_dim = Some(dim.to_string());
+                self.portal_prev_eye = None;
+            }
+        }
         // Forward this frame's drained MSP1 payloads into the seamless
         // dimension-transfer state machine so live server prefetch hints
         // and commit transfers drive the zero-loading-screen crossfade.
@@ -14744,9 +14763,10 @@ impl GpuApp {
                 // becomes one destination pass (the renderer caps the stack at
                 // `MAX_SEAMLESS_PORTAL_VIEWS` and drops recursion-degenerate
                 // entries). While the module is off the helper answers `&[]`,
-                // so the renderer stages nothing at all. A dimension change
-                // drops the whole view — old-dimension gates and their chunk
-                // caches can never render or be crossed again.
+                // so the renderer stages nothing at all. `tick_frame` clears
+                // `portal_world` on dimension change before draining MSP1
+                // payloads so frame-1 `RegisterGate` packets are kept; keep
+                // the guard here as well for any render path without a tick.
                 let dim = live.world.dimension.name.as_str();
                 if self.portal_world_dim.as_deref() != Some(dim) {
                     self.portal_world.clear();

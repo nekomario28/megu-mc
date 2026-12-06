@@ -8662,6 +8662,17 @@ impl LiveSession {
         baked
     }
 
+    /// Whether the local player is actively holding a continuous-use item
+    /// (food, drink, bow/crossbow/trident charge, shield block, or spyglass).
+    ///
+    /// Vanilla `Minecraft.handleKeybinds` skips `startUseItem` while
+    /// `player.isUsingItem()` is true so held right-click does not resend
+    /// `use_item` every four ticks and reset the server's item-use timer.
+    pub fn is_using_continuous_item(&self) -> bool {
+        self.item_use.active
+            && (self.item_use.kind != FirstPersonUseKind::None || self.is_scoping())
+    }
+
     pub fn begin_item_use(&mut self, hand: i32, on_block: bool) {
         let name = self.item_in_hand(hand).unwrap_or_default().to_owned();
         let kind = self.first_person_use_kind(&name);
@@ -8672,6 +8683,7 @@ impl LiveSession {
             && self.item_use.hand == hand
             && self.item_use.kind == kind
             && self.item_use.on_block == on_block;
+        let continuous = kind != FirstPersonUseKind::None || name == "minecraft:spyglass";
         self.item_use = ItemUseState {
             active: true,
             on_block,
@@ -8686,7 +8698,7 @@ impl LiveSession {
         };
         if on_block {
             self.trigger_arm_swing_for(hand);
-        } else {
+        } else if !(continuing && continuous) {
             self.use_item(hand);
         }
     }
@@ -8710,6 +8722,19 @@ impl LiveSession {
         }
         self.item_use.elapsed += dt_secs;
         self.item_use.place_timer += dt_secs;
+        if matches!(
+            self.item_use.kind,
+            FirstPersonUseKind::Eat | FirstPersonUseKind::Drink
+        ) {
+            let duration = self.item_use_duration_ticks();
+            let required_ticks = if duration > 0.0 { duration } else { 32.0 };
+            // Complete consumption automatically while right-click stays held
+            // (with 1 tick of clock-alignment margin for the server tick check).
+            if self.item_use_ticks() >= required_ticks + 1.0 {
+                self.release_item_use();
+                return false;
+            }
+        }
         if self.item_use.on_block && self.item_use.place_timer >= 0.2 {
             self.item_use.place_timer %= 0.2;
             return true;
@@ -9132,7 +9157,10 @@ impl LiveSession {
     /// state actually changed (callers skip the normal jump impulse on
     /// a toggle).
     pub fn toggle_flight(&mut self) -> bool {
-        if !matches!(self.status, SessionStatus::Playing) || !self.player_abilities.may_fly() {
+        if !matches!(self.status, SessionStatus::Playing)
+            || !self.player_abilities.may_fly()
+            || self.no_physics()
+        {
             return false;
         }
         self.player_abilities.flags ^= 0x02;
@@ -15877,6 +15905,7 @@ impl LiveSession {
             self.entity_metadata.insert(player, metadata);
         }
         self.mob_effects.clear();
+        self.boss_bars.clear();
         // Entity visual state is dimension-scoped: rigs, equipment, the
         // vehicle anchor and cooldowns all key off entity ids that the new
         // dimension reuses for different mobs, so a stale entry would draw an

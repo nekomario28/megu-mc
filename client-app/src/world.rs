@@ -4621,10 +4621,14 @@ impl WorldState {
     pub fn reset_dimension(&mut self, dimension: DimensionMeta) {
         self.dimension = dimension;
         self.animations.clear_entities();
-        // Dimension changes invalidate live entity, block-entity and
-        // block-break state; the world clock (age/time/weather) persists
-        // across respawns exactly like vanilla's shared `ClientLevel` data.
+        // Dimension changes invalidate live entity, block-entity, boss-bar,
+        // weather, and block-break state; the server re-publishes destination
+        // time, weather, and boss bars after the respawn packet.
         self.entities.clear();
+        self.boss_bars.clear();
+        self.is_raining = false;
+        self.rain_level = 0.0;
+        self.thunder_level = 0.0;
         self.camera_entity_id = None;
         self.combat = CombatState::default();
         self.entity_metadata.clear();

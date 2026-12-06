@@ -6022,9 +6022,10 @@ struct PortalCompositeOut {
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0),
     );
+    let ndc = corner[vertex];
     var out: PortalCompositeOut;
-    out.position = vec4<f32>(corner[vertex], 0.0, 1.0);
-    out.uv = corner[vertex] * 0.5 + vec2<f32>(0.5);
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     return out;
 }
 
@@ -6034,7 +6035,7 @@ struct PortalCompositeOut {
         // Aperture-local coordinate: `0` at the rectangle centre, `±1` on
         // its edge.
         let span = max(rift.rect_ndc.zw - rift.rect_ndc.xy, vec2<f32>(1.0e-4, 1.0e-4));
-        let ndc = in.uv * 2.0 - vec2<f32>(1.0);
+        let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
         let centred = (ndc - rift.rect_ndc.xy) / span * 2.0 - vec2<f32>(1.0);
         let outside = max(abs(centred.x), abs(centred.y));
         if (outside > aperture) {
@@ -6444,16 +6445,16 @@ fn build_portal_view_config(
         ],
     ];
     let proj = observer_clip.projection_matrix(aspect);
-    let view_proj = mat4_mul(&proj, &view);
-    let clipped =
-        oblique_clip_projection(view_proj_row_major(&view_proj), vcam.near_clip_plane_view);
-    // Back to column-major for the WGSL `mat4x4<f32>` upload.
-    let mut view_proj_out = [[0.0f32; 4]; 4];
+    let clipped_proj_rm =
+        oblique_clip_projection(view_proj_row_major(&proj), vcam.near_clip_plane_view);
+    // Back to column-major before multiplying with `view` for WGSL `mat4x4<f32>` upload.
+    let mut clipped_proj: Mat4 = [[0.0f32; 4]; 4];
     for col in 0..4 {
         for row in 0..4 {
-            view_proj_out[col][row] = clipped[row][col];
+            clipped_proj[col][row] = clipped_proj_rm[row][col];
         }
     }
+    let view_proj_out = mat4_mul(&clipped_proj, &view);
     // Source-gate rectangle corners -> observing camera clip -> NDC: the
     // stencil silhouette is exactly the aperture as the observer sees it.
     // Corner order is gate-local (right, up): bottom-left, bottom-right,
@@ -6856,17 +6857,18 @@ struct PostFxGpu {
     ldr_a_view: wgpu::TextureView,
     ldr_b_view: wgpu::TextureView,
     /// `Rgba16Float` intermediate: world ingest + volumetric shafts +
-    /// [`HdrPostPipeline`] input.
-    hdr_view: wgpu::TextureView,
+    /// [`HdrPostPipeline`] input. Lazily allocated only when `plan.hdr` is
+    /// active so Pure Vanilla never pays for a 64-bit HDR buffer.
+    hdr_view: Option<wgpu::TextureView>,
     /// `entity_outline` chain output mask (`OFFSCREEN_FORMAT`), uploaded
-    /// from CPU only on frames the chain produced non-zero alpha. The
-    /// texture handle is retained because `queue.write_texture` targets
-    /// it directly.
-    outline_texture: wgpu::Texture,
-    outline_view: wgpu::TextureView,
-    /// `UI_BLIT_WGSL` pipelines: world->HDR ingest, world->LDR copy,
+    /// from CPU only on frames the chain produced non-zero alpha. Lazily
+    /// allocated only when `plan.outline` is active. The texture handle is
+    /// retained because `queue.write_texture` targets it directly.
+    outline_texture: Option<wgpu::Texture>,
+    outline_view: Option<wgpu::TextureView>,
+    /// `UI_BLIT_WGSL` pipelines: lazy world->HDR ingest, world->LDR copy,
     /// LDR->surface present, and the alpha-blended outline overlay.
-    to_hdr_pipeline: wgpu::RenderPipeline,
+    to_hdr_pipeline: Option<wgpu::RenderPipeline>,
     to_ldr_pipeline: wgpu::RenderPipeline,
     present_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
@@ -6960,6 +6962,8 @@ impl PostFxGpu {
         target_format: wgpu::TextureFormat,
         size: (u32, u32),
         pipeline_cache: Option<&wgpu::PipelineCache>,
+        need_hdr: bool,
+        need_outline: bool,
     ) -> Self {
         let (width, height) = (size.0.max(1), size.1.max(1));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -6994,10 +6998,28 @@ impl PostFxGpu {
             post_fx_target_texture(device, "post-fx-ldr-a", width, height, OFFSCREEN_FORMAT);
         let (_, ldr_b_view) =
             post_fx_target_texture(device, "post-fx-ldr-b", width, height, OFFSCREEN_FORMAT);
-        let (_, hdr_view) =
-            post_fx_target_texture(device, "post-fx-hdr", width, height, HDR_INPUT_FORMAT);
-        let (outline_texture, outline_view) =
-            post_fx_target_texture(device, "post-fx-outline", width, height, OFFSCREEN_FORMAT);
+        let (hdr_view, to_hdr_pipeline) = if need_hdr {
+            let (_, view) =
+                post_fx_target_texture(device, "post-fx-hdr", width, height, HDR_INPUT_FORMAT);
+            let pipeline = post_blit_pipeline(
+                device,
+                &pipeline_layout,
+                HDR_INPUT_FORMAT,
+                None,
+                "post-fx-to-hdr",
+                pipeline_cache,
+            );
+            (Some(view), Some(pipeline))
+        } else {
+            (None, None)
+        };
+        let (outline_texture, outline_view) = if need_outline {
+            let (tex, view) =
+                post_fx_target_texture(device, "post-fx-outline", width, height, OFFSCREEN_FORMAT);
+            (Some(tex), Some(view))
+        } else {
+            (None, None)
+        };
         Self {
             src_view,
             ldr_a_view,
@@ -7005,14 +7027,7 @@ impl PostFxGpu {
             hdr_view,
             outline_texture,
             outline_view,
-            to_hdr_pipeline: post_blit_pipeline(
-                device,
-                &pipeline_layout,
-                HDR_INPUT_FORMAT,
-                None,
-                "post-fx-to-hdr",
-                pipeline_cache,
-            ),
+            to_hdr_pipeline,
             to_ldr_pipeline: post_blit_pipeline(
                 device,
                 &pipeline_layout,
@@ -7045,20 +7060,73 @@ impl PostFxGpu {
         }
     }
 
-    /// Recreate every target when `size`/`target_format` changed; returns
-    /// `true` when the textures were rebuilt.
+    /// Recreate every target when `size`/`target_format` changed, or lazily
+    /// allocate/release optional HDR and outline targets to match the active
+    /// plan; returns `true` when the full target set was rebuilt.
     fn ensure_size(
         &mut self,
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         size: (u32, u32),
         pipeline_cache: Option<&wgpu::PipelineCache>,
+        need_hdr: bool,
+        need_outline: bool,
     ) -> bool {
-        if self.size == size {
-            return false;
+        if self.size != size {
+            *self = Self::new(
+                device,
+                target_format,
+                size,
+                pipeline_cache,
+                need_hdr,
+                need_outline,
+            );
+            return true;
         }
-        *self = Self::new(device, target_format, size, pipeline_cache);
-        true
+        let (width, height) = (size.0.max(1), size.1.max(1));
+        if need_hdr {
+            if self.hdr_view.is_none() {
+                let (_, view) =
+                    post_fx_target_texture(device, "post-fx-hdr", width, height, HDR_INPUT_FORMAT);
+                self.hdr_view = Some(view);
+            }
+            if self.to_hdr_pipeline.is_none() {
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("post-fx-blit-pipeline-layout"),
+                        bind_group_layouts: &[Some(&self.layout)],
+                        immediate_size: 0,
+                    });
+                self.to_hdr_pipeline = Some(post_blit_pipeline(
+                    device,
+                    &pipeline_layout,
+                    HDR_INPUT_FORMAT,
+                    None,
+                    "post-fx-to-hdr",
+                    pipeline_cache,
+                ));
+            }
+        } else {
+            self.hdr_view = None;
+            self.to_hdr_pipeline = None;
+        }
+        if need_outline {
+            if self.outline_texture.is_none() || self.outline_view.is_none() {
+                let (tex, view) = post_fx_target_texture(
+                    device,
+                    "post-fx-outline",
+                    width,
+                    height,
+                    OFFSCREEN_FORMAT,
+                );
+                self.outline_texture = Some(tex);
+                self.outline_view = Some(view);
+            }
+        } else {
+            self.outline_texture = None;
+            self.outline_view = None;
+        }
+        false
     }
 
     fn bind_group(&self, device: &wgpu::Device, src: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -20050,6 +20118,9 @@ impl GpuRenderer {
                 .filter(|config| config.recursion_depth > 0)
                 .take(MAX_SEAMLESS_PORTAL_GATES),
         );
+        if self.seamless_portal_configs.is_empty() {
+            self.portal_targets.clear();
+        }
     }
 
     /// Stage this frame's *recursive* seamless-portal view stack, deepest
@@ -20076,6 +20147,9 @@ impl GpuRenderer {
                 .filter(|view| view.recursion_depth > 0)
                 .take(MAX_SEAMLESS_PORTAL_VIEWS),
         );
+        if self.seamless_portal_configs.is_empty() {
+            self.portal_targets.clear();
+        }
     }
 
     /// Stage the one-way closing spatial rift for this frame.
@@ -20399,6 +20473,7 @@ impl GpuRenderer {
         main_camera: &Camera,
     ) {
         let Some((shallowest, deepest)) = portal_depth_bounds(&self.seamless_portal_configs) else {
+            self.portal_targets.clear();
             return;
         };
         self.ensure_seamless_portal_pass(size.0, size.1);
@@ -21118,8 +21193,9 @@ impl GpuRenderer {
         )
     }
 
-    /// Lazily build/rebuild the shared post-fx targets at `size`.
-    fn ensure_post_fx(&mut self, width: u32, height: u32) {
+    /// Lazily build/rebuild the shared post-fx targets at `size`, allocating
+    /// optional HDR and outline targets only when `plan` requires them.
+    fn ensure_post_fx(&mut self, width: u32, height: u32, plan: PostFramePlan) {
         let size = (width.max(1), height.max(1));
         match &mut self.post_fx {
             Some(fx) => {
@@ -21128,6 +21204,8 @@ impl GpuRenderer {
                     self.target_format,
                     size,
                     self.ctx.pipeline_cache(),
+                    plan.hdr,
+                    plan.outline,
                 );
             }
             None => {
@@ -21136,6 +21214,8 @@ impl GpuRenderer {
                     self.target_format,
                     size,
                     self.ctx.pipeline_cache(),
+                    plan.hdr,
+                    plan.outline,
                 ));
             }
         }
@@ -21433,7 +21513,7 @@ impl GpuRenderer {
             self.ensure_menu_blur();
         }
         let outline_ready = plan.outline && self.ensure_entity_outline(width, height);
-        self.ensure_post_fx(width, height);
+        self.ensure_post_fx(width, height, plan);
         if self.post_fx.is_none() {
             // `ensure_post_fx` just built the stages; a frame without them
             // is reported instead of asserted.
@@ -21456,51 +21536,55 @@ impl GpuRenderer {
                         label: Some("post-fx-ingest"),
                     });
             if plan.hdr {
-                let hdr_view = post_fx.hdr_view.clone();
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("post-fx-to-hdr"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &hdr_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&post_fx.to_hdr_pipeline);
-                    pass.set_bind_group(0, &src_bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                // CSM god-rays need the shadow arrays + live depth; the
-                // pass early-outs on an inert config, and `shadow` is
-                // `Some` whenever `prepare_shadow` enabled cascades.
-                if let (Some(volumetric), Some(shadow)) =
-                    (self.volumetric_pass.as_ref(), self.shadow.as_ref())
-                {
-                    let depth_view = self.depth_view.as_ref().expect("depth ensured");
-                    let camera = self.window_camera.get().expect("window camera set");
-                    let aspect = width as f32 / height as f32;
-                    let frame = self.volumetric_frame(&camera, world_time_ticks, aspect);
-                    volumetric.encode_with_clip_planes(
-                        &self.ctx.device,
-                        &mut encoder,
-                        &self.ctx.queue,
-                        &frame,
-                        &shadow.array_view,
-                        &shadow.compare_sampler,
-                        depth_view,
-                        &hdr_view,
-                        wgpu::LoadOp::Load,
-                        camera.near,
-                        camera.far,
-                    );
+                if let (Some(hdr_view), Some(to_hdr_pipeline)) = (
+                    post_fx.hdr_view.as_ref().cloned(),
+                    post_fx.to_hdr_pipeline.as_ref(),
+                ) {
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("post-fx-to-hdr"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &hdr_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(to_hdr_pipeline);
+                        pass.set_bind_group(0, &src_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    // CSM god-rays need the shadow arrays + live depth; the
+                    // pass early-outs on an inert config, and `shadow` is
+                    // `Some` whenever `prepare_shadow` enabled cascades.
+                    if let (Some(volumetric), Some(shadow)) =
+                        (self.volumetric_pass.as_ref(), self.shadow.as_ref())
+                    {
+                        let depth_view = self.depth_view.as_ref().expect("depth ensured");
+                        let camera = self.window_camera.get().expect("window camera set");
+                        let aspect = width as f32 / height as f32;
+                        let frame = self.volumetric_frame(&camera, world_time_ticks, aspect);
+                        volumetric.encode_with_clip_planes(
+                            &self.ctx.device,
+                            &mut encoder,
+                            &self.ctx.queue,
+                            &frame,
+                            &shadow.array_view,
+                            &shadow.compare_sampler,
+                            depth_view,
+                            &hdr_view,
+                            wgpu::LoadOp::Load,
+                            camera.near,
+                            camera.far,
+                        );
+                    }
                 }
             } else {
                 let ldr_a_view = post_fx.ldr_a_view.clone();
@@ -21533,24 +21617,25 @@ impl GpuRenderer {
         // submits; its histogram readback is pipelined through
         // `map_async` and never parks the render thread.
         if plan.hdr {
-            let hdr_view = post_fx.hdr_view.clone();
-            let ldr_a_view = post_fx.ldr_a_view.clone();
-            let dt = self
-                .last_render_instant
-                .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(1.0 / 60.0)
-                .clamp(0.0, 0.5);
-            if let Some(hdr) = self.hdr_pipeline.as_mut() {
-                if let Err(err) = hdr.apply(
-                    &self.ctx.device,
-                    &self.ctx.queue,
-                    &hdr_view,
-                    (width, height),
-                    &ldr_a_view,
-                    (width, height),
-                    dt,
-                ) {
-                    self.notice = Some(format!("HDR post chain failed: {err}"));
+            if let Some(hdr_view) = post_fx.hdr_view.as_ref().cloned() {
+                let ldr_a_view = post_fx.ldr_a_view.clone();
+                let dt = self
+                    .last_render_instant
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(1.0 / 60.0)
+                    .clamp(0.0, 0.5);
+                if let Some(hdr) = self.hdr_pipeline.as_mut() {
+                    if let Err(err) = hdr.apply(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &hdr_view,
+                        (width, height),
+                        &ldr_a_view,
+                        (width, height),
+                        dt,
+                    ) {
+                        self.notice = Some(format!("HDR post chain failed: {err}"));
+                    }
                 }
             }
         }
@@ -21588,55 +21673,59 @@ impl GpuRenderer {
                     let texels = output.rgba.as_chunks::<4>().0;
                     let has_ink = texels.iter().any(|texel| texel[3] != 0);
                     if has_ink {
-                        let extent = wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        };
-                        self.ctx.queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &post_fx.outline_texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &output.rgba,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(width * 4),
-                                rows_per_image: Some(height),
-                            },
-                            extent,
-                        );
-                        let ldr_a_view = post_fx.ldr_a_view.clone();
-                        let outline_view = post_fx.outline_view.clone();
-                        let outline_bg = post_fx.bind_group(&self.ctx.device, &outline_view);
-                        let mut encoder = self.ctx.device.create_command_encoder(
-                            &wgpu::CommandEncoderDescriptor {
-                                label: Some("post-fx-outline"),
-                            },
-                        );
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("post-fx-outline-overlay"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &ldr_a_view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
+                        if let (Some(outline_texture), Some(outline_view)) = (
+                            post_fx.outline_texture.as_ref(),
+                            post_fx.outline_view.as_ref().cloned(),
+                        ) {
+                            let extent = wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            };
+                            self.ctx.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: outline_texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
                                 },
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        pass.set_pipeline(&post_fx.overlay_pipeline);
-                        pass.set_bind_group(0, &outline_bg, &[]);
-                        pass.draw(0..3, 0..1);
-                        drop(pass);
-                        self.ctx.queue.submit([encoder.finish()]);
+                                &output.rgba,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(width * 4),
+                                    rows_per_image: Some(height),
+                                },
+                                extent,
+                            );
+                            let ldr_a_view = post_fx.ldr_a_view.clone();
+                            let outline_bg = post_fx.bind_group(&self.ctx.device, &outline_view);
+                            let mut encoder = self.ctx.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("post-fx-outline"),
+                                },
+                            );
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("post-fx-outline-overlay"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &ldr_a_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            pass.set_pipeline(&post_fx.overlay_pipeline);
+                            pass.set_bind_group(0, &outline_bg, &[]);
+                            pass.draw(0..3, 0..1);
+                            drop(pass);
+                            self.ctx.queue.submit([encoder.finish()]);
+                        }
                     }
                 }
                 Err(err) => {
@@ -22405,7 +22494,7 @@ impl GpuRenderer {
                 // have taken); the post chain (HDR/volumetric/outline/
                 // blur) + present blit run in `encode_window_post_chain`
                 // after this encoder is submitted.
-                self.ensure_post_fx(width, height);
+                self.ensure_post_fx(width, height, self.post_frame);
                 let src_view = self
                     .post_fx.as_ref()
                     .expect("post fx ensured")

@@ -43,9 +43,33 @@ const MAX_DECODED_SAMPLES: usize = MIX_SAMPLE_RATE as usize * 300;
 
 /// Hard cap on decoded PCM bytes held by [`SoundLibrary`]'s replay cache.
 /// 48 kHz mono `f32` runs ~11 MiB/minute, so 32 MiB is ~3 minutes of
-/// resident audio — long enough for every repeated sound effect while
-/// keeping long music tracks from ballooning RSS without bound.
+/// resident audio (stored compactly as `i16` in the cache, ~16 MiB actual
+/// heap) — long enough for every repeated sound effect while keeping long
+/// music tracks from ballooning RSS without bound.
 pub const DEFAULT_SOUND_PCM_CACHE_CAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Tighter decoded-PCM cache cap on constrained-memory hosts (< 4 GiB RAM):
+/// 8 MiB logical (~4 MiB actual `i16` heap).
+pub const CONSTRAINED_SOUND_PCM_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Select the default PCM cache cap from host `total_ram_mib`. Constrained
+/// machines (< 4 GiB RAM, e.g. 2 GB Core 2 Duo hosts) receive the 8 MiB cap;
+/// unknown (`0`) or >= 4 GiB hosts keep [`DEFAULT_SOUND_PCM_CACHE_CAP_BYTES`].
+pub fn default_pcm_cache_cap_for_ram_mib(total_ram_mib: u32) -> usize {
+    if total_ram_mib > 0 && total_ram_mib < 4 * 1024 {
+        CONSTRAINED_SOUND_PCM_CACHE_CAP_BYTES
+    } else {
+        DEFAULT_SOUND_PCM_CACHE_CAP_BYTES
+    }
+}
+
+fn default_sound_pcm_cache_cap_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ram_mib = crate::hardware_profile::probe_host_hardware().total_ram_mib;
+        default_pcm_cache_cap_for_ram_mib(ram_mib)
+    })
+}
 
 /// Built-in, deliberately partial `minecraft:sound_event` ordinal → name
 /// fallback, used only when [`SOUND_FACTS_ARTIFACT`] is not mounted.
@@ -471,11 +495,66 @@ pub struct ResolvedSound {
     pub attenuation_distance: Option<f32>,
 }
 
+#[inline]
+fn f32_to_i16_sample(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+#[inline]
+fn i16_to_f32_sample(sample: i16) -> f32 {
+    f32::from(sample) * (1.0 / 32767.0)
+}
+
+/// Compact 16-bit PCM storage inside [`SoundLibrary`]'s replay cache, cutting
+/// resident audio-cache RAM by 50% while preserving the `f32` [`DecodedPcm`]
+/// API for mixers and callers.
+enum CachedPcmSamples {
+    Mono(Box<[i16]>),
+    Stereo(Box<[[i16; 2]]>),
+}
+
+impl CachedPcmSamples {
+    fn from_mono(samples: &[f32]) -> Self {
+        Self::Mono(
+            samples
+                .iter()
+                .map(|&s| f32_to_i16_sample(s))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    fn from_decoded(pcm: &DecodedPcm) -> Self {
+        match pcm {
+            DecodedPcm::Mono(v) => Self::from_mono(v),
+            DecodedPcm::Stereo(v) => Self::Stereo(
+                v.iter()
+                    .map(|&[l, r]| [f32_to_i16_sample(l), f32_to_i16_sample(r)])
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
+        }
+    }
+
+    fn to_decoded(&self) -> DecodedPcm {
+        match self {
+            Self::Mono(v) => DecodedPcm::Mono(Arc::new(
+                v.iter().map(|&s| i16_to_f32_sample(s)).collect(),
+            )),
+            Self::Stereo(v) => DecodedPcm::Stereo(Arc::new(
+                v.iter()
+                    .map(|&[l, r]| [i16_to_f32_sample(l), i16_to_f32_sample(r)])
+                    .collect(),
+            )),
+        }
+    }
+}
+
 /// One decoded sound held by [`SoundLibrary`]'s LRU replay cache.
 struct CachedPcm {
-    /// Shared decoded 48 kHz PCM (mono or stereo).
-    pcm: Arc<DecodedPcm>,
-    /// `pcm.len() * size_of::<f32>()` — the bytes counted against the cap.
+    /// Compact 16-bit 48 kHz PCM (mono or stereo), expanded to `f32` on hit.
+    samples: CachedPcmSamples,
+    /// Decoded `f32` byte footprint (`pcm.bytes()`) counted against the cap.
     bytes: usize,
     /// Last `lru_clock` tick that inserted or touched this entry; the
     /// smallest value in the map is the eviction victim.
@@ -584,7 +663,7 @@ impl SoundLibrary {
             events: HashMap::new(),
             layers: Vec::new(),
             decode_cache: HashMap::new(),
-            pcm_cache_cap_bytes: DEFAULT_SOUND_PCM_CACHE_CAP_BYTES,
+            pcm_cache_cap_bytes: default_sound_pcm_cache_cap_bytes(),
             pcm_cache_bytes: 0,
             pcm_cache_evictions: 0,
             pcm_cache_hits: 0,
@@ -612,7 +691,7 @@ impl SoundLibrary {
             events: HashMap::new(),
             layers: Vec::new(),
             decode_cache: HashMap::new(),
-            pcm_cache_cap_bytes: DEFAULT_SOUND_PCM_CACHE_CAP_BYTES,
+            pcm_cache_cap_bytes: default_sound_pcm_cache_cap_bytes(),
             pcm_cache_bytes: 0,
             pcm_cache_evictions: 0,
             pcm_cache_hits: 0,
@@ -818,10 +897,10 @@ impl SoundLibrary {
             }
             return false;
         }
-        let pcm = Arc::new(DecodedPcm::Mono(std::sync::Arc::new((*pcm).clone())));
+        let samples = CachedPcmSamples::from_mono(&pcm);
         if let Some(entry) = self.decode_cache.get_mut(path) {
             self.pcm_cache_bytes -= entry.bytes;
-            entry.pcm = pcm;
+            entry.samples = samples;
             entry.bytes = bytes;
             entry.last_used = tick;
             self.pcm_cache_bytes += bytes;
@@ -831,7 +910,7 @@ impl SoundLibrary {
         self.decode_cache.insert(
             path.to_path_buf(),
             CachedPcm {
-                pcm,
+                samples,
                 bytes,
                 last_used: tick,
             },
@@ -953,7 +1032,7 @@ impl SoundLibrary {
         let entry = self.decode_cache.get_mut(&cache_key)?;
         entry.last_used = tick;
         self.pcm_cache_hits += 1;
-        Some(entry.pcm.clone())
+        Some(Arc::new(entry.samples.to_decoded()))
     }
 
     /// Decode `source` to 48 kHz [`DecodedPcm`] *without* consulting or
@@ -1010,14 +1089,16 @@ impl SoundLibrary {
         }
         self.lru_clock += 1;
         let tick = self.lru_clock;
-        self.decode_cache.insert(
+        if let Some(prev) = self.decode_cache.insert(
             Self::cache_key(source),
             CachedPcm {
-                pcm,
+                samples: CachedPcmSamples::from_decoded(&pcm),
                 bytes,
                 last_used: tick,
             },
-        );
+        ) {
+            self.pcm_cache_bytes -= prev.bytes;
+        }
         self.pcm_cache_bytes += bytes;
         self.evict_pcm_over_cap();
     }
