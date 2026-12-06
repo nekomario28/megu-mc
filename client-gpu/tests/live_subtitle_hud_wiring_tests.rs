@@ -4,13 +4,25 @@
 //! `record_frame_and_refresh_compact_debug_hud` + `UiState::render`.
 
 use megu_client::protocol::{ClientPlayEvent, PlayEvent, TeleportSync, WireSoundEvent};
+use megu_client::spatial_audio::SpatialAudioPreset;
 use megu_client_gpu::live_session::LiveSession;
 use megu_ui::draw::UiCommand;
 use megu_ui::state::{Screen, UiState};
 use megu_ui::subtitle_hud::SubtitleArrow;
 
+fn pump_until_subtitle_count(session: &mut LiveSession, expected: u64) {
+    for _ in 0..200 {
+        session.pump_audio_frames(480);
+        if session.audio_stats().subtitle_cues >= expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn teleport_session() -> LiveSession {
     let mut session = LiveSession::offline_with_null_audio();
+    session.set_spatial_audio_preset(SpatialAudioPreset::Realistic);
     session
         .apply_event(ClientPlayEvent::Play(PlayEvent::Teleport(TeleportSync {
             x: -2.0,
@@ -50,7 +62,7 @@ fn playing_ui() -> UiState {
 fn drained_spatial_cues_reach_subtitle_hud_state() {
     let mut session = teleport_session();
     session.ingest_sound_event(sound_event());
-    session.pump_audio_frames(480);
+    pump_until_subtitle_count(&mut session, 1);
 
     let mut ui = playing_ui();
     // Mirror the window loop: clone the live HUD snapshot, then refresh.
@@ -72,7 +84,7 @@ fn repeat_sound_dedups_onto_one_row_and_ttl_ticks_down() {
     let mut session = teleport_session();
     session.ingest_sound_event(sound_event());
     session.ingest_sound_event(sound_event());
-    session.pump_audio_frames(480);
+    pump_until_subtitle_count(&mut session, 2);
 
     let mut ui = playing_ui();
     ui.hud = session.hud.clone();
@@ -96,7 +108,7 @@ fn subtitle_rows_appear_in_live_hud_draw_list() {
     let baseline = ui.render(1280, 720);
 
     session.ingest_sound_event(sound_event());
-    session.pump_audio_frames(480);
+    pump_until_subtitle_count(&mut session, 1);
     session.record_frame_and_refresh_compact_debug_hud(1.0 / 60.0, 1.0 / 60.0, &mut ui);
     let with_cue = ui.render(1280, 720);
 
@@ -115,7 +127,7 @@ fn subtitle_rows_appear_in_live_hud_draw_list() {
 fn subtitles_stay_hidden_when_opt_in_is_off() {
     let mut session = teleport_session();
     session.ingest_sound_event(sound_event());
-    session.pump_audio_frames(480);
+    pump_until_subtitle_count(&mut session, 1);
 
     let mut ui = UiState::new();
     ui.navigate(Screen::InGameHud);

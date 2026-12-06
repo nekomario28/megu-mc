@@ -321,6 +321,239 @@ pub struct Section {
     pub sky_light: [u8; LIGHT_BYTES],
 }
 
+static UNIFORM_LIGHT_PLANES: [[u8; LIGHT_BYTES]; 16] = [
+    [0x00; LIGHT_BYTES],
+    [0x11; LIGHT_BYTES],
+    [0x22; LIGHT_BYTES],
+    [0x33; LIGHT_BYTES],
+    [0x44; LIGHT_BYTES],
+    [0x55; LIGHT_BYTES],
+    [0x66; LIGHT_BYTES],
+    [0x77; LIGHT_BYTES],
+    [0x88; LIGHT_BYTES],
+    [0x99; LIGHT_BYTES],
+    [0xaa; LIGHT_BYTES],
+    [0xbb; LIGHT_BYTES],
+    [0xcc; LIGHT_BYTES],
+    [0xdd; LIGHT_BYTES],
+    [0xee; LIGHT_BYTES],
+    [0xff; LIGHT_BYTES],
+];
+
+/// Compact storage for one section's 4-bit-per-cell light plane (2,048 packed
+/// bytes). Uniform light planes (e.g. all-0 underground or all-15 open sky)
+/// allocate zero heap bytes and store the repeated 4-bit level inline.
+#[derive(Clone, Debug)]
+pub enum CompactLight {
+    /// Every cell in the section holds this 4-bit light level (`0..=15`).
+    Uniform(u8),
+    /// Per-cell packed 4-bit nibbles (2 cells per byte, low nibble first).
+    Dense(Box<[u8; LIGHT_BYTES]>),
+}
+
+impl CompactLight {
+    /// A uniform light plane where every cell holds `level & 0x0f`.
+    pub const fn uniform(level: u8) -> Self {
+        Self::Uniform(level & 0x0f)
+    }
+
+    /// Wraps a packed nibble array, collapsing to [`Self::Uniform`] when all
+    /// 4,096 nibbles hold the same value.
+    pub fn from_array(bytes: [u8; LIGHT_BYTES]) -> Self {
+        let first = bytes[0];
+        if (first & 0x0f) == (first >> 4) && bytes.iter().all(|&b| b == first) {
+            Self::Uniform(first & 0x0f)
+        } else {
+            Self::Dense(Box::new(bytes))
+        }
+    }
+
+    /// Materializes the 2,048-byte packed nibble array.
+    pub fn to_array(&self) -> [u8; LIGHT_BYTES] {
+        match self {
+            Self::Uniform(level) => [(level & 0x0f) * 17; LIGHT_BYTES],
+            Self::Dense(bytes) => **bytes,
+        }
+    }
+
+    /// Borrows the 2,048-byte packed nibble array without allocating.
+    /// Uniform planes borrow a shared static constant table.
+    pub fn as_array(&self) -> &[u8; LIGHT_BYTES] {
+        match self {
+            Self::Uniform(level) => &UNIFORM_LIGHT_PLANES[(*level & 0x0f) as usize],
+            Self::Dense(bytes) => bytes,
+        }
+    }
+
+    /// Whether the plane is stored in the zero-heap `Uniform` form.
+    pub fn is_uniform(&self) -> bool {
+        matches!(self, Self::Uniform(_))
+    }
+
+    /// Heap bytes held by this light plane (`0` when uniform, `2048` when dense).
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Dense(bytes) => std::mem::size_of_val(&**bytes),
+        }
+    }
+
+    /// Reads the 4-bit light nibble at a flat `section_index` position.
+    /// Panics when `index >= SECTION_CELLS`.
+    pub fn nibble(&self, index: usize) -> u8 {
+        match self {
+            Self::Uniform(level) => {
+                assert!(index < SECTION_CELLS);
+                *level & 0x0f
+            }
+            Self::Dense(bytes) => nibble(bytes, index),
+        }
+    }
+
+    /// Writes the 4-bit light nibble at a flat `section_index` position,
+    /// promoting `Uniform` to `Dense` only when the value actually changes.
+    pub fn set_nibble(&mut self, index: usize, level: u8) {
+        let level = level & 0x0f;
+        match self {
+            Self::Uniform(current) if (*current & 0x0f) == level => {
+                assert!(index < SECTION_CELLS);
+            }
+            Self::Uniform(current) => {
+                let mut bytes = Box::new([(*current & 0x0f) * 17; LIGHT_BYTES]);
+                set_nibble(&mut bytes, index, level);
+                *self = Self::Dense(bytes);
+            }
+            Self::Dense(bytes) => {
+                set_nibble(bytes, index, level);
+            }
+        }
+    }
+
+    /// Collapses `Dense` storage back to `Uniform` when every nibble is equal.
+    /// Returns whether the representation changed.
+    pub fn collapse_if_uniform(&mut self) -> bool {
+        let Self::Dense(bytes) = self else {
+            return false;
+        };
+        let first = bytes[0];
+        if (first & 0x0f) != (first >> 4) || !bytes.iter().all(|&b| b == first) {
+            return false;
+        }
+        *self = Self::Uniform(first & 0x0f);
+        true
+    }
+}
+
+impl From<[u8; LIGHT_BYTES]> for CompactLight {
+    fn from(bytes: [u8; LIGHT_BYTES]) -> Self {
+        Self::from_array(bytes)
+    }
+}
+
+impl PartialEq for CompactLight {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uniform(a), Self::Uniform(b)) => (a & 0x0f) == (b & 0x0f),
+            (Self::Dense(a), Self::Dense(b)) => a == b,
+            (Self::Uniform(level), Self::Dense(bytes))
+            | (Self::Dense(bytes), Self::Uniform(level)) => {
+                let packed = (level & 0x0f) * 17;
+                bytes.iter().all(|&b| b == packed)
+            }
+        }
+    }
+}
+
+impl Eq for CompactLight {}
+
+impl PartialEq<[u8; LIGHT_BYTES]> for CompactLight {
+    fn eq(&self, other: &[u8; LIGHT_BYTES]) -> bool {
+        match self {
+            Self::Uniform(level) => {
+                let packed = (level & 0x0f) * 17;
+                other.iter().all(|&b| b == packed)
+            }
+            Self::Dense(bytes) => **bytes == *other,
+        }
+    }
+}
+
+impl PartialEq<CompactLight> for [u8; LIGHT_BYTES] {
+    fn eq(&self, other: &CompactLight) -> bool {
+        other == self
+    }
+}
+
+/// Compact per-cell palette index array for [`SectionBlocks::Palette`].
+/// Selects the narrowest bit width that fits the palette length:
+/// - `U4`: `<= 16` distinct blocks (2,048 bytes)
+/// - `U8`: `<= 256` distinct blocks (4,096 bytes)
+/// - `U16`: `> 256` distinct blocks (8,192 bytes)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteIndices {
+    /// 4-bit packed indices (two cells per byte, low nibble first).
+    U4(Box<[u8; SECTION_CELLS / 2]>),
+    /// 8-bit indices (one byte per cell).
+    U8(Box<[u8; SECTION_CELLS]>),
+    /// 16-bit indices (two bytes per cell).
+    U16(Box<[u16; SECTION_CELLS]>),
+}
+
+impl PaletteIndices {
+    /// Palette entry index for a flat `section_index` cell.
+    pub fn get(&self, index: usize) -> usize {
+        match self {
+            Self::U4(bytes) => ((bytes[index / 2] >> ((index & 1) * 4)) & 0x0f) as usize,
+            Self::U8(bytes) => bytes[index] as usize,
+            Self::U16(words) => words[index] as usize,
+        }
+    }
+
+    /// Heap bytes held by the index array.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::U4(bytes) => std::mem::size_of_val(&**bytes),
+            Self::U8(bytes) => std::mem::size_of_val(&**bytes),
+            Self::U16(words) => std::mem::size_of_val(&**words),
+        }
+    }
+
+    fn from_u16_slice(raw: &[u16; SECTION_CELLS], palette_len: usize) -> Self {
+        if palette_len <= 16 {
+            let mut packed = Box::new([0u8; SECTION_CELLS / 2]);
+            for (byte_idx, dst) in packed.iter_mut().enumerate() {
+                let lo = (raw[byte_idx * 2] as u8) & 0x0f;
+                let hi = (raw[byte_idx * 2 + 1] as u8) & 0x0f;
+                *dst = lo | (hi << 4);
+            }
+            Self::U4(packed)
+        } else if palette_len <= 256 {
+            let mut packed = Box::new([0u8; SECTION_CELLS]);
+            for (dst, &src) in packed.iter_mut().zip(raw.iter()) {
+                *dst = src as u8;
+            }
+            Self::U8(packed)
+        } else {
+            Self::U16(Box::new(*raw))
+        }
+    }
+
+    fn expand(&self, palette: &[Block]) -> Box<[Block; SECTION_CELLS]> {
+        match self {
+            Self::U4(bytes) => {
+                let mut out = Box::new([Block::AIR; SECTION_CELLS]);
+                for (byte_idx, &packed) in bytes.iter().enumerate() {
+                    out[byte_idx * 2] = palette[(packed & 0x0f) as usize];
+                    out[byte_idx * 2 + 1] = palette[(packed >> 4) as usize];
+                }
+                out
+            }
+            Self::U8(bytes) => Box::new(std::array::from_fn(|i| palette[bytes[i] as usize])),
+            Self::U16(words) => Box::new(std::array::from_fn(|i| palette[words[i] as usize])),
+        }
+    }
+}
+
 /// Block storage for one section. A section whose 4,096 cells all hold the
 /// same block (uniform air, deep stone, ocean water — the large majority of
 /// sections in a world) allocates nothing: [`SectionBlocks::Uniform`] keeps
@@ -336,7 +569,7 @@ pub enum SectionBlocks {
     /// Palette-compressed storage used for retained mesh snapshots.
     Palette {
         palette: Box<[Block]>,
-        indices: Box<[u16; SECTION_CELLS]>,
+        indices: PaletteIndices,
     },
 }
 
@@ -354,15 +587,15 @@ impl SectionBlocks {
         }
     }
 
-    /// Heap bytes held by the block storage: `0` for `Uniform`, the full
-    /// expanded array for `Dense`. (Inline fields and the two light arrays
-    /// are not heap-allocated and are not counted.)
+    /// Heap bytes held by the block storage: `0` for `Uniform`, the palette +
+    /// compact index buffer for `Palette`, and the full expanded array for
+    /// `Dense`.
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::Uniform(_) => 0,
             Self::Dense(dense) => std::mem::size_of_val(&**dense),
             Self::Palette { palette, indices } => {
-                std::mem::size_of_val(&**palette) + std::mem::size_of_val(&**indices)
+                std::mem::size_of_val(&**palette) + indices.heap_bytes()
             }
         }
     }
@@ -384,7 +617,7 @@ impl SectionBlocks {
                 *block
             }
             Self::Dense(dense) => dense[index],
-            Self::Palette { palette, indices } => palette[indices[index] as usize],
+            Self::Palette { palette, indices } => palette[indices.get(index)],
         }
     }
 
@@ -401,7 +634,7 @@ impl SectionBlocks {
         match self {
             Self::Uniform(block) => *self = Self::Dense(Box::new([*block; SECTION_CELLS])),
             Self::Palette { palette, indices } => {
-                let dense = Box::new(std::array::from_fn(|i| palette[indices[i] as usize]));
+                let dense = indices.expand(palette);
                 *self = Self::Dense(dense);
             }
             Self::Dense(_) => {}
@@ -412,7 +645,8 @@ impl SectionBlocks {
         }
     }
 
-    /// Replaces a dense array with a first-seen-order palette representation.
+    /// Replaces a dense array with a first-seen-order palette representation,
+    /// selecting 4-bit (`<= 16`), 8-bit (`<= 256`), or 16-bit indices.
     /// Returns the number of dense bytes released.
     pub(crate) fn compact_dense(&mut self) -> usize {
         let Self::Dense(dense) = self else {
@@ -421,7 +655,7 @@ impl SectionBlocks {
         let released = std::mem::size_of_val(&**dense);
         let mut palette = Vec::new();
         let mut lookup = std::collections::HashMap::new();
-        let mut indices = Box::new([0u16; SECTION_CELLS]);
+        let mut raw_indices = [0u16; SECTION_CELLS];
         for (index, &block) in dense.iter().enumerate() {
             let id = if let Some(&id) = lookup.get(&block) {
                 id
@@ -431,31 +665,37 @@ impl SectionBlocks {
                 lookup.insert(block, id);
                 id
             };
-            indices[index] = id;
-        }
-        let compact_bytes = std::mem::size_of_val(&*indices)
-            + palette.len() * std::mem::size_of::<Block>();
-        if compact_bytes >= released {
-            return 0;
+            raw_indices[index] = id;
         }
         if palette.len() == 1 {
             *self = Self::Uniform(palette[0]);
-        } else {
-            *self = Self::Palette {
-                palette: palette.into_boxed_slice(),
-                indices,
-            };
+            return released;
         }
+        let index_bytes = if palette.len() <= 16 {
+            SECTION_CELLS / 2
+        } else if palette.len() <= 256 {
+            SECTION_CELLS
+        } else {
+            SECTION_CELLS * std::mem::size_of::<u16>()
+        };
+        let compact_bytes = index_bytes + palette.len() * std::mem::size_of::<Block>();
+        if compact_bytes >= released {
+            return 0;
+        }
+        let indices = PaletteIndices::from_u16_slice(&raw_indices, palette.len());
+        *self = Self::Palette {
+            palette: palette.into_boxed_slice(),
+            indices,
+        };
         released
     }
 
-    pub(crate) fn expand(&self) -> Box<[Block; SECTION_CELLS]> {
+    /// Expands the block storage into a dense per-cell array.
+    pub fn expand(&self) -> Box<[Block; SECTION_CELLS]> {
         match self {
             Self::Dense(dense) => dense.clone(),
             Self::Uniform(block) => Box::new([*block; SECTION_CELLS]),
-            Self::Palette { palette, indices } => {
-                Box::new(std::array::from_fn(|i| palette[indices[i] as usize]))
-            }
+            Self::Palette { palette, indices } => indices.expand(palette),
         }
     }
 
@@ -474,7 +714,7 @@ impl SectionBlocks {
                     palette: right_palette,
                     indices: right_indices,
                 },
-            ) if left_palette == right_palette => left_indices == right_indices,
+            ) if left_palette == right_palette && left_indices == right_indices => true,
             _ => (0..SECTION_CELLS).all(|index| self.cell(index) == other.cell(index)),
         }
     }
@@ -489,17 +729,17 @@ impl PartialEq for SectionBlocks {
 impl Eq for SectionBlocks {}
 
 /// Stored voxel + light data for one section, keeping [`Section`]'s exact
-/// semantics while compressing uniform sections to zero heap blocks.
+/// semantics while compressing uniform blocks and uniform light planes to zero
+/// heap bytes.
 ///
 /// `set` promotes `Uniform` to `Dense` only on the first write that changes
-/// the block value (light-only writes keep the zero-heap form) and collapses
-/// back to `Uniform` automatically when a write makes every cell equal
-/// again.
+/// the block or light value and collapses back to `Uniform` automatically when
+/// a write makes every cell equal again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressedSection {
     pub blocks: SectionBlocks,
-    pub block_light: [u8; LIGHT_BYTES],
-    pub sky_light: [u8; LIGHT_BYTES],
+    pub block_light: CompactLight,
+    pub sky_light: CompactLight,
 }
 
 impl CompressedSection {
@@ -507,8 +747,8 @@ impl CompressedSection {
     pub fn uniform(block: Block, light: Light) -> Self {
         Self {
             blocks: SectionBlocks::Uniform(block),
-            block_light: [light.block() * 17; LIGHT_BYTES],
-            sky_light: [light.sky() * 17; LIGHT_BYTES],
+            block_light: CompactLight::uniform(light.block()),
+            sky_light: CompactLight::uniform(light.sky()),
         }
     }
 
@@ -520,6 +760,11 @@ impl CompressedSection {
     /// Heap bytes held by the block storage (`0` when uniform).
     pub fn heap_bytes(&self) -> usize {
         self.blocks.heap_bytes()
+    }
+
+    /// Heap bytes held by the two compact light planes (`0` when both uniform).
+    pub fn light_heap_bytes(&self) -> usize {
+        self.block_light.heap_bytes() + self.sky_light.heap_bytes()
     }
 
     /// Heap bytes held by a fully expanded block array.
@@ -540,8 +785,8 @@ impl CompressedSection {
         Sample::new(
             self.blocks.cell(index),
             Light::new(
-                nibble(&self.block_light, index),
-                nibble(&self.sky_light, index),
+                self.block_light.nibble(index),
+                self.sky_light.nibble(index),
             ),
         )
     }
@@ -556,32 +801,34 @@ impl CompressedSection {
         }
         let index = section_index(x, y, z);
         if self.blocks.cell(index) == block
-            && nibble(&self.block_light, index) == light.block()
-            && nibble(&self.sky_light, index) == light.sky()
+            && self.block_light.nibble(index) == light.block()
+            && self.sky_light.nibble(index) == light.sky()
         {
             return false;
         }
         if self.blocks.uniform_block() != Some(block) {
             self.blocks.promote()[index] = block;
         }
-        set_nibble(&mut self.block_light, index, light.block());
-        set_nibble(&mut self.sky_light, index, light.sky());
+        self.block_light.set_nibble(index, light.block());
+        self.sky_light.set_nibble(index, light.sky());
         self.collapse_if_uniform();
         true
     }
 
-    /// Collapses `Dense` storage to `Uniform` when every cell holds the same
-    /// block. Returns whether the representation changed.
+    /// Collapses `Dense` block and light storage to `Uniform` when every cell
+    /// holds the same value. Returns whether any representation changed.
     pub fn collapse_if_uniform(&mut self) -> bool {
-        let SectionBlocks::Dense(dense) = &self.blocks else {
-            return false;
-        };
-        let first = dense[0];
-        if !dense.iter().all(|&cell| cell == first) {
-            return false;
+        let mut changed = false;
+        if let SectionBlocks::Dense(dense) = &self.blocks {
+            let first = dense[0];
+            if dense.iter().all(|&cell| cell == first) {
+                self.blocks = SectionBlocks::Uniform(first);
+                changed = true;
+            }
         }
-        self.blocks = SectionBlocks::Uniform(first);
-        true
+        changed |= self.block_light.collapse_if_uniform();
+        changed |= self.sky_light.collapse_if_uniform();
+        changed
     }
 
     /// Materializes the fully expanded [`Section`] meshing snapshot. Dense
@@ -590,20 +837,20 @@ impl CompressedSection {
     pub fn expand(&self) -> Section {
         Section {
             blocks: self.blocks.expand(),
-            block_light: self.block_light,
-            sky_light: self.sky_light,
+            block_light: self.block_light.to_array(),
+            sky_light: self.sky_light.to_array(),
         }
     }
 }
 
 impl From<Section> for CompressedSection {
-    /// Stores the section, collapsing a fully uniform block array to the
-    /// zero-heap form.
+    /// Stores the section, collapsing uniform block and light arrays to their
+    /// zero-heap forms.
     fn from(section: Section) -> Self {
         let mut stored = Self {
             blocks: SectionBlocks::Dense(section.blocks),
-            block_light: section.block_light,
-            sky_light: section.sky_light,
+            block_light: CompactLight::from_array(section.block_light),
+            sky_light: CompactLight::from_array(section.sky_light),
         };
         stored.collapse_if_uniform();
         stored
@@ -715,5 +962,96 @@ impl SectionView<'_> {
             );
         }
         self.sample_local(local[0], local[1], local[2])
+    }
+}
+
+#[cfg(test)]
+mod compact_storage_tests {
+    use super::*;
+
+    #[test]
+    fn compact_light_uniform_promote_collapse_and_size() {
+        assert!(
+            std::mem::size_of::<CompressedSection>() <= 128,
+            "CompressedSection should stay compact inline without 4 KiB light arrays"
+        );
+        let mut light = CompactLight::uniform(15);
+        assert!(light.is_uniform());
+        assert_eq!(light.heap_bytes(), 0);
+        assert_eq!(light.as_array(), &[0xff; LIGHT_BYTES]);
+        assert_eq!(light, [0xff; LIGHT_BYTES]);
+        assert_eq!(light.nibble(0), 15);
+        assert_eq!(light.nibble(SECTION_CELLS - 1), 15);
+
+        // No-op write keeps zero-heap Uniform form.
+        light.set_nibble(17, 15);
+        assert!(light.is_uniform());
+
+        // Distinct nibble promotes to Dense and roundtrips accurately.
+        light.set_nibble(17, 6);
+        assert!(!light.is_uniform());
+        assert_eq!(light.heap_bytes(), LIGHT_BYTES);
+        assert_eq!(light.nibble(17), 6);
+        assert_eq!(light.nibble(16), 15);
+        assert_eq!(light.nibble(18), 15);
+        assert_ne!(light, [0xff; LIGHT_BYTES]);
+        assert_eq!(light, light.to_array());
+
+        // Restoring the single nibble collapses back to zero-heap Uniform.
+        light.set_nibble(17, 15);
+        assert!(light.collapse_if_uniform());
+        assert!(light.is_uniform());
+        assert_eq!(light.heap_bytes(), 0);
+        assert_eq!(light, CompactLight::uniform(15));
+    }
+
+    #[test]
+    fn palette_indices_pick_u4_u8_u16_and_preserve_every_cell() {
+        // 16 distinct blocks -> U4 (2,048 bytes).
+        let dense_16 = Box::new(std::array::from_fn(|i| Block::opaque_cube((i % 16) as u32 + 1)));
+        let mut blocks_16 = SectionBlocks::Dense(dense_16.clone());
+        assert_eq!(blocks_16.compact_dense(), SECTION_CELLS * std::mem::size_of::<Block>());
+        match &blocks_16 {
+            SectionBlocks::Palette { palette, indices } => {
+                assert_eq!(palette.len(), 16);
+                assert!(matches!(indices, PaletteIndices::U4(_)));
+                assert_eq!(indices.heap_bytes(), SECTION_CELLS / 2);
+            }
+            other => panic!("expected Palette::U4, got {other:?}"),
+        }
+        assert_eq!(blocks_16.expand(), dense_16);
+        for (i, &expected) in dense_16.iter().enumerate() {
+            assert_eq!(blocks_16.cell(i), expected);
+        }
+
+        // 200 distinct blocks -> U8 (4,096 bytes).
+        let dense_200 =
+            Box::new(std::array::from_fn(|i| Block::opaque_cube((i % 200) as u32 + 1)));
+        let mut blocks_200 = SectionBlocks::Dense(dense_200.clone());
+        assert_eq!(blocks_200.compact_dense(), SECTION_CELLS * std::mem::size_of::<Block>());
+        match &blocks_200 {
+            SectionBlocks::Palette { palette, indices } => {
+                assert_eq!(palette.len(), 200);
+                assert!(matches!(indices, PaletteIndices::U8(_)));
+                assert_eq!(indices.heap_bytes(), SECTION_CELLS);
+            }
+            other => panic!("expected Palette::U8, got {other:?}"),
+        }
+        assert_eq!(blocks_200.expand(), dense_200);
+
+        // 300 distinct blocks -> U16 (8,192 bytes).
+        let dense_300 =
+            Box::new(std::array::from_fn(|i| Block::opaque_cube((i % 300) as u32 + 1)));
+        let mut blocks_300 = SectionBlocks::Dense(dense_300.clone());
+        assert_eq!(blocks_300.compact_dense(), SECTION_CELLS * std::mem::size_of::<Block>());
+        match &blocks_300 {
+            SectionBlocks::Palette { palette, indices } => {
+                assert_eq!(palette.len(), 300);
+                assert!(matches!(indices, PaletteIndices::U16(_)));
+                assert_eq!(indices.heap_bytes(), SECTION_CELLS * 2);
+            }
+            other => panic!("expected Palette::U16, got {other:?}"),
+        }
+        assert_eq!(blocks_300.expand(), dense_300);
     }
 }

@@ -3359,18 +3359,23 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
             * vec3<f32>(0.45, 0.60, 0.85)
             * hemisphere_sky_bounce(in.normal, in.sky_light, env.sun.y);
         // Wet-rock specular: `env.tone.y` is the precipitation wetness
-        // lane (0..=1, currently producer-driven); dry surfaces take the
-        // identity `(1.0, 0.0)` and fluid faces keep their own optics.
+        // lane (0..=1, currently producer-driven); gate by upward normal and
+        // open sky light (matching `MEGU_TERRAIN_LIT_WGSL`) so cave walls,
+        // ceilings and indoor floors stay dry.
         if (in.fluid.x == 0.0 && env.tone.y > 0.0) {
-            // Safe-length half vector: `sun_dir + view_dir` can degenerate
-            // when the eye looks straight down the sun axis.
-            let half_vec = sun_dir + view_dir;
-            let wet = wet_surface_specular(
-                env.tone.y,
-                clamp(dot(n, view_dir), 0.0, 1.0),
-                clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
-            );
-            color += sun_color * wet.y * 0.35;
+            let rain_exposure = smoothstep(0.7, 1.0, n.y)
+                * smoothstep(12.75, 15.0, in.sky_light);
+            if (rain_exposure > 0.0) {
+                // Safe-length half vector: `sun_dir + view_dir` can degenerate
+                // when the eye looks straight down the sun axis.
+                let half_vec = sun_dir + view_dir;
+                let wet = wet_surface_specular(
+                    env.tone.y * rain_exposure,
+                    clamp(dot(n, view_dir), 0.0, 1.0),
+                    clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
+                );
+                color += sun_color * wet.y * 0.35;
+            }
         }
     }
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
@@ -3378,6 +3383,13 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     let fade = clamp(draw.params.x, 0.0, 1.0);
     color = mix(frame.fog_color, color, fade);
     return vec4<f32>(grade(color), 1.0);
+}
+
+// Vanilla LightTexture `l / (4 - 3l)` curve matching `MEGU_TERRAIN_LIT_WGSL`:
+// keeps sealed cave water (`sky_light == 0`) strictly free of daytime caustics.
+fn sky_light_curve(sky_light: f32) -> f32 {
+    let l = clamp(sky_light / 15.0, 0.0, 1.0);
+    return l / (4.0 - 3.0 * l);
 }
 
 @fragment
@@ -3397,11 +3409,15 @@ fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
         let wave_xz = in.world.xz + frame.camera_pos.xz;
         let wave = water_wave_normal(wave_xz, frame._pad.x, 0.4);
         n = normalize(n + (wave - vec3<f32>(0.0, 1.0, 0.0)) * 0.7);
-        // This pass has no depth probe, so a fixed shallow-column
-        // estimate keeps the caustic pattern lively without a floor read.
-        color += vec3<f32>(env.sun.w)
-            * water_caustics_intensity(wave_xz, frame._pad.x, 1.5, 1.0)
-            * 0.6;
+        // Gate daytime caustics by sky exposure and positive sun elevation so
+        // underground cave water and night water never glow with sun caustics.
+        let caustic_gate = sky_light_curve(in.sky_light) * max(env.sun.y, 0.0);
+        if (caustic_gate > 0.0) {
+            color += vec3<f32>(env.sun.w)
+                * water_caustics_intensity(wave_xz, frame._pad.x, 1.5, 1.0)
+                * caustic_gate
+                * 0.6;
+        }
     }
     color += accumulate_dyn_lights(in.world, n, surface);
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
@@ -4021,8 +4037,12 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
     // dynamic lights. `RenderType.beaconBeam` reaches the frame with its own
     // vertex alpha (32 for the glow planes), which `lit_vs` carried here.
     let unlit = translucent_ber_mode();
+    let is_cloud = (in.mat_flags & MAT_FLAG_CLOUD_BIT) != 0u;
     var light: vec3<f32>;
-    if unlit {
+    if unlit || is_cloud {
+        // Clouds already carry directional `CloudLighting` baked into vertex
+        // albedo by `emit_cloud_quads`; multiplying by `env.ambient + env.sun`
+        // would double-darken their undersides and sides.
         light = vec3<f32>(1.0);
     } else if vertex_light_mode() {
         // Vanilla terrain: the 16x16 light map is the whole light-level
@@ -4089,16 +4109,20 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
                 * vec3<f32>(0.45, 0.60, 0.85)
                 * hemisphere_sky_bounce(in.normal, sky_lvl, env.sun.y);
             // `env.tone.y` is the precipitation wetness lane (0..=1);
-            // dry surfaces take the identity `(1.0, 0.0)`. The half
-            // vector uses the safe-length form for the same sun-axis
-            // degenerate case as the terrain lane.
-            let half_vec = sun_dir + view_dir;
-            let wet = wet_surface_specular(
-                env.tone.y,
-                clamp(dot(n, view_dir), 0.0, 1.0),
-                clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
-            );
-            color += vec3<f32>(env.sun.w) * wet.y * 0.35;
+            // gate by upward normal and open sky light (matching
+            // `MEGU_TERRAIN_LIT_WGSL`) so cave walls/ceilings and indoor
+            // surfaces stay dry.
+            let rain_exposure = smoothstep(0.7, 1.0, n.y)
+                * smoothstep(12.75, 15.0, sky_lvl);
+            if (env.tone.y > 0.0 && rain_exposure > 0.0) {
+                let half_vec = sun_dir + view_dir;
+                let wet = wet_surface_specular(
+                    env.tone.y * rain_exposure,
+                    clamp(dot(n, view_dir), 0.0, 1.0),
+                    clamp(dot(n, half_vec / max(length(half_vec), 0.001)), 0.0, 1.0),
+                );
+                color += vec3<f32>(env.sun.w) * wet.y * 0.35;
+            }
         }
     }
     color = mix(color, color * env.depth_tint.rgb, env.depth_tint.w);
@@ -4140,9 +4164,12 @@ fn lit_fs(in: LitFragment) -> @location(0) vec4<f32> {
         color *= 1.0 + wisp * 0.0175;
         cloud_alpha = 1.0 + wisp * 0.0125;
         // Radial horizon dissolve melts all decks into the sky/fog
-        // before the fixed cloud window's hard edge.
+        // scaled from `frame.fog_end` (clamped to a 96-block floor) so clouds
+        // match the active render distance smoothly.
         let dist_xz = length(in.world.xz - frame.camera_pos.xz);
-        cloud_alpha *= 1.0 - smoothstep(60.0, 96.0, dist_xz);
+        let cloud_fade_end = max(frame.fog_end * 1.15, 96.0);
+        let cloud_fade_start = min(max(frame.fog_end * 0.65, 60.0), cloud_fade_end - 1.0);
+        cloud_alpha *= 1.0 - smoothstep(cloud_fade_start, cloud_fade_end, dist_xz);
     }
     // Vanilla `fog.glsl` shape: `smoothstep` over the metric the frame's
     // `FogShape` bit (`env.atmo.z`) selects, exactly as the terrain stage
@@ -5354,5 +5381,25 @@ mod natural_optics_wiring_tests {
             );
             assert!(f32_src.contains(body));
         }
+    }
+
+    #[test]
+    fn wet_specular_water_caustics_and_clouds_respect_cave_and_fog_gates() {
+        // Both terrain and lit modules gate rain wetness by upward normal and sky light.
+        assert!(COMPOSITE_TERRAIN_WGSL.contains("smoothstep(0.7, 1.0, n.y)"));
+        assert!(COMPOSITE_TERRAIN_WGSL.contains("smoothstep(12.75, 15.0, in.sky_light)"));
+        assert!(COMPOSITE_LIT_WGSL.contains("smoothstep(0.7, 1.0, n.y)"));
+        assert!(COMPOSITE_LIT_WGSL.contains("smoothstep(12.75, 15.0, sky_lvl)"));
+
+        // Daytime water caustics are gated by vanilla sky_light_curve and sun elevation.
+        assert!(COMPOSITE_TERRAIN_WGSL.contains("fn sky_light_curve(sky_light: f32) -> f32"));
+        assert!(
+            COMPOSITE_TERRAIN_WGSL.contains("sky_light_curve(in.sky_light) * max(env.sun.y, 0.0)")
+        );
+
+        // Clouds skip redundant env.ambient + env.sun shading and dissolve with frame.fog_end.
+        assert!(COMPOSITE_LIT_WGSL.contains("if unlit || is_cloud {"));
+        assert!(COMPOSITE_LIT_WGSL.contains("max(frame.fog_end * 1.15, 96.0)"));
+        assert!(!COMPOSITE_LIT_WGSL.contains("smoothstep(60.0, 96.0, dist_xz)"));
     }
 }

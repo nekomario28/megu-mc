@@ -111,6 +111,15 @@ const SEED_STAR_B: u64 = 0xc2b2_ae3d_27d4_eb4f ^ 0x27d4_eb2f;
 const SEED_STAR_C: u64 = 0x1656_67b1_9e37_79f9 ^ 0x1656_67c5;
 const SEED_AURORA: u64 = 0x85eb_ca6b_f27d_4a3d ^ 0x94d0_49bb;
 const SEED_WETDRIP: u64 = 0x27d4_eb2f_1656_67c5 ^ 0x0a5a_2b71;
+const SEED_WAKE: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Minimum horizontal speed (blocks/sec) required to disturb a water surface
+/// wake ripple.
+pub const WATER_WAKE_MIN_SPEED: f32 = 0.25;
+/// Shortest wake cooldown (seconds) at fast boat/sprint speeds.
+const WATER_WAKE_COOLDOWN_MIN_SEC: f32 = 0.14;
+/// Longest wake cooldown (seconds) while gently wading.
+const WATER_WAKE_COOLDOWN_MAX_SEC: f32 = 0.34;
 
 // ---------------------------------------------------------------------------
 // Small numeric helpers (mirroring vfx_engine conventions)
@@ -1361,6 +1370,9 @@ pub struct TactileEffectsSim {
     /// [`FOOTPRINT_SNOWFALL_AGE_RATE`]x faster while it falls.
     is_snowing: bool,
     crack_feedback: Vec<BlockCrackFeedback>,
+    /// Remaining seconds before [`Self::emit_water_wake_ripple`] may spawn
+    /// another wake ring, decremented in [`Self::step`].
+    water_wake_cooldown_sec: f32,
     tick_index: u64,
 }
 
@@ -1382,6 +1394,7 @@ impl TactileEffectsSim {
             grass_parting: GrassPartingField::new(),
             is_snowing: false,
             crack_feedback: Vec::with_capacity(MAX_BLOCK_CRACK_FEEDBACK),
+            water_wake_cooldown_sec: 0.0,
             tick_index: 0,
         }
     }
@@ -1658,6 +1671,84 @@ impl TactileEffectsSim {
                 0.0,
                 h,
                 [0.70, 0.85, 0.95, 0.5],
+            ) {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Continuous gentle water wake ripple for a player, mob, or boat moving
+    /// across a water surface. Rate-limited by an internal cooldown advanced
+    /// in [`Self::step`] (shorter interval at higher speeds) so per-frame
+    /// callers never flood the particle cap. Emits one expanding
+    /// [`WaterRippleRing`] plus 1–2 tiny voxel [`SplashDroplet`]s scaled by
+    /// horizontal speed. Returns 0 when the preset or
+    /// `water_and_lava_reactions` is off, while cooling down, while nearly
+    /// stationary (`horizontal_speed < WATER_WAKE_MIN_SPEED`), or on
+    /// non-finite inputs.
+    pub fn emit_water_wake_ripple(
+        &mut self,
+        pos: [f32; 3],
+        horizontal_speed: f32,
+        body: FluidEntryBody,
+        tick: u64,
+    ) -> usize {
+        if !self.effects_on()
+            || !self.config.water_and_lava_reactions
+            || !valid_pos(&pos)
+            || !horizontal_speed.is_finite()
+            || horizontal_speed < WATER_WAKE_MIN_SPEED
+            || self.water_wake_cooldown_sec > 0.0
+        {
+            return 0;
+        }
+        let speed_norm = clamped(horizontal_speed, WATER_WAKE_MIN_SPEED, 10.0) / 10.0;
+        let mass = body.mass_factor();
+        let scale = self.config.intensity_scale();
+        self.water_wake_cooldown_sec = WATER_WAKE_COOLDOWN_MAX_SEC
+            - (WATER_WAKE_COOLDOWN_MAX_SEC - WATER_WAKE_COOLDOWN_MIN_SEC) * speed_norm;
+
+        let mut spawned = 0usize;
+        let h0 = hash01(tick as i64, 0, SEED_WAKE);
+        let max_radius = (0.28 + 0.55 * speed_norm * mass) * (0.85 + 0.30 * scale) + 0.06 * h0;
+        if self.spawn_particle(
+            TactileParticleKind::WaterRippleRing { max_radius },
+            [pos[0], pos[1] + 0.01, pos[2]],
+            [0.0; 3],
+            0.65 + 0.25 * h0,
+            0.04,
+            0.0,
+            h0,
+            [0.72, 0.87, 0.98, 0.45],
+        ) {
+            spawned += 1;
+        }
+
+        let droplets = 1 + usize::from(speed_norm * scale > 0.55);
+        for i in 0..droplets {
+            let h = hash3(tick as i64, i as i64 + 1, SEED_WAKE);
+            let angle = h[0] * TAU;
+            let lateral = 0.20 + 0.45 * speed_norm;
+            let droplet_pos = [
+                pos[0] + (h[1] - 0.5) * 0.22,
+                pos[1] + 0.03,
+                pos[2] + (h[2] - 0.5) * 0.22,
+            ];
+            let shade = 0.80 + 0.16 * h[2];
+            if self.spawn_particle(
+                TactileParticleKind::SplashDroplet,
+                droplet_pos,
+                [
+                    angle.cos() * lateral,
+                    0.45 + 0.75 * speed_norm * (0.6 + 0.4 * h[1]),
+                    angle.sin() * lateral,
+                ],
+                0.30 + 0.22 * h[0],
+                0.025 + 0.015 * h[1],
+                h[0] * TAU,
+                h[1],
+                [0.50 * shade, 0.70 * shade, shade, 0.75],
             ) {
                 spawned += 1;
             }
@@ -2482,6 +2573,7 @@ impl TactileEffectsSim {
             0.0
         };
         self.tick_index = self.tick_index.wrapping_add(1);
+        self.water_wake_cooldown_sec = (self.water_wake_cooldown_sec - dt).max(0.0);
         self.footprints.tick(dt, self.is_snowing);
 
         let mut landed_drips: Vec<[f32; 3]> = Vec::new();
@@ -2929,6 +3021,80 @@ mod tests {
         sim.step(0.1);
         let age2 = sim.footprints().decals()[0].age_sec;
         assert!((age2 - age - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tactile_water_wake_ripple_emits_and_respects_cooldown_and_gates() {
+        let pos = [4.0, 63.0, -2.0];
+        // Off preset emits nothing.
+        let mut off_sim = TactileEffectsSim::default();
+        assert_eq!(
+            off_sim.emit_water_wake_ripple(pos, 4.0, FluidEntryBody::PlayerOrMediumMob, 1),
+            0
+        );
+        assert!(off_sim.is_empty());
+
+        let mut sim = active_sim();
+        // Stationary and non-finite inputs fail closed.
+        assert_eq!(
+            sim.emit_water_wake_ripple(pos, 0.0, FluidEntryBody::PlayerOrMediumMob, 1),
+            0
+        );
+        assert_eq!(
+            sim.emit_water_wake_ripple(pos, 0.1, FluidEntryBody::PlayerOrMediumMob, 2),
+            0
+        );
+        assert_eq!(
+            sim.emit_water_wake_ripple(pos, f32::NAN, FluidEntryBody::PlayerOrMediumMob, 3),
+            0
+        );
+        assert_eq!(
+            sim.emit_water_wake_ripple(
+                [f32::INFINITY, 63.0, 0.0],
+                4.0,
+                FluidEntryBody::PlayerOrMediumMob,
+                4
+            ),
+            0
+        );
+
+        // Moving across water spawns a ripple ring plus tiny droplet(s).
+        let spawned = sim.emit_water_wake_ripple(pos, 4.5, FluidEntryBody::PlayerOrMediumMob, 10);
+        assert!(spawned >= 2, "expected ripple ring + droplet, got {spawned}");
+        assert!(
+            sim.particles()
+                .iter()
+                .any(|p| matches!(p.kind, TactileParticleKind::WaterRippleRing { .. })),
+            "expected a WaterRippleRing in wake burst"
+        );
+        assert!(
+            sim.particles()
+                .iter()
+                .any(|p| matches!(p.kind, TactileParticleKind::SplashDroplet)),
+            "expected a SplashDroplet in wake burst"
+        );
+
+        // Immediate repeat is rate-limited by the internal cooldown.
+        assert_eq!(
+            sim.emit_water_wake_ripple(pos, 4.5, FluidEntryBody::PlayerOrMediumMob, 11),
+            0
+        );
+        // Advancing past the cooldown permits the next wake pulse.
+        sim.step(0.25);
+        sim.step(0.25);
+        let next = sim.emit_water_wake_ripple(pos, 4.5, FluidEntryBody::PlayerOrMediumMob, 12);
+        assert!(next >= 2, "expected wake to resume after cooldown, got {next}");
+
+        // Disabling water_and_lava_reactions silences further wakes.
+        sim.step(0.25);
+        sim.step(0.25);
+        let mut cfg = sim.config().clone();
+        cfg.water_and_lava_reactions = false;
+        sim.set_config(cfg);
+        assert_eq!(
+            sim.emit_water_wake_ripple(pos, 4.5, FluidEntryBody::PlayerOrMediumMob, 13),
+            0
+        );
     }
 }
 

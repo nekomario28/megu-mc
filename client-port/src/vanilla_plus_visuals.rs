@@ -1241,24 +1241,34 @@ fn extrude_overlay_face(
                     (false, Some(start)) => {
                         let (x0, x1) = (start as f32, tx as f32);
                         let y = if top_side { ty as f32 } else { (ty + 1) as f32 };
-                        let quad = if top_side {
+                        // Sample strictly inside row `ty` (`[ty + 0.25, ty + 0.75]`) so
+                        // bottom rims never land on the outer `ty + 1` border where
+                        // nearest/linear filtering would fetch adjacent transparent texels.
+                        let (v0, v1) = (ty as f32 + 0.25, ty as f32 + 0.75);
+                        let (quad, uvs) = if top_side {
                             // -V wall.
-                            [
-                                p(x0, y, 0.0),
-                                p(x1, y, 0.0),
-                                p(x1, y, depth),
-                                p(x0, y, depth),
-                            ]
+                            (
+                                [
+                                    p(x0, y, 0.0),
+                                    p(x1, y, 0.0),
+                                    p(x1, y, depth),
+                                    p(x0, y, depth),
+                                ],
+                                [uv(x0, v0), uv(x1, v0), uv(x1, v1), uv(x0, v1)],
+                            )
                         } else {
                             // +V wall.
-                            [
-                                p(x1, y, 0.0),
-                                p(x0, y, 0.0),
-                                p(x0, y, depth),
-                                p(x1, y, depth),
-                            ]
+                            (
+                                [
+                                    p(x1, y, 0.0),
+                                    p(x0, y, 0.0),
+                                    p(x0, y, depth),
+                                    p(x1, y, depth),
+                                ],
+                                [uv(x1, v0), uv(x0, v0), uv(x0, v1), uv(x1, v1)],
+                            )
                         };
-                        push_quad(mesh, quad, [uv(x0, y), uv(x1, y), uv(x1, y), uv(x0, y)], -1);
+                        push_quad(mesh, quad, uvs, -1);
                         run = None;
                     }
                     _ => {}
@@ -1285,24 +1295,34 @@ fn extrude_overlay_face(
                     (false, Some(start)) => {
                         let (y0, y1) = (start as f32, ty as f32);
                         let x = if left_side { tx as f32 } else { (tx + 1) as f32 };
-                        let quad = if left_side {
+                        // Sample strictly inside column `tx` (`[tx + 0.25, tx + 0.75]`) so
+                        // right rims never land on the outer `tx + 1` border where
+                        // nearest/linear filtering would fetch adjacent transparent texels.
+                        let (u0, u1) = (tx as f32 + 0.25, tx as f32 + 0.75);
+                        let (quad, uvs) = if left_side {
                             // -U wall.
-                            [
-                                p(x, y1, 0.0),
-                                p(x, y0, 0.0),
-                                p(x, y0, depth),
-                                p(x, y1, depth),
-                            ]
+                            (
+                                [
+                                    p(x, y1, 0.0),
+                                    p(x, y0, 0.0),
+                                    p(x, y0, depth),
+                                    p(x, y1, depth),
+                                ],
+                                [uv(u0, y1), uv(u0, y0), uv(u1, y0), uv(u1, y1)],
+                            )
                         } else {
                             // +U wall.
-                            [
-                                p(x, y0, 0.0),
-                                p(x, y1, 0.0),
-                                p(x, y1, depth),
-                                p(x, y0, depth),
-                            ]
+                            (
+                                [
+                                    p(x, y0, 0.0),
+                                    p(x, y1, 0.0),
+                                    p(x, y1, depth),
+                                    p(x, y0, depth),
+                                ],
+                                [uv(u0, y0), uv(u0, y1), uv(u1, y1), uv(u1, y0)],
+                            )
                         };
-                        push_quad(mesh, quad, [uv(x, y0), uv(x, y1), uv(x, y1), uv(x, y0)], -1);
+                        push_quad(mesh, quad, uvs, -1);
                         run = None;
                     }
                     _ => {}
@@ -1409,5 +1429,63 @@ mod tests {
         ] {
             assert!(!is_better_grass_block(block), "{block}");
         }
+    }
+
+    #[test]
+    fn skin_overlay_rim_uvs_stay_strictly_inside_opaque_pixel() {
+        let cfg = VanillaPlusVisualsConfig {
+            skin_3d_layers: true,
+            ..VanillaPlusVisualsConfig::default()
+        };
+        // Single opaque texel at (px, py) = (43, 11) inside Hat front region (40..48, 8..16).
+        let (px, py) = (43usize, 11usize);
+        let mut skin = vec![0u8; SKIN_RGBA_BYTES];
+        let idx = (py * SKIN_DIM + px) * 4;
+        skin[idx..idx + 4].copy_from_slice(&[200, 120, 60, 255]);
+
+        let SkinLayerResult::Extruded(mesh) =
+            build_3d_skin_layer_part(&cfg, &skin, SkinOverlayPart::Hat, false, 0.0)
+        else {
+            panic!("expected Extruded");
+        };
+        assert_eq!(mesh.quad_count(), 6);
+
+        let dim = SKIN_DIM as f32;
+        let (px_lo, px_hi) = (px as f32, (px + 1) as f32);
+        let (py_lo, py_hi) = (py as f32, (py + 1) as f32);
+        let mut rim_count = 0usize;
+        for q in &mesh.quads {
+            // Front/back faces have |normal.z| == 1; rims face sideways (±X or ±Y).
+            if q.normal[2].abs() > 0.5 {
+                continue;
+            }
+            rim_count += 1;
+            let u_mid = q.uv.iter().map(|uv| uv[0]).sum::<f32>() * 0.25 * dim;
+            let v_mid = q.uv.iter().map(|uv| uv[1]).sum::<f32>() * 0.25 * dim;
+            assert!(
+                u_mid > px_lo && u_mid < px_hi && v_mid > py_lo && v_mid < py_hi,
+                "rim midpoint ({u_mid}, {v_mid}) escaped pixel [{px_lo}, {px_hi}) x [{py_lo}, {py_hi})"
+            );
+            if q.normal[1].abs() > 0.5 {
+                // Horizontal rim: every vertex v must sit strictly inside (py, py + 1).
+                for uv in &q.uv {
+                    let v_px = uv[1] * dim;
+                    assert!(
+                        v_px > py_lo && v_px < py_hi,
+                        "horizontal rim v={v_px} touched/escaped pixel row [{py_lo}, {py_hi})"
+                    );
+                }
+            } else {
+                // Vertical rim: every vertex u must sit strictly inside (px, px + 1).
+                for uv in &q.uv {
+                    let u_px = uv[0] * dim;
+                    assert!(
+                        u_px > px_lo && u_px < px_hi,
+                        "vertical rim u={u_px} touched/escaped pixel col [{px_lo}, {px_hi})"
+                    );
+                }
+            }
+        }
+        assert_eq!(rim_count, 4, "expected four perimeter rim quads");
     }
 }

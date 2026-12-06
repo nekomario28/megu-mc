@@ -1410,7 +1410,7 @@ pub fn extrude_alpha_mask(width: usize, height: usize, alpha: &[u8], t: f32) -> 
                         let y_hi = 1.0 - start as f32 * texel_h;
                         let y_lo = 1.0 - ty as f32 * texel_h;
                         let (v0, v1) = (start as f32 * texel_h, ty as f32 * texel_h);
-                        let (u0, u1) = (tx as f32 * texel_w, (tx + 1) as f32 * texel_w);
+                        let (u0, u1) = ((tx as f32 + 0.25) * texel_w, (tx as f32 + 0.75) * texel_w);
                         let quad = if left_side {
                             [
                                 [x_e, y_lo, t],
@@ -1460,27 +1460,29 @@ pub fn extrude_alpha_mask(width: usize, height: usize, alpha: &[u8], t: f32) -> 
                         };
                         let x0 = start as f32 * texel_w;
                         let x1 = tx as f32 * texel_w;
-                        let (v0, v1) = (ty as f32 * texel_h, (ty + 1) as f32 * texel_h);
-                        let quad = if top_side {
-                            [
-                                [x0, y_e, 0.0],
-                                [x0, y_e, t],
-                                [x1, y_e, t],
-                                [x1, y_e, 0.0],
-                            ]
+                        let (v0, v1) = ((ty as f32 + 0.25) * texel_h, (ty as f32 + 0.75) * texel_h);
+                        let (quad, uvs) = if top_side {
+                            (
+                                [
+                                    [x0, y_e, 0.0],
+                                    [x0, y_e, t],
+                                    [x1, y_e, t],
+                                    [x1, y_e, 0.0],
+                                ],
+                                [[x0, v0], [x0, v1], [x1, v1], [x1, v0]],
+                            )
                         } else {
-                            [
-                                [x0, y_e, 0.0],
-                                [x1, y_e, 0.0],
-                                [x1, y_e, t],
-                                [x0, y_e, t],
-                            ]
+                            (
+                                [
+                                    [x0, y_e, 0.0],
+                                    [x1, y_e, 0.0],
+                                    [x1, y_e, t],
+                                    [x0, y_e, t],
+                                ],
+                                [[x0, v0], [x1, v0], [x1, v1], [x0, v1]],
+                            )
                         };
-                        mesh.push(
-                            quad,
-                            [[x0, v0], [x0, v1], [x1, v1], [x1, v0]],
-                            -1,
-                        );
+                        mesh.push(quad, uvs, -1);
                         run = None;
                     }
                     _ => {}
@@ -1614,7 +1616,7 @@ pub fn extrude_alpha_mask_16x16(alpha: &[u8; 256], t: f32) -> ExtrudedMesh {
                         let y_hi = 1.0 - start as f32 * TEXEL;
                         let y_lo = 1.0 - ty as f32 * TEXEL;
                         let (v0, v1) = (start as f32 * TEXEL, ty as f32 * TEXEL);
-                        let (u0, u1) = (tx as f32 * TEXEL, (tx + 1) as f32 * TEXEL);
+                        let (u0, u1) = ((tx as f32 + 0.25) * TEXEL, (tx as f32 + 0.75) * TEXEL);
                         let quad = if left_side {
                             [
                                 [x_e, y_lo, t],
@@ -1657,23 +1659,29 @@ pub fn extrude_alpha_mask_16x16(alpha: &[u8; 256], t: f32) -> ExtrudedMesh {
                         };
                         let x0 = start as f32 * TEXEL;
                         let x1 = tx as f32 * TEXEL;
-                        let (v0, v1) = (ty as f32 * TEXEL, (ty + 1) as f32 * TEXEL);
-                        let quad = if top_side {
-                            [
-                                [x0, y_e, 0.0],
-                                [x0, y_e, t],
-                                [x1, y_e, t],
-                                [x1, y_e, 0.0],
-                            ]
+                        let (v0, v1) = ((ty as f32 + 0.25) * TEXEL, (ty as f32 + 0.75) * TEXEL);
+                        let (quad, uvs) = if top_side {
+                            (
+                                [
+                                    [x0, y_e, 0.0],
+                                    [x0, y_e, t],
+                                    [x1, y_e, t],
+                                    [x1, y_e, 0.0],
+                                ],
+                                [[x0, v0], [x0, v1], [x1, v1], [x1, v0]],
+                            )
                         } else {
-                            [
-                                [x0, y_e, 0.0],
-                                [x1, y_e, 0.0],
-                                [x1, y_e, t],
-                                [x0, y_e, t],
-                            ]
+                            (
+                                [
+                                    [x0, y_e, 0.0],
+                                    [x1, y_e, 0.0],
+                                    [x1, y_e, t],
+                                    [x0, y_e, t],
+                                ],
+                                [[x0, v0], [x1, v0], [x1, v1], [x0, v1]],
+                            )
                         };
-                        mesh.push(quad, [[x0, v0], [x0, v1], [x1, v1], [x1, v0]], -1);
+                        mesh.push(quad, uvs, -1);
                         run = None;
                     }
                     _ => {}
@@ -1743,7 +1751,11 @@ pub fn build_3d_cross_mesh(
             // Blades span slightly less than the full block so the jitter
             // shift can never push a vertex outside `0..=1`.
             let s = 1.0 - 2.0 * JITTER_AMP - 0.02;
-            let rot90_scaled = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-s, 0.0, 0.0]];
+            // The perpendicular `#` blades intersect at four crossings; lift
+            // the Z-spanning pair by `+0.0005` and shrink their height by
+            // `0.001` (`y -> 0.0005 + 0.999 * y`) so their horizontal rim faces
+            // never sit coplanar while every vertex stays inside `0..=1`.
+            let rot90_scaled = [[0.0, 0.0, 1.0], [0.0, 0.999, 0.0], [-s, 0.0, 0.0]];
             for &sgn in &[1.0f32, -1.0] {
                 let mut a = sprite.clone();
                 a.affine(
@@ -1756,7 +1768,7 @@ pub fn build_3d_cross_mesh(
                 b.affine(
                     rot90_scaled,
                     [0.5, 0.0, TEXEL * 0.5],
-                    [0.5 + sgn * d + jx, 0.0, 0.5 + jz],
+                    [0.5 + sgn * d + jx, 0.0005, 0.5 + jz],
                 );
                 mesh.append(&b);
             }
@@ -3975,5 +3987,75 @@ mod fixture_family_tests {
                 "{id} is a cube, not a hanging fixture"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rim_uv_and_hash_grid_tests {
+    use super::*;
+
+    #[test]
+    fn hash_grid_cross_offsets_perpendicular_blade_vertically() {
+        let mesh = build_3d_cross_mesh(&[255u8; 256], CrossLayout::HashGrid, [3, 64, -7]);
+        assert_eq!(mesh.quad_count(), 24, "four 6-quad blades");
+        let mut saw_base_y = false;
+        let mut saw_lifted_y = false;
+        for q in &mesh.quads {
+            for p in &q.positions {
+                assert!(
+                    (0.0..=1.0).contains(&p[1]),
+                    "HashGrid vertex y={} escaped 0..=1",
+                    p[1]
+                );
+            }
+            if q.normal[1].abs() > 0.5 {
+                let y = q.positions[0][1];
+                if y.abs() < 1e-6 || (y - 1.0).abs() < 1e-6 {
+                    saw_base_y = true;
+                } else if (y - 0.0005).abs() < 1e-5 || (y - 0.9995).abs() < 1e-5 {
+                    saw_lifted_y = true;
+                }
+            }
+        }
+        assert!(saw_base_y && saw_lifted_y, "expected both unshifted and anti-z-fight shifted blades");
+    }
+
+    #[test]
+    fn extrude_alpha_mask_insets_rim_uvs_inside_opaque_texel() {
+        let mut mask = [0u8; 256];
+        let (tx, ty) = (6usize, 9usize);
+        mask[ty * 16 + tx] = 255;
+
+        let generic = extrude_alpha_mask(16, 16, &mask, TEXEL);
+        let fast = extrude_alpha_mask_16x16(&mask, TEXEL);
+        assert_eq!(generic, fast, "16x16 bitboard path must match generic path");
+
+        let (u_lo, u_hi) = (tx as f32 * TEXEL, (tx + 1) as f32 * TEXEL);
+        let (v_lo, v_hi) = (ty as f32 * TEXEL, (ty + 1) as f32 * TEXEL);
+        let mut rims = 0usize;
+        for q in &generic.quads {
+            if q.normal[2].abs() > 0.5 {
+                continue;
+            }
+            rims += 1;
+            if q.normal[0].abs() > 0.5 {
+                for uv in &q.uv {
+                    assert!(
+                        uv[0] > u_lo && uv[0] < u_hi,
+                        "vertical rim u={} touched transparent border [{u_lo}, {u_hi}]",
+                        uv[0]
+                    );
+                }
+            } else {
+                for uv in &q.uv {
+                    assert!(
+                        uv[1] > v_lo && uv[1] < v_hi,
+                        "horizontal rim v={} touched transparent border [{v_lo}, {v_hi}]",
+                        uv[1]
+                    );
+                }
+            }
+        }
+        assert_eq!(rims, 4);
     }
 }

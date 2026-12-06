@@ -303,11 +303,18 @@ fn vs_main(
         world = environment.camera_cloud_range.xyz + rotated;
     }
     out.position = environment.view_proj * vec4<f32>(world, 1.0);
-    // `LevelRenderer.renderSky` draws the dark void plane behind all world
-    // geometry (depthMask false before terrain); pinning it to the far plane
-    // keeps `LessEqual` painting only untouched sky pixels instead of
-    // occluding terrain/floors below `camera.y - 4`.
-    if (texture_index == 8u) {
+    // `LevelRenderer.renderSky` draws all sky-dome primitives (sun, moon,
+    // End sky, stars, sunrise/sunset fan, dark void plane) behind all world
+    // geometry (depthMask false before terrain); pinning them to the far plane
+    // keeps `LessEqual` painting only untouched sky pixels so stars (>100
+    // blocks) and sun/moon (>384 blocks) never draw in front of distant terrain.
+    if (texture_index == 0u
+        || texture_index == 1u
+        || texture_index == 5u
+        || texture_index == 6u
+        || texture_index == 7u
+        || texture_index == 8u)
+    {
         out.position.z = out.position.w;
     }
     out.world_position = world;
@@ -353,7 +360,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         color = vec4<f32>(1.0, 1.0, 1.0, environment.sky_params.x);
     }
     if (input.texture_index == 7u) {
-        // The sunrise/sunset horizon fan: white, alpha per vertex.
+        // The sunrise/sunset horizon fan: `input.tint` carries
+        // `vanilla_sunrise_color` RGB and `opacity` carries per-vertex alpha.
         color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
     if (input.texture_index == 8u) {
@@ -1368,32 +1376,63 @@ fn write_end_sky_cube(
     }
 }
 
-/// Vanilla's sunrise/sunset horizon fan: a centre vertex at
-/// `(0, 100, 0)` and 16 rim triangles at `(sin, cos) * 120` with a
-/// `-cos * 40 * alpha` probe, each rim vertex fading to zero alpha.
+/// Vanilla `DimensionSpecialEffects.getSunriseColor(timeOfDay)` RGBA ramp.
+///
+/// Active while `cos(timeOfDay * TAU) ∈ [-0.4, 0.4]`; returns the warm
+/// dawn/dusk RGB and squared sine alpha used by `LevelRenderer.renderSky`.
+fn vanilla_sunrise_color(world_time_ticks: u64) -> Option<[f32; 4]> {
+    let time_of_day = vanilla_time_of_day(world_time_ticks);
+    if !time_of_day.is_finite() {
+        return None;
+    }
+    let g = (time_of_day * std::f32::consts::TAU).cos();
+    if !(-0.4..=0.4).contains(&g) {
+        return None;
+    }
+    let i = g / 0.4 * 0.5 + 0.5;
+    let mut alpha = 1.0 - (1.0 - (i * std::f32::consts::PI).sin()) * 0.99;
+    alpha *= alpha;
+    Some([i * 0.3 + 0.7, i * i * 0.7 + 0.2, 0.2, alpha])
+}
+
+/// Vanilla's sunrise/sunset horizon fan (`LevelRenderer.renderSky`): a centre
+/// vertex at local `(0, 100, 0)` and 16 rim triangles at `(sin, cos) * 120`
+/// with a `-cos * 40 * alpha` probe, rotated by `R_x(90°) · R_z(90° + 180°·[sin(sun_angle) < 0])`
+/// onto the East (`+X`, sunrise) or West (`-X`, sunset) horizon and tinted
+/// with `vanilla_sunrise_color` RGB.
 fn write_sunrise_sunset_fan(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     camera_position: [f32; 3],
-    alpha: f32,
+    world_time_ticks: u64,
+    rain_level: f32,
 ) {
-    let alpha = clean_alpha(alpha);
+    let Some([r, g, b, raw_alpha]) = vanilla_sunrise_color(world_time_ticks) else {
+        return;
+    };
+    let alpha = clean_alpha(raw_alpha * (1.0 - clean_alpha(rain_level)));
     if alpha <= 0.0 {
         return;
     }
-    let center = add3(camera_position, [0.0, SUNRISE_FAN_CENTRE_HEIGHT, 0.0]);
+    let sun_angle = vanilla_time_of_day(world_time_ticks) * std::f32::consts::TAU;
+    // `sin(sun_angle) < 0` is dawn (East, +X); `>= 0` is dusk (West, -X).
+    // Applying `R_x(90°) · R_z(90° + (sin < 0 ? 180° : 0°))` maps local
+    // `(lx, ly, lz)` to `(east_west * ly, -lz, -east_west * lx)`.
+    let east_west = if sun_angle.sin() < 0.0 { 1.0 } else { -1.0 };
+    let orient = |[lx, ly, lz]: [f32; 3]| -> [f32; 3] {
+        add3(camera_position, [east_west * ly, -lz, -east_west * lx])
+    };
+    let center = orient([0.0, SUNRISE_FAN_CENTRE_HEIGHT, 0.0]);
     let rim = |segment: usize| -> [f32; 3] {
         let angle = segment as f32 * (std::f32::consts::TAU / SUNRISE_FAN_SEGMENTS as f32);
         let (sin, cos) = angle.sin_cos();
-        add3(
-            camera_position,
-            [
-                sin * SUNRISE_FAN_RADIUS,
-                cos * SUNRISE_FAN_RADIUS,
-                -cos * SUNRISE_FAN_DEPTH * alpha,
-            ],
-        )
+        orient([
+            sin * SUNRISE_FAN_RADIUS,
+            cos * SUNRISE_FAN_RADIUS,
+            -cos * SUNRISE_FAN_DEPTH * alpha,
+        ])
     };
+    let tint = [r, g, b, 1.0];
     for segment in 0..SUNRISE_FAN_SEGMENTS {
         debug_assert!(*quad_cursor < TOTAL_QUAD_COUNT);
         let base = *quad_cursor * 4;
@@ -1408,7 +1447,7 @@ fn write_sunrise_sunset_fan(
                     1.0,
                 ],
                 data: [0.0, 0.0, TEXTURE_SUNRISE, alphas[corner]],
-                tint: [1.0; 4],
+                tint,
             };
         }
         *quad_cursor += 1;
@@ -2368,20 +2407,21 @@ impl TexturedCelestialWeatherPass {
                 VANILLA_END_SKY_EXTENT.min(depth_range),
             );
         }
+        if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
+            write_sunrise_sunset_fan(
+                &mut vertices,
+                &mut alpha_quads,
+                camera_position,
+                frame.world_time_ticks,
+                frame.rain_level,
+            );
+        }
         write_cloud_deck(&mut vertices, &mut alpha_quads, frame);
         let precipitation =
             write_precipitation_columns(&mut vertices, &mut alpha_quads, frame, radius, columns);
 
         let mut total_quads = alpha_quads;
         write_celestial_billboards(&mut vertices, &mut total_quads, frame);
-        if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
-            write_sunrise_sunset_fan(
-                &mut vertices,
-                &mut total_quads,
-                camera_position,
-                sunrise_sunset_alpha(frame.world_time_ticks, frame.rain_level),
-            );
-        }
         let additive_quads = total_quads - alpha_quads;
         let written_vertices = total_quads * 4;
         let stats = CelestialWeatherDrawStats {
@@ -4242,5 +4282,50 @@ mod tests {
         }
         // The deck's own alpha is still vanilla's `0.8`.
         assert!((vertices[0].data[3] - 0.8).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn sunrise_sunset_fan_orients_to_east_west_horizon_with_vanilla_tint() {
+        let camera = [10.0f32, 70.0, -20.0];
+        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+
+        // Dawn (tick 0): fan centre sits on the East (+X) horizon at camera.y,
+        // never overhead at the zenith, and carries warm vanilla_sunrise_color RGB.
+        let mut dawn_quads = 0;
+        write_sunrise_sunset_fan(&mut vertices, &mut dawn_quads, camera, 0, 0.0);
+        assert_eq!(dawn_quads, SUNRISE_FAN_SEGMENTS);
+        let dawn_center = vertices[0].position;
+        assert!((dawn_center[0] - (camera[0] + SUNRISE_FAN_CENTRE_HEIGHT)).abs() < 1e-4);
+        assert!((dawn_center[1] - camera[1]).abs() < 1e-4);
+        assert!((dawn_center[2] - camera[2]).abs() < 1e-4);
+        assert!(vertices[0].tint[0] > 0.7 && vertices[0].tint[2] <= 0.25);
+        assert!(vertices[0].data[3] > 0.0);
+
+        // Dusk (tick 12_000): fan centre sits on the West (-X) horizon.
+        let mut dusk_quads = 0;
+        write_sunrise_sunset_fan(&mut vertices, &mut dusk_quads, camera, 12_000, 0.0);
+        assert_eq!(dusk_quads, SUNRISE_FAN_SEGMENTS);
+        let dusk_center = vertices[0].position;
+        assert!((dusk_center[0] - (camera[0] - SUNRISE_FAN_CENTRE_HEIGHT)).abs() < 1e-4);
+        assert!((dusk_center[1] - camera[1]).abs() < 1e-4);
+
+        // Noon and full rain suppress the fan completely.
+        let mut noon_quads = 0;
+        write_sunrise_sunset_fan(&mut vertices, &mut noon_quads, camera, 6_000, 0.0);
+        assert_eq!(noon_quads, 0);
+        let mut rain_quads = 0;
+        write_sunrise_sunset_fan(&mut vertices, &mut rain_quads, camera, 0, 1.0);
+        assert_eq!(rain_quads, 0);
+    }
+
+    #[test]
+    fn sky_dome_primitives_pin_depth_to_far_plane() {
+        for idx in ["0u", "1u", "5u", "6u", "7u", "8u"] {
+            assert!(
+                CELESTIAL_WEATHER_WGSL.contains(&format!("texture_index == {idx}")),
+                "sky-dome depth pin missing texture_index == {idx}"
+            );
+        }
+        assert!(CELESTIAL_WEATHER_WGSL.contains("out.position.z = out.position.w;"));
     }
 }

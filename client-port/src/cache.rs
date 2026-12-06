@@ -311,8 +311,8 @@ fn build_section_mesh(
     });
     let view = SectionView {
         blocks,
-        block_light: &center.block_light,
-        sky_light: &center.sky_light,
+        block_light: center.block_light.as_array(),
+        sky_light: center.sky_light.as_array(),
         borders: borders.each_ref().map(Some),
         edges_and_corners: Some(&edges),
         missing: input.missing,
@@ -523,8 +523,8 @@ fn fill_fingerprint_streams<'a>(
     for index in 0..SECTION_CELLS {
         fingerprint_push_block(words, stored.blocks.cell(index));
     }
-    bytes.extend_from_slice(&stored.block_light);
-    bytes.extend_from_slice(&stored.sky_light);
+    bytes.extend_from_slice(stored.block_light.as_array());
+    bytes.extend_from_slice(stored.sky_light.as_array());
     let (borders, edges) = sample_neighbor_halo(coord, missing, section_at);
     for border in &borders {
         for sample in border {
@@ -1740,8 +1740,8 @@ impl MeshCache {
         });
         let view = SectionView {
             blocks,
-            block_light: &stored.block_light,
-            sky_light: &stored.sky_light,
+            block_light: stored.block_light.as_array(),
+            sky_light: stored.sky_light.as_array(),
             borders: borders.each_ref().map(Some),
             edges_and_corners: Some(&edges),
             missing,
@@ -1780,8 +1780,8 @@ impl MeshCache {
         });
         let view = SectionView {
             blocks,
-            block_light: &stored.block_light,
-            sky_light: &stored.sky_light,
+            block_light: stored.block_light.as_array(),
+            sky_light: stored.sky_light.as_array(),
             borders: borders.each_ref().map(Some),
             edges_and_corners: Some(&edges),
             missing,

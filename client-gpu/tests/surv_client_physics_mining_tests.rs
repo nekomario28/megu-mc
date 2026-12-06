@@ -160,9 +160,11 @@ fn survival_step_reports_ground_collides_walls_edges_and_gravity() {
     let sneaked = live
         .step_live_survival_movement(0.025, sneak_input)
         .expect("completed sneak interpolation");
+    // Vanilla `Camera.tick()`: `eyeHeight += (target - eyeHeight) * 0.5F`, so
+    // the first sneak tick moves the target from 1.62 to 1.445 (halfway = 1.5325).
     assert!((start.eye_height - 1.62).abs() < 1e-5);
-    assert!((halfway.eye_height - 1.445).abs() < 1e-5);
-    assert!((sneaked.eye_height - 1.27).abs() < 1e-5);
+    assert!((halfway.eye_height - 1.5325).abs() < 1e-5);
+    assert!((sneaked.eye_height - 1.445).abs() < 1e-5);
 
     step_many(&mut live, 20, input(1.0, false));
     let z = live.pose.expect("pose").feet[2];

@@ -358,9 +358,9 @@ fn ore_relief_is_deterministic_and_well_formed() {
         }
     }
     // Golden pins for the standard vein fixture.
-    assert_eq!(mesh_fingerprint(&a), 0xf001_31dc_bb07_8b1d);
+    assert_eq!(mesh_fingerprint(&a), 0x65de_0e27_78e8_f83d);
     let up_only = build_3d_ore_relief(&vein_mask(), Direction::Up.bit());
-    assert_eq!(mesh_fingerprint(&up_only), 0x1143_f836_42d6_a895);
+    assert_eq!(mesh_fingerprint(&up_only), 0x1831_007e_c908_a585);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use megu_client_mesh::ffi::{
 };
 use megu_client_mesh::vanilla_block_models::{BakedBlockStateCache, VanillaBlockModelCatalog};
 use megu_client_mesh::{
-    ALL_FACES, BakedTerrainFace, Block, BlockShape, CUTOUT,
+    ALL_FACES, BakedTerrainFace, Block, BlockShape, CUTOUT, CompactLight,
     CompressedSection, DirectionBuckets, FLUID_TINTED, FaceVisibility, LAVA, LIGHT_BYTES, Layer,
     Light, MeshCache, MissingNeighbor, NO_FLUID, OPAQUE, Quad, ReleasedMeshMeta, RenderRegions,
     SAME_STATE_CULL, SECTION_CELLS, SOLID, Section, SectionBlocks, SectionCoord, SectionGraph,
@@ -2063,8 +2063,8 @@ static EMPTY_DYNAMIC_STATES: BTreeMap<usize, u32> = BTreeMap::new();
 
 pub struct StoredSection {
     pub palette: PalettedSection,
-    pub block_light: [u8; LIGHT_BYTES],
-    pub sky_light: [u8; LIGHT_BYTES],
+    pub block_light: CompactLight,
+    pub sky_light: CompactLight,
     /// Biome registry ids for the section's 4×4×4 cells (y, z, x order)
     /// — patched in place by `chunks_biomes` and seeded from
     /// `level_chunk_with_light`.
@@ -2164,8 +2164,8 @@ impl StoredSection {
         }
         Ok(Self {
             palette,
-            block_light,
-            sky_light,
+            block_light: CompactLight::from_array(block_light),
+            sky_light: CompactLight::from_array(sky_light),
             biomes: [0; 64],
             has_non_air,
         })
@@ -2191,8 +2191,8 @@ impl StoredSection {
         }
         Section {
             blocks: mesh_blocks,
-            block_light: self.block_light,
-            sky_light: self.sky_light,
+            block_light: self.block_light.to_array(),
+            sky_light: self.sky_light.to_array(),
         }
     }
 
@@ -2218,8 +2218,8 @@ impl StoredSection {
                     blocks: SectionBlocks::Uniform(
                         blocks.mesh_block_with_tint(state, tint, 0, 0, 0),
                     ),
-                    block_light: self.block_light,
-                    sky_light: self.sky_light,
+                    block_light: self.block_light.clone(),
+                    sky_light: self.sky_light.clone(),
                 };
             }
         }
@@ -2242,7 +2242,7 @@ fn face_visibility_of(blocks: &SectionBlocks) -> FaceVisibility {
         }
         SectionBlocks::Dense(dense) => FaceVisibility::compute(dense),
         SectionBlocks::Palette { .. } => {
-            let expanded = Box::new(std::array::from_fn(|i| blocks.cell(i)));
+            let expanded = blocks.expand();
             FaceVisibility::compute(&expanded)
         }
     }
@@ -5006,13 +5006,13 @@ impl WorldState {
                     let mut changed = false;
                     if let Some(array) = sky {
                         if sec.sky_light != array {
-                            sec.sky_light = array;
+                            sec.sky_light = CompactLight::from_array(array);
                             changed = true;
                         }
                     }
                     if let Some(array) = block {
                         if sec.block_light != array {
-                            sec.block_light = array;
+                            sec.block_light = CompactLight::from_array(array);
                             changed = true;
                         }
                     }
@@ -5066,13 +5066,13 @@ impl WorldState {
                 section_light_updates(light, idx + 1, &mut sky_cursor, &mut block_cursor);
             if let Some(new_sky) = sky_update {
                 if sec.sky_light != new_sky {
-                    sec.sky_light = new_sky;
+                    sec.sky_light = CompactLight::from_array(new_sky);
                     changed = true;
                 }
             }
             if let Some(new_blk) = block_update {
                 if sec.block_light != new_blk {
-                    sec.block_light = new_blk;
+                    sec.block_light = CompactLight::from_array(new_blk);
                     changed = true;
                 }
             }
@@ -5263,8 +5263,8 @@ impl WorldState {
 
         let mesh_block = self.blocks.mesh_block_with_tint(clamped, &tint, lx, ly, lz);
         let light = Light::new(
-            read_nibble(&sec.block_light, cell_idx),
-            read_nibble(&sec.sky_light, cell_idx),
+            sec.block_light.nibble(cell_idx),
+            sec.sky_light.nibble(cell_idx),
         );
 
         if !self.blocks.is_air(clamped) {
@@ -7492,6 +7492,7 @@ impl WorldState {
     }
 }
 
+#[cfg(test)]
 fn read_nibble(bytes: &[u8; LIGHT_BYTES], idx: usize) -> u8 {
     (bytes[idx / 2] >> ((idx & 1) * 4)) & 0x0f
 }
@@ -8775,7 +8776,7 @@ mod tests {
         assert_eq!(world.mesh_cache.rebuild_dirty(usize::MAX).len(), 24);
         let after = world.mesh_cache.mesh_cache_blocks_heap_bytes();
         assert_eq!(world.mesh_cache_dense_bytes(), 0);
-        assert_eq!(after, 24 * (4096 * 2 + 2 * std::mem::size_of::<Block>()));
+        assert_eq!(after, 24 * (4096 / 2 + 2 * std::mem::size_of::<Block>()));
         assert_eq!(world.get_block_state(0, -64, 0), Some(2));
         assert_eq!(world.get_block_state(1, -64, 0), Some(1));
     }

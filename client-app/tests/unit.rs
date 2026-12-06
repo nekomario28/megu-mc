@@ -635,10 +635,6 @@ fn test_block_table() -> BlockTable {
     }
 }
 
-fn read_light_nibble(bytes: &[u8; LIGHT_BYTES], idx: usize) -> u8 {
-    (bytes[idx / 2] >> ((idx & 1) * 4)) & 0x0f
-}
-
 #[test]
 fn kernel_registry_light_engine_local_edit_light_update_remesh() {
     let raw = build_synthetic_chunk_packet(0, 0, 24);
@@ -666,8 +662,8 @@ fn kernel_registry_light_engine_local_edit_light_update_remesh() {
     // nibble arrays; stored section index 4 covers world y 0..15.
     let col = world.columns.get(&(0, 0)).expect("chunk column");
     let sec = &col.sections[4];
-    let torch_light = read_light_nibble(&sec.block_light, section_index(5, 2, 5));
-    let neighbor_light = read_light_nibble(&sec.block_light, section_index(6, 2, 5));
+    let torch_light = sec.block_light.nibble(section_index(5, 2, 5));
+    let neighbor_light = sec.block_light.nibble(section_index(6, 2, 5));
     assert!(torch_light > 0, "torch cell should emit block light");
     assert!(
         neighbor_light > 0 && neighbor_light < torch_light,
@@ -741,8 +737,8 @@ fn tall_dimension_multiword_light_edit_remesh_render() {
         let col = world.columns.get(&(0, 0)).expect("tall chunk column");
         let sec = &col.sections[75];
         (
-            read_light_nibble(&sec.block_light, torch_idx),
-            read_light_nibble(&sec.block_light, section_index(6, 13, 5)),
+            sec.block_light.nibble(torch_idx),
+            sec.block_light.nibble(section_index(6, 13, 5)),
         )
     };
     assert!(torch_light > 0, "torch cell should emit block light at y=701");
@@ -777,8 +773,9 @@ fn tall_dimension_multiword_light_edit_remesh_render() {
     {
         let col = world.columns.get(&(0, 0)).expect("tall chunk column");
         let sec = &col.sections[75];
-        assert!(
-            sec.block_light.iter().all(|byte| *byte == 0),
+        assert_eq!(
+            sec.block_light,
+            [0u8; LIGHT_BYTES],
             "word-1 empty_block_mask must clear stored block light"
         );
     }

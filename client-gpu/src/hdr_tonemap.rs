@@ -53,10 +53,15 @@ pub const MIDDLE_GRAY: f32 = 0.18;
 /// Hard cap on `bloom_intensity` — keeps bloom from washing out gameplay.
 pub const MAX_BLOOM_INTENSITY: f32 = 2.0;
 
+/// Default linear luminance threshold above which bloom begins contributing.
+/// Sits above SDR white (`1.0`) with [`BLOOM_KNEE`] so ordinary white blocks
+/// (snow, quartz, clouds in `0.75..=1.0`) never halo while HDR emissives bloom.
+const DEFAULT_BLOOM_THRESHOLD: f32 = 1.20;
+
 /// Soft-knee half-width fed to the bloom threshold (linear luminance units).
 /// The threshold ramps with `smoothstep(threshold - knee, threshold + knee)`
-/// so sub-threshold rock contributes exactly zero — never amplified.
-const BLOOM_KNEE: f32 = 0.25;
+/// so sub-threshold SDR surfaces (`<= 1.05` at default) contribute zero.
+const BLOOM_KNEE: f32 = 0.15;
 
 /// Linear HDR input format the pipeline samples.
 pub const HDR_INPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -127,7 +132,7 @@ impl Default for HdrTonemapConfig {
             max_ev: 8.0,
             adapt_speed_up: 3.0,
             adapt_speed_down: 1.2,
-            bloom_threshold: 1.0,
+            bloom_threshold: DEFAULT_BLOOM_THRESHOLD,
             bloom_intensity: 0.5,
             hdr_enabled: true,
         }
@@ -164,7 +169,7 @@ impl HdrTonemapConfig {
             bloom_threshold: if self.bloom_threshold.is_finite() {
                 self.bloom_threshold.max(0.0)
             } else {
-                1.0
+                DEFAULT_BLOOM_THRESHOLD
             },
             bloom_intensity: if self.bloom_intensity.is_finite() {
                 self.bloom_intensity.clamp(0.0, MAX_BLOOM_INTENSITY)
@@ -1621,5 +1626,27 @@ impl HdrPostPipeline {
         });
         self.hist_pending = Some(rx);
         self.hist_counters.submitted += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bloom_threshold_keeps_sdr_white_blocks_halo_free() {
+        let cfg = HdrTonemapConfig::default();
+        assert!(
+            cfg.bloom_threshold - BLOOM_KNEE > 1.0,
+            "SDR white (<= 1.0) must sit strictly below threshold - knee: threshold={} knee={}",
+            cfg.bloom_threshold,
+            BLOOM_KNEE
+        );
+        let repaired = HdrTonemapConfig {
+            bloom_threshold: f32::NAN,
+            ..cfg
+        }
+        .normalized();
+        assert_eq!(repaired.bloom_threshold, DEFAULT_BLOOM_THRESHOLD);
     }
 }

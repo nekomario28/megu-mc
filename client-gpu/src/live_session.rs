@@ -4661,10 +4661,7 @@ impl LiveSession {
             y.rem_euclid(16) as usize,
             z.rem_euclid(16) as usize,
         );
-        let nibble = |plane: &[u8; megu_client_mesh::LIGHT_BYTES]| {
-            (plane[index / 2] >> ((index & 1) * 4)) & 0x0f
-        };
-        (nibble(&section.block_light), nibble(&section.sky_light))
+        (section.block_light.nibble(index), section.sky_light.nibble(index))
     }
 
     pub fn connect(host: String, port: u16, username: String, version: String) -> Self {
@@ -5692,8 +5689,8 @@ impl LiveSession {
         Some(PrecipitationColumnFacts {
             surface_y,
             kind: column_precipitation(biome_id),
-            block_light: light_nibble(&section.block_light, cell),
-            sky_light: light_nibble(&section.sky_light, cell),
+            block_light: section.block_light.nibble(cell),
+            sky_light: section.sky_light.nibble(cell),
         })
     }
 
@@ -19054,18 +19051,6 @@ fn cell_blocks_motion(world: &WorldState, state: u32, scratch: &mut Vec<Aabb>) -
     world.blocks.fluid_cell(state).kind.is_some()
 }
 
-/// One light level out of a section's packed nibble array — the
-/// `client-port` `LIGHT_BYTES` layout (`SectionView`'s `sample_local`): even
-/// cell indices sit in the low nibble of their byte, odd in the high.
-fn light_nibble(bytes: &[u8; megu_client_mesh::LIGHT_BYTES], index: usize) -> u8 {
-    let byte = bytes[index >> 1];
-    if index & 1 == 0 {
-        byte & 0x0f
-    } else {
-        byte >> 4
-    }
-}
-
 /// Namespace-agnostic `SurfaceKind` for one resolved block-state name.
 ///
 /// Vanilla owner: `#minecraft:climbable` — the tag `LivingEntity.onClimbable`
@@ -26480,8 +26465,8 @@ mod tests {
             .map(|_| StoredSection {
                 palette: megu_kernel::PalettedSection::new_single_bounded(0, state_count)
                     .expect("air state must fit the bound"),
-                block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(0),
+                sky_light: megu_client_mesh::CompactLight::Uniform(15),
                 biomes: [0; 64],
                 has_non_air: false,
             })
@@ -26525,8 +26510,8 @@ mod tests {
                 .expect("the roof cell must fit the palette bound");
             let roof = StoredSection {
                 palette,
-                block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(0),
+                sky_light: megu_client_mesh::CompactLight::Uniform(15),
                 // Plains: `has_precipitation`, temperature 0.8.
                 biomes: [39; 64],
                 has_non_air: true,
@@ -26849,8 +26834,8 @@ mod tests {
             use megu_client::world::StoredSection;
             let floor: StoredSection = StoredSection {
                 palette: megu_kernel::PalettedSection::new_single_bounded(5, state_count).unwrap(),
-                block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0x00; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(0),
+                sky_light: megu_client_mesh::CompactLight::Uniform(0),
                 biomes: [0; 64],
                 has_non_air: true,
             };
@@ -26923,8 +26908,8 @@ mod tests {
             let floor = StoredSection {
                 palette: megu_kernel::PalettedSection::new_single_bounded(floor_state, state_count)
                     .unwrap(),
-                block_light: [0xff; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0x00; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(15),
+                sky_light: megu_client_mesh::CompactLight::Uniform(0),
                 biomes: [0; 64],
                 has_non_air: true,
             };
@@ -27516,8 +27501,8 @@ mod nature_ambience_cache_tests {
                                 live.world.state_count,
                             )
                             .unwrap(),
-                            block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                            sky_light: [0; megu_client_mesh::LIGHT_BYTES],
+                            block_light: megu_client_mesh::CompactLight::Uniform(0),
+                            sky_light: megu_client_mesh::CompactLight::Uniform(0),
                             biomes: [0; 64],
                             has_non_air: state != 0,
                         }

@@ -26463,16 +26463,16 @@ mod tests {
             .map(|_| StoredSection {
                 palette: megu_kernel::PalettedSection::new_single_bounded(0, state_count)
                     .expect("air state must fit the bound"),
-                block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(0),
+                sky_light: megu_client_mesh::CompactLight::Uniform(15),
                 biomes: [0; 64],
                 has_non_air: false,
             })
             .collect();
         sections[7] = StoredSection {
             palette: megu_kernel::PalettedSection::new_single_bounded(5, state_count).unwrap(),
-            block_light: [0; megu_client_mesh::LIGHT_BYTES],
-            sky_light: [0x00; megu_client_mesh::LIGHT_BYTES],
+            block_light: megu_client_mesh::CompactLight::Uniform(0),
+            sky_light: megu_client_mesh::CompactLight::Uniform(0),
             biomes: [0; 64],
             has_non_air: true,
         };
@@ -26495,8 +26495,8 @@ mod tests {
             .map(|_| StoredSection {
                 palette: megu_kernel::PalettedSection::new_single_bounded(0, state_count)
                     .expect("air state must fit the bound"),
-                block_light: [0; megu_client_mesh::LIGHT_BYTES],
-                sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+                block_light: megu_client_mesh::CompactLight::Uniform(0),
+                sky_light: megu_client_mesh::CompactLight::Uniform(15),
                 biomes: [0; 64],
                 has_non_air: false,
             })
@@ -26504,8 +26504,8 @@ mod tests {
         sections[index] = StoredSection {
             palette: megu_kernel::PalettedSection::new_single_bounded(state, state_count)
                 .expect("seeded state must fit the bound"),
-            block_light: [0; megu_client_mesh::LIGHT_BYTES],
-            sky_light: [0xff; megu_client_mesh::LIGHT_BYTES],
+            block_light: megu_client_mesh::CompactLight::Uniform(0),
+            sky_light: megu_client_mesh::CompactLight::Uniform(15),
             biomes: [0; 64],
             has_non_air: true,
         };
@@ -26722,7 +26722,7 @@ mod tests {
         // needs a lit floor: block light 15 in the floor section.
         {
             let col = live.world.columns.get_mut(&(0, 0)).unwrap();
-            col.sections[7].block_light = [0xff; megu_client_mesh::LIGHT_BYTES];
+            col.sections[7].block_light = megu_client_mesh::CompactLight::Uniform(15);
         }
         // Zombie (type 124, `shadowRadius` 0.5) on the floor.
         window_test_add_entity(&mut live, 30, 124, [0.5, 64.0, 0.5]);
