@@ -821,7 +821,7 @@ check "a knockout and a save in one tick conserve the column" \
 
 check "adjacent knockouts conserve every block" \
   src/main.rs '            if fallable_state(current)
-                && set_block_if_dim(dim, bx, top, bz, place_state, Some(current))
+                && set_block_if_dim(dim, bx, top, bz, landed_state, Some(current))
             {' \
   '            if false {' \
   two_knockouts_of_adjacent_supports_conserve_every_block
@@ -1179,8 +1179,8 @@ check "play information reaches the live chunk window" \
   tests/client_settings_wire.py 'client settings wire: FAIL play-view-3'
 check "breaking changes server state, not only the predicted wire update" \
   src/play_protocol.rs '    #[cfg(not(feature = "neoforge-events"))]
-    set_block_dim(dim, x, y, z, 0);
-    note_block_update_dim(dim, x, y, z, 0);' \
+    set_block_dim(dim, x, y, z, replacement);
+    note_block_update_dim(dim, x, y, z, replacement);' \
   '    #[cfg(not(feature = "neoforge-events"))]
     set_block_dim(dim, x, y, z, old);
     note_block_update_dim(dim, x, y, z, 0);' \

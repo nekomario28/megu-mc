@@ -39185,6 +39185,7 @@ mod hardcode_fix_generic_rules_tests {
 
     #[test]
     fn w8_waterlogged_source_and_break_replacement_cover_kelp_and_waterlogged() {
+        #[cfg(megu_vanilla_data)]
         crate::test_support::require_vanilla_data();
         let Some(reg) = crate::block_registry::breg() else {
             return;
@@ -39224,6 +39225,7 @@ mod hardcode_fix_generic_rules_tests {
 
     #[test]
     fn w8_kelp_placement_requires_water_converts_lower_kelp_and_schedules_fluid() {
+        #[cfg(megu_vanilla_data)]
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let Some(reg) = crate::block_registry::breg() else {
