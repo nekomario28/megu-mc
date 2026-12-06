@@ -607,8 +607,14 @@ def check_channels(corpus):
     for rel, entry in corpus.items():
         code = entry["str_code"]
         for match in CHANNEL_CONST.finditer(code):
-            ident_channels.setdefault(match.group(1), set()).add(
-                match.group(2))
+            channel = match.group(2)
+            if channel in CHANNEL_ALLOWLIST:
+                continue
+            window = code[max(0, match.start() - CONTEXT_WINDOW):
+                          match.end() + CONTEXT_WINDOW]
+            if not CHANNEL_CONTEXT.search(window):
+                continue
+            ident_channels.setdefault(match.group(1), set()).add(channel)
             stmt_end = code.find(";", match.end())
             decl_spans.setdefault(rel, []).append(
                 (match.start(), stmt_end + 1 if stmt_end >= 0

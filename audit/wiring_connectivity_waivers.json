@@ -572,6 +572,15 @@
       "date": "2026-11-24"
     },
     {
+      "check": "dead_client_config_field",
+      "symbol": "ClientSettings.show_support_links",
+      "file": "client-app/src/settings.rs",
+      "line": 1402,
+      "reason": "TOML persistence twin of UiSettings.qol.show_support_links; retained for settings-file backward compatibility after the title-screen link row was removed (pinned by title_link_row_removed_about_keeps_all_links).",
+      "lane": "CLIENT-UI-QOL",
+      "date": "2026-12-06"
+    },
+    {
       "check": "asymmetric_save_tag",
       "symbol": "SVP1",
       "file": "src/save_v2.rs",
