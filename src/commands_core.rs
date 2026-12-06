@@ -3146,7 +3146,15 @@ fn scoreboard_start_tracking_packets(
     }
     if let Some(scores) = board.scores.get(name) {
         for (owner, score) in scores {
-            packets.push(encode_scoreboard_score(owner, name, score.value, None, None));
+            let display = score_entry_display_wire(name, owner);
+            let format = score_entry_number_format_wire(name, owner);
+            packets.push(encode_scoreboard_score(
+                owner,
+                name,
+                score.value,
+                display.as_deref(),
+                format.as_ref().map(ObjectiveNumberFormatWire::wire),
+            ));
         }
     }
     packets
@@ -3157,7 +3165,15 @@ fn broadcast_score(board: &ScoreboardEngine, owner: &str, objective: &str) {
         return;
     }
     if let Some(score) = board.get(owner, objective) {
-        let (id, body) = encode_scoreboard_score(owner, objective, score, None, None);
+        let display = score_entry_display_wire(objective, owner);
+        let format = score_entry_number_format_wire(objective, owner);
+        let (id, body) = encode_scoreboard_score(
+            owner,
+            objective,
+            score,
+            display.as_deref(),
+            format.as_ref().map(ObjectiveNumberFormatWire::wire),
+        );
         broadcast_packet(-1, id, &body);
     }
 }
@@ -3260,6 +3276,54 @@ fn scoreboard_objective_number_formats(
 ) -> &'static Mutex<HashMap<String, ObjectiveNumberFormat>> {
     static FORMATS: OnceLock<Mutex<HashMap<String, ObjectiveNumberFormat>>> = OnceLock::new();
     FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MAX_SCOREBOARD_ENTRY_OVERRIDES: usize = 65_536;
+
+type ScoreboardEntryDisplayMap = HashMap<(String, String), Vec<u8>>;
+
+/// Vanilla 1.21.1 per-score `display` component overrides written by
+/// `/scoreboard players display name <targets> <obj> [<json>]`, stored as
+/// anonymous NBT bytes ready for `ClientboundSetScorePacket`.
+fn scoreboard_entry_display_names() -> &'static Mutex<ScoreboardEntryDisplayMap> {
+    static NAMES: OnceLock<Mutex<ScoreboardEntryDisplayMap>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Vanilla 1.21.1 per-score `numberFormat` overrides written by
+/// `/scoreboard players display numberformat <targets> <obj> [blank|styled|fixed]`.
+fn scoreboard_entry_number_formats(
+) -> &'static Mutex<HashMap<(String, String), ObjectiveNumberFormat>> {
+    static FORMATS: OnceLock<Mutex<HashMap<(String, String), ObjectiveNumberFormat>>> =
+        OnceLock::new();
+    FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn score_entry_display_wire(objective: &str, owner: &str) -> Option<Vec<u8>> {
+    scoreboard_entry_display_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(objective.to_owned(), owner.to_owned()))
+        .cloned()
+}
+
+fn score_entry_number_format_wire(
+    objective: &str,
+    owner: &str,
+) -> Option<ObjectiveNumberFormatWire> {
+    let formats = scoreboard_entry_number_formats()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match formats.get(&(objective.to_owned(), owner.to_owned()))? {
+        ObjectiveNumberFormat::Default => None,
+        ObjectiveNumberFormat::Blank => Some(ObjectiveNumberFormatWire::Blank),
+        ObjectiveNumberFormat::Styled(style) => {
+            Some(ObjectiveNumberFormatWire::Styled(number_format_payload(style)?))
+        }
+        ObjectiveNumberFormat::Fixed(component) => Some(ObjectiveNumberFormatWire::Fixed(
+            number_format_payload(component)?,
+        )),
+    }
 }
 
 /// `ScoreboardCommand.parseNumberFormat` / `ScoreboardCommand.addNumberFormats`:
@@ -3419,6 +3483,73 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             }
             format!("Changed number format of objective {name}")
         }
+        ["players", "display", "name", owner, objective, rest @ ..] => {
+            if !board.objectives.contains_key(*objective) {
+                return Err(format!("Unknown objective: {objective}"));
+            }
+            let key = ((*objective).to_owned(), (*owner).to_owned());
+            if rest.is_empty() {
+                scoreboard_entry_display_names()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                broadcast_score(board, owner, objective);
+                format!("Cleared display name for {owner} in {objective}")
+            } else {
+                let text = rest.join(" ");
+                let Some(nbt) = number_format_payload(&text) else {
+                    return Err(format!("Invalid JSON text component '{text}'"));
+                };
+                let mut names = scoreboard_entry_display_names()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if names.len() >= MAX_SCOREBOARD_ENTRY_OVERRIDES && !names.contains_key(&key) {
+                    return Err(format!(
+                        "Score display overrides are capped at {MAX_SCOREBOARD_ENTRY_OVERRIDES}"
+                    ));
+                }
+                names.insert(key, nbt);
+                drop(names);
+                broadcast_score(board, owner, objective);
+                format!("Changed display name for {owner} in {objective}")
+            }
+        }
+        ["players", "display", "numberformat", owner, objective, rest @ ..] => {
+            let format = parse_objective_number_format(rest)?;
+            if !board.objectives.contains_key(*objective) {
+                return Err(format!("Unknown objective: {objective}"));
+            }
+            if let ObjectiveNumberFormat::Styled(text) | ObjectiveNumberFormat::Fixed(text) =
+                &format
+            {
+                if number_format_payload(text).is_none() {
+                    return Err(format!("Invalid number format payload '{text}'"));
+                }
+            }
+            let key = ((*objective).to_owned(), (*owner).to_owned());
+            let mut formats = scoreboard_entry_number_formats()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cleared = matches!(format, ObjectiveNumberFormat::Default);
+            if cleared {
+                formats.remove(&key);
+            } else if formats.len() >= MAX_SCOREBOARD_ENTRY_OVERRIDES
+                && !formats.contains_key(&key)
+            {
+                return Err(format!(
+                    "Score number format overrides are capped at {MAX_SCOREBOARD_ENTRY_OVERRIDES}"
+                ));
+            } else {
+                formats.insert(key, format);
+            }
+            drop(formats);
+            broadcast_score(board, owner, objective);
+            if cleared {
+                format!("Cleared number format for {owner} in {objective}")
+            } else {
+                format!("Changed number format for {owner} in {objective}")
+            }
+        }
         ["players", "list"] => {
             let mut holders: Vec<String> = board
                 .scores
@@ -3461,6 +3592,38 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(*name);
+        scoreboard_entry_display_names()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(obj, _), _| obj != name);
+        scoreboard_entry_number_formats()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(obj, _), _| obj != name);
+    }
+    match args {
+        ["players", "reset", owner] => {
+            scoreboard_entry_display_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, holder), _| holder != owner);
+            scoreboard_entry_number_formats()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, holder), _| holder != owner);
+        }
+        ["players", "reset", owner, objective] => {
+            let key = ((*objective).to_owned(), (*owner).to_owned());
+            scoreboard_entry_display_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            scoreboard_entry_number_formats()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+        _ => {}
     }
     for &(owner, objective) in entries {
         broadcast_score(board, owner, objective);
@@ -3574,6 +3737,20 @@ fn scoreboard_holders(holder: &str, source: Option<&Arc<Client>>) -> Vec<String>
 }
 
 fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
+    if let ["players", "display", "name" | "numberformat", holder, ..] = args {
+        let holders = scoreboard_holders(holder, source);
+        if holders.is_empty() {
+            return "No score holders found".into();
+        }
+        let mut args = args.to_vec();
+        let mut replies = Vec::new();
+        let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        for holder in &holders {
+            args[3] = holder;
+            replies.push(apply_scoreboard_command(&mut board, &args).unwrap_or_else(|err| err));
+        }
+        return replies.join("; ");
+    }
     let ["players", _, holder, ..] = args else {
         return apply_scoreboard_command(&mut scoreboard().lock().unwrap_or_else(|e| e.into_inner()), args)
             .unwrap_or_else(|err| err);
@@ -4378,6 +4555,207 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         _ => return USAGE.into(),
     }
     format!("Updated bossbar {id}")
+}
+
+#[cfg(test)]
+mod w26_scoreboard_bossbar_tests {
+    use super::*;
+
+    fn test_client_pair(eid: i32, name: &str, uuid_byte: u8) -> (Arc<Client>, TcpStream) {
+        let (mut client, rx) = crate::effect_tests::client_pair_with_eid(eid);
+        client.name = name.into();
+        client.uuid = [uuid_byte; 16];
+        let _ = rx.set_read_timeout(Some(Duration::from_millis(200)));
+        (Arc::new(client), rx)
+    }
+
+    fn drain_packets(rx: &mut TcpStream) -> Vec<(i64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while let Some(pkt) = read_packet(rx, deadline) {
+            out.push(pkt);
+        }
+        out
+    }
+
+    #[test]
+    fn scoreboard_objectives_modify_and_players_display_sync_wire() {
+        let _world = world_guard();
+        let (client, mut rx) = test_client_pair(926_001, "w26_sb_viewer", 0x61);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client.clone());
+
+        let obj = "w26_sb_obj";
+        let _ = run_scoreboard_command(&["objectives", "remove", obj], None);
+        assert!(run_scoreboard_command(&["objectives", "add", obj, "dummy", "Initial"], None)
+            .contains("Added objective"));
+        let _ = run_scoreboard_command(&["objectives", "setdisplay", "sidebar", obj], None);
+        let _ = drain_packets(&mut rx);
+
+        // objectives modify: displayname, rendertype, displayautoupdate, numberformat (+ clear)
+        assert!(
+            run_scoreboard_command(&["objectives", "modify", obj, "displayname", "NewTitle"], None)
+                .contains("Changed display name")
+        );
+        assert!(
+            run_scoreboard_command(&["objectives", "modify", obj, "rendertype", "hearts"], None)
+                .contains("Changed render type")
+        );
+        assert!(run_scoreboard_command(
+            &["objectives", "modify", obj, "displayautoupdate", "true"],
+            None,
+        )
+        .contains("Changed auto-update"));
+        assert!(run_scoreboard_command(
+            &["objectives", "modify", obj, "numberformat", "blank"],
+            None,
+        )
+        .contains("Changed number format"));
+        let obj_pkts = drain_packets(&mut rx);
+        assert!(
+            obj_pkts.iter().any(|(id, _)| *id == 0x5e),
+            "objectives modify must broadcast 0x5e SetObjective"
+        );
+        assert!(run_scoreboard_command(&["objectives", "modify", obj, "numberformat"], None)
+            .contains("Changed number format"));
+        assert!(objective_number_format_wire(obj).is_none());
+
+        // players display name & numberformat (+ wire sync & clear)
+        let _ = run_scoreboard_command(&["players", "set", "w26_sb_viewer", obj, "42"], None);
+        let _ = drain_packets(&mut rx);
+
+        assert!(run_scoreboard_command(
+            &[
+                "players",
+                "display",
+                "name",
+                "w26_sb_viewer",
+                obj,
+                "{\"text\":\"Hero\"}",
+            ],
+            None,
+        )
+        .contains("Changed display name"));
+        assert!(score_entry_display_wire(obj, "w26_sb_viewer").is_some());
+
+        assert!(run_scoreboard_command(
+            &[
+                "players",
+                "display",
+                "numberformat",
+                "w26_sb_viewer",
+                obj,
+                "fixed",
+                "{\"text\":\"42pts\"}",
+            ],
+            None,
+        )
+        .contains("Changed number format"));
+        assert!(matches!(
+            score_entry_number_format_wire(obj, "w26_sb_viewer"),
+            Some(ObjectiveNumberFormatWire::Fixed(_))
+        ));
+        let score_pkts = drain_packets(&mut rx);
+        let (expected_id, _) = encode_scoreboard_score("w26_sb_viewer", obj, 42, None, None);
+        assert!(
+            score_pkts.iter().any(|(id, _)| *id == expected_id),
+            "players display updates must broadcast SetScore"
+        );
+
+        // Clear display name and numberformat
+        assert!(
+            run_scoreboard_command(&["players", "display", "name", "w26_sb_viewer", obj], None)
+                .contains("Cleared display name")
+        );
+        assert!(score_entry_display_wire(obj, "w26_sb_viewer").is_none());
+        assert!(run_scoreboard_command(
+            &["players", "display", "numberformat", "w26_sb_viewer", obj],
+            None,
+        )
+        .contains("Cleared number format"));
+        assert!(score_entry_number_format_wire(obj, "w26_sb_viewer").is_none());
+
+        let _ = run_scoreboard_command(&["objectives", "remove", obj], None);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != client.eid);
+    }
+
+    #[test]
+    fn bossbar_set_players_syncs_add_and_remove_packets_live() {
+        let _world = world_guard();
+        let (alice, mut rx_alice) = test_client_pair(926_010, "w26_bb_alice", 0x71);
+        let (bob, mut rx_bob) = test_client_pair(926_011, "w26_bb_bob", 0x72);
+        {
+            let mut list = clients().lock().unwrap_or_else(|e| e.into_inner());
+            list.push(alice.clone());
+            list.push(bob.clone());
+        }
+
+        let bar_id = "w26:boss";
+        let _ = run_bossbar_command(&["remove", bar_id], None);
+        assert_eq!(
+            run_bossbar_command(&["add", bar_id, "W26 Boss"], None),
+            "Created bossbar w26:boss"
+        );
+
+        // Add Alice -> Alice gets Add (action 0), Bob gets nothing.
+        assert_eq!(
+            run_bossbar_command(&["set", bar_id, "players", "w26_bb_alice"], None),
+            "Updated bossbar w26:boss"
+        );
+        let alice_add = drain_packets(&mut rx_alice);
+        let bob_none = drain_packets(&mut rx_bob);
+        assert!(
+            alice_add
+                .iter()
+                .any(|(id, body)| *id == 0x0a && body.get(16) == Some(&0)),
+            "Alice must receive BossEvent Add (0x0a action 0): {alice_add:?}"
+        );
+        assert!(bob_none.is_empty(), "Bob must not receive Add yet");
+
+        // Switch players to Bob -> Alice gets Remove (action 1), Bob gets Add (action 0).
+        assert_eq!(
+            run_bossbar_command(&["set", bar_id, "players", "w26_bb_bob"], None),
+            "Updated bossbar w26:boss"
+        );
+        let alice_rem = drain_packets(&mut rx_alice);
+        let bob_add = drain_packets(&mut rx_bob);
+        assert!(
+            alice_rem
+                .iter()
+                .any(|(id, body)| *id == 0x0a && body.get(16) == Some(&1)),
+            "Alice must receive BossEvent Remove (0x0a action 1): {alice_rem:?}"
+        );
+        assert!(
+            bob_add
+                .iter()
+                .any(|(id, body)| *id == 0x0a && body.get(16) == Some(&0)),
+            "Bob must receive BossEvent Add (0x0a action 0): {bob_add:?}"
+        );
+
+        // Clear players -> Bob gets Remove (action 1).
+        assert_eq!(
+            run_bossbar_command(&["set", bar_id, "players"], None),
+            "Updated bossbar w26:boss"
+        );
+        let bob_rem = drain_packets(&mut rx_bob);
+        assert!(
+            bob_rem
+                .iter()
+                .any(|(id, body)| *id == 0x0a && body.get(16) == Some(&1)),
+            "Bob must receive BossEvent Remove on clear: {bob_rem:?}"
+        );
+
+        let _ = run_bossbar_command(&["remove", bar_id], None);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != alice.eid && c.eid != bob.eid);
+    }
 }
 
 fn adv_prog() -> &'static Mutex<Advancements> {
@@ -10558,9 +10936,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 "peaceful" | "easy" | "normal" | "hard" => {
                     let d = match args[0] { "peaceful" => 0u8, "easy" => 1, "hard" => 3, _ => 2 };
                     set_difficulty(d);
+                    record_command_result(i32::from(d));
                     format!("Set difficulty to {}", args[0])
                 }
-                "" => format!("The difficulty is {}", ["peaceful","easy","normal","hard"].get(DIFFICULTY.load(Ordering::Relaxed) as usize).copied().unwrap_or("peaceful")),
+                "" => {
+                    let cur = DIFFICULTY.load(Ordering::Relaxed);
+                    record_command_result(i32::from(cur));
+                    format!("The difficulty is {}", ["peaceful","easy","normal","hard"].get(cur as usize).copied().unwrap_or("peaceful"))
+                }
                 _ => "usage: /difficulty [peaceful|easy|normal|hard]".into(),
             }
         }
@@ -10791,6 +11174,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     xps().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     killed += 1;
+                } else if let Some(eid) = t.strip_prefix("f:").and_then(|e| e.parse::<i32>().ok()) {
+                    fireworks().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    killed += 1;
                 } else if let Ok(eid) = t.parse::<i32>() {
                     let cls: Vec<Arc<Client>> = client_snapshot();
                     if let Some(c) = cls.iter().find(|c| c.eid == eid) {
@@ -10798,8 +11185,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         *c.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
                         if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x5d, health_pkt_c(0.0, c)); }
                         killed += 1;
+                    } else if remove_non_mob_entity_by_eid(eid) {
+                        killed += 1;
                     }
                 }
+            }
+            if args.first().copied() == Some("@e") {
+                killed += sweep_remaining_non_mob_entities();
             }
             record_command_result(killed);
             format!("Killed {}", killed)
@@ -10809,9 +11201,29 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             let Some(mode) = parse_game_mode(gm) else {
                 return "usage: /gamemode survival|creative|adventure|spectator [player]".into();
             };
-            // optional second arg: another player (or actor record)
+            // optional second arg: selector (`@a`, `@p`, `@s`, ...), player name, or actor
+            if args.len() >= 2 && args[1].starts_with('@') {
+                let target_ids = resolve_selector_in(ctx, args[1]);
+                let cls = client_snapshot();
+                let mut updated = 0i32;
+                let mut last_name = String::new();
+                for tid in &target_ids {
+                    if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *tid) {
+                        apply_player_gamemode(c, mode);
+                        last_name = c.name.clone();
+                        updated += 1;
+                    }
+                }
+                record_command_result(updated);
+                return match updated {
+                    0 => "No player found".into(),
+                    1 => format!("Set {}'s gamemode to {}", last_name, gm),
+                    n => format!("Set gamemode to {} for {} player(s)", gm, n),
+                };
+            }
             let target: Option<Arc<Client>> = if args.len() >= 2 {
                 if actors().lock().unwrap_or_else(|e| e.into_inner()).contains_key(args[1]) {
+                    record_command_result(1);
                     return format!("Set gamemode of {} to {}", args[1], args[0])
                 }
                 match clients().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.name == args[1]).cloned() {
@@ -10822,6 +11234,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             match target {
                 Some(c) => {
                     apply_player_gamemode(&c, mode);
+                    record_command_result(1);
                     format!("Set {}'s gamemode to {}", c.name, gm)
                 }
                 None => "player only".into(),
@@ -10865,9 +11278,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             "Stopping the server".into()
         }
         "restart" => run_restart_command(&args),
-        "clear" => run_clear_command_parity(&args, me),
+        "clear" => run_clear_command_v26(ctx, &args, me),
         "effect" => run_effect_command_parity(&args, me),
-        "xp" | "experience" => run_experience_command(&args, me),
+        "xp" | "experience" => run_experience_command_v26(&args, me),
         "setblock" => {
             if args.len() < 4 {
                 return "usage: /setblock x y z <block>[states][{nbt}] [destroy|keep|replace]".into();
@@ -11179,6 +11592,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 }
             }
             for c in &resync { held_slot_resync(c); }
+            record_command_result(done);
             format!("Enchanted {} item(s)", done)
         }
         "item" => {
@@ -11441,9 +11855,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     // A structured JSON component serializes verbatim; plain
                     // text still decodes to the same `{"text":...}` form.
                     let text = args.get(2..).unwrap_or_default().join(" ");
-                    let payload = text_component_nbt(&text);
+                    let resolved = resolve_dynamic_text_component(ctx, &text, me);
+                    let payload = text_component_nbt(&resolved);
                     let pkt_id: i64 = match mode { "title" => 0x65, "subtitle" => 0x63, _ => 0x4c };
                     let n = send_to(pkt_id, &payload);
+                    record_command_result(n as i32);
                     format!("Title {} to {} player(s)", mode, n)
                 }
                 _ => "usage: /title <targets> title|subtitle|actionbar|times|clear|reset ...".into(),
@@ -11454,11 +11870,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         "trigger" => run_trigger_command(&args, me),
         "attribute" => run_attribute_command_parity(&args, me),
         "tellraw" => {
-            // /tellraw <targets> <json-component> — the component argument
-            // parses as JSON (text/color/bold/…/extra/translate) and falls
-            // back to literal text on a parse failure.
+            // /tellraw <targets> <json-component> — resolves dynamic
+            // selector/score/nbt nodes, then serializes JSON components to NBT.
             let targets = resolve_selector_in(ctx, args.first().copied().unwrap_or(""));
-            let payload = text_component_nbt(&args[1..].join(" "));
+            let raw = args.get(1..).unwrap_or_default().join(" ");
+            let resolved = resolve_dynamic_text_component(ctx, &raw, me);
+            let payload = text_component_nbt(&resolved);
             let mut n = 0;
             for e in &targets {
                 let found = clients().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.eid.to_string() == *e).cloned();
@@ -11467,6 +11884,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x6c, p); n += 1; }
                 }
             }
+            record_command_result(n);
             format!("Sent to {} player(s)", n)
         }
         "stopsound" => {
@@ -11502,6 +11920,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x6a, p.clone()); n += 1; }
                 }
             }
+            record_command_result(n);
             format!("Stopped sound for {} player(s)", n)
         }
         "bossbar" => run_bossbar_command(&args, me),
@@ -11635,7 +12054,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             else { format!("{canonical} = {value}") }
         }
         "tag" => run_tag_command(&args, me),
-        "damage" => run_damage_command_parity(ctx, &args, me),
+        "damage" => run_damage_command_v26(ctx, &args, me),
         "schedule" => {
             // schedule function <fn> <time>[t|s|d] — t=game ticks(20/s), s=seconds
             if args.first().copied() == Some("clear") {
@@ -11817,6 +12236,455 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         }
     }
     reply
+}
+
+fn remove_non_mob_entity_by_eid(eid: i32) -> bool {
+    let mut hit = false;
+    {
+        let mut fw = fireworks().lock().unwrap_or_else(|e| e.into_inner());
+        let before = fw.len();
+        fw.retain(|x| x.eid != eid);
+        hit |= fw.len() != before;
+    }
+    if !hit {
+        let mut d = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let before = d.len();
+        d.retain(|x| x.eid != eid);
+        hit |= d.len() != before;
+    }
+    if !hit {
+        let mut t = primed().lock().unwrap_or_else(|e| e.into_inner());
+        let before = t.len();
+        t.retain(|x| x.eid != eid);
+        hit |= t.len() != before;
+    }
+    if !hit {
+        let mut a = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        let before = a.len();
+        a.retain(|x| x.eid != eid);
+        hit |= a.len() != before;
+    }
+    if !hit {
+        let mut p = pearls().lock().unwrap_or_else(|e| e.into_inner());
+        let before = p.len();
+        p.retain(|x| x.eid != eid);
+        hit |= p.len() != before;
+    }
+    if !hit {
+        let mut b = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+        let before = b.len();
+        b.retain(|x| x.eid != eid);
+        hit |= b.len() != before;
+    }
+    if !hit {
+        let mut x = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let before = x.len();
+        x.retain(|o| o.eid != eid);
+        hit |= x.len() != before;
+    }
+    if hit {
+        broadcast_seen_destroy(eid);
+    }
+    hit
+}
+
+fn sweep_remaining_non_mob_entities() -> i32 {
+    let gone: Vec<i32> = {
+        let mut fw = fireworks().lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<i32> = fw.iter().map(|x| x.eid).collect();
+        fw.clear();
+        ids
+    };
+    let count = gone.len() as i32;
+    for eid in gone {
+        broadcast_seen_destroy(eid);
+    }
+    count
+}
+
+fn parse_clear_predicate_tests(predicate: Option<&str>) -> Result<Vec<ClearCompTest>, String> {
+    let mut tests = Vec::new();
+    let Some(body) = predicate else {
+        return Ok(tests);
+    };
+    for part in body.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(key) = part.strip_prefix('!') {
+            tests.push(ClearCompTest::Lacks(clear_component_key(key)?));
+        } else if let Some((key, value)) = part.split_once('=') {
+            tests.push(ClearCompTest::Equals(
+                clear_component_key(key)?,
+                value.trim().trim_matches(['\'', '"']).to_owned(),
+            ));
+        } else {
+            tests.push(ClearCompTest::Has(clear_component_key(part)?));
+        }
+    }
+    Ok(tests)
+}
+
+/// `/clear` wrapper adding 1.21.1 `#item_tag` (+ optional `[component=...]`)
+/// predicate matching and `max_count = 0` dry-run counting without touching
+/// `run_clear_command_parity`.
+fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
+    let has_tag = args.iter().any(|a| a.starts_with('#'));
+    if !has_tag {
+        return run_clear_command_parity(args, me);
+    }
+    if args.len() > 3 {
+        return "usage: /clear [target] [item|#tag] [maxCount]".into();
+    }
+    let (targets, item_arg, count_arg): (Vec<String>, &str, Option<&str>) = match args {
+        [first, rest @ ..] if first.starts_with('#') => (
+            me.map(|c| vec![c.eid.to_string()]).unwrap_or_default(),
+            *first,
+            rest.first().copied(),
+        ),
+        [first, second, rest @ ..] if first.starts_with('@') => (
+            resolve_selector_in(ctx, first),
+            *second,
+            rest.first().copied(),
+        ),
+        [first, second, rest @ ..] => {
+            let found = clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|c| c.name == *first)
+                .map(|c| vec![c.eid.to_string()])
+                .unwrap_or_default();
+            (found, *second, rest.first().copied())
+        }
+        _ => return "usage: /clear [target] [item|#tag] [maxCount]".into(),
+    };
+    let (tag_token, predicate) = match item_arg.split_once('[') {
+        Some((tag, rest)) => match rest.strip_suffix(']') {
+            Some(body) => (tag, Some(body)),
+            None => return format!("Invalid item predicate '{item_arg}'"),
+        },
+        None => (item_arg, None),
+    };
+    let tests = match parse_clear_predicate_tests(predicate) {
+        Ok(t) => t,
+        Err(err) => return err,
+    };
+    let members = datapack_item_tag_members(tag_token.trim_start_matches('#'));
+    let matching_items: HashSet<i64> = members
+        .iter()
+        .filter_map(|m| name_to_item(m))
+        .collect();
+    let max = match count_arg {
+        Some(count) => match count.parse::<u32>() {
+            Ok(value) => Some(value),
+            Err(_) => return "Invalid maximum count".into(),
+        },
+        None => None,
+    };
+    let mut removed = 0i64;
+    let cls = client_snapshot();
+    for t in &targets {
+        let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else {
+            continue;
+        };
+        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<i16> = inv
+            .iter()
+            .filter(|(_, stack)| {
+                matching_items.contains(&stack.0) && clear_stack_matches(stack, &tests)
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        let mut player_removed = 0u32;
+        for k in keys {
+            let Some((it, cnt, comps)) = inv.get(&k).cloned() else {
+                continue;
+            };
+            let take = if max == Some(0) {
+                u32::from(cnt)
+            } else {
+                max.map(|m| u32::from(cnt).min(m.saturating_sub(player_removed)))
+                    .unwrap_or(u32::from(cnt))
+            };
+            if take == 0 {
+                break;
+            }
+            player_removed += take;
+            removed += i64::from(take);
+            if max != Some(0) {
+                if take == u32::from(cnt) {
+                    inv.remove(&k);
+                } else {
+                    inv.insert(k, (it, cnt - take as u8, comps));
+                }
+            }
+        }
+        if max != Some(0) && player_removed > 0 {
+            let mut q = vec![0u8];
+            write_varint(&mut q, i64::from(inv_state_next(c)));
+            write_varint(&mut q, 46);
+            for i in 0..46i16 {
+                let (it2, c2, cc2) = inv.get(&i).cloned().unwrap_or((0, 0, Vec::new()));
+                q.extend_from_slice(&slot_wire(&(it2, c2, cc2)));
+            }
+            q.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
+            if let Ok(mut w) = c.sock.lock() {
+                let _ = send_packet(&mut w, 0x13, q);
+            }
+        }
+    }
+    record_command_result(removed.min(i64::from(i32::MAX)) as i32);
+    format!("Cleared {} item(s)", removed)
+}
+
+/// `/xp` / `/experience` wrapper ensuring multi-selector `add`/`set` populates
+/// `record_command_result` alongside `run_experience_command`.
+fn run_experience_command_v26(args: &[&str], source: Option<&Arc<Client>>) -> String {
+    let reply = run_experience_command(args, source);
+    if matches!(args.first().copied(), Some("add" | "set")) {
+        if let Some(target) = args.get(1) {
+            let count = player_command_targets(target, source).len() as i32;
+            if !command_reply_is_error(&reply) && count > 0 {
+                record_command_result(count);
+            }
+        }
+    }
+    reply
+}
+
+/// `/damage` wrapper applying position-derived horizontal knockback away from
+/// `at <x> <y> <z>` on successful hits.
+fn run_damage_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
+    let reply = run_damage_command_parity(ctx, args, me);
+    if command_reply_is_error(&reply) {
+        return reply;
+    }
+    if let (Some(&target_tok), Some(["at", sx, sy, sz])) =
+        (args.first(), args.get(3..))
+    {
+        let origin_x = coord(sx, ctx.x);
+        let _origin_y = coord(sy, ctx.y);
+        let origin_z = coord(sz, ctx.z);
+        let targets = if target_tok.starts_with('@') {
+            resolve_selector_in(ctx, target_tok)
+        } else {
+            clients()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|c| c.name == target_tok)
+                .map(|c| vec![c.eid.to_string()])
+                .unwrap_or_default()
+        };
+        let cls = client_snapshot();
+        for t in &targets {
+            if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
+                let (px, _, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dx = px - origin_x;
+                let dz = pz - origin_z;
+                let dist = (dx * dx + dz * dz).sqrt().max(1e-4);
+                let vx = ((dx / dist) * 0.4 * 8000.0).clamp(-32000.0, 32000.0) as i16;
+                let vy = (0.36 * 8000.0) as i16;
+                let vz = ((dz / dist) * 0.4 * 8000.0).clamp(-32000.0, 32000.0) as i16;
+                let mut pkt = Vec::with_capacity(11);
+                write_varint(&mut pkt, i64::from(c.eid));
+                pkt.extend_from_slice(&vx.to_be_bytes());
+                pkt.extend_from_slice(&vy.to_be_bytes());
+                pkt.extend_from_slice(&vz.to_be_bytes());
+                if let Ok(mut w) = c.sock.lock() {
+                    let _ = send_packet(&mut w, 0x5a, pkt);
+                }
+            }
+        }
+    }
+    reply
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_exec_tag_plain(tag: &ExecTag) -> String {
+    match tag {
+        ExecTag::Byte(v) => v.to_string(),
+        ExecTag::Short(v) => v.to_string(),
+        ExecTag::Int(v) => v.to_string(),
+        ExecTag::Long(v) => v.to_string(),
+        ExecTag::Float(v) => v.to_string(),
+        ExecTag::Double(v) => v.to_string(),
+        ExecTag::String(s) => s.to_utf8().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn resolve_nbt_node_value(ctx: &CmdCtx, obj: &J, path: &str) -> String {
+    let read_path = |root: &ExecTag| -> String {
+        let mut cur = root;
+        for seg in path.split('.') {
+            if seg.is_empty() {
+                continue;
+            }
+            let Some(next) = cur.get(seg) else {
+                return String::new();
+            };
+            cur = next;
+        }
+        format_exec_tag_plain(cur)
+    };
+    if let Some(J::Str(storage_id)) = obj.get("storage") {
+        let key = dp_norm_id(storage_id);
+        let guard = execute_storage().lock().unwrap_or_else(|e| e.into_inner());
+        return guard.get(&key).map(read_path).unwrap_or_default();
+    }
+    if let Some(J::Str(block_pos)) = obj.get("block") {
+        let parts: Vec<&str> = block_pos.split_whitespace().collect();
+        if parts.len() == 3 {
+            let pos = (
+                coord(parts[0], ctx.x) as i32,
+                coord(parts[1], ctx.y) as i32,
+                coord(parts[2], ctx.z) as i32,
+            );
+            let guard = data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return guard
+                .get(&(cmd_dim(ctx), pos.0, pos.1, pos.2))
+                .map(read_path)
+                .unwrap_or_default();
+        }
+    }
+    if let Some(J::Str(entity_sel)) = obj.get("entity") {
+        let ids = resolve_selector_in(ctx, entity_sel);
+        if let Some(first) = ids.first() {
+            let key = if let Some(eid) = first.strip_prefix("m:") {
+                format!("e:{eid}")
+            } else {
+                format!("e:{first}")
+            };
+            let guard = data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return guard.get(&key).map(read_path).unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+fn render_resolved_json_node(ctx: &CmdCtx, node: &J, me: Option<&Arc<Client>>) -> String {
+    match node {
+        J::Null => "null".to_owned(),
+        J::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < (i64::MAX as f64) {
+                (*n as i64).to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        J::Str(s) => json_escape_str(s),
+        J::Arr(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|it| render_resolved_json_node(ctx, it, me))
+                .collect();
+            format!("[{}]", parts.join(","))
+        }
+        J::Obj(entries) => {
+            let mut out_fields: Vec<String> = Vec::with_capacity(entries.len());
+            let mut dynamic_text: Option<String> = None;
+            if let Some(J::Str(sel)) = node.get("selector") {
+                let ids = resolve_selector_in(ctx, sel);
+                let cls = client_snapshot();
+                let sep = match node.get("separator") {
+                    Some(J::Str(s)) => s.as_str(),
+                    _ => ", ",
+                };
+                let names: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        cls.iter()
+                            .find(|c| c.eid.to_string() == *id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .collect();
+                dynamic_text = Some(names.join(sep));
+            } else if let Some(score_obj @ J::Obj(_)) = node.get("score") {
+                let raw_name = match score_obj.get("name") {
+                    Some(J::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let objective = match score_obj.get("objective") {
+                    Some(J::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let holder = if raw_name == "*" {
+                    me.map(|c| c.name.as_str()).unwrap_or("")
+                } else {
+                    raw_name
+                };
+                let val = scoreboard()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(holder, objective)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                dynamic_text = Some(val);
+            } else if let Some(J::Str(nbt_path)) = node.get("nbt") {
+                dynamic_text = Some(resolve_nbt_node_value(ctx, node, nbt_path));
+            }
+
+            if let Some(text) = dynamic_text {
+                out_fields.push(format!("\"text\":{}", json_escape_str(&text)));
+            }
+            for (k, v) in entries {
+                if matches!(
+                    k.as_str(),
+                    "selector" | "separator" | "score" | "nbt" | "storage" | "block" | "entity"
+                ) {
+                    continue;
+                }
+                if k == "text" && node.get("selector").is_some()
+                    || k == "text" && node.get("score").is_some()
+                    || k == "text" && node.get("nbt").is_some()
+                {
+                    continue;
+                }
+                out_fields.push(format!(
+                    "{}:{}",
+                    json_escape_str(k),
+                    render_resolved_json_node(ctx, v, me)
+                ));
+            }
+            format!("{{{}}}", out_fields.join(","))
+        }
+    }
+}
+
+/// Resolve dynamic `selector`, `score`, and `nbt` nodes in `/tellraw` & `/title`
+/// JSON text components. Fast-path returns `raw` verbatim when none are present.
+fn resolve_dynamic_text_component(ctx: &CmdCtx, raw: &str, me: Option<&Arc<Client>>) -> String {
+    if !raw.contains("\"selector\"") && !raw.contains("\"score\"") && !raw.contains("\"nbt\"") {
+        return raw.to_owned();
+    }
+    let Some(parsed) = jparse(raw.as_bytes()) else {
+        return raw.to_owned();
+    };
+    render_resolved_json_node(ctx, &parsed, me)
 }
 
 /// `run_command_ctx` with the source pinned instead of derived from `ctx.me`.
@@ -17242,5 +18110,94 @@ mod w22_place_command_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w26_player_commands_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_text_component_resolves_score_and_nbt_storage() {
+        let _guard = crate::world_guard();
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+        };
+        {
+            let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = apply_scoreboard_command(&mut board, &["objectives", "add", "w26_pts", "dummy"]);
+            let _ = apply_scoreboard_command(&mut board, &["players", "set", "Alex", "w26_pts", "42"]);
+        }
+        {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(
+                NbtString::text("greeting"),
+                ExecTag::String(NbtString::text("hello_w26")),
+            );
+            execute_storage()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("w26:box".to_owned(), ExecTag::Compound(fields));
+        }
+        let score_json = r#"{"score":{"name":"Alex","objective":"w26_pts"},"color":"gold"}"#;
+        let resolved_score = resolve_dynamic_text_component(&ctx, score_json, None);
+        assert!(resolved_score.contains("\"text\":\"42\""), "{resolved_score}");
+        assert!(resolved_score.contains("\"color\":\"gold\""), "{resolved_score}");
+
+        let nbt_json = r#"{"nbt":"greeting","storage":"w26:box"}"#;
+        let resolved_nbt = resolve_dynamic_text_component(&ctx, nbt_json, None);
+        assert!(
+            resolved_nbt.contains("\"text\":\"hello_w26\""),
+            "{resolved_nbt}"
+        );
+
+        let static_json = r#"{"text":"plain"}"#;
+        assert_eq!(resolve_dynamic_text_component(&ctx, static_json, None), static_json);
+
+        scoreboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_objective("w26_pts");
+        execute_storage()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("w26:box");
+    }
+
+    #[test]
+    fn difficulty_peaceful_stopsound_wildcard_and_damage_strict_pos() {
+        let _guard = crate::world_guard();
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+        };
+        let diff_reply = run_command_ctx(&ctx, "/difficulty peaceful", &mut None);
+        assert_eq!(diff_reply, "Set difficulty to peaceful");
+        assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 0);
+
+        let stop_all = run_command_ctx(&ctx, "/stopsound @a *", &mut None);
+        assert!(stop_all.starts_with("Stopped sound for "), "{stop_all}");
+
+        let stop_omit = run_command_ctx(&ctx, "/stopsound @a", &mut None);
+        assert!(stop_omit.starts_with("Stopped sound for "), "{stop_omit}");
+
+        let bad_dmg = run_command_ctx(&ctx, "/damage @a 2 generic at nope 0 0", &mut None);
+        assert_eq!(bad_dmg, "Invalid damage source position");
+    }
+
+    #[test]
+    fn clear_predicate_parser_supports_equals_has_and_negation() {
+        let tests = match parse_clear_predicate_tests(Some(
+            "custom_name='Blade',!damage,enchantments",
+        )) {
+            Ok(t) => t,
+            Err(err) => panic!("predicate parse failed: {err}"),
+        };
+        assert_eq!(tests.len(), 3);
     }
 }

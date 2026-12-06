@@ -4323,6 +4323,118 @@ fn publish_default_port() -> u16 {
         .unwrap_or(DEFAULT_LISTEN_PORT)
 }
 
+/// Minecraft 1.21.1 LAN multicast announcement endpoint (`LanServerPinger`).
+const PUBLISH_LAN_MULTICAST_ADDR: &str = "224.0.2.60:4445";
+/// Vanilla `LanServerPinger` re-broadcasts every 1.5 seconds.
+const PUBLISH_LAN_INTERVAL: Duration = Duration::from_millis(1500);
+/// Short sleep slice so stopping the announcer exits promptly.
+const PUBLISH_LAN_SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+/// The MOTD `/publish` embeds in its LAN announcement (`MEGU_MOTD`, default `"megu"`).
+fn publish_default_motd() -> String {
+    std::env::var("MEGU_MOTD")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "megu".into())
+}
+
+/// Encode a Vanilla 1.21.1 `LanServerPinger` announcement payload:
+/// `[MOTD]<motd>[/MOTD][AD]<port>[/AD]`.
+/// Control newlines in `motd` are collapsed to spaces so the single-line framing
+/// stays well-formed; an empty MOTD falls back to `"megu"`.
+fn format_lan_publish_packet(motd: &str, port: u16) -> String {
+    let cleaned: String = motd
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    let body = if trimmed.is_empty() { "megu" } else { trimmed };
+    format!("[MOTD]{body}[/MOTD][AD]{port}[/AD]")
+}
+
+/// Lifecycle handle for the `/publish` LAN UDP multicast broadcaster.
+struct PublishLanBroadcaster {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    packet: String,
+}
+
+impl PublishLanBroadcaster {
+    /// Start advertising `[MOTD]<motd>[/MOTD][AD]<port>[/AD]` to
+    /// `224.0.2.60:4445` every 1.5 seconds.
+    fn start(motd: &str, port: u16) -> Self {
+        let packet = format_lan_publish_packet(motd, port);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let stop_flag = std::sync::Arc::clone(&stop);
+            let payload = packet.clone();
+            match thread::Builder::new()
+                .name("megu-publish-lan".into())
+                .spawn(move || {
+                    let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
+                        Ok(sock) => sock,
+                        Err(err) => {
+                            eprintln!("[spine] /publish LAN broadcaster bind failed: {err}");
+                            return;
+                        }
+                    };
+                    let bytes = payload.as_bytes();
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        if let Err(err) = socket.send_to(bytes, PUBLISH_LAN_MULTICAST_ADDR) {
+                            eprintln!(
+                                "[spine] /publish LAN send to {PUBLISH_LAN_MULTICAST_ADDR} failed: {err}"
+                            );
+                        }
+                        let mut slept = Duration::ZERO;
+                        while slept < PUBLISH_LAN_INTERVAL && !stop_flag.load(Ordering::Relaxed) {
+                            let step = PUBLISH_LAN_SLEEP_SLICE
+                                .min(PUBLISH_LAN_INTERVAL.saturating_sub(slept));
+                            thread::sleep(step);
+                            slept = slept.saturating_add(step);
+                        }
+                    }
+                }) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("[spine] /publish LAN broadcaster spawn failed: {err}");
+                    None
+                }
+            }
+        };
+        Self {
+            stop,
+            thread,
+            packet,
+        }
+    }
+
+    fn packet(&self) -> &str {
+        &self.packet
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn publish_lan_broadcaster() -> &'static Mutex<Option<PublishLanBroadcaster>> {
+    static BROADCASTER: OnceLock<Mutex<Option<PublishLanBroadcaster>>> = OnceLock::new();
+    BROADCASTER.get_or_init(|| Mutex::new(None))
+}
+
+fn stop_publish_lan_broadcaster() {
+    let prev = publish_lan_broadcaster()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(broadcaster) = prev {
+        broadcaster.shutdown();
+    }
+}
+
 /// `/debug start|stop|function <name>` — Vanilla `DebugCommand` on the live
 /// hotspot ring. `start` zeroes the window so `stop`'s summary is exactly the
 /// session; `function` replays the function line-walk counting per-line
@@ -4549,8 +4661,8 @@ fn run_perf_command(level: u8, args: &[&str]) -> String {
 }
 
 /// `/publish [<allowCommands>] [<gamemode>] [<port>]` — Vanilla 1.21.1
-/// `PublishCommand` reduced to its metadata half: arguments are validated the
-/// same way and the publish state is recorded, but no socket is bound.
+/// `PublishCommand`: validates arguments, records the live publish state, and
+/// starts the `224.0.2.60:4445` LAN multicast broadcaster (1.5s interval).
 fn run_publish_command(level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
@@ -4589,9 +4701,16 @@ fn run_publish_command(level: u8, args: &[&str]) -> String {
         allow_commands,
         gamemode,
     };
-    // The record is the report: nothing binds a socket yet, so the line below
-    // is where the resolved metadata becomes observable.
-    eprintln!("[spine] published local game: {published:?}");
+    let motd = publish_default_motd();
+    stop_publish_lan_broadcaster();
+    let broadcaster = PublishLanBroadcaster::start(&motd, port);
+    eprintln!(
+        "[spine] published local game: {published:?} target={PUBLISH_LAN_MULTICAST_ADDR} packet={}",
+        broadcaster.packet()
+    );
+    *publish_lan_broadcaster()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(broadcaster);
     *state = Some(published);
     format!("Local game hosted on port {port}")
 }
@@ -10440,6 +10559,83 @@ mod p8c_parity_tests {
             publish_state().lock().unwrap_or_else(|e| e.into_inner()).is_none(),
             "refused publishes must not leave state behind"
         );
+        stop_publish_lan_broadcaster();
+    }
+
+    #[test]
+    fn w26_publish_lan_packet_encoding_and_lifecycle() {
+        let _world = world_guard();
+        let ctx = p8c_ctx(None);
+        publish_state().lock().unwrap_or_else(|e| e.into_inner()).take();
+        stop_publish_lan_broadcaster();
+
+        // Vanilla `[MOTD]...[/MOTD][AD]...[/AD]` framing + newline sanitization + empty fallback.
+        assert_eq!(
+            format_lan_publish_packet("Megu LAN World", 25565),
+            "[MOTD]Megu LAN World[/MOTD][AD]25565[/AD]"
+        );
+        assert_eq!(
+            format_lan_publish_packet("Line1\r\nLine2", 31234),
+            "[MOTD]Line1  Line2[/MOTD][AD]31234[/AD]"
+        );
+        assert_eq!(
+            format_lan_publish_packet("   ", 40000),
+            "[MOTD]megu[/MOTD][AD]40000[/AD]"
+        );
+        assert_eq!(PUBLISH_LAN_MULTICAST_ADDR, "224.0.2.60:4445");
+
+        // Publish starts the broadcaster without touching real sockets in tests.
+        assert_eq!(
+            p8c_run(&ctx, "/publish true creative 31000"),
+            "Local game hosted on port 31000"
+        );
+        let stop_flag = {
+            let guard = publish_lan_broadcaster()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().expect("broadcaster active");
+            assert_eq!(
+                active.packet(),
+                format_lan_publish_packet(&publish_default_motd(), 31000)
+            );
+            assert!(!active.stop.load(Ordering::Relaxed));
+            std::sync::Arc::clone(&active.stop)
+        };
+
+        // Re-publishing while active fails closed and preserves active port/broadcaster.
+        assert_eq!(
+            p8c_run(&ctx, "/publish false survival 32000"),
+            "Local game already hosted on port 31000"
+        );
+        assert!(!stop_flag.load(Ordering::Relaxed));
+        {
+            let state = publish_state().lock().unwrap_or_else(|e| e.into_inner());
+            let active = state.expect("still published");
+            assert_eq!((active.port, active.allow_commands, active.gamemode), (31000, true, 1));
+        }
+
+        // Shutdown sets the stop flag cleanly and allows a fresh publish after reset.
+        stop_publish_lan_broadcaster();
+        assert!(stop_flag.load(Ordering::Relaxed));
+        assert!(
+            publish_lan_broadcaster()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+        publish_state().lock().unwrap_or_else(|e| e.into_inner()).take();
+
+        assert_eq!(
+            p8c_run(&ctx, "/publish false spectator 65535"),
+            "Local game hosted on port 65535"
+        );
+        {
+            let state = publish_state().lock().unwrap_or_else(|e| e.into_inner());
+            let active = state.expect("republished");
+            assert_eq!((active.port, active.allow_commands, active.gamemode), (65535, false, 3));
+        }
+        stop_publish_lan_broadcaster();
+        publish_state().lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     // #225 /effect give — `infinite` duration and `hideParticles`.

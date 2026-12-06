@@ -129,14 +129,32 @@ fn execute_loot_context(
     ctx.entity_scores
         .insert("this".to_string(), execute_scores_of(&entity.score_holder()));
     match entity {
-        // `Player.isBaby()` is always false; the execute source's player
-        // projection carries no `remainingFireTicks`, so that one flag stays
-        // unprovable and a predicate naming it fails closed with a trace.
-        ExecuteEntity::Player(_) => ctx.unproven_entity_flags.push("is_on_fire".to_string()),
+        ExecuteEntity::Player(player) => {
+            ctx.this_on_fire = player_fire_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&player.eid)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            ctx.this_is_baby = false;
+            ctx.luck = attr_of(&format!("p:{}", player.name), "generic.luck") as f32;
+            ctx.entity_names.insert("this".to_string(), player.name.clone());
+        }
         ExecuteEntity::Mob(mob) => {
             ctx.this_on_fire =
                 *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
             ctx.this_is_baby = is_baby(mob.eid);
+            if let Some(ExecTag::String(name)) = execute_entity_extra_nbt()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|m| m.get(&NbtString::text("CustomName")))
+            {
+                if let Ok(text) = name.to_utf8() {
+                    ctx.entity_names.insert("this".to_string(), text);
+                }
+            }
         }
         // Drops, projectiles and the other tracked non-living entities carry
         // neither fact.
@@ -1298,53 +1316,238 @@ fn execute_condition(
     })
 }
 
-/// `if|unless items` — Vanilla's item-predicate scan of one container slot. The
-/// predicate uses `/clear`'s item grammar (an item id plus `[component]` tests),
-/// so both commands accept exactly the same item syntax, and the count held in
-/// the slot is the condition's result.
+enum ExecuteItemPredTarget {
+    Any,
+    Tag(String),
+    Item(i64),
+}
+
+fn parse_execute_item_predicate(
+    arg: &str,
+) -> Result<(ExecuteItemPredTarget, Vec<ClearCompTest>), String> {
+    let (raw_head, body) = match arg.split_once('[') {
+        Some((head, rest)) => match rest.strip_suffix(']') {
+            Some(body) => (head, Some(body)),
+            None => return Err(format!("Invalid item predicate '{arg}'")),
+        },
+        None => (arg, None),
+    };
+    let target = if raw_head == "*" {
+        ExecuteItemPredTarget::Any
+    } else if let Some(tag) = raw_head.strip_prefix('#') {
+        if tag.is_empty() {
+            return Err(format!("Invalid item tag predicate '{arg}'"));
+        }
+        let canonical = if tag.contains(':') {
+            tag.to_owned()
+        } else {
+            format!("minecraft:{tag}")
+        };
+        ExecuteItemPredTarget::Tag(canonical)
+    } else {
+        let (item, tests) = clear_item_filter(arg)?;
+        return Ok((ExecuteItemPredTarget::Item(item), tests));
+    };
+    let mut tests = Vec::new();
+    if let Some(body) = body {
+        for part in body.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(key) = part.strip_prefix('!') {
+                tests.push(ClearCompTest::Lacks(clear_component_key(key)?));
+            } else if let Some((key, value)) = part.split_once('=') {
+                tests.push(ClearCompTest::Equals(
+                    clear_component_key(key)?,
+                    value.trim().trim_matches(['\'', '"']).to_owned(),
+                ));
+            } else {
+                tests.push(ClearCompTest::Has(clear_component_key(part)?));
+            }
+        }
+    }
+    Ok((target, tests))
+}
+
+fn execute_item_in_tag(item_id: i64, tag: &str) -> bool {
+    let Some(name) = item_to_name(item_id) else {
+        return false;
+    };
+    let bare = tag.strip_prefix("minecraft:").unwrap_or(tag);
+    let canon = if tag.contains(':') {
+        tag.to_owned()
+    } else {
+        format!("minecraft:{tag}")
+    };
+    let in_builtin = {
+        let tags = item_tags().lock().unwrap_or_else(|e| e.into_inner());
+        tags.get(&canon)
+            .or_else(|| tags.get(bare))
+            .is_some_and(|members| {
+                members.iter().any(|m| {
+                    m == name
+                        || m.strip_prefix("minecraft:") == name.strip_prefix("minecraft:")
+                })
+            })
+    };
+    if in_builtin {
+        return true;
+    }
+    datapack_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tags
+        .get("item")
+        .and_then(|map| map.get(&canon).or_else(|| map.get(bare)))
+        .is_some_and(|members| {
+            members.iter().any(|m| {
+                m == name
+                    || m.strip_prefix("minecraft:") == name.strip_prefix("minecraft:")
+            })
+        })
+}
+
+fn execute_item_matches_predicate(
+    stack: &Stack,
+    target: &ExecuteItemPredTarget,
+    tests: &[ClearCompTest],
+) -> bool {
+    if stack.0 <= 0 || stack.1 == 0 {
+        return false;
+    }
+    let id_ok = match target {
+        ExecuteItemPredTarget::Any => true,
+        ExecuteItemPredTarget::Item(id) => stack.0 == *id,
+        ExecuteItemPredTarget::Tag(tag) => execute_item_in_tag(stack.0, tag),
+    };
+    id_ok && clear_stack_matches(stack, tests)
+}
+
+fn execute_player_slot_indices(slot: &str, held: i16) -> Vec<i16> {
+    match slot {
+        "container.*" | "contents" => (0..=45).collect(),
+        "hotbar.*" => (36..=44).collect(),
+        "inventory.*" => (9..=35).collect(),
+        "armor.*" => vec![5, 6, 7, 8],
+        "weapon.*" => vec![36 + held.clamp(0, 8), 45],
+        _ => entity_window_slot(slot, held).into_iter().collect(),
+    }
+}
+
+fn execute_mob_equipment_slots(slot: &str) -> Vec<EquipmentSlot> {
+    match slot {
+        "weapon" | "weapon.mainhand" => vec![EquipmentSlot::MainHand],
+        "weapon.offhand" => vec![EquipmentSlot::OffHand],
+        "weapon.*" => vec![EquipmentSlot::MainHand, EquipmentSlot::OffHand],
+        "armor.feet" => vec![EquipmentSlot::Feet],
+        "armor.legs" => vec![EquipmentSlot::Legs],
+        "armor.chest" => vec![EquipmentSlot::Chest],
+        "armor.head" => vec![EquipmentSlot::Head],
+        "armor.body" => vec![EquipmentSlot::Body],
+        "armor.*" => vec![
+            EquipmentSlot::Feet,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Chest,
+            EquipmentSlot::Head,
+        ],
+        "container.*" | "contents" => vec![
+            EquipmentSlot::MainHand,
+            EquipmentSlot::OffHand,
+            EquipmentSlot::Feet,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Chest,
+            EquipmentSlot::Head,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// `if|unless items` — Vanilla 1.21.1 item-predicate scan across single or
+/// wildcard container/entity slots (`*`, `#tag`, item id, `[component=...]`).
+/// Returns the total matching item count across all matched slots/targets.
 fn execute_items_condition(
     source: &ExecuteSource,
     target: &ExecuteItemsTarget,
     slot: &str,
     predicate: &str,
 ) -> Result<Option<i32>, String> {
-    let (item, tests) = clear_item_filter(predicate)?;
-    let stack = match target {
+    let (item_target, tests) = parse_execute_item_predicate(predicate)?;
+    let mut total: i32 = 0;
+    match target {
         ExecuteItemsTarget::Block(pos) => {
             let (x, y, z) = source.block_position(*pos)?;
-            // Only `container.<n>` names address the container store; the
-            // entity-only slot names have no block half.
-            let Some(slot) = slot.strip_prefix("container.").and_then(|n| n.parse::<i16>().ok())
-            else {
+            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slots) = store.get(&ContainerKey::at(source.dimension, (x, y, z))) else {
                 return Ok(None);
             };
-            chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::at(source.dimension, (x, y, z)))
-                .and_then(|slots| slots.get(&slot).cloned())
+            if matches!(slot, "container.*" | "contents") {
+                for stack in slots.values() {
+                    if execute_item_matches_predicate(stack, &item_target, &tests) {
+                        total = total.saturating_add(i32::from(stack.1));
+                    }
+                }
+            } else if let Some(idx) =
+                slot.strip_prefix("container.").and_then(|n| n.parse::<i16>().ok())
+            {
+                if let Some(stack) = slots.get(&idx) {
+                    if execute_item_matches_predicate(stack, &item_target, &tests) {
+                        total = total.saturating_add(i32::from(stack.1));
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
         }
         ExecuteItemsTarget::Entity(selector) => {
             let entities = source.select(selector)?;
-            let [ExecuteEntity::Player(player)] = entities.as_slice() else {
-                return Ok(None);
-            };
-            let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(slot) = entity_window_slot(slot, held) else {
-                return Ok(None);
-            };
-            let item = player
-                .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&slot)
-                .cloned();
-            item
+            for entity in &entities {
+                match entity {
+                    ExecuteEntity::Player(player) => {
+                        let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+                        let indices = execute_player_slot_indices(slot, held);
+                        let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        for idx in indices {
+                            if let Some(stack) = inv.get(&idx) {
+                                if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                    total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                        }
+                    }
+                    ExecuteEntity::Mob(mob) => {
+                        let eq_slots = execute_mob_equipment_slots(slot);
+                        if !eq_slots.is_empty() {
+                            let eq = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(loadout) = eq.get(&mob.eid) {
+                                for eq_slot in eq_slots {
+                                    let stack = loadout.get(eq_slot);
+                                    if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                        total = total.saturating_add(i32::from(stack.1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExecuteEntity::Other {
+                        id,
+                        kind: "minecraft:item",
+                        ..
+                    } if matches!(slot, "contents" | "container.0" | "container.*") => {
+                        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(item) = ds.iter().find(|d| d.eid == *id) {
+                            let stack: Stack = (item.item, item.cnt, item.comps.clone());
+                            if execute_item_matches_predicate(&stack, &item_target, &tests) {
+                                total = total.saturating_add(i32::from(stack.1));
+                            }
+                        }
+                    }
+                    ExecuteEntity::Other { .. } => {}
+                }
+            }
         }
-    };
-    Ok(stack
-        .filter(|stack| stack.0 == item && clear_stack_matches(stack, &tests))
-        .map(|stack| i32::from(stack.1)))
+    }
+    Ok((total > 0).then_some(total))
 }
 
 fn execute_single_score_holder(
@@ -1986,51 +2189,184 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
     ])
 }
 
+/// Extra writable entity NBT fields stored by `/execute store entity` (e.g.
+/// `NoAI`, `Silent`, `CustomName`, `CustomNameVisible`, `Invulnerable`,
+/// `Glowing`, `Age`, `ExplosionRadius`, `AbsorptionAmount`) and merged into
+/// `execute_entity_data` so selector `nbt={...}` and `/data get` observe them.
+static EXECUTE_ENTITY_EXTRA_NBT: OnceLock<Mutex<HashMap<i32, BTreeMap<NbtString, ExecTag>>>> =
+    OnceLock::new();
+
+fn execute_entity_extra_nbt() -> &'static Mutex<HashMap<i32, BTreeMap<NbtString, ExecTag>>> {
+    EXECUTE_ENTITY_EXTRA_NBT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn execute_slot_item_nbt(stack: Option<&Stack>) -> ExecTag {
+    stack
+        .filter(|s| s.0 > 0 && s.1 > 0)
+        .and_then(|s| stack_to_nbt(0, s))
+        .unwrap_or_else(|| ExecTag::Compound(BTreeMap::new()))
+}
+
 fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
     let (pos, rotation) = entity.location();
-    let mut values = vec![
-        ("id", ExecTag::String(NbtString::text(entity.kind()))),
-        (
-            "Pos",
-            ExecTag::List(6, pos.map(|n| ExecTag::Double(n.to_bits())).into()),
+    let mut fields: BTreeMap<NbtString, ExecTag> = BTreeMap::new();
+    fields.insert(
+        NbtString::text("id"),
+        ExecTag::String(NbtString::text(entity.kind())),
+    );
+    fields.insert(
+        NbtString::text("Pos"),
+        ExecTag::List(6, pos.map(|n| ExecTag::Double(n.to_bits())).into()),
+    );
+    fields.insert(
+        NbtString::text("Rotation"),
+        ExecTag::List(
+            5,
+            rotation
+                .map(|n| ExecTag::Float((n as f32).to_bits()))
+                .into(),
         ),
-        (
-            "Rotation",
-            ExecTag::List(
-                5,
-                rotation
-                    .map(|n| ExecTag::Float((n as f32).to_bits()))
-                    .into(),
-            ),
-        ),
-    ];
+    );
+    let entity_tags_list: Vec<ExecTag> = tags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&entity.tag_key())
+        .into_iter()
+        .flatten()
+        .map(|t| ExecTag::String(NbtString::text(t)))
+        .collect();
+    if !entity_tags_list.is_empty() {
+        fields.insert(NbtString::text("Tags"), ExecTag::List(8, entity_tags_list));
+    }
     if let Some(hp) = entity.health() {
-        values.push(("Health", ExecTag::Float(hp.to_bits())));
+        fields.insert(NbtString::text("Health"), ExecTag::Float(hp.to_bits()));
     }
     match entity {
         ExecuteEntity::Player(player) => {
-            values.push((
-                "Inventory",
-                stacks_to_items_nbt(&player.inv.lock().unwrap_or_else(|e| e.into_inner())),
-            ));
+            let on_ground = player.pos.lock().unwrap_or_else(|e| e.into_inner()).5;
+            fields.insert(
+                NbtString::text("OnGround"),
+                ExecTag::Byte(i8::from(on_ground)),
+            );
+            fields.insert(
+                NbtString::text("Air"),
+                ExecTag::Short(
+                    (*player.air.lock().unwrap_or_else(|e| e.into_inner())
+                        * GAME_TICKS_PER_TICK as i32) as i16,
+                ),
+            );
+            let fire_gt = player_fire_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&player.eid)
+                .copied()
+                .unwrap_or(0)
+                * GAME_TICKS_PER_TICK as i32;
+            fields.insert(NbtString::text("Fire"), ExecTag::Short(fire_gt as i16));
+            fields.insert(
+                NbtString::text("playerGameType"),
+                ExecTag::Int(i32::from(*player.gm.lock().unwrap_or_else(|e| e.into_inner()))),
+            );
+            let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+            fields.insert(
+                NbtString::text("SelectedItemSlot"),
+                ExecTag::Int(i32::from(held)),
+            );
+            let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+            fields.insert(NbtString::text("Inventory"), stacks_to_items_nbt(&inv));
+            let held_slot = 36 + held.clamp(0, 8);
+            if let Some(sel_tag) = inv
+                .get(&held_slot)
+                .filter(|s| s.0 > 0 && s.1 > 0)
+                .and_then(|s| stack_to_nbt(held_slot, s))
+            {
+                fields.insert(NbtString::text("SelectedItem"), sel_tag);
+            }
+            let armor_list = vec![
+                execute_slot_item_nbt(inv.get(&8)),
+                execute_slot_item_nbt(inv.get(&7)),
+                execute_slot_item_nbt(inv.get(&6)),
+                execute_slot_item_nbt(inv.get(&5)),
+            ];
+            fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
+            drop(inv);
+            let eff_list: Vec<ExecTag> = player
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|eff| {
+                    let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
+                    let full_id = format!("minecraft:{eff_name}");
+                    Some(execute_nbt_compound([
+                        ("id", ExecTag::String(NbtString::text(&full_id))),
+                        ("amplifier", ExecTag::Byte(eff.amp as i8)),
+                        (
+                            "duration",
+                            ExecTag::Int(eff.left * GAME_TICKS_PER_TICK as i32),
+                        ),
+                    ]))
+                })
+                .collect();
+            if !eff_list.is_empty() {
+                fields.insert(
+                    NbtString::text("active_effects"),
+                    ExecTag::List(10, eff_list.clone()),
+                );
+                fields.insert(NbtString::text("ActiveEffects"), ExecTag::List(10, eff_list));
+            }
         }
         ExecuteEntity::Mob(mob) => {
-            values.push((
-                "Air",
-                ExecTag::Short((*mob.air.lock().unwrap_or_else(|e| e.into_inner()) * GAME_TICKS_PER_TICK as i32) as i16),
-            ));
-            values.push((
-                "Fire",
+            fields.insert(NbtString::text("OnGround"), ExecTag::Byte(1));
+            fields.insert(
+                NbtString::text("Air"),
                 ExecTag::Short(
-                    (*mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) * GAME_TICKS_PER_TICK as i32) as i16,
+                    (*mob.air.lock().unwrap_or_else(|e| e.into_inner())
+                        * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
-            ));
+            );
+            fields.insert(
+                NbtString::text("Fire"),
+                ExecTag::Short(
+                    (*mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())
+                        * GAME_TICKS_PER_TICK as i32) as i16,
+                ),
+            );
+            fields.insert(
+                NbtString::text("Fuse"),
+                ExecTag::Short(*mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) as i16),
+            );
+            let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+            fields.insert(
+                NbtString::text("Motion"),
+                ExecTag::List(6, vel.map(|n| ExecTag::Double(n.to_bits())).into()),
+            );
+            if let Some(loadout) = mob_equipment()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .cloned()
+            {
+                let armor_list = vec![
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Feet))),
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Legs))),
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Chest))),
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Head))),
+                ];
+                let hand_list = vec![
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::MainHand))),
+                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::OffHand))),
+                ];
+                fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
+                fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
+            }
         }
         ExecuteEntity::Other {
             id,
             kind: "minecraft:item",
             ..
         } => {
+            fields.insert(NbtString::text("OnGround"), ExecTag::Byte(1));
             if let Some(item) = drops()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2038,12 +2374,24 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 .find(|item| item.eid == *id)
                 .and_then(|item| stack_to_nbt(0, &(item.item, item.cnt, item.comps.clone())))
             {
-                values.push(("Item", item));
+                fields.insert(NbtString::text("Item"), item);
             }
         }
-        ExecuteEntity::Other { .. } => {}
+        ExecuteEntity::Other { .. } => {
+            fields.insert(NbtString::text("OnGround"), ExecTag::Byte(1));
+        }
     }
-    execute_nbt_compound(values)
+    if let Some(extra) = execute_entity_extra_nbt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&entity.id())
+        .cloned()
+    {
+        for (k, v) in extra {
+            fields.insert(k, v);
+        }
+    }
+    ExecTag::Compound(fields)
 }
 
 fn execute_read_data(
@@ -2083,7 +2431,7 @@ enum BoundExecuteTarget {
     Score(Vec<String>, String),
     Bossbar(String, ExecuteBossbarField),
     Block(DimId, BlockPos, ExecuteNbtPath, ExecuteNbtType, f64),
-    Entity(Arc<Mob>, ExecuteNbtPath, ExecuteNbtType, f64),
+    Entity(ExecuteEntity, ExecuteNbtPath, ExecuteNbtType, f64),
     Storage(String, ExecuteNbtPath, ExecuteNbtType, f64),
 }
 
@@ -2140,13 +2488,15 @@ impl BoundExecuteStore {
             } => {
                 let selected = source.select(target)?;
                 match selected.as_slice() {
-                    [ExecuteEntity::Mob(mob)] => BoundExecuteTarget::Entity(
-                        mob.clone(),
-                        ExecuteNbtPath::parse(path)?,
-                        *nbt_type,
-                        *scale,
-                    ),
                     [ExecuteEntity::Player(_)] => return Err("Cannot modify player data".into()),
+                    [entity @ (ExecuteEntity::Mob(_) | ExecuteEntity::Other { .. })] => {
+                        BoundExecuteTarget::Entity(
+                            entity.clone(),
+                            ExecuteNbtPath::parse(path)?,
+                            *nbt_type,
+                            *scale,
+                        )
+                    }
                     _ => return Err("Expected a single writable data entity".into()),
                 }
             }
@@ -2232,8 +2582,15 @@ impl BoundExecuteStore {
                     &execute_scaled_tag(value, *ty, *scale),
                 )?;
             }
-            BoundExecuteTarget::Entity(mob, path, ty, scale) => {
-                execute_write_mob_data(mob, path, &execute_scaled_tag(value, *ty, *scale))?;
+            BoundExecuteTarget::Entity(entity, path, ty, scale) => {
+                let tag = execute_scaled_tag(value, *ty, *scale);
+                match entity {
+                    ExecuteEntity::Mob(mob) => execute_write_mob_data(mob, path, &tag)?,
+                    ExecuteEntity::Other { id, kind, .. } => {
+                        execute_write_other_entity_data(*id, kind, path, &tag)?
+                    }
+                    ExecuteEntity::Player(_) => return Err("Cannot modify player data".into()),
+                }
             }
         }
         Ok(())
@@ -2260,52 +2617,183 @@ fn execute_nbt_number(value: &ExecTag) -> Option<f64> {
     }
 }
 
+fn execute_write_extra_entity_path(
+    eid: i32,
+    path: &ExecuteNbtPath,
+    value: &ExecTag,
+) -> Result<(), String> {
+    let unsupported = || "Unsupported writable entity NBT path".to_owned();
+    let Some(ExecuteNbtNode::Key(root_key)) = path.0.first() else {
+        return Err(unsupported());
+    };
+    let root_name = root_key.to_utf8().map_err(|_| unsupported())?;
+    if matches!(root_name.as_str(), "id" | "UUID") {
+        return Err(unsupported());
+    }
+    let mut store = execute_entity_extra_nbt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut compound = ExecTag::Compound(store.get(&eid).cloned().unwrap_or_default());
+    if !path.set(&mut compound, value) {
+        return Err(unsupported());
+    }
+    if let ExecTag::Compound(fields) = compound {
+        store.insert(eid, fields);
+    }
+    Ok(())
+}
+
 fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> Result<(), String> {
     use ExecuteNbtNode::*;
-    let number = execute_nbt_number(value)
-        .filter(|number| number.is_finite())
-        .ok_or("Invalid entity data value")?;
     let unsupported = || "Unsupported writable entity NBT path".to_owned();
     with_save_guard(|| match path.0.as_slice() {
-        [Key(key)] => match key.to_utf8().map_err(|_| unsupported())?.as_str() {
-            "Health" => {
-                let max = entity_spec_by_id(mob.etype).map_or(f32::MAX, |spec| spec.max_health);
-                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = (number as f32).clamp(0.0, max);
-                Ok(())
-            }
-            "Air" => {
-                *mob.air.lock().unwrap_or_else(|e| e.into_inner()) = number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
-                Ok(())
-            }
-            "Fire" => {
-                *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
-                Ok(())
-            }
-            _ => Err(unsupported()),
-        },
-        [Key(key), Index(index)] => {
-            let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-            match (
-                key.to_utf8().map_err(|_| unsupported())?.as_str(),
-                *index,
-                value,
-            ) {
-                ("Pos", 0 | -3, ExecTag::Double(_)) => {
-                    pos.0 = number.clamp(-30_000_000.0, 30_000_000.0)
+        [Key(key)] => {
+            let k = key.to_utf8().map_err(|_| unsupported())?;
+            match k.as_str() {
+                "Health" => {
+                    let number = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?;
+                    let max =
+                        entity_spec_by_id(mob.etype).map_or(f32::MAX, |spec| spec.max_health);
+                    *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (number as f32).clamp(0.0, max);
+                    Ok(())
                 }
-                ("Pos", 1 | -2, ExecTag::Double(_)) => {
-                    pos.1 = number.clamp(-20_000_000.0, 20_000_000.0)
+                "Air" => {
+                    let number = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?;
+                    *mob.air.lock().unwrap_or_else(|e| e.into_inner()) =
+                        number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
+                    Ok(())
                 }
-                ("Pos", 2 | -1, ExecTag::Double(_)) => {
-                    pos.2 = number.clamp(-30_000_000.0, 30_000_000.0)
+                "Fire" => {
+                    let number = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?;
+                    *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) =
+                        number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
+                    Ok(())
                 }
-                ("Rotation", 0 | -2, ExecTag::Float(_)) => pos.3 = number as f32,
-                ("Rotation", 1 | -1, ExecTag::Float(_)) => pos.4 = number as f32,
-                _ => return Err(unsupported()),
+                "Fuse" => {
+                    let number = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?;
+                    *mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (number as i32).clamp(0, i16::MAX as i32);
+                    Ok(())
+                }
+                "id" | "UUID" => Err(unsupported()),
+                _ => execute_write_extra_entity_path(mob.eid, path, value),
             }
-            Ok(())
         }
-        _ => Err(unsupported()),
+        [Key(key), Index(index)] => {
+            let k = key.to_utf8().map_err(|_| unsupported())?;
+            if matches!(k.as_str(), "Pos" | "Rotation" | "Motion") {
+                let number = execute_nbt_number(value)
+                    .filter(|n| n.is_finite())
+                    .ok_or("Invalid entity data value")?;
+                match (k.as_str(), *index, value) {
+                    ("Pos", 0 | -3, ExecTag::Double(_)) => {
+                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).0 =
+                            number.clamp(-30_000_000.0, 30_000_000.0);
+                        return Ok(());
+                    }
+                    ("Pos", 1 | -2, ExecTag::Double(_)) => {
+                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).1 =
+                            number.clamp(-20_000_000.0, 20_000_000.0);
+                        return Ok(());
+                    }
+                    ("Pos", 2 | -1, ExecTag::Double(_)) => {
+                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).2 =
+                            number.clamp(-30_000_000.0, 30_000_000.0);
+                        return Ok(());
+                    }
+                    ("Rotation", 0 | -2, ExecTag::Float(_)) => {
+                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).3 = number as f32;
+                        return Ok(());
+                    }
+                    ("Rotation", 1 | -1, ExecTag::Float(_)) => {
+                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = number as f32;
+                        return Ok(());
+                    }
+                    ("Motion", 0 | -3, ExecTag::Double(_)) => {
+                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[0] =
+                            number.clamp(-10.0, 10.0);
+                        return Ok(());
+                    }
+                    ("Motion", 1 | -2, ExecTag::Double(_)) => {
+                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1] =
+                            number.clamp(-10.0, 10.0);
+                        return Ok(());
+                    }
+                    ("Motion", 2 | -1, ExecTag::Double(_)) => {
+                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[2] =
+                            number.clamp(-10.0, 10.0);
+                        return Ok(());
+                    }
+                    _ => return Err(unsupported()),
+                }
+            }
+            execute_write_extra_entity_path(mob.eid, path, value)
+        }
+        _ => execute_write_extra_entity_path(mob.eid, path, value),
+    })
+}
+
+fn execute_write_other_entity_data(
+    eid: i32,
+    kind: &str,
+    path: &ExecuteNbtPath,
+    value: &ExecTag,
+) -> Result<(), String> {
+    use ExecuteNbtNode::*;
+    let unsupported = || "Unsupported writable entity NBT path".to_owned();
+    with_save_guard(|| {
+        if kind == "minecraft:item" {
+            if let [Key(k1), Key(k2)] = path.0.as_slice() {
+                if k1.to_utf8().ok().as_deref() == Some("Item")
+                    && matches!(k2.to_utf8().ok().as_deref(), Some("count" | "Count"))
+                {
+                    let count = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?
+                        .clamp(1.0, 99.0) as u8;
+                    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(drop_item) = ds.iter_mut().find(|d| d.eid == eid) {
+                        drop_item.cnt = count;
+                        return Ok(());
+                    }
+                }
+            }
+            if let [Key(k), Index(index)] = path.0.as_slice() {
+                if k.to_utf8().ok().as_deref() == Some("Pos") {
+                    let number = execute_nbt_number(value)
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid entity data value")?;
+                    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(drop_item) = ds.iter_mut().find(|d| d.eid == eid) {
+                        match (*index, value) {
+                            (0 | -3, ExecTag::Double(_)) => {
+                                drop_item.x = number.clamp(-30_000_000.0, 30_000_000.0);
+                                return Ok(());
+                            }
+                            (1 | -2, ExecTag::Double(_)) => {
+                                drop_item.y = number.clamp(-20_000_000.0, 20_000_000.0);
+                                return Ok(());
+                            }
+                            (2 | -1, ExecTag::Double(_)) => {
+                                drop_item.z = number.clamp(-30_000_000.0, 30_000_000.0);
+                                return Ok(());
+                            }
+                            _ => return Err(unsupported()),
+                        }
+                    }
+                }
+            }
+        }
+        execute_write_extra_entity_path(eid, path, value)
     })
 }
 
@@ -3883,5 +4371,140 @@ mod execute_predicate_owner_tests {
         assert_eq!(cmd_anchor(), TP_ANCHOR_EYES);
         EXEC_ANCHOR.set(prev);
         assert_eq!(cmd_anchor(), TP_ANCHOR_FEET);
+    }
+
+    #[test]
+    fn execute_items_supports_wildcard_tag_and_container_ranges() {
+        let parsed_block = ExecuteCommand::parse(
+            "if items block 0 64 0 container.* * run say hi",
+        )
+        .expect("wildcard block items parses");
+        assert!(matches!(
+            parsed_block.clauses.first(),
+            Some(ExecuteClause::Condition(ExecuteConditional {
+                kind: ExecuteConditionKind::Items { slot, predicate, .. },
+                ..
+            })) if slot == "container.*" && predicate == "*"
+        ));
+        assert!(ExecuteCommand::parse(
+            "if items entity @a weapon.* #minecraft:swords run say hi"
+        )
+        .is_ok());
+        assert!(ExecuteCommand::parse(
+            "if items block 0 64 0 invalid.slot * run say hi"
+        )
+        .is_err());
+
+        let (any_target, any_tests) = parse_execute_item_predicate("*").expect("any pred");
+        let diamond = name_to_item("minecraft:diamond").unwrap_or(1);
+        let stack: Stack = (diamond, 5, Vec::new());
+        assert!(execute_item_matches_predicate(&stack, &any_target, &any_tests));
+
+        // Block container wildcard match.
+        let key = ContainerKey::at(DimId::Overworld, (710, 64, 710));
+        {
+            let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = HashMap::new();
+            map.insert(0i16, (diamond, 3, Vec::new()));
+            map.insert(4i16, (diamond, 4, Vec::new()));
+            store.insert(key, map);
+        }
+        let ctx = CmdCtx {
+            me: None,
+            x: 710.0,
+            y: 64.0,
+            z: 710.0,
+        };
+        let source = ExecuteSource::new(&ctx);
+        let pos = ExecutePosition {
+            x: ExecuteCoordinate::Absolute(710.0),
+            y: ExecuteCoordinate::Absolute(64.0),
+            z: ExecuteCoordinate::Absolute(710.0),
+        };
+        let count = execute_items_condition(&source, &ExecuteItemsTarget::Block(pos), "container.*", "*")
+            .expect("container.* succeeds");
+        assert_eq!(count, Some(7));
+        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    #[test]
+    fn execute_store_entity_writes_extended_mob_and_other_nbt_and_snapshot_exposes_it() {
+        let eid = 98_765;
+        let path_noai = ExecuteNbtPath::parse("NoAI").expect("NoAI path");
+        let path_silent = ExecuteNbtPath::parse("Silent").expect("Silent path");
+        let path_age = ExecuteNbtPath::parse("Age").expect("Age path");
+        execute_write_other_entity_data(eid, "minecraft:armor_stand", &path_noai, &ExecTag::Byte(1))
+            .expect("write NoAI");
+        execute_write_other_entity_data(eid, "minecraft:armor_stand", &path_silent, &ExecTag::Byte(1))
+            .expect("write Silent");
+        execute_write_other_entity_data(eid, "minecraft:armor_stand", &path_age, &ExecTag::Int(120))
+            .expect("write Age");
+        // Protected keys still fail closed.
+        let path_id = ExecuteNbtPath::parse("id").expect("id path");
+        assert!(execute_write_other_entity_data(
+            eid,
+            "minecraft:armor_stand",
+            &path_id,
+            &ExecTag::Byte(1),
+        )
+        .is_err());
+
+        let entity = ExecuteEntity::Other {
+            id: eid,
+            kind: "minecraft:armor_stand",
+            pos: [1.0, 64.0, 2.0],
+            owner: None,
+            dimension: DimId::Overworld,
+        };
+        tags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(entity.tag_key())
+            .or_default()
+            .insert("w26_tag".to_owned());
+
+        let snap = execute_entity_data(&entity);
+        let (_, pat_noai) = execute_nbt_matcher(r#"{NoAI:1b,Silent:1b,Age:120,OnGround:1b,Tags:["w26_tag"]}"#)
+            .expect("snbt parses");
+        assert!(
+            execute_nbt_matches(&pat_noai, &snap),
+            "entity snapshot must expose stored NoAI/Silent/Age, OnGround, and Tags"
+        );
+
+        // Cleanup test state.
+        execute_entity_extra_nbt()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        tags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity.tag_key());
+    }
+
+    #[test]
+    fn execute_predicate_integrates_chest_loot_conditions_with_weather_and_time() {
+        let prev_time = WORLD_TIME.swap(6000, Ordering::Relaxed);
+        let prev_rain = RAINING.swap(1, Ordering::Relaxed);
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+        };
+        let source = ExecuteSource::new(&ctx);
+        let body = r#"{
+            "condition": "minecraft:all_of",
+            "terms": [
+                {"condition": "minecraft:weather_check", "raining": true},
+                {"condition": "minecraft:time_check", "value": {"min": 1000, "max": 12000}},
+                {"condition": "minecraft:inverted", "term": {"condition": "minecraft:random_chance", "chance": 0.0}}
+            ]
+        }"#;
+        assert!(pred_eval(body, &source));
+        RAINING.store(0, Ordering::Relaxed);
+        assert!(!pred_eval(body, &source));
+        WORLD_TIME.store(prev_time, Ordering::Relaxed);
+        RAINING.store(prev_rain, Ordering::Relaxed);
     }
 }

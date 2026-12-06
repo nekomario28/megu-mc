@@ -1835,6 +1835,69 @@ fn split_execute_args(input: &str) -> Result<Vec<ExecuteArg>, String> {
     Ok(args)
 }
 
+/// Validate Vanilla 1.21.1 `SlotRange` / `SlotArgument` names accepted by
+/// `/execute if|unless items <block|entity> ... <slot> <item_predicate>`.
+fn validate_execute_items_slot(slot: &str) -> Result<(), String> {
+    let valid = matches!(
+        slot,
+        "contents"
+            | "container.*"
+            | "hotbar.*"
+            | "inventory.*"
+            | "enderchest.*"
+            | "weapon"
+            | "weapon.*"
+            | "weapon.mainhand"
+            | "weapon.offhand"
+            | "armor.*"
+            | "armor.head"
+            | "armor.chest"
+            | "armor.legs"
+            | "armor.feet"
+            | "armor.body"
+            | "saddle"
+            | "horse.saddle"
+            | "horse.armor"
+            | "horse.chest"
+            | "horse.*"
+            | "villager.*"
+            | "player.cursor"
+            | "player.crafting.*"
+    ) || slot
+        .strip_prefix("container.")
+        .and_then(|n| n.parse::<u16>().ok())
+        .is_some()
+        || slot
+            .strip_prefix("hotbar.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 9)
+        || slot
+            .strip_prefix("inventory.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 27)
+        || slot
+            .strip_prefix("enderchest.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 27)
+        || slot
+            .strip_prefix("horse.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 15)
+        || slot
+            .strip_prefix("villager.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 8)
+        || slot
+            .strip_prefix("player.crafting.")
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n < 4);
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("Unknown item slot '{slot}'"))
+    }
+}
+
 fn resource_id(raw: &str) -> String {
     match raw.split_once(':') {
         Some((namespace, path)) if !namespace.is_empty() => format!("{namespace}:{path}"),
@@ -2010,9 +2073,11 @@ impl ExecuteParser<'_> {
                     "entity" => ExecuteItemsTarget::Entity(self.take("entity target")?),
                     other => return Err(format!("Invalid items source '{other}'")),
                 };
+                let slot = self.take("slot")?;
+                validate_execute_items_slot(&slot)?;
                 ExecuteConditionKind::Items {
                     target,
-                    slot: self.take("slot")?,
+                    slot,
                     predicate: self.take("item predicate")?,
                 }
             }
