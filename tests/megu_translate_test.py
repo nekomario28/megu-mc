@@ -31,6 +31,8 @@ class FakeChatHandler(BaseHTTPRequestHandler):
         self.server.requests.append((self.path, request))
         if self.path == "/api/generate":
             response = {"done": True}
+        elif self.path == "/api/show":
+            response = {"digest": getattr(self.server, "model_digest", "")}
         else:
             source = json.loads(request["messages"][1]["content"])
             translations = {}
@@ -297,6 +299,55 @@ class MeguTranslateTests(unittest.TestCase):
         result = self.cli("--dry-run")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("Conflicting English text", result.stderr)
+
+    def test_model_digest_validation_cache_key_and_ollama_pin_check(self):
+        good_digest = "sha256:" + ("a" * 64)
+        wrong_digest = "sha256:" + ("b" * 64)
+        self.assertEqual(translator.validate_model_digest(""), "")
+        self.assertEqual(translator.validate_model_digest(good_digest), good_digest)
+        for bad in ("sha256:short", "md5:" + ("a" * 64), "sha256:" + ("A" * 64)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(translator.TranslationError):
+                    translator.validate_model_digest(bad)
+
+        unpinned = translator.cache_key("k", "Hello", "ja_jp", "plamo-2-translate")
+        pinned = translator.cache_key("k", "Hello", "ja_jp", "plamo-2-translate", good_digest)
+        self.assertNotEqual(unpinned, pinned)
+
+        self.fixtures()
+        with local_server() as (server, endpoint):
+            server.model_digest = good_digest
+            ok = self.cli("--endpoint", endpoint, "--model-digest", good_digest)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            report = json.loads(ok.stdout)
+            self.assertEqual(report["model_digest"], good_digest)
+            self.assertEqual([path for path, _ in server.requests], [
+                "/api/show", "/v1/chat/completions",
+            ])
+
+        self.cache.unlink(missing_ok=True)
+        with local_server() as (server, endpoint):
+            server.model_digest = wrong_digest
+            bad_res = self.cli("--endpoint", endpoint, "--model-digest", good_digest)
+            self.assertEqual(bad_res.returncode, 2)
+            self.assertIn("Model digest mismatch", bad_res.stderr)
+            self.assertEqual([path for path, _ in server.requests], ["/api/show"])
+
+    def test_offline_eval_regression_suite_passes(self):
+        report = translator.run_eval()
+        self.assertTrue(report["eval"])
+        self.assertGreater(report["total"], 0)
+        self.assertEqual(report["failed"], 0, report["failures"])
+        self.assertEqual(report["passed"], report["total"])
+
+        cli_eval = subprocess.run(
+            [sys.executable, str(SCRIPT), "--eval", "--json"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(cli_eval.returncode, 0, cli_eval.stderr)
+        payload = json.loads(cli_eval.stdout)
+        self.assertEqual(payload["failed"], 0)
+        self.assertEqual(payload["passed"], payload["total"])
 
 
 if __name__ == "__main__":

@@ -937,6 +937,104 @@ Check API responses and GitHub Issue permissions before enabling public
 report submission. The endpoint is a relay, not a full crash telemetry
 service.
 
+## 9. Backups, version rollback, and log retention
+
+### Off-disk backups and restore
+
+Built-in local rotation (`[server] backup_max_keep` and `backup_interval_secs`,
+inspected via `/megu backup plan|status`) protects against in-place mistakes,
+not disk loss or host compromise. Copy snapshots off-host on a regular cadence
+(for example hourly incremental + daily retained snapshots to separate
+encrypted storage using `restic`, `borg`, or `rsync` over SSH).
+
+**What to include in every snapshot:**
+
+- **World state:** `world_overlay.bin`, `world_overlay_nether.bin`,
+  `world_overlay_end.bin`, and — when `MEGU_ANVIL_WORLD_DIR` is enabled — the
+  Anvil world directory (`level.dat`, `region/`, `DIM-1/`, `DIM1/`, and
+  `playerdata/<uuid>.dat`).
+- **Audit & claims state:** any on-disk `AUD1` audit WAL files plus
+  `openpac_claims.json` and `openpac_parties.json`.
+- **Configuration & access lists:** `server.toml`, `server.properties` (if
+  present), `ops.json`, `whitelist.json`, `banned-players.json`,
+  `banned-ips.json`, `datapacks/`, and `mods/`. Keep runtime secrets
+  (`MEGU_RCON_PASS`, `MEGU_VELOCITY_SECRET`) in your host secret manager
+  rather than unencrypted world archives.
+
+**Safe cold vs. hot copy:**
+
+- **Cold copy (recommended):** stop the server cleanly (`stop` on console/RCON
+  or `SIGTERM`) and wait for exit so all overlays, Anvil regions, and `AUD1`
+  WAL frames flush before archiving.
+- **Hot copy:** avoid running raw `tar`/`cp` directly over live mutable world
+  files. Instead, ship completed `backups/world-*.bak` rotation files or take
+  an atomic filesystem snapshot (ZFS, Btrfs, or LVM) after an autosave. If an
+  `AUD1` WAL was copied mid-append, its CRC32 frame decoder recovers all
+  intact records and ignores a torn tail.
+
+**Restore verification:** periodically test restoring an off-disk snapshot
+into an isolated staging directory before you need it in an incident:
+
+1. Unpack the snapshot into a fresh staging path and run
+   `megu-init doctor --dir <staging>`.
+2. Validate world and audit integrity with `megu-world-migrate inspect` (or
+   `inspect-anvil` for Anvil worlds) and
+   `megu-world-migrate audit-query --log <audit-wal-path>` when an `AUD1` WAL
+   is present.
+3. Boot a loopback `megu` instance against `<staging>` and confirm `status`,
+   chunk loading, claims, and player inventory restoration.
+
+### Version rollback procedure
+
+Never downgrade a live world directory in place without a pre-upgrade backup.
+
+1. **Snapshot before upgrading:** take a verified cold backup of the world
+   files, `AUD1` WAL, and configuration files before deploying any new `megu`
+   binary or container image.
+2. **Stop the server cleanly:** issue `stop` on the console/RCON (or
+   `systemctl stop` / `docker stop`) and wait until the process exits cleanly
+   so no writes remain in flight.
+3. **Restore the pre-upgrade world backup:** move the post-upgrade world files
+   aside for inspection and restore the pre-upgrade snapshot (world overlays /
+   Anvil directory, `AUD1` WAL, and matching configs). If you must downgrade an
+   `STV1` snapshot across Minecraft data versions (`26.3` → `1.21.1`),
+   `megu-world-migrate migrate --to 1.21.1 --allow-downgrade` is lossy for
+   fields the older format cannot represent; restoring the pre-upgrade backup
+   is always preferred.
+4. **Downgrade the binary or container tag:** switch back to the previous
+   pinned release binary or immutable container tag/digest (avoid mutable
+   `:latest`/`:alpha` tags in production). Start in loopback or allowlist-only
+   mode first, run `megu-init doctor` and `status`, and verify player login
+   before reopening public traffic.
+
+### IP and audit log retention policy
+
+**What is recorded:**
+
+- **Server stderr / supervisor logs** (systemd journal, container logs, or
+  redirected log files): client connection and disconnect IP addresses,
+  per-IP connection-cap rejections (`MEGU_MAX_CONN_PER_IP`), RCON
+  authentication failures/lockouts, and operator command activity.
+- **`AUD1` audit WAL and live block-audit ring (`/megu audit`):** player
+  names/UUIDs, dimensions, block coordinates, before/after block states, and
+  tick timestamps for block edits and rollbacks.
+- **Crash reports (`crash-<fp>.md`):** local paths, IPs, and tokens are
+  redacted automatically, but still review reports before posting publicly.
+
+**Retention, rotation, and privacy hygiene:**
+
+- **Rotate stderr logs:** cap size and age via `logrotate`, `journald`
+  (`MaxRetentionSec` / `SystemMaxUse`), or Docker `json-file` (`max-size` /
+  `max-file`). Retaining connection/IP logs for **14–30 days** is typically
+  sufficient for abuse and incident triage.
+- **Prune archived `AUD1` WAL files:** define a rollback horizon (for example
+  **30–90 days** aligned with off-disk world backup retention) and remove
+  expired WAL archives once no longer needed.
+- **Access control & disclosure:** restrict log, backup, and WAL permissions
+  to the dedicated service user (`0640`/`0750`), strip or anonymize client IP
+  addresses before sharing logs in public bug reports, and inform players if
+  your server retains connection IPs or block-edit audit history.
+
 See also: [docs/development.md](development.md) for contributor setup and
 test tiers, [docs/architecture-crates.md](architecture-crates.md) for the
 crate map, [docs/mod-compatibility.md](mod-compatibility.md) for embedded

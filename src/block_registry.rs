@@ -1511,9 +1511,8 @@ impl BReg {
             let from_tools = {
                 let mut k: Option<i8> = None;
                 let mut disagree = false;
-                for t in &ht {
-                    if (818..=847).contains(t) {
-                        let kd = ((t - 818) % 5) as i8;
+                for &t in &ht {
+                    if let Some(kd) = crate::item_tool_kind(t) {
                         match k {
                             None => k = Some(kd),
                             Some(prev) if prev != kd => disagree = true,

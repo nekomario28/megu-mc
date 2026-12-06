@@ -229,7 +229,9 @@ impl Builder {
                 }
             }
             Kind::Stairs => {
-                let dir = p.orientation.expect("stairs orientation");
+                let Some(dir) = p.orientation else {
+                    return;
+                };
                 let (x, z) = match dir {
                     Facing::North => (b[0], add_i32(b[2], -1)),
                     Facing::South => (b[0], add_i32(b[5], 1)),
@@ -261,7 +263,9 @@ impl Builder {
                 }
             }
             Kind::Corridor { .. } => {
-                let dir = p.orientation.expect("corridor orientation");
+                let Some(dir) = p.orientation else {
+                    return;
+                };
                 let choice = self.random.next_bound(4);
                 let (x, z, next) = match (dir, choice) {
                     (Facing::North, 0 | 1) => (b[0], add_i32(b[2], -1), dir),
@@ -377,17 +381,32 @@ fn layout(
     builder.grow(0);
     #[cfg(all(test, megu_vanilla_data))]
     let after_children = builder.random.state48();
-    let low = builder.pieces.iter().map(|p| p.bounds[1]).min().unwrap();
-    let high = builder.pieces.iter().map(|p| p.bounds[4]).max().unwrap();
+    let low = builder
+        .pieces
+        .iter()
+        .map(|p| p.bounds[1])
+        .min()
+        .unwrap_or(bounds[1]);
+    let high = builder
+        .pieces
+        .iter()
+        .map(|p| p.bounds[4])
+        .max()
+        .unwrap_or(bounds[4]);
     let vertical_shift = if let Some(surface) = mesa_surface {
         let centre = |axis: usize| {
-            let lo = builder.pieces.iter().map(|p| p.bounds[axis]).min().unwrap();
+            let lo = builder
+                .pieces
+                .iter()
+                .map(|p| p.bounds[axis])
+                .min()
+                .unwrap_or(bounds[axis]);
             let hi = builder
                 .pieces
                 .iter()
                 .map(|p| p.bounds[axis + 3])
                 .max()
-                .unwrap();
+                .unwrap_or(bounds[axis + 3]);
             lo + (hi - lo + 1) / 2
         };
         let surface = surface(centre(0), centre(2));

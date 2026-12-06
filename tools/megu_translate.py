@@ -23,6 +23,9 @@ import zipfile
 
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:11434/v1/chat/completions"
+DEFAULT_MODEL = "plamo-2-translate"
+MODEL_DIGEST_ENV = "MEGU_TRANSLATE_MODEL_DIGEST"
+MODEL_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 MOD_ID = re.compile(r"[a-z0-9_.-]+\Z")
@@ -31,6 +34,22 @@ FORMAT = re.compile(
     r"%(?:\d+\$)?[-#+ 0,(<]*\d*(?:\.\d+)?(?:[tT][a-zA-Z]|[bBhHsScCdoxXeEfgGaAn%])"
 )
 COLOR = re.compile(r"§[0-9a-fk-orA-FK-OR]")
+
+# Offline regression corpus for `--eval`: (case_id, source, candidate, expected_valid).
+EVAL_CASES = (
+    ("plain_text", "Open menu", "メニューを開く", True),
+    ("positional_and_color", "Owner %1$s (§a%2$d§r)", "所有者 %1$s (§a%2$d§r)", True),
+    ("float_and_escaped_newline", "Speed: %.2f%%\\nReady", "速度: %.2f%%\\n準備完了", True),
+    ("multiline_preserved", "Line one\nLine two", "一行目\n二行目", True),
+    ("dropped_positional_placeholder", "Owner %1$s", "所有者", False),
+    ("altered_float_precision", "Speed %.2f", "速度 %f", False),
+    ("swapped_color_code", "§aEnabled", "§c有効", False),
+    ("dangling_section_sign", "Power §aON", "電源 §aON§", False),
+    ("dropped_escaped_newline", "First\\nSecond", "最初 次", False),
+    ("injected_control_char", "Ready", "準備完了\x00", False),
+    ("whitespace_only", "Ready", "   ", False),
+    ("oversized_expansion", "Hi", "あ" * 400, False),
+)
 
 
 class TranslationError(Exception):
@@ -184,8 +203,22 @@ def scan_mods(mods_dir, lang):
     return missing, len(jars), already_translated
 
 
-def cache_key(key, english, lang, model):
-    value = "\0".join((key, english, lang, model))
+def validate_model_digest(digest):
+    """Validate an optional sha256:<64-hex> model digest pin."""
+    if not digest:
+        return ""
+    if not isinstance(digest, str) or not MODEL_DIGEST_RE.fullmatch(digest):
+        raise TranslationError(
+            "Model digest pin must be formatted as sha256:<64 lowercase hex chars>"
+        )
+    return digest
+
+
+def cache_key(key, english, lang, model, model_digest=""):
+    parts = (key, english, lang, model) if not model_digest else (
+        key, english, lang, model, model_digest
+    )
+    value = "\0".join(parts)
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -270,6 +303,52 @@ def unload_ollama(parsed, model):
     host = parsed.netloc
     url = f"{parsed.scheme}://{host}/api/generate"
     post_json(url, {"model": model, "prompt": "", "stream": False, "keep_alive": 0})
+
+
+def verify_ollama_model_digest(parsed, model, expected_digest):
+    """Verify the active local model digest via Ollama `/api/show` before inference."""
+    if not expected_digest:
+        return None
+    url = f"{parsed.scheme}://{parsed.netloc}/api/show"
+    try:
+        info = post_json(url, {"name": model})
+    except (OSError, ValueError, urllib.error.URLError, TranslationError) as error:
+        raise TranslationError(
+            f"Unable to verify pinned model digest via /api/show: {error}"
+        ) from error
+    actual = info.get("digest") if isinstance(info, dict) else None
+    if not isinstance(actual, str) or not actual:
+        raise TranslationError(
+            f"Model digest pin {expected_digest} could not be verified: missing digest in /api/show"
+        )
+    normalized = actual if actual.startswith("sha256:") else f"sha256:{actual}"
+    if normalized != expected_digest:
+        raise TranslationError(
+            f"Model digest mismatch for {model}: expected {expected_digest}, got {normalized}"
+        )
+    return normalized
+
+
+def run_eval(cases=EVAL_CASES):
+    """Run offline translation-guard regression checks without network access."""
+    failures = []
+    for case_id, source, candidate, expected_valid in cases:
+        actual = validate_translation(source, candidate)
+        if actual != expected_valid:
+            failures.append({
+                "case": case_id,
+                "expected_valid": expected_valid,
+                "actual_valid": actual,
+            })
+    total = len(cases)
+    failed = len(failures)
+    return {
+        "eval": True,
+        "total": total,
+        "passed": total - failed,
+        "failed": failed,
+        "failures": failures,
+    }
 
 
 def _linux_total_ram_bytes():
@@ -391,6 +470,7 @@ def run(args):
         raise TranslationError("--batch-size must be at least 1")
     if not LANGUAGE.fullmatch(args.lang):
         raise TranslationError("--lang must be a lowercase locale identifier")
+    model_digest = validate_model_digest(getattr(args, "model_digest", ""))
     parsed = validate_endpoint(args.endpoint, args.allow_remote_llm)
     missing, mods_scanned, already_translated = scan_mods(args.mods_dir, args.lang)
     cache = load_cache(args.cache)
@@ -399,7 +479,7 @@ def run(args):
     fallbacks = 0
     hits = 0
     for modid, key, source in missing:
-        digest = cache_key(key, source, args.lang, args.model)
+        digest = cache_key(key, source, args.lang, args.model, model_digest)
         cached = cache.get(digest)
         if isinstance(cached, str):
             cached = {"translation": cached, "fallback": False}
@@ -423,8 +503,13 @@ def run(args):
                                 if (m, k) in results),
         "fallback_count": fallbacks,
     }
+    if model_digest:
+        report["model_digest"] = model_digest
     if args.dry_run:
         return report
+
+    if pending and model_digest:
+        verify_ollama_model_digest(parsed, args.model, model_digest)
 
     ollama_default = parsed.hostname == "127.0.0.1" and parsed.port == 11434
     should_unload = args.unload_after if args.unload_after is not None else ollama_default
@@ -476,15 +561,32 @@ def main(argv=None):
     parser.add_argument("--mods-dir", type=Path, default=Path("./mods"))
     parser.add_argument("--out", type=Path, default=Path("./megu-auto-lang-ja_jp.zip"))
     parser.add_argument("--lang", default="ja_jp")
-    parser.add_argument("--model", default="plamo-2-translate")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--model-digest",
+        default=os.environ.get(MODEL_DIGEST_ENV, ""),
+        help=f"Optional sha256:<64-hex> model digest pin (default: ${MODEL_DIGEST_ENV})",
+    )
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--allow-remote-llm", action="store_true")
     parser.add_argument("--cache", type=Path, default=Path("./translate-cache.json"))
     parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument("--unload-after", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="Run offline translation-guard regression checks and exit",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.eval:
+        report = run_eval()
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"eval: {report['passed']}/{report['total']} passed ({report['failed']} failed)")
+        return 0 if report["failed"] == 0 else 1
     try:
         report = run(args)
     except (TranslationError, OSError) as error:

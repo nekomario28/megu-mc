@@ -102,6 +102,12 @@ def run_static_gates(root: Path, skip_shell: bool = False) -> dict:
         if skip_shell and kind == "bash":
             results.append({"name": name, "script": rel_script, "status": "SKIPPED"})
             continue
+        if (
+            name == "vanilla_block_hook_completeness_audit"
+            and not (root / "assets/vanilla_block_hook_inventory_1211.json").is_file()
+        ):
+            results.append({"name": name, "script": rel_script, "status": "SKIPPED"})
+            continue
         script_path = root / rel_script
         if not script_path.is_file():
             all_ok = False

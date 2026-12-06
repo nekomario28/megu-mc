@@ -5572,18 +5572,16 @@ fn live_mine_cut_all_tool(held: &Stack) -> mod_adapter_core::mine_cut_all::ToolD
     use mod_adapter_core::mine_cut_all as mca;
     let item_id = item_to_name(held.0).unwrap_or("minecraft:air");
     let mut tags = std::collections::BTreeSet::new();
-    // Vanilla band sword/shovel/pickaxe/axe/hoe x 6 tiers: items 818..=847.
-    if (818..=847).contains(&held.0) {
-        tags.insert(
-            match (held.0 - 818) % 5 {
-                1 => "minecraft:shovels",
-                2 => "minecraft:pickaxes",
-                3 => "minecraft:axes",
-                4 => "minecraft:hoes",
-                _ => "minecraft:swords",
-            }
-            .to_string(),
-        );
+    for tag in [
+        "minecraft:swords",
+        "minecraft:shovels",
+        "minecraft:pickaxes",
+        "minecraft:axes",
+        "minecraft:hoes",
+    ] {
+        if pack_item_tag_contains(tag, item_id) {
+            tags.insert(tag.to_string());
+        }
     }
     {
         let item_tags = item_tags().lock().unwrap_or_else(|e| e.into_inner());
@@ -10569,6 +10567,26 @@ fn decode_debug_sample_subscription(body: &[u8]) -> Option<i64> {
 const EDIT_BOOK_MAX_PAGES: i64 = 100;
 const EDIT_BOOK_MAX_PAGE_CHARS: usize = 1024;
 const EDIT_BOOK_MAX_TITLE_CHARS: usize = 32;
+
+fn strip_book_formatting(input: &str, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        let code = c as u32;
+        if (code < 0x20 && !(allow_newlines && c == '\n')) || (0x7f..=0x9f).contains(&code) {
+            continue;
+        }
+        if c == '§' {
+            if chars.peek().is_some_and(|n| ac_is_format_code(*n)) {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 struct EditBookUpdate {
     slot: i64,
     pages: Vec<String>,
@@ -10586,11 +10604,11 @@ fn decode_edit_book(body: &[u8]) -> Option<EditBookUpdate> {
     }
     let mut pages = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        pages.push(r.utf(EDIT_BOOK_MAX_PAGE_CHARS)?);
+        pages.push(strip_book_formatting(&r.utf(EDIT_BOOK_MAX_PAGE_CHARS)?, true));
     }
     let title = match r.byte()? {
         0 => None,
-        1 => Some(r.utf(EDIT_BOOK_MAX_TITLE_CHARS)?),
+        1 => Some(strip_book_formatting(&r.utf(EDIT_BOOK_MAX_TITLE_CHARS)?, false)),
         _ => return None,
     };
     if !r.done() {
@@ -11146,16 +11164,24 @@ fn c2s_apply_edit_book(me: &Client, book: &EditBookUpdate) {
             // writable_book
             return;
         }
+        let clean_pages: Vec<String> = book
+            .pages
+            .iter()
+            .map(|p| strip_book_formatting(p, true))
+            .collect();
         let st = match &book.title {
-            Some(title) => (
-                1092i64,
-                count,
-                vec![(34i64, written_book_content_payload(title, &me.name, &book.pages))],
-            ),
+            Some(title) => {
+                let clean_title = strip_book_formatting(title, false);
+                (
+                    1092i64,
+                    count,
+                    vec![(34i64, written_book_content_payload(&clean_title, &me.name, &clean_pages))],
+                )
+            }
             None => (
                 item,
                 count,
-                vec![(33i64, writable_book_content_payload(&book.pages))],
+                vec![(33i64, writable_book_content_payload(&clean_pages))],
             ),
         };
         inv.insert(wslot, st.clone());
@@ -40975,5 +41001,18 @@ mod w15_server_spawn_exec_tests {
         assert_eq!(arrival.dim, DimId::Overworld);
         assert_eq!(arrival.position, (expected.0, expected.1, expected.2));
         assert_eq!(arrival.motion, motion);
+    }
+
+    #[test]
+    fn strip_book_formatting_removes_codes_and_control_chars() {
+        assert_eq!(
+            strip_book_formatting("§4Hello\n§lWorld\r\x07\x7f\u{0085}!", true),
+            "Hello\nWorld!"
+        );
+        assert_eq!(
+            strip_book_formatting("§kMy\nTitle\x1b", false),
+            "MyTitle"
+        );
+        assert_eq!(strip_book_formatting("§§aBypass", false), "Bypass");
     }
 }

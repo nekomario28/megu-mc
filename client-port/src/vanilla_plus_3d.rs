@@ -216,6 +216,46 @@ pub fn vanilla_plus_decision(
     MeshUpgradeDecision::Upgrade3d(category)
 }
 
+pub(crate) const VANILLA_GROUND_FLORA: &[&str] = &[
+    "dandelion",
+    "poppy",
+    "blue_orchid",
+    "allium",
+    "azure_bluet",
+    "red_tulip",
+    "orange_tulip",
+    "white_tulip",
+    "pink_tulip",
+    "oxeye_daisy",
+    "cornflower",
+    "lily_of_the_valley",
+    "torchflower",
+    "pink_petals",
+    "wither_rose",
+    "sunflower",
+    "lilac",
+    "rose_bush",
+    "peony",
+    "pitcher_plant",
+    "grass",
+    "short_grass",
+    "tall_grass",
+    "fern",
+    "large_fern",
+    "dead_bush",
+    "nether_sprouts",
+    "brown_mushroom",
+    "red_mushroom",
+    "spore_blossom",
+    "small_dripleaf",
+    "big_dripleaf",
+];
+
+pub(crate) fn is_vanilla_ground_flora(path: &str) -> bool {
+    let id = path.rsplit(':').next().unwrap_or(path);
+    VANILLA_GROUND_FLORA.contains(&id)
+}
+
 /// Classifies a block id into a Vanilla+ category.
 ///
 /// `block_id` may be namespaced (`"minecraft:wheat"` or `"mymod:foo"`); only
@@ -274,43 +314,8 @@ pub fn classify_vanilla_plus_block(
     // only authority. The `_fungus`/`_roots`/`_sapling` families (and anything
     // the caller already resolved as a cross model) are matched by attribute
     // below; the named residue needs the same `tags/block` export CROPS needs.
-    const FLORA: &[&str] = &[
-        "dandelion",
-        "poppy",
-        "blue_orchid",
-        "allium",
-        "azure_bluet",
-        "red_tulip",
-        "orange_tulip",
-        "white_tulip",
-        "pink_tulip",
-        "oxeye_daisy",
-        "cornflower",
-        "lily_of_the_valley",
-        "torchflower",
-        "pink_petals",
-        "wither_rose",
-        "sunflower",
-        "lilac",
-        "rose_bush",
-        "peony",
-        "pitcher_plant",
-        "grass",
-        "short_grass",
-        "tall_grass",
-        "fern",
-        "large_fern",
-        "dead_bush",
-        "nether_sprouts",
-        "brown_mushroom",
-        "red_mushroom",
-        "spore_blossom",
-        "small_dripleaf",
-        "big_dripleaf",
-    ];
-
     if CROPS.contains(&id)
-        || FLORA.contains(&id)
+        || is_vanilla_ground_flora(id)
         || id.ends_with("_sapling")
         || id.ends_with("_stem")
         || id.ends_with("_fungus")

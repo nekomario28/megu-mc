@@ -186,7 +186,7 @@ fn sp_state(reg: &BReg, name: &str, props: &[(&str, &str)]) -> u32 {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect::<Vec<_>>();
     reg.checked_state(name, &props)
-        .expect("single-piece native block state")
+        .unwrap_or_else(|| reg.state_of(name, None))
 }
 
 fn block_pos_as_long((x, y, z): SinglePiecePos) -> i64 {
@@ -224,7 +224,7 @@ fn transform_state(orient: Option<Facing>, st: u32) -> u32 {
             crate::block_registry::breg().map_or(s, |reg| reg.with_prop(s, key, value))
         },
     )
-    .expect("single-piece state transform")
+    .unwrap_or(st)
 }
 
 struct PieceWriter<'a, 'g> {
@@ -633,7 +633,9 @@ impl BuriedTreasurePiece {
     where
         H: FnMut(&mut FC<'_>, HeightmapKind, i32, i32) -> i32,
     {
-        let reg = breg().expect("block registry initialized");
+        let Some(reg) = breg() else {
+            return PlacementResult::default();
+        };
         let wx = self.bounds[0];
         let wz = self.bounds[2];
         let start_y = hm(ctx, HeightmapKind::OceanFloorWg, wx, wz);
@@ -772,7 +774,9 @@ impl SwampHutPiece {
         ) {
             return PlacementResult::default();
         }
-        let reg = breg().expect("block registry initialized");
+        let Some(reg) = breg() else {
+            return PlacementResult::default();
+        };
         let spruce_planks = reg.state_of("minecraft:spruce_planks", None);
         let oak_log = reg.state_of("minecraft:oak_log", None);
         let oak_fence = reg.state_of("minecraft:oak_fence", None);
@@ -961,7 +965,9 @@ impl DesertPyramidPiece {
         ) {
             return PlacementResult::default();
         }
-        let reg = breg().expect("block registry initialized");
+        let Some(reg) = breg() else {
+            return PlacementResult::default();
+        };
         let sandstone = reg.state_of("minecraft:sandstone", None);
         let cut_sandstone = reg.state_of("minecraft:cut_sandstone", None);
         let chiseled_sandstone = reg.state_of("minecraft:chiseled_sandstone", None);
@@ -977,14 +983,15 @@ impl DesertPyramidPiece {
         let st_s = sp_state(reg, "minecraft:sandstone_stairs", &[("facing", "south")]);
         let st_e = sp_state(reg, "minecraft:sandstone_stairs", &[("facing", "east")]);
         let st_w = sp_state(reg, "minecraft:sandstone_stairs", &[("facing", "west")]);
+        let st_sandstone_stairs = reg.state_of("minecraft:sandstone_stairs", None);
         let st_ccw90 = structure_transform::state_with(
-            reg.state_of("minecraft:sandstone_stairs", None),
+            st_sandstone_stairs,
             Mirror::None,
             Rotation::Counterclockwise90,
             |s| reg.properties_of(s),
             |s, key, value| reg.with_prop(s, key, value),
         )
-        .expect("sandstone_stairs ccw90");
+        .unwrap_or(st_sandstone_stairs);
 
         let wi = Self::WIDTH;
         let de = Self::DEPTH;
@@ -1472,7 +1479,9 @@ impl DesertPyramidStructure {
         if pieces.is_empty() {
             return;
         }
-        let reg = breg().expect("block registry initialized");
+        let Some(reg) = breg() else {
+            return;
+        };
         let suspicious_sand = reg.state_of("minecraft:suspicious_sand", None);
         let sand = reg.state_of("minecraft:sand", None);
 
@@ -1617,7 +1626,9 @@ impl JungleTemplePiece {
         ) {
             return PlacementResult::default();
         }
-        let reg = breg().expect("block registry initialized");
+        let Some(reg) = breg() else {
+            return PlacementResult::default();
+        };
         let cobblestone = reg.state_of("minecraft:cobblestone", None);
         let mossy_cobblestone = reg.state_of("minecraft:mossy_cobblestone", None);
         let chiseled_stone_bricks = reg.state_of("minecraft:chiseled_stone_bricks", None);

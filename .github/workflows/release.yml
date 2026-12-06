@@ -369,7 +369,18 @@ jobs:
         with:
           persist-credentials: false
       - name: Build release Docker image
-        run: docker build -f docker/Dockerfile .
+        run: |
+          docker build -f docker/Dockerfile .
+          docker build -t megu-release:scan -f docker/Dockerfile .
+      - name: Scan release Docker image for vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: megu-release:scan
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
 
   publish-release:
     needs: [preflight, build-matrix, package-macos, docker-check]

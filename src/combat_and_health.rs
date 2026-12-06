@@ -4952,11 +4952,28 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
     if a.shake > 0 {
         a.shake -= 1;
     }
-    a.ttl -= 1;
-    if a.ttl <= 0 {
+    let mut policy = ProjectileDespawnPolicy {
+        ground_life: ARROW_GROUND_LIFE_TICKS
+            .saturating_sub(u32::try_from(a.ttl.max(0)).unwrap_or(0)),
+    };
+    let family = match a.kind {
+        1 => ProjectileFamily::Trident,
+        2 => ProjectileFamily::SpectralArrow,
+        _ => ProjectileFamily::Arrow,
+    };
+    if policy.tick(ProjectileTick {
+        family,
+        in_ground: true,
+        returning_to_owner: false,
+        y: a.y,
+        min_y: crate::worldgen::min_y_dim(adim),
+        chunk_loaded: true,
+    }) {
+        a.ttl = 0;
         dead.push(eid);
         return;
     }
+    a.ttl = (ARROW_GROUND_LIFE_TICKS - policy.grounded_ticks()) as i32;
     if a.shake > 0 {
         return;
     }
@@ -5493,6 +5510,23 @@ fn arrow_tick() {
     let adim = entity_dim_of(eid);
     let flight = flights.track(eid);
     if !hot[idx] {
+        continue;
+    }
+    let mut flight_policy = ProjectileDespawnPolicy::new();
+    let family = match a.kind {
+        1 => ProjectileFamily::Trident,
+        2 => ProjectileFamily::SpectralArrow,
+        _ => ProjectileFamily::Arrow,
+    };
+    if flight_policy.tick(ProjectileTick {
+        family,
+        in_ground: false,
+        returning_to_owner: a.kind == 1 && returning.contains(&eid),
+        y: a.y,
+        min_y: crate::worldgen::min_y_dim(adim),
+        chunk_loaded: true,
+    }) {
+        dead.push(eid);
         continue;
     }
         if a.kind == 1

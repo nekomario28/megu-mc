@@ -490,12 +490,13 @@ fn item_stack_max(item: i64, comps: &Comps) -> i64 {
             return reg.stack_size_of(st);
         }
     }
-    if matches!(item,
-        522..=538 | 765..=791 | 794 | 797..=798 | 801 | 818..=847 | 849
-        | 856..=879 | 909..=911 | 914..=920 | 930..=931 | 933 | 963..=979
-        | 983 | 998 | 1091 | 1093 | 1114 | 1120 | 1124..=1127 | 1130
-        | 1156 | 1158 | 1161..=1163 | 1166..=1186 | 1188 | 1192..=1193
-        | 1195..=1203 | 1268)
+    if item_tool_kind(item).is_some()
+        || matches!(item,
+            522..=538 | 765..=791 | 794 | 797..=798 | 801 | 849
+            | 856..=879 | 909..=911 | 914..=920 | 930..=931 | 933 | 963..=979
+            | 983 | 998 | 1091 | 1093 | 1114 | 1120 | 1124..=1127 | 1130
+            | 1156 | 1158 | 1161..=1163 | 1166..=1186 | 1188 | 1192..=1193
+            | 1195..=1203 | 1268)
     {
         1
     } else if matches!(item,
@@ -668,6 +669,38 @@ fn stack_size_of(st: u32) -> i64 {
         .map(|reg| reg.stack_size_of(st))
         .unwrap_or(64)
 }
+pub(crate) fn item_tool_kind(item: i64) -> Option<i8> {
+    let name = item_to_name(item)?;
+    if let Some(spec) = item_tool_spec(name) {
+        for rule in &spec.rules {
+            for sel in &rule.blocks {
+                match sel.as_str() {
+                    "#minecraft:mineable/shovel" => return Some(1),
+                    "#minecraft:mineable/pickaxe" => return Some(2),
+                    "#minecraft:mineable/axe" => return Some(3),
+                    "#minecraft:mineable/hoe" => return Some(4),
+                    "#minecraft:sword_efficient" => return Some(0),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let bare = item_fact_key(name);
+    if bare.ends_with("_sword") {
+        Some(0)
+    } else if bare.ends_with("_shovel") {
+        Some(1)
+    } else if bare.ends_with("_pickaxe") {
+        Some(2)
+    } else if bare.ends_with("_axe") {
+        Some(3)
+    } else if bare.ends_with("_hoe") {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 fn tool_kind(block: i64) -> i8 {
     match crate::block_registry::breg() {
         Some(reg) => reg.tool_kind_of(block as u32),
@@ -680,8 +713,9 @@ fn can_harvest(block: i64, held_item: i64) -> bool {
         None => true,
     }
 }
-// tool dig speed; kind order in band: sword,shovel,pick,axe,hoe; tier: wood,stone,gold,iron,diamond,netherite
+// tool dig speed; kind: 0=sword, 1=shovel, 2=pickaxe, 3=axe, 4=hoe
 fn tool_dig_speed(held: &Stack, block: i64) -> f32 {
+    let eff = enchant_level(&held.2, 8).clamp(0, i32::MAX as i64) as i32;
     // A `minecraft:tool` component replaces the vanilla tier/tag rules with the
     // component's own mining-speed rules (1.20.5+ component semantics).
     if let (Some(tool), Some(reg)) = (tool_component_for(held), breg()) {
@@ -689,19 +723,26 @@ fn tool_dig_speed(held: &Stack, block: i64) -> f32 {
         return mining_speed_with_modifiers(
             speed,
             speed > 1.0,
-            enchant_level(&held.2, 8).clamp(0, i32::MAX as i64) as i32,
+            eff,
             None,
             None,
             false,
             true,
         );
     }
-    let kind = if (818..=847).contains(&held.0) {
-        (held.0 - 818) % 5
-    } else {
-        -1
-    };
-    let right_tool = kind >= 0 && kind == i64::from(tool_kind(block));
+    if let (Some(item_name), Some(reg)) = (item_to_name(held.0), breg()) {
+        if tool_speed_for_block(item_name, block as u32).is_some() {
+            return vanilla_destroy_speed(&MiningSpeedContext {
+                held_item: item_name,
+                block: reg.name_of(block as u32),
+                efficiency_level: eff,
+                on_ground: true,
+                ..Default::default()
+            });
+        }
+    }
+    let kind = item_tool_kind(held.0).unwrap_or(-1);
+    let right_tool = kind >= 0 && kind == tool_kind(block);
     let base = if right_tool {
         item_to_name(held.0).map(tool_base_mining_speed).unwrap_or(1.0)
     } else {
@@ -710,7 +751,7 @@ fn tool_dig_speed(held: &Stack, block: i64) -> f32 {
     mining_speed_with_modifiers(
         base,
         right_tool && base > 1.0,
-        enchant_level(&held.2, 8).clamp(0, i32::MAX as i64) as i32,
+        eff,
         None,
         None,
         false,
@@ -813,11 +854,7 @@ fn enchant_applicable(item: i64, eid: i64) -> bool {
     }
     // Stripped fallback: damageable items accept unbreaking/mending;
     // weapons/tools/armor accept their usual families.
-    let band = if (818..=847).contains(&item) {
-        Some(((item - 818) / 5, (item - 818) % 5))
-    } else {
-        None
-    };
+    let tool_kind_opt = item_tool_kind(item);
     let bow = item == name_to_item("bow").unwrap_or(-1);
     let xbow = item == name_to_item("crossbow").unwrap_or(-2);
     let trident = item == name_to_item("trident").unwrap_or(-3);
@@ -825,11 +862,11 @@ fn enchant_applicable(item: i64, eid: i64) -> bool {
     let mace = item == name_to_item("mace").unwrap_or(-5);
     let armor = (1064..=1115).contains(&item); // leather..netherite armor band
     match eid {
-        39 | 22 => tool_max_damage(item).is_some() || band.is_some() || armor, // unbreaking/mending
+        39 | 22 => tool_max_damage(item).is_some() || tool_kind_opt.is_some() || armor, // unbreaking/mending
         32 | 34 | 1 | 17 | 10 | 18 | 36 => {
-            band.map(|(_, k)| k == 0 || k == 3).unwrap_or(false) || mace
+            tool_kind_opt.is_some_and(|k| k == 0 || k == 3) || mace
         } // melee
-        8 | 13 | 33 => band.map(|(_, k)| (1..=4).contains(&k)).unwrap_or(false), // efficiency/fortune/silk
+        8 | 13 | 33 => tool_kind_opt.is_some_and(|k| (1..=4).contains(&k)), // efficiency/fortune/silk
         25 | 28 | 12 | 16 => bow,    // power/punch/flame/infinity
         29 | 23 | 24 => xbow,        // quick_charge/multishot/piercing
         19 | 31 | 5 | 15 => trident, // loyalty/riptide/channeling/impaling
@@ -35588,5 +35625,15 @@ mod w12_enchant_beacon_parity_tests {
         let stone = reg.state_of("minecraft:stone", None);
         assert!(is_enchantment_power_provider(reg, shelf));
         assert!(!is_enchantment_power_provider(reg, stone));
+    }
+
+    #[test]
+    fn item_tool_kind_classifies_tools_without_id_bands() {
+        assert_eq!(item_tool_kind(name_to_item("diamond_sword").unwrap()), Some(0));
+        assert_eq!(item_tool_kind(name_to_item("iron_shovel").unwrap()), Some(1));
+        assert_eq!(item_tool_kind(name_to_item("netherite_pickaxe").unwrap()), Some(2));
+        assert_eq!(item_tool_kind(name_to_item("stone_axe").unwrap()), Some(3));
+        assert_eq!(item_tool_kind(name_to_item("golden_hoe").unwrap()), Some(4));
+        assert_eq!(item_tool_kind(name_to_item("stick").unwrap()), None);
     }
 }

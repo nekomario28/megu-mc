@@ -2362,27 +2362,6 @@ const PLANT_SUFFIX_TOKENS: &[&str] = &[
     "bluet", "mushroom", "fungus",
 ];
 
-/// Vanilla non-suffixed small ground plants and flowers whose registry ids do
-/// not carry an underscore-delimited [`PLANT_SUFFIX_TOKENS`] ending (e.g.
-/// `dandelion`, `allium`, `cornflower`, `sunflower`, `dead_bush`). Shared by
-/// nature and visual classifiers so flower tables are never duplicated.
-const VANILLA_NON_SUFFIX_GROUND_PLANTS: &[&str] = &[
-    "dead_bush",
-    "dandelion",
-    "poppy",
-    "wither_rose",
-    "allium",
-    "cornflower",
-    "lily_of_the_valley",
-    "sunflower",
-    "lilac",
-    "rose_bush",
-    "peony",
-    "torchflower",
-    "pitcher_plant",
-    "pink_petals",
-];
-
 /// Name endings that mark a block as a solid cube and veto every positive
 /// classification — the hard fail-closed layer. A block that is tagged as a
 /// crop but clearly named `*_ore` or `*_planks` stays silent rather than
@@ -2484,13 +2463,13 @@ const SOLID_NAME_HINTS: &[&str] = &[
 /// conservative: the cost of a false veto is a plant that does not sway,
 /// never a cube that does.
 /// `true` when the normalized block path names a small ground plant or flower
-/// (via [`PLANT_SUFFIX_TOKENS`] or [`VANILLA_NON_SUFFIX_GROUND_PLANTS`]),
+/// (via [`PLANT_SUFFIX_TOKENS`] or [`crate::vanilla_plus_3d::is_vanilla_ground_flora`]),
 /// fail-closed against [`is_solid_block_name`].
 pub(crate) fn is_small_plant_path(path: &str) -> bool {
     if path.is_empty() || is_solid_block_name(path) {
         return false;
     }
-    VANILLA_NON_SUFFIX_GROUND_PLANTS.contains(&path)
+    crate::vanilla_plus_3d::is_vanilla_ground_flora(path)
         || PLANT_SUFFIX_TOKENS
             .iter()
             .any(|token| ends_with_token(path, token))

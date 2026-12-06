@@ -4024,14 +4024,11 @@ impl WardenCombatPlan {
 // the timer. A Loyalty trident returning to its owner never despawns.
 
 /// Out-of-bounds: `Y < min_y - 64` discards regardless of family.
-#[cfg(test)]
 const PROJECTILE_VOID_MARGIN: i32 = 64;
 /// `AbstractArrow` ground-life budget in ticks (60 s).
-#[cfg(test)]
 const ARROW_GROUND_LIFE_TICKS: u32 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 enum ProjectileFamily {
     Arrow,
     SpectralArrow,
@@ -4042,7 +4039,6 @@ enum ProjectileFamily {
     Fireball,
 }
 
-#[cfg(test)]
 impl ProjectileFamily {
     /// Only `AbstractArrow` subclasses carry the `in_ground` life timer.
     fn has_ground_life(self) -> bool {
@@ -4055,7 +4051,6 @@ impl ProjectileFamily {
 
 /// One tick of the observations the despawn rule reads.
 #[derive(Clone, Copy, Debug)]
-#[cfg(test)]
 struct ProjectileTick {
     family: ProjectileFamily,
     in_ground: bool,
@@ -4067,13 +4062,11 @@ struct ProjectileTick {
 }
 
 #[derive(Default)]
-#[cfg(test)]
 struct ProjectileDespawnPolicy {
     /// `AbstractArrow.inGroundTime`.
     ground_life: u32,
 }
 
-#[cfg(test)]
 impl ProjectileDespawnPolicy {
     fn new() -> Self {
         Self { ground_life: 0 }

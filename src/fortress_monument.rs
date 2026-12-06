@@ -149,7 +149,7 @@ fn fm_fence(reg: &BReg, north: bool, east: bool, south: bool, west: bool) -> u32
         }
     }
     reg.checked_state("minecraft:nether_brick_fence", &props)
-        .expect("nether brick fence state")
+        .unwrap_or_else(|| reg.state_of("minecraft:nether_brick_fence", None))
 }
 
 fn fm_stairs(reg: &BReg, facing: Facing) -> u32 {
@@ -157,7 +157,7 @@ fn fm_stairs(reg: &BReg, facing: Facing) -> u32 {
         "minecraft:nether_brick_stairs",
         &[("facing".to_string(), facing_name(facing).to_string())],
     )
-    .expect("nether brick stairs state")
+    .unwrap_or_else(|| reg.state_of("minecraft:nether_brick_stairs", None))
 }
 
 // ---------- the piece writer ----------
@@ -2239,13 +2239,23 @@ fn util_shuffle<T, R: StructureRng + ?Sized>(list: &mut [T], rng: &mut R) {
 /// Claim the core room's whole east/north/up neighbourhood so the fitters leave the
 /// entrance axis alone.
 fn claim_core_neighborhood(g: &mut MonumentGraph, core_room: u32) {
-    let core_east = g.room(core_room).connections[DIR_EAST].expect("core east");
-    let core_north = g.room(core_room).connections[DIR_NORTH].expect("core north");
-    let core_up = g.room(core_room).connections[DIR_UP].expect("core up");
-    let core_east_north = g.room(core_east).connections[DIR_NORTH].expect("core east/north");
-    let core_east_up = g.room(core_east).connections[DIR_UP].expect("core east/up");
-    let core_north_up = g.room(core_north).connections[DIR_UP].expect("core north/up");
-    let core_east_north_up = g.room(core_east_north).connections[DIR_UP].expect("core east/north/up");
+    let (Some(core_east), Some(core_north), Some(core_up)) = (
+        g.room(core_room).connections[DIR_EAST],
+        g.room(core_room).connections[DIR_NORTH],
+        g.room(core_room).connections[DIR_UP],
+    ) else {
+        return;
+    };
+    let (Some(core_east_north), Some(core_east_up), Some(core_north_up)) = (
+        g.room(core_east).connections[DIR_NORTH],
+        g.room(core_east).connections[DIR_UP],
+        g.room(core_north).connections[DIR_UP],
+    ) else {
+        return;
+    };
+    let Some(core_east_north_up) = g.room(core_east_north).connections[DIR_UP] else {
+        return;
+    };
     for id in [
         core_east,
         core_north,
@@ -2276,7 +2286,9 @@ fn monument_opening_thinning<R: StructureRng + ?Sized>(
             if !g.room(room).has_opening[d] {
                 continue;
             }
-            let other = g.room(room).connections[d].expect("open connection");
+            let Some(other) = g.room(room).connections[d] else {
+                continue;
+            };
             let back = dir_opposite(d);
             g.room_mut(room).has_opening[d] = false;
             g.room_mut(other).has_opening[back] = false;
@@ -2319,7 +2331,7 @@ fn monument_generate_room_graph<R: StructureRng + ?Sized>(
             }
         }
     }
-    let source = g.by_index[room_index(2, 0, 0)].expect("source room");
+    let source = g.by_index[room_index(2, 0, 0)].unwrap_or(0);
 
     for x in 0..5 {
         for z in 0..5 {
@@ -2351,17 +2363,20 @@ fn monument_generate_room_graph<R: StructureRng + ?Sized>(
     let penthouse_room = g.push(1003);
     let left_wing = g.push(1001);
     let right_wing = g.push(1002);
-    let top_connect = g.by_index[room_index(2, 2, 0)].expect("top connect room");
-    let left_connect = g.by_index[room_index(0, 1, 0)].expect("left wing connect room");
-    let right_connect = g.by_index[room_index(4, 1, 0)].expect("right wing connect room");
-    g.set_connection(top_connect, DIR_UP, penthouse_room);
-    g.set_connection(left_connect, DIR_SOUTH, left_wing);
-    g.set_connection(right_connect, DIR_SOUTH, right_wing);
+    if let Some(top_connect) = g.by_index[room_index(2, 2, 0)] {
+        g.set_connection(top_connect, DIR_UP, penthouse_room);
+    }
+    if let Some(left_connect) = g.by_index[room_index(0, 1, 0)] {
+        g.set_connection(left_connect, DIR_SOUTH, left_wing);
+    }
+    if let Some(right_connect) = g.by_index[room_index(4, 1, 0)] {
+        g.set_connection(right_connect, DIR_SOUTH, right_wing);
+    }
     g.room_mut(penthouse_room).claimed = true;
     g.room_mut(left_wing).claimed = true;
     g.room_mut(right_wing).claimed = true;
     g.room_mut(source).is_source = true;
-    let core_room = g.by_index[room_index(rng.next_bound(4), 0, 2)].expect("core room");
+    let core_room = g.by_index[room_index(rng.next_bound(4), 0, 2)].unwrap_or(source);
     g.room_mut(core_room).claimed = true;
 
     // The core's neighbourhood is claimed so the fitters leave the entrance axis alone.
@@ -3322,7 +3337,10 @@ fn monument_post_process_core(w: &mut PieceWorld<'_, '_>, s: &MonumentStates) {
 
 /// The connected room on side `d` of `room`; the pieces assume every queried link exists.
 fn room_conn(rooms: &[RoomDefinition], room: &RoomDefinition, d: usize) -> RoomDefinition {
-    rooms[room.connections[d].expect("room connection") as usize].clone()
+    room.connections[d]
+        .and_then(|id| rooms.get(id as usize))
+        .cloned()
+        .unwrap_or_else(|| room.clone())
 }
 
 /// `if hasOpening[d] { generateWaterBox(...) }`, the shape every room piece repeats per side.

@@ -21,6 +21,7 @@ mod net_reactor;
 mod java_compat;
 mod landing;
 mod landing_types;
+mod log_filter;
 #[cfg(all(test, megu_vanilla_data))]
 mod light_pack_tests;
 use cached_lookup::CachedLookup;
@@ -6294,6 +6295,25 @@ fn tick_live_mob_projectiles(reg: &crate::block_registry::BReg, players: &[LiveM
         .unwrap_or_else(|e| e.into_inner());
     projectiles.retain_mut(|projectile| {
         let LiveMobProjectile { eid, dim, pos, .. } = *projectile;
+        let family = match projectile.kind {
+            MobProjectileKind::SmallFireball
+            | MobProjectileKind::GhastFireball
+            | MobProjectileKind::WitherSkull { .. }
+            | MobProjectileKind::DragonFireball => ProjectileFamily::Fireball,
+            _ => ProjectileFamily::Throwable,
+        };
+        let mut policy = ProjectileDespawnPolicy::new();
+        if policy.tick(ProjectileTick {
+            family,
+            in_ground: false,
+            returning_to_owner: false,
+            y: pos[1],
+            min_y: crate::worldgen::min_y_dim(dim),
+            chunk_loaded: true,
+        }) {
+            broadcast_seen_destroy(eid);
+            return false;
+        }
         projectile.age += 1;
         if projectile.age > 200 {
             broadcast_seen_destroy(eid);
@@ -31087,8 +31107,9 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
     {
         let mut locked = state.lock().unwrap_or_else(|error| error.into_inner());
         locked.ingest_log_line(&format!(
-            "megu v{} listening {bind}:{port} ({identity_mode})",
-            megu_core::version::TargetVersion::V1_21_1.id()
+            "megu v{} listening {bind}:{port} ({identity_mode}, engine {})",
+            megu_core::version::TargetVersion::V1_21_1.id(),
+            env!("CARGO_PKG_VERSION"),
         ));
         for line in startup_summary.lines() {
             locked.ingest_log_line(line);
@@ -31315,7 +31336,42 @@ fn validate_vanilla_content_ready() -> Result<(), String> {
     Ok(())
 }
 
+fn install_panic_hook() {
+    static PANIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::panic::set_hook(Box::new(|info| {
+        let seq = PANIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "non-string panic payload"
+        };
+        let location = match info.location() {
+            Some(loc) => format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+            None => "unknown:0:0".to_string(),
+        };
+        let report = format!(
+            "megu engine={} panic seq={} thread={} location={}\npayload: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            seq,
+            thread_name,
+            location,
+            payload,
+        );
+        eprintln!("[panic] {report}");
+        let dir = std::path::Path::new("crash-reports");
+        if std::fs::create_dir_all(dir).is_ok() {
+            let path = dir.join(format!("crash-panic-{}-{seq}.txt", std::process::id()));
+            let _ = std::fs::write(path, report);
+        }
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     // `MEGU_STARTUP_PROFILE=1` prints one `[startup]` line per stage to stderr
     // (src/startup_bench.rs); unarmed it costs one `OnceLock` read per mark.
     let mut boot_prof = StartupProfiler::new();
@@ -32503,8 +32559,17 @@ fn main() {
         "offline identities; no Mojang authentication"
     };
     eprintln!(
-        "megu v{} listening {bind}:{port} ({identity_mode})",
-        megu_core::version::TargetVersion::V1_21_1.id()
+        "megu v{} listening {bind}:{port} ({identity_mode}, engine {})",
+        megu_core::version::TargetVersion::V1_21_1.id(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    log_filter::emit(
+        log_filter::LogLevel::Debug,
+        "startup",
+        &format!(
+            "structured logger active (level={})",
+            log_filter::configured_level().as_str()
+        ),
     );
     boot_prof.mark("listening");
     // systemd `Type=notify`: READY=1 once the game listener owns its port —

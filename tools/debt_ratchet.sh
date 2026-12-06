@@ -151,6 +151,68 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
   '\.(lock|read|write)\(\)\.unwrap\(\)' 0 \
   "Poison-sensitive lock unwraps are frozen at zero; any new one needs an explicit review."
 
+# Production `.unwrap()` / `.expect("...")` calls in root `src/*.rs`, excluding
+# dedicated test files, `//` comments, and `#[cfg(test)]` blocks. Matches only
+# `.unwrap()` and string-literal `.expect("...")` so parser methods like
+# `StringReader::expect('@')` are not miscounted.
+# 242 -> 212: Wave21 eliminated all 30 production unwrap/expect sites across
+# src/fortress_monument.rs (-16), src/single_piece_structures.rs (-8), and
+# src/mineshaft_layout.rs (-6).
+count_prod_unwraps() {
+  local files=()
+  local f
+  for f in src/*.rs; do
+    case "$f" in
+      *test*) continue ;;
+    esac
+    files+=("$f")
+  done
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo 0
+    return
+  fi
+  awk '
+    FNR == 1 { skip_depth = 0; pending_cfg_test = 0 }
+    {
+      line = $0
+      sub(/\/\/.*/, "", line)
+      if (skip_depth > 0) {
+        tmp = line; o = gsub(/\{/, "", tmp)
+        tmp = line; c = gsub(/\}/, "", tmp)
+        skip_depth += o - c
+        if (skip_depth < 0) skip_depth = 0
+        next
+      }
+      if (line ~ /^[[:space:]]*#\[cfg\(.*test.*\)\]/) {
+        pending_cfg_test = 1
+        next
+      }
+      if (pending_cfg_test) {
+        if (line ~ /\{/) {
+          tmp = line; o = gsub(/\{/, "", tmp)
+          tmp = line; c = gsub(/\}/, "", tmp)
+          skip_depth = o - c
+          if (skip_depth < 0) skip_depth = 0
+          pending_cfg_test = 0
+          next
+        } else if (line ~ /;/) {
+          pending_cfg_test = 0
+          next
+        } else {
+          next
+        }
+      }
+      tmp = line
+      total += gsub(/\.unwrap\(\)|\.expect\("/, "", tmp)
+    }
+    END { print total + 0 }
+  ' "${files[@]}"
+}
+
+report "production .unwrap()/.expect() calls in src/" \
+  "$(count_prod_unwraps)" 212 \
+  "Production paths should handle None/Err gracefully rather than panicking; lower this ceiling as sites are retired."
+
 # Workspace-wide ratchets. These count every .rs in the repo — root src/ plus
 # all standalone crates and tools/ — so a regression cannot hide in a crate the
 # root-src counters never see. Baselines are the exact counts on main; lowering

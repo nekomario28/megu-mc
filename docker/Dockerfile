@@ -112,4 +112,6 @@ RUN chmod 0755 /usr/local/bin/megu /usr/local/bin/megu-init \
 USER megu
 WORKDIR /data
 EXPOSE 25565/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python3", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 25565), timeout=3); s.close()"]
 ENTRYPOINT ["/opt/megu/entrypoint.sh"]

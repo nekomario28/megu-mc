@@ -26,6 +26,20 @@ Please include:
 
 We aim to acknowledge reports within **7 days** and coordinate a fix before public disclosure.
 
+## Incident Response & Disclosure Process
+
+1. **Acknowledgment**: Maintainers aim to confirm receipt within **7 days** (faster for actively exploited or critical network/authentication issues) in the private GitHub Security Advisory thread or via email.
+2. **Severity Triage**: Confirmed reports are prioritized by exploitability and impact:
+   - **Critical / High**: Unauthenticated remote crash or denial of service, memory-safety or mod-sandbox escapes, online-mode / Velocity-forwarding authentication bypasses, or silent world-save corruption.
+   - **Medium / Low**: Authenticated-only denial of service, operator permission boundary defects, or crash-report redaction leaks.
+3. **Coordinated Fix & Advisory Publication**:
+   - Fixes are developed and verified privately (typically in a temporary GitHub Security Advisory fork), with the reporter invited to validate the patch before release where feasible.
+   - Once a patched release tag is published, maintainers publish a **GitHub Security Advisory** (requesting a CVE when appropriate) documenting affected versions, root cause, fixed versions, and reporter credit (unless anonymity is requested).
+   - Coordinated disclosure follows a standard embargo window (up to **90 days**, or earlier once a fix and operator mitigation are available).
+4. **Operator Mitigation & Rollback Guidance**:
+   - Advisories include interim operator mitigations whenever available (such as restricting `MEGU_BIND_ADDR` to loopback, enabling `MEGU_ALLOWLIST`, enforcing `MEGU_ONLINE_MODE=1` or Velocity proxy firewalling, or disabling RCON/Query).
+   - If a deployment must be reverted during an incident, operators should follow the [Version rollback procedure](docs/operator-guide.md#version-rollback-procedure) using a pre-upgrade cold backup and a pinned known-good release tag.
+
 ## Scope
 
 ### In Scope

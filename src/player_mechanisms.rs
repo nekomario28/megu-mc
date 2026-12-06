@@ -1898,13 +1898,6 @@ fn tool_base_mining_speed(item: &str) -> f32 {
         .unwrap_or(spec.default_mining_speed)
 }
 
-/// The block-aware entry point's only caller today is the test-only `mining_tool_speed`:
-/// `menus_and_items::tool_dig_speed` already prefers the held stack's own `minecraft:tool`
-/// component, and its legacy band arm has no block state to pass. The seam is pinned so the
-/// `Tool.getSpeed` walk stays type-checked instead of reading as unused code — the way this
-/// file pins its other loader seams.
-const _: fn(&str, u32) -> Option<f32> = tool_speed_for_block;
-
 fn mining_speed_after_modifiers(
     base_speed: f32,
     apply_efficiency: bool,
@@ -2062,7 +2055,6 @@ fn instant_mining_break(speed: f32, block_hardness: f32, can_harvest: bool) -> b
 /// so the evaluator stays pure: the held item's `minecraft:tool` component
 /// answers the base speed, then Efficiency, the dig-speed effect, Mining
 /// Fatigue, the water penalty and the airborne penalty apply in that order.
-#[cfg(all(test, megu_vanilla_data))]
 #[derive(Clone, Copy, Debug, Default)]
 struct MiningSpeedContext<'a> {
     /// Held item name, e.g. "diamond_pickaxe"; anything without a tool
@@ -2088,7 +2080,6 @@ struct MiningSpeedContext<'a> {
 /// item's speed against `block`, through the same `Tool.getSpeed` walk production uses
 /// (`tool_speed_for_block`). An item with no tool component, or a block name the palette
 /// does not carry, mines at the bare-hand speed.
-#[cfg(all(test, megu_vanilla_data))]
 fn mining_tool_speed(item: &str, block: &str) -> f32 {
     name_to_state(block)
         .and_then(|state| tool_speed_for_block(item, state))
@@ -2100,7 +2091,6 @@ fn mining_tool_speed(item: &str, block: &str) -> f32 {
 /// `MobEffectUtil.getDigSpeedAmplification` (the stronger of Haste and Conduit
 /// Power), the Mining Fatigue switch table, the /5 water penalty without Aqua
 /// Affinity, and the /5 airborne penalty.
-#[cfg(all(test, megu_vanilla_data))]
 fn vanilla_destroy_speed(ctx: &MiningSpeedContext) -> f32 {
     evaluate_break_profile(&MiningInputs {
         base_speed: mining_tool_speed(ctx.held_item, ctx.block),
