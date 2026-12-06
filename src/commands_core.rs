@@ -3714,125 +3714,38 @@ fn block_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(builtin_block_tags()))
 }
+/// Resolve the bare (`minecraft:`-stripped) member names of a vanilla block
+/// tag directly from the loaded [`BReg`] datapack tag table (`tag_members` +
+/// `default_state`).
+fn breg_tag_block_names(tag: &str) -> Vec<String> {
+    let Some(reg) = breg() else {
+        return Vec::new();
+    };
+    reg.tag_members(tag)
+        .iter()
+        .map(|&bi| {
+            let name = reg.name_of(reg.default_state(bi));
+            name.strip_prefix("minecraft:").unwrap_or(name).to_owned()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 fn builtin_block_tags() -> HashMap<String, Vec<String>> {
-    [
-        (
-            "logs",
-            &[
-                "oak_log",
-                "spruce_log",
-                "birch_log",
-                "jungle_log",
-                "acacia_log",
-                "dark_oak_log",
-                "mangrove_log",
-                "cherry_log",
-                "crimson_stem",
-                "warped_stem",
-                "oak_wood",
-                "spruce_wood",
-                "birch_wood",
-                "jungle_wood",
-                "acacia_wood",
-                "dark_oak_wood",
-                "mangrove_wood",
-                "cherry_wood",
-                "crimson_hyphae",
-                "warped_hyphae",
-            ][..],
-        ),
-        (
-            "planks",
-            &[
-                "oak_planks",
-                "spruce_planks",
-                "birch_planks",
-                "jungle_planks",
-                "acacia_planks",
-                "dark_oak_planks",
-                "mangrove_planks",
-                "cherry_planks",
-                "crimson_planks",
-                "warped_planks",
-            ][..],
-        ),
-        (
-            "leaves",
-            &[
-                "oak_leaves",
-                "spruce_leaves",
-                "birch_leaves",
-                "jungle_leaves",
-                "acacia_leaves",
-                "dark_oak_leaves",
-                "mangrove_leaves",
-                "cherry_leaves",
-                "azalea_leaves",
-            ][..],
-        ),
-        (
-            "wool",
-            &[
-                "white_wool",
-                "orange_wool",
-                "magenta_wool",
-                "light_blue_wool",
-                "yellow_wool",
-                "lime_wool",
-                "pink_wool",
-                "gray_wool",
-                "light_gray_wool",
-                "cyan_wool",
-                "purple_wool",
-                "blue_wool",
-                "brown_wool",
-                "green_wool",
-                "red_wool",
-                "black_wool",
-            ][..],
-        ),
-        ("sand", &["sand", "red_sand"][..]),
-        (
-            "dirt",
-            &[
-                "dirt",
-                "grass_block",
-                "podzol",
-                "mycelium",
-                "coarse_dirt",
-                "rooted_dirt",
-                "moss_block",
-                "mud",
-                "muddy_mangrove_roots",
-            ][..],
-        ),
-        (
-            "flowers",
-            &[
-                "dandelion",
-                "poppy",
-                "allium",
-                "cornflower",
-                "torchflower",
-                "sunflower",
-                "lilac",
-                "peony",
-                "red_tulip",
-                "orange_tulip",
-                "white_tulip",
-                "pink_tulip",
-            ][..],
-        ),
-        ("crops", &["wheat", "carrots", "potatoes", "beetroots"][..]),
-    ]
-    .iter()
-    .map(|(k, v)| {
-        (
-            format!("minecraft:{}", k),
-            v.iter().map(|s| s.to_string()).collect(),
-        )
-    })
-    .collect()
+    const DEFAULT_BLOCK_TAGS: [&str; 8] = [
+        "minecraft:logs",
+        "minecraft:planks",
+        "minecraft:leaves",
+        "minecraft:wool",
+        "minecraft:sand",
+        "minecraft:dirt",
+        "minecraft:flowers",
+        "minecraft:crops",
+    ];
+    DEFAULT_BLOCK_TAGS
+        .iter()
+        .map(|&tag| (tag.to_owned(), breg_tag_block_names(tag)))
+        .collect()
 }
 
 // datapack entity loot tables: data/<ns>/loot_table[s]/entities/<mob>.json
@@ -17108,5 +17021,28 @@ mod gcmd2c_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|candidate| candidate.eid != client.eid);
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w15_server_tag_migration_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_block_and_item_tags_resolve_from_breg() {
+        let blocks = builtin_block_tags();
+        let items = builtin_item_tags();
+        for tag in ["minecraft:logs", "minecraft:planks", "minecraft:wool"] {
+            let b_members = blocks.get(tag).expect("block tag present");
+            let i_members = items.get(tag).expect("item tag present");
+            assert!(!b_members.is_empty(), "{tag} must resolve members from BReg");
+            assert_eq!(b_members, i_members, "{tag} item seed mirrors BReg block tag");
+        }
+        assert!(blocks["minecraft:logs"].iter().any(|m| m == "oak_log"));
+        assert!(blocks["minecraft:logs"].iter().any(|m| m == "warped_stem"));
+        assert!(blocks["minecraft:planks"].iter().any(|m| m == "oak_planks"));
+        assert!(blocks["minecraft:planks"].iter().any(|m| m == "bamboo_planks"));
+        assert!(blocks["minecraft:wool"].iter().any(|m| m == "white_wool"));
+        assert!(blocks["minecraft:wool"].iter().any(|m| m == "red_wool"));
     }
 }

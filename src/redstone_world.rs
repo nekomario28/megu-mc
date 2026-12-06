@@ -1216,7 +1216,7 @@ impl<W: RedstoneBlockWorld> RedstoneWorldAdapter<'_, W> {
         now: u64,
     ) {
         let air = state_from_rs_block(self.reg, &RsBlock::Air)
-            .unwrap_or_else(|| self.reg.state_of("air", None));
+            .unwrap_or_else(|| self.reg.state_of("minecraft:air", None));
         let push_dir = if extending { facing } else { facing.opposite() };
         for &cell in plan.to_destroy.iter().rev() {
             let state = self.world.state_at(cell);
@@ -1358,7 +1358,7 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
             return;
         }
         let air = state_from_rs_block(self.reg, &RsBlock::Air)
-            .unwrap_or_else(|| self.reg.state_of("air", None));
+            .unwrap_or_else(|| self.reg.state_of("minecraft:air", None));
         self.world.apply_redstone_change(pos, air, None);
         self.world.ignite_tnt_cell(pos);
     }
@@ -1386,7 +1386,7 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
         now: u64,
     ) -> bool {
         let air = state_from_rs_block(self.reg, &RsBlock::Air)
-            .unwrap_or_else(|| self.reg.state_of("air", None));
+            .unwrap_or_else(|| self.reg.state_of("minecraft:air", None));
         let head = pos.relative(facing);
         let sticky = matches!(
             self.redstone_block(pos),

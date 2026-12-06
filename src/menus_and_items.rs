@@ -20689,75 +20689,19 @@ fn item_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(builtin_item_tags()))
 }
-// DEBT (AGENTS.md exception): the vanilla owner is the jar's
-// `data/minecraft/tags/item/*.json`, which this tree does not extract: block tags are
-// loaded from the mounted datapack (`datapack.rs`), item tags are not, so this table is
-// the fallback the fuel/recipe tag checks read when no pack carries them. The missing
-// extractor is an item-tag export from the pinned jar (resource tier) loaded through the
-// same tag machinery as the block tags; until then a data-driven rewrite would silently
-// turn every vanilla item-tag membership into "not a member".
+/// Fallback item-tag seed derived from the loaded [`BReg`] block tags for
+/// vanilla tags whose item members mirror their block-tag counterparts
+/// (`#minecraft:planks`, `#minecraft:logs`, `#minecraft:wool`).
 fn builtin_item_tags() -> HashMap<String, Vec<String>> {
-    [
-        (
-            "planks",
-            &[
-                "oak_planks",
-                "spruce_planks",
-                "birch_planks",
-                "jungle_planks",
-                "acacia_planks",
-                "dark_oak_planks",
-                "mangrove_planks",
-                "cherry_planks",
-                "crimson_planks",
-                "warped_planks",
-            ][..],
-        ),
-        (
-            "logs",
-            &[
-                "oak_log",
-                "spruce_log",
-                "birch_log",
-                "jungle_log",
-                "acacia_log",
-                "dark_oak_log",
-                "mangrove_log",
-                "cherry_log",
-                "crimson_stem",
-                "warped_stem",
-            ][..],
-        ),
-        (
-            "wool",
-            &[
-                "white_wool",
-                "orange_wool",
-                "magenta_wool",
-                "light_blue_wool",
-                "yellow_wool",
-                "lime_wool",
-                "pink_wool",
-                "gray_wool",
-                "light_gray_wool",
-                "cyan_wool",
-                "purple_wool",
-                "blue_wool",
-                "brown_wool",
-                "green_wool",
-                "red_wool",
-                "black_wool",
-            ][..],
-        ),
-    ]
-    .iter()
-    .map(|(k, v)| {
-        (
-            format!("minecraft:{}", k),
-            v.iter().map(|s| s.to_string()).collect(),
-        )
-    })
-    .collect()
+    const DEFAULT_ITEM_TAGS: [&str; 3] = [
+        "minecraft:planks",
+        "minecraft:logs",
+        "minecraft:wool",
+    ];
+    DEFAULT_ITEM_TAGS
+        .iter()
+        .map(|&tag| (tag.to_owned(), breg_tag_block_names(tag)))
+        .collect()
 }
 
 // datapack crafting recipes (data/<ns>/recipe/**.json)

@@ -5768,6 +5768,13 @@ fn beehive_block(reg: &crate::block_registry::BReg, state: u32) -> bool {
         || matches!(reg.name_of(state), "minecraft:beehive" | "minecraft:bee_nest")
 }
 
+/// `BeaconBlockEntity.updateBase` checks `#minecraft:beacon_base_blocks` rather
+/// than a hardcoded block-name list so datapacks/mods can extend valid pyramid
+/// materials.
+fn beacon_base_block(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    reg.in_tag(state, "minecraft:beacon_base_blocks")
+}
+
 /// What the live dig path needs after a beehive cell breaks, mirroring
 /// `BeehiveBlock.playerDestroy` → `BeehiveBlockEntity.tryEnterHive`/`on_break`.
 pub(crate) struct BeehiveBreak {
@@ -6059,10 +6066,7 @@ pub(crate) fn tick_world_block_entities(
                 // the 80-tick effect application below is gated on the beam.
                 beacon.levels = beacon_pyramid_levels(y, dim.min_y(), |dx, dy, dz| {
                     let state = block_at_dim(dim, x + dx, y + dy, z + dz);
-                    matches!(reg.name_of(state),
-                        "minecraft:iron_block" | "minecraft:gold_block" |
-                        "minecraft:diamond_block" | "minecraft:emerald_block" |
-                        "minecraft:netherite_block")
+                    beacon_base_block(reg, state)
                 });
                 if beacon.levels == 0 || beacon.primary_effect.is_none() || nearby_players.is_empty() {
                     continue;
@@ -6111,10 +6115,7 @@ pub(crate) fn tick_world_block_entities(
                 // when `game_time % 40 == 0`.
                 let Some(reg) = reg else { continue };
                 let count = ConduitState::scan_frame_blocks(
-                    |dx, dy, dz| {
-                        reg.name_of(block_at_dim(dim, x + dx, y + dy, z + dz))
-                            == "minecraft:water"
-                    },
+                    |dx, dy, dz| reg.has_water(block_at_dim(dim, x + dx, y + dy, z + dz)),
                     |dx, dy, dz| {
                         matches!(
                             reg.name_of(block_at_dim(dim, x + dx, y + dy, z + dz)),
@@ -6132,12 +6133,12 @@ pub(crate) fn tick_world_block_entities(
                         .iter()
                         .map(|at| {
                             let wet = raining
-                                || reg.name_of(block_at_dim(
+                                || reg.has_water(block_at_dim(
                                     dim,
                                     at[0].floor() as i32,
                                     at[1].floor() as i32,
                                     at[2].floor() as i32,
-                                )) == "minecraft:water";
+                                ));
                             (at[0], at[1], at[2], wet)
                         })
                         .collect();
@@ -8678,12 +8679,9 @@ fn precipitation_all_water_neighbors(
     y: i32,
     z: i32,
 ) -> bool {
-    [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dz)| {
-        matches!(
-            reg.fluid_name(block_at_cached_dim(dim, x + dx, y, z + dz)),
-            "minecraft:water" | "minecraft:flowing_water"
-        )
-    })
+    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .iter()
+        .all(|&(dx, dz)| reg.has_water(block_at_cached_dim(dim, x + dx, y, z + dz)))
 }
 
 /// `getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos)`: `height_at_cached_dim`
@@ -14701,6 +14699,28 @@ fn unpack_block_pos(packed: i64) -> BlockPos {
 /// cells whose contents pass the absorb predicate expand the frontier. The
 /// sponge position itself always expands. Returns the absorbed positions in
 /// BFS order (does not include the sponge cell).
+/// What a sponge replaces one wet cell with: drying `waterlogged=true` in
+/// place, clearing water/aquatic plants/bubble columns to air, or `None` when
+/// the cell holds no absorbable water.
+fn sponge_dry_replacement(reg: &crate::block_registry::BReg, st: u32) -> Option<u32> {
+    if reg.is_air(st) {
+        return None;
+    }
+    if reg.get_prop(st, "waterlogged").as_deref() == Some("true") {
+        return Some(reg.with_prop(st, "waterlogged", "false"));
+    }
+    let removable = matches!(
+        reg.name_of(st),
+        "minecraft:water"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:bubble_column"
+    );
+    removable.then(|| reg.state_of("minecraft:air", None))
+}
+
 pub(crate) fn sponge_absorb_water(dim: DimId, sponge: BlockPos) -> Vec<BlockPos> {
     let Some(reg) = breg() else { return Vec::new() };
     let mut reader = DimFluidReader(dim);
@@ -14710,26 +14730,11 @@ pub(crate) fn sponge_absorb_water(dim: DimId, sponge: BlockPos) -> Vec<BlockPos>
     let mut absorbed = Vec::with_capacity(plan.len());
     for &(x, y, z) in plan.iter() {
         let st = block_at_dim(dim, x, y, z);
-        if reg.is_air(st) {
+        let Some(next) = sponge_dry_replacement(reg, st) else {
             continue;
-        }
-        let removable = matches!(
-            reg.name_of(st),
-            "minecraft:water"
-                | "minecraft:kelp"
-                | "minecraft:kelp_plant"
-                | "minecraft:seagrass"
-                | "minecraft:tall_seagrass"
-                | "minecraft:bubble_column"
-        );
-        if !removable && !reg.has_water(st) {
-            continue;
-        }
-        if reg.get_prop(st, "waterlogged").as_deref() == Some("true") {
-            set_block_dim(dim, x, y, z, reg.with_prop(st, "waterlogged", "false"));
-        } else if removable {
-            set_block_dim(dim, x, y, z, reg.state_of("minecraft:air", None));
-        }
+        };
+        set_block_dim(dim, x, y, z, next);
+        note_block_update_dim(dim, x, y, z, next);
         absorbed.push((x, y, z));
     }
     absorbed
@@ -16869,5 +16874,51 @@ mod block_overlay {
                 assert!(!weather_sunlight_tick_armed());
             }
         }
+    }
+}
+
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w14_server_dedup_tags_tests {
+    use super::*;
+
+    #[test]
+    fn beacon_base_block_uses_vanilla_tag() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        for name in [
+            "minecraft:iron_block",
+            "minecraft:gold_block",
+            "minecraft:diamond_block",
+            "minecraft:emerald_block",
+            "minecraft:netherite_block",
+        ] {
+            assert!(
+                beacon_base_block(reg, reg.state_of(name, None)),
+                "{name} must be in #minecraft:beacon_base_blocks"
+            );
+        }
+        assert!(!beacon_base_block(reg, reg.state_of("minecraft:stone", None)));
+    }
+
+    #[test]
+    fn sponge_dry_replacement_dries_waterlogged_and_clears_water() {
+        let _guard = world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = breg().expect("vanilla block registry");
+        let air = reg.state_of("minecraft:air", None);
+        let water = reg.state_of("minecraft:water", None);
+        let seagrass = reg.state_of("minecraft:seagrass", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let wet_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "waterlogged", "true");
+        let dry_slab = reg.with_prop(wet_slab, "waterlogged", "false");
+
+        assert_eq!(sponge_dry_replacement(reg, water), Some(air));
+        assert_eq!(sponge_dry_replacement(reg, seagrass), Some(air));
+        assert_eq!(sponge_dry_replacement(reg, wet_slab), Some(dry_slab));
+        assert_eq!(sponge_dry_replacement(reg, dry_slab), None);
+        assert_eq!(sponge_dry_replacement(reg, stone), None);
+        assert_eq!(sponge_dry_replacement(reg, air), None);
     }
 }

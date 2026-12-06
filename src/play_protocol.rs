@@ -15244,10 +15244,11 @@ struct NonPlayerPortalArrival {
 /// `findDimensionEntryPoint` lands; neither arm rotates the motion.
 fn non_player_end_arrival(dim: DimId, motion: [f64; 3]) -> NonPlayerPortalArrival {
     if dim == DimId::End {
-        let (x, y, z, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let safe = resolve_safe_world_spawn_pos(DimId::Overworld, w);
         return NonPlayerPortalArrival {
             dim: DimId::Overworld,
-            position: (x, y, z),
+            position: (safe.0, safe.1, safe.2),
             motion,
         };
     }
@@ -40949,5 +40950,31 @@ mod w11_ac_place_mining_tests {
         assert_eq!(picked.0, 11);
         assert_eq!(picked.1, 36);
         assert_eq!(picked.2, vec![(1, vec![0xAA])]);
+    }
+}
+
+
+#[cfg(test)]
+mod w15_server_spawn_exec_tests {
+    use super::*;
+
+    #[test]
+    fn non_player_end_arrival_resolves_safe_overworld_spawn() {
+        let _guard = world_guard();
+        let saved_spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_safe = SAFE_WORLD_SPAWN_ACTIVE.swap(true, Ordering::Relaxed);
+        let raw = (12.5, 64.0, -8.5, 0.0);
+        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = raw;
+
+        let expected = resolve_safe_world_spawn_pos(DimId::Overworld, raw);
+        let motion = [0.25, -0.1, 0.5];
+        let arrival = non_player_end_arrival(DimId::End, motion);
+
+        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = saved_spawn;
+        SAFE_WORLD_SPAWN_ACTIVE.store(saved_safe, Ordering::Relaxed);
+
+        assert_eq!(arrival.dim, DimId::Overworld);
+        assert_eq!(arrival.position, (expected.0, expected.1, expected.2));
+        assert_eq!(arrival.motion, motion);
     }
 }

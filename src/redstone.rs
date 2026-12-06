@@ -3310,9 +3310,9 @@ mod redstone_tests {
                     | "lightning_rod"
                     | "tnt"
                     | "note_block"
-            ) || name.ends_with("_button")
-                || name.ends_with("pressure_plate")
-                || name.ends_with("detector_rail")
+            ) || name == "detector_rail"
+                || reg.in_tag(start, "minecraft:buttons")
+                || reg.in_tag(start, "minecraft:pressure_plates")
                 || reg.in_tag(start, "minecraft:doors")
                 || reg.in_tag(start, "minecraft:trapdoors")
                 || reg.in_tag(start, "minecraft:fence_gates");
@@ -3321,7 +3321,7 @@ mod redstone_tests {
             // them, `state_from_rs_block` refuses to guess the missing
             // property, and the host writes their state directly.
             let read_only =
-                name.ends_with("pressure_plate") || name.ends_with("detector_rail");
+                reg.in_tag(start, "minecraft:pressure_plates") || name == "detector_rail";
             if name == "redstone_wire" {
                 assert_eq!(len, 16 * 3u32.pow(4), "wire power and connection states");
             }
