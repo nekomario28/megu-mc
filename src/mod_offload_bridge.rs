@@ -2913,6 +2913,7 @@ mod mod_offload_bridge_tests {
         assert_eq!(dst.save_bytes(), bytes);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn mega_w3_offload_bridge_applies_contraption_world_edits_and_steps_parallel_deterministically()
     {

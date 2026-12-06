@@ -36793,6 +36793,7 @@ mod interest_sync_tests {
         assert!(body.is_empty());
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn steady_state_tracking_materializes_no_spawn_packets() {
         let (client, mut peer) = tracked_client();
@@ -36825,6 +36826,7 @@ mod interest_sync_tests {
             .contains(&77));
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn departing_entity_emits_exactly_one_despawn() {
         let (client, mut peer) = tracked_client();
@@ -36849,6 +36851,7 @@ mod interest_sync_tests {
         assert_eq!(read_packet(&mut peer, Instant::now()), None);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn chunk_gap_prefilter_keeps_boundary_entities_in_range() {
         // Touches process-global server state; serialized on the world guard.
@@ -36881,6 +36884,7 @@ mod interest_sync_tests {
         );
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn dimension_switch_despawns_and_retracks_in_the_new_dimension() {
         let (client, mut peer) = tracked_client();

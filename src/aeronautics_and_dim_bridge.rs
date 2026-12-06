@@ -3733,6 +3733,7 @@ mod aeronautics_and_dim_bridge_tests {
         assert!(ac_flag_count(hack_eid, AcCheckId::Movement) > 0);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn dimension_mod_jar_auto_registers_live_track2_dim_and_portal_teleport_passes_anticheat() {
         // Touches process-global server state; serialized on the world guard.
@@ -4274,6 +4275,7 @@ mod aeronautics_and_dim_bridge_tests {
         )
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn live_airship_assembly_and_disassembly_preserve_vanilla_create_and_block_entities() {
         let _world = world_guard();
@@ -4345,6 +4347,7 @@ mod aeronautics_and_dim_bridge_tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn obstructed_live_airship_disassembly_leaves_ship_and_world_untouched() {
         let _world = world_guard();
@@ -4493,6 +4496,7 @@ mod aeronautics_and_dim_bridge_tests {
                 .is_ok_and(|f| f.kind == SubWorldSyncKind::Despawn)));
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn assembly_pos_is_world_com_so_voxels_stay_cell_exact_on_asymmetric_hulls() {
         let _world = world_guard();

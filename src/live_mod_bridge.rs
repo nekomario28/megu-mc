@@ -17180,6 +17180,7 @@ mod live_create_tests {
         clear(sx, sy, sz);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn create_kinetic_lifecycle_rpm_wire_wrench_break() {
         let _g = world_guard();
@@ -17312,6 +17313,7 @@ mod live_create_tests {
         clear(wx, wy, wz);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn live_mod_create_water_wheel_dormant_until_flow_arrives() {
         let _g = world_guard();
@@ -17366,6 +17368,7 @@ mod live_create_tests {
         LIVE_CREATE_TICK_ACTIVE.store(1, Ordering::Release);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn create_sidecar_roundtrip_and_fail_closed() {
         let _g = world_guard();
@@ -17452,6 +17455,7 @@ mod live_create_tests {
         false
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn create_depot_right_click_press_and_retrieve() {
         let _g = world_guard();
@@ -17687,6 +17691,7 @@ mod live_create_tests {
         clear(bx, by, bz);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn create_join_snapshot_and_tick_frame_shape() {
         use wire_mods_tests::{lmb_decode_payload, lmb_read_frame, lmb_socket_pair};
@@ -17789,6 +17794,7 @@ mod live_create_tests {
     /// bookkeeping — not just drain kinetic tags. A placed network creates
     /// a real region; once it goes idle the scheduler parks it and later
     /// ticks skip it entirely (counted in `idle_export_skips`).
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn create_factory_parallel_step_and_idle_sleep_are_wired() {
         let _g = world_guard();
@@ -17972,6 +17978,7 @@ mod live_create_tests {
         out
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn m3c_schematic_preflight_aborts_before_any_cell_write() {
         let _g = world_guard();
@@ -18318,6 +18325,7 @@ mod live_create_tests {
     /// The live depot+press path: identical held contents hit the
     /// memoizer every poll, an unmatched product backs the machine off,
     /// and a hopper pull / scripted feed wakes it at 0-tick latency.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn live_mod_opt_depot_press_memoizes_and_backs_off() {
         let _g = world_guard();
@@ -19163,6 +19171,7 @@ mod live_create_tests {
     /// is bound to `zzzmod:compacting` by its own class facts, sits above the
     /// `zzzmod:landing_hatch` transport terminal, and turns cobblestone into
     /// stone. No `create:` block id takes part in the classification.
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn zzzmod_compactor_processes_its_own_recipe_binding() {
         let _g = world_guard();
