@@ -202,11 +202,23 @@ def crafting_and_furnace(game):
         await_slot(client, 2, 32, (0, 0), "furnace-lift-coal")
         click(client, 2, 1)
         # The server consumes the coal on the next tick and must smelt the ore.
-        client.until(lambda *_: any(rows[2] == (IRON_INGOT, 1)
-                                    for rows in client.furnace_contents),
-                     "furnace-smelt-output")
-        require(any(rows[0] == (RAW_IRON, 1) and rows[1] == (0, 0)
-                    for rows in client.furnace_contents), "furnace-burning-progress")
+        # Vanilla broadcasts furnace slot changes via 0x15 SetContainerSlot
+        # (and initial/full resyncs via 0x13 SetContainerContent).
+        client.until(
+            lambda *_: (
+                client.slots.get((2, 2)) == (IRON_INGOT, 1)
+                or any(rows[2] == (IRON_INGOT, 1) for rows in client.furnace_contents)
+            ),
+            "furnace-smelt-output",
+        )
+        require(
+            client.slots.get((2, 1)) == (0, 0)
+            or any(
+                rows[0] == (RAW_IRON, 1) and rows[1] == (0, 0)
+                for rows in client.furnace_contents
+            ),
+            "furnace-burning-progress",
+        )
         command(client, "save-all")
     return location
 

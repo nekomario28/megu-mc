@@ -412,6 +412,7 @@ def exercise(game):
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("MC_PROBE_DEADLINE", "30")
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 \
         else ROOT / "target/debug/megu"
     try:

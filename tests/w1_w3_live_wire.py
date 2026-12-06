@@ -150,6 +150,10 @@ def live_server(binary, root, extra_env=None):
                          ("assets", ROOT / "assets")):
         if not (root / link).exists():
             (root / link).symlink_to(target, target_is_directory=target.is_dir())
+    vanilla_pack = ROOT / "datapacks/vanilla"
+    if vanilla_pack.is_dir() and not (root / "datapacks").exists():
+        (root / "datapacks").mkdir()
+        (root / "datapacks/vanilla").symlink_to(vanilla_pack, target_is_directory=True)
     game = port()
     # The binary negotiates vanilla's 256-byte compression threshold by default;
     # protocol767.Client speaks that framing, so the default stays enabled.
@@ -221,7 +225,7 @@ def admission_and_console(binary, root):
             reader = client.command("team add red", "Created team red", 0x60)
             require(decode_team(reader.data) == ("red", 0, []), "team-add-wire")
             ticking = len(client.play.get(0x71, ()))
-            reader = client.command("tick freeze", "Froze the game", 0x71)
+            reader = client.command("tick freeze", "Froze the game", 0x71, index=ticking)
             require(decode_ticking_state(reader.data)[1] is True, "tick-freeze-wire")
             reader = client.command("tick unfreeze", "The game is no longer frozen",
                                     0x71, index=ticking + 1)

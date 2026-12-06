@@ -1004,6 +1004,9 @@ impl DatapackContent {
             })
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| rel.to_owned());
+        let announce_to_chat = parsed.get("display").is_some_and(|d| {
+            !matches!(d.get("announce_to_chat"), Some(crate::json::J::Num(n)) if *n == 0.0)
+        });
         if !criteria.is_empty() {
             self.advancements
                 .insert(key.clone(), Advancement { title, criteria });
@@ -1012,6 +1015,7 @@ impl DatapackContent {
                 AdvancementExtras {
                     requirements,
                     predicates,
+                    announce_to_chat: Some(announce_to_chat),
                 },
             );
         }
@@ -4047,6 +4051,9 @@ struct AdvancementExtras {
     /// preserves item/entity/location/recipe predicates even when a trigger
     /// currently supplies only part of that runtime context.
     predicates: HashMap<String, crate::json::J>,
+    /// Vanilla `DisplayInfo.shouldAnnounceChat()`: `Some(false)` for display-less
+    /// recipe advancements or advancements with `display.announce_to_chat: false`.
+    announce_to_chat: Option<bool>,
 }
 fn advancements() -> &'static Mutex<HashMap<String, Advancement>> {
     static R: OnceLock<Mutex<HashMap<String, Advancement>>> = OnceLock::new();
@@ -4990,7 +4997,13 @@ fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
             .get(&id)
             .map(|a| a.title.clone())
             .unwrap_or(id.clone());
-        if GR_ANNOUNCE_ADVANCEMENTS.load(Ordering::Relaxed) != 0 {
+        let should_announce = advancement_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .and_then(|extra| extra.announce_to_chat)
+            .unwrap_or(true);
+        if should_announce && GR_ANNOUNCE_ADVANCEMENTS.load(Ordering::Relaxed) != 0 {
             let line = system_chat(&format!("{} has made the advancement [{}]", pname, t));
             broadcast_packet(-1, 0x6c, &line);
         }
