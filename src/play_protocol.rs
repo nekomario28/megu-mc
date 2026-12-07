@@ -22912,87 +22912,9 @@ fn play_c2s_world_interaction(
                         return PlayPacketControl::Skip;
                     }
                 }
-                if item == 908 && (src == 80 || src == 96) {
-                    // Persistent claims: filling a bucket removes the
-                    // source cell — a block modification.
-                    if !can_player_modify_block(
-                        dim,
-                        x,
-                        z,
-                        &me.name,
-                        client_permission_level(&me),
-                    ) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                        return PlayPacketControl::Skip;
-                    }
-                    let fi = if src == 80 { 909 } else { 910 };
-                    set_block_dim(dim, x, y, z, 0);
-                    note_block_update_dim(dim, x, y, z, 0);
-                    if cnt > 1 {
-                        {
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                            inv.insert(held_player_menu_slot(held_slot), (908, cnt - 1, _hc));
-                        }
-                        let mut p = vec![0u8];
-                        write_varint(&mut p, i64::from(inv_state_next(&me)));
-                        p.extend_from_slice(&held_player_menu_slot(held_slot).to_be_bytes());
-                        p.extend_from_slice(&slot_wire(&(908, cnt - 1, Vec::new())));
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-                        // A stacked empty bucket never overwrites slot 9:
-                        // the filled bucket merges like a pickup and any
-                        // remainder is dropped in the player's dimension.
-                        player_give_or_drop_dim(&me, (fi, 1, Vec::new()));
-                    } else {
-                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        inv.insert(held_player_menu_slot(held_slot), (fi, 1, Vec::new()));
-                        drop(inv);
-                        let mut p = vec![0u8];
-                        write_varint(&mut p, i64::from(inv_state_next(&me)));
-                        p.extend_from_slice(&held_player_menu_slot(held_slot).to_be_bytes());
-                        p.extend_from_slice(&slot_wire(&(fi, 1, Vec::new())));
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-                    }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
-                }
-                let replaceable = matches!(
-                    block_at_dim(dim, tx, ty, tz),
-                    0 | 2005 | 2006 | 2007 | 2075 | 2077 | 10756 | 5772..=5779
-                );
-                if (item == 909 || item == 910) && replaceable {
-                    if item == 909 && dim_ultrawarm(dim) {
-                        if !can_player_modify_block(
-                            dim,
-                            tx,
-                            tz,
-                            &me.name,
-                            client_permission_level(&me),
-                        ) {
-                            ac_resync_block(&me, dim, (tx, ty, tz));
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                            return PlayPacketControl::Skip;
-                        }
-                        evaporate_water_in_ultrawarm(dim, (tx, ty, tz));
-                    } else {
-                        let st = if item == 909 { 80 } else { 96 };
-                        if !place((tx, ty, tz), st) {
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                            return PlayPacketControl::Skip;
-                        }
-                    }
-                    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        inv.insert(held_player_menu_slot(held_slot), (908, 1, Vec::new()));
-                        drop(inv);
-                        let mut p = vec![0u8];
-                        write_varint(&mut p, i64::from(inv_state_next(&me)));
-                        p.extend_from_slice(&held_player_menu_slot(held_slot).to_be_bytes());
-                        p.extend_from_slice(&slot_wire(&(908, 1, Vec::new())));
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-                    }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
-                }
+                // Fluid buckets (`bucket`, `water_bucket`, `lava_bucket`, `powder_snow_bucket`)
+                // return `InteractionResult.PASS` from `BucketItem.useOn` (`0x38`) and resolve
+                // through `BucketItem.use` (`0x39` -> `air_use_item`) with POV raycasting.
             }
             // Bed interaction resolves the pair before occupancy or respawn state.
             if default_block_use && block_registry::breg().is_some_and(|registry| {

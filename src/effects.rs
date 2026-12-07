@@ -1306,12 +1306,27 @@ pub(super) fn tick_effects(c: &Client) {
                 let delta = instant_effect_health_delta(e.id == 6, e.amp, false, 1.0);
                 // A creative player's instant damage lands on the invulnerability
                 // wall, so only the healing half can move health.
-                let harm_blocked = damage_blocked && delta < 0.0;
-                if !harm_blocked {
+                if delta > 0.0 {
                     let mh = max_hp_of(&c.name);
                     let next = (*h + delta).clamp(0.0, mh);
                     dirty2 |= next != *h;
                     *h = next;
+                } else if delta < 0.0 && !damage_blocked {
+                    // `HealOrHarmMobEffect.applyEffectTick` (`bru.a`):
+                    // `hurt(magic(), (float)(6 << amplifier))`. `magic`
+                    // bypasses armor but is reduced by Resistance and
+                    // Protection EPF and drains Absorption before real health.
+                    let taken = (f64::from(-delta)
+                        * resistance_factor
+                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
+                        as f32;
+                    let hp_damage = hurt_absorb(c, taken);
+                    if hp_damage > 0.0 {
+                        *h = (*h - hp_damage).max(0.0);
+                    }
+                    if taken > 0.0 {
+                        dirty2 = true;
+                    }
                 }
                 e.left = 0;
             }
@@ -1337,7 +1352,7 @@ pub(super) fn tick_effects(c: &Client) {
                         as f32;
                     let hp_damage = hurt_absorb(c, taken);
                     if hp_damage > 0.0 {
-                        *h = (*h - hp_damage).max(1.0);
+                        *h = (*h - hp_damage).max(0.0);
                     }
                     if taken > 0.0 {
                         dirty2 = true;
@@ -1662,6 +1677,86 @@ mod tests {
         assert!(
             (hp_after - 19.2).abs() < 1e-5,
             "Resistance I must reduce 1.0 Wither damage to 0.8 (got hp={hp_after})"
+        );
+    }
+
+    #[test]
+    fn v1211_stored_instant_damage_respects_resistance_epf_and_absorption() {
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 2.0;
+        // Protection IV on chestplate (slot 6, enchant id 27 -> EPF 4 -> 16% off).
+        let mut chest_comps = Vec::new();
+        comp_set(
+            &mut chest_comps,
+            COMP_ENCHANTMENTS,
+            enchantments_data(&[(27, 4)], true),
+        );
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(6, (1, 1, chest_comps));
+        // Stored Instant Damage I (id 6, amp 0 -> raw 6.0) + Resistance I (id 10, amp 0 -> 20% off).
+        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            Eff {
+                id: 6,
+                amp: 0,
+                left: 1,
+            },
+            Eff {
+                id: 10,
+                amp: 0,
+                left: 40,
+            },
+        ];
+        tick_effects(&client);
+        // 6.0 * 0.8 (Resistance I) * 0.84 (Protection IV) = 4.032; Absorption absorbs 2.0 -> 2.032 HP loss.
+        let want_hp = 20.0 - (6.0 * 0.8 * 0.84 - 2.0) as f32;
+        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let absorb_after = *client.absorb.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(absorb_after, 0.0, "Absorption pool must drain before HP");
+        assert!(
+            (hp_after - want_hp).abs() < 1e-4,
+            "stored Instant Damage must apply Resistance, EPF, and Absorption (got {hp_after}, want {want_hp})"
+        );
+        assert!(
+            !client
+                .effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.id == 6),
+            "stored Instant Damage must expire after its first tick"
+        );
+    }
+
+    #[test]
+    fn v1211_poison_drops_fractional_health_below_one_non_lethally() {
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.5;
+        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+            id: 18,
+            amp: 0,
+            left: 25,
+        }];
+        tick_effects(&client);
+        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            (hp_after - 0.5).abs() < 1e-5,
+            "Vanilla PoisonMobEffect drops 1.5 HP to 0.5 HP (got {hp_after})"
+        );
+
+        // Next poison tick sees hp <= 1.0 and deals no further damage.
+        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+            id: 18,
+            amp: 0,
+            left: 25,
+        }];
+        tick_effects(&client);
+        assert!(
+            (*client.hp.lock().unwrap_or_else(|e| e.into_inner()) - 0.5).abs() < 1e-5,
+            "Poison must not damage once HP is <= 1.0"
         );
     }
 

@@ -383,7 +383,7 @@ fn ao_fixture_section() -> (Section, Light) {
         ([8, 8, 9], 4),
         ([7, 8, 8], 9),
         ([9, 8, 8], 2),
-        // diagonals: -u-v, +u-v, +u+v, -u+v
+        // diagonals: -u-v, -u+v, +u+v, +u-v
         ([7, 8, 7], 13),
         ([9, 8, 7], 3),
         ([9, 8, 9], 1),
@@ -405,11 +405,13 @@ fn baked_faces_carry_four_distinct_corner_lights() {
     assert_eq!(baked.len(), 1, "one slab top quad");
     let face = &baked[0];
     assert!(face.ambient_occlusion);
-    // Each corner blends its own two side samples, its diagonal and the block's
-    // own cell (0, 6): (4+9+11+6)>>2, (15+2+3+6)>>2, (4+2+1+6)>>2, (15+9+13+6)>>2.
+    // The front cell `(8, 9, 8)` is air (`!isSolidRender`), so Vanilla `gfv$b`
+    // takes its light `(0, 15)` as the centre sample. Quad vertices for `up`
+    // (`u = z, v = x`) sit at `(+u,-v), (+u,+v), (-u,+v), (-u,-v)`:
+    // (4+9+11+15)>>2 = 9, (4+2+1+15)>>2 = 5, (15+2+3+15)>>2 = 8, (15+9+13+15)>>2 = 13.
     assert_eq!(
         face.light.map(|light| light.sky()),
-        [7, 6, 3, 10],
+        [9, 5, 8, 13],
         "four different corner samples must stay four different lights"
     );
     assert_eq!(
@@ -429,16 +431,130 @@ fn baked_face_corners_darken_independently_of_their_light() {
     let mut cache = slab_cache(true);
     let (mut section, _) = ao_fixture_section();
     // (8,8,9) and (9,8,8) are the `+u` and `+v` side samples, which belong to
-    // AO corner (+u, +v) only: quad corner 2 of the `up` face.
+    // AO corner (+u, +v) only: quad corner 1 (`x=1, z=1`) of the `up` face.
     section.set(8, 8, 9, Block::opaque_cube(2), Light::new(0, 4));
     section.set(9, 8, 8, Block::opaque_cube(3), Light::new(0, 2));
     let (_, baked) = mesh_section_with_baked_models(&section.view(), [0, 0, 0], &mut cache);
     let face = &baked[0];
-    // Levels count the full-cube samples: the (+u,+v) corner has two of four
-    // (Vanilla's 0.6 step), its neighbours one each, the far corner none.
-    assert_eq!(face.ao, [1, 1, 2, 0]);
-    // (4 + 2 + 1 + 6) >> 2 truncates to 3, it does not round up to 4.
-    assert_eq!(face.light[2].sky(), 3);
+    // Levels count the full-cube samples: the (+u,+v) corner (vertex 1) has two
+    // of four (Vanilla's 0.6 step), its neighbours one each, the far corner none.
+    assert_eq!(face.ao, [1, 2, 1, 0]);
+    // (4 + 2 + 1 + 15) >> 2 truncates to 5, it does not round up to 6.
+    assert_eq!(face.light[1].sky(), 5);
+}
+
+/// Vanilla `ModelBlockRenderer$AmbientOcclusionFace` (`gfv$b`): `+v` corners
+/// `(+u, +v)` and `(-u, +v)` must map to `face_corners` indices `2` and `3`
+/// respectively rather than swapping them.
+#[test]
+fn baked_face_ao_maps_plus_v_corners_without_swapping() {
+    let mut cache = slab_cache(true);
+    let bright = Light::new(0, 15);
+    let mut section = Section::filled(Block::AIR, bright);
+    let slab = Block::opaque_cube(0).with_shape(BlockShape::SlabBottom);
+    section.set(8, 8, 8, slab, Light::new(0, 6));
+    // Place one opaque cube solely at diagonal `(+u, +v) = (9, 8, 9)` (for
+    // `Direction::Up`, `u = z` and `v = x`). All gates at `y = 9` are air, so
+    // only quad vertex 1 at `[9.0, 8.5, 9.0]` touches this diagonal.
+    section.set(9, 8, 9, Block::opaque_cube(2), Light::new(0, 3));
+
+    let (_, baked) = mesh_section_with_baked_models(&section.view(), [0, 0, 0], &mut cache);
+    assert_eq!(baked.len(), 1);
+    let face = &baked[0];
+    assert_eq!(face.quad.positions[1], [9.0, 8.5, 9.0]);
+    assert_eq!(face.quad.positions[2], [9.0, 8.5, 8.0]);
+    assert_eq!(
+        face.ao,
+        [0, 1, 0, 0],
+        "(+u,+v) vertex 1 must receive corner 2's AO shade, not (-u,+v) vertex 2"
+    );
+    // Corner `(+u, +v)`: (15 + 15 + 3 + 15) >> 2 = 12; all other corners stay 15.
+    assert_eq!(
+        face.light.map(Light::sky),
+        [15, 12, 15, 15],
+        "(+u,+v) vertex 1 must receive corner 2's blended light, not (-u,+v) vertex 2"
+    );
+}
+
+/// Vanilla `ModelBlockRenderer$AmbientOcclusionFace` (`gfv$b`) centre-light
+/// predicate: `bits.get(0) || !frontState.isSolidRender(...)` selects the
+/// face-front cell's light; only an inset quad behind a solid-render front
+/// block falls back to the block's own cell light.
+#[test]
+fn baked_face_centre_light_matches_vanilla_is_solid_render_predicate() {
+    let own_light = Light::new(0, 4);
+    let front_light = Light::new(0, 14);
+
+    // Zero-light neighbours trigger Vanilla `blend`'s zero-substitution so
+    // every corner equals the chosen centre light directly.
+    let mut slab_cache = slab_cache(true);
+    let slab = Block::opaque_cube(0).with_shape(BlockShape::SlabBottom);
+
+    // 1. `!on_plane` + air front (`!isSolidRender`) -> front light.
+    let mut air_front = Section::filled(Block::AIR, Light::new(0, 0));
+    air_front.set(8, 8, 8, slab, own_light);
+    air_front.set(8, 9, 8, Block::AIR, front_light);
+    let (_, baked) = mesh_section_with_baked_models(&air_front.view(), [0, 0, 0], &mut slab_cache);
+    assert_eq!(baked.len(), 1);
+    assert_eq!(
+        baked[0].light, [front_light; 4],
+        "inset face with air in front must sample front cell light"
+    );
+
+    // 2. `!on_plane` + opaque full-cube front (`isSolidRender`) -> own light.
+    let mut solid_front = Section::filled(Block::AIR, Light::new(0, 0));
+    solid_front.set(8, 8, 8, slab, own_light);
+    solid_front.set(8, 9, 8, Block::opaque_cube(2), front_light);
+    let (_, baked) =
+        mesh_section_with_baked_models(&solid_front.view(), [0, 0, 0], &mut slab_cache);
+    assert_eq!(baked.len(), 1);
+    assert_eq!(
+        baked[0].light, [own_light; 4],
+        "inset face behind a solid-render block must fall back to own cell light"
+    );
+
+    // 3. `!on_plane` + cutout full-cube front (glass: collision-full, NOT
+    // `isSolidRender`) -> front light.
+    let mut glass_front = Section::filled(Block::AIR, Light::new(0, 0));
+    glass_front.set(8, 8, 8, slab, own_light);
+    let glass = Block {
+        state_id: 2,
+        flags: CUTOUT,
+        occlusion: 0,
+        ..Block::AIR
+    };
+    glass_front.set(8, 9, 8, glass, front_light);
+    let (_, baked) =
+        mesh_section_with_baked_models(&glass_front.view(), [0, 0, 0], &mut slab_cache);
+    assert_eq!(baked.len(), 1);
+    assert_eq!(
+        baked[0].light, [front_light; 4],
+        "inset face behind non-solid-render glass must sample front cell light"
+    );
+
+    // 4. `on_plane` (`bits.get(0) == true`) + opaque full-cube front -> front light.
+    let on_plane_catalog = VanillaBlockModelCatalog::new(vec![vec![
+        entry(
+            "assets/minecraft/blockstates/top_plate.json",
+            r#"{"variants":{"":{"model":"minecraft:block/top_plate"}}}"#,
+        ),
+        entry(
+            "assets/minecraft/models/block/top_plate.json",
+            r##"{"textures":{"all":"minecraft:block/oak_planks"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"}}}]}"##,
+        ),
+    ]]);
+    let mut on_plane_cache =
+        BakedBlockStateCache::new(on_plane_catalog, vec!["minecraft:top_plate".into()]);
+    let mut on_plane_section = Section::filled(Block::AIR, Light::new(0, 0));
+    on_plane_section.set(8, 8, 8, Block::opaque_cube(0), own_light);
+    on_plane_section.set(8, 9, 8, Block::opaque_cube(2), front_light);
+    let (_, baked) =
+        mesh_section_with_baked_models(&on_plane_section.view(), [0, 0, 0], &mut on_plane_cache);
+    assert_eq!(baked.len(), 1);
+    assert_eq!(
+        baked[0].light, [front_light; 4],
+        "on-plane face must sample front cell light even when front is solid-render"
+    );
 }
 
 /// `ambientocclusion: false` keeps Vanilla's `renderModelFaceFlat`: one light

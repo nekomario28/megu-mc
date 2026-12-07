@@ -21096,6 +21096,221 @@ fn is_water_source_for_surface_place(reg: &BReg, below_state: u32, target_state:
         && reg.is_air(target_state)
 }
 
+
+/// Vanilla 1.21.1 `Item.getPlayerPOVHitResult` + `BucketItem.use` (`crj.a`):
+/// - Empty `bucket`: `ClipContext.Fluid.SOURCE_ONLY` DDA raycast up to
+///   `blockInteractionRange` (`4.5` survival / `5.0` creative); picks up
+///   source `water` / `lava`, `powder_snow`, or `waterlogged=true` blocks.
+/// - Filled `water_bucket` / `lava_bucket` / `powder_snow_bucket`:
+///   `ClipContext.Fluid.NONE` DDA raycast; empties into a `waterlogged=false`
+///   or `replaceable` hit cell, otherwise the face-adjacent cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BucketRayHit {
+    pos: BlockPos,
+    face_normal: BlockPos,
+    state: u32,
+}
+
+fn bucket_pov_raycast(
+    reg: &BReg,
+    dim: DimId,
+    start: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    reach: f64,
+    source_only: bool,
+) -> Option<BucketRayHit> {
+    let yr = f64::from(yaw).to_radians();
+    let pr = f64::from(pitch).to_radians();
+    let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+    let delta = [dir[0] * reach, dir[1] * reach, dir[2] * reach];
+    let mut voxel = start.map(|v| v.floor() as i32);
+    let mut step = [0i32; 3];
+    let mut t_max = [f64::INFINITY; 3];
+    let mut t_delta = [f64::INFINITY; 3];
+    for axis in 0..3 {
+        if delta[axis] > 1.0e-12 {
+            step[axis] = 1;
+            let next = f64::from(voxel[axis]) + 1.0;
+            t_max[axis] = (next - start[axis]) / delta[axis];
+            t_delta[axis] = 1.0 / delta[axis];
+        } else if delta[axis] < -1.0e-12 {
+            step[axis] = -1;
+            t_max[axis] = (f64::from(voxel[axis]) - start[axis]) / delta[axis];
+            t_delta[axis] = -1.0 / delta[axis];
+        }
+    }
+    let mut entry_normal = [0i32; 3];
+    for _ in 0..256 {
+        let st = block_at_dim(dim, voxel[0], voxel[1], voxel[2]);
+        let hit = if source_only {
+            let fluid = reg.fluid_name(st);
+            let is_source_fluid = fluid == "minecraft:water" || fluid == "minecraft:lava";
+            let is_solid_outline = !reg.is_air(st) && !reg.is_liquid_block(st);
+            is_source_fluid || is_solid_outline
+        } else {
+            !reg.is_air(st) && !reg.is_liquid_block(st)
+        };
+        if hit {
+            return Some(BucketRayHit {
+                pos: (voxel[0], voxel[1], voxel[2]),
+                face_normal: (entry_normal[0], entry_normal[1], entry_normal[2]),
+                state: st,
+            });
+        }
+        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            0
+        } else if t_max[1] <= t_max[2] {
+            1
+        } else {
+            2
+        };
+        if !t_max[axis].is_finite() || t_max[axis] > 1.0 {
+            return None;
+        }
+        voxel[axis] += step[axis];
+        t_max[axis] += t_delta[axis];
+        entry_normal = [0; 3];
+        entry_normal[axis] = -step[axis];
+    }
+    None
+}
+
+fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
+    let Some(item_name) = item_to_name(used_item) else {
+        return false;
+    };
+    if !matches!(
+        item_name,
+        "bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket"
+    ) {
+        return false;
+    }
+    let Some(reg) = breg() else {
+        return true;
+    };
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let eye_y = client_eye_y(me, dim, px, py, pz);
+    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let reach = if creative { 5.0 } else { 4.5 };
+
+    if item_name == "bucket" {
+        let Some(hit) = bucket_pov_raycast(reg, dim, [px, eye_y, pz], yaw, pitch, reach, true)
+        else {
+            return true;
+        };
+        let (hx, hy, hz) = hit.pos;
+        if !can_player_modify_block(dim, hx, hz, &me.name, client_permission_level(me)) {
+            return true;
+        }
+        let hit_name = reg.name_of(hit.state);
+        let fluid = reg.fluid_name(hit.state);
+        let (next_state, filled_name, sound) =
+            if hit_name == "minecraft:water" && fluid == "minecraft:water" {
+                (0, "water_bucket", "item.bucket.fill")
+            } else if hit_name == "minecraft:lava" && fluid == "minecraft:lava" {
+                (0, "lava_bucket", "item.bucket.fill_lava")
+            } else if hit_name == "minecraft:powder_snow" {
+                (0, "powder_snow_bucket", "item.bucket.fill_powder_snow")
+            } else if reg.get_prop(hit.state, "waterlogged").as_deref() == Some("true") {
+                (
+                    reg.with_prop(hit.state, "waterlogged", "false"),
+                    "water_bucket",
+                    "item.bucket.fill",
+                )
+            } else {
+                return true;
+            };
+        if let Some(filled_item) = name_to_item(filled_name) {
+            set_block_dim(dim, hx, hy, hz, next_state);
+            note_block_update_dim(dim, hx, hy, hz, next_state);
+            play_world_sound(
+                dim,
+                sound,
+                SOUND_SOURCE_BLOCKS,
+                f64::from(hx) + 0.5,
+                f64::from(hy) + 0.5,
+                f64::from(hz) + 0.5,
+                1.0,
+                1.0,
+            );
+            fill_held_result(me, use_slot, (filled_item, 1, Vec::new()));
+        }
+        return true;
+    }
+
+    let Some(hit) = bucket_pov_raycast(reg, dim, [px, eye_y, pz], yaw, pitch, reach, false) else {
+        return true;
+    };
+    let (hx, hy, hz) = hit.pos;
+    let (nx, ny, nz) = hit.face_normal;
+    let can_waterlog = item_name == "water_bucket"
+        && reg.get_prop(hit.state, "waterlogged").as_deref() == Some("false");
+    let target = if can_waterlog || reg.is_replaceable(hit.state) {
+        (hx, hy, hz)
+    } else {
+        (hx + nx, hy + ny, hz + nz)
+    };
+    if !can_player_modify_block(dim, target.0, target.2, &me.name, client_permission_level(me)) {
+        return true;
+    }
+    let target_state = block_at_dim(dim, target.0, target.1, target.2);
+    if item_name == "water_bucket" && dim_ultrawarm(dim) {
+        evaporate_water_in_ultrawarm(dim, target);
+        if !creative {
+            if let Some(empty_bucket) = name_to_item("bucket") {
+                fill_held_result(me, use_slot, (empty_bucket, 1, Vec::new()));
+            }
+        }
+        return true;
+    }
+    let (placed_state, sound) = if item_name == "water_bucket" && can_waterlog && target == hit.pos
+    {
+        (
+            reg.with_prop(hit.state, "waterlogged", "true"),
+            "item.bucket.empty",
+        )
+    } else {
+        if !reg.is_replaceable(target_state) {
+            return true;
+        }
+        let (block_name, sound, set_level_zero) = match item_name {
+            "water_bucket" => ("water", "item.bucket.empty", true),
+            "lava_bucket" => ("lava", "item.bucket.empty_lava", true),
+            "powder_snow_bucket" => ("powder_snow", "item.bucket.empty_powder_snow", false),
+            _ => return true,
+        };
+        let Some(base) = name_to_state(block_name) else {
+            return true;
+        };
+        let state = if set_level_zero {
+            reg.with_prop(base, "level", "0")
+        } else {
+            base
+        };
+        (state, sound)
+    };
+    set_block_dim(dim, target.0, target.1, target.2, placed_state);
+    note_block_update_dim(dim, target.0, target.1, target.2, placed_state);
+    play_world_sound(
+        dim,
+        sound,
+        SOUND_SOURCE_BLOCKS,
+        f64::from(target.0) + 0.5,
+        f64::from(target.1) + 0.5,
+        f64::from(target.2) + 0.5,
+        1.0,
+        1.0,
+    );
+    if !creative {
+        if let Some(empty_bucket) = name_to_item("bucket") {
+            fill_held_result(me, use_slot, (empty_bucket, 1, Vec::new()));
+        }
+    }
+    true
+}
+
 // block_place form ({-1,255,-1}, face -1) that the protocol emits when a
 // usable item is activated in the air (bow draw, crossbow load, throws,
 // food, shield). seq is acked here; callers must not ack again.
@@ -21451,6 +21666,14 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                 }
             }
+            return;
+        }
+        if !eat_release && matches!(
+            item_to_name(used_item),
+            Some("bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket")
+        ) {
+            drop(inv);
+            let _ = try_use_bucket_air(me, use_slot, used_item);
             return;
         }
         if let Some(block_name) = item_to_name(used_item).and_then(place_on_water_block_name) {
@@ -36262,6 +36485,8 @@ mod container_wire_oracle_tests {
 #[cfg(test)]
 mod w12_enchant_beacon_parity_tests {
     use super::*;
+    #[cfg(megu_vanilla_data)]
+    use crate::effect_tests::client_pair;
 
     #[test]
     fn beacon_effect_packet_sets_ambient_flag() {
@@ -36404,5 +36629,131 @@ mod w12_enchant_beacon_parity_tests {
         assert!(!is_water_source_for_surface_place(reg, water_flow, air));
         assert!(!is_water_source_for_surface_place(reg, water_src, stone));
         assert!(!is_water_source_for_surface_place(reg, stone, air));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w45_bucket_air_use_places_and_picks_up_source_fluids_only() {
+        if crate::test_support::isolated_world_test() {
+            return;
+        }
+        let _guard = world_guard();
+        let reg = breg().expect("vanilla block registry");
+        let (client, _rx) = client_pair();
+        let client = Arc::new(client);
+        let dim = DimId::Overworld;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+
+        let ax = 12_340;
+        let ay = 120;
+        let az = 12_340;
+        let stone = reg.state_of("minecraft:stone", None);
+        for dx in 0..8 {
+            for dz in 0..8 {
+                set_block_dim(dim, ax + dx, ay - 1, az + dz, stone);
+                for dy in 0..3 {
+                    set_block_dim(dim, ax + dx, ay + dy, az + dz, 0);
+                }
+            }
+        }
+
+        let slot0 = held_player_menu_slot(0);
+        let bucket = name_to_item("bucket").expect("bucket");
+        let water_bucket = name_to_item("water_bucket").expect("water_bucket");
+        let lava_bucket = name_to_item("lava_bucket").expect("lava_bucket");
+
+        // 1. Place water via C2S_USE_ITEM (air_use_item)
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot0, (water_bucket, 1, Vec::new()));
+        air_use_item(&client, 0, 1, Some(0), false);
+        assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:water");
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, ax + 4, ay, az + 3), "level").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(bucket)
+        );
+
+        // 2. Pick up water source via C2S_USE_ITEM (ClipContext.Fluid.SOURCE_ONLY)
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
+        air_use_item(&client, 0, 2, Some(0), false);
+        assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(water_bucket)
+        );
+
+        // 3. Flowing water (level=4) is ignored by SOURCE_ONLY pickup
+        let flowing_water = reg.with_prop(reg.state_of("minecraft:water", None), "level", "4");
+        set_block_dim(dim, ax + 4, ay, az + 3, flowing_water);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot0, (bucket, 1, Vec::new()));
+        air_use_item(&client, 0, 3, Some(0), false);
+        assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), flowing_water);
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(bucket)
+        );
+
+        // 4. Place and pick up lava source via C2S_USE_ITEM
+        set_block_dim(dim, ax + 4, ay, az + 3, 0);
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot0, (lava_bucket, 1, Vec::new()));
+        air_use_item(&client, 0, 4, Some(0), false);
+        assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:lava");
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(bucket)
+        );
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
+        air_use_item(&client, 0, 5, Some(0), false);
+        assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(lava_bucket)
+        );
     }
 }

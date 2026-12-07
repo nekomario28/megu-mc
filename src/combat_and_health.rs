@@ -2557,7 +2557,7 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
                 continue;
             };
             let accepted = live_wolf_armor_absorb(mob, "fireworks", accepted);
-            let dmg = mob_melee_mitigate(mob, accepted, 0);
+            let dmg = mob_mitigate_damage(mob, accepted, 2, 0);
             let mut hp = lk(&mob.hp);
             *hp = (*hp - dmg).max(0.0);
             drop(hp);
@@ -4283,7 +4283,7 @@ fn combat_armored_points(armor: f64, toughness: f64, raw: f32) -> f64 {
 /// `1 - effectiveness`. Levels therefore stack additively on the fraction, not
 /// multiplicatively on the reduction. The single owner of that arithmetic.
 fn breach_armor_effectiveness(armored_points: f64, breach_level: i64) -> f64 {
-    (armored_points / 25.0 - 0.15 * breach_level.clamp(0, 4) as f64).clamp(0.0, 1.0)
+    (armored_points / 25.0 - 0.15 * breach_level.max(0) as f64).clamp(0.0, 1.0)
 }
 
 /// `getArmorValue()` for the armor points that survive into
@@ -4648,33 +4648,56 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
     )
 }
 
-fn mob_melee_epf(mob: &Mob) -> i64 {
+/// Protection-family EPF across a mob's four worn armor slots, capped at the
+/// vanilla ceiling of 20. `kind` matches `enchant_epf`: 0 generic (Protection),
+/// 1 fall (Feather Falling 3x), 2 explosion (Blast Protection 2x),
+/// 3 projectile (Projectile Protection 2x), 4 fire (Fire Protection 2x).
+fn mob_enchant_epf(mob: &Mob, kind: u8) -> i64 {
     let equipment = lk(mob_equipment());
     let Some(eq) = equipment.get(&mob.eid) else {
         return 0;
     };
-    [
+    let mut epf = 0i64;
+    for slot in [
         EquipmentSlot::Feet,
         EquipmentSlot::Legs,
         EquipmentSlot::Chest,
         EquipmentSlot::Head,
-    ]
-    .into_iter()
-    .map(|slot| enchant_level(&eq.get(slot).2, 27))
-    .sum::<i64>()
-    .min(20)
+    ] {
+        let comps = &eq.get(slot).2;
+        epf += enchant_level(comps, 27); // protection
+        match kind {
+            1 => epf += 3 * enchant_level(comps, 9),  // feather_falling
+            2 => epf += 2 * enchant_level(comps, 3),  // blast_protection
+            3 => epf += 2 * enchant_level(comps, 26), // projectile_protection
+            4 => epf += 2 * enchant_level(comps, 11), // fire_protection
+            _ => {}
+        }
+    }
+    epf.min(20)
+}
+
+fn mob_melee_epf(mob: &Mob) -> i64 {
+    mob_enchant_epf(mob, 0)
+}
+
+/// `LivingEntity.actuallyHurt` for a damage hit on a mob: armor with Breach
+/// subtracted from the armor-effectiveness fraction, Resistance, and
+/// protection-family EPF (`kind` matches `enchant_epf`).
+fn mob_mitigate_damage(mob: &Mob, raw: f32, kind: u8, breach_level: i64) -> f32 {
+    let (armor, toughness) = mob_armor_values(mob);
+    let armor_effectiveness =
+        breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
+    let after_armor = f64::from(raw) * (1.0 - armor_effectiveness);
+    let after_resistance = after_armor * mob_resistance_damage_factor(mob);
+    (after_resistance * (1.0 - 0.04 * mob_enchant_epf(mob, kind) as f64)) as f32
 }
 
 /// `LivingEntity.actuallyHurt` for a player melee hit on a mob: armor with
 /// Breach subtracted from the armor-effectiveness fraction, generic Protection
 /// EPF, and any Resistance rows the mob-effect table carries for the victim.
 fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
-    let (armor, toughness) = mob_armor_values(mob);
-    let armor_effectiveness =
-        breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
-    let after_armor = f64::from(raw) * (1.0 - armor_effectiveness);
-    let after_resistance = after_armor * mob_resistance_damage_factor(mob);
-    (after_resistance * (1.0 - 0.04 * mob_melee_epf(mob) as f64)) as f32
+    mob_mitigate_damage(mob, raw, 0, breach_level)
 }
 
 /// Vanilla mob melee invulnerability: inside the ten-game-tick window a new
@@ -7184,7 +7207,7 @@ fn explosion_hurt_entities(
             let Some(accepted) = mob_melee_hurt_gate(&mob, raw) else {
                 continue;
             };
-            let damage = mob_melee_mitigate(&mob, accepted, 0);
+            let damage = mob_mitigate_damage(&mob, accepted, 2, 0);
             if damage <= 0.0 {
                 continue;
             }
@@ -10053,6 +10076,71 @@ mod p1_combat_tests {
         assert!((breached - breach_want as f32).abs() < 1e-4);
         lk(mob_equipment()).remove(&mob.eid);
         lk(mob_effects()).remove(&mob.eid);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn v1211_mob_explosion_mitigation_evaluates_blast_protection_epf() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let mob = test_mob(4243);
+        lk(mobs()).push(mob.clone());
+        let mut equipment = EntityEquipment::default();
+        // Blast Protection IV (id 3, level 4) -> EPF 8 (32% off) on explosions only.
+        equipment.set(
+            EquipmentSlot::Chest,
+            enchanted_stack("diamond_chestplate", &[(3, 4)]),
+        );
+        lk(mob_equipment()).insert(mob.eid, equipment);
+
+        let after_armor = 20.0 * (1.0 - 1.6 / 25.0);
+        let melee = mob_melee_mitigate(&mob, 20.0, 0);
+        assert!(
+            (melee - after_armor as f32).abs() < 1e-4,
+            "Blast Protection must not reduce generic melee (got {melee}, want {after_armor})"
+        );
+        let blast = mob_mitigate_damage(&mob, 20.0, 2, 0);
+        let blast_want = after_armor * (1.0 - 0.04 * 8.0);
+        assert!(
+            (blast - blast_want as f32).abs() < 1e-4,
+            "Blast Protection IV must add 8 EPF on mob explosions (got {blast}, want {blast_want})"
+        );
+
+        // Full Blast Protection IV across 4 slots totals 32 raw EPF, capped at 20 (80% off).
+        let mut full_blast = EntityEquipment::default();
+        full_blast.set(
+            EquipmentSlot::Head,
+            enchanted_stack("diamond_helmet", &[(3, 4)]),
+        );
+        full_blast.set(
+            EquipmentSlot::Chest,
+            enchanted_stack("diamond_chestplate", &[(3, 4)]),
+        );
+        full_blast.set(
+            EquipmentSlot::Legs,
+            enchanted_stack("diamond_leggings", &[(3, 4)]),
+        );
+        full_blast.set(
+            EquipmentSlot::Feet,
+            enchanted_stack("diamond_boots", &[(3, 4)]),
+        );
+        lk(mob_equipment()).insert(mob.eid, full_blast);
+        assert_eq!(mob_enchant_epf(&mob, 2), 20);
+
+        lk(mob_equipment()).remove(&mob.eid);
+    }
+
+    #[test]
+    fn v1211_breach_over_level_scales_linearly_to_zero_effectiveness() {
+        // Full 20 armored points -> base effectiveness 20 / 25 = 0.80.
+        assert!((breach_armor_effectiveness(20.0, 0) - 0.80).abs() < 1e-9);
+        assert!((breach_armor_effectiveness(20.0, 4) - 0.20).abs() < 1e-9);
+        // Over-level Breach V (-0.75) leaves 0.05 effectiveness instead of capping at level 4.
+        assert!((breach_armor_effectiveness(20.0, 5) - 0.05).abs() < 1e-9);
+        // Breach VI (-0.90) clamps final effectiveness cleanly at 0.0.
+        assert!((breach_armor_effectiveness(20.0, 6) - 0.0).abs() < 1e-9);
+        // Negative levels never increase armor effectiveness.
+        assert!((breach_armor_effectiveness(20.0, -1) - 0.80).abs() < 1e-9);
     }
 
     #[test]

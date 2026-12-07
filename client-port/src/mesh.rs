@@ -3029,10 +3029,11 @@ fn baked_face_lighting(
         // missing-neighbour sample decides, exactly as it does for the samples.
         SIDES.map(|(su, sv)| cell(direction.offset(at(su, sv)))),
         AoCell {
-            // `calculate`'s centre light is the face-front cell's when the quad
-            // is on the plane or that cell is full; the brightness term always
-            // reads the base cell.
-            light: if on_plane || is_full_cube(front_sample.block) {
+            // Vanilla `ModelBlockRenderer$AmbientOcclusionFace` (`gfv$b`):
+            // centre light reads the face-front cell when `bits.get(0)`
+            // (`on_plane`) or `!frontState.isSolidRender(...)`, otherwise the
+            // block's own cell; the brightness term always reads `base`.
+            light: if on_plane || !view_blocking_of(encode_occ(front_sample.block)) {
                 front_sample.light
             } else {
                 own.light
@@ -3062,9 +3063,15 @@ fn baked_face_lighting(
     for (corner, position) in quad.positions.iter().enumerate() {
         // A quad that spans the face rectangle takes the corner it sits in; the
         // `shape` blend above only runs for inset quads, as in vanilla.
-        let cu = usize::from(position[u_axis] >= 0.5);
-        let cv = usize::from(position[v_axis] >= 0.5);
-        let ao_corner = corners[cu + 2 * cv];
+        // `face_corners` returns corners in winding order:
+        // `0: (-u,-v), 1: (+u,-v), 2: (+u,+v), 3: (-u,+v)`.
+        let ao_index = match (position[u_axis] >= 0.5, position[v_axis] >= 0.5) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        let ao_corner = corners[ao_index];
         lighting.light[corner] = ao_corner.light;
         lighting.ao[corner] = ao_corner.shade;
     }

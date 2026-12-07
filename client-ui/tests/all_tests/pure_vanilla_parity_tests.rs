@@ -149,7 +149,7 @@ fn second_left_click_gathers_matching_stacks_to_cursor() {
         .with_enchantment("unbreaking", 3);
     screen.set_cursor(Some(held.clone()));
     screen.set_slot(0, held.clone());
-    screen.set_slot(1, stack(3, 5).with_lore(["shared lore"]).with_enchantment("unbreaking", 3));
+    screen.set_slot(1, stack(3, 5).with_lore(["other lore"]).with_enchantment("unbreaking", 3));
     screen.set_slot(2, stack(7, 12));
 
     // First press merges four items into the full slot; the second —

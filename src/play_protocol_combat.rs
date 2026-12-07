@@ -1562,6 +1562,20 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     drop(h);
                     if !vb {
                         damage_armor(v, dmg);
+                        // Fire Aspect adds four seconds of independent burn
+                        // time per level; `Entity.igniteForTicks` (`bsr.g`)
+                        // never shortens a longer existing burn.
+                        let fa = enchant_level(&held.2, 10);
+                        if fa > 0 {
+                            let mut timers = player_fire_ticks()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            note_player_fire_ticks(
+                                &mut timers,
+                                v.eid,
+                                fire_aspect_duration_ticks(fa),
+                            );
+                        }
                         if dmg > 0.0 {
                             let (x, y, z, ..) = *v.pos.lock().unwrap_or_else(|e| e.into_inner());
                             queue_mace_smash(me, &held, calc.mace_fall, v.eid, [x, y, z]);
@@ -1570,7 +1584,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     // A sword attack that lands on a player uses the same
                     // vanilla sweep as a mob target: nearby mobs and players
                     // inside the inflated victim box take the post-charge hit.
-                    if calc.kind == 0 {
+                    // Vanilla `Player.attack` only sweeps when `target.hurt`
+                    // returns true — a shield-blocked hit (`vb == true`)
+                    // returns false and skips the sweep.
+                    if !vb && calc.kind == 0 {
                         let (px, py, pz, _, _, grounded) = *lk(&me.pos);
                         let (vx, vy, vz, ..) = *lk(&v.pos);
                         let sprinting = *lk(&me.sprinting);
@@ -2384,6 +2401,100 @@ mod melee_dimension_tests {
         assert!(lk(&attacker.bow_draw).is_none());
 
         lk(clients()).retain(|c| c.eid != victim.eid);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn v1211_pvp_fire_aspect_and_sweep_respect_shield_block_and_monotonic_burn() {
+        let _guard = world_guard();
+        crate::reload_datapacks(std::path::Path::new("datapacks"), None, false)
+            .expect("vanilla datapack loads");
+        let (mut attacker, _a) = crate::effect_tests::client_pair();
+        let (mut victim, _v) = crate::effect_tests::client_pair();
+        let (mut bystander, _b) = crate::effect_tests::client_pair();
+        attacker.eid = 899_023;
+        victim.eid = 899_024;
+        bystander.eid = 899_025;
+        let attacker = Arc::new(attacker);
+        let victim = Arc::new(victim);
+        let bystander = Arc::new(bystander);
+
+        *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
+        *lk(&attacker.sprinting) = false;
+        *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
+        lk(attack_tickers()).remove(&attacker.eid);
+
+        // Victim faces attacker (-Z -> yaw 180 deg) with a raised shield in offhand.
+        *lk(&victim.pos) = (0.0, 64.0, 0.0, 180.0, 0.0, true);
+        *lk(&victim.blocking) = true;
+        *lk(&bystander.pos) = (0.5, 64.0, 0.0, 0.0, 0.0, true);
+
+        let mut sword_comps = Vec::new();
+        comp_set(
+            &mut sword_comps,
+            COMP_ENCHANTMENTS,
+            enchantments_data(&[(10, 1)], true),
+        );
+        lk(&attacker.inv).insert(
+            36,
+            (name_to_item("diamond_sword").unwrap(), 1, sword_comps),
+        );
+        lk(&victim.inv).insert(
+            45,
+            (name_to_item("shield").unwrap(), 1, Vec::new()),
+        );
+        lk(player_fire_ticks()).remove(&victim.eid);
+        lk(clients()).push(Arc::clone(&victim));
+        lk(clients()).push(Arc::clone(&bystander));
+
+        // 1) Shield-blocked hit: no HP loss, no Fire Aspect ignition, no Sweeping Edge.
+        play_c2s_use_entity_attack(&attacker, victim.eid, 0);
+        assert_eq!(*lk(&victim.hp), 20.0, "shield block must negate damage");
+        assert_eq!(
+            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            0,
+            "shield-blocked PvP hit must not ignite victim"
+        );
+        assert_eq!(
+            *lk(&bystander.hp),
+            20.0,
+            "shield-blocked PvP hit must not trigger Sweeping Edge"
+        );
+
+        // 2) Unblocked hit: ignites victim with Fire Aspect I and sweeps bystander.
+        *lk(&victim.blocking) = false;
+        *lk(&victim.invulnerable) = 0;
+        *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
+        lk(attack_tickers()).remove(&attacker.eid);
+        play_c2s_use_entity_attack(&attacker, victim.eid, 0);
+        assert!(*lk(&victim.hp) < 20.0, "unblocked hit must damage victim");
+        assert_eq!(
+            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            fire_aspect_duration_ticks(1),
+            "unblocked PvP Fire Aspect I must ignite victim"
+        );
+        assert!(
+            *lk(&bystander.hp) < 20.0,
+            "unblocked PvP sword hit must sweep nearby player"
+        );
+
+        // 3) Monotonic burn: a Fire Aspect I hit must not shorten an existing longer burn.
+        let longer_burn = fire_aspect_duration_ticks(2);
+        lk(player_fire_ticks()).insert(victim.eid, longer_burn);
+        *lk(&victim.hp) = 20.0;
+        *lk(&victim.invulnerable) = 0;
+        *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
+        lk(attack_tickers()).remove(&attacker.eid);
+        play_c2s_use_entity_attack(&attacker, victim.eid, 0);
+        assert_eq!(
+            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            longer_burn,
+            "Fire Aspect must never shorten a longer existing burn"
+        );
+
+        lk(player_fire_ticks()).remove(&victim.eid);
+        lk(attack_tickers()).remove(&attacker.eid);
+        lk(clients()).retain(|c| c.eid != victim.eid && c.eid != bystander.eid);
     }
 
     #[test]
