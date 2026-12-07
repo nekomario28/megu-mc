@@ -412,7 +412,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 // ---------------------------------------------------------------------------------------
 
 /// Split on whitespace at the top level, retaining the original quotes and escapes.
-pub(crate) fn split_command_args_preserving_quotes(input: &str) -> Result<Vec<String>, String> {
+pub fn split_command_args_preserving_quotes(input: &str) -> Result<Vec<String>, String> {
     let mut reader = StringReader::new(input);
     let mut args = Vec::new();
     let mut delimiters = Vec::new();
@@ -453,7 +453,7 @@ pub(crate) fn split_command_args_preserving_quotes(input: &str) -> Result<Vec<St
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectorVariable {
+pub enum SelectorVariable {
     NearestPlayer,
     AllPlayers,
     RandomPlayer,
@@ -476,7 +476,7 @@ impl SelectorVariable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectorSort {
+pub enum SelectorSort {
     Nearest,
     Furthest,
     Random,
@@ -484,7 +484,7 @@ pub(crate) enum SelectorSort {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectorGameMode {
+pub enum SelectorGameMode {
     Survival,
     Creative,
     Adventure,
@@ -492,7 +492,7 @@ pub(crate) enum SelectorGameMode {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SelectorRange<T> {
+pub struct SelectorRange<T> {
     pub min: Option<T>,
     pub max: Option<T>,
 }
@@ -504,13 +504,13 @@ impl<T: Copy + PartialOrd> SelectorRange<T> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum SelectorAdvancement {
+pub enum SelectorAdvancement {
     Done(bool),
     Criteria(HashMap<String, bool>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum SelectorFilter {
+pub enum SelectorFilter {
     Name(String, bool),
     GameMode(SelectorGameMode, bool),
     Team(String, bool),
@@ -531,7 +531,7 @@ pub(crate) enum SelectorFilter {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SelectorSpec {
+pub struct SelectorSpec {
     variable: SelectorVariable,
     origin: [Option<f64>; 3],
     delta: [Option<f64>; 3],
@@ -547,7 +547,7 @@ pub(crate) struct SelectorSpec {
 impl SelectorSpec {
     /// Parse one complete selector. The caller provides the entity registry lookup for
     /// canonical IDs such as `minecraft:cow`. Entity-type tags are resolved at match time.
-    pub(crate) fn parse(
+    pub fn parse(
         input: &str,
         entity_type_exists: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
@@ -719,7 +719,7 @@ impl SelectorSpec {
         Ok(repeatable)
     }
 
-    pub(crate) fn filters(&self) -> &[SelectorFilter] {
+    pub fn filters(&self) -> &[SelectorFilter] {
         &self.filters
     }
 }
@@ -940,10 +940,10 @@ fn selector_advancement(
 
 /// A parsed SNBT compound for selector queries or entity snapshots.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SelectorNbt(SnbtValue);
+pub struct SelectorNbt(SnbtValue);
 
 impl SelectorNbt {
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, String> {
         let mut reader = StringReader::new(text);
         reader.skip_whitespace();
         let value = read_selector_snbt_compound(&mut reader, 0).map_err(|err| err.to_string())?;
@@ -1168,14 +1168,14 @@ fn snbt_literal(value: String) -> SnbtValue {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SelectorSource<'a> {
+pub struct SelectorSource<'a> {
     pub position: [f64; 3],
     pub dimension: &'a str,
     pub executor: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SelectorCandidate<'a> {
+pub struct SelectorCandidate<'a> {
     pub id: i32,
     pub name: &'a str,
     /// Canonical resource location, including its namespace.
@@ -1202,7 +1202,7 @@ pub(crate) struct SelectorCandidate<'a> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SelectorAdvancementProgress<'a> {
+pub struct SelectorAdvancementProgress<'a> {
     pub done: bool,
     pub criteria: HashMap<&'a str, bool>,
 }
@@ -1410,7 +1410,7 @@ impl SelectorScan {
 /// Supply eligible candidates in world iteration order with globally unique IDs. Candidates
 /// without NBT or a predicate result also fail negated checks against that data.
 /// `random_index(end)` draws a uniform index in `0..end` from the caller's RNG.
-pub(crate) fn select_entities<'a, 'data>(
+pub fn select_entities<'a, 'data>(
     spec: &SelectorSpec,
     source: &SelectorSource<'_>,
     candidates: &'a [SelectorCandidate<'data>],
@@ -1463,14 +1463,14 @@ pub(crate) fn select_entities<'a, 'data>(
 /// the execution origin and `^` is local to the executor's rotation, matching vanilla's
 /// `CoordinateArgument`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ExecuteCoordinate {
+pub enum ExecuteCoordinate {
     Absolute(f64),
     Relative(f64),
     Local(f64),
 }
 
 impl ExecuteCoordinate {
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, String> {
         let (kind, rest) = if let Some(rest) = text.strip_prefix('~') {
             ("relative", rest)
         } else if let Some(rest) = text.strip_prefix('^') {
@@ -1497,7 +1497,7 @@ impl ExecuteCoordinate {
 
 /// The three coordinates of an `/execute` position, rotation-vector or block-position argument.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ExecutePosition {
+pub struct ExecutePosition {
     pub x: ExecuteCoordinate,
     pub y: ExecuteCoordinate,
     pub z: ExecuteCoordinate,
@@ -1505,14 +1505,14 @@ pub(crate) struct ExecutePosition {
 
 /// `eyes` or `feet`, used by `facing entity` and `anchored`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteAnchor {
+pub enum ExecuteAnchor {
     Eyes,
     Feet,
 }
 
 /// The command-legal heightmaps (`fj` in the jar filters out the `*_WG` generation variants).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteHeightmap {
+pub enum ExecuteHeightmap {
     WorldSurface,
     OceanFloor,
     MotionBlocking,
@@ -1521,7 +1521,7 @@ pub(crate) enum ExecuteHeightmap {
 
 /// The entity relationships accepted by `on <relation>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteRelation {
+pub enum ExecuteRelation {
     Attacker,
     Controller,
     Leasher,
@@ -1535,20 +1535,20 @@ pub(crate) enum ExecuteRelation {
 /// The axis mask accepted by `align <axes>`. Vanilla stores an `EnumSet`, so the spelling
 /// order is not significant but duplicate axes are rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExecuteAxes {
+pub struct ExecuteAxes {
     pub x: bool,
     pub y: bool,
     pub z: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteBlocksMode {
+pub enum ExecuteBlocksMode {
     All,
     Masked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteScoreComparison {
+pub enum ExecuteScoreComparison {
     LessThan,
     LessEquals,
     Equals,
@@ -1557,14 +1557,14 @@ pub(crate) enum ExecuteScoreComparison {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ExecuteScoreSource {
+pub struct ExecuteScoreSource {
     pub target: String,
     pub objective: String,
 }
 
 /// An inclusive integer range, as accepted by `if score ... matches <range>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExecuteRange<T> {
+pub struct ExecuteRange<T> {
     pub min: Option<T>,
     pub max: Option<T>,
 }
@@ -1598,14 +1598,14 @@ impl ExecuteRange<i32> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteScoreTest {
+pub enum ExecuteScoreTest {
     Matches(ExecuteRange<i32>),
     Compare(ExecuteScoreComparison, ExecuteScoreSource),
 }
 
 /// The data holder used by `if/unless data` and by `store <result|success>`.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteDataTarget {
+pub enum ExecuteDataTarget {
     Block(ExecutePosition),
     Entity(String),
     Storage(String),
@@ -1615,13 +1615,13 @@ pub(crate) enum ExecuteDataTarget {
 /// `if items block <pos> <slot> <item_predicate>` and
 /// `if items entity <target> <slot> <item_predicate>`.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteItemsTarget {
+pub enum ExecuteItemsTarget {
     Block(ExecutePosition),
     Entity(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteConditionKind {
+pub enum ExecuteConditionKind {
     Block {
         pos: ExecutePosition,
         predicate: String,
@@ -1674,25 +1674,25 @@ pub(crate) enum ExecuteConditionKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteCheck {
+pub enum ExecuteCheck {
     If,
     Unless,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ExecuteConditional {
+pub struct ExecuteConditional {
     pub check: ExecuteCheck,
     pub kind: ExecuteConditionKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteStoreKind {
+pub enum ExecuteStoreKind {
     Result,
     Success,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteNbtType {
+pub enum ExecuteNbtType {
     Byte,
     Short,
     Int,
@@ -1702,13 +1702,13 @@ pub(crate) enum ExecuteNbtType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteBossbarField {
+pub enum ExecuteBossbarField {
     Value,
     Max,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteStoreTarget {
+pub enum ExecuteStoreTarget {
     Block {
         pos: ExecutePosition,
         path: String,
@@ -1738,14 +1738,14 @@ pub(crate) enum ExecuteStoreTarget {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ExecuteStore {
+pub struct ExecuteStore {
     pub kind: ExecuteStoreKind,
     pub target: ExecuteStoreTarget,
 }
 
 /// A context-modifying, conditional or storing clause of an `/execute` pipeline.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteClause {
+pub enum ExecuteClause {
     Modifier(ExecuteModifier),
     Condition(ExecuteConditional),
     Store(ExecuteStore),
@@ -1753,7 +1753,7 @@ pub(crate) enum ExecuteClause {
 
 /// The non-terminal `/execute` subcommands, in the order they appear in the pipeline.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExecuteModifier {
+pub enum ExecuteModifier {
     As {
         targets: String,
     },
@@ -1805,7 +1805,7 @@ pub(crate) enum ExecuteModifier {
 /// and is a valid terminal check. The optional leading `/execute` of a chat command is
 /// accepted and stripped.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ExecuteCommand {
+pub struct ExecuteCommand {
     pub clauses: Vec<ExecuteClause>,
     pub run: Option<String>,
 }
@@ -2242,7 +2242,7 @@ impl ExecuteParser<'_> {
 impl ExecuteCommand {
     /// Parse a complete `/execute` command. Both `execute ...` and `/execute ...` are accepted;
     /// the pipeline may end at `run <command>` or at a terminal `if`/`unless` check.
-    pub(crate) fn parse(input: &str) -> Result<Self, String> {
+    pub fn parse(input: &str) -> Result<Self, String> {
         let mut parser = ExecuteParser {
             input,
             args: split_execute_args(input)?,

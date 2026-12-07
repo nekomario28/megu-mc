@@ -2585,6 +2585,10 @@ fn wind_charge_throwers() -> &'static Mutex<HashMap<i32, i32>> {
     THROWERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn retain_wind_charge_throwers(seen: &HashSet<i32>) {
+    lk(wind_charge_throwers()).retain(|eid, _| seen.contains(eid));
+}
+
 /// `AbstractWindCharge.onHitEntity`: the first living entity one charge meets
 /// takes `WIND_CHARGE_DIRECT_HIT_DAMAGE` of `minecraft:wind_charge` damage —
 /// through the same hurt window, wolf armor, armor/resistance pipeline as any
@@ -2834,7 +2838,7 @@ fn wind_charge_projectile_step() {
         }
     }
     lk(wind_charge_ages()).retain(|eid, _| seen.contains(eid));
-    lk(wind_charge_throwers()).retain(|eid, _| seen.contains(eid));
+    retain_wind_charge_throwers(&seen);
     for (dim, kind, impact, thrower_eid) in bursts {
         wind_charge_burst(dim, kind, impact, thrower_eid);
     }

@@ -333,6 +333,7 @@ dependencies = [
  "flate2",
  "jni",
  "megu-client",
+ "megu-command",
  "megu-core",
  "megu-proto",
  "megu-server-files",
@@ -366,6 +367,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "megu-command"
+version = "0.1.0"
+dependencies = [
+ "megu-core",
+]
+
+[[package]]
 name = "megu-core"
 version = "0.1.0"
 
@@ -373,6 +381,7 @@ version = "0.1.0"
 name = "megu-kernel"
 version = "0.1.0"
 dependencies = [
+ "megu-command",
  "megu-core",
 ]
 

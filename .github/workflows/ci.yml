@@ -158,9 +158,9 @@ jobs:
             python3 tests/biome_spawn_oracle_test.py
             python3 tests/weird_sampler_oracle_test.py
           fi
-      - name: Standalone crates (13 crates, locked tests; clippy already enforced by clippy_ratchet.sh)
+      - name: Standalone crates (14 crates, locked tests; clippy already enforced by clippy_ratchet.sh)
         run: |
-          for d in core proto state-store server-files mod-offload mod-adapter-core create-adapter wasm-mod-runtime client-kernel client-port client-ui client-app; do
+          for d in core command proto state-store server-files mod-offload mod-adapter-core create-adapter wasm-mod-runtime client-kernel client-port client-ui client-app; do
             echo "=== $d ==="
             if [ "$d" = "client-ui" ]; then
               cargo test --manifest-path "$d/Cargo.toml" --locked -- --test-threads=1

@@ -78,7 +78,7 @@ jobs:
       - name: Standalone crate builds and tests
         shell: bash
         run: |
-          for d in core proto state-store server-files mod-offload mod-adapter-core create-adapter client-kernel client-port client-ui client-app; do
+          for d in core command proto state-store server-files mod-offload mod-adapter-core create-adapter client-kernel client-port client-ui client-app; do
             echo "=== $d ==="
             if [ "$d" = "client-ui" ]; then
               cargo test --manifest-path "$d/Cargo.toml" --locked -- --test-threads=1

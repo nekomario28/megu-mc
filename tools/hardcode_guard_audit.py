@@ -421,7 +421,7 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
     dirs = tuple(dict.fromkeys((
         'src', 'client-port/src', 'client-gpu/src', 'client-app/src',
         'mod-adapter-core/src', 'mod-offload/src', 'server-files/src', 'proto/src',
-        'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'state-store/src',
+        'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'command/src', 'state-store/src',
         *(prefix.rstrip('/') for prefix in clients))))
     spread_dirs = ('src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/')
     registry_dirs = ('src/',) + clients

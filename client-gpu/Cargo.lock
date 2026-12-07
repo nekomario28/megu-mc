@@ -826,6 +826,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "megu-command"
+version = "0.1.0"
+dependencies = [
+ "megu-core",
+]
+
+[[package]]
 name = "megu-core"
 version = "0.1.0"
 
@@ -833,6 +840,7 @@ version = "0.1.0"
 name = "megu-kernel"
 version = "0.1.0"
 dependencies = [
+ "megu-command",
  "megu-core",
 ]
 

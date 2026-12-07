@@ -39,6 +39,8 @@ jobs:
             checks: advisories licenses bans sources
           - manifest: core/Cargo.toml
             checks: advisories licenses bans sources
+          - manifest: command/Cargo.toml
+            checks: advisories licenses bans sources
           - manifest: proto/Cargo.toml
             checks: advisories licenses bans sources
           - manifest: state-store/Cargo.toml

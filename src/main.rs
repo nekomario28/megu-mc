@@ -7605,6 +7605,8 @@ fn live_vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
     })
 }
 
+const MAX_TRACKED_MINECARTS: usize = 4096;
+
 fn tnt_minecart_fuses() -> &'static Mutex<HashMap<i32, i32>> {
     static FUSES: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
     FUSES.get_or_init(Mutex::default)
@@ -7650,6 +7652,9 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
     let (px, _, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
     let fueled = {
         let mut carts = furnace_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+        if carts.len() >= MAX_TRACKED_MINECARTS && !carts.contains_key(&target) {
+            return false;
+        }
         let st = carts.entry(target).or_default();
         if st.fuel + 3600 <= 32000 {
             st.fuel += 3600;
@@ -7666,6 +7671,8 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
     }
     true
 }
+
+const MAX_SADDLED_MOBS: usize = 4096;
 
 fn saddled_mobs() -> &'static Mutex<HashSet<i32>> {
     static SADDLED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
@@ -7721,10 +7728,13 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     if is_baby {
         return false;
     }
-    let newly_saddled = saddled_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(target);
+    let newly_saddled = {
+        let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&target) {
+            return false;
+        }
+        guard.insert(target)
+    };
     if !newly_saddled {
         return false;
     }
@@ -34281,10 +34291,10 @@ mod live_state_test_support {
 }
 #[cfg(test)]
 mod anticheat_world_tests;
-mod brigadier;
+use megu_command::brigadier;
 #[cfg(test)]
 mod brigadier_tests;
-mod brigadier_wire;
+use megu_command::brigadier_wire;
 #[cfg(test)]
 mod brigadier_wire_tests;
 mod chest_loot;

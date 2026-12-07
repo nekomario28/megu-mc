@@ -18,6 +18,7 @@ crate-type = ["rlib", "cdylib"]
 # the protocol-767 paletted section (`paletted`) the server chunk writer and
 # this kernel both emit — still no crates.io dependencies.
 [dependencies]
+megu_command = { package = "megu-command", path = "../command" }
 megu_core = { package = "megu-core", path = "../core" }
 
 # Standalone manifest: the root `[profile.release]` is not inherited, so the

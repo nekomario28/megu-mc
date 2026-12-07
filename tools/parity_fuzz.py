@@ -43,7 +43,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ASSETS_DIR = ROOT / "assets"
-DEFAULT_VANILLA_JAR = Path("/data/tmp/mc-spine-tmp/load-compare/vanilla/server.jar")
+DEFAULT_VANILLA_JAR = Path(os.environ.get("MEGU_VANILLA_JAR", str(ROOT / "server.jar")))
 DEFAULT_MEGU_BIN = ROOT / "target/release/megu"
 RCON_PASS = "parity_fuzz_rcon"
 BOT_NAME = "FuzzBot"

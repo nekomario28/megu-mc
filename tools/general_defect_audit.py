@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 RUST_SCOPES = (
     "core/src",
+    "command/src",
     "proto/src",
     "client-ui/src",
     "client-port/src",
@@ -36,6 +37,7 @@ RUST_SCOPES = (
 )
 WORKSPACE_LIBRS = (
     "core/src/lib.rs",
+    "command/src/lib.rs",
     "proto/src/lib.rs",
     "client-port/src/lib.rs",
     "client-ui/src/lib.rs",
@@ -407,7 +409,7 @@ PANIC_PATH_BASELINE = {
     'src/anticheat.rs': 1,
     'src/anvil_io.rs': 164,
     'src/block_registry.rs': 4,
-    'src/brigadier.rs': 20,
+    'command/src/brigadier.rs': 20,
     'src/chunk_ack.rs': 1,
     'src/combat_and_health.rs': 55,
     'src/commands_core.rs': 13,

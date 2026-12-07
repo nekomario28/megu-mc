@@ -52,7 +52,7 @@ case "${MUTATION_STABILITY:-0}" in
 # default `megu-server-files` dependency), so their manifests travel with the
 # copy or cargo cannot read the dependency graph at all.
 INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src tests tools assets datapacks evidence \
-    core proto mod-adapter-core create-adapter mod-offload state-store server-files)
+    core command proto mod-adapter-core create-adapter mod-offload state-store server-files)
 RUNTIME_INPUTS=(config_packets.bin)
 
 fail() {
@@ -3419,7 +3419,7 @@ check "nether_fossil anchors on the generator window" \
 # mutations need no world state - a reader that keeps `escaped` set after a valid escape, and a
 # redirect hop that resumes from the node it left instead of from the redirect target.
 check "a quoted string clears the escape flag after consuming an escaped character" \
-  src/brigadier.rs '                if c == terminator || c == SYNTAX_ESCAPE {
+  command/src/brigadier.rs '                if c == terminator || c == SYNTAX_ESCAPE {
                     result.push(c);
                     escaped = false;
                 } else {' \
@@ -3429,21 +3429,21 @@ check "a quoted string clears the escape flag after consuming an escaped charact
   brigadier_tests::reader_quoted_strings_unescape_only_the_terminator_and_the_escape
 
 check "a redirect hop parses from the redirect target, not from the node it left" \
-  src/brigadier.rs '                    let parse = self.parse_nodes(&target, &reader, &mut child_context);' \
+  command/src/brigadier.rs '                    let parse = self.parse_nodes(&target, &reader, &mut child_context);' \
   '                    let parse = self.parse_nodes(node, &reader, &mut child_context);' \
   brigadier_tests::a_redirect_modifier_threads_the_modified_source_through_every_hop
-# Brigadier wire format (issue #51, slice 2): src/brigadier_wire.rs writes the tree the dispatcher
+# Brigadier wire format (issue #51, slice 2): command/src/brigadier_wire.rs writes the tree the dispatcher
 # already holds, so both mutations are byte-level and need no world state - a child index pointing
 # one past the node it names, and the two numbers of a suggestion answer's replaced range
 # transposed. Both produce a packet the client accepts and then resolves into a different tree or
 # a wrong replacement range, which is why the assertions are byte equality and not `is_ok`.
 check "a child index names the node it points at" \
-  src/brigadier_wire.rs '        write_varint(out, wire_varint(child_index, "child index")?);' \
+  command/src/brigadier_wire.rs '        write_varint(out, wire_varint(child_index, "child index")?);' \
   '        write_varint(out, wire_varint(child_index + 1, "child index")?);' \
   brigadier_wire_tests::node_indices_are_assigned_breadth_first
 
 check "a suggestion answer keeps start and length in their own fields" \
-  src/brigadier_wire.rs '    write_varint(&mut out, wire_varint(response.start, "suggestion start")?);
+  command/src/brigadier_wire.rs '    write_varint(&mut out, wire_varint(response.start, "suggestion start")?);
     write_varint(&mut out, wire_varint(response.length, "suggestion length")?);' \
   '    write_varint(&mut out, wire_varint(response.length, "suggestion start")?);
     write_varint(&mut out, wire_varint(response.start, "suggestion length")?);' \

@@ -87,7 +87,7 @@ WAIVERS_REL = "audit/wiring_connectivity_waivers.json"
 # ---------------------------------------------------------------------------
 
 SERVER_CRATE_DIRS = (
-    "src", "core/src", "state-store/src", "server-files/src",
+    "src", "core/src", "command/src", "state-store/src", "server-files/src",
     "mod-offload/src", "mod-adapter-core/src", "create-adapter/src",
     "compat",
 )

@@ -16,7 +16,7 @@ import re
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CRATES = (
-    ".", "core", "proto", "state-store", "server-files", "mod-offload",
+    ".", "core", "command", "proto", "state-store", "server-files", "mod-offload",
     "mod-adapter-core", "create-adapter", "client-port", "client-kernel",
     "client-app", "client-ui", "client-gpu",
 )

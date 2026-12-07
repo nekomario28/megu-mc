@@ -186,7 +186,7 @@
     },
     {
       "vanilla": "String.compareToIgnoreCase",
-      "owner": "src/brigadier.rs",
+      "owner": "command/src/brigadier.rs",
       "symbol": "java_compare_to_ignore_case"
     },
     {

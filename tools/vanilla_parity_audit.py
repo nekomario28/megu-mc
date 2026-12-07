@@ -538,7 +538,7 @@ def audit_packets(repo):
     handled = set()
     opaque = []
     match_positions = [m.start() for m in re.finditer(r"\bmatch\s+pid\s*\{", skel)]
-    consts = parse_int_consts((repo / "src/brigadier_wire.rs").read_text())
+    consts = parse_int_consts((repo / "command/src/brigadier_wire.rs").read_text())
     consts.update(parse_int_consts(pp))
     for mp in match_positions:
         for a, b, _eq in extract_match_arms(skel, mp):

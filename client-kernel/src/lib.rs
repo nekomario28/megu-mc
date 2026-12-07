@@ -3,10 +3,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[rustfmt::skip]
-#[allow(clippy::all)]
-#[path = "../../src/brigadier.rs"]
-mod brigadier;
+use megu_command::brigadier;
 pub mod command;
 pub mod debug_chords;
 pub mod entity_interp;

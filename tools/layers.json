@@ -15,6 +15,10 @@
       "package": "megu-core",
       "tier": "engine"
     },
+    "command": {
+      "package": "megu-command",
+      "tier": "engine"
+    },
     "proto": {
       "package": "megu-proto",
       "tier": "engine"
