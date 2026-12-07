@@ -1272,6 +1272,16 @@ pub(super) fn tick_effects(c: &Client) {
     // creative player cannot take is damage (`Player#isInvulnerableTo`), so
     // only the harmful arms below stand down.
     let damage_blocked = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    // Precompute Resistance mitigation from the already-locked `ef` slice so
+    // Poison/Wither never re-acquire `c.effs` while the guard is held.
+    let resistance_factor = ef
+        .iter()
+        .filter(|e| e.left > 0 && e.id == 10)
+        .map(|e| i64::from(e.amp))
+        .max()
+        .map_or(1.0, |amp| {
+            ((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)
+        });
     for e in ef.iter_mut() {
         // `MobEffectInstance#tick` samples `shouldApplyEffectTickThisTick`
         // with the *remaining* duration and only then calls
@@ -1315,17 +1325,43 @@ pub(super) fn tick_effects(c: &Client) {
                 }
             }
             18 => {
+                // `PoisonMobEffect.applyEffectTick` (`bsd.a` offsets 0..22):
+                // `if (getHealth() > 1.0F) hurt(magic(), 1.0F)`. `magic`
+                // bypasses armor but is reduced by Resistance and Protection
+                // EPF and drains Absorption before real health.
                 let iv = server_ticks(periodic_effect_interval(25, e.amp) as u64) as i32;
                 if duration % iv == 0 && *h > 1.0 && !damage_blocked {
-                    *h = (*h - poison_damage(e.amp)).max(1.0);
-                    dirty2 = true;
+                    let taken = (f64::from(poison_damage(e.amp))
+                        * resistance_factor
+                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
+                        as f32;
+                    let hp_damage = hurt_absorb(c, taken);
+                    if hp_damage > 0.0 {
+                        *h = (*h - hp_damage).max(1.0);
+                    }
+                    if taken > 0.0 {
+                        dirty2 = true;
+                    }
                 }
             }
             19 => {
+                // `WitherMobEffect.applyEffectTick` (`bsj.a` offsets 0..13):
+                // `hurt(wither(), 1.0F)`. `wither` bypasses armor but is
+                // reduced by Resistance and Protection EPF and drains
+                // Absorption before real health.
                 let iv = server_ticks(periodic_effect_interval(40, e.amp) as u64) as i32;
                 if duration % iv == 0 && !damage_blocked {
-                    *h = (*h - wither_damage(e.amp)).max(0.0);
-                    dirty2 = true;
+                    let taken = (f64::from(wither_damage(e.amp))
+                        * resistance_factor
+                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
+                        as f32;
+                    let hp_damage = hurt_absorb(c, taken);
+                    if hp_damage > 0.0 {
+                        *h = (*h - hp_damage).max(0.0);
+                    }
+                    if taken > 0.0 {
+                        dirty2 = true;
+                    }
                 }
                 // A creative player is not knocked down by wither damage, so the
                 // death-protection arm below cannot fire for one either. The
@@ -1577,6 +1613,56 @@ mod tests {
         });
         tick_effects(&client);
         assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+    }
+
+    #[test]
+    fn v1211_poison_and_wither_respect_absorption_and_resistance() {
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        // Poison drains Absorption before real health.
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        live_grant_effect(&client, 21, 0, 100);
+        tick_effects(&client);
+        assert_eq!(
+            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            4.0
+        );
+        client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Eff {
+                id: 18,
+                amp: 0,
+                left: 25,
+            });
+        tick_effects(&client);
+        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+        assert_eq!(
+            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            3.0
+        );
+
+        // Wither is reduced 20% by Resistance I (id 10, amp 0).
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            Eff {
+                id: 19,
+                amp: 0,
+                left: 40,
+            },
+            Eff {
+                id: 10,
+                amp: 0,
+                left: 40,
+            },
+        ];
+        tick_effects(&client);
+        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            (hp_after - 19.2).abs() < 1e-5,
+            "Resistance I must reduce 1.0 Wither damage to 0.8 (got hp={hp_after})"
+        );
     }
 
     #[test]

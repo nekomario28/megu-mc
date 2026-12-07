@@ -69,6 +69,8 @@ pub struct PlayerPhysics {
     /// authority for creative/spectator flight, and the input that keeps the
     /// shift key from resolving to `Crouching` while airborne in flight.
     abilities_flying: bool,
+    /// `Player.abilities.flyingSpeed` from `ClientboundPlayerAbilitiesPacket`.
+    flying_speed: f32,
     kernel_state: PlayerPhysicsState,
 }
 
@@ -180,6 +182,8 @@ fn family_surface_kind(name: &str) -> SurfaceKind {
         || path.ends_with("-web")
     {
         SurfaceKind::Cobweb
+    } else if path.ends_with("sweet_berry_bush") {
+        SurfaceKind::SweetBerryBush
     } else {
         SurfaceKind::Normal
     }
@@ -198,6 +202,37 @@ fn has_vine_segment(path: &str) -> bool {
         .any(|segment| segment == "vine" || segment == "vines")
 }
 
+/// Evaluate the local player's synced `generic.movement_speed` without the
+/// `minecraft:sprinting` modifier, since `step_player_physics` applies the
+/// vanilla `1.3` sprint factor directly from `PlayerInputState::sprint`.
+fn local_player_base_movement_speed(world: &WorldState) -> Option<f64> {
+    let eid = world.local_player_entity_id?;
+    let attr_id = WorldState::vanilla_attribute_id("minecraft:generic.movement_speed")?;
+    let attr = world
+        .entity_attributes
+        .get(&eid)?
+        .iter()
+        .find(|attr| attr.attribute == attr_id)?;
+    let mut add = 0.0_f64;
+    let mut mult_base = 0.0_f64;
+    let mut mult_total = 1.0_f64;
+    for modifier in &attr.modifiers {
+        if !modifier.amount.is_finite()
+            || matches!(modifier.id.as_str(), "minecraft:sprinting" | "sprinting")
+        {
+            continue;
+        }
+        match modifier.operation {
+            0 => add += modifier.amount,
+            1 => mult_base += modifier.amount,
+            2 => mult_total *= 1.0 + modifier.amount,
+            _ => {}
+        }
+    }
+    let value = (attr.base + add) * (1.0 + mult_base) * mult_total;
+    Some(if value.is_finite() { value } else { attr.base })
+}
+
 impl PlayerPhysics {
     pub fn new(pos: [f64; 3], yaw: f32, pitch: f32) -> Self {
         Self {
@@ -209,6 +244,7 @@ impl PlayerPhysics {
             in_water: false,
             in_lava: false,
             abilities_flying: false,
+            flying_speed: PlayerPhysicsState::default().flying_speed,
             kernel_state: PlayerPhysicsState {
                 pos,
                 ..PlayerPhysicsState::default()
@@ -219,6 +255,13 @@ impl PlayerPhysics {
     /// Feed the server's authoritative `Abilities.flying` (`cmu.b`) in.
     pub fn set_abilities_flying(&mut self, flying: bool) {
         self.abilities_flying = flying;
+    }
+
+    /// Feed the server's authoritative `Abilities.flyingSpeed` in.
+    pub fn set_flying_speed(&mut self, speed: f32) {
+        if speed.is_finite() && speed >= 0.0 {
+            self.flying_speed = speed;
+        }
     }
 
     /// `Player.getDimensions(pose)` for the pose the physics step resolved:
@@ -277,6 +320,7 @@ impl PlayerPhysics {
             // A teleport must not clear the ability the server granted: a
             // flying player keeps descending in the standing box.
             is_creative_flying: self.abilities_flying,
+            flying_speed: self.flying_speed,
             ..PlayerPhysicsState::default()
         };
         let dx = self.pos[0] - prev[0];
@@ -333,6 +377,7 @@ impl PlayerPhysics {
                 | SurfaceKind::Scaffolding
                 | SurfaceKind::Cobweb
                 | SurfaceKind::PowderSnow
+                | SurfaceKind::SweetBerryBush
         ) {
             inside
         } else {
@@ -342,12 +387,46 @@ impl PlayerPhysics {
             )
         };
 
+        let defaults = PlayerPhysicsState::default();
+        let movement_speed = local_player_base_movement_speed(world)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.movement_speed, |v| v.clamp(0.0, 1024.0));
+        let gravity = world
+            .local_player_attribute("minecraft:generic.gravity")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.gravity, |v| v.clamp(0.0, 1.0));
+        let jump_strength = world
+            .local_player_attribute("minecraft:generic.jump_strength")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.jump_strength, |v| v.clamp(0.0, 32.0));
+        let step_height = world
+            .local_player_attribute("minecraft:generic.step_height")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.step_height, |v| v.clamp(0.0, 10.0));
+        let water_movement_efficiency = world
+            .local_player_attribute("minecraft:generic.water_movement_efficiency")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.water_movement_efficiency, |v| {
+                (v as f32).clamp(0.0, 1.0)
+            });
+        let sneaking_speed = world
+            .local_player_attribute("minecraft:player.sneaking_speed")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(defaults.sneaking_speed, |v| (v as f32).clamp(0.0, 1.0));
+
         let state = PlayerPhysicsState {
             pos: self.pos,
             vel: self.vel,
             on_ground: self.on_ground,
             ultra_warm: world.dimension.name == "minecraft:the_nether",
             is_creative_flying: self.abilities_flying,
+            flying_speed: self.flying_speed,
+            water_movement_efficiency,
+            movement_speed,
+            gravity,
+            jump_strength,
+            step_height,
+            sneaking_speed,
             ..self.kernel_state
         };
         let result = step_player_physics(
@@ -897,11 +976,16 @@ impl SessionRunner {
             PlayEvent::Disconnect(reason) => {
                 return Err(format!("server disconnected during play: {reason}"));
             }
-            PlayEvent::PlayerAbilities { flags, .. } => {
+            PlayEvent::PlayerAbilities {
+                flags,
+                flying_speed,
+                ..
+            } => {
                 // `Abilities.flying` is server authority: creative flight is
                 // toggled by the server echo, and spectators are always flying.
                 self.player
                     .set_abilities_flying(flags & ABILITIES_FLYING_FLAG != 0);
+                self.player.set_flying_speed(flying_speed);
             }
             PlayEvent::Other(_) => {}
             // WorldState owns all other decoded world-relevant event families
@@ -1738,6 +1822,126 @@ mod tests {
             acoustics.acoustic_material(8, 0, 8),
             AcousticMaterial::AIR,
             "cross-dimension respawn clears stale materials"
+        );
+    }
+
+    #[test]
+    fn player_physics_syncs_server_attributes_and_flying_speed() {
+        use crate::protocol::{WireAttribute, WireAttributeModifier};
+
+        let mut world = stone_floor_world();
+        world.local_player_entity_id = Some(42);
+        let speed_id = WorldState::vanilla_attribute_id("minecraft:generic.movement_speed")
+            .expect("movement_speed id");
+        let sneak_id = WorldState::vanilla_attribute_id("minecraft:player.sneaking_speed")
+            .expect("sneaking_speed id");
+        let step_id = WorldState::vanilla_attribute_id("minecraft:generic.step_height")
+            .expect("step_height id");
+        // Include a `minecraft:sprinting` +30% modifier to prove it is not double-applied.
+        world.entity_attributes.insert(
+            42,
+            vec![
+                WireAttribute {
+                    attribute: speed_id,
+                    base: 0.1,
+                    modifiers: vec![WireAttributeModifier {
+                        id: "minecraft:sprinting".to_string(),
+                        amount: 0.3,
+                        operation: 2,
+                    }],
+                },
+                WireAttribute {
+                    attribute: sneak_id,
+                    base: 0.75,
+                    modifiers: Vec::new(),
+                },
+                WireAttribute {
+                    attribute: step_id,
+                    base: 1.0,
+                    modifiers: Vec::new(),
+                },
+            ],
+        );
+
+        let mut synced = PlayerPhysics::new([8.5, 1.0, 8.5], 0.0, 0.0);
+        synced.on_ground = true;
+        synced
+            .step(
+                &world,
+                TickInput {
+                    forward: 0.2,
+                    sprint: true,
+                    ..TickInput::default()
+                },
+            )
+            .expect("synced sprint step");
+
+        let mut baseline = PlayerPhysics::new([8.5, 1.0, 8.5], 0.0, 0.0);
+        baseline.on_ground = true;
+        baseline
+            .step(
+                &stone_floor_world(),
+                TickInput {
+                    forward: 0.2,
+                    sprint: true,
+                    ..TickInput::default()
+                },
+            )
+            .expect("baseline sprint step");
+        assert!(
+            (synced.vel[2] - baseline.vel[2]).abs() < 1e-12,
+            "minecraft:sprinting modifier must not double-apply 1.3x: {} vs {}",
+            synced.vel[2],
+            baseline.vel[2]
+        );
+
+        let mut swift_sneak = PlayerPhysics::new([8.5, 1.0, 8.5], 0.0, 0.0);
+        swift_sneak.on_ground = true;
+        swift_sneak
+            .step(
+                &world,
+                TickInput {
+                    forward: 0.2,
+                    sneak: true,
+                    ..TickInput::default()
+                },
+            )
+            .expect("swift sneak step");
+        let mut normal_sneak = PlayerPhysics::new([8.5, 1.0, 8.5], 0.0, 0.0);
+        normal_sneak.on_ground = true;
+        normal_sneak
+            .step(
+                &stone_floor_world(),
+                TickInput {
+                    forward: 0.2,
+                    sneak: true,
+                    ..TickInput::default()
+                },
+            )
+            .expect("normal sneak step");
+        assert!(
+            (swift_sneak.vel[2] / normal_sneak.vel[2] - 2.5).abs() < 1e-5,
+            "player.sneaking_speed=0.75 should be 2.5x default 0.3: {} vs {}",
+            swift_sneak.vel[2],
+            normal_sneak.vel[2]
+        );
+
+        let mut fast_fly = PlayerPhysics::new([8.5, 5.0, 8.5], 0.0, 0.0);
+        fast_fly.set_abilities_flying(true);
+        fast_fly.set_flying_speed(0.1);
+        fast_fly
+            .step(
+                &world,
+                TickInput {
+                    forward: 0.2,
+                    ..TickInput::default()
+                },
+            )
+            .expect("fast fly step");
+        assert!(
+            (fast_fly.vel[2] - f64::from(0.1f32) * 0.91).abs() < 1e-6,
+            "Abilities.flyingSpeed=0.1 must reach step_player_physics, got {}",
+            fast_fly.vel[2]
         );
     }
 }

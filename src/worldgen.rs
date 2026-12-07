@@ -14058,7 +14058,7 @@ impl Gen {
     /// for the same section twice (a prefetch round and then a lazy read), and vanilla files
     /// each cell once.
     fn file_terrain_marks(&mut self, key: &(i32, i32, i32), marks: &[(u8, i32, i32, i32)]) {
-        if marks.is_empty() || !self.terrain_marked.insert(*key) {
+        if !self.terrain_marked.insert(*key) || marks.is_empty() {
             return;
         }
         for &(kind, x, y, z) in marks {
@@ -14068,6 +14068,81 @@ impl Gen {
                 MarkSrc::Surface
             };
             self.store_shape_mark_from(x, y, z, src);
+        }
+    }
+
+    /// Ensure every section of `(cx, cz)` has filed its terrain-stage
+    /// (`NoiseBasedChunkGenerator.doFill` + `SurfaceSystem.buildSurface`) post-processing marks
+    /// into [`Gen::shape_marks`] before `LevelChunk.postProcessGeneration` (`dvi.H`) consumes the
+    /// chunk's bucket.
+    ///
+    /// In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and `SURFACE`
+    /// always precede `CARVERS`, `FEATURES`, and `FULL`. Megu evaluates base terrain lazily
+    /// unless a caller prefetched the chunk beforehand (`install_prefetched`), so non-prefetched
+    /// paths (such as `--export-anvil-window` or `ensure_populated`) can reach
+    /// `promote_full_chunks` before `base_section_rows` ever ran for `(cx, cz)`, leaving
+    /// `MARK_FILL` and `MARK_SURFACE` fluid marks unfiled until after promotion already consumed
+    /// the bucket.
+    ///
+    /// Newly built terrain marks are prepended ahead of marks already filed for `(cx, cz)`
+    /// (`CARVERS` / `FEATURES`), preserving vanilla's `NOISE -> SURFACE -> CARVERS -> FEATURES`
+    /// intra-section order. Built sections are also installed into `terr_c` under
+    /// `terrain_store_bound()` so subsequent section reads reuse them without recomputation.
+    pub(crate) fn ensure_terrain_marks_for_chunk(&mut self, cx: i32, cz: i32) {
+        let top = self.min_y + self.height;
+        let mut missing_any = false;
+        let mut sy = self.min_y;
+        while sy < top {
+            if !self.terrain_marked.contains(&(cx, sy, cz)) {
+                missing_any = true;
+                break;
+            }
+            sy += 16;
+        }
+        if !missing_any {
+            return;
+        }
+        let Some(cc) = self.cols(cx, cz) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut new_marks: Vec<(u8, i32, i32, i32)> = Vec::new();
+        let mut sy = self.min_y;
+        while sy < top {
+            let key = (cx, sy, cz);
+            if !self.terrain_marked.contains(&key) {
+                let mut buf = Box::new([0u32; 4096]);
+                let marks = self.base_section_rows(&cc, cx, sy, cz, &mut buf);
+                self.terrain_marked.insert(key);
+                new_marks.extend_from_slice(&marks);
+                rows.push(BaseRow {
+                    key,
+                    arr: std::sync::Arc::from(buf),
+                    marks: Vec::new(),
+                });
+            }
+            sy += 16;
+        }
+        if !new_marks.is_empty() {
+            let existing = self.shape_marks.remove(&(cx, cz)).unwrap_or_default();
+            let mut merged = Vec::with_capacity(new_marks.len() + existing.len());
+            let trace_marks = crate::trace_env::env_str!("MARK_TRACE").is_some();
+            for (kind, x, y, z) in new_marks {
+                if trace_marks {
+                    let src = if kind & MARK_FILL != 0 {
+                        MarkSrc::Fill
+                    } else {
+                        MarkSrc::Surface
+                    };
+                    self.mark_src.insert((x, y, z), src);
+                }
+                merged.push((x, y, z));
+            }
+            merged.extend(existing);
+            self.shape_marks.insert((cx, cz), merged);
+        }
+        if !rows.is_empty() {
+            self.install_terrain_rows_bounded(rows, terrain_store_bound());
         }
     }
 
@@ -16874,9 +16949,10 @@ impl Gen {
     /// already-decorated neighbour that was still a writable proto chunk (blackstone
     /// at (-385,10,304) from pop (-24,19)). The offline generator has no promotion
     /// stage, so modeling that half would refuse writes vanilla kept.
-    /// Record `ChunkMap`'s proto -> full transition for one chunk.
-    pub(crate) fn mark_chunk_promoted(&mut self, cx: i32, cz: i32) {
-        self.promoted_chunks.insert((cx, cz));
+    /// Record `ChunkMap`'s proto -> full transition for one chunk. Returns `true` the first time
+    /// `(cx, cz)` is promoted and `false` if it was already promoted.
+    pub(crate) fn mark_chunk_promoted(&mut self, cx: i32, cz: i32) -> bool {
+        self.promoted_chunks.insert((cx, cz))
     }
 
     /// Whether `(cx, cz)` crossed the proto -> full boundary: later FEATURES
@@ -26088,6 +26164,43 @@ mod wg_tests {
         );
         assert_eq!(g.take_shape_marks(-96, 35), vec![(-1521, -21, 560)]);
         assert!(g.take_shape_marks(-96, 35).is_empty(), "consumed once");
+    }
+
+    /// `ensure_terrain_marks_for_chunk` files `NOISE` (`MARK_FILL`) and `SURFACE` (`MARK_SURFACE`)
+    /// fluid marks for chunks whose terrain was not prefetched, prepending them ahead of any
+    /// carver/feature marks already in the chunk's bucket (matching vanilla's
+    /// `NOISE -> SURFACE -> CARVERS -> FEATURES` order in `ProtoChunk.postProcessing`), and is
+    /// idempotent on repeated calls.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn ensure_terrain_marks_for_chunk_prepends_fill_marks_ahead_of_feature_marks_and_is_idempotent()
+    {
+        let _guard = crate::world_guard();
+        let mut g = Gen::load(0, crate::name_to_state).unwrap();
+        let feature_mark = (-2850, 200, 2840);
+        g.store_shape_mark(feature_mark.0, feature_mark.1, feature_mark.2);
+
+        g.ensure_terrain_marks_for_chunk(-179, 177);
+        let marks = g.take_shape_marks(-179, 177);
+        let fill_pos = (-2851, 22, 2846);
+        let fill_idx = marks
+            .iter()
+            .position(|&p| p == fill_pos)
+            .expect("W2 (-179,177) aquifer water source must be marked by terrain fill");
+        let feat_idx = marks
+            .iter()
+            .position(|&p| p == feature_mark)
+            .expect("existing feature mark must be preserved");
+        assert!(
+            fill_idx < feat_idx,
+            "terrain-stage mark ({fill_idx}) must precede feature-stage mark ({feat_idx})"
+        );
+
+        g.ensure_terrain_marks_for_chunk(-179, 177);
+        assert!(
+            g.take_shape_marks(-179, 177).is_empty(),
+            "second call must not re-file terrain marks"
+        );
     }
 
     /// A recorded plan is a *window* of native's decorated region, not the whole of it: native

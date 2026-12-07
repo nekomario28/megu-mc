@@ -189,6 +189,8 @@ pub struct PlayerPhysicsState {
     pub jump_strength: f64,
     /// `Attributes.STEP_HEIGHT` (`0.6` vanilla default).
     pub step_height: f64,
+    /// `Attributes.SNEAKING_SPEED` (`0.3` vanilla default, raised by Swift Sneak up to `1.0`).
+    pub sneaking_speed: f32,
 }
 
 impl Default for PlayerPhysicsState {
@@ -216,6 +218,7 @@ impl Default for PlayerPhysicsState {
             gravity: GRAVITY,
             jump_strength: JUMP_VELOCITY,
             step_height: f64::from(STEP_HEIGHT),
+            sneaking_speed: SNEAKING_SPEED,
         }
     }
 }
@@ -255,6 +258,14 @@ impl PlayerPhysicsState {
             self.step_height as f32
         } else {
             STEP_HEIGHT
+        }
+    }
+
+    fn effective_sneaking_speed(self) -> f32 {
+        if self.sneaking_speed.is_finite() && self.sneaking_speed >= 0.0 {
+            self.sneaking_speed.clamp(0.0, 1.0)
+        } else {
+            SNEAKING_SPEED
         }
     }
 }
@@ -502,25 +513,19 @@ pub fn step_player_physics(
         || ![input.forward, input.strafe, input.yaw_deg, input.pitch_deg]
             .into_iter()
             .all(f32::is_finite)
-        || ![state.flying_speed, state.water_movement_efficiency]
-            .into_iter()
-            .all(f32::is_finite)
+        || ![
+            state.flying_speed,
+            state.water_movement_efficiency,
+            state.sneaking_speed,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
         || state.flying_speed < 0.0
     {
         return Err(Error::InvalidArgument);
     }
     let forward = input.forward.clamp(-1.0, 1.0);
     let strafe = input.strafe.clamp(-1.0, 1.0);
-    // `KeyboardInput.tick` multiplies the raw impulses by
-    // `Attributes.SNEAKING_SPEED` *before* `Entity.getInputVector` normalizes, so
-    // a crouched diagonal keeps its full `0.3 * sqrt(2)` length. Scaling the
-    // speed after normalization instead made every crouched diagonal 41.4 %
-    // slower than vanilla.
-    let (forward, strafe) = if input.sneak {
-        (forward * SNEAKING_SPEED, strafe * SNEAKING_SPEED)
-    } else {
-        (forward, strafe)
-    };
     let yaw = input.yaw_deg.rem_euclid(360.0);
     let pitch = input.pitch_deg.clamp(-90.0, 90.0);
     let fits = |pose: PlayerPoseKind| {
@@ -668,6 +673,20 @@ pub fn step_player_physics(
         )?
         .in_fluid;
     }
+    // `KeyboardInput.tick` multiplies the raw impulses by
+    // `Attributes.SNEAKING_SPEED` when `LocalPlayer.isMovingSlowly()`
+    // (`isCrouching() || isVisuallyCrawling()`) *before* `Entity.getInputVector`
+    // normalizes, so a crouched diagonal keeps its full `speed * sqrt(2)`
+    // length, creative-flight Shift descent keeps full horizontal speed, and
+    // crawling under a 1-block gap slows down even when Shift is released.
+    let is_moving_slowly = state.pose == PlayerPoseKind::Crouching
+        || (state.pose == PlayerPoseKind::Swimming && !state.swimming);
+    let (forward, strafe) = if is_moving_slowly {
+        let sneak_scale = state.effective_sneaking_speed();
+        (forward * sneak_scale, strafe * sneak_scale)
+    } else {
+        (forward, strafe)
+    };
     let bounds = state.aabb();
     let eye_height = f64::from(state.pose.dimensions().eye_height);
     // `LivingEntity.getFluidJumpThreshold` collapses to zero for poses whose eyes
@@ -689,7 +708,6 @@ pub fn step_player_physics(
         state.vel[axis] += water.push[axis] + lava.push[axis];
     }
     let was_grounded = state.on_ground;
-    let was_falling = state.vel[1] <= 0.0;
 
     if input.jump {
         // Vanilla 1.21.1 `LivingEntity.aiStep`: standing on the ground in
@@ -948,8 +966,21 @@ pub fn step_player_physics(
         .vertical_collision_below
     };
     state.on_ground = col.vertical_collision_below || standing_on_support;
+    // `Entity.move` calls `Block.updateEntityAfterFallOn` on vertical ground
+    // contact before `LivingEntity.travel` applies gravity/drag. For
+    // `SlimeBlock`, a non-sneaking downward impact negates `delta.y` instead of
+    // zeroing it; standing gravity residue (`-0.0784`) still becomes negative
+    // after `(0.0784 - 0.08) * 0.98`, so grounded walking does not bounce.
+    let slime_bounce = col.vertical_collision_below
+        && surface == SurfaceKind::Slime
+        && !input.sneak
+        && pre_move_vertical < 0.0;
     if col.vertical_collision {
-        delta[1] = 0.0;
+        delta[1] = if slime_bounce {
+            -pre_move_vertical
+        } else {
+            0.0
+        };
     }
     // `Entity.move` zeroes the stored velocity for a stuck block, and the climbable
     // rule runs on top of that afterwards, matching vanilla's order.
@@ -999,7 +1030,7 @@ pub fn step_player_physics(
     }
 
     let mut landed_fall_distance = 0.0;
-    if state.on_ground && !was_grounded {
+    if state.on_ground && !was_grounded && !(surface == SurfaceKind::Slime && !input.sneak) {
         landed_fall_distance = state.fall_distance;
     }
     // Gliding no longer zeroes the fall distance here: `Entity.fall` only
@@ -1021,9 +1052,6 @@ pub fn step_player_physics(
     }
     if state.on_ground && state.elytra_flying {
         state.elytra_flying = false;
-    }
-    if state.on_ground && surface == SurfaceKind::Slime && !input.sneak && was_falling {
-        state.vel[1] = (-delta[1]).max(0.0);
     }
     if !state.pos.into_iter().all(f64::is_finite)
         || !state.vel.into_iter().all(f64::is_finite)
@@ -1568,5 +1596,172 @@ mod creative_flight_tests {
         };
         let outcome = tick(flying(), false, true, &[ceiling]);
         assert_eq!(outcome.state.pose, PlayerPoseKind::Crouching);
+    }
+
+    /// `SlimeBlock.updateEntityAfterFallOn` negates downward vertical velocity
+    /// before `LivingEntity.travel` applies gravity/drag, and `SlimeBlock.fallOn`
+    /// cancels fall damage unless the player suppresses bounce by sneaking.
+    #[test]
+    fn slime_block_bounces_falling_player_and_suppresses_bounce_when_sneaking() {
+        let floor = [Aabb {
+            min: [-10.0, 0.0, -10.0],
+            max: [10.0, 1.0, 10.0],
+        }];
+        let falling = PlayerPhysicsState {
+            pos: [0.0, 1.2, 0.0],
+            vel: [0.0, -0.6, 0.0],
+            on_ground: false,
+            fall_distance: 8.0,
+            ..Default::default()
+        };
+        let bounced = step_player_physics(
+            falling,
+            PlayerInputState::default(),
+            SurfaceKind::Slime,
+            &floor,
+            no_fluid,
+        )
+        .expect("slime bounce");
+        let expected_y = (0.6 - GRAVITY) * VERTICAL_DRAG;
+        assert!(
+            (bounced.state.vel[1] - expected_y).abs() < 1e-12,
+            "expected vanilla bounce vel {expected_y}, got {}",
+            bounced.state.vel[1]
+        );
+        assert_eq!(
+            bounced.landed_fall_distance, 0.0,
+            "non-sneaking slime landing cancels fall damage"
+        );
+
+        let suppressed = step_player_physics(
+            falling,
+            PlayerInputState {
+                sneak: true,
+                ..Default::default()
+            },
+            SurfaceKind::Slime,
+            &floor,
+            no_fluid,
+        )
+        .expect("sneak on slime");
+        assert!(
+            suppressed.state.vel[1] < 0.0,
+            "sneaking on slime must suppress bounce, got {}",
+            suppressed.state.vel[1]
+        );
+        assert_eq!(
+            suppressed.landed_fall_distance, 8.0,
+            "sneaking on slime preserves fall damage"
+        );
+    }
+
+    /// `LocalPlayer.isMovingSlowly()` (`isCrouching() || isVisuallyCrawling()`):
+    /// descending with Shift while creative-flying keeps full horizontal speed,
+    /// crawling under a 1-block slab without Shift slows by `sneaking_speed`,
+    /// and `Attributes.SNEAKING_SPEED` (Swift Sneak) scales crouched speed.
+    #[test]
+    fn creative_flight_descent_keeps_full_horizontal_speed_and_crawling_slows_down() {
+        let level_fly = step_player_physics(
+            flying(),
+            PlayerInputState {
+                forward: 1.0,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            no_fluid,
+        )
+        .expect("level fly");
+        let descend_fly = step_player_physics(
+            flying(),
+            PlayerInputState {
+                forward: 1.0,
+                sneak: true,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &[],
+            no_fluid,
+        )
+        .expect("descend fly");
+        assert!(
+            (descend_fly.state.vel[2] - level_fly.state.vel[2]).abs() < 1e-12,
+            "descending while creative-flying must not slow horizontal speed: {} vs {}",
+            descend_fly.state.vel[2],
+            level_fly.state.vel[2]
+        );
+
+        // Crawling under a 1-block ceiling without Shift still slows by sneaking_speed.
+        let floor_and_low_ceiling = [
+            Aabb {
+                min: [-10.0, -1.0, -10.0],
+                max: [10.0, 0.0, 10.0],
+            },
+            Aabb {
+                min: [-10.0, 0.9, -10.0],
+                max: [10.0, 2.0, 10.0],
+            },
+        ];
+        let crawling = step_player_physics(
+            PlayerPhysicsState {
+                on_ground: true,
+                ..Default::default()
+            },
+            PlayerInputState {
+                forward: 1.0,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &floor_and_low_ceiling,
+            no_fluid,
+        )
+        .expect("crawl tick");
+        assert_eq!(crawling.state.pose, PlayerPoseKind::Swimming);
+        assert!(!crawling.state.swimming);
+        let standing = step_player_physics(
+            PlayerPhysicsState {
+                on_ground: true,
+                ..Default::default()
+            },
+            PlayerInputState {
+                forward: 1.0,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &floor_and_low_ceiling[..1],
+            no_fluid,
+        )
+        .expect("stand tick");
+        assert!(
+            (crawling.state.vel[2] - standing.state.vel[2] * f64::from(SNEAKING_SPEED)).abs()
+                < 1e-6,
+            "crawling must apply sneaking_speed: crawl={} stand={}",
+            crawling.state.vel[2],
+            standing.state.vel[2]
+        );
+
+        // Swift Sneak III (`player.sneaking_speed = 0.75`) scales crouch speed.
+        let swift = step_player_physics(
+            PlayerPhysicsState {
+                on_ground: true,
+                sneaking_speed: 0.75,
+                ..Default::default()
+            },
+            PlayerInputState {
+                forward: 1.0,
+                sneak: true,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &floor_and_low_ceiling[..1],
+            no_fluid,
+        )
+        .expect("swift sneak tick");
+        assert!(
+            (swift.state.vel[2] - standing.state.vel[2] * 0.75).abs() < 1e-6,
+            "swift sneak must use sneaking_speed=0.75: swift={} stand={}",
+            swift.state.vel[2],
+            standing.state.vel[2]
+        );
     }
 }

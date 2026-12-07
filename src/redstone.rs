@@ -878,14 +878,16 @@ fn rs_daylight_detector_signal(
     if inverted {
         signal = 15 - signal;
     } else if signal > 0 {
-        let time_of_day = rs_time_of_day(day_time);
+        // `Level.getSunAngle(1.0F)` (`dcw.a(F)F`) is `getTimeOfDay(1.0F) * TAU`
+        // in `[0, 2π)`, not the `[0, 1)` celestial fraction.
+        let sun_angle = rs_time_of_day(day_time) * std::f32::consts::TAU;
         // `f1 = f < PI ? 0 : TAU; f += (f1 - f) * 0.2f`.
-        let target = if time_of_day < std::f32::consts::PI {
+        let target = if sun_angle < std::f32::consts::PI {
             0.0
         } else {
             std::f32::consts::TAU
         };
-        let eased = time_of_day + (target - time_of_day) * 0.2;
+        let eased = sun_angle + (target - sun_angle) * 0.2;
         // `Math.round(i * Mth.cos(f))` is `floor(x + 0.5)`.
         signal = (signal as f32 * eased.cos() + 0.5).floor() as i32;
     }
@@ -1092,7 +1094,11 @@ fn rs_sculk_sensor_evaluate(
         && !vibration.wool_occluded
         && range > 0
         && vibration.distance <= f64::from(range);
-    let matches_calibration = !calibrated || calibrated_frequency == Some(frequency);
+    // `CalibratedSculkSensorBlockEntity$VibrationUser.canReceiveVibration`
+    // (`dqm$a.a`): `if (i != 0 && getGameEventFrequency(event) != i) return false;`
+    // — an unpowered (`i == 0` / `None`) calibrated sensor accepts all frequencies.
+    let matches_calibration = !calibrated
+        || calibrated_frequency.is_none_or(|filter| filter == 0 || filter == frequency);
     let power = if in_range && matches_calibration && frequency > 0 {
         rs_sculk_redstone_strength(vibration.distance, range)
     } else {
@@ -2748,13 +2754,15 @@ fn rs_sculk_incoming_power(
 ) -> Option<u8> {
     let vibration = world.sculk_vibration(pos)?;
     let range = if calibrated { 16 } else { 8 };
-    // Vanilla getFacingInputSignal: the front block's signal, including
-    // an explicit dust power read when the wire is not pointed back.
+    // `CalibratedSculkSensorBlockEntity$VibrationUser.getBackSignal` (`dqm$a.a`):
+    // reads `level.getSignal(pos.relative(facing.getOpposite()), facing.getOpposite())`
+    // on the amethyst back face — the same face `CalibratedSculkSensorBlock.getSignal`
+    // (`dgl.a`) mutes on output.
     let filter = calibrated
         .then(|| {
-            let front = pos.relative(facing);
-            let input = rs_signal_from(world, front, facing.opposite(), true)
-                .max(match world.redstone_block(front) {
+            let back = pos.relative(facing.opposite());
+            let input = rs_signal_from(world, back, facing, true)
+                .max(match world.redstone_block(back) {
                     RsBlock::Wire(wire) => wire.power,
                     _ => 0,
                 });
@@ -5707,11 +5715,14 @@ mod redstone_tests {
         // applied to `DimensionType.timeOfDay` and `Level.updateSkyBrightness`.
         let clear = |day| rs_daylight_detector_signal(15, day, false, false, false);
         assert_eq!(clear(6_000), 15, "noon: sky 15 - darken 0");
-        assert_eq!(clear(12_000), 15, "the sky stays fully lit until dusk");
-        // Sky darken 6 at 13000: 15 - 6 = 9, scaled by cos(time of day) -> 9.
-        assert_eq!(clear(13_000), 9);
-        // Sky darken 11 at midnight: 15 - 11 = 4, scaled by cos -> 4.
-        assert_eq!(clear(18_000), 4);
+        // Sunrise (0) and sunset (12000): sun_angle eased toward 2*PI / 0 gives
+        // cos ~ 0.4686 -> round(15 * cos) == 7.
+        assert_eq!(clear(0), 7, "sunrise: sun angle scales full sky light to 7");
+        assert_eq!(clear(12_000), 7, "sunset: symmetric with sunrise");
+        // Dusk (13000): sky 15 - darken 6 = 9, scaled by cos(eased sun_angle) -> 2.
+        assert_eq!(clear(13_000), 2);
+        // Midnight (18000): sky 15 - darken 11 = 4, cos(1.2 * PI) < 0 -> clamped to 0.
+        assert_eq!(clear(18_000), 0);
         // The clock wraps: 24000 is 0, both are pre-dawn.
         assert_eq!(clear(24_000), clear(0));
         assert_eq!(clear(30_000), clear(6_000), "24000 tick wrap");
@@ -6442,6 +6453,9 @@ mod redstone_tests {
         assert_eq!(sensor(2.0, true, None, false, Some(0)).power, 0);
         assert_eq!(sensor(2.0, false, Some(2), true, Some(0)).power, 0);
         assert_eq!(sensor(2.0, false, Some(1), true, Some(0)).power, 12);
+        // Unpowered (`None` / `Some(0)`) calibrated sensor accepts all frequencies.
+        assert_eq!(sensor(2.0, false, None, true, Some(0)).power, 12);
+        assert_eq!(sensor(2.0, false, Some(0), true, Some(0)).power, 12);
         assert_eq!(
             sensor(2.0, false, None, false, Some(29)).phase,
             RsSculkPhase::Active
@@ -6703,11 +6717,12 @@ mod redstone_tests {
         );
 
         // --- Calibrated sensor: 10-tick pulse, frequency filter on the amethyst
-        // input side, no output on the side opposite the input.
+        // back face (`facing.opposite()` = South), which also emits 0 output,
+        // while the front (`North`) and sides (`East`/`West`) emit power.
         let mut world = MemoryWorld::new(reg);
         let sensor = RsPos(30, 0, 0);
-        let input = sensor.relative(RsDir::North); // facing side
-        let quiet = sensor.relative(RsDir::South); // opposite the input
+        let back_input = sensor.relative(RsDir::South); // facing.opposite() = amethyst input
+        let front_out = sensor.relative(RsDir::North); // facing side emits output
         let loud = sensor.relative(RsDir::East);
         world.states.extend([
             (
@@ -6719,7 +6734,7 @@ mod redstone_tests {
                 ),
             ),
             (
-                input,
+                back_input,
                 registered(
                     reg,
                     "lever",
@@ -6727,7 +6742,7 @@ mod redstone_tests {
                 ),
             ),
             (
-                quiet,
+                front_out,
                 registered(reg, "redstone_wire", &[("power", "0")]),
             ),
             (
@@ -6752,7 +6767,17 @@ mod redstone_tests {
         assert_eq!(prop(&world, sensor, "power").as_deref(), Some("14"));
         world.drain_updates(&mut torches);
         assert_eq!(prop(&world, loud, "power").as_deref(), Some("14"));
-        assert_eq!(prop(&world, quiet, "power").as_deref(), Some("0"));
+        assert_eq!(prop(&world, front_out, "power").as_deref(), Some("14"));
+        // Output toward the amethyst back face (`facing.opposite()`) is always 0.
+        let active_sensor = RsBlock::SculkSensor {
+            calibrated: true,
+            facing: RsDir::North,
+            phase: RsSculkPhase::Active,
+            power: 14,
+            waterlogged: false,
+        };
+        assert_eq!(active_sensor.weak_signal(RsDir::South), 0);
+        assert_eq!(active_sensor.weak_signal(RsDir::North), 14);
 
         // A filtered-out frequency never activates the sensor.
         world.vibrations.insert(

@@ -27155,11 +27155,12 @@ fn cauldron_item_interact(
                     );
                     washed = Some(st);
                 }
-            } else if item.ends_with("_shulker_box")
-                && item != "shulker_box"
-                && comp_get(&held.2, COMP_DYED_COLOR).is_some()
-            {
-                washed = Some(fresh("shulker_box"));
+            } else if item.ends_with("_shulker_box") && item != "shulker_box" {
+                // `CauldronInteraction.SHULKER_BOX` (`kj.c`): dyed shulker boxes are
+                // distinct item IDs (no `dyed_color` component) and wash via
+                // `stack.transmuteCopy(Blocks.SHULKER_BOX, 1)`, preserving all
+                // item components (stored `container` items, `custom_name`, etc.).
+                washed = Some((id("shulker_box"), 1, held.2.clone()));
             }
             if let Some(st) = washed.take() {
                 result = Some((next, st));
@@ -31407,13 +31408,16 @@ mod vanilla_1211_parity_tests {
         assert_eq!(after, CauldronState::Water(2));
         assert_eq!(held_at(&client, 36), plain_banner);
 
-        // Dyed shulker box wash returns a plain shulker box at level 1 -> empty.
+        // Dyed shulker box wash (`CauldronInteraction.SHULKER_BOX`, `kj.c`) needs
+        // no `dyed_color` component and preserves all existing components via
+        // `transmuteCopy(Blocks.SHULKER_BOX, 1)` while lowering level 1 -> empty.
         let dyed = vec![(COMP_DYED_COLOR, vec![9, 9, 9, 255, 1])];
-        let shulker = (item("white_shulker_box"), 1, dyed.clone());
+        let box_comps = vec![(COMP_CUSTOM_NAME, nbt_string("Loot"))];
+        let shulker = (item("white_shulker_box"), 1, box_comps.clone());
         set_and_note_world_block(DimId::Overworld, pos, cauldron_state("minecraft:water_cauldron", Some(1)));
         let (_, after) = cauldron_click(&client, shulker, cauldron_state("minecraft:water_cauldron", Some(1)), 36);
         assert_eq!(after, CauldronState::Empty);
-        assert_eq!(held_at(&client, 36), stack("shulker_box"));
+        assert_eq!(held_at(&client, 36), (item("shulker_box"), 1, box_comps));
 
         // Dyed leather armor loses `dyed_color` and keeps the item.
         let leather = (item("leather_chestplate"), 1, dyed);

@@ -4462,15 +4462,28 @@ impl ContainerScreenState {
         }
         let kind = self.slot_kind(slot_index)?;
         let targets: Vec<i16> = if self.is_player_slot(slot_index) {
-            (0..self.slots.len() as i16)
-                .filter(|&i| {
-                    !self.is_player_slot(i)
-                        && !matches!(
-                            self.slot_kind(i),
-                            Some(SlotKind::Output) | Some(SlotKind::Locked) | None
-                        )
-                })
-                .collect()
+            if self.screen_kind() == MenuScreenKind::Inventory {
+                // Vanilla `InventoryMenu.quickMoveStack`: Shift-clicking main
+                // inventory (9..36) moves to hotbar (36..45) and vice versa,
+                // never dumping items into the 2x2 crafting grid.
+                let inv_start = self.inventory_start();
+                let hotbar_start = inv_start + 27;
+                if slot_index < hotbar_start {
+                    (hotbar_start..inv_start + 36).collect()
+                } else {
+                    (inv_start..hotbar_start).collect()
+                }
+            } else {
+                (0..self.slots.len() as i16)
+                    .filter(|&i| {
+                        !self.is_player_slot(i)
+                            && !matches!(
+                                self.slot_kind(i),
+                                Some(SlotKind::Output) | Some(SlotKind::Locked) | None
+                            )
+                    })
+                    .collect()
+            }
         } else {
             if !self.has_player_inventory() || matches!(kind, SlotKind::Locked) {
                 return None;
@@ -4601,19 +4614,29 @@ impl ContainerScreenState {
         double
     }
 
-    /// Vanilla's `PICKUP_ALL` precondition on the clicked slot: a
-    /// stackable stack that may be taken while the cursor carries items.
+    /// Vanilla `AbstractContainerMenu.doClick` (`ClickType.PICKUP_ALL`)
+    /// precondition: the cursor carries a non-full stack and the clicked slot
+    /// is either empty (the normal case right after click 1 picked up the
+    /// stack), an output slot, or holds a stackable match.
     fn double_click_can_gather(&self, slot_index: i16) -> bool {
-        let Some(carried) = self.cursor.as_ref().filter(|s| !s.is_empty()) else {
+        let Some(carried) = self
+            .cursor
+            .as_ref()
+            .filter(|s| !s.is_empty() && s.count < s.max_stack)
+        else {
             return false;
         };
         let Ok(index) = usize::try_from(slot_index) else {
             return false;
         };
-        self.slots
-            .get(index)
-            .is_some_and(|stack| !stack.is_empty() && stack.same_stackable(carried))
-            && self.can_take(slot_index)
+        if matches!(self.slot_kind(slot_index), Some(SlotKind::Locked) | None) {
+            return false;
+        }
+        self.slots.get(index).is_some_and(|stack| {
+            stack.is_empty()
+                || matches!(self.slot_kind(slot_index), Some(SlotKind::Output))
+                || (stack.same_stackable(carried) && self.can_take(slot_index))
+        })
     }
 
     /// Mode-5 gesture entry point shared by [`Self::drag_start`],
@@ -4812,14 +4835,21 @@ impl ContainerScreenState {
     }
 
     fn collect_to_cursor(&mut self, slot_index: i16, button: i8) -> Option<ClickWindowAction> {
-        if slot_index < 0 || !self.can_take(slot_index) {
+        if slot_index < 0
+            || usize::try_from(slot_index).ok()? >= self.slots.len()
+            || matches!(self.slot_kind(slot_index), Some(SlotKind::Locked) | None)
+        {
             return None;
         }
         let mut cursor = self.cursor.clone().filter(|s| !s.is_empty())?;
         let mut changed = BTreeSet::new();
+        // Vanilla `AbstractContainerMenu.doClick` (`ClickType.PICKUP_ALL`):
+        // pass 0 consolidates partial stacks (`count < max_stack`) first so full
+        // stacks stay intact until needed; pass 1 taps full stacks. Button 0
+        // sweeps forward and button 1 sweeps in reverse.
         for pass in 0..2 {
             let indices: Vec<i16> = (0..self.slots.len() as i16).collect();
-            let iter: Box<dyn Iterator<Item = i16>> = if pass == 0 {
+            let iter: Box<dyn Iterator<Item = i16>> = if button == 0 {
                 Box::new(indices.into_iter())
             } else {
                 Box::new(indices.into_iter().rev())
@@ -4837,6 +4867,9 @@ impl ContainerScreenState {
                 let slot = usize::try_from(index).ok()?;
                 let stack = self.slots[slot].clone();
                 if stack.is_empty() || !stack.same_stackable(&cursor) {
+                    continue;
+                }
+                if pass == 0 && stack.count >= stack.max_stack {
                     continue;
                 }
                 let amount = u32::from(stack.count)
@@ -6322,5 +6355,97 @@ mod tests {
         screen.set_infinite_materials(true);
         assert!(screen.shows_operator_items_tab(true, &opts));
         assert!(!screen.shows_operator_items_tab(false, &opts));
+    }
+
+    #[test]
+    fn left_double_click_on_slot_gathers_partial_stacks_before_full_stacks() {
+        let mut screen = test_state(0);
+        // Slot 0 holds a full stack, slot 10 holds 10, slot 20 holds 20.
+        screen.set_slot(0, items(14, 64));
+        screen.set_slot(10, items(14, 10));
+        screen.set_slot(20, items(14, 20));
+        // Click 1 picks up slot 10 onto the cursor, emptying slot 10.
+        let first = screen.click(10, 0).expect("first click pickup");
+        assert_eq!(first.mode, 0);
+        assert!(screen.slot(10).unwrap().is_empty());
+        assert_eq!(screen.cursor.as_ref().unwrap().count, 10);
+        // Click 2 on the now-empty slot 10 within 300ms triggers PICKUP_ALL:
+        // pass 0 drains partial slot 20 (+20 -> 30) before pass 1 taps full
+        // slot 0 (+34 -> 64, leaving 30 in slot 0).
+        let second = screen.click(10, 0).expect("second click gather");
+        assert_eq!(second.mode, 6);
+        assert_eq!(screen.cursor.as_ref().unwrap().count, 64);
+        assert!(
+            screen.slot(20).unwrap().is_empty(),
+            "partial stack must be drained before breaking full stacks"
+        );
+        assert_eq!(screen.slot(0).unwrap().count, 30);
+    }
+
+    #[test]
+    fn player_inventory_shift_click_swaps_main_and_hotbar_not_crafting_grid() {
+        static INV_SLOTS: &[SlotDef] = &[
+            SlotDef {
+                index: 0,
+                x: 154,
+                y: 28,
+                kind: SlotKind::Output,
+            },
+            SlotDef {
+                index: 1,
+                x: 98,
+                y: 18,
+                kind: SlotKind::Input,
+            },
+            SlotDef {
+                index: 2,
+                x: 116,
+                y: 18,
+                kind: SlotKind::Input,
+            },
+            SlotDef {
+                index: 3,
+                x: 98,
+                y: 36,
+                kind: SlotKind::Input,
+            },
+            SlotDef {
+                index: 4,
+                x: 116,
+                y: 36,
+                kind: SlotKind::Input,
+            },
+        ];
+        static INV_SCHEMA: MenuScreenSchema = MenuScreenSchema {
+            menu_id: 255,
+            name: "minecraft:inventory",
+            screen: MenuScreenKind::Inventory,
+            panel_w: 176.0,
+            panel_h: 166.0,
+            container_slots: INV_SLOTS,
+            has_player_inventory: true,
+            inventory_start: 9,
+            slot_count: 46,
+            inventory_origin_x: 8,
+            inventory_origin_y: 84,
+            buttons: &[],
+            property_bars: &[],
+        };
+        let mut inv = ContainerScreenState::new(&INV_SCHEMA, 0, 0, "Inventory");
+        inv.set_slot(9, items(21, 16)); // main inventory
+        let to_hotbar = inv.click_with_shift(9, 0, true).expect("main -> hotbar");
+        assert_eq!(to_hotbar.mode, 1);
+        assert!(inv.slot(9).unwrap().is_empty());
+        assert_eq!(inv.slot(36).unwrap().count, 16);
+        assert!(
+            (1..=4).all(|s| inv.slot(s).unwrap().is_empty()),
+            "2x2 crafting grid must stay empty"
+        );
+
+        let back_to_main = inv.click_with_shift(36, 0, true).expect("hotbar -> main");
+        assert_eq!(back_to_main.mode, 1);
+        assert!(inv.slot(36).unwrap().is_empty());
+        assert_eq!(inv.slot(9).unwrap().count, 16);
+        assert!((1..=4).all(|s| inv.slot(s).unwrap().is_empty()));
     }
 }

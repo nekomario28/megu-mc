@@ -1580,10 +1580,18 @@ static MOB_FIRE_TICKS: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
 fn mob_fire_ticks() -> &'static Mutex<HashMap<i32, u32>> {
     MOB_FIRE_TICKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-/// Vanilla `Entity.setRemainingFireTicks`: store a fresh burn without touching
+/// Vanilla `Entity.igniteForTicks` (`bsr.g` offsets 0..13): only extends the
+/// burn when the new duration exceeds the remaining ticks, without touching
 /// `Mob.fuse` or `Mob.fire_ticks` bookkeeping owned elsewhere.
 fn ignite_mob(eid: i32, ticks: u32) {
-    lk(mob_fire_ticks()).insert(eid, ticks);
+    if ticks == 0 {
+        return;
+    }
+    let mut map = lk(mob_fire_ticks());
+    let entry = map.entry(eid).or_insert(0);
+    if *entry < ticks {
+        *entry = ticks;
+    }
 }
 /// The mob's remaining weapon/environmental burn, in server ticks.
 #[cfg(test)]
@@ -1643,7 +1651,9 @@ fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
             return;
         }
         let unb = enchant_level(&st.2, 39);
-        let maxd = comp_varint(&st.2, COMP_MAX_DAMAGE).unwrap_or(337);
+        let maxd = comp_varint(&st.2, COMP_MAX_DAMAGE)
+            .or_else(|| tool_max_damage(st.0))
+            .unwrap_or(336);
         let mut add = 0i64;
         for _ in 0..attempts.max(0) {
             if unb == 0 || world_rng::next_u64().is_multiple_of((unb + 1) as u64) {
@@ -4174,14 +4184,11 @@ fn diff_mob_dmg(d: f32) -> f32 {
         _ => d,
     }
 }
-// explosion damage scales differently: easy x0.5, hard x1.5
+// Vanilla `Player.hurt` (`cmx.a` offsets 60..124): explosions are
+// `scalesWithDifficulty()`, so players use the same Easy `min(d/2+1, d)` /
+// Hard `d*1.5` / Peaceful `0` scaling as mob attacks.
 fn diff_expl_dmg(d: f32) -> f32 {
-    match DIFFICULTY.load(Ordering::Relaxed) {
-        0 => 0.0,
-        1 => d * 0.5,
-        3 => d * 1.5,
-        _ => d,
-    }
+    diff_mob_dmg(d)
 }
 /// `LivingEntity.getArmorToughness()`'s worn half: the `generic.armor_toughness`
 /// modifiers of the equipped pieces, resolved through `fold_stack_modifiers` —
@@ -7042,7 +7049,10 @@ fn explosion_hurt_entities(
             continue;
         }
         if spec.damage_entities {
-            let raw = diff_expl_dmg(explosion_damage_value(power, distance, exposure));
+            // Vanilla `Explosion.explode` (`dco.c` offsets 790..806) passes the
+            // unscaled `getEntityDamageAmount` directly to `entity.hurt`; only
+            // `Player.hurt` scales by difficulty, never `LivingEntity.hurt`.
+            let raw = explosion_damage_value(power, distance, exposure);
             // Mod-suite `EntityDamagePre` for blast-damaged mobs: the same gate a
             // player's share of the same blast passes through.
             let Some(raw) = live_mod_entity_damage_pre(raw) else {
@@ -10581,6 +10591,48 @@ mod p5a_parity_tests {
             server_ticks(160) as u32,
             "no Fire Aspect keeps the running burn"
         );
+        ignite_mob_fire_aspect(creeper.eid, 1);
+        assert_eq!(
+            mob_fire_ticks_of(creeper.eid),
+            server_ticks(160) as u32,
+            "Entity.igniteForTicks never shortens an active longer burn"
+        );
+    }
+
+    #[test]
+    fn v1211_shield_default_durability_is_336() {
+        let _guard = crate::world_guard();
+        let (c, _r) = crate::effect_tests::client_pair();
+        let c = Arc::new(c);
+        let sh = name_to_item("shield").unwrap();
+        lk(&c.inv).insert(45, (sh, 1, Vec::new()));
+        damage_shield_attempts(&c, 335);
+        assert_eq!(
+            comp_varint(&lk(&c.inv).get(&45).unwrap().2, COMP_DAMAGE),
+            Some(335),
+            "Items.SHIELD (durability 336) survives 335 durability damage"
+        );
+        damage_shield_attempts(&c, 1);
+        assert!(
+            !lk(&c.inv).contains_key(&45),
+            "Items.SHIELD breaks at 336 durability damage, not 337"
+        );
+    }
+
+    #[test]
+    fn v1211_explosion_difficulty_scaling_matches_player_hurt() {
+        let _guard = crate::world_guard();
+        let prev = DIFFICULTY.load(Ordering::Relaxed);
+        DIFFICULTY.store(0, Ordering::Relaxed);
+        assert_eq!(diff_expl_dmg(10.0), 0.0);
+        DIFFICULTY.store(1, Ordering::Relaxed);
+        assert_eq!(diff_expl_dmg(10.0), 6.0);
+        assert_eq!(diff_expl_dmg(1.0), 1.0);
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        assert_eq!(diff_expl_dmg(10.0), 10.0);
+        DIFFICULTY.store(3, Ordering::Relaxed);
+        assert_eq!(diff_expl_dmg(10.0), 15.0);
+        DIFFICULTY.store(prev, Ordering::Relaxed);
     }
 
     // #78 — burn damage pays 1hp every 20 game ticks, skips the fire-immune

@@ -8914,8 +8914,36 @@ fn cauldron_random_tick(
     }
 }
 
-/// `PointedDripstoneBlock.randomTick`: walk the hanging column down to its
-/// tip; when a cauldron waits below it and a fluid source sits on the
+/// `PointedDripstoneBlock.MAX_SEARCH_LENGTH_BETWEEN_STALACTITE_TIP_AND_CAULDRON`
+/// (`dlq.i = 11`): downward search budget from the stalactite tip to a cauldron.
+const DRIPSTONE_CAULDRON_SEARCH_MAX: i32 = 11;
+
+/// `PointedDripstoneBlock.findFillableCauldronBelowStalactiteTip` (`dlq.a`):
+/// scans up to 11 blocks below `tip_y` through air for the first fillable cauldron.
+fn dripstone_find_fillable_cauldron(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    tip_y: i32,
+    z: i32,
+    fluid: CauldronDripFluid,
+) -> Option<(i32, CauldronState)> {
+    for dist in 1..=DRIPSTONE_CAULDRON_SEARCH_MAX {
+        let cy = tip_y - dist;
+        let st = block_at_dim(dim, x, cy, z);
+        if let Some(state) = cauldron_state_of(reg, st) {
+            return (cauldron_drip_fill(state, fluid) != state).then_some((cy, state));
+        }
+        if !reg.is_air(st) {
+            return None;
+        }
+    }
+    None
+}
+
+/// `PointedDripstoneBlock.randomTick`: walk the hanging stalactite column down
+/// to its tip; when a fillable cauldron waits up to 11 blocks below it and a
+/// source fluid (or mud in non-ultrawarm dimensions) sits on the
 /// `dripstone_block` cap, occasionally drip one charge into the cauldron.
 fn dripstone_random_tick(
     reg: &crate::block_registry::BReg,
@@ -8923,8 +8951,12 @@ fn dripstone_random_tick(
     x: i32,
     y: i32,
     z: i32,
-    _st: u32,
+    st: u32,
 ) {
+    // Only downward-pointing stalactites drip (`PointedDripstoneBlock.isStalactite`).
+    if reg.get_prop(st, "vertical_direction").as_deref() != Some("down") {
+        return;
+    }
     // Find the lowest pointed dripstone in this column (the tip) and the
     // block above the column, which must be `dripstone_block`.
     let mut top = y;
@@ -8934,18 +8966,25 @@ fn dripstone_random_tick(
     if reg.name_of(block_at_dim(dim, x, top + 1, z)) != "minecraft:dripstone_block" {
         return;
     }
-    let fluid = match reg.name_of(block_at_dim(dim, x, top + 2, z)) {
-        "minecraft:water" => CauldronDripFluid::Water,
-        "minecraft:lava" => CauldronDripFluid::Lava,
+    // `PointedDripstoneBlock.getFluidAboveStalactite` (`dlq.b`): source water
+    // or lava (`level == "0"`), or `minecraft:mud` outside ultrawarm dimensions.
+    let cap_above = block_at_dim(dim, x, top + 2, z);
+    let fluid = match reg.name_of(cap_above) {
+        "minecraft:water" if reg.get_prop(cap_above, "level").as_deref() == Some("0") => {
+            CauldronDripFluid::Water
+        }
+        "minecraft:lava" if reg.get_prop(cap_above, "level").as_deref() == Some("0") => {
+            CauldronDripFluid::Lava
+        }
+        "minecraft:mud" if dim != DimId::Nether => CauldronDripFluid::Water,
         _ => return,
     };
     let mut tip = y;
     while reg.name_of(block_at_dim(dim, x, tip - 1, z)) == "minecraft:pointed_dripstone" {
         tip -= 1;
     }
-    let cauldron_y = tip - 1;
-    let cauldron_st = block_at_dim(dim, x, cauldron_y, z);
-    let Some(state) = cauldron_state_of(reg, cauldron_st) else {
+    let Some((cauldron_y, state)) = dripstone_find_fillable_cauldron(reg, dim, x, tip, z, fluid)
+    else {
         return;
     };
     // Vanilla rolls 45/256 for water and 15/256 for lava per random tick.
@@ -15185,14 +15224,16 @@ pub(crate) fn cauldron_drip_fill(state: CauldronState, fluid: CauldronDripFluid)
     }
 }
 
-/// `LayeredCauldronBlock.entityInside` (`dkh.e`): a burning entity inside the
-/// content extinguishes — water loses a level (level 1 empties), powder snow
-/// turns into water at the same level.
+/// `LayeredCauldronBlock.handleEntityOnFireInside` (`dkh.e`): a burning entity
+/// inside water or powder snow extinguishes and calls `lowerFillLevel` (`dkh.d`).
+/// Powder snow converts to water *before* `lowerFillLevel`, so level 1 empties
+/// and levels 2..=3 become `Water(l - 1)`.
 pub(crate) fn cauldron_extinguish(state: CauldronState) -> CauldronState {
     match state {
-        CauldronState::Water(1) => CauldronState::Empty,
-        CauldronState::Water(l) => CauldronState::Water(l - 1),
-        CauldronState::PowderSnow(l) => CauldronState::Water(l),
+        CauldronState::Water(1) | CauldronState::PowderSnow(1) => CauldronState::Empty,
+        CauldronState::Water(l) | CauldronState::PowderSnow(l) => {
+            CauldronState::Water(l.saturating_sub(1))
+        }
         s => s,
     }
 }
@@ -15793,10 +15834,48 @@ mod vanilla_blocks_tests {
 
         assert_eq!(cauldron_extinguish(Water(3)), Water(2));
         assert_eq!(cauldron_extinguish(Water(1)), Empty);
-        assert_eq!(cauldron_extinguish(PowderSnow(2)), Water(2));
-        assert_eq!(cauldron_extinguish(PowderSnow(1)), Water(1));
+        assert_eq!(cauldron_extinguish(PowderSnow(3)), Water(2));
+        assert_eq!(cauldron_extinguish(PowderSnow(2)), Water(1));
+        assert_eq!(cauldron_extinguish(PowderSnow(1)), Empty);
         assert_eq!(cauldron_extinguish(Lava), Lava);
         assert_eq!(cauldron_extinguish(Empty), Empty);
+    }
+
+    #[test]
+    fn dripstone_finds_fillable_cauldron_up_to_eleven_blocks_below_tip() {
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (x, tip_y, z) = (321, 90, 321);
+        let air = reg.state_of("minecraft:air", None);
+        let cauldron = reg.state_of("minecraft:cauldron", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        for dy in 1..=12 {
+            set_block_dim(dim, x, tip_y - dy, z, air);
+        }
+        // Cauldron 11 blocks below the stalactite tip is within Vanilla's search range.
+        set_block_dim(dim, x, tip_y - 11, z, cauldron);
+        assert_eq!(
+            dripstone_find_fillable_cauldron(reg, dim, x, tip_y, z, CauldronDripFluid::Lava),
+            Some((tip_y - 11, CauldronState::Empty))
+        );
+        // A solid block in between occludes the drip.
+        set_block_dim(dim, x, tip_y - 5, z, stone);
+        assert_eq!(
+            dripstone_find_fillable_cauldron(reg, dim, x, tip_y, z, CauldronDripFluid::Lava),
+            None
+        );
+        // Distance 12 is beyond `MAX_SEARCH_LENGTH_BETWEEN_STALACTITE_TIP_AND_CAULDRON`.
+        set_block_dim(dim, x, tip_y - 5, z, air);
+        set_block_dim(dim, x, tip_y - 11, z, air);
+        set_block_dim(dim, x, tip_y - 12, z, cauldron);
+        assert_eq!(
+            dripstone_find_fillable_cauldron(reg, dim, x, tip_y, z, CauldronDripFluid::Water),
+            None
+        );
+        for dy in 1..=12 {
+            set_block_dim(dim, x, tip_y - dy, z, air);
+        }
     }
 
     #[test]

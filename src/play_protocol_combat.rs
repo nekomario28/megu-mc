@@ -1455,7 +1455,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
         if item_frame_attack(target, gm == 1) {
             return PlayPacketControl::Skip;
         }
-        let mut found: Option<(i32, String, f32, f32)> = None;
+        let mut found: Option<(i32, String, f32, f32, bool)> = None;
         {
             // LOCK ORDER: snapshot, never hold clients() while
             // broadcasting or touching per-client locks
@@ -1624,28 +1624,43 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             *p
                         },
                     );
-                    // vanilla LivingEntity.hurt → indicateDamage:
-                    // hurtDir = atan2(dz, dx) * 57.2957763671875 - victimYaw
-                    // where (dx, dz) is attacker minus victim position.
+                    // vanilla LivingEntity.hurt → indicateDamage (`btn.a`
+                    // offsets 642..655): skipped when blocked by shield (`vb`).
                     let hurt_yaw = {
                         let dx = pp.0 - vp.0;
                         let dz = pp.2 - vp.2;
                         (dz.atan2(dx) * 57.2957763671875 - f64::from(vp.3)) as f32
                     };
-                    let hurt_pkt = hurt_anim_yaw(v.eid, hurt_yaw);
                     if let Ok(mut w) = v.sock.lock() {
-                        let _ = send_packet(&mut w, 0x24, hurt_pkt.clone());
+                        if !vb {
+                            let hurt_pkt = hurt_anim_yaw(v.eid, hurt_yaw);
+                            let _ = send_packet(&mut w, 0x24, hurt_pkt);
+                        }
                         let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, v));
                     }
-                    // vanilla LivingEntity.knockback(0.4, dx, dz): the
-                    // strength is scaled by (1 - knockback_resistance),
-                    // the direction is the normalized attacker-minus-
-                    // victim offset, and SetEntityMotion clamps each
-                    // axis to +-3.9 and truncates velocity * 8000.
-                    let kb = vanilla_knockback(&vp, &pp);
-                    let vel = velocity_pkt(v.eid, kb.0, kb.1, kb.2);
-                    if let Ok(mut w) = v.sock.lock() {
-                        let _ = send_packet(&mut w, 0x5a, vel.clone());
+                    // vanilla `LivingEntity.knockback(0.4, dx, dz)` (`btn.p`
+                    // offsets 0..18) scales by `(1 - knockback_resistance)`,
+                    // and `Player.attack` (`cmx.e` offsets 510..616) adds
+                    // Knockback enchant + sprint knockback when `!vb` and
+                    // clears the attacker's sprint.
+                    let kb_resist = knockback_resist_of(v);
+                    let sprint_hit = !vb && *lk(&me.sprinting);
+                    if sprint_hit {
+                        *lk(&me.sprinting) = false;
+                    }
+                    let extra_kb = if vb {
+                        0.0
+                    } else {
+                        let extra_lvl = enchant_level(&held.2, 17).max(0) as f64
+                            + if sprint_hit { 1.0 } else { 0.0 };
+                        0.5 * extra_lvl
+                    };
+                    let kb = vanilla_knockback_with_resist(&vp, &pp, extra_kb, kb_resist);
+                    if kb != (0, 0, 0) {
+                        let vel = velocity_pkt(v.eid, kb.0, kb.1, kb.2);
+                        if let Ok(mut w) = v.sock.lock() {
+                            let _ = send_packet(&mut w, 0x5a, vel);
+                        }
                     }
                     // `cmx` attack sounds ride the attacker at (1, 1); the
                     // shield-blocked hit is vanilla's nodamage early path.
@@ -1659,13 +1674,15 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         vb,
                         raw > 0.0,
                     );
-                    found = Some((v.eid, v.name.clone(), hh, hurt_yaw));
+                    found = Some((v.eid, v.name.clone(), hh, hurt_yaw, vb));
                 }
             }
         }
-        if let Some((veid, vname, hh, hurt_yaw)) = found {
-            let hurt_pkt = hurt_anim_yaw(veid, hurt_yaw);
-            broadcast_seen_ex_packet(veid, veid, 0x24, &hurt_pkt);
+        if let Some((veid, vname, hh, hurt_yaw, blocked)) = found {
+            if !blocked {
+                let hurt_pkt = hurt_anim_yaw(veid, hurt_yaw);
+                broadcast_seen_ex_packet(veid, veid, 0x24, &hurt_pkt);
+            }
             if hh <= 0.0 {
                 let victim = {
                     clients()
@@ -1833,11 +1850,13 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     sweep_mobs_for_melee(me, &env, dim, m.eid, &ms[..], &mut dead, &mut swept);
                     sweep_players_for_melee(me, &env, dim, m.eid);
                 }
-                // Fire Aspect adds four seconds of independent burn time per level.
+                // Fire Aspect adds four seconds of independent burn time per
+                // level; `Entity.igniteForTicks` (`bsr.g` offsets 0..13) never
+                // shortens a longer existing burn.
                 let fa = enchant_level(&held.2, 10);
                 if fa > 0 && !mob_fire_immune(m.etype) {
-                    *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) =
-                        fire_aspect_duration_ticks(fa);
+                    let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                    *ft = (*ft).max(fire_aspect_duration_ticks(fa));
                 }
                 if damage_held(me) {
                     let (pxx, pyy, pzz, ..) = {
@@ -2264,6 +2283,26 @@ mod melee_dimension_tests {
         lk(clients()).retain(|c| c.eid != victim.eid);
         assert_eq!(cross_dim, (hp, 0));
         assert!(*lk(&victim.hp) < hp);
+    }
+
+    #[test]
+    fn v1211_pvp_knockback_respects_resistance_and_extra_knockback() {
+        let vp = (0.0, 64.0, 0.0, 0.0f32, 0.0f32, true);
+        let pp = (0.0, 64.0, -1.0, 0.0f32, 0.0f32, true);
+        let bare = vanilla_knockback_with_resist(&vp, &pp, 0.0, 0.0);
+        let netherite = vanilla_knockback_with_resist(&vp, &pp, 0.0, 0.4);
+        let immune = vanilla_knockback_with_resist(&vp, &pp, 0.5, 1.0);
+        let sprint = vanilla_knockback_with_resist(&vp, &pp, 0.5, 0.0);
+        assert!(bare.2 > 0, "victim pushed along +Z away from attacker at -Z");
+        assert!(
+            netherite.2 > 0 && netherite.2 < bare.2,
+            "0.4 knockback resistance scales knockback down"
+        );
+        assert_eq!(immune, (0, 0, 0), "1.0 knockback resistance cancels knockback");
+        assert!(
+            sprint.2 > bare.2,
+            "sprint/Knockback extra impulse increases knockback along attacker yaw"
+        );
     }
 
     #[test]

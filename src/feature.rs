@@ -14009,8 +14009,17 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
             }
             // Promotion is a chunk-status transition even when this chunk carries no
             // post-processing marks. Record it independently of feature completion so a
-            // later FEATURES pass cannot write through vanilla's imposter proto chunk.
-            ctx.g.mark_chunk_promoted(cx, cz);
+            // later FEATURES pass cannot write through vanilla's imposter proto chunk, and
+            // run `LevelChunk.postProcessGeneration` (`dvi.H`) at most once per chunk.
+            if !ctx.g.mark_chunk_promoted(cx, cz) {
+                continue;
+            }
+            // In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and
+            // `SURFACE` always precede `FULL` (`dvi.H`). Non-prefetched callers (e.g.
+            // `--export-anvil-window`, `ensure_populated`) reach promotion before lazy section
+            // reads run `base_section_rows`, so ensure this chunk's terrain-stage fluid marks
+            // are filed before consuming its mark bucket.
+            ctx.g.ensure_terrain_marks_for_chunk(cx, cz);
             let mut marks = ctx.g.take_shape_marks(cx, cz);
             if marks.is_empty() {
                 continue;
@@ -14126,6 +14135,59 @@ mod mark_above_tests {
         assert!(
             !marks.contains(&(1, 70, 0)),
             "air at (1,69,0) must stop markAboveForPostProcessing before (1,70,0), got {marks:?}"
+        );
+    }
+
+    /// `promote_full_chunks` must tick terrain-stage (`MARK_FILL` / `MARK_SURFACE`) fluid marks
+    /// even when the chunk's base terrain was not prefetched beforehand (the `--export-anvil-window`
+    /// and `ensure_populated` path). On seed 0 Overworld chunk `(-179, 177)` (W2 `snowy_beach`),
+    /// `(-2851, 22, 2846)` is an aquifer water source with `shouldScheduleFluidUpdate = true`
+    /// directly above air at `(-2851, 21, 2846)`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn promote_full_chunks_ticks_unprefetched_terrain_fluid_marks() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("block registry");
+        let mut g = Gen::load(0, crate::name_to_state).expect("overworld gen");
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                g.pop_done.insert((-179 + dx, 177 + dz));
+            }
+        }
+        fn spread_probe_down(
+            world: &mut dyn crate::structure_template::FluidTickTarget,
+            pos: (i32, i32, i32),
+        ) {
+            if pos == (-2851, 22, 2846) {
+                world.set_fluid(
+                    (pos.0, pos.1 - 1, pos.2),
+                    crate::structure_template::FluidCell::Fluid {
+                        water: true,
+                        level: 8,
+                    },
+                );
+            }
+        }
+        crate::structure_template::register_fluid_ticker(spread_probe_down);
+
+        let mut ctx = FC::new(&mut g);
+        assert_eq!(
+            reg.name_of(ctx.get(-2851, 21, 2846)),
+            "minecraft:air",
+            "cell below aquifer source starts as air before promotion"
+        );
+        super::promote_full_chunks(&mut ctx, -179, 177);
+
+        let below = ctx.get(-2851, 21, 2846);
+        assert_eq!(
+            reg.name_of(below),
+            "minecraft:water",
+            "promotion must tick unprefetched MARK_FILL fluid source (-2851,22,2846)"
+        );
+        assert_eq!(reg.get_prop(below, "level").as_deref(), Some("8"));
+        assert!(
+            ctx.g.take_shape_marks(-179, 177).is_empty(),
+            "promotion marks must be consumed once"
         );
     }
 

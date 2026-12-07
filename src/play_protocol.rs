@@ -6948,15 +6948,22 @@ fn entity_event_pkt(eid: i32, status: i8) -> Vec<u8> {
     p
 }
 
-/// Vanilla `LivingEntity.knockback(0.4, dx, dz)` for a bare-hand player hit,
-/// reduced to the `SetEntityMotion` shorts. `pp`/`vp` are attacker/victim
-/// `(x, y, z, yaw, pitch, on_ground)`. Player knockback resistance is always 0
-/// here, so the strength is the vanilla 0.4 constant.
-fn vanilla_knockback(
+/// Vanilla `LivingEntity.knockback(0.4, dx, dz)` (`btn.p` offsets 0..18) plus
+/// optional `Player.attack` extra knockback (`cmx.e` offsets 510..545) from
+/// Knockback enchantment / sprint-hits, reduced to `SetEntityMotion` shorts.
+/// `pp`/`vp` are attacker/victim `(x, y, z, yaw, pitch, on_ground)`.
+/// Both impulses scale by `1.0 - knockback_resistance` and bail when `<= 0`.
+fn vanilla_knockback_with_resist(
     vp: &(f64, f64, f64, f32, f32, bool),
     pp: &(f64, f64, f64, f32, f32, bool),
+    extra_strength: f64,
+    kb_resist: f64,
 ) -> (i16, i16, i16) {
-    let strength = 0.4f64;
+    let resist_scale = (1.0 - kb_resist.clamp(0.0, 1.0)).max(0.0);
+    let base_strength = 0.4f64 * resist_scale;
+    if base_strength <= 0.0 {
+        return (0, 0, 0);
+    }
     let (mut dx, mut dz) = (pp.0 - vp.0, pp.2 - vp.2);
     if dx * dx + dz * dz < 1e-10 {
         // Vanilla rerolls a random direction here; a deterministic zero keeps
@@ -6971,13 +6978,26 @@ fn vanilla_knockback(
     // Players have no server-side velocity state; a settled on-ground body
     // carries vanilla's one-tick gravity residue (-0.08 * 0.98 drag).
     let old_y = if vp.5 { -0.08 * 0.98 } else { 0.0 };
-    let nx = 0.0f64 / 2.0 - dx * strength;
-    let ny = if vp.5 {
-        (old_y / 2.0 + strength).min(0.4)
+    let mut nx = 0.0f64 / 2.0 - dx * base_strength;
+    let mut ny = if vp.5 {
+        (old_y / 2.0 + base_strength).min(0.4)
     } else {
         old_y
     };
-    let nz = 0.0f64 / 2.0 - dz * strength;
+    let mut nz = 0.0f64 / 2.0 - dz * base_strength;
+    let extra = extra_strength.max(0.0) * resist_scale;
+    if extra > 0.0 {
+        // `Player.attack` (`cmx.e` offsets 520..542):
+        // `knockback(extra, Mth.sin(yaw * PI/180), -Mth.cos(yaw * PI/180))`.
+        let yaw_rad = f64::from(pp.3).to_radians();
+        let ex = yaw_rad.sin();
+        let ez = -yaw_rad.cos();
+        nx = nx / 2.0 - ex * extra;
+        if vp.5 {
+            ny = (ny / 2.0 + extra).min(0.4);
+        }
+        nz = nz / 2.0 - ez * extra;
+    }
     (
         (nx.clamp(-3.9, 3.9) * 8000.0) as i16,
         (ny.clamp(-3.9, 3.9) * 8000.0) as i16,

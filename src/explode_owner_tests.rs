@@ -193,11 +193,14 @@ use super::*;
         let spec = entity_spec_by_id(zombie).unwrap();
         let exposure = seen_percent(origin, mob_explosion_aabb(spec, mob_pos[0], mob_pos[1], mob_pos[2]), dim);
         assert_eq!(exposure, 1.0, "the fixture must leave the mob fully exposed");
-        let expected = diff_expl_dmg(explosion_damage_value(
+        // Vanilla `Explosion.explode` (`dco.c` offsets 790..806) passes the
+        // unscaled `getEntityDamageAmount` to `LivingEntity.hurt`; only
+        // `Player.hurt` scales explosion damage by difficulty.
+        let expected = explosion_damage_value(
             4.0,
             distance(origin, mob_pos),
             exposure,
-        ));
+        );
         assert!(expected > 1.0 && expected < 20.0, "fixture damage {expected} must not kill");
 
         explode_tnt(dim, origin, 4.0);
