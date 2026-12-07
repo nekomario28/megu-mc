@@ -232,10 +232,9 @@ impl TickQueue {
 
     /// Drop `pos` from the queue if present.
     ///
-    /// Production never needs this: a cell whose block is gone is still visited once
-    /// and removes itself from the registry instead of re-queueing, so the entry
-    /// leaves the queue on its own.
-    #[cfg(test)]
+    /// Used when a water/lava cell is removed (e.g. scooped with a bucket) so a
+    /// stale backed-off deadline cannot suppress fresh scheduling when fluid
+    /// flows back into the cell.
     pub(crate) fn cancel(&mut self, pos: (i32, i32, i32)) {
         if let Some(previous) = self.waiting.remove(&pos) {
             if let Some(i) = self.buckets[previous].iter().position(|&p| p == pos) {

@@ -18663,6 +18663,11 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
             }
         }
     }
+    let before_inv = if sync && !send_close {
+        Some(c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    } else {
+        None
+    };
     let cursor = std::mem::take(&mut *c.cursor.lock().unwrap_or_else(|e| e.into_inner()));
     return_live_inputs(
         c,
@@ -18678,8 +18683,25 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
         let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
         if send_close {
             let _ = send_packet(&mut sock, 0x12, vec![session.id]);
+            send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inventory, 0..46, &Stack::default());
+        } else if let Some(before) = before_inv {
+            // Vanilla `ServerPlayer.doCloseContainer` + `Inventory.placeItemBackInInventory`:
+            // client-initiated close sends `S2C_CONTAINER_SET_SLOT` (`window = -2 = 254`)
+            // only for slots touched by returning container inputs/cursor, rather than
+            // emitting a full `S2C_CONTAINER_SET_CONTENT` for window 0.
+            for slot in 9..45i16 {
+                let after = inventory.get(&slot);
+                if before.get(&slot) != after {
+                    let player_idx = if slot >= 36 { slot - 36 } else { slot };
+                    let stack = after.cloned().unwrap_or_default();
+                    let mut p = vec![254u8];
+                    write_varint(&mut p, 0);
+                    p.extend_from_slice(&player_idx.to_be_bytes());
+                    p.extend_from_slice(&slot_wire(&stack));
+                    let _ = send_packet(&mut sock, 0x15, p);
+                }
+            }
         }
-        send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inventory, 0..46, &Stack::default());
     }
 }
 
@@ -19522,11 +19544,23 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 result.1 += cursor.1;
                 *cursor = result;
             }
-            // Vanilla `GrindstoneMenu` awards the disenchant refund straight to
-            // the player; a cartography zoom/clone/lock registers the map state
-            // under the id the result stack now carries.
+            // Vanilla `GrindstoneMenu` spawns an experience orb at the
+            // grindstone center (`ExperienceOrb.award`); a cartography
+            // zoom/clone/lock registers the map state under the id the result
+            // stack now carries.
             if grind_xp > 0 {
-                let _ = send_player_xp(c, |xp| add_player_xp_points(xp, grind_xp as i32));
+                let (dim, x, y, z) = if let Some((dim, bx, by, bz)) = session.anchor {
+                    (
+                        dim,
+                        f64::from(bx) + 0.5,
+                        f64::from(by) + 0.5,
+                        f64::from(bz) + 0.5,
+                    )
+                } else {
+                    let (dim, px, py, pz, ..) = client_dim_pos(c);
+                    (dim, px, py, pz)
+                };
+                xp_spawn_dim(dim, x, y, z, grind_xp.min(i64::from(i16::MAX)) as i16);
             }
             if let Some(state) = carto_state {
                 live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(state.map_id, state);
@@ -23327,7 +23361,8 @@ mod p5a_beacon_tests {
             assert!(out.2.is_empty(), "non-curse sharpness must be stripped");
             assert!(xp_base > 0);
         }
-        // Shift-click output slot 2: consumes slot 0 and awards XP.
+        // Shift-click output slot 2: consumes slot 0 and spawns a disenchant XP orb.
+        let prev_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
         live_menu_click(&c, window, 2, 0, 1);
         {
             let conn = live_menu_connection(&c).unwrap();
@@ -23337,9 +23372,16 @@ mod p5a_beacon_tests {
             };
             assert_eq!(menu.top.1, 0, "input slot 0 must be consumed");
         }
+        let spawned_xp: i32 = xps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|orb| i32::from(orb.val))
+            .sum();
+        *xps().lock().unwrap_or_else(|e| e.into_inner()) = prev_xps;
         assert!(
-            *c.xp.lock().unwrap_or_else(|e| e.into_inner()) > 0,
-            "grindstone disenchant must award XP"
+            spawned_xp > 0,
+            "grindstone disenchant must spawn an XP orb at the grindstone"
         );
         close_live_menu(&c, false, false);
     }

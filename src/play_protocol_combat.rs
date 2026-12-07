@@ -2330,7 +2330,125 @@ fn play_c2s_use_entity_action(
         1 => 45,
         _ => return PlayPacketControl::Skip,
     };
+    if armor_stand_interact(&me, target, slot, at) {
+        return PlayPacketControl::Skip;
+    }
     play_c2s_use_entity_interact(&me, target, slot)
+}
+
+/// Vanilla `ArmorStand.interactAt`: right-clicking an `armor_stand` with an
+/// equippable armor piece equips it into the corresponding armor slot (or swaps
+/// with the slot's existing item) and broadcasts `S2C_SET_EQUIPMENT` (`0x5B`);
+/// an empty-hand click unequips the slot matching the clicked height zone.
+fn armor_stand_interact(
+    me: &Arc<Client>,
+    target: i32,
+    hand_slot: i16,
+    hit_offset: Option<[f32; 3]>,
+) -> bool {
+    let dim = *lk(&me.dim);
+    let is_stand = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|m| m.eid == target && m.dim == dim && etype_is(m.etype, "armor_stand"));
+    if !is_stand {
+        return false;
+    }
+    if me.is_spectator() {
+        return true;
+    }
+    let creative = *lk(&me.gm) == 1;
+    let held = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hand_slot)
+        .cloned()
+        .unwrap_or_default();
+
+    let target_slot = if held.1 > 0 {
+        match item_to_name(held.0).and_then(item_equipment_slot) {
+            Some("head") => Some(EquipmentSlot::Head),
+            Some("chest") => Some(EquipmentSlot::Chest),
+            Some("legs") => Some(EquipmentSlot::Legs),
+            Some("feet") => Some(EquipmentSlot::Feet),
+            _ => None,
+        }
+    } else {
+        // Empty-hand unequip based on Vanilla `ArmorStand.getClickedSlot(Vec3)`:
+        // y >= 1.6 -> head, 0.9..1.6 -> chest, 0.4..0.9 -> legs, 0.1..0.4 -> feet.
+        let y = hit_offset.map(|p| f64::from(p[1])).unwrap_or(1.0);
+        if y >= 1.6 {
+            Some(EquipmentSlot::Head)
+        } else if y >= 0.9 {
+            Some(EquipmentSlot::Chest)
+        } else if y >= 0.4 {
+            Some(EquipmentSlot::Legs)
+        } else if y >= 0.1 {
+            Some(EquipmentSlot::Feet)
+        } else {
+            None
+        }
+    };
+
+    let Some(eq_slot) = target_slot else {
+        return true;
+    };
+
+    let (prev_item, packet) = {
+        let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+        let eq = equipment.entry(target).or_default();
+        let before = eq.clone();
+        let prev = eq.get(eq_slot).clone();
+        if held.1 == 0 && prev.1 == 0 {
+            return true;
+        }
+        let next = if held.1 > 0 {
+            (held.0, 1u8, held.2.clone())
+        } else {
+            Stack::default()
+        };
+        eq.set(eq_slot, next);
+        let pkt = encode_set_equipment_changes(target, &before, eq);
+        (prev, pkt)
+    };
+
+    if held.1 > 0 {
+        if !creative {
+            let mut leftover_prev = None;
+            {
+                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                if held.1 <= 1 {
+                    if prev_item.1 > 0 {
+                        inv.insert(hand_slot, prev_item);
+                    } else {
+                        inv.remove(&hand_slot);
+                    }
+                } else {
+                    inv.insert(hand_slot, (held.0, held.1 - 1, held.2));
+                    if prev_item.1 > 0 {
+                        leftover_prev = Some(prev_item);
+                    }
+                }
+            }
+            inventory_slot_resync(me, hand_slot);
+            if let Some(prev) = leftover_prev {
+                player_give_or_drop_dim(me, prev);
+            }
+        }
+    } else if prev_item.1 > 0 {
+        {
+            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            inv.insert(hand_slot, prev_item);
+        }
+        inventory_slot_resync(me, hand_slot);
+    }
+
+    if let Some(pkt) = packet {
+        broadcast_seen(target, move |_| (0x5b, pkt.clone()));
+    }
+    true
 }
 
 #[cfg(test)]

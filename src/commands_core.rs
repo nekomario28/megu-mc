@@ -2413,6 +2413,125 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
         }
         data_apply_entity_field(&entity, &name, value);
     }
+    if etype_is(mob.etype, "villager")
+        && (tag.get("VillagerData").is_some()
+            || tag.get("Offers").is_some()
+            || tag.get("Xp").is_some())
+    {
+        summon_apply_villager_nbt(mob, tag);
+    }
+}
+
+/// Parse `VillagerData`, `Xp`, and `Offers.Recipes` from a `/summon villager`
+/// SNBT compound and register the live `Villager` merchant record.
+fn summon_apply_villager_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
+    let mut profession = VillagerProfession::None;
+    let mut level: i32 = 1;
+    if let Some(vdata) = tag.get("VillagerData") {
+        if let Some(raw_prof) = vdata
+            .get("profession")
+            .and_then(ExecTag::string)
+            .and_then(|s| s.to_utf8().ok())
+        {
+            if let Some(parsed) = VillagerProfession::from_id(&raw_prof) {
+                profession = parsed;
+            }
+        }
+        if let Some(lvl) = vdata.get("level").and_then(data_nbt_f64) {
+            level = (lvl as i32).clamp(1, 5);
+        }
+    }
+    let level_min_xp = match level {
+        ..=1 => 0,
+        2 => 10,
+        3 => 70,
+        4 => 150,
+        _ => 250,
+    };
+    let villager_xp = tag
+        .get("Xp")
+        .and_then(data_nbt_f64)
+        .map(|v| (v as i32).max(0))
+        .unwrap_or(level_min_xp);
+
+    let parse_item_cost = |entry: &ExecTag| -> Option<ItemCost> {
+        let id = entry
+            .get("id")
+            .and_then(ExecTag::string)
+            .and_then(|s| s.to_utf8().ok())?;
+        let item = name_to_item(&id)?;
+        let count = entry
+            .get("count")
+            .or_else(|| entry.get("Count"))
+            .and_then(data_nbt_f64)
+            .map_or(1, |v| (v as i32).clamp(1, 64));
+        Some(ItemCost {
+            item,
+            count,
+            components: Vec::new(),
+        })
+    };
+
+    let mut offers = Vec::new();
+    if let Some(recipes) = tag
+        .get("Offers")
+        .and_then(|o| o.get("Recipes"))
+        .and_then(ExecTag::list)
+    {
+        for rec in recipes {
+            let Some(cost_a) = rec.get("buy").and_then(parse_item_cost) else {
+                continue;
+            };
+            let cost_b = rec.get("buyB").and_then(parse_item_cost);
+            let Some(sell_cost) = rec.get("sell").and_then(parse_item_cost) else {
+                continue;
+            };
+            let result: Stack = (sell_cost.item, sell_cost.count.clamp(1, 64) as u8, Vec::new());
+            let uses = rec
+                .get("uses")
+                .and_then(data_nbt_f64)
+                .map_or(0, |v| (v as i32).max(0));
+            let max_uses = rec
+                .get("maxUses")
+                .and_then(data_nbt_f64)
+                .map_or(12, |v| (v as i32).max(1));
+            let xp_reward = rec
+                .get("xp")
+                .and_then(data_nbt_f64)
+                .map_or(1, |v| (v as i32).max(0));
+            let price_multiplier = rec
+                .get("priceMultiplier")
+                .and_then(data_nbt_f64)
+                .map_or(0.05, |v| v as f32);
+            let demand = rec
+                .get("demand")
+                .and_then(data_nbt_f64)
+                .map_or(0, |v| v as i32);
+            let special_price_diff = rec
+                .get("specialPrice")
+                .and_then(data_nbt_f64)
+                .map_or(0, |v| v as i32);
+            offers.push(MerchantOffer {
+                cost_a,
+                cost_b,
+                result,
+                uses,
+                max_uses,
+                xp_reward,
+                price_multiplier,
+                demand,
+                special_price_diff,
+            });
+        }
+    }
+
+    let mut villager = Villager::new(mob.uuid, profession);
+    villager.villager_xp = villager_xp;
+    villager.offers = offers;
+    live_villagers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(mob.eid, villager);
 }
 
 /// The `active_effects` list of a summon compound — Vanilla writes

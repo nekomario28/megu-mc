@@ -7585,6 +7585,11 @@ fn live_vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
     })
 }
 
+fn tnt_minecart_fuses() -> &'static Mutex<HashMap<i32, i32>> {
+    static FUSES: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    FUSES.get_or_init(Mutex::default)
+}
+
 fn w1_vehicle_tick() {
     let Some(reg) = breg() else { return };
     let snap: Vec<(Arc<Mob>, VehicleKind)> = mobs()
@@ -7596,6 +7601,10 @@ fn w1_vehicle_tick() {
     {
         let live: HashSet<i32> = snap.iter().map(|(mob, _)| mob.eid).collect();
         w1_vehicle_phys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|eid, _| live.contains(eid));
+        tnt_minecart_fuses()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|eid, _| live.contains(eid));
@@ -7625,6 +7634,7 @@ fn w1_vehicle_tick() {
     let mut phys = w1_vehicle_phys().lock().unwrap_or_else(|e| e.into_inner());
     let mut occupied_rails: HashSet<(DimId, i32, i32, i32)> = HashSet::new();
     let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
+    let mut tnt_carts: Vec<(i32, DimId, [f64; 3])> = Vec::new();
     for (mob, kind) in &snap {
         let (x, y, z, yaw, pitch, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         if !region.is_hot(x as i32, z as i32) {
@@ -7852,6 +7862,9 @@ fn w1_vehicle_tick() {
         if entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:hopper_minecart") {
             hopper_minecart_suck(dim, mob.uuid, new_pos);
         }
+        if entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:tnt_minecart") {
+            tnt_carts.push((mob.eid, dim, new_pos));
+        }
         // `Entity.positionRider`: every seated passenger follows the vehicle
         // and is credited for the carry.
         for (seat, &passenger) in passengers.iter().enumerate() {
@@ -7889,6 +7902,7 @@ fn w1_vehicle_tick() {
         });
     }
     drop(phys);
+    drop(region);
     if !rider_updates.is_empty() {
         let mut mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
         for (eid, pos) in rider_updates {
@@ -7908,6 +7922,69 @@ fn w1_vehicle_tick() {
     for key in vacated {
         rails.remove(&key);
         w1_detector_power(key.0, key.1, key.2, key.3, false);
+    }
+    drop(rails);
+    w1_tick_tnt_minecarts(&tnt_carts);
+}
+
+/// Vanilla `MinecartTNT`: a powered `activator_rail` primes the 80-tick fuse;
+/// when the countdown reaches 0, the cart is removed (`S2C_REMOVE_ENTITIES`)
+/// and explodes with TNT blast power 4.0.
+fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
+    if carts.is_empty() {
+        return;
+    }
+    let mut detonate = Vec::new();
+    for &(eid, dim, pos) in carts {
+        let on_powered_activator = hopper_cart_disabled_by_rail(dim, pos);
+        let mut primed_now = false;
+        let mut exploded_now = false;
+        {
+            let mut fuses = tnt_minecart_fuses()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if on_powered_activator && !fuses.contains_key(&eid) {
+                fuses.insert(eid, server_ticks(TNT_FUSE_GT) as i32);
+                primed_now = true;
+            }
+            if let Some(left) = fuses.get_mut(&eid) {
+                *left -= 1;
+                if *left <= 0 {
+                    fuses.remove(&eid);
+                    exploded_now = true;
+                }
+            }
+        }
+        if primed_now {
+            play_world_sound(
+                dim,
+                "minecraft:entity.tnt.primed",
+                SOUND_SOURCE_BLOCKS,
+                pos[0],
+                pos[1],
+                pos[2],
+                1.0,
+                1.0,
+            );
+        }
+        if exploded_now {
+            detonate.push((eid, dim, pos));
+        }
+    }
+    for (eid, dim, pos) in detonate {
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != eid);
+        w1_vehicle_phys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        let mut remove_pkt = Vec::new();
+        write_varint(&mut remove_pkt, 1);
+        write_varint(&mut remove_pkt, i64::from(eid));
+        broadcast_seen(eid, |_| (0x42, remove_pkt.clone()));
+        explode_tnt(dim, pos, 4.0);
     }
 }
 
@@ -14461,6 +14538,7 @@ impl GeneratedFluidOwner {
         let reset = ResetNativeFluidWrite(previous);
         set_block_dim(dim, pos.0, pos.1, pos.2, state);
         drop(reset);
+        note_block_update_dim(dim, pos.0, pos.1, pos.2, state);
         let current = fluid_from_block(state);
         if current.is_none() {
             self.owned.remove(&pos);
@@ -17695,6 +17773,10 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
         }
     } else {
         wtr.remove(&(x, y, z));
+        water_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel((x, y, z));
     }
     drop(wtr);
     let mut lv = lavas().lock().unwrap_or_else(|e| e.into_inner());
@@ -17710,6 +17792,10 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
         }
     } else {
         lv.remove(&(x, y, z));
+        lava_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel((x, y, z));
     }
     drop(lv);
 }
@@ -43897,5 +43983,165 @@ mod wave49_phase7_parity_tests {
 
         assert!(pulled, "hopper below must pull from hopper_minecart above");
         assert_eq!(in_hopper, Some((diamond, 1)));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave54_summon_villager_nbt_populates_offers_and_profession() {
+        let _guard = world_guard();
+        let villager_etype = name_to_etype("minecraft:villager").expect("villager");
+        let emerald = name_to_item("minecraft:emerald").expect("emerald");
+        let bread = name_to_item("minecraft:bread").expect("bread");
+        let mob = new_live_mob(villager_etype, DimId::Overworld, (10.5, 64.0, 10.5, 0.0, 0.0), 20.0, None);
+        let snbt = r#"{NoAI:1b,VillagerData:{profession:"minecraft:farmer",level:2,type:"minecraft:plains"},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:2},sell:{id:"minecraft:bread",count:4},maxUses:12,uses:0,xp:2}]}}"#;
+        let mut reader = brigadier::StringReader::new(snbt);
+        let tag = execute_read_snbt(&mut reader, 0).expect("valid villager snbt");
+        summon_apply_mob_nbt(&mob, &tag);
+
+        let record = live_villagers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mob.eid)
+            .expect("villager must be registered in live_villagers");
+        assert_eq!(record.profession, VillagerProfession::Farmer);
+        assert_eq!(record.level() as i32, 2);
+        assert_eq!(record.offers.len(), 1);
+        assert_eq!(record.offers[0].cost_a.item, emerald);
+        assert_eq!(record.offers[0].cost_a.count, 2);
+        assert_eq!(record.offers[0].result.0, bread);
+        assert_eq!(record.offers[0].result.1, 4);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave54_armor_stand_interact_equips_head_slot_and_consumes_helmet() {
+        let _guard = world_guard();
+        let stand_etype = name_to_etype("minecraft:armor_stand").expect("armor_stand");
+        let helmet = name_to_item("minecraft:iron_helmet").expect("iron_helmet");
+        let stand = new_live_mob(stand_etype, DimId::Overworld, (12.5, 64.0, 12.5, 0.0, 0.0), 20.0, None);
+        let stand_eid = stand.eid;
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(stand);
+
+        let (c, _rx) = crate::effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (helmet, 1, Vec::new()));
+
+        let handled = armor_stand_interact(&c, stand_eid, 36, Some([0.0, 1.5, 0.0]));
+        let equipped = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stand_eid)
+            .map(|eq| (eq.get(EquipmentSlot::Head).0, eq.get(EquipmentSlot::Head).1));
+        let remaining = c
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&36)
+            .map(|s| s.1)
+            .unwrap_or(0);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != stand_eid);
+
+        assert!(handled);
+        assert_eq!(equipped, Some((helmet, 1)));
+        assert_eq!(remaining, 0);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave54_tnt_minecart_primes_and_detonates_on_powered_activator_rail() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_454_000, 140, 9_454_000);
+        let air = reg.state_of("minecraft:air", None);
+        let rail = reg.state_of("minecraft:activator_rail", None);
+        let redstone_block = reg.state_of("minecraft:redstone_block", None);
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let cart_etype = name_to_etype("minecraft:tnt_minecart").expect("tnt_minecart");
+
+        set_block_dim(dim, bx, by, bz, rail);
+        set_block_dim(dim, bx, by, bz - 1, redstone_block);
+        set_block_dim(dim, bx - 1, by, bz, dirt);
+        set_block_dim(dim, bx + 1, by, bz, dirt);
+        let cart = new_live_mob(
+            cart_etype,
+            dim,
+            (f64::from(bx) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5, 0.0, 0.0),
+            6.0,
+            None,
+        );
+        let cart_eid = cart.eid;
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(cart);
+
+        let (c, _rx) = crate::effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(bx) + 4.5,
+            f64::from(by),
+            f64::from(bz) + 4.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let prev_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(c);
+
+        let cart_pos = [
+            f64::from(bx) + 0.5,
+            f64::from(by) + 0.1,
+            f64::from(bz) + 0.5,
+        ];
+        // First tick primes the 80-tick fuse; after 80 ticks it detonates.
+        for _ in 0..server_ticks(TNT_FUSE_GT) {
+            w1_tick_tnt_minecarts(&[(cart_eid, dim, cart_pos)]);
+        }
+        let still_alive = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| m.eid == cart_eid);
+        let west_after = block_at_dim(dim, bx - 1, by, bz);
+        let east_after = block_at_dim(dim, bx + 1, by, bz);
+
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = prev_clients;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != cart_eid);
+        tnt_minecart_fuses()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cart_eid);
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx, by, bz - 1, air);
+        set_block_dim(dim, bx - 1, by, bz, air);
+        set_block_dim(dim, bx + 1, by, bz, air);
+
+        assert!(!still_alive, "tnt_minecart must be removed upon detonation");
+        assert_eq!(west_after, air, "west dirt must be destroyed by tnt_minecart blast");
+        assert_eq!(east_after, air, "east dirt must be destroyed by tnt_minecart blast");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave54_water_cancel_allows_fresh_reschedule_after_removal() {
+        let mut q = tick_queue::TickQueue::new();
+        let pos = (9_455_000, 140, 9_455_000);
+        // Simulate a backed-off water cell scheduled far in the future.
+        assert!(q.schedule(pos, 40));
+        // Scooping removes the water cell and cancels its stale deadline.
+        q.cancel(pos);
+        // When water flows back in, a fresh 5-tick schedule succeeds.
+        assert!(
+            q.schedule(pos, server_ticks(WATER_TICK_GT) as usize),
+            "fresh schedule must succeed after cancel"
+        );
     }
 }

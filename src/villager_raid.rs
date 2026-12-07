@@ -86,6 +86,27 @@ impl VillagerProfession {
             Self::Weaponsmith => "weaponsmith",
         }
     }
+
+    fn from_id(raw: &str) -> Option<Self> {
+        Some(match villager_raid_vanilla_name(raw) {
+            "none" => Self::None,
+            "armorer" => Self::Armorer,
+            "butcher" => Self::Butcher,
+            "cartographer" => Self::Cartographer,
+            "cleric" => Self::Cleric,
+            "farmer" => Self::Farmer,
+            "fisherman" => Self::Fisherman,
+            "fletcher" => Self::Fletcher,
+            "leatherworker" => Self::Leatherworker,
+            "librarian" => Self::Librarian,
+            "mason" => Self::Mason,
+            "nitwit" => Self::Nitwit,
+            "shepherd" => Self::Shepherd,
+            "toolsmith" => Self::Toolsmith,
+            "weaponsmith" => Self::Weaponsmith,
+            _ => return None,
+        })
+    }
 }
 
 /// The profession identity used by trade sampling: either one of the closed
