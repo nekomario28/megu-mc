@@ -571,6 +571,11 @@ enum RsBlock {
         power: u8,
         waterlogged: bool,
     },
+    /// `JukeboxBlock`: emits weak signal 15 in all directions while playing a
+    /// song (`JukeboxBlock.isSignalSource` / `getSignal`).
+    Jukebox {
+        playing: bool,
+    },
     /// `BasePressurePlateBlock` / `WeightedPressurePlateBlock`: the state's own
     /// `getSignalForState` reading — 15 while a wooden/stone plate is
     /// `POWERED`, and the entity weight (`0..=15`) a weighted plate stores in
@@ -706,13 +711,14 @@ impl RsBlock {
                 // `LightningRodBlock.isSignalSource (LightningRodBlock.java:138)`
                 // are all the constant `true`.
                 | Self::PressurePlate { .. } | Self::DetectorRail { .. }
-                | Self::LightningRod { .. }
+                | Self::LightningRod { .. } | Self::Jukebox { .. }
         )
     }
 
     fn weak_signal(self, toward: RsDir) -> u8 {
         match self {
             Self::RedstoneBlock => 15,
+            Self::Jukebox { playing: true } => 15,
             Self::Lever { powered: true, .. } | Self::Button { powered: true, .. } => 15,
             #[cfg(test)]
             Self::Source { weak, strong } => weak.max(strong).min(15),

@@ -2087,36 +2087,6 @@ fn update_neighbor_survival_shapes<W: TemplateWorld>(
 /// `StructureTemplate.updateShapeAtEdge` (`ent.a`) outside-neighbor update for `TreeFeature`:
 /// updates `DoublePlantBlock` (`dig.a`) half-pairing and connection shapes (`WallBlock`,
 /// `FenceBlock`, `IronBarsBlock`, `StairBlock`) on non-tree blocks adjacent to a placed tree voxel.
-pub(crate) fn update_tree_edge_outside<W: TemplateWorld>(
-    reg: &BReg,
-    state: u32,
-    direction: u8,
-    neighbor: u32,
-    world: &mut W,
-    pos: Pos,
-) -> Option<u32> {
-    if reg.is_double_plant(state) {
-        // `DoublePlantBlock.updateShape` (`dig.a` @0-76): on the vertical axis, a `lower` half
-        // whose `UP` (direction 1) neighbour is no longer the same block with `half=upper`, or an
-        // `upper` half whose `DOWN` (direction 0) neighbour is no longer the same block with
-        // `half=lower`, breaks to `minecraft:air`.
-        let half = reg.get_prop(state, "half");
-        let is_lower = half.as_deref() == Some("lower");
-        let is_upper = half.as_deref() == Some("upper");
-        if (is_lower && direction == 1) || (is_upper && direction == 0) {
-            let want_other = if is_lower { "upper" } else { "lower" };
-            let same_block = reg.block_id_of(neighbor) == reg.block_id_of(state);
-            let pair_ok =
-                same_block && reg.get_prop(neighbor, "half").as_deref() == Some(want_other);
-            if !pair_ok {
-                return Some(reg.state_of("minecraft:air", None));
-            }
-        }
-        return None;
-    }
-    update_connection_shapes(reg, state, direction, neighbor, world, pos)
-}
-
 fn update_connection_shapes<W: TemplateWorld>(
     reg: &BReg,
     state: u32,

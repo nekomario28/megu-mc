@@ -1168,54 +1168,117 @@ fn powered_plates() -> &'static PoweredPlateSet {
 // (`power`, 0..=15, the entity weight) for the weighted pair. A numeric state
 // range here would be a copy of one jar's numbering and would silently stop
 // matching after `gen_vanilla_data.sh` regenerated the tables.
-/// `BasePressurePlateBlock.getSignalForState` / `WeightedPressurePlateBlock`: the
-/// signal this plate state emits, or `None` when the cell is not a plate.
-fn plate_signal(reg: &crate::block_registry::BReg, st: u32) -> Option<u32> {
+#[cfg(test)]
+mod plate_test_helpers {
+    use super::breg;
+
+    /// `BasePressurePlateBlock.getSignalForState` / `WeightedPressurePlateBlock`: the
+    /// signal this plate state emits, or `None` when the cell is not a plate.
+    pub(super) fn plate_signal(reg: &crate::block_registry::BReg, st: u32) -> Option<u32> {
+        if !reg.in_tag(st, "minecraft:pressure_plates") {
+            return None;
+        }
+        if let Some(power) = reg.get_prop(st, "powered") {
+            return Some(if power == "true" { 15 } else { 0 });
+        }
+        reg.get_prop(st, "power")
+            .and_then(|power| power.parse().ok())
+    }
+
+    pub(super) fn plate_unpowered(st: u32) -> bool {
+        breg().is_some_and(|reg| {
+            reg.in_tag(st, "minecraft:pressure_plates")
+                && reg.get_prop(st, "powered").as_deref() == Some("false")
+        })
+    }
+
+    pub(super) fn plate_powered(st: u32) -> bool {
+        breg()
+            .and_then(|reg| plate_signal(reg, st))
+            .is_some_and(|signal| signal > 0)
+    }
+
+    pub(super) fn plate_set_pressed(
+        reg: &crate::block_registry::BReg,
+        st: u32,
+        pressed: bool,
+    ) -> Option<u32> {
+        let power = reg.get_prop(st, "powered")?;
+        let want = if pressed { "true" } else { "false" };
+        (power != want).then(|| reg.with_prop(st, "powered", want))
+    }
+}
+
+/// Entity counts overlapping a single pressure-plate cell.
+#[derive(Default, Clone, Copy)]
+struct PlateOccupancy {
+    living: u32,
+    total: u32,
+}
+
+/// The state a plate takes for the given entity occupancy:
+/// - `WeightedPressurePlateBlock.getSignalStrength`: `light_weighted_pressure_plate`
+///   emits `count.min(15)`; `heavy_weighted_pressure_plate` emits `ceil(count / 10).min(15)`.
+/// - `PressurePlateBlock.getSignalStrength`: wooden plates count all entities (including
+///   dropped items); stone/blackstone plates count living entities only.
+///
+/// Returns `None` when the cell is not a plate or its state already matches.
+fn plate_state_for_occupancy(
+    reg: &crate::block_registry::BReg,
+    st: u32,
+    occ: PlateOccupancy,
+) -> Option<(u32, bool)> {
     if !reg.in_tag(st, "minecraft:pressure_plates") {
         return None;
     }
-    if let Some(power) = reg.get_prop(st, "powered") {
-        return Some(if power == "true" { 15 } else { 0 });
+    if let Some(cur) = reg.get_prop(st, "power").and_then(|p| p.parse::<u32>().ok()) {
+        let target = if reg.name_of(st) == "minecraft:heavy_weighted_pressure_plate" {
+            if occ.total == 0 {
+                0
+            } else {
+                occ.total.div_ceil(10).min(15)
+            }
+        } else {
+            occ.total.min(15)
+        };
+        let next = if target != cur {
+            reg.with_prop(st, "power", &target.to_string())
+        } else {
+            st
+        };
+        return Some((next, target > 0));
     }
-    reg.get_prop(st, "power")
-        .and_then(|power| power.parse().ok())
-}
-fn plate_unpowered(st: u32) -> bool {
-    // The contact scan's own predicate: a plate whose pressed state this scan
-    // can write, i.e. one that carries the boolean `powered` property and is
-    // currently up.
-    breg().is_some_and(|reg| {
-        reg.in_tag(st, "minecraft:pressure_plates")
-            && reg.get_prop(st, "powered").as_deref() == Some("false")
-    })
-}
-fn plate_powered(st: u32) -> bool {
-    breg()
-        .and_then(|reg| plate_signal(reg, st))
-        .is_some_and(|signal| signal > 0)
-}
-
-/// The state a plate takes when an entity arrives or leaves.
-///
-/// Only the boolean `powered` plates are written here: a weighted plate's value
-/// is a count of the entities in its touch box
-/// (`WeightedPressurePlateBlock.getSignalStrength`), which this contact scan does
-/// not compute, so guessing `15` would power a heavy plate from one entity.
-/// `None` leaves the state alone and keeps the cell out of the contact set.
-fn plate_set_pressed(reg: &crate::block_registry::BReg, st: u32, pressed: bool) -> Option<u32> {
-    let power = reg.get_prop(st, "powered")?;
+    let cur = reg.get_prop(st, "powered")?;
+    let pressed = if reg.in_tag(st, "minecraft:wooden_pressure_plates") {
+        occ.total > 0
+    } else {
+        occ.living > 0
+    };
     let want = if pressed { "true" } else { "false" };
-    (power != want).then(|| reg.with_prop(st, "powered", want))
+    let next = if cur != want {
+        reg.with_prop(st, "powered", want)
+    } else {
+        st
+    };
+    Some((next, pressed))
 }
 
-/// Pressure plates: an entity standing on one powers it; the plate stays
-/// powered until the cell clears. Contacts are keyed by `(DimId, x, y, z)` so a
-/// Nether plate never shares state with an Overworld plate at the same xyz.
+type ActiveTripwireSet = HashSet<(DimId, i32, i32, i32)>;
+
+fn active_tripwires() -> &'static Mutex<ActiveTripwireSet> {
+    static ACTIVE: OnceLock<Mutex<ActiveTripwireSet>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Pressure plates and tripwire contact scan: gathers players (excluding
+/// spectators), mobs, and dropped items per cell, updates both boolean and
+/// weighted pressure plates, and triggers tripwire hook re-evaluation when
+/// entities enter or leave `minecraft:tripwire` cells.
 fn pressure_plate_tick() {
     let __prof = tickprof::enabled();
     let __tspots = __prof.then(std::time::Instant::now);
-    let mut spots: std::collections::HashSet<(DimId, i32, i32, i32)> =
-        std::collections::HashSet::new();
+    let mut spots: std::collections::HashMap<(DimId, i32, i32, i32), PlateOccupancy> =
+        std::collections::HashMap::new();
     {
         for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
             // `BasePressurePlateBlock.getSignalStrength` counts the entities in
@@ -1228,7 +1291,11 @@ fn pressure_plate_tick() {
             }
             let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
             let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            spots.insert((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32));
+            let entry = spots
+                .entry((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
+                .or_default();
+            entry.living = entry.living.saturating_add(1);
+            entry.total = entry.total.saturating_add(1);
         }
     }
     {
@@ -1238,7 +1305,22 @@ fn pressure_plate_tick() {
             .iter()
         {
             let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-            spots.insert((m.dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32));
+            let entry = spots
+                .entry((m.dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
+                .or_default();
+            entry.living = entry.living.saturating_add(1);
+            entry.total = entry.total.saturating_add(1);
+        }
+    }
+    {
+        let dp = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        for d in dp.iter() {
+            let dim = drop_dim_in(&dims, d.eid);
+            let entry = spots
+                .entry((dim, d.x.floor() as i32, d.y.floor() as i32, d.z.floor() as i32))
+                .or_default();
+            entry.total = entry.total.saturating_add(1);
         }
     }
     if let Some(t) = __tspots {
@@ -1250,29 +1332,40 @@ fn pressure_plate_tick() {
         use std::sync::atomic::Ordering;
         tickprof::PLATE_SPOTS.fetch_add(spots.len() as u64, Ordering::Relaxed);
     }
-    for (dim, x, y, z) in spots.iter().copied() {
-        // A pressure plate the server can power was placed by a player, so it is in
-        // the overlay; a generated one would come from a structure, which this server
-        // does not place yet. Reading the overlay only keeps this loop off the
-        // worldgen path entirely.
+    let reg = breg();
+    let mut tripwire_wakes: Vec<(DimId, RsPos)> = Vec::new();
+    let mut tw_active = active_tripwires()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (&(dim, x, y, z), &occ) in spots.iter() {
+        // A pressure plate or tripwire the server can power was placed by a player,
+        // so it is in the overlay. Reading the overlay only keeps this loop off
+        // the worldgen path entirely.
         let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if plate_unpowered(st) {
-            if __prof {
-                tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if let Some(pressed) = breg().and_then(|reg| plate_set_pressed(reg, st, true)) {
-                set_block_dim(dim, x, y, z, pressed);
-                note_block_update_dim(dim, x, y, z, pressed);
-            }
-            if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
-                pw.insert((dim, x, y, z));
-            }
-        } else if plate_powered(st) {
-            if __prof {
-                tickprof::PLATE_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
-                pw.insert((dim, x, y, z));
+        if st == 0 {
+            continue;
+        }
+        if let Some(reg) = reg {
+            if let Some((next, active)) = plate_state_for_occupancy(reg, st, occ) {
+                if next != st {
+                    if __prof {
+                        tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    set_block_dim(dim, x, y, z, next);
+                    note_block_update_dim(dim, x, y, z, next);
+                }
+                if active {
+                    if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
+                        pw.insert((dim, x, y, z));
+                    }
+                } else {
+                    pw.remove(&(dim, x, y, z));
+                }
+            } else if reg.name_of(st) == "minecraft:tripwire" {
+                tw_active.insert((dim, x, y, z));
+                if reg.get_prop(st, "powered").as_deref() != Some("true") {
+                    tripwire_wakes.push((dim, RsPos(x, y, z)));
+                }
             }
         }
     }
@@ -1282,18 +1375,40 @@ fn pressure_plate_tick() {
     let __toff = __prof.then(std::time::Instant::now);
     let off: Vec<(DimId, i32, i32, i32)> = pw
         .iter()
-        .filter(|&&key| !spots.contains(&key))
+        .filter(|&&key| !spots.contains_key(&key))
         .copied()
         .collect();
     for (dim, x, y, z) in off {
         let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if plate_powered(st) {
-            if let Some(released) = breg().and_then(|reg| plate_set_pressed(reg, st, false)) {
+        if let Some((released, _)) =
+            reg.and_then(|reg| plate_state_for_occupancy(reg, st, PlateOccupancy::default()))
+        {
+            if released != st {
                 set_block_dim(dim, x, y, z, released);
                 note_block_update_dim(dim, x, y, z, released);
             }
         }
         pw.remove(&(dim, x, y, z));
+    }
+    drop(pw);
+    let tw_off: Vec<(DimId, i32, i32, i32)> = tw_active
+        .iter()
+        .filter(|&&key| !spots.contains_key(&key))
+        .copied()
+        .collect();
+    for (dim, x, y, z) in tw_off {
+        tw_active.remove(&(dim, x, y, z));
+        let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
+        if reg.is_some_and(|reg| {
+            reg.name_of(st) == "minecraft:tripwire"
+                && reg.get_prop(st, "powered").as_deref() == Some("true")
+        }) {
+            tripwire_wakes.push((dim, RsPos(x, y, z)));
+        }
+    }
+    drop(tw_active);
+    for (dim, pos) in tripwire_wakes {
+        with_redstone_origins(|| run_redstone_pass(dim, pos, None));
     }
     if let Some(t) = __toff {
         tickprof::add("plates/off_loop", t.elapsed());
@@ -18773,6 +18888,97 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         live_comparator_signal_at(self.dim, x, y, z)
     }
 
+    fn item_frame_signal(&self, RsPos(x, y, z): RsPos, facing: RsDir) -> Option<u8> {
+        let want_face = match facing {
+            RsDir::Down => 0u8,
+            RsDir::Up => 1,
+            RsDir::North => 2,
+            RsDir::South => 3,
+            RsDir::West => 4,
+            RsDir::East => 5,
+        };
+        let gen = generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut found: Option<u8> = None;
+        for frame in &gen.frames {
+            if frame.dim() != self.dim || frame.facing().ok() != Some(want_face) {
+                continue;
+            }
+            let Ok(p) = frame.pos() else { continue };
+            if p[0].floor() as i32 == x && p[1].floor() as i32 == y && p[2].floor() as i32 == z {
+                if found.is_some() {
+                    return None;
+                }
+                let signal = if frame.item().is_some() {
+                    (frame.rotation().rem_euclid(8) + 1) as u8
+                } else {
+                    0
+                };
+                found = Some(signal);
+            }
+        }
+        found
+    }
+
+    fn jukebox_is_playing(&self, pos @ RsPos(x, y, z): RsPos) -> Option<bool> {
+        self.state_at(pos);
+        live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(&(self.dim, x, y, z))
+            .and_then(|(_, entity)| match entity {
+                LiveBlockEntity::Jukebox(box_) => Some(box_.playback.is_some()),
+                _ => None,
+            })
+    }
+
+    fn entity_intersects(&self, RsPos(x, y, z): RsPos) -> bool {
+        let (wx0, wy0, wz0) = (f64::from(x), f64::from(y), f64::from(z));
+        let (wx1, wy1, wz1) = (wx0 + 1.0, wy0 + 0.5, wz0 + 1.0);
+        let overlaps = |min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64| {
+            wx0 < max_x && wx1 > min_x && wy0 < max_y && wy1 > min_y && wz0 < max_z && wz1 > min_z
+        };
+        {
+            for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if c.is_spectator() || *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != self.dim {
+                    continue;
+                }
+                let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                if overlaps(p.0 - 0.3, p.1, p.2 - 0.3, p.0 + 0.3, p.1 + 1.8, p.2 + 0.3) {
+                    return true;
+                }
+            }
+        }
+        {
+            for m in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if m.dim != self.dim {
+                    continue;
+                }
+                let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (w, h) = entity_dimensions_1211(m.etype);
+                let hw = f64::from(w) * 0.5;
+                if overlaps(p.0 - hw, p.1, p.2 - hw, p.0 + hw, p.1 + f64::from(h), p.2 + hw) {
+                    return true;
+                }
+            }
+        }
+        {
+            let dp = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            for d in dp.iter() {
+                if drop_dim_in(&dims, d.eid) != self.dim {
+                    continue;
+                }
+                if overlaps(d.x - 0.125, d.y, d.z - 0.125, d.x + 0.125, d.y + 0.25, d.z + 0.125) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn sculk_vibration(&self, pos: RsPos) -> Option<RsSculkVibration> {
         self.state.sculk_vibrations.get(&pos).cloned()
     }
@@ -18945,6 +19151,7 @@ fn redstone_component(reg: &BReg, state: u32) -> bool {
             | "minecraft:tnt"
             | "minecraft:note_block"
             | "minecraft:tripwire_hook"
+            | "minecraft:tripwire"
             | "minecraft:trapped_chest"
             | "minecraft:crafter"
             | "minecraft:lectern"
@@ -19337,6 +19544,29 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
         // O(V+E) solve; the device-eval tail is identical to `propagate`.
         let mut inspect = RsBTreeSet::new();
         rs_extend_neighborhood(&mut inspect, [origin]);
+        // Tripwire lines span up to 40 cells between opposing hooks; when any
+        // tripwire cell changes or is stepped on (or broken), pull both endpoint
+        // hooks into `inspect` so `TripWireHookBlock.calculateState` runs on each.
+        let near_tripwire = reg.name_of(adapter.world.state_at(origin)) == "minecraft:tripwire"
+            || RsDir::HORIZONTAL
+                .iter()
+                .any(|&dir| reg.name_of(adapter.world.state_at(origin.relative(dir))) == "minecraft:tripwire");
+        if near_tripwire {
+            for dir in RsDir::HORIZONTAL {
+                let mut cursor = origin;
+                for _ in 0..41 {
+                    cursor = cursor.relative(dir);
+                    match reg.name_of(adapter.world.state_at(cursor)) {
+                        "minecraft:tripwire" => continue,
+                        "minecraft:tripwire_hook" => {
+                            inspect.insert(cursor);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
         let network = live_wire_settle(&mut adapter, dim, &inspect, &mut netlist);
         rs_extend_neighborhood(&mut inspect, network);
         for pos in inspect {
@@ -21798,6 +22028,39 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
     }
 }
 
+/// `SugarCaneBlock.canSurvive`: survives above another sugar cane, or above
+/// `#minecraft:dirt` / `#minecraft:sand` with water, frosted ice, or a
+/// waterlogged block horizontally adjacent to that support block.
+fn sugar_cane_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let below = block_at_dim(dim, x, y - 1, z);
+    if reg.name_of(below) == "minecraft:sugar_cane" {
+        return true;
+    }
+    if !(reg.in_tag(below, "minecraft:dirt") || reg.in_tag(below, "minecraft:sand")) {
+        return false;
+    }
+    [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
+        let adj = block_at_dim(dim, x + dx, y - 1, z + dz);
+        matches!(reg.name_of(adj), "minecraft:water" | "minecraft:frosted_ice")
+            || reg.get_prop(adj, "waterlogged").as_deref() == Some("true")
+    })
+}
+
+/// `CactusBlock.canSurvive`: survives above another cactus or `#minecraft:sand`,
+/// with no solid or lava horizontal neighbor and no liquid directly above.
+fn cactus_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let adj = block_at_dim(dim, x + dx, y, z + dz);
+        if !reg.is_air(adj) && (!reg.is_collision_empty(adj) || reg.name_of(adj) == "minecraft:lava") {
+            return false;
+        }
+    }
+    let below = block_at_dim(dim, x, y - 1, z);
+    let ok_below = reg.name_of(below) == "minecraft:cactus" || reg.in_tag(below, "minecraft:sand");
+    let above = block_at_dim(dim, x, y + 1, z);
+    ok_below && !matches!(reg.name_of(above), "minecraft:water" | "minecraft:lava")
+}
+
 /// Support loss is a neighbor update, not a periodic scan. Use the same
 /// compare-and-set that protects falling-block creation: repeated notifications
 /// and concurrent mutations may not duplicate drops.
@@ -21812,7 +22075,14 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
             continue;
         }
         let state = block_at(q.0, q.1, q.2);
-        if !neighbor_loses_support(reg, state, (dir as u8) ^ 1, support) {
+        let toward = (dir as u8) ^ 1;
+        let loses = neighbor_loses_support(reg, state, toward, support)
+            || (reg.name_of(state) == "minecraft:sugar_cane"
+                && toward == 0
+                && !sugar_cane_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+            || (reg.name_of(state) == "minecraft:cactus"
+                && !cactus_can_survive(reg, DimId::Overworld, q.0, q.1, q.2));
+        if !loses {
             continue;
         }
         if set_block_if(q.0, q.1, q.2, 0, Some(state)) {
@@ -39892,6 +40162,7 @@ mod wired_server_state_cs_tests {
 #[cfg(all(test, megu_vanilla_data))]
 mod surv1b_main_tests {
     use super::*;
+    use super::plate_test_helpers::*;
 
     /// A full stone cube staged over a pig's hitbox must intersect; the same
     /// cube one block higher must not. Vanilla `CollisionContext` rejects the
@@ -41439,6 +41710,7 @@ mod loot_source_break_tests {
 #[cfg(all(test, megu_vanilla_data))]
 mod main_rs_ops_tests {
     use super::*;
+    use super::plate_test_helpers::*;
     use crate::flowing_fluid::Reader as _;
 
     /// `BasePressurePlateBlock` / `WeightedPressurePlateBlock` states resolve
@@ -42950,5 +43222,355 @@ mod w10_root_parity_main_tests {
         let wp = reg.get_prop(wire_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
         assert!(sp > 0, "active sculk_sensor must emit power > 0 (got {sp})");
         assert!(wp > 0, "adjacent redstone_wire must be powered > 0 (got {wp})");
+    }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod wave49_phase7_parity_tests {
+    use super::*;
+
+    #[test]
+    fn wave49_tripwire_hook_attaches_and_powers_on_player_contact() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_440_000, 140, 9_440_000);
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let hook_e = reg.with_prop(
+            reg.state_of("minecraft:tripwire_hook", None),
+            "facing",
+            "east",
+        );
+        let hook_w = reg.with_prop(
+            reg.state_of("minecraft:tripwire_hook", None),
+            "facing",
+            "west",
+        );
+        let tripwire = reg.state_of("minecraft:tripwire", None);
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+
+        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+
+        set_block_dim(dim, bx, by, bz, stone);
+        set_block_dim(dim, bx + 4, by, bz, stone);
+        set_block_dim(dim, bx + 1, by, bz, hook_e);
+        set_block_dim(dim, bx + 3, by, bz, hook_w);
+        set_block_dim(dim, bx + 1, by, bz - 1, wire);
+        // Placing tripwire between facing hooks must attach both hooks and the tripwire.
+        set_block_dim(dim, bx + 2, by, bz, tripwire);
+
+        let hw_att = reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "attached");
+        let he_att = reg.get_prop(block_at_dim(dim, bx + 3, by, bz), "attached");
+        let tw_att = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "attached");
+
+        // Place a survival player inside the tripwire cell and run pressure_plate_tick.
+        let (c, _rx) = effect_tests::client_pair();
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(bx + 2) + 0.5, f64::from(by), f64::from(bz) + 0.5, 0.0, 0.0, true);
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(c));
+        pressure_plate_tick();
+
+        let hw_pow = reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered");
+        let he_pow = reg.get_prop(block_at_dim(dim, bx + 3, by, bz), "powered");
+        let tw_pow = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "powered");
+        let wire_pow = reg.get_prop(block_at_dim(dim, bx + 1, by, bz - 1), "power");
+
+        for dx in 0..=4 {
+            set_block_dim(dim, bx + dx, by, bz, air);
+        }
+        set_block_dim(dim, bx + 1, by, bz - 1, air);
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        active_tripwires().lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        assert_eq!(hw_att.as_deref(), Some("true"), "west hook must attach");
+        assert_eq!(he_att.as_deref(), Some("true"), "east hook must attach");
+        assert_eq!(tw_att.as_deref(), Some("true"), "tripwire must attach");
+        assert_eq!(hw_pow.as_deref(), Some("true"), "west hook must power");
+        assert_eq!(he_pow.as_deref(), Some("true"), "east hook must power");
+        assert_eq!(tw_pow.as_deref(), Some("true"), "tripwire must power");
+        assert_eq!(wire_pow.as_deref(), Some("15"), "adjacent redstone_wire must reach 15");
+    }
+
+    #[test]
+    fn wave49_weighted_pressure_plate_counts_dropped_items_and_powers_wire() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_441_000, 140, 9_441_000);
+        let air = reg.state_of("minecraft:air", None);
+        let light = reg.state_of("minecraft:light_weighted_pressure_plate", None);
+        let heavy = reg.state_of("minecraft:heavy_weighted_pressure_plate", None);
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+
+        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_pw = std::mem::take(&mut *powered_plates().lock().unwrap_or_else(|e| e.into_inner()));
+
+        set_block_dim(dim, bx, by, bz, light);
+        set_block_dim(dim, bx + 1, by, bz, wire);
+        set_block_dim(dim, bx + 4, by, bz, heavy);
+
+        let stone_item = name_to_item("stone").unwrap_or(1);
+        let eid1 = drop_spawn_scattered(
+            dim,
+            f64::from(bx) + 0.5,
+            f64::from(by) + 0.05,
+            f64::from(bz) + 0.5,
+            stone_item,
+            1,
+            Vec::new(),
+            0,
+            None,
+            None,
+        );
+        // Clamp drop exactly inside the plate cell (drop_spawn_scattered adds small scatter).
+        if let Some(d) = drops().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|d| d.eid == eid1) {
+            d.x = f64::from(bx) + 0.5;
+            d.y = f64::from(by) + 0.05;
+            d.z = f64::from(bz) + 0.5;
+        }
+        pressure_plate_tick();
+
+        let light_pow = reg.get_prop(block_at_dim(dim, bx, by, bz), "power");
+        let wire_pow = reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "power");
+
+        // Heavy weighted formula: 1..=10 -> 1, 11 -> 2, 0 -> 0.
+        let (heavy_1, _) = plate_state_for_occupancy(reg, heavy, PlateOccupancy { living: 0, total: 1 })
+            .expect("heavy plate state");
+        let (heavy_11, _) = plate_state_for_occupancy(reg, heavy, PlateOccupancy { living: 0, total: 11 })
+            .expect("heavy plate state");
+        let heavy_pow_1 = reg.get_prop(heavy_1, "power");
+        let heavy_pow_11 = reg.get_prop(heavy_11, "power");
+
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx + 1, by, bz, air);
+        set_block_dim(dim, bx + 4, by, bz, air);
+        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
+        *powered_plates().lock().unwrap_or_else(|e| e.into_inner()) = old_pw;
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+
+        assert_eq!(light_pow.as_deref(), Some("1"), "1 item on light plate must emit power 1");
+        assert_eq!(wire_pow.as_deref(), Some("1"), "adjacent wire must receive power 1");
+        assert_eq!(heavy_pow_1.as_deref(), Some("1"), "1 item on heavy plate must emit power 1");
+        assert_eq!(heavy_pow_11.as_deref(), Some("2"), "11 items on heavy plate must emit power 2");
+    }
+
+    #[test]
+    fn wave49_jukebox_emits_direct_redstone_power_15_while_playing() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_442_000, 140, 9_442_000);
+        let air = reg.state_of("minecraft:air", None);
+        let jukebox = reg.state_of("minecraft:jukebox", None);
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+        let key = (dim, bx, by, bz);
+
+        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        set_block_dim(dim, bx, by, bz, jukebox);
+        set_block_dim(dim, bx - 1, by, bz, wire);
+
+        let wire_before = reg.get_prop(block_at_dim(dim, bx - 1, by, bz), "power");
+
+        let disc_item = name_to_item("music_disc_cat").expect("music_disc_cat item");
+        let (c, _rx) = effect_tests::client_pair();
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (disc_item, 1, Vec::new()));
+
+        let inserted = open_live_block_menu_for_hit(
+            &c,
+            key,
+            block_at_dim(dim, bx, by, bz),
+            0,
+            true,
+            None,
+        );
+        let wire_playing = reg.get_prop(block_at_dim(dim, bx - 1, by, bz), "power");
+
+        // Eject disc with empty hand -> wire power returns to 0.
+        let ejected = open_live_block_menu_for_hit(
+            &c,
+            key,
+            block_at_dim(dim, bx, by, bz),
+            0,
+            true,
+            None,
+        );
+        let wire_after_eject = reg.get_prop(block_at_dim(dim, bx - 1, by, bz), "power");
+
+        live_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_entry(key);
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx - 1, by, bz, air);
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+
+        assert!(inserted && ejected, "jukebox insert and eject must succeed");
+        assert_eq!(wire_before.as_deref(), Some("0"));
+        assert_eq!(wire_playing.as_deref(), Some("15"), "playing jukebox must power adjacent wire to 15");
+        assert_eq!(wire_after_eject.as_deref(), Some("0"), "ejected jukebox must stop powering wire");
+    }
+
+    #[test]
+    fn wave49_copper_wax_consumes_honeycomb_in_survival() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_443_000, 140, 9_443_000);
+        let air = reg.state_of("minecraft:air", None);
+        let copper = reg.state_of("minecraft:copper_block", None);
+        set_block_dim(dim, bx, by, bz, copper);
+
+        let honeycomb = name_to_item("honeycomb").expect("honeycomb item");
+        let (c, _rx) = effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (honeycomb, 4, Vec::new()));
+
+        let ok = try_tool_block_use(&c, dim, (bx, by, bz), 0, 1, &|pos, st| {
+            set_block_dim(dim, pos.0, pos.1, pos.2, st);
+            true
+        });
+        let block_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
+        let count_after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map_or(0, |s| s.1);
+
+        set_block_dim(dim, bx, by, bz, air);
+
+        assert!(ok, "honeycomb waxing must succeed");
+        assert_eq!(block_after, "minecraft:waxed_copper_block");
+        assert_eq!(count_after, 3, "waxing in survival must consume 1 honeycomb (4 -> 3)");
+    }
+
+    #[test]
+    fn wave49_sugar_cane_and_cactus_support_cascade() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_444_000, 140, 9_444_000);
+        let air = reg.state_of("minecraft:air", None);
+        let sand = reg.state_of("minecraft:sand", None);
+        let water = reg.state_of("minecraft:water", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let cane = reg.state_of("minecraft:sugar_cane", None);
+        let cactus = reg.state_of("minecraft:cactus", None);
+
+        // 1) 3-tall sugar cane: breaking bottom must cascade upward to y+1 and y+2.
+        set_block_dim(dim, bx, by - 1, bz, sand);
+        set_block_dim(dim, bx + 1, by - 1, bz, water);
+        set_block_dim(dim, bx, by, bz, cane);
+        set_block_dim(dim, bx, by + 1, bz, cane);
+        set_block_dim(dim, bx, by + 2, bz, cane);
+        set_block_dim(dim, bx, by, bz, air);
+
+        let cane_y1 = reg.name_of(block_at_dim(dim, bx, by + 1, bz)).to_string();
+        let cane_y2 = reg.name_of(block_at_dim(dim, bx, by + 2, bz)).to_string();
+
+        // 2) 2-tall cactus: placing solid stone horizontally adjacent must break both cells.
+        let cx = bx + 5;
+        set_block_dim(dim, cx, by - 1, bz, sand);
+        set_block_dim(dim, cx, by, bz, cactus);
+        set_block_dim(dim, cx, by + 1, bz, cactus);
+        set_block_dim(dim, cx + 1, by, bz, stone);
+
+        let cac_y0 = reg.name_of(block_at_dim(dim, cx, by, bz)).to_string();
+        let cac_y1 = reg.name_of(block_at_dim(dim, cx, by + 1, bz)).to_string();
+
+        for (x, y, z) in [
+            (bx, by - 1, bz),
+            (bx + 1, by - 1, bz),
+            (bx, by, bz),
+            (bx, by + 1, bz),
+            (bx, by + 2, bz),
+            (cx, by - 1, bz),
+            (cx, by, bz),
+            (cx, by + 1, bz),
+            (cx + 1, by, bz),
+        ] {
+            set_block_dim(dim, x, y, z, air);
+        }
+
+        assert_eq!(cane_y1, "minecraft:air", "sugar_cane y+1 must cascade-break");
+        assert_eq!(cane_y2, "minecraft:air", "sugar_cane y+2 must cascade-break");
+        assert_eq!(cac_y0, "minecraft:air", "cactus y0 must break when solid block placed adjacent");
+        assert_eq!(cac_y1, "minecraft:air", "cactus y+1 must cascade-break");
+    }
+
+    #[test]
+    fn wave49_item_frame_interact_rotates_and_updates_wall_comparator() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_445_000, 140, 9_445_000);
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let comp = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:comparator", None), "facing", "south"),
+            "mode",
+            "compare",
+        );
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+
+        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_frames = std::mem::take(&mut generated_content().lock().unwrap_or_else(|e| e.into_inner()).frames);
+
+        set_block_dim(dim, bx, by, bz, stone);
+        set_block_dim(dim, bx, by, bz - 1, comp);
+        set_block_dim(dim, bx, by, bz - 2, wire);
+
+        let placed = place_item_frame(reg, dim, (bx, by, bz), 3, DecorationItem::ItemFrame);
+        let frame_eid = generated_content()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .last()
+            .map(|f| f.eid);
+
+        let diamond = name_to_item("diamond").expect("diamond item");
+        let (c, _rx) = effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(bx) + 0.5, f64::from(by), f64::from(bz + 2) + 0.5, 180.0, 0.0, true);
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (diamond, 1, Vec::new()));
+
+        let mut ins_ok = false;
+        let mut count_after_ins = 99u8;
+        let mut wire_after_ins = None;
+        let mut wire_after_rot = None;
+        if let Some(eid) = frame_eid {
+            ins_ok = frame_interact(&c, eid, 36);
+            count_after_ins = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map_or(0, |s| s.1);
+            // Advance 2 game ticks for the comparator scheduled tick.
+            for _ in 0..3 {
+                TICK_IDX.fetch_add(1, Ordering::Relaxed);
+                live_redstone_tick();
+            }
+            wire_after_ins = reg.get_prop(block_at_dim(dim, bx, by, bz - 2), "power");
+
+            frame_interact(&c, eid, 36);
+            for _ in 0..3 {
+                TICK_IDX.fetch_add(1, Ordering::Relaxed);
+                live_redstone_tick();
+            }
+            wire_after_rot = reg.get_prop(block_at_dim(dim, bx, by, bz - 2), "power");
+        }
+
+        generated_content().lock().unwrap_or_else(|e| e.into_inner()).frames = old_frames;
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx, by, bz - 1, air);
+        set_block_dim(dim, bx, by, bz - 2, air);
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+
+        assert!(placed && frame_eid.is_some(), "item frame must place on south wall face");
+        assert!(ins_ok, "inserting item into frame must succeed");
+        assert_eq!(count_after_ins, 0, "inserting diamond must consume 1 in survival");
+        assert_eq!(wire_after_ins.as_deref(), Some("1"), "comparator wire must read 1 after insert");
+        assert_eq!(wire_after_rot.as_deref(), Some("2"), "comparator wire must read 2 after rotate");
     }
 }

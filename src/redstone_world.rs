@@ -166,6 +166,9 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                     waterlogged: read("waterlogged")?.as_str() == "true",
                 })
             }
+            "minecraft:jukebox" => Some(RsBlock::Jukebox {
+                playing: read("has_record").as_deref() == Some("true"),
+            }),
             "minecraft:dispenser" => Some(RsBlock::Dispenser {
                 facing: facing()?,
                 triggered: read("triggered")?.as_str() == "true",
@@ -493,7 +496,9 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
         // edits a plate or a rail — `BasePressurePlateBlock.checkPressed` and
         // `DetectorRailBlock.checkPressed` write their own properties in their
         // host tick, and `RsBlock` is the read side of that state.
-        RsBlock::PressurePlate { .. } | RsBlock::DetectorRail { .. } => return None,
+        RsBlock::PressurePlate { .. }
+        | RsBlock::DetectorRail { .. }
+        | RsBlock::Jukebox { .. } => return None,
         // `LightningRodBlock` is fully determined by `FACING`, `POWERED`,
         // and `WATERLOGGED`.
         RsBlock::LightningRod {
@@ -643,6 +648,12 @@ trait RedstoneBlockWorld: RsWorldDim {
 
     /// Return the analog signal of exactly one item frame facing this direction.
     fn item_frame_signal(&self, _pos: RsPos, _facing: RsDir) -> Option<u8> {
+        None
+    }
+
+    /// Whether a jukebox at `pos` is currently playing a song (`JukeboxBlockEntity.isPlaying`).
+    /// `None` falls back to the block state's `has_record` property.
+    fn jukebox_is_playing(&self, _pos: RsPos) -> Option<bool> {
         None
     }
 
@@ -1154,6 +1165,9 @@ impl<W: RedstoneBlockWorld> RedstoneWorld for RedstoneWorldAdapter<'_, W> {
                 output: self.world.comparator_output(pos),
                 ..comparator
             }),
+            RsBlock::Jukebox { playing } => RsBlock::Jukebox {
+                playing: self.world.jukebox_is_playing(pos).unwrap_or(playing),
+            },
             block => block,
         }
     }
@@ -1189,16 +1203,32 @@ impl<W: RedstoneBlockWorld> RedstoneWorld for RedstoneWorldAdapter<'_, W> {
     }
 
     fn tripwire_line(&self, pos: RsPos, facing: RsDir) -> Option<RsTripwireResult> {
+        // Vanilla `TripWireHookBlock.calculateState`: the near hook must be
+        // mounted on a sturdy wall, and the far hook only needs to face back
+        // toward this hook and be mounted on its own sturdy wall (it does not
+        // need `attached=true` beforehand).
+        if !self.is_face_sturdy(pos.relative(facing.opposite()), facing) {
+            return Some(rs_tripwire_result(false, false, Vec::new()));
+        }
         let mut cells = Vec::new();
         let mut cursor = pos;
         for _ in 0..41 {
             cursor = cursor.relative(facing);
             let mut cell = rs_tripwire_cell_from_state(self.reg, self.world.state_at(cursor))?;
-            if let RsTripwireCell::Wire {
-                entity_intersects, ..
-            } = &mut cell
-            {
-                *entity_intersects = self.world.entity_intersects(cursor);
+            match &mut cell {
+                RsTripwireCell::Wire {
+                    entity_intersects, ..
+                } => {
+                    *entity_intersects = self.world.entity_intersects(cursor);
+                }
+                RsTripwireCell::Hook {
+                    facing: hook_facing,
+                    attached,
+                } => {
+                    *attached = self
+                        .is_face_sturdy(cursor.relative(hook_facing.opposite()), *hook_facing);
+                }
+                RsTripwireCell::Other => {}
             }
             let end = !matches!(cell, RsTripwireCell::Wire { .. });
             cells.push(cell);

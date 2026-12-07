@@ -2932,7 +2932,7 @@ fn handle_edge_face_cached(
         .block_id_of(outside)
         .is_some_and(|bi| bitset_has(&tables.edge_shape_blocks, bi))
     {
-        if let Some(st) = crate::structure_template::update_tree_edge_outside(
+        if let Some(st) = update_tree_edge_outside(
             reg,
             outside,
             direction ^ 1,
@@ -2946,6 +2946,45 @@ fn handle_edge_face_cached(
             }
         }
     }
+}
+
+fn update_tree_edge_outside(
+    reg: &BReg,
+    state: u32,
+    direction: u8,
+    neighbor: u32,
+    ctx: &mut FC,
+    pos: P3,
+) -> Option<u32> {
+    if reg.is_double_plant(state) {
+        let half = reg.get_prop(state, "half");
+        let is_lower = half.as_deref() == Some("lower");
+        let is_upper = half.as_deref() == Some("upper");
+        if (is_lower && direction == 1) || (is_upper && direction == 0) {
+            let want_other = if is_lower { "upper" } else { "lower" };
+            let same_block = reg.block_id_of(neighbor) == reg.block_id_of(state);
+            let pair_ok =
+                same_block && reg.get_prop(neighbor, "half").as_deref() == Some(want_other);
+            if !pair_ok {
+                return Some(reg.state_of("minecraft:air", None));
+            }
+        }
+        return None;
+    }
+    let name = reg.name_of(state);
+    if name.ends_with("_stairs") && matches!(direction, 2..=5) {
+        if let Some(next) = reg.stair_after_neighbors(state, pos, |cell| {
+            ctx.get(cell.0, cell.1, cell.2)
+        }) {
+            return Some(next);
+        }
+    }
+    let above = if name.ends_with("_wall") {
+        ctx.get(pos.0, pos.1 + 1, pos.2)
+    } else {
+        0
+    };
+    reg.connection_after_neighbor(state, neighbor, above, direction)
 }
 
 /// `StructureTemplate.updateShapeAtEdge`'s face walk over `shape`'s filled bitmap: the three

@@ -20318,10 +20318,15 @@ fn try_tool_block_use(
         1.0,
         1.0,
     );
-    // `hurtAndBreak(1, ...)`: creative takes no durability loss.
+    // `HoneycombItem.useOn`: consumes 1 honeycomb in survival; axe/hoe/shovel
+    // transforms use `hurtAndBreak(1, ...)`. Creative takes neither.
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        damage_inv_slot(me, menu_slot);
-        inventory_slot_resync(me, menu_slot);
+        if result.action == ToolAction::WaxCopper {
+            consume_one_item(me, menu_slot);
+        } else {
+            damage_inv_slot(me, menu_slot);
+            inventory_slot_resync(me, menu_slot);
+        }
     }
     let _ = send_packet(
         &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
@@ -21983,22 +21988,70 @@ fn play_c2s_world_interaction(
                         }
                     };
                     if let Some((item, cnt, comps)) = it {
-                        let (px, py, pz, ..) = {
-                            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                            *p
-                        };
+                        let (px, py, pz, yaw, pitch, _) =
+                            *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        let yr = f64::from(yaw).to_radians();
+                        let pr = f64::from(pitch).to_radians();
+                        let mut dx = -yr.sin() * pr.cos() * 0.3;
+                        let mut dy = -pr.sin() * 0.3 + 0.1;
+                        let mut dz = yr.cos() * pr.cos() * 0.3;
+                        let (mut tx, mut ty, mut tz) = (px, py + 1.32, pz);
+                        if let Some(reg) = breg() {
+                            let solid = |x: f64, y: f64, z: f64| {
+                                let st = block_at_dim(
+                                    dim,
+                                    x.floor() as i32,
+                                    y.floor() as i32,
+                                    z.floor() as i32,
+                                );
+                                !reg.is_air(st) && !reg.is_collision_empty(st)
+                            };
+                            for _ in 0..20 {
+                                dy -= 0.04;
+                                let nx = tx + dx;
+                                if !solid(nx, ty, tz) {
+                                    tx = nx;
+                                } else {
+                                    dx = 0.0;
+                                }
+                                let nz = tz + dz;
+                                if !solid(tx, ty, nz) {
+                                    tz = nz;
+                                } else {
+                                    dz = 0.0;
+                                }
+                                let ny = ty + dy;
+                                if dy < 0.0 && solid(tx, ny, tz) {
+                                    ty = ny.floor() + 1.0;
+                                    dy = 0.0;
+                                    dx *= 0.6;
+                                    dz *= 0.6;
+                                } else if !solid(tx, ny, tz) {
+                                    ty = ny;
+                                } else {
+                                    dy = 0.0;
+                                }
+                                dx *= 0.98;
+                                dy *= 0.98;
+                                dz *= 0.98;
+                            }
+                        }
+                        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
                         drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
-                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                            x: px,
-                            y: py + 1.3,
-                            z: pz,
+                            eid,
+                            x: tx,
+                            y: ty,
+                            z: tz,
                             item,
                             cnt,
                             comps,
-                            age: 0,
+                            // Vanilla `Player.drop` uses 40-tick pickup delay (30 + PICKUP_DELAY_GT 10).
+                            age: -(server_ticks(30) as i32),
                             target: None,
                             thrower: Some(me.uuid),
                         });
+                        note_drop_dim(eid, dim);
                         // Vanilla `ServerPlayer.drop` calls `containerMenu.setRemoteSlot`
                         // without sending `S2C_CONTAINER_SET_SLOT` (0x15), leaving the
                         // hotbar decrement to client prediction.

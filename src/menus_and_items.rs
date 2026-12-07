@@ -14400,6 +14400,11 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
             // The store guard was dropped before this loop.
             if after != state || !items.is_empty() || pulse.is_some() || event.is_some() {
                 wake_comparator_output_signal(key.0, (key.1, key.2, key.3));
+                if reg.name_of(state) == "minecraft:jukebox" && event == Some((1011, 0)) {
+                    with_redstone_origins(|| {
+                        run_redstone_pass(key.0, RsPos(key.1, key.2, key.3), None)
+                    });
+                }
             }
             let is_crafter = reg.name_of(state) == "minecraft:crafter";
             if is_crafter {

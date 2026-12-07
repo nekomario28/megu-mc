@@ -16292,25 +16292,30 @@ mod w41_gameplay_p2_combat_tests {
 
         assert_eq!(strike, ArrowStrike::Hit);
         let mut saw_motion = false;
-        let _ = rx.set_read_timeout(Some(Duration::from_millis(100)));
-        let mut buf = [0u8; 4096];
-        if let Ok(n) = rx.read(&mut buf) {
-            let mut slice = &buf[..n];
-            while !slice.is_empty() {
-                let Some(len) = read_varint(&mut slice) else {
+        let _ = rx.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut all = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = rx.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&chunk[..n]);
+        }
+        let mut slice = all.as_slice();
+        while !slice.is_empty() {
+            let Some(len) = read_varint(&mut slice) else {
+                break;
+            };
+            let len = len as usize;
+            if slice.len() < len {
+                break;
+            }
+            let (mut frame, rest) = slice.split_at(len);
+            slice = rest;
+            if let Some(pid) = read_varint(&mut frame) {
+                if pid == 0x5a && read_varint(&mut frame) == Some(i64::from(mob_eid)) {
+                    saw_motion = true;
                     break;
-                };
-                let len = len as usize;
-                if slice.len() < len {
-                    break;
-                }
-                let (mut frame, rest) = slice.split_at(len);
-                slice = rest;
-                if let Some(pid) = read_varint(&mut frame) {
-                    if pid == 0x5a && read_varint(&mut frame) == Some(i64::from(mob_eid)) {
-                        saw_motion = true;
-                        break;
-                    }
                 }
             }
         }

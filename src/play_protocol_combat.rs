@@ -369,6 +369,14 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         let pos = gen.frames[fi].pos().unwrap_or([0.0; 3]);
         drop(gen);
         broadcast_frame_rotation(target, rot);
+        wake_comparator_output_signal(
+            dim,
+            (
+                pos[0].floor() as i32,
+                pos[1].floor() as i32,
+                pos[2].floor() as i32,
+            ),
+        );
         play_world_sound(
             dim,
             "entity.item_frame.rotate",
@@ -396,11 +404,20 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return true;
     };
     frame_set_field(&mut gen.frames[fi], "Item", nbt);
+    frame_set_field(&mut gen.frames[fi], "ItemRotation", crate::nbt::Tag::Byte(0));
     let dim = gen.frames[fi].dim();
     let pos = gen.frames[fi].pos().unwrap_or([0.0; 3]);
     drop(gen);
     consume_one_item(me, hand_slot);
     broadcast_frame_item(target, Some(&stored));
+    wake_comparator_output_signal(
+        dim,
+        (
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        ),
+    );
     play_world_sound(
         dim,
         "entity.item_frame.add_item",
@@ -463,6 +480,14 @@ fn item_frame_attack(target: i32, creative: bool) -> bool {
                 spawn_frame_drop(dim, pos, &stack);
             }
             broadcast_frame_item(target, None);
+            wake_comparator_output_signal(
+                dim,
+                (
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ),
+            );
             play_world_sound(
                 dim,
                 "entity.item_frame.remove_item",
@@ -481,6 +506,14 @@ fn item_frame_attack(target: i32, creative: bool) -> bool {
                 }
             }
             broadcast_seen_destroy(target);
+            wake_comparator_output_signal(
+                dim,
+                (
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ),
+            );
             play_world_sound(
                 dim,
                 "entity.item_frame.break",
@@ -2180,6 +2213,13 @@ fn play_c2s_use_entity_action(
                     .find(|c| c.eid == target && c.dim() == dim)
                     .and_then(|c| c.pos().ok())
                     .map(|p| (p[0], p[1], p[2], 0.49_f64, 0.7_f64))
+                    .or_else(|| {
+                        gen.frames
+                            .iter()
+                            .find(|f| f.eid == target && f.dim() == dim)
+                            .and_then(|f| f.pos().ok())
+                            .map(|p| (p[0], p[1] - 0.375, p[2], 0.375_f64, 0.75_f64))
+                    })
             })
             .or_else(|| {
                 leash_knots()
