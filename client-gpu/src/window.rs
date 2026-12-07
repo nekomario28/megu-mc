@@ -7828,13 +7828,21 @@ impl GpuApp {
         env.mc_version = self.config.mc_version.clone();
         env.engine_version = format!("{} {}", crate::CLIENT_GPU_NAME, env!("CARGO_PKG_VERSION"));
         env.subsystem = Some("client-gpu".to_string());
-        let report = megu_client::crash_reporter::capture_panic_context(
+        let mut report = megu_client::crash_reporter::capture_panic_context(
             &env,
             megu_client::crash_reporter::ReportKind::Crash,
             &kind_label,
             &summary,
             None,
         );
+        if let Some(details) = self
+            .live
+            .as_ref()
+            .map(|live| live.world.custom_report_details.as_slice())
+            .filter(|details| !details.is_empty())
+        {
+            report.append_custom_report_details(details);
+        }
         match megu_client::crash_reporter::write_local_report(&crash_dir, &report) {
             Ok(path) => self.status_line(format!(
                 "Redacted crash report saved: {} (fp {})",
@@ -11344,6 +11352,9 @@ impl GpuApp {
                         if screen.schema().screen == MenuScreenKind::BookView {
                             screen.set_book_pages(lectern_book_pages(open.slots.get(&0)));
                         }
+                        if screen.ghost_recipe != open.ghost_recipe {
+                            screen.ghost_recipe.clone_from(&open.ghost_recipe);
+                        }
                     }
                 }
             }
@@ -11397,6 +11408,9 @@ impl GpuApp {
                                     localized
                                 }
                             }));
+                        }
+                        if screen.ghost_recipe != live.player_ghost_recipe {
+                            screen.ghost_recipe.clone_from(&live.player_ghost_recipe);
                         }
                     }
                 } else if self.container_screen.take().is_some() {

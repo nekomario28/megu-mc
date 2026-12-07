@@ -17,7 +17,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools" / "install_linux.sh"
-VERSION = "v0.1.0-beta.3"
+VERSION = "v0.1.0-beta.4"
 
 # The four universal bundles publish under versionless asset names; every
 # opt-in extra lane keeps the versioned per-target name.

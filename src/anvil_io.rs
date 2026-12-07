@@ -6348,13 +6348,9 @@ fn export_anvil_world_window(
     // than grouping by `.mca` region first (which split windows straddling
     // region boundaries such as `cx = -1 | 0` and shifted cross-chunk tree order).
     worldgen::with_gen_dim(dim, |g| {
-        g.populate_request_box(
-            ox,
-            oz,
-            ox + n - 1,
-            oz + n - 1,
-            crate::feature::populate,
-        );
+        for &(cx, cz) in &window_chunks {
+            g.populate_request_box(cx, cz, cx, cz, crate::feature::populate);
+        }
     });
     // Every window chunk's sections, generated first and serialized below: the drain
     // between the two passes reads and rewrites exactly the sections that get

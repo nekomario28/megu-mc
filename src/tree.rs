@@ -782,7 +782,8 @@ impl TrunkPl {
                     let Some(reg) = breg() else { return false };
                     let cur = ctx.get(p.0, p.1, p.2);
                     let tables = tree_tables(reg);
-                    tables.is_replaceable_or_log(reg, cur) || in_block_set(reg, cur, grow_through)
+                    tables.is_replaceable_by_trees(reg, cur)
+                        || in_block_set(reg, cur, grow_through)
                 };
                 for hp in 0..height {
                     let cp = (start.0, start.1 + hp, start.2);
@@ -1872,20 +1873,36 @@ impl Deco {
                 }
             }
             Deco::AlterGround(bsp) => {
-                // `AlterGroundDecorator.place` (`egv.a(Leha$a)`) walks the
-                // `minimum_y` slice of the roots-or-logs list and lays one
-                // `placeCircle` per position. The class also carries a private
-                // `egv.c` that draws four corner circles and five
-                // `random.nextInt(64)` positions; `place` never calls it (no
-                // `Method c:` reference exists in the class), so running that
-                // body here both wrote extra circles and consumed five draws
-                // per decorated tree, which shifted every later feature in the
-                // chunk.
+                // `AlterGroundDecorator.place` (`egv.a(Leha$a)`) filters the
+                // roots-or-logs list to `pos.getY() == first.getY()` and calls
+                // the `invokedynamic` synthetic lambda (`egv.c`) per position:
+                // four corner circles `(-1,-1)`, `(+2,-1)`, `(-1,+2)`,
+                // `(+2,+2)` plus five `random.nextInt(64)` border-ring probes.
                 let list = litter_positions(roots, logs);
                 let Some(first) = list.first() else { return };
-                let min_y = list.iter().map(|p| p.1).min().unwrap_or(first.1);
+                let min_y = first.1;
                 for pos in list.iter().filter(|p| p.1 == min_y) {
-                    self_circle(ctx, rng, bsp, (pos.0, pos.1, pos.2), &mut set);
+                    for c in [
+                        (pos.0 - 1, pos.2 - 1),
+                        (pos.0 + 2, pos.2 - 1),
+                        (pos.0 - 1, pos.2 + 2),
+                        (pos.0 + 2, pos.2 + 2),
+                    ] {
+                        self_circle(ctx, rng, bsp, (c.0, pos.1, c.1), &mut set);
+                    }
+                    for _ in 0..5 {
+                        let pl = rng.next_bound(64);
+                        let (xx, zz) = (pl % 8, pl / 8);
+                        if xx == 0 || xx == 7 || zz == 0 || zz == 7 {
+                            self_circle(
+                                ctx,
+                                rng,
+                                bsp,
+                                (pos.0 - 3 + xx, pos.1, pos.2 - 3 + zz),
+                                &mut set,
+                            );
+                        }
+                    }
                 }
             }
             Deco::PlaceOnGround {
@@ -3321,6 +3338,7 @@ fn p_root(j: &J) -> Option<RootP> {
         },
         muddy_in: match js(mr, "muddy_roots_in") {
             Some(J::Arr(v)) => v.iter().map(|x| x.str().to_string()).collect(),
+            Some(J::Str(s)) => vec![s.clone()],
             _ => vec![],
         },
         muddy_bsp: p_bsp(js(mr, "muddy_roots_provider")?)?,
@@ -4712,14 +4730,12 @@ mod tests {
         assert!(wrote.is_empty(), "stone is not a dirt member: {wrote:?}");
     }
 
-    /// `AlterGroundDecorator.place` (`egv.a(Leha$a)`) runs exactly one
-    /// `placeCircle` per minimum-y log/root and draws nothing from the feature
-    /// random: the class's private `egv.c` (four corner circles plus five
-    /// `nextInt(64)` probes) has no caller in the 1.21.1 bytecode. Running that
-    /// body put a second ring around every decorated mega pine and consumed five
-    /// draws per tree, which moved every later feature in the chunk.
+    /// `AlterGroundDecorator.place` (`egv.a(Leha$a)`) runs the `invokedynamic`
+    /// lambda (`egv.c`) per `first.y` log/root: four corner circles `(-1,-1)`,
+    /// `(+2,-1)`, `(-1,+2)`, `(+2,+2)` plus five `nextInt(64)` border-ring
+    /// probes, replacing the topmost dirt member on the surface row.
     #[test]
-    fn altered_ground_is_one_circle_and_consumes_no_randomness() {
+    fn altered_ground_places_four_corner_circles_and_five_border_probes() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("the block registry must load from assets/");
@@ -4734,23 +4750,24 @@ mod tests {
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
         let mut rng = Xor::seed_worldgen(0);
-        let before = rng.state128();
+        let mut expected_rng = Xor::seed_worldgen(0);
+        for _ in 0..5 {
+            let _ = expected_rng.next_bound(64);
+        }
         let mut out: Vec<P3> = Vec::new();
         let logs = [(0, 62, 0)];
         Deco::AlterGround(Bsp::Simple(podzol)).run(&mut ctx, &mut rng, &[], &logs, &[], &mut out);
         assert_eq!(
             rng.state128(),
-            before,
-            "alter_ground must not draw from the feature random"
+            expected_rng.state128(),
+            "alter_ground must consume exactly 5 next_bound(64) draws per min_y position"
         );
-        // `placeCircle` is the 5x5 ring without its four corners: 21 cells, each one
-        // on the dirt row (the provider replaced the surface, it does not stack).
-        assert_eq!(out.len(), 21, "one 5x5 ring minus corners: {out:?}");
-        let mut cells: Vec<(i32, i32)> = out.iter().map(|p| (p.0, p.2)).collect();
-        cells.sort_unstable();
-        for corner in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
-            assert!(!cells.contains(&corner), "corner {corner:?} is skipped");
-        }
+        // Four corner 5x5-minus-corners circles (84 writes) plus any border-ring probes.
+        assert!(
+            out.len() >= 84,
+            "four corner circles emit at least 84 writes: got {}",
+            out.len()
+        );
         for p in &out {
             assert_eq!(p.1, 60, "the write lands on the surface row");
             assert_eq!(ctx.get(p.0, p.1, p.2), podzol);

@@ -38,6 +38,14 @@ COPY mod-offload/Cargo.toml mod-offload/Cargo.lock mod-offload/
 COPY mod-offload/src mod-offload/src
 COPY create-adapter/Cargo.toml create-adapter/Cargo.lock create-adapter/
 COPY create-adapter/src create-adapter/src
+# Root `[dev-dependencies]` references `client-app` (and its path deps);
+# Cargo parses dev-dependency manifests even during `--release` builds.
+COPY client-app/Cargo.toml client-app/Cargo.lock client-app/
+COPY client-app/src client-app/src
+COPY client-kernel/Cargo.toml client-kernel/Cargo.lock client-kernel/
+COPY client-kernel/src client-kernel/src
+COPY client-port/Cargo.toml client-port/Cargo.lock client-port/
+COPY client-port/src client-port/src
 
 # Compile-time oracle/shim inputs embedded by include_str! in the crates
 # above. These are source facts, not Mojang runtime data; copy exactly the

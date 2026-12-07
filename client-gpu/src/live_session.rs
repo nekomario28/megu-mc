@@ -1016,6 +1016,9 @@ pub struct LiveOpenScreen {
     /// time/cook progress, brewing progress, enchant hints — keyed by
     /// the vanilla property index.
     pub properties: BTreeMap<i16, i16>,
+    /// Active server-issued ghost recipe identifier from `place_ghost_recipe`
+    /// for this window, if any.
+    pub ghost_recipe: Option<String>,
 }
 
 /// `(display_nbt, render_type, number_format_kind)` carried by `set_objective`.
@@ -3417,6 +3420,15 @@ pub struct LiveSession {
     /// worker at read time — the field records that the event arrived so
     /// tests/debug tooling can observe it).
     pub last_server_ping: Option<i32>,
+    /// Server-stored cookies from `store_cookie` (`0x6b`), capped at vanilla's
+    /// 5120-byte payload and 256-entry store limit.
+    pub server_cookies: BTreeMap<String, Vec<u8>>,
+    /// The latest play-phase `cookie_request` key the server asked for
+    /// (answered by the worker at read time via `cookie_response`).
+    pub last_cookie_request: Option<String>,
+    /// Active server-issued ghost recipe for the player's own inventory
+    /// crafting grid (window 0) from `place_ghost_recipe`.
+    pub player_ghost_recipe: Option<String>,
     /// Smoothed forced camera orientation target from `player_look_at`
     /// `(pose yaw, pitch)` in protocol degrees.
     player_look_at_target: Option<(f32, f32)>,
@@ -4938,6 +4950,9 @@ impl LiveSession {
             player_abilities: LivePlayerAbilities::default(),
             server_resource_packs: VecDeque::new(),
             last_server_ping: None,
+            server_cookies: BTreeMap::new(),
+            last_cookie_request: None,
+            player_ghost_recipe: None,
             player_look_at_target: None,
             pending_ping_probe: None,
             last_ping_probe_at: Instant::now(),
@@ -10477,6 +10492,7 @@ impl LiveSession {
             last_animation: local_animation,
             equipment_slots: equipment_mask,
             spawn_data: 0,
+            projectile_acceleration: 0.0,
         });
     }
 
@@ -10914,7 +10930,12 @@ impl LiveSession {
         let pcz = (pose.feet[2].floor() as i64).div_euclid(16);
         let cx = (x.floor() as i64).div_euclid(16);
         let cz = (z.floor() as i64).div_euclid(16);
-        let radius = i64::from(self.simulation_distance.clamp(5, 32));
+        let local_radius = self.simulation_distance.clamp(5, 32);
+        let effective = self
+            .world
+            .server_simulation_distance
+            .map_or(local_radius, |srv| local_radius.min(srv.clamp(2, 32)));
+        let radius = i64::from(effective);
         (cx - pcx).abs().max((cz - pcz).abs()) <= radius
     }
 
@@ -11239,6 +11260,10 @@ impl LiveSession {
             self.prefetch_last_jump_delta = None;
         }
         let (view_distance, max_chunks) = velocity_scaled_prefetch_budget(delta);
+        let view_distance = self
+            .world
+            .server_chunk_cache_radius
+            .map_or(view_distance, |srv| view_distance.min(u32::from(srv)));
         let columns = &self.world.columns;
         self.prefetcher.update(
             anchor_x,
@@ -13500,7 +13525,8 @@ impl LiveSession {
             | PlayEvent::UnloadChunk { .. }
             | PlayEvent::GameEvent { .. }
             | PlayEvent::BlockChangedAck(..)
-            | PlayEvent::SetCenterChunk { .. }) => {
+            | PlayEvent::SetCenterChunk { .. }
+            | PlayEvent::SetChunkCacheRadius(..)) => {
                 self.apply_play_world_state_event(event, respawn_data_kept)
             }
             event @ (PlayEvent::AddEntity { .. }
@@ -13525,6 +13551,7 @@ impl LiveSession {
             | PlayEvent::ContainerSetContent { .. }
             | PlayEvent::ContainerSetSlot { .. }
             | PlayEvent::ContainerSetData { .. }
+            | PlayEvent::PlaceGhostRecipe { .. }
             | PlayEvent::SetCarriedItem(..)
             | PlayEvent::SetEntityMotion { .. }) => self.apply_play_inventory_screen_event(event),
             event @ (PlayEvent::SetHealth { .. }
@@ -13559,6 +13586,8 @@ impl LiveSession {
             event @ (PlayEvent::PlayerCombatKill { .. }
             | PlayEvent::Transfer { .. }
             | PlayEvent::Ping(..)
+            | PlayEvent::CookieRequest(..)
+            | PlayEvent::StoreCookie { .. }
             | PlayEvent::PlayerAbilities { .. }
             | PlayEvent::ResourcePackPush { .. }
             | PlayEvent::ResourcePackPop { .. }
@@ -14253,6 +14282,7 @@ impl LiveSession {
             }
             PlayEvent::BlockChangedAck(sequence) => self.apply_block_changed_ack(sequence),
             PlayEvent::SetCenterChunk { cx, cz } => self.apply_set_center_chunk(cx, cz),
+            PlayEvent::SetChunkCacheRadius(_) => self.refresh_prefetcher(),
             _ => {}
         }
     }
@@ -14589,6 +14619,7 @@ impl LiveSession {
                         .filter(|((id, _), _)| *id == window_id)
                         .map(|((_, property), value)| (*property, *value))
                         .collect(),
+                    ghost_recipe: None,
                 });
             }
             PlayEvent::HorseScreenOpen {
@@ -14620,6 +14651,7 @@ impl LiveSession {
                         .filter(|((id, _), _)| *id == window_id)
                         .map(|((_, property), value)| (*property, *value))
                         .collect(),
+                    ghost_recipe: None,
                 });
             }
             PlayEvent::ContainerClose { window_id: _ } => {
@@ -14629,6 +14661,16 @@ impl LiveSession {
                 // whatever window is open. Matching on the packet's id
                 // instead leaves a destroyed/far-away container screen up.
                 self.open_screen = None;
+                self.player_ghost_recipe = None;
+            }
+            PlayEvent::PlaceGhostRecipe { window_id, recipe } => {
+                if window_id == 0 {
+                    self.player_ghost_recipe = Some(recipe);
+                } else if let Some(screen) = &mut self.open_screen {
+                    if screen.window_id == i32::from(window_id) {
+                        screen.ghost_recipe = Some(recipe);
+                    }
+                }
             }
             PlayEvent::OpenSignEditor { pos, front_side } => {
                 self.pending_sign_editor = Some(((pos[0], pos[1], pos[2]), front_side));
@@ -15247,6 +15289,19 @@ impl LiveSession {
                 // on render-thread drain); this records the probe so the
                 // event is observably consumed session-side too.
                 self.last_server_ping = Some(id);
+            }
+            PlayEvent::CookieRequest(key) => {
+                // The worker answers `cookie_response` at read time from
+                // `PlayClient::cookies`; record the latest requested key
+                // session-side as well.
+                self.last_cookie_request = Some(key);
+            }
+            PlayEvent::StoreCookie { key, payload } => {
+                if payload.len() <= 5120
+                    && (self.server_cookies.contains_key(&key) || self.server_cookies.len() < 256)
+                {
+                    self.server_cookies.insert(key, payload);
+                }
             }
             PlayEvent::PlayerAbilities {
                 flags,
@@ -16281,6 +16336,7 @@ impl LiveSession {
         self.pending_interaction_seqs.clear();
         self.view_center_chunk = None;
         self.command_suggestions = None;
+        self.player_ghost_recipe = None;
         // Kinetic render instances are dimension-scoped too. Keep the
         // `(dimension_id, pos)` telemetry store intact for return trips, but
         // drop every visual id so an old-dimension rotor cannot draw into
@@ -17159,6 +17215,17 @@ fn run_connection(
                 enqueue(
                     &mut pending,
                     WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::Ping(id))),
+                )?;
+            }
+            Some(ClientPlayEvent::Play(PlayEvent::CookieRequest(key))) => {
+                // Answer play-phase `cookie_request` at read time from
+                // `PlayClient::cookies` (which `record_play_state` already
+                // updated on `StoreCookie`), then forward so `apply_play`
+                // records it session-side too.
+                client.send_cookie_response(&key)?;
+                enqueue(
+                    &mut pending,
+                    WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::CookieRequest(key))),
                 )?;
             }
             Some(ClientPlayEvent::Play(PlayEvent::ChunkBatchFinished(count))) => {
@@ -20528,6 +20595,7 @@ mod tests {
             slots: std::collections::BTreeMap::from([(0, entry(bread, 1))]),
             carried: None,
             properties: std::collections::BTreeMap::new(),
+            ghost_recipe: None,
         });
 
         // Vanilla (`false`): nothing is planned, nothing is deposited.
@@ -28859,5 +28927,71 @@ mod ride_pose_owner_tests {
             !generate_layered_voxel_clouds(&cfg, 0.0, 0.0, 6_000).is_empty(),
             "opt-in voxel clouds must generate cloud cells"
         );
+    }
+
+    #[test]
+    fn w28_cookies_ghost_recipe_and_server_distances_wire_into_session() {
+        let mut live = LiveSession::offline_with_null_audio();
+        live.pose = Some(PlayerPose {
+            feet: [8.0, 64.0, 8.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        });
+
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::StoreCookie {
+            key: "megu:token".to_string(),
+            payload: b"abc".to_vec(),
+        }))
+        .expect("store cookie");
+        assert_eq!(
+            live.server_cookies.get("megu:token").map(Vec::as_slice),
+            Some(b"abc".as_slice())
+        );
+
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::CookieRequest(
+            "megu:token".to_string(),
+        )))
+        .expect("cookie request");
+        assert_eq!(live.last_cookie_request.as_deref(), Some("megu:token"));
+
+        // Player inventory ghost recipe (window 0) and server container ghost recipe.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
+            window_id: 0,
+            recipe: "minecraft:oak_planks".to_string(),
+        }))
+        .expect("window 0 ghost recipe");
+        assert_eq!(
+            live.player_ghost_recipe.as_deref(),
+            Some("minecraft:oak_planks")
+        );
+
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
+            window_id: 3,
+            menu_type: 12,
+            title_nbt: Vec::new(),
+        }))
+        .expect("open crafting table");
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::PlaceGhostRecipe {
+            window_id: 3,
+            recipe: "minecraft:chest".to_string(),
+        }))
+        .expect("window 3 ghost recipe");
+        assert_eq!(
+            live.open_screen
+                .as_ref()
+                .and_then(|s| s.ghost_recipe.as_deref()),
+            Some("minecraft:chest")
+        );
+
+        // Server simulation distance tightens `within_simulation_distance`.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetSimulationDistance(3)))
+            .expect("server simulation distance");
+        assert!(live.within_simulation_distance(3.0 * 16.0 + 4.0, 8.0));
+        assert!(!live.within_simulation_distance(4.0 * 16.0 + 4.0, 8.0));
+
+        // Server chunk cache radius updates world state and refreshes prefetcher.
+        live.apply_event(ClientPlayEvent::Play(PlayEvent::SetChunkCacheRadius(8)))
+            .expect("chunk cache radius");
+        assert_eq!(live.world.server_chunk_cache_radius, Some(8));
     }
 }

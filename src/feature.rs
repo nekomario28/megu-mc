@@ -11860,7 +11860,7 @@ fn populate_worker(
     }
 
     let gen: &mut Gen = scratch;
-    gen.pop_active = Some((sx, sz));
+    gen.pop_active = None;
     gen.suppress_generated_ticks = owner.restores_ticks_for((sx, sz));
 
     let use_bits = fr.bit_ok;
@@ -11888,6 +11888,7 @@ fn populate_worker(
     }
     let pop = pop_seed(owner.wseed(), sx * 16, sz * 16);
     let mut structures = References::collect(gen, sx, sz);
+    gen.pop_active = Some((sx, sz));
     let mut ctx = FC::new_worker(gen, owner, population_order, index);
     LEAF_BITS.with(|c| {
         let mut c = c.borrow_mut();
@@ -12458,7 +12459,10 @@ fn wg_heightmaps_after_carve_run(
     for (lz, carve_row) in carve_top.iter().enumerate() {
         for (lx, &ct) in carve_row.iter().enumerate() {
             let (wx, wz) = (tx * 16 + lx as i32, tz * 16 + lz as i32);
-            let mut y = cc.wtop(lx, lz).max(ct).min(min_y + height - 1);
+            let ext_top = g
+                .surface_ext_column_top(tx, tz, lx, lz, cc)
+                .unwrap_or(i32::MIN);
+            let mut y = cc.wtop(lx, lz).max(ct).max(ext_top).min(min_y + height - 1);
             let mut surface = None;
             let mut floor = None;
             while y >= min_y {
@@ -13160,9 +13164,12 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
     // The write window this pass owns: `WorldGenRegion`'s `blockStateWriteRadius` is 1
     // chunk at the FEATURES step. See `Gen::feature_write_allowed` for the refusal and
     // for the chunk-level half of vanilla's rule that is deliberately not modelled.
-    g.pop_active = Some((sx, sz));
+    // Keep `pop_active` clear during `References::collect` so pre-surface `STRUCTURE_STARTS`
+    // heightmaps (`top_ws`/`top_oc`) never observe post-surface extension heights.
+    g.pop_active = None;
     let preset = g.preset;
     let mut structures = References::collect(g, sx, sz);
+    g.pop_active = Some((sx, sz));
     let mut ctx = FC::new(g);
     // Activate the thread-local leaf -> bit cache for this pass. Every
     // `mod_positions` call below runs on this same thread, so at most a

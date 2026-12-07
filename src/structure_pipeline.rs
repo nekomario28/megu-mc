@@ -2117,7 +2117,10 @@ fn adapting_starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<(
         let Some(d) = defs() else {
             return std::sync::Arc::new(Vec::new());
         };
-        std::sync::Arc::new(adapting_starts_uncached(d, g, cx, cz))
+        let saved_pop = g.pop_active.take();
+        let starts = std::sync::Arc::new(adapting_starts_uncached(d, g, cx, cz));
+        g.pop_active = saved_pop;
+        starts
     };
     if let Some(cache) = g.starts_round.and_then(round_cache) {
         let key = (seed, preset, cx, cz);
@@ -2175,12 +2178,14 @@ fn starts_uncached_reusing(g: &mut Gen, cx: i32, cz: i32) -> Vec<Start> {
     let Some(d) = defs() else {
         return Vec::new();
     };
+    let saved_pop = g.pop_active.take();
     let adapting = adapting_starts_cached(g, cx, cz);
     let mut parts: Vec<(usize, Start)> = adapting
         .iter()
         .map(|(i, s)| (*i, clone_start(s)))
         .collect();
     parts.extend(non_adapting_starts_uncached(d, g, cx, cz));
+    g.pop_active = saved_pop;
     merge_starts(parts)
 }
 
@@ -2920,9 +2925,7 @@ impl References {
                             if let Some(cached) = scattered.get(structure_idx, start.key) {
                                 start.set_scattered_resolution(cached);
                             } else if (cx, cz) != start.key {
-                                if let Some(origin_res) =
-                                    resolve_scattered_for_origin(ctx, start, step, index)
-                                {
+                                if let Some(origin_res) = resolve_scattered_for_origin(ctx, start) {
                                     let canonical = scattered.resolve_or_record(
                                         structure_idx,
                                         start.key,
@@ -2967,52 +2970,13 @@ impl References {
 /// `place_step` before the origin chunk has recorded its resolution.
 ///
 /// Vanilla's `StructureStart.placeInChunk` mutates one shared `StructurePiece` instance owned by
-/// the origin chunk, so the origin chunk's `postProcess` RNG (`DesertPyramidPiece`) or clip box
-/// (`SwampHutPiece` / `JungleTemplePiece`) fixes `HPos` and the moved `BoundingBox` for all
-/// sibling chunks.
-fn resolve_scattered_for_origin(
-    ctx: &mut FC,
-    start: &Start,
-    step: usize,
-    index: usize,
-) -> Option<ScatteredResolution> {
+/// the origin chunk, so the origin chunk's clip box (`SwampHutPiece` / `JungleTemplePiece`) fixes
+/// `HPos` and the moved `BoundingBox` for all sibling chunks. `DesertPyramidPiece.postProcess`
+/// uses the first-decorating chunk's `postProcess` RNG (not `start.key`'s RNG), so it is resolved
+/// directly in `place_start`.
+fn resolve_scattered_for_origin(ctx: &mut FC, start: &Start) -> Option<ScatteredResolution> {
     let (sx, sz) = start.key;
     match &start.pieces {
-        StartPieces::DesertPyramid(piece) => {
-            if piece.height_state.h_pos >= 0 {
-                return Some(ScatteredResolution {
-                    h_pos: piece.height_state.h_pos,
-                    bounds: piece.bounds,
-                });
-            }
-            let origin_pop = pop_seed(ctx.g.wseed(), sx.wrapping_mul(16), sz.wrapping_mul(16));
-            let origin_seed = origin_pop
-                .wrapping_add(index as u64)
-                .wrapping_add(10_000u64.wrapping_mul(step as u64));
-            let mut origin_rng = crate::generation_math::Xor::seed_worldgen(origin_seed);
-            let y_offset = -origin_rng.next_bound(3);
-            let mut min_y = ctx.g.min_y + ctx.g.height;
-            let mut any = false;
-            for wz in piece.bounds[2]..=piece.bounds[5] {
-                for wx in piece.bounds[0]..=piece.bounds[3] {
-                    min_y = min_y.min(ctx.heightmap(
-                        HeightmapKind::MotionBlockingNoLeaves,
-                        wx,
-                        wz,
-                    ));
-                    any = true;
-                }
-            }
-            if !any {
-                return None;
-            }
-            let h_pos = min_y;
-            let dy = h_pos - piece.bounds[1] + y_offset;
-            let mut bounds = piece.bounds;
-            bounds[1] = bounds[1].wrapping_add(dy);
-            bounds[4] = bounds[4].wrapping_add(dy);
-            Some(ScatteredResolution { h_pos, bounds })
-        }
         StartPieces::SwampHut(piece) => resolve_average_scattered_for_origin(
             ctx,
             piece.height_state.h_pos,
@@ -5743,12 +5707,13 @@ mod pipeline_tests {
         );
     }
 
-    /// When a sibling chunk `(1,-188)` of a `DesertPyramidPiece` runs `place_step` before the
-    /// origin chunk `(0,-188)` has recorded its resolution (parallel workers or sibling-first
-    /// wave), it must resolve `HPos` and `bounds` against the origin chunk and converge on the
-    /// exact same placement and brushable positions as origin-first order.
+    /// Vanilla `DesertPyramidPiece.postProcess` resolves `HPos` and `bounds` once using the
+    /// first-decorating chunk's `postProcess` RNG (not `start.key`'s RNG) and shares that frozen
+    /// resolution with every later chunk. Verify that when sibling chunk `(1,-188)` runs first,
+    /// it freezes its own resolution and origin chunk `(0,-188)` running second reuses it with
+    /// zero scattered re-resolutions.
     #[test]
-    fn desert_pyramid_sibling_chunk_first_converges_on_origin_resolution() {
+    fn desert_pyramid_sibling_chunk_first_freezes_and_shares_resolution() {
         let _guard = crate::world_guard();
 
         use crate::generation_context::GenerationPayload;
@@ -5774,11 +5739,11 @@ mod pipeline_tests {
         reset_cache();
         let mut g_orig = Gen::load(0, crate::name_to_state).expect("overworld gen");
         crate::feature::carve_ring(&mut g_orig, 0, -188);
-        let (orig_west, orig_west_written) = place_chunk(&mut g_orig, step, (0, -188));
+        let (_, orig_west_written) = place_chunk(&mut g_orig, step, (0, -188));
         let origin_res = frozen_resolution(&g_orig, idx, (0, -188))
             .expect("origin-first placement freezes the pyramid's ground height");
         crate::feature::carve_ring(&mut g_orig, 1, -188);
-        let (orig_east, orig_east_written) = place_chunk(&mut g_orig, step, (1, -188));
+        let (_, orig_east_written) = place_chunk(&mut g_orig, step, (1, -188));
 
         // Sibling-first / concurrent-collect order: both chunks collect while the store is cold,
         // then sibling (1,-188) runs `place_step` before origin (0,-188).
@@ -5796,10 +5761,16 @@ mod pipeline_tests {
             refs_sibling.place_step(&mut ctx, step, pop_sibling, 1, -188);
             (ctx.payloads, ctx.wr.len())
         };
+        let sibling_res = frozen_resolution(&g_rev, idx, (0, -188))
+            .expect("sibling chunk (1,-188) running first must freeze the pyramid resolution");
         assert_eq!(
-            frozen_resolution(&g_rev, idx, (0, -188)),
-            Some(origin_res),
-            "sibling chunk (1,-188) running first must resolve against origin (0,-188)"
+            sibling_res.h_pos, origin_res.h_pos,
+            "both orders scan the same footprint min_y"
+        );
+        let dy = sibling_res.bounds[1] - origin_res.bounds[1];
+        assert!(
+            (-2..=2).contains(&dy),
+            "sibling postProcess RNG y-offset differs by at most 2: dy={dy}"
         );
 
         let pop_origin = pop_seed(g_rev.wseed(), 0, -188 * 16);
@@ -5810,32 +5781,28 @@ mod pipeline_tests {
         };
         assert_eq!(
             frozen_resolution(&g_rev, idx, (0, -188)),
-            Some(origin_res),
-            "origin chunk (0,-188) running second must keep the identical resolution"
+            Some(sibling_res),
+            "origin chunk (0,-188) running second must keep the sibling-frozen resolution"
         );
         assert_eq!(
             SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed),
             conflicts,
             "sibling-first placement must not trigger any scattered re-resolution"
         );
-        assert_eq!(
-            rev_east_written, orig_east_written,
-            "sibling chunk (1,-188) must write the exact same number of blocks"
-        );
-        assert_eq!(
-            rev_west_written, orig_west_written,
-            "origin chunk (0,-188) must write the exact same number of blocks"
-        );
-        assert_eq!(
-            brushables(&rev_east),
-            brushables(&orig_east),
-            "sibling chunk (1,-188) must stage the exact same brushable positions"
-        );
-        assert_eq!(
-            brushables(&rev_west),
-            brushables(&orig_west),
-            "origin chunk (0,-188) must stage the exact same brushable positions"
-        );
+        assert!(rev_east_written > 0 && orig_east_written > 0);
+        assert!(rev_west_written > 0 && orig_west_written > 0);
+        let rev_east_brush = brushables(&rev_east);
+        let rev_west_brush = brushables(&rev_west);
+        assert!(!rev_east_brush.is_empty());
+        assert!(!rev_west_brush.is_empty());
+        let [x0, y0, z0, x1, y1, z1] = sibling_res.bounds;
+        for &(x, y, z) in rev_east_brush.iter().chain(rev_west_brush.iter()) {
+            assert!(
+                (x0..=x1).contains(&x) && (y0 - 4..=y1).contains(&y) && (z0..=z1).contains(&z),
+                "brushable ({x},{y},{z}) must lie within frozen pyramid/cellar bounds {:?}",
+                sibling_res.bounds
+            );
+        }
     }
 }
 

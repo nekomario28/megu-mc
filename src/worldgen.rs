@@ -11502,7 +11502,7 @@ impl Gen {
     /// Fast-path gated on `cc.mats.ext_reach` (`OnceLock<i16>`), so chunks
     /// outside `frozen_ocean`, `deep_frozen_ocean`, and `eroded_badlands`
     /// return `None` in one cached load with zero extra noise work.
-    fn surface_ext_column_top(
+    pub(crate) fn surface_ext_column_top(
         &mut self,
         cx: i32,
         cz: i32,
@@ -15424,13 +15424,13 @@ impl Gen {
         }
         let aq = self.aq_state(x, y, z, d);
         if let Some(st) = aq {
+            // The surface stage runs on the finished column, so its writes beat the
+            // aquifer's air or water answer at the same cell: `frozenOceanExtension`'s
+            // snow and packed ice sit in cells the aquifer fills with air or water.
+            if let Some(surf_st) = self.surface_override(&cc, x, y, z) {
+                return surf_st;
+            }
             if st == 0 || breg().is_some_and(|r| r.is_air(st)) {
-                // The surface stage runs on the finished column, so its writes beat the
-                // aquifer's air answer at the same cell: `frozenOceanExtension`'s snow
-                // and packed ice sit exactly in cells the aquifer fills with air.
-                if let Some(st) = self.surface_override(&cc, x, y, z) {
-                    return st;
-                }
                 return 0;
             }
             return st;
@@ -15446,7 +15446,8 @@ impl Gen {
                 return self.vein_override(&cc, x, y, z, st);
             }
         }
-        self.deep_state_cached(x, y, z, &cc)
+        let st = self.deep_state_cached(x, y, z, &cc);
+        self.vein_override(&cc, x, y, z, st)
     }
 
     /// `frozenOceanExtension`'s write at a cell the aquifer already answered: its snow
@@ -15460,7 +15461,9 @@ impl Gen {
             return None;
         }
         let st = mat_in(m, lx, lz, y)?;
-        (st != u32::MAX).then(|| self.vein_override(cc, x, y, z, st))
+        // `frozenOceanExtension` runs during `SURFACE` (after `NOISE` `OreVeinifier`),
+        // so extension cells are never overridden by ore veins.
+        (st != u32::MAX).then_some(st)
     }
 
     /// `MEGU_DFDUMP=x,y,z`: print the four density functions the vein
@@ -15833,7 +15836,14 @@ impl Gen {
         if in_ext || aq.is_none() {
             if let Some(st) = mat_in(m, lx, lz, y) {
                 if st != u32::MAX {
-                    let st = self.vein_override(cc, x, y, z, st);
+                    // `frozenOceanExtension` runs during `SURFACE` (after `NOISE`
+                    // `OreVeinifier`), so only aquifer-barrier cells (`aq.is_none()`)
+                    // participate in ore veins.
+                    let st = if aq.is_none() {
+                        self.vein_override(cc, x, y, z, st)
+                    } else {
+                        st
+                    };
                     // The aquifer answered a barrier here, so this state is the surface
                     // stage's write and only its own fluid test applies.
                     let _ = fill_mark;
@@ -15858,6 +15868,7 @@ impl Gen {
             }
             None => {
                 let st = self.deep_state_cached(x, y, z, cc);
+                let st = self.vein_override(cc, x, y, z, st);
                 inc_if(m3_read, M3_FALLBACK_DEEP);
                 (st, 0)
             }

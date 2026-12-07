@@ -271,6 +271,7 @@ jobs:
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
           out_dir="dist/$RELEASE_TARGET"
+          rm -rf "$out_dir"
           if [[ "$MATRIX_KIND" == "musl-client" ]]; then
             # The dynamic-musl bundle ships the GPU client alone; server
             # binaries live in the separate static `*-musl` archives so a

@@ -174,6 +174,45 @@ pub struct CrashReport {
     pub payload_json: String,
 }
 
+impl CrashReport {
+    /// Append server-supplied `custom_report_details` pairs (from Play/Config
+    /// `0x7a`/`0x0f`) to the local redacted markdown report while preserving
+    /// [`CRASH_MARKDOWN_MAX_BYTES`]. Every key and value is passed through
+    /// [`redact_sensitive`] before insertion.
+    pub fn append_custom_report_details(&mut self, details: &[(String, String)]) {
+        if details.is_empty() {
+            return;
+        }
+        let header = "\n- **Server Report Details**:\n";
+        if self.markdown.len().saturating_add(header.len()) >= CRASH_MARKDOWN_MAX_BYTES {
+            return;
+        }
+        let mut section = String::from(header);
+        for (key, value) in details.iter().take(32) {
+            let safe_key = truncate_chars(&redact_sensitive(key), 128);
+            let safe_val = truncate_chars(&redact_sensitive(value), 256);
+            let line = format!("  - `{safe_key}`: `{safe_val}`\n");
+            if self
+                .markdown
+                .len()
+                .saturating_add(section.len())
+                .saturating_add(line.len())
+                > CRASH_MARKDOWN_MAX_BYTES
+            {
+                let remaining = CRASH_MARKDOWN_MAX_BYTES
+                    .saturating_sub(self.markdown.len())
+                    .saturating_sub(section.len());
+                if remaining > 0 {
+                    section.push_str(&truncate_bytes(&line, remaining));
+                }
+                break;
+            }
+            section.push_str(&line);
+        }
+        self.markdown.push_str(&section);
+    }
+}
+
 // --- Active stage/screen tracking --------------------------------------
 
 static ACTIVE_STAGE: Mutex<Option<String>> = Mutex::new(None);
@@ -1697,5 +1736,27 @@ mod reporter_tests {
         })
         .unwrap();
         assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn append_custom_report_details_redacts_and_caps_markdown() {
+        let mut report = capture_panic_context(
+            &test_env(),
+            ReportKind::Crash,
+            "panic",
+            "boom",
+            None,
+        );
+        report.append_custom_report_details(&[
+            ("Server Brand".to_string(), "paper-1.21.1".to_string()),
+            (
+                "Secret".to_string(),
+                "token=tok_ABC /home/alice/world".to_string(),
+            ),
+        ]);
+        assert!(report.markdown.contains("Server Report Details"));
+        assert!(report.markdown.contains("paper-1.21.1"));
+        assert!(!report.markdown.contains("alice"));
+        assert!(report.markdown.len() <= CRASH_MARKDOWN_MAX_BYTES);
     }
 }

@@ -442,6 +442,7 @@ timeout 180 python3 tests/creative_parity_wire.py "$binary"
 timeout 180 python3 tests/real_play_parity_wire.py --server-bin "$binary" --probe all
 timeout 180 python3 tests/real_play_parity_wire_ext.py --server-bin "$binary" --probe all
 timeout 180 python3 tests/neoforge_config_handshake_wire.py "$binary"
+timeout 180 python3 tests/fabric_config_handshake_wire.py "$binary"
 # Ratchet: tolerate list is empty (LD3 fixed); drop tolerated ids as fixes land.
 timeout 180 python3 tests/wire_minimality_test.py "$binary" --tolerate ''
 timeout 180 python3 tools/vanilla_live_diff.py --megu-bin "$binary" --format text --strict

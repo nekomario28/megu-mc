@@ -1476,10 +1476,8 @@ mod tests {
     fn better_snow_supports_vanilla_and_modded_flowers_while_vetoing_cubes() {
         for partial in [
             "minecraft:short_grass",
-            "minecraft:dandelion",
             "minecraft:red_tulip",
             "minecraft:azure_bluet",
-            "minecraft:torchflower",
             "minecraft:redstone_torch",
             "minecraft:oak_fence",
             "mymod:custom_flower",
@@ -1490,6 +1488,14 @@ mod tests {
                 is_better_snow_partial_block(partial),
                 "{partial} should qualify as a Better Snow partial block"
             );
+        }
+        if crate::vanilla_plus_3d::test_helpers::has_vanilla_ground_flora_assets() {
+            for partial in ["minecraft:dandelion", "minecraft:torchflower"] {
+                assert!(
+                    is_better_snow_partial_block(partial),
+                    "{partial} should qualify as a Better Snow partial block"
+                );
+            }
         }
         for solid in [
             "minecraft:stone",

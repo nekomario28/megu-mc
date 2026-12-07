@@ -1719,6 +1719,10 @@ pub struct ContainerScreenState {
     /// World tick rate the effect column's duration rows divide by
     /// (`TickRateManager.tickrate()`, protocol default `20.0`).
     pub effect_tick_rate: f32,
+    /// Active server-issued ghost recipe identifier from `place_ghost_recipe`
+    /// for this container window, cleared when the container closes or a new
+    /// window opens.
+    pub ghost_recipe: Option<String>,
     /// `(timestamp, slot, button)` of the previous real-slot press —
     /// vanilla's `lastClickTime/Slot/Button` tracking that resolves a
     /// second press within 300 ms into a double-click.
@@ -1777,6 +1781,7 @@ impl ContainerScreenState {
             book: BookView::new(),
             active_effects: Vec::new(),
             effect_tick_rate: 20.0,
+            ghost_recipe: None,
             last_slot_click: None,
             has_infinite_materials: false,
             lapis_slot_synced: false,

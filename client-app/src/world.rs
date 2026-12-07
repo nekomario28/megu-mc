@@ -3111,6 +3111,22 @@ pub struct TrackedEntity {
     /// (`ItemFrame.createSpawnPacket` →
     /// `new ClientboundAddEntityPacket(this, direction.get3DDataValue(), pos)`).
     pub spawn_data: i32,
+    /// `AbstractHurtingProjectile.accelerationPower` synced by
+    /// `set_projectile_power` (`0x7c`, fireballs / wither skulls / wind charges).
+    pub projectile_acceleration: f64,
+}
+
+/// One decoded entry from `server_links` (`0x7b` play / `0x10` config),
+/// preserving vanilla's `KnownLinkType` protocol id or custom component text
+/// alongside the server-provided URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLinkEntry {
+    /// Built-in `ServerLinks.KnownLinkType` id when wire kind is `1`.
+    pub known_type: Option<i32>,
+    /// Plain text decoded from the custom text component NBT when wire kind is `0`.
+    pub custom_label: Option<String>,
+    /// Server-provided link URL.
+    pub url: String,
 }
 
 /// One block entity tracked from chunk payloads and `block_entity_data`
@@ -4458,6 +4474,20 @@ pub struct WorldState {
     /// Block-break crack overlays keyed by breaker entity id, bounded by
     /// [`MAX_BLOCK_DESTRUCTIONS`].
     pub block_destructions: BTreeMap<i32, BlockBreakProgress>,
+    /// Server-advertised chunk view radius (`set_chunk_cache_radius`), clamped
+    /// to vanilla's `2..=32` chunk range.
+    pub server_chunk_cache_radius: Option<u8>,
+    /// Server-advertised simulation distance (`set_simulation_distance`),
+    /// clamped to vanilla's `2..=32` chunk range.
+    pub server_simulation_distance: Option<u8>,
+    /// Server-supplied crash/bug report key-value pairs (`custom_report_details`,
+    /// capped at 32 entries).
+    pub custom_report_details: Vec<(String, String)>,
+    /// Server-supplied link entries (`server_links`, capped at 64 entries).
+    pub server_links: Vec<ServerLinkEntry>,
+    /// Decoded NBT replies from `tag_query` (`(transaction_id, decoded_nbt)`),
+    /// bounded to the most recent 16 responses.
+    pub tag_query_responses: VecDeque<(i32, Option<NbtValue>)>,
 }
 
 /// Candidate directories holding the pinned `assets/` pair, mirroring
@@ -4783,6 +4813,11 @@ impl WorldState {
             chunk_batches_finished: 0,
             last_chunk_batch_size: 0,
             block_destructions: BTreeMap::new(),
+            server_chunk_cache_radius: None,
+            server_simulation_distance: None,
+            custom_report_details: Vec::new(),
+            server_links: Vec::new(),
+            tag_query_responses: VecDeque::new(),
         }
     }
 
@@ -5042,6 +5077,7 @@ impl WorldState {
         self.merchant_panels.clear();
         self.container_properties.clear();
         self.block_destructions.clear();
+        self.tag_query_responses.clear();
         // Border state is re-published for the destination dimension by the
         // server; never let an old wall linger while chunks are empty.
         self.world_border = WorldBorderState::default();
@@ -6733,6 +6769,7 @@ impl WorldState {
                         last_animation: None,
                         equipment_slots: 0,
                         spawn_data: *data,
+                        projectile_acceleration: 0.0,
                     };
                     self.entities.insert(*eid, entity);
                 }
@@ -6793,6 +6830,11 @@ impl WorldState {
             PlayEvent::SetEntityMotion { eid, vx, vy, vz } => {
                 if let Some(entity) = self.entities.get_mut(eid) {
                     entity.vel = [clean_f64(*vx), clean_f64(*vy), clean_f64(*vz)];
+                }
+            }
+            PlayEvent::SetProjectilePower { eid, acceleration } => {
+                if let Some(entity) = self.entities.get_mut(eid) {
+                    entity.projectile_acceleration = clean_f64(*acceleration);
                 }
             }
             PlayEvent::SetEntityData { eid, raw_entries } => {
@@ -7079,6 +7121,45 @@ impl WorldState {
                 self.chunk_batch_active = false;
                 self.chunk_batches_finished = self.chunk_batches_finished.saturating_add(1);
                 self.last_chunk_batch_size = (*size).max(0) as u64;
+            }
+            PlayEvent::SetChunkCacheRadius(radius) => {
+                self.server_chunk_cache_radius = Some((*radius).clamp(2, 32) as u8);
+            }
+            PlayEvent::SetSimulationDistance(distance) => {
+                self.server_simulation_distance = Some((*distance).clamp(2, 32) as u8);
+            }
+            PlayEvent::CustomReportDetails(details) => {
+                self.custom_report_details = details.iter().take(32).cloned().collect();
+            }
+            PlayEvent::ServerLinks(links) => {
+                self.server_links = links
+                    .iter()
+                    .take(64)
+                    .map(|link| ServerLinkEntry {
+                        known_type: link.label,
+                        custom_label: link
+                            .custom_label_nbt
+                            .as_deref()
+                            .map(component_text)
+                            .filter(|text| !text.is_empty()),
+                        url: link.url.clone(),
+                    })
+                    .collect();
+            }
+            PlayEvent::TagQuery {
+                transaction_id,
+                nbt_bytes,
+            } => {
+                let decoded = if nbt_bytes.len() <= 256 * 1024 {
+                    WireReader::new(nbt_bytes).read_nbt().ok()
+                } else {
+                    None
+                };
+                if self.tag_query_responses.len() >= 16 {
+                    self.tag_query_responses.pop_front();
+                }
+                self.tag_query_responses
+                    .push_back((*transaction_id, decoded));
             }
             _ => return Ok(false),
         }
@@ -10128,6 +10209,7 @@ mod survival_wiring_tests {
                     last_animation: None,
                     equipment_slots: 0,
                     spawn_data: 0,
+                    projectile_acceleration: 0.0,
                 },
             );
         };
@@ -10361,6 +10443,7 @@ mod survival_wiring_tests {
                 last_animation: None,
                 equipment_slots: 0,
                 spawn_data: 3,
+                projectile_acceleration: 0.0,
             },
         );
         world.entity_metadata.insert(
@@ -11065,6 +11148,7 @@ mod survival_wiring_tests {
                     last_animation: None,
                     equipment_slots: 0,
                     spawn_data: 0,
+                    projectile_acceleration: 0.0,
                 },
             );
         };
@@ -11111,5 +11195,81 @@ mod survival_wiring_tests {
         assert_eq!(shulker.shulker_peek, Some(30));
         assert_eq!(shulker.skin_layers_mask, PLAYER_SKIN_ALL_LAYERS_MASK);
         assert!(shulker.main_hand_right);
+    }
+
+    #[test]
+    fn w28_play_events_update_world_state_and_projectile_power() {
+        let mut world = WorldState::new(DimensionMeta::default(), BlockTable::builtin());
+        world
+            .apply_play_event(&PlayEvent::AddEntity {
+                eid: 77,
+                uuid: [7; 16],
+                entity_type: 122,
+                x: 1.0,
+                y: 64.0,
+                z: 2.0,
+                pitch: 0.0,
+                yaw: 0.0,
+                head_yaw: 0.0,
+                data: 0,
+                vx: 0.1,
+                vy: 0.0,
+                vz: 0.0,
+            })
+            .expect("add entity");
+        world
+            .apply_play_event(&PlayEvent::SetProjectilePower {
+                eid: 77,
+                acceleration: 0.25,
+            })
+            .expect("set projectile power");
+        assert!(
+            (world.entities.get(&77).expect("entity").projectile_acceleration - 0.25).abs() < 1e-9
+        );
+
+        world
+            .apply_play_event(&PlayEvent::SetChunkCacheRadius(64))
+            .expect("chunk cache radius");
+        assert_eq!(world.server_chunk_cache_radius, Some(32));
+
+        world
+            .apply_play_event(&PlayEvent::SetSimulationDistance(1))
+            .expect("simulation distance");
+        assert_eq!(world.server_simulation_distance, Some(2));
+
+        world
+            .apply_play_event(&PlayEvent::CustomReportDetails(vec![(
+                "Mode".to_string(),
+                "survival".to_string(),
+            )]))
+            .expect("custom report details");
+        assert_eq!(
+            world.custom_report_details,
+            vec![("Mode".to_string(), "survival".to_string())]
+        );
+
+        world
+            .apply_play_event(&PlayEvent::ServerLinks(vec![
+                crate::protocol::WireServerLink {
+                    label: Some(0),
+                    custom_label_nbt: None,
+                    url: "https://example.invalid/bugs".to_string(),
+                },
+            ]))
+            .expect("server links");
+        assert_eq!(world.server_links.len(), 1);
+        assert_eq!(world.server_links[0].known_type, Some(0));
+        assert_eq!(world.server_links[0].url, "https://example.invalid/bugs");
+
+        // Anonymous NBT compound `{}` is `[0x0a, 0x00]`.
+        world
+            .apply_play_event(&PlayEvent::TagQuery {
+                transaction_id: 9,
+                nbt_bytes: vec![0x0a, 0x00],
+            })
+            .expect("tag query");
+        assert_eq!(world.tag_query_responses.len(), 1);
+        assert_eq!(world.tag_query_responses[0].0, 9);
+        assert!(world.tag_query_responses[0].1.is_some());
     }
 }

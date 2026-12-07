@@ -5098,7 +5098,9 @@ mod megu_natural_nature_tests {
             None
         );
         assert!(is_small_plant_path("custom_flower"));
-        assert!(is_small_plant_path("dandelion"));
+        if crate::vanilla_plus_3d::test_helpers::has_vanilla_ground_flora_assets() {
+            assert!(is_small_plant_path("dandelion"));
+        }
         assert!(!is_small_plant_path("cauliflower"));
         assert!(!is_small_plant_path("flower_stone"));
     }

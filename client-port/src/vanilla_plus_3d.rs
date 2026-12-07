@@ -353,6 +353,13 @@ pub(crate) fn is_vanilla_ground_flora(path: &str) -> bool {
         || id.ends_with("_petals")
 }
 
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    pub(crate) fn has_vanilla_ground_flora_assets() -> bool {
+        !super::vanilla_ground_flora_set().is_empty()
+    }
+}
+
 /// Classifies a block id into a Vanilla+ category.
 ///
 /// `block_id` may be namespaced (`"minecraft:wheat"` or `"mymod:foo"`); only
