@@ -21646,12 +21646,20 @@ fn play_c2s_world_interaction(
                                 .unwrap_or((802, 1, Vec::new()));
                             if !creative {
                                 if let Some((slot, _)) = ammo {
-                                    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(stack) = inv.get_mut(&slot) {
-                                        stack.1 = stack.1.saturating_sub(1);
-                                        if stack.1 == 0 {
-                                            inv.remove(&slot);
+                                    let consumed = {
+                                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(stack) = inv.get_mut(&slot) {
+                                            stack.1 = stack.1.saturating_sub(1);
+                                            if stack.1 == 0 {
+                                                inv.remove(&slot);
+                                            }
+                                            true
+                                        } else {
+                                            false
                                         }
+                                    };
+                                    if consumed {
+                                        inventory_slot_resync(&me, slot);
                                     }
                                 }
                             }
@@ -21690,16 +21698,24 @@ fn play_c2s_world_interaction(
                             ) > 0
                         };
                         if !inf {
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                            // `asl` was found under a previous guard; RCON
-                            // or console inventory edits (`/clear`, `/item
-                            // replace`) may have taken the stack since, so
-                            // the slot is consumed only if it is still there.
-                            if let Some(stack) = inv.get_mut(&asl) {
-                                stack.1 = stack.1.saturating_sub(1);
-                                if stack.1 == 0 {
-                                    inv.remove(&asl);
+                            let consumed = {
+                                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                // `asl` was found under a previous guard; RCON
+                                // or console inventory edits (`/clear`, `/item
+                                // replace`) may have taken the stack since, so
+                                // the slot is consumed only if it is still there.
+                                if let Some(stack) = inv.get_mut(&asl) {
+                                    stack.1 = stack.1.saturating_sub(1);
+                                    if stack.1 == 0 {
+                                        inv.remove(&asl);
+                                    }
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if consumed {
+                                inventory_slot_resync(&me, asl);
                             }
                         }
                         let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -22563,6 +22579,15 @@ fn play_c2s_world_interaction(
                                     let new_state = reg.with_prop(clicked, "level", &new_level.to_string());
                                     if set_block_if_dim(dim, x, y, z, new_state, Some(clicked)) {
                                         note_block_update_dim(dim, x, y, z, new_state);
+                                        if new_level == 7 {
+                                            schedule_composter_ready(
+                                                dim,
+                                                x,
+                                                y,
+                                                z,
+                                                reg.state_of("minecraft:composter", None),
+                                            );
+                                        }
                                         consume_one_held_item(&me, held_slot);
                                     }
                                     handled = true;

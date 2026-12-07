@@ -14254,7 +14254,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                     if let Some(session) = active.as_mut().filter(|session| {
                         matches!(session.menu, LiveMenu::Crafter) && session.anchor == Some(key)
                     }) {
-                        sync_live_menu(player, session, false);
+                        broadcast_live_menu_changes(player, session);
                     }
                 }
             }
@@ -14333,6 +14333,17 @@ fn container_set_content_wire(id: u8, state_id: i32, slots: &[Stack], carried: &
         out.extend_from_slice(&slot_wire(stack));
     }
     out.extend_from_slice(&slot_wire(carried));
+    out
+}
+
+/// One `container_set_slot` body (0x15): the window id, the state id, the
+/// big-endian slot index, then the stack.
+fn container_set_slot_wire(id: u8, state_id: i32, slot: i16, stack: &Stack) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.push(id);
+    write_varint(&mut out, i64::from(state_id));
+    out.extend_from_slice(&slot.to_be_bytes());
+    out.extend_from_slice(&slot_wire(stack));
     out
 }
 
@@ -17212,10 +17223,11 @@ struct LiveMenuSession {
     state_id: i32,
     anchor: Option<DimBlockPos>,
     menu: LiveMenu,
-    /// The container slots last sent for a [`LiveMenu::Container`]. The store
-    /// moves under an open window (the hopper's own tick, another viewer, a
-    /// dropper firing), so the tick compares against this snapshot and resyncs
-    /// only when it changed — vanilla `broadcastChanges`.
+    /// The container slots last sent for this open window (vanilla
+    /// `AbstractContainerMenu.remoteSlots` for container slots). Used both to
+    /// diff tick-driven store moves (`LiveMenu::Container`) and to emit
+    /// per-slot `0x15` (`ClientboundContainerSetSlotPacket`) deltas on
+    /// `broadcastChanges` (rename, menu button click, brewing/crafter ticks).
     sent_container: Vec<Stack>,
 }
 
@@ -17943,7 +17955,31 @@ fn live_map_state_carried(stack: &Stack, dim: DimId, x: i32, z: i32) -> Option<M
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveMenuSyncMode {
+    /// Vanilla `AbstractContainerMenu.sendAllDataToRemote` / `broadcastFullState`:
+    /// emits `0x13` (`ContainerSetContent`) + `0x14` (`ContainerSetData`).
+    Full,
+    /// Vanilla `AbstractContainerMenu.broadcastChanges`:
+    /// emits `0x15` (`ContainerSetSlot`) for each container slot that differs
+    /// from `session.sent_container`, plus `0x14` (`ContainerSetData`).
+    Changes,
+}
+
 fn sync_live_menu(c: &Client, session: &mut LiveMenuSession, send_offers: bool) {
+    sync_live_menu_mode(c, session, send_offers, LiveMenuSyncMode::Full);
+}
+
+fn broadcast_live_menu_changes(c: &Client, session: &mut LiveMenuSession) {
+    sync_live_menu_mode(c, session, false, LiveMenuSyncMode::Changes);
+}
+
+fn sync_live_menu_mode(
+    c: &Client,
+    session: &mut LiveMenuSession,
+    send_offers: bool,
+    mode: LiveMenuSyncMode,
+) {
     let mut properties = Vec::new();
     let mut offers = None;
     let slots = match &mut session.menu {
@@ -18130,39 +18166,59 @@ fn sync_live_menu(c: &Client, session: &mut LiveMenuSession, send_offers: bool) 
             slots
         }
     };
-    // The container half of a store-backed window is also the snapshot the tick
-    // diffs against, so an open hopper resyncs when the hopper itself moves an
-    // item under the window.
-    if matches!(session.menu, LiveMenu::Container(_)) {
-        session.sent_container = slots.clone();
-    }
-    session.state_id = (session.state_id + 1) & 0x7fff;
-    let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-    let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(payload) = offers {
-        let _ = send_packet(&mut sock, 0x2d, payload);
-    }
-    let slots = if matches!(session.menu, LiveMenu::Crafter) {
-        slots.split_at(CRAFTER_GRID_SLOTS as usize)
-    } else {
-        (slots.as_slice(), &[][..])
-    };
-    send_live_contents(
-        &mut sock,
-        session.id,
-        session.state_id,
-        slots,
-        &inventory,
-        if matches!(session.menu, LiveMenu::Lectern) {
-            0..0
-        } else {
-            9..45
-        },
-        &cursor,
-    );
-    for property in properties {
-        let _ = send_packet(&mut sock, 0x14, property.encode(session.id).to_vec());
+    match mode {
+        LiveMenuSyncMode::Full => {
+            session.sent_container = slots.clone();
+            session.state_id = (session.state_id + 1) & 0x7fff;
+            let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(payload) = offers {
+                let _ = send_packet(&mut sock, 0x2d, payload);
+            }
+            let slots = if matches!(session.menu, LiveMenu::Crafter) {
+                slots.split_at(CRAFTER_GRID_SLOTS as usize)
+            } else {
+                (slots.as_slice(), &[][..])
+            };
+            send_live_contents(
+                &mut sock,
+                session.id,
+                session.state_id,
+                slots,
+                &inventory,
+                if matches!(session.menu, LiveMenu::Lectern) {
+                    0..0
+                } else {
+                    9..45
+                },
+                &cursor,
+            );
+            for property in properties {
+                let _ = send_packet(&mut sock, 0x14, property.encode(session.id).to_vec());
+            }
+        }
+        LiveMenuSyncMode::Changes => {
+            let is_crafter = matches!(session.menu, LiveMenu::Crafter);
+            let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, stack) in slots.iter().enumerate() {
+                if session.sent_container.get(index) != Some(stack) {
+                    session.state_id = (session.state_id + 1) & 0x7fff;
+                    let wire_slot = if is_crafter && index == CRAFTER_GRID_SLOTS as usize {
+                        CRAFTER_OUTPUT_SLOT
+                    } else {
+                        index as i16
+                    };
+                    let packet =
+                        container_set_slot_wire(session.id, session.state_id, wire_slot, stack);
+                    let _ = send_packet(&mut sock, 0x15, packet);
+                }
+            }
+            for property in properties {
+                let _ = send_packet(&mut sock, 0x14, property.encode(session.id).to_vec());
+            }
+            session.sent_container = slots;
+        }
     }
 }
 
@@ -18317,7 +18373,7 @@ fn live_anvil_rename(c: &Client, text: &str) {
     if let Some(session) = active.as_mut() {
         if let LiveMenu::Anvil(menu) = &mut session.menu {
             if menu.rename(text) {
-                sync_live_menu(c, session, false);
+                broadcast_live_menu_changes(c, session);
             }
         }
     }
@@ -18334,7 +18390,7 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
     if matches!(session.menu, LiveMenu::Lectern) {
         if let Some(anchor) = session.anchor.filter(|_| live_menu_valid(c, session)) {
             live_lectern_button(c, anchor, button);
-            sync_live_menu(c, session, false);
+            broadcast_live_menu_changes(c, session);
         }
         return;
     }
@@ -18353,7 +18409,7 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
                 }
                 _ => {}
             }
-            sync_live_menu(c, session, false);
+            broadcast_live_menu_changes(c, session);
         }
         return;
     }
@@ -18371,7 +18427,7 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
         if updated != before {
             set_saved_player_enchantment_seed(c.uuid, Some(updated));
         }
-        sync_live_menu(c, session, false);
+        broadcast_live_menu_changes(c, session);
     }
 }
 
@@ -19341,7 +19397,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     .as_mut()
                     .filter(|s| matches!(s.menu, LiveMenu::Brewing) && s.anchor == Some(key))
                 {
-                    sync_live_menu(&viewer, session, false);
+                    broadcast_live_menu_changes(&viewer, session);
                 }
             }
             // The stand's five slots are its comparator signal: a content
@@ -19476,7 +19532,7 @@ fn live_menu_tick() {
         if moved {
             let mut active = active;
             if let Some(session) = active.as_mut() {
-                sync_live_menu(&c, session, false);
+                broadcast_live_menu_changes(&c, session);
             }
         }
     }
@@ -20780,7 +20836,7 @@ fn live_brewing_tick() {
             }
             if let Some((slots, properties, _)) = session.anchor.and_then(|key| updates.get(&key)) {
                 if *slots {
-                    sync_live_menu(&client, session, false);
+                    broadcast_live_menu_changes(&client, session);
                 } else {
                     let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
                     for property in properties {
@@ -30726,6 +30782,132 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             "the rename is affordable"
         );
     }
+
+    #[test]
+    fn anvil_rename_broadcasts_output_set_slot_with_custom_name() {
+        let _guard = crate::world_guard();
+
+        let sword = name_to_item("iron_sword").expect("iron_sword");
+        let (client, mut receiver) = crate::effect_tests::client_pair();
+        let mut session = anvil_session((sword, 1, Vec::new()), Stack::default(), None);
+        sync_live_menu(&client, &mut session, false);
+        // Drain the initial full-state 0x13 + 0x14 snapshot.
+        let _ = synced_property(&mut receiver, session.id, 0);
+
+        let LiveMenu::Anvil(menu) = &mut session.menu else {
+            panic!("the session must stay an anvil menu");
+        };
+        assert!(menu.rename("Excalibur"));
+        broadcast_live_menu_changes(&client, &mut session);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut set_slot_out: Option<Stack> = None;
+        let mut cost_prop: Option<i16> = None;
+        while set_slot_out.is_none() || cost_prop.is_none() {
+            let (id, body) = read_packet(&mut receiver, deadline).expect("expected anvil packet");
+            assert_ne!(id, 0x13, "rename broadcast must emit 0x15 deltas, not 0x13");
+            if id == 0x15 && body.first() == Some(&session.id) {
+                let mut cursor = 1;
+                let _state_id = slot_read_varint(&body, &mut cursor).expect("state id");
+                let slot = i16::from_be_bytes([body[cursor], body[cursor + 1]]);
+                cursor += 2;
+                let stack = slot_read_stack(&body, &mut cursor, 0).expect("output stack");
+                if slot == 2 {
+                    set_slot_out = Some(stack);
+                }
+            } else if id == 0x14 && body.len() == 5 && body[0] == session.id {
+                let prop = i16::from_be_bytes([body[1], body[2]]);
+                let val = i16::from_be_bytes([body[3], body[4]]);
+                if prop == 0 {
+                    cost_prop = Some(val);
+                }
+            }
+        }
+        let out = set_slot_out.expect("anvil output slot 2");
+        assert_eq!(out.0, sword);
+        assert_eq!(out.1, 1);
+        assert!(
+            comp_get(&out.2, COMP_CUSTOM_NAME).is_some(),
+            "renamed output must carry custom_name component"
+        );
+        assert_eq!(cost_prop, Some(1));
+    }
+
+    #[test]
+    fn enchanting_button_broadcasts_set_slot_for_enchanted_item_and_lapis() {
+        let _guard = crate::world_guard();
+
+        let sword = name_to_item("diamond_sword").expect("diamond_sword");
+        let lapis = name_to_item("lapis_lazuli").expect("lapis_lazuli");
+        let (client, mut receiver) = crate::effect_tests::client_pair();
+        let mut menu = EnchantmentMenu {
+            item: (sword, 1, Vec::new()),
+            lapis: (lapis, 3, Vec::new()),
+            ..EnchantmentMenu::default()
+        };
+        let mut seed = 12345i32;
+        menu.refresh_offers(seed, 3);
+        let mut session = LiveMenuSession {
+            id: 4,
+            state_id: 0,
+            anchor: None,
+            menu: LiveMenu::Enchanting(menu),
+            sent_container: Vec::new(),
+        };
+        sync_live_menu(&client, &mut session, false);
+        // Drain the initial full-state 0x13 + 0x14 snapshot (last enchanting prop is 9).
+        let _ = synced_property(&mut receiver, session.id, 9);
+
+        let mut xp = PlayerXpState {
+            level: 30,
+            progress: 0.0,
+            total_experience: 0,
+        };
+        let mut rng = generation_math::Lcg::new(i64::from(seed) as u64);
+        let LiveMenu::Enchanting(menu) = &mut session.menu else {
+            panic!("the session must stay an enchanting menu");
+        };
+        assert_eq!(
+            menu.click_button(0, &mut xp, &mut seed, false, &mut rng),
+            EnchantingClick::Enchanted
+        );
+        assert_eq!(xp.level, 29);
+        broadcast_live_menu_changes(&client, &mut session);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut slot0: Option<Stack> = None;
+        let mut slot1: Option<Stack> = None;
+        while slot0.is_none() || slot1.is_none() {
+            let (id, body) =
+                read_packet(&mut receiver, deadline).expect("expected enchanting packet");
+            assert_ne!(
+                id, 0x13,
+                "enchanting button broadcast must emit 0x15 deltas, not 0x13"
+            );
+            if id == 0x15 && body.first() == Some(&session.id) {
+                let mut cursor = 1;
+                let _state_id = slot_read_varint(&body, &mut cursor).expect("state id");
+                let slot = i16::from_be_bytes([body[cursor], body[cursor + 1]]);
+                cursor += 2;
+                let stack = slot_read_stack(&body, &mut cursor, 0).expect("slot stack");
+                match slot {
+                    0 => slot0 = Some(stack),
+                    1 => slot1 = Some(stack),
+                    _ => {}
+                }
+            }
+        }
+        let enchanted_sword = slot0.expect("enchanted sword in slot 0");
+        assert_eq!(enchanted_sword.0, sword);
+        assert_eq!(enchanted_sword.1, 1);
+        assert!(
+            comp_get(&enchanted_sword.2, COMP_ENCHANTMENTS).is_some(),
+            "enchanted sword must carry enchantments component"
+        );
+        let remaining_lapis = slot1.expect("remaining lapis in slot 1");
+        assert_eq!(remaining_lapis.0, lapis);
+        assert_eq!(remaining_lapis.1, 2);
+    }
 }
 
 #[cfg(test)]
@@ -36006,15 +36188,6 @@ mod container_wire_oracle_tests {
             .and_then(|args| args.get(at))
             .and_then(megu_core::json::JsonValue::as_i64)
             .unwrap_or_else(|| panic!("row {row:?} has no numeric argument {at}"))
-    }
-
-    fn container_set_slot_wire(id: u8, state_id: i32, slot: i16, stack: &Stack) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12);
-        out.push(id);
-        write_varint(&mut out, i64::from(state_id));
-        out.extend_from_slice(&slot.to_be_bytes());
-        out.extend_from_slice(&slot_wire(stack));
-        out
     }
 
     fn container_set_data_wire(id: u8, property: i16, value: i16) -> Vec<u8> {

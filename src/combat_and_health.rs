@@ -5290,7 +5290,7 @@ fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
 /// answered false (deflect), a landed hit, or the `bsx.H` (enderman)
 /// early `return` — damage is applied but the projectile is neither
 /// discarded nor damped and keeps flying.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArrowStrike {
     Failed,
     Hit,
@@ -5330,6 +5330,43 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     execute_note_last_attacker(m.eid, a.owner);
     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
     mob_hurt_sound_eid(m.eid);
+    // `bsx.H` is `EntityType.ENDERMAN` (registry 33): `onHitEntity` returns
+    // right after `hurt`, skipping knockback, the ignite guard, punch, post-hit
+    // enchants and the discard/damp tail — the projectile flies on.
+    let is_enderman = m.etype == 33;
+    // Vanilla `LivingEntity.hurt`: every accepted projectile hit (even without
+    // Punch) applies base knockback `0.4 * (1 - knockback_resistance)` and
+    // marks velocity dirty (`S2C_SET_ENTITY_MOTION` / `0x5a`), except Endermen
+    // which return early before knockback/post-hit hooks.
+    if !is_enderman {
+        let kb_res = attr_of(&format!("e:{}", m.eid), "generic.knockback_resistance")
+            .clamp(0.0, 1.0);
+        let kb_scale = (1.0 - kb_res).max(0.0);
+        if kb_scale > 0.0 {
+            let horiz = a.dx.hypot(a.dz);
+            let (kx, kz) = if horiz > 1.0e-6 {
+                (a.dx / horiz, a.dz / horiz)
+            } else {
+                (0.0, 0.0)
+            };
+            let vx = kx * 0.4 * kb_scale;
+            let vy = 0.35 * kb_scale;
+            let vz = kz * 0.4 * kb_scale;
+            {
+                let mut vel = lk(&m.vel);
+                vel[0] = vel[0] * 0.5 + vx;
+                vel[1] = (vel[1] * 0.5 + vy).min(0.4);
+                vel[2] = vel[2] * 0.5 + vz;
+            }
+            let vp = velocity_pkt(
+                m.eid,
+                clamp_entity_velocity_i16(vx),
+                clamp_entity_velocity_i16(vy),
+                clamp_entity_velocity_i16(vz),
+            );
+            broadcast_seen(m.eid, |_c| (0x5a, vp.clone()));
+        }
+    }
     if dh <= 0.0 {
         mob_dead.push((m.eid, m.etype, mx, my, mz));
         let on = lk(clients())
@@ -5340,10 +5377,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
             adv_event(&on, "player_killed_entity", Some(m.etype));
         }
     }
-    // `bsx.H` is `EntityType.ENDERMAN` (registry 33): `onHitEntity` returns
-    // right after `hurt`, skipping the ignite guard, punch, post-hit
-    // enchants and the discard/damp tail — the projectile flies on.
-    if m.etype == 33 {
+    if is_enderman {
         return ArrowStrike::Enderman;
     }
     if a.fire > 0 && !mob_fire_immune(m.etype) {
@@ -6495,6 +6529,7 @@ fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> B
             }
         }
         set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
         removed.push([x, y, z]);
         offs.push((
             (x - base[0]).clamp(-128, 127) as i8,
@@ -6896,19 +6931,17 @@ impl<'a> ExplosionSpec<'a> {
     }
 }
 
-/// The block half of one blast: `Explosion.collectBlocks` against the blast's
-/// own dimension, applied immediately or queued as bounded rings. Returns the
-/// cells this tick removed — the packet's record list plus the fire-aftermath
-/// input — or `None` when the volume is past the kernel's cache bound, in which
-/// case nothing at all is destroyed or queued.
-fn explode_blocks(
+/// Commit one pre-collected blast set to the world: applied immediately or
+/// queued as bounded rings for mega-blasts. Returns the cells this tick
+/// removed — the packet's record list plus the fire-aftermath input.
+fn commit_exploded_blocks(
     dim: DimId,
     origin: [f64; 3],
     power: f64,
     block_interaction: ExplosionBlockInteraction,
     drop_kind: ExplosionDropKind,
-) -> Option<BlastSlice> {
-    let out = blast_compute(dim, origin, power as f32, world_rng::next_u64())?;
+    out: BlastOut,
+) -> BlastSlice {
     if power > MEGA_BLAST_IMMEDIATE_POWER || out.removal_count() > MEGA_BLAST_MAX_PER_TICK {
         // Queue the concentric-ring plan, then take this tick's slice — the
         // first ring still lands immediately when the queue was empty.
@@ -6920,19 +6953,20 @@ fn explode_blocks(
             }
         }
         mega_blast_tick_drain();
-        return Some(BlastSlice::default());
+        return BlastSlice::default();
     }
     let base = [
         origin[0].floor() as i32,
         origin[1].floor() as i32,
         origin[2].floor() as i32,
     ];
-    Some(apply_blast_slice(dim, base, &out.into_removals()))
+    apply_blast_slice(dim, base, &out.into_removals())
 }
 
 /// The single owner of `Level.explode`. Resolves the gamerule-mapped block
-/// interaction, destroys the raycast block set, applies blast damage to every
-/// living entity in the dimension (`Explosion.hurtEntities`), then emits one
+/// interaction, collects the raycast block set read-only, applies blast damage
+/// to every living entity in the dimension while blocks are still intact
+/// (`Explosion.hurtEntities`), commits the block removals, then emits one
 /// `ClientboundExplodePacket` per viewer carrying that viewer's own knockback
 /// impulse (`Explosion.finalizeExplosion`).
 ///
@@ -6948,22 +6982,31 @@ fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
     }
     let power = power.min(MEGA_BLAST_MAX_POWER);
     let block_interaction = spec.interaction.block_interaction();
-    let slice = if block_interaction.destroys_blocks() {
+    // `Explosion.explode`: collect `toBlow` read-only first so `hurtEntities`'s
+    // `seen_percent` rays see the intact blocks before `finalizeExplosion`
+    // clears them, while still failing closed if the volume exceeds the cache.
+    let planned_blocks = if block_interaction.destroys_blocks() {
         // `mobGriefing` only narrows the MOB arm, and it narrowed it to `KEEP`;
         // every arm that still destroys blocks has a drop-decay class.
         let Some(kind) = spec.interaction.drop_kind() else {
             return false;
         };
+        let Some(out) = blast_compute(spec.dim, spec.pos, power as f32, world_rng::next_u64())
+        else {
+            return false;
+        };
+        Some((kind, out))
+    } else {
+        None
+    };
+    let impulses = explosion_hurt_entities(spec, power);
+    let slice = if let Some((kind, out)) = planned_blocks {
         // The drop-decay class rides the block-destruction phase: the
         // block-entity spill inside `set_block_dim` reads it through
         // `w1_explosion_drop_allowed`, so no call site sets it.
-        let planned = w1_explosion_scope(kind, spec.power, || {
-            explode_blocks(spec.dim, spec.pos, power, block_interaction, kind)
-        });
-        match planned {
-            Some(slice) => slice,
-            None => return false,
-        }
+        w1_explosion_scope(kind, spec.power, || {
+            commit_exploded_blocks(spec.dim, spec.pos, power, block_interaction, kind, out)
+        })
     } else {
         BlastSlice::default()
     };
@@ -6973,7 +7016,6 @@ fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
     if block_interaction == ExplosionBlockInteraction::TriggerBlock {
         explosion_trigger_blocks(spec.dim, spec.pos, power);
     }
-    let impulses = explosion_hurt_entities(spec, power);
     explosion_present(spec, power, block_interaction, &slice, &impulses);
     if spec.fire {
         explosion_place_fire(spec.dim, &slice.removed);
@@ -7043,8 +7085,36 @@ fn explosion_hurt_entities(
             // or reshapes this player's share of the blast. Knockback is a
             // separate explosion impulse and is not gated by hurt immunity.
             if let Some(raw) = live_mod_entity_damage_pre(raw) {
-                if let Some((accepted, _)) = damage_after_invulnerability(&cl, raw) {
-                    player_hurt_apply(&cl, accepted, &spec.damage, Some(raw));
+                let flags = damage_type_flags(spec.damage.damage_type);
+                let blocked = if !flags.bypasses_shield {
+                    // Vanilla `LivingEntity.isDamageSourceBlocked`: explosion
+                    // damage is not in `#minecraft:bypasses_shield`, so a
+                    // raised shield facing the blast centre blocks the damage
+                    // and wears durability while the blast knockback still runs.
+                    let eval = evaluate_shield_block(&shield_hit_ctx(&cl, spec.pos, raw));
+                    if eval.blocked && *lk(&cl.blocking) {
+                        damage_shield_attempts(&cl, eval.durability_attempts);
+                        play_world_sound(
+                            dim,
+                            "item.shield.block",
+                            SOUND_SOURCE_PLAYERS,
+                            px,
+                            py,
+                            pz,
+                            1.0,
+                            0.9,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !blocked {
+                    if let Some((accepted, _)) = damage_after_invulnerability(&cl, raw) {
+                        player_hurt_apply(&cl, accepted, &spec.damage, Some(raw));
+                    }
                 }
             }
         }
@@ -15959,5 +16029,206 @@ mod water_sensitivity_tests {
         assert_eq!(ai_enderman_water_hazard_damage(true, false), 1.0);
         assert_eq!(ai_enderman_water_hazard_damage(false, true), 1.0);
         assert_eq!(ai_enderman_water_hazard_damage(true, true), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod w41_gameplay_p2_combat_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn tnt_explosion_destroys_adjacent_dirt_and_queues_block_update() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let (bx, by, bz) = (26_400, 150, 26_400);
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let obsidian = reg.state_of("minecraft:obsidian", None);
+        let mut saved = Vec::new();
+        for dx in -4..=4 {
+            for dy in -4..=4 {
+                for dz in -4..=4 {
+                    let pos = (bx + dx, by + dy, bz + dz);
+                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
+                    set_block(pos.0, pos.1, pos.2, 0);
+                }
+            }
+        }
+        set_block(bx, by, bz + 1, dirt);
+        set_block(bx, by, bz - 1, obsidian);
+        pending_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        explode_tnt(
+            DimId::Overworld,
+            [f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5],
+            4.0,
+        );
+
+        let dirt_after = block_at(bx, by, bz + 1);
+        let obsidian_after = block_at(bx, by, bz - 1);
+        let section_key = (
+            DimId::Overworld,
+            bx.div_euclid(16),
+            by.div_euclid(16),
+            (bz + 1).div_euclid(16),
+        );
+        let cell_key = (((bx & 15) << 8) | (((bz + 1) & 15) << 4) | (by & 15)) as u16;
+        let queued_dirt = pending_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&section_key)
+            .and_then(|m| m.get(&cell_key).copied());
+
+        for ((x, y, z), st) in saved {
+            set_block(x, y, z, st);
+        }
+        assert_eq!(dirt_after, 0, "adjacent dirt must be destroyed by TNT");
+        assert_eq!(
+            queued_dirt,
+            Some(0),
+            "destroyed dirt cell must queue a block update to air"
+        );
+        assert_eq!(obsidian_after, obsidian, "adjacent obsidian must survive TNT");
+    }
+
+    #[test]
+    fn raised_shield_blocks_tnt_explosion_damage_when_facing_blast() {
+        let _guard = world_guard();
+        let Some(shield_id) = name_to_item("shield") else {
+            return;
+        };
+        let (bx, by, bz) = (26_500, 150, 26_500);
+        let mut saved = Vec::new();
+        for dx in -4..=4 {
+            for dy in -4..=4 {
+                for dz in -4..=4 {
+                    let pos = (bx + dx, by + dy, bz + dz);
+                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
+                    set_block(pos.0, pos.1, pos.2, 0);
+                }
+            }
+        }
+        let eid = 941_001;
+        let (cl, _rx) = crate::effect_tests::client_pair_with_eid(eid);
+        *lk(&cl.pos) = (
+            f64::from(bx) + 0.5,
+            f64::from(by),
+            f64::from(bz) + 2.5,
+            180.0,
+            0.0,
+            true,
+        );
+        *lk(&cl.gm) = 0;
+        *lk(&cl.hp) = 20.0;
+        *lk(&cl.held) = 0;
+        lk(&cl.inv).insert(36, (shield_id, 1, Vec::new()));
+        *lk(&cl.blocking) = true;
+        let cl = Arc::new(cl);
+        lk(clients()).push(cl.clone());
+
+        explode_tnt(
+            DimId::Overworld,
+            [f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5],
+            4.0,
+        );
+        let hp_shielded = *lk(&cl.hp);
+
+        lk(clients()).retain(|c| c.eid != eid);
+        for ((x, y, z), st) in saved {
+            set_block(x, y, z, st);
+        }
+        assert_eq!(
+            hp_shielded, 20.0,
+            "raised shield facing TNT must block explosion damage"
+        );
+    }
+
+    #[test]
+    fn arrow_strike_mob_emits_knockback_velocity_packet() {
+        let _guard = world_guard();
+        let viewer_eid = 941_002;
+        let mob_eid = 941_003;
+        let cow_etype = name_to_etype("cow").unwrap_or(21);
+        let (viewer, mut rx) = crate::effect_tests::client_pair_with_eid(viewer_eid);
+        lk(&viewer.seen).insert(mob_eid);
+        let viewer = Arc::new(viewer);
+        lk(clients()).push(viewer.clone());
+
+        let mob = Mob {
+            dim: DimId::Overworld,
+            eid: mob_eid,
+            uuid: [0x41; 16],
+            etype: cow_etype,
+            pos: Mutex::new((10.5, 64.0, 14.5, 0.0, 0.0)),
+            hp: Mutex::new(10.0),
+            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
+            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+            last_hurt_tick: Mutex::new(None),
+            fuse: Mutex::new(0),
+            fire_ticks: Mutex::new(0),
+            love: Mutex::new(0),
+            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            vel: Mutex::new([0.0; 3]),
+        };
+        let arrow = Arrow {
+            eid: 941_004,
+            owner: viewer_eid,
+            x: 10.5,
+            y: 65.0,
+            z: 14.0,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 2.0,
+            ttl: 200,
+            dmg: 4.0,
+            dmg_base: 2.0,
+            fire: 0,
+            punch: 0,
+            kind: 0,
+            loy: 0,
+            ret_item: 0,
+            ret_comps: Vec::new(),
+            pierce: 0,
+            last_hit: -1,
+            stuck: false,
+            crit: false,
+            shake: 0,
+            pickup: 1,
+        };
+        let mut dead = Vec::new();
+        let strike = arrow_strike_mob(&arrow, &mob, &mut dead);
+        lk(clients()).retain(|c| c.eid != viewer_eid);
+
+        assert_eq!(strike, ArrowStrike::Hit);
+        let mut saw_motion = false;
+        let _ = rx.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut buf = [0u8; 4096];
+        if let Ok(n) = rx.read(&mut buf) {
+            let mut slice = &buf[..n];
+            while !slice.is_empty() {
+                let Some(len) = read_varint(&mut slice) else {
+                    break;
+                };
+                let len = len as usize;
+                if slice.len() < len {
+                    break;
+                }
+                let (mut frame, rest) = slice.split_at(len);
+                slice = rest;
+                if let Some(pid) = read_varint(&mut frame) {
+                    if pid == 0x5a && read_varint(&mut frame) == Some(i64::from(mob_eid)) {
+                        saw_motion = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_motion,
+            "arrow hitting a mob must emit S2C_SET_ENTITY_MOTION (0x5a) knockback"
+        );
     }
 }

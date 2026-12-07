@@ -1583,6 +1583,27 @@ fn schedule_button_release(dim: DimId, x: i32, y: i32, z: i32, block: u32, press
         });
 }
 
+/// `ComposterBlock.addItem` (`dhj`): reaching `level=7` schedules `tick` 20
+/// game ticks out so `scheduled_block_tick_inner`'s `minecraft:composter` arm
+/// matures it into `level=8` (ready to harvest).
+fn schedule_composter_ready(dim: DimId, x: i32, y: i32, z: i32, block: u32) {
+    if dim != DimId::Overworld {
+        return;
+    }
+    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(20) as i64;
+    let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+    block_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule(scheduled_ticks::ScheduledTick {
+            pos: (x, y, z),
+            block,
+            due,
+            priority: 0,
+            sub_order,
+        });
+}
+
 /// One `ServerLevel.tickChunk` natural strike in a ticking Overworld chunk:
 /// the bolt goes through the same entity/sound/block-effect path a channeling
 /// trident uses, plus the fire block effect, the entity damage and the
@@ -4490,12 +4511,14 @@ fn is_water_cell(reg: &crate::block_registry::BReg, st: u32) -> bool {
 // vanilla fluid contact: lava into water solidifies — source-level lava
 // meeting water makes obsidian, flowing lava makes cobblestone, falling
 // lava onto water makes stone. Water into lava source makes obsidian,
-// into flowing lava makes cobblestone.
+// into flowing lava makes cobblestone. Lava resting on soul_soil adjacent
+// to blue_ice solidifies into basalt[axis=y] (`LiquidBlock.shouldSpreadLiquid`).
 fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
     let Some(reg) = breg() else {
         return false;
     };
-    let mut hit = false;
+    let mut hit_water = false;
+    let mut hit_blue_ice = false;
     for (dx, dy, dz) in [
         (1, 0, 0),
         (-1, 0, 0),
@@ -4504,27 +4527,41 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        if is_water_cell(reg, block_at(lx + dx, ly + dy, lz + dz)) {
-            hit = true;
+        let nb = block_at(lx + dx, ly + dy, lz + dz);
+        if is_water_cell(reg, nb) {
+            hit_water = true;
             break;
         }
+        if dy != -1 && reg.name_of(nb) == "minecraft:blue_ice" {
+            hit_blue_ice = true;
+        }
     }
-    if !hit {
-        return false;
+    if hit_water {
+        // `LiquidBlock`'s lava-to-water contact: a source becomes obsidian, a
+        // flowing cell cobblestone.
+        let name = if lava_lvl == 0 {
+            "minecraft:obsidian"
+        } else {
+            "minecraft:cobblestone"
+        };
+        let Some(st) = block_state_named(reg, name) else {
+            return false;
+        };
+        set_block(lx, ly, lz, st);
+        note_block_update(lx, ly, lz, st);
+        return true;
     }
-    // `LiquidBlock`'s lava-to-water contact: a source becomes obsidian, a
-    // flowing cell cobblestone.
-    let name = if lava_lvl == 0 {
-        "minecraft:obsidian"
-    } else {
-        "minecraft:cobblestone"
-    };
-    let Some(st) = block_state_named(reg, name) else {
-        return false;
-    };
-    set_block(lx, ly, lz, st);
-    note_block_update(lx, ly, lz, st);
-    true
+    if hit_blue_ice && reg.name_of(block_at(lx, ly - 1, lz)) == "minecraft:soul_soil" {
+        // Vanilla `LiquidBlock.shouldSpreadLiquid`: lava over `soul_soil` next
+        // to `blue_ice` on any non-down face solidifies into `basalt[axis=y]`.
+        let Some(st) = block_state_named(reg, "minecraft:basalt") else {
+            return false;
+        };
+        set_block(lx, ly, lz, st);
+        note_block_update(lx, ly, lz, st);
+        return true;
+    }
+    false
 }
 
 fn lava_tick() {
@@ -13997,6 +14034,29 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
             }
             continue;
         }
+        // `ComposterBlock.tick` (`dhj`): a level-7 composter matures into
+        // level 8 (ready to harvest) 20 game ticks after reaching level 7.
+        if reg.name_of(tick.block) == "minecraft:composter" {
+            if reg.name_of(st) == "minecraft:composter"
+                && reg.get_prop(st, "level").as_deref() == Some("7")
+            {
+                let matured = reg.with_prop(st, "level", "8");
+                if matured != st && set_block_if(x, y, z, matured, Some(st)) {
+                    note_block_update(x, y, z, matured);
+                    play_world_sound(
+                        DimId::Overworld,
+                        "block.composter.ready",
+                        SOUND_SOURCE_BLOCKS,
+                        f64::from(x) + 0.5,
+                        f64::from(y) + 0.5,
+                        f64::from(z) + 0.5,
+                        1.0,
+                        1.0,
+                    );
+                }
+            }
+            continue;
+        }
         if leaf_block(reg, st) != Some(tick.block) {
             continue;
         }
@@ -20813,6 +20873,9 @@ fn try_live_block_placement(
     if components_applied {
         wake_comparator_output_signal(dim, (tx, ty, tz));
     }
+    if let Some(state) = placed_state {
+        apply_placed_fluid_hooks(dim, tx, ty, tz, state);
+    }
     // `BlockItem.place` → `World.playSound(player, pos, group.getPlaceSound(),
     // BLOCKS, (group.volume+1)/2, group.pitch*0.8)` at the target cell's centre,
     // once per placement regardless of how many cells the block wrote. The
@@ -21040,53 +21103,61 @@ fn spawn_fall_dim(dim: DimId, px: i32, py: i32, pz: i32, st: u32) {
 fn place_block(wx: i32, wy: i32, wz: i32, st: u32) {
     place_block_dim(DimId::Overworld, wx, wy, wz, st)
 }
-fn place_block_dim(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
-    set_block_dim(dim, wx, wy, wz, st);
-    note_block_update_dim(dim, wx, wy, wz, block_at_dim(dim, wx, wy, wz));
-    // `SpongeBlock.onPlace`: ultrawarm dims dry it outright; otherwise a placed
-    // sponge runs `removeFluidBreadthFirstSearch` and wets when it absorbed.
-    if let Some(reg) = breg() {
-        let placed_name = reg.name_of(st);
-        if placed_name == "minecraft:sponge"
-            && (sponge_nether_dries(dim) || !sponge_absorb_water(dim, (wx, wy, wz)).is_empty())
-        {
-            let wet = reg.state_of("minecraft:wet_sponge", None);
-            set_block_dim(dim, wx, wy, wz, wet);
-            note_block_update_dim(dim, wx, wy, wz, wet);
-        }
-        // `BubbleColumnBlock.updateColumn`: soul_sand / magma_block / water /
-        // bubble_column edits refresh the water column immediately above.
-        if matches!(
-            placed_name,
-            "minecraft:soul_sand"
-                | "minecraft:magma_block"
-                | "minecraft:water"
-                | "minecraft:bubble_column"
-        ) || reg.is_air(st)
-        {
-            let mut reader = DimFluidReader(dim);
-            let mut cells = Vec::new();
-            for origin in [(wx, wy + 1, wz), (wx, wy, wz)] {
-                if let Ok(Some(col)) = flowing_fluid::bubble_column_update(&mut reader, origin, &mut cells) {
-                    let target = match col {
-                        flowing_fluid::Column::Up => {
-                            reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false")
-                        }
-                        flowing_fluid::Column::Down => {
-                            reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "true")
-                        }
-                        flowing_fluid::Column::Water => reg.state_of("minecraft:water", None),
-                    };
-                    for &(cx, cy, cz) in &cells {
-                        if block_at_dim(dim, cx, cy, cz) != target {
-                            set_block_dim(dim, cx, cy, cz, target);
-                            note_block_update_dim(dim, cx, cy, cz, target);
-                        }
+/// `SpongeBlock.onPlace` + `WetSpongeBlock.onPlace` + `BubbleColumnBlock.updateColumn`:
+/// shared post-placement fluid hooks for both `try_live_block_placement` and `place_block_dim`.
+fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
+    let Some(reg) = breg() else {
+        return;
+    };
+    let placed_name = reg.name_of(st);
+    if placed_name == "minecraft:sponge" && !sponge_absorb_water(dim, (wx, wy, wz)).is_empty() {
+        let wet = reg.state_of("minecraft:wet_sponge", None);
+        set_block_dim(dim, wx, wy, wz, wet);
+        note_block_update_dim(dim, wx, wy, wz, wet);
+    } else if placed_name == "minecraft:wet_sponge" && sponge_nether_dries(dim) {
+        let dry = reg.state_of("minecraft:sponge", None);
+        set_block_dim(dim, wx, wy, wz, dry);
+        note_block_update_dim(dim, wx, wy, wz, dry);
+    }
+    // `BubbleColumnBlock.updateColumn`: soul_sand / magma_block / water /
+    // bubble_column edits refresh the water column immediately above.
+    if matches!(
+        placed_name,
+        "minecraft:soul_sand"
+            | "minecraft:magma_block"
+            | "minecraft:water"
+            | "minecraft:bubble_column"
+    ) || reg.is_air(st)
+    {
+        let mut reader = DimFluidReader(dim);
+        let mut cells = Vec::new();
+        for origin in [(wx, wy + 1, wz), (wx, wy, wz)] {
+            if let Ok(Some(col)) = flowing_fluid::bubble_column_update(&mut reader, origin, &mut cells)
+            {
+                let target = match col {
+                    flowing_fluid::Column::Up => {
+                        reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false")
+                    }
+                    flowing_fluid::Column::Down => {
+                        reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "true")
+                    }
+                    flowing_fluid::Column::Water => reg.state_of("minecraft:water", None),
+                };
+                for &(cx, cy, cz) in &cells {
+                    if block_at_dim(dim, cx, cy, cz) != target {
+                        set_block_dim(dim, cx, cy, cz, target);
+                        note_block_update_dim(dim, cx, cy, cz, target);
                     }
                 }
             }
         }
     }
+}
+
+fn place_block_dim(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
+    set_block_dim(dim, wx, wy, wz, st);
+    note_block_update_dim(dim, wx, wy, wz, block_at_dim(dim, wx, wy, wz));
+    apply_placed_fluid_hooks(dim, wx, wy, wz, st);
 }
 /// Advance each falling entity by vanilla's gravity and land it on the first solid block
 /// below. The physics is the bytecode-derived contract in evidence/gameplay/falling-vanilla:
@@ -42079,5 +42150,146 @@ mod w10_root_parity_main_tests {
             lava_src_state, lava,
             "lava source at x+3 must remain intact"
         );
+    }
+
+    #[test]
+    fn basalt_generator_lava_over_soul_soil_next_to_blue_ice_makes_basalt() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_forced =
+            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tick = TICK.swap(1, Ordering::Relaxed);
+        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
+        let (old_hot, old_warm) = test_region();
+
+        let (bx, by, bz) = (16, 140, 16);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((bx >> 4, bz >> 4));
+        refresh_hot();
+
+        let stone = reg.state_of("minecraft:stone", None);
+        let soul_soil = reg.state_of("minecraft:soul_soil", None);
+        let blue_ice = reg.state_of("minecraft:blue_ice", None);
+        let lava = reg.state_of("minecraft:lava", None);
+        let basalt = reg.state_of("minecraft:basalt", None);
+
+        let mut saved = Vec::new();
+        for dx in -1..=4 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let pos = (bx + dx, by + dy, bz + dz);
+                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
+                }
+            }
+        }
+        for dx in -1..=3 {
+            for dz in -1..=1 {
+                set_block(bx + dx, by - 1, bz + dz, stone);
+                set_block(bx + dx, by, bz + dz, stone);
+            }
+        }
+        set_block(bx, by, bz, lava);
+        set_block(bx + 1, by, bz, 0);
+        set_block(bx + 1, by - 1, bz, soul_soil);
+        set_block(bx + 2, by, bz, blue_ice);
+
+        let lava_period = server_ticks(FLUID_TICK_GT);
+        for step in 1..=40u64 {
+            TICK_IDX.store(step, Ordering::Relaxed);
+            if step.is_multiple_of(lava_period) {
+                lava_tick();
+            }
+        }
+
+        let generated = block_at(bx + 1, by, bz);
+
+        for ((x, y, z), st) in saved {
+            set_block(x, y, z, st);
+        }
+        *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
+        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        TICK.store(old_tick, Ordering::Relaxed);
+        TICK_IDX.store(old_index, Ordering::Relaxed);
+        set_test_region(old_hot, old_warm);
+
+        assert_eq!(
+            generated, basalt,
+            "lava flowing over soul_soil next to blue_ice must solidify into basalt[axis=y]"
+        );
+    }
+
+    #[test]
+    fn composter_level_7_scheduled_tick_matures_to_level_8_after_20_ticks() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let old_forced =
+            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tick = TICK.swap(1, Ordering::Relaxed);
+        let old_index = TICK_IDX.swap(100, Ordering::Relaxed);
+        let (old_hot, old_warm) = test_region();
+
+        let (bx, by, bz) = (32, 140, 32);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((bx >> 4, bz >> 4));
+        refresh_hot();
+
+        let composter_base = reg.state_of("minecraft:composter", None);
+        let composter_7 = reg.with_prop(composter_base, "level", "7");
+        let composter_8 = reg.with_prop(composter_base, "level", "8");
+        let prev = block_at(bx, by, bz);
+        set_block(bx, by, bz, composter_7);
+
+        schedule_composter_ready(DimId::Overworld, bx, by, bz, composter_base);
+        TICK_IDX.store(100 + server_ticks(19), Ordering::Relaxed);
+        scheduled_block_tick();
+        let before_due = block_at(bx, by, bz);
+
+        TICK_IDX.store(100 + server_ticks(20), Ordering::Relaxed);
+        scheduled_block_tick();
+        let at_due = block_at(bx, by, bz);
+
+        set_block(bx, by, bz, prev);
+        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        TICK.store(old_tick, Ordering::Relaxed);
+        TICK_IDX.store(old_index, Ordering::Relaxed);
+        set_test_region(old_hot, old_warm);
+
+        assert_eq!(before_due, composter_7, "composter must stay level=7 before 20 ticks");
+        assert_eq!(at_due, composter_8, "composter must mature to level=8 at 20 ticks");
+    }
+
+    #[test]
+    fn apply_placed_fluid_hooks_wets_sponge_and_clears_adjacent_water() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let (bx, by, bz) = (48, 140, 48);
+        let water = reg.state_of("minecraft:water", None);
+        let sponge = reg.state_of("minecraft:sponge", None);
+        let wet_sponge = reg.state_of("minecraft:wet_sponge", None);
+
+        let mut saved = Vec::new();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let pos = (bx + dx, by, bz + dz);
+                saved.push((pos, block_at(pos.0, pos.1, pos.2)));
+                set_block(pos.0, pos.1, pos.2, water);
+            }
+        }
+        set_block(bx, by, bz, sponge);
+        apply_placed_fluid_hooks(DimId::Overworld, bx, by, bz, sponge);
+
+        let center_after = block_at(bx, by, bz);
+        let adj_after = block_at(bx - 1, by, bz);
+
+        for ((x, y, z), st) in saved {
+            set_block(x, y, z, st);
+        }
+        assert_eq!(center_after, wet_sponge, "sponge next to water must become wet_sponge");
+        assert_eq!(adj_after, 0, "adjacent water must be absorbed to air");
     }
 }
