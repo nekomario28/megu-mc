@@ -22001,20 +22001,9 @@ fn play_c2s_world_interaction(
                             target: None,
                             thrower: Some(me.uuid),
                         });
-                        {
-                            let mut p = vec![0u8];
-                            write_varint(&mut p, i64::from(inv_state_next(&me)));
-                            p.extend_from_slice(&hs.to_be_bytes());
-                            let now = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&hs).cloned().unwrap_or((
-                                0,
-                                0,
-                                Vec::new(),
-                            ));
-                            p.extend_from_slice(&slot_wire(&now));
-                            if let Ok(mut w) = me.sock.lock() {
-                                let _ = send_packet(&mut w, 0x15, p);
-                            }
-                        }
+                        // Vanilla `ServerPlayer.drop` calls `containerMenu.setRemoteSlot`
+                        // without sending `S2C_CONTAINER_SET_SLOT` (0x15), leaving the
+                        // hotbar decrement to client prediction.
                     }
                 }
             }

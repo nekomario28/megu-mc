@@ -100,12 +100,40 @@ fn parse_item_comps(arg: &str) -> Comps {
                 comp_set(&mut out, COMP_CUSTOM_NAME, nbt_string(t));
             }
             "potion_contents" => {
-                let potion = v.trim().trim_matches(['\'', '"']);
-                let potion = potion.strip_prefix("minecraft:").unwrap_or(potion);
-                if let Some(id) = LIVE_POTIONS.iter().position(|&(name, _)| name == potion) {
-                    let mut data = vec![1];
-                    write_varint(&mut data, id as i64);
-                    data.extend([0, 0]); // no custom color or custom effects
+                let raw = v.trim();
+                let (potion_name, custom_color): (Option<String>, Option<i32>) =
+                    if raw.starts_with('{') {
+                        let mut reader = brigadier::StringReader::new(raw);
+                        match execute_read_snbt(&mut reader, 0) {
+                            Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => {
+                                let p = match tag.get("potion") {
+                                    Some(ExecTag::String(s)) => s.to_utf8().ok(),
+                                    _ => None,
+                                };
+                                let c = tag.get("custom_color").and_then(|t| match t {
+                                    ExecTag::Int(n) => Some(*n),
+                                    ExecTag::Byte(n) => Some(i32::from(*n)),
+                                    ExecTag::Short(n) => Some(i32::from(*n)),
+                                    ExecTag::Long(n) => i32::try_from(*n).ok(),
+                                    _ => None,
+                                });
+                                (p, c)
+                            }
+                            _ => (None, None),
+                        }
+                    } else {
+                        (Some(raw.trim_matches(['\'', '"']).to_string()), None)
+                    };
+                let potion_id = potion_name.as_deref().and_then(|p| {
+                    let name = p.strip_prefix("minecraft:").unwrap_or(p);
+                    LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
+                });
+                if potion_id.is_some() || custom_color.is_some() {
+                    let data = encode_potion_contents_payload(
+                        potion_id.map(|id| id as i64),
+                        custom_color,
+                        &[],
+                    );
                     comp_set(&mut out, COMP_POTION_CONTENTS, data);
                 }
             }
@@ -18219,5 +18247,22 @@ mod w26_player_commands_tests {
             Err(err) => panic!("predicate parse failed: {err}"),
         };
         assert_eq!(tests.len(), 3);
+    }
+
+    #[test]
+    fn give_potion_contents_parses_snbt_compound_and_shorthand() {
+        let snbt = parse_item_comps(
+            r#"minecraft:potion[minecraft:potion_contents={potion:"minecraft:water"}]"#,
+        );
+        let potion_item = name_to_item("potion").expect("potion item");
+        let stack = (potion_item, 1, snbt);
+        let decoded = live_potion_stack(&stack).expect("snbt potion_contents must decode");
+        assert_eq!(decoded.form, PotionForm::Drinkable);
+        assert_eq!(decoded.kind, PotionKind::Water);
+
+        let shorthand = parse_item_comps(r#"minecraft:potion[potion_contents="minecraft:awkward"]"#);
+        let decoded2 = live_potion_stack(&(potion_item, 1, shorthand))
+            .expect("shorthand potion_contents must decode");
+        assert_eq!(decoded2.kind, PotionKind::Awkward);
     }
 }
