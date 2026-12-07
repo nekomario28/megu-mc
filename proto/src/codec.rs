@@ -1710,7 +1710,9 @@ fn read_s2c(
             loop {
                 let byte = r.read_u8()?;
                 let slot = byte & 0x7f;
-                if slot > 5 {
+                // Vanilla 1.21.1 `EquipmentSlot` (`bsy`) has seven ordinals:
+                // 0..=5 (mainhand, offhand, feet, legs, chest, head) and 6 (`BODY`).
+                if slot > 6 {
                     return Err(ProtoError::InvalidDiscriminant {
                         value: i64::from(slot),
                         what: "equipment slot",
@@ -1811,7 +1813,8 @@ fn read_c2s(
             let server_address = r.read_string(255)?;
             let server_port = r.read_u16()?;
             let next_state = r.read_varint()?;
-            if !matches!(next_state, 1 | 2) {
+            // Vanilla 1.21.1 `ClientIntent` (`aii`): 1=STATUS, 2=LOGIN, 3=TRANSFER.
+            if !matches!(next_state, 1..=3) {
                 return Err(ProtoError::InvalidDiscriminant {
                     value: i64::from(next_state),
                     what: "handshake next state",
@@ -2044,6 +2047,23 @@ mod tests {
             c.decode_c2s_in(PacketPhase::Handshake, &frame),
             Err(ProtoError::InvalidDiscriminant { .. })
         ));
+    }
+
+    #[test]
+    fn handshake_accepts_transfer_intent() {
+        let c = codec();
+        let packet = C2SPacket::Handshake {
+            protocol_version: 767,
+            server_address: "transfer.example".into(),
+            server_port: 25565,
+            next_state: 3,
+        };
+        let mut frame = Vec::new();
+        c.encode_c2s(&packet, &mut frame).unwrap();
+        assert_eq!(
+            c.decode_c2s_in(PacketPhase::Handshake, &frame).unwrap(),
+            packet
+        );
     }
 
     #[test]
@@ -2320,15 +2340,47 @@ mod tests {
     }
 
     #[test]
+    fn set_equipment_accepts_body_slot_and_rejects_seven() {
+        let c = codec();
+        let packet = S2CPacket::SetEquipment {
+            entity_id: 42,
+            slots: vec![EquipmentSlot {
+                slot: 6,
+                item: ItemStack {
+                    item_id: 1,
+                    count: 1,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+            }],
+        };
+        assert_eq!(s2c_roundtrip(&c, &packet, PacketPhase::Play), packet);
+
+        let mut bad_body = WireWriter::new();
+        bad_body.write_varint(42);
+        bad_body.write_u8(7);
+        bad_body.write_varint(0);
+        let mut bad_frame = Vec::new();
+        write_frame(&mut bad_frame, 0x5b, bad_body.as_slice());
+        assert!(matches!(
+            c.decode_s2c_in(PacketPhase::Play, &bad_frame),
+            Err(ProtoError::InvalidDiscriminant {
+                value: 7,
+                what: "equipment slot",
+            })
+        ));
+    }
+
+    #[test]
     fn set_equipment_fail_closed() {
         let c = codec();
         // Truncated eid-only frame.
         let mut frame = Vec::new();
         write_frame(&mut frame, 0x5b, &[0x01]);
         assert!(c.decode_s2c_in(PacketPhase::Play, &frame).is_err());
-        // Slot out of range (> 5).
+        // Slot out of range (> 6).
         let mut frame = Vec::new();
-        write_frame(&mut frame, 0x5b, &[0x01, 0x06, 0x00]);
+        write_frame(&mut frame, 0x5b, &[0x01, 0x07, 0x00]);
         assert!(matches!(
             c.decode_s2c_in(PacketPhase::Play, &frame),
             Err(ProtoError::InvalidDiscriminant { .. })

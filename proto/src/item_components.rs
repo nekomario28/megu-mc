@@ -133,7 +133,8 @@ pub struct Enchantment {
 pub struct PotionEffect {
     pub id: u32,
     pub amplifier: u32,
-    pub duration: u32,
+    /// Effect duration in ticks; `-1` is Vanilla `MobEffectInstance.INFINITE_DURATION`.
+    pub duration: i32,
     pub ambient: bool,
     pub show_particles: bool,
     pub show_icon: bool,
@@ -143,7 +144,8 @@ pub struct PotionEffect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PotionEffectDetails {
     pub amplifier: u32,
-    pub duration: u32,
+    /// Effect duration in ticks; `-1` is Vanilla `MobEffectInstance.INFINITE_DURATION`.
+    pub duration: i32,
     pub ambient: bool,
     pub show_particles: bool,
     pub show_icon: bool,
@@ -420,7 +422,7 @@ pub enum VerifiedComponent {
         entries: Vec<AttributeModifier>,
         show_in_tooltip: bool,
     },
-    CustomModelData(u32),
+    CustomModelData(i32),
     EnchantmentGlintOverride(bool),
     Unbreakable(bool),
     Damage(u32),
@@ -430,7 +432,7 @@ pub enum VerifiedComponent {
         show_in_tooltip: bool,
     },
     MapColor(u32),
-    MapId(u32),
+    MapId(i32),
     MapDecorations(Vec<u8>),
     MapPostProcessing(u8),
     ChargedProjectiles(Vec<ItemStack>),
@@ -511,9 +513,29 @@ fn bound(value: usize, max: usize) -> Result<(), ProtoError> {
     }
 }
 
+/// Vanilla `MobEffectInstance.INFINITE_DURATION` (`brz.a = -1`): the
+/// `MobEffectInstance$Details` stream codec (`brz$b.b`) encodes `duration`
+/// as a signed `ByteBufCodecs.VAR_INT`, where `-1` denotes infinite duration.
+const INFINITE_EFFECT_DURATION: i32 = -1;
+
 fn positive_id(r: &mut WireReader<'_>) -> Result<u32, ProtoError> {
     let n = r.read_varint()?;
     u32::try_from(n).map_err(|_| invalid("negative component integer"))
+}
+
+fn read_effect_duration(r: &mut WireReader<'_>) -> Result<i32, ProtoError> {
+    let n = r.read_varint()?;
+    if n < INFINITE_EFFECT_DURATION {
+        return Err(invalid("effect duration below -1"));
+    }
+    Ok(n)
+}
+
+fn effect_duration_size(duration: i32) -> Result<usize, ProtoError> {
+    if duration < INFINITE_EFFECT_DURATION {
+        return Err(invalid("effect duration below -1"));
+    }
+    Ok(crate::wire::varint_len(duration))
 }
 
 fn read_string(r: &mut WireReader<'_>) -> Result<String, ProtoError> {
@@ -563,7 +585,7 @@ fn read_effect_details(
         return Err(invalid("potion effect nesting exceeds 16"));
     }
     let amplifier = positive_id(r)?;
-    let duration = positive_id(r)?;
+    let duration = read_effect_duration(r)?;
     let ambient = r.read_bool()?;
     let show_particles = r.read_bool()?;
     let show_icon = r.read_bool()?;
@@ -584,7 +606,7 @@ fn read_effect_details(
 
 fn write_effect_details(w: &mut WireWriter, details: &PotionEffectDetails) {
     w.write_varint(details.amplifier as i32);
-    w.write_varint(details.duration as i32);
+    w.write_varint(details.duration);
     w.write_bool(details.ambient);
     w.write_bool(details.show_particles);
     w.write_bool(details.show_icon);
@@ -1628,7 +1650,7 @@ fn effect_details_size(mut effect: &PotionEffectDetails) -> Result<usize, ProtoE
     for _ in 0..16 {
         add_size(
             &mut size,
-            integer_size(effect.amplifier)? + integer_size(effect.duration)? + 4,
+            integer_size(effect.amplifier)? + effect_duration_size(effect.duration)? + 4,
             MAX_COMPONENT_BYTES,
         )?;
         if let Some(hidden) = &effect.hidden {
@@ -1895,9 +1917,10 @@ fn verified_size(value: &VerifiedComponent) -> Result<usize, ProtoError> {
             }
             size = integer_size(*n)?;
         }
-        VerifiedComponent::MaxDamage(n)
-        | VerifiedComponent::CustomModelData(n)
-        | VerifiedComponent::MapId(n) => size = integer_size(*n)?,
+        VerifiedComponent::MaxDamage(n) => size = integer_size(*n)?,
+        VerifiedComponent::CustomModelData(n) | VerifiedComponent::MapId(n) => {
+            size = crate::wire::varint_len(*n);
+        }
         VerifiedComponent::CustomName(text) | VerifiedComponent::ItemName(text) => {
             size = text_size(text)?;
         }
@@ -2341,10 +2364,8 @@ impl VerifiedComponent {
             | Self::Recipes(nbt)
             | Self::Lock(nbt)
             | Self::ContainerLoot(nbt) => w.raw(nbt),
-            Self::MaxStackSize(value)
-            | Self::MaxDamage(value)
-            | Self::CustomModelData(value)
-            | Self::MapId(value) => w.write_varint(*value as i32),
+            Self::MaxStackSize(value) | Self::MaxDamage(value) => w.write_varint(*value as i32),
+            Self::CustomModelData(value) | Self::MapId(value) => w.write_varint(*value),
             Self::CustomName(raw) | Self::ItemName(raw) => w.raw(raw),
             Self::Lore(lines) => put_list(&mut w, lines, |w, line| w.raw(line)),
             Self::CanPlaceOn {
@@ -2629,7 +2650,7 @@ fn decode_from_reader(
             })?,
             show_in_tooltip: r.read_bool()?,
         },
-        "minecraft:custom_model_data" => VerifiedComponent::CustomModelData(positive_id(r)?),
+        "minecraft:custom_model_data" => VerifiedComponent::CustomModelData(r.read_varint()?),
         "minecraft:creative_slot_lock" => VerifiedComponent::CreativeSlotLock,
         // Vanilla `DataComponents.INTANGIBLE_PROJECTILE` is
         // `DataComponentType.builder().persistent(Unit.CODEC)` with no
@@ -2700,7 +2721,7 @@ fn decode_from_reader(
             damage_per_block: positive_id(r)?,
         }),
         "minecraft:map_color" => VerifiedComponent::MapColor(r.read_u32()?),
-        "minecraft:map_id" => VerifiedComponent::MapId(positive_id(r)?),
+        "minecraft:map_id" => VerifiedComponent::MapId(r.read_varint()?),
         "minecraft:map_decorations" => VerifiedComponent::MapDecorations(read_map_decorations(r)?),
         "minecraft:map_post_processing" => VerifiedComponent::MapPostProcessing(read_enum(r, 1)?),
         "minecraft:charged_projectiles" => {
@@ -3841,5 +3862,88 @@ mod tests {
         );
         // Unknown (modded) ids resolve to the shared guard.
         assert_eq!(component_byte_limit(10_000), MAX_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn potion_and_food_effects_accept_infinite_duration_and_reject_below_minus_one() {
+        let infinite_effect = PotionEffect {
+            id: 1,
+            amplifier: 0,
+            duration: -1,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+            hidden: Some(Box::new(super::PotionEffectDetails {
+                amplifier: 0,
+                duration: -1,
+                ambient: true,
+                show_particles: false,
+                show_icon: false,
+                hidden: None,
+            })),
+        };
+        let potion = VerifiedComponent::PotionContents(PotionContents {
+            potion: None,
+            custom_color: None,
+            effects: vec![infinite_effect.clone()],
+        });
+        let raw_potion = potion.to_raw().expect("infinite duration potion encodes");
+        assert_eq!(
+            VerifiedComponent::decode(&raw_potion).expect("infinite duration potion decodes"),
+            potion
+        );
+
+        let food = VerifiedComponent::Food(Food {
+            nutrition: 4,
+            saturation: 1.0,
+            can_always_eat: true,
+            seconds_to_eat: 1.6,
+            converts_to: None,
+            effects: vec![FoodEffect {
+                effect: infinite_effect,
+                probability: 1.0,
+            }],
+        });
+        let raw_food = food.to_raw().expect("infinite duration food encodes");
+        assert_eq!(
+            VerifiedComponent::decode(&raw_food).expect("infinite duration food decodes"),
+            food
+        );
+
+        let mut bad_wire = WireWriter::new();
+        bad_wire.write_bool(false); // no potion
+        bad_wire.write_bool(false); // no custom color
+        bad_wire.write_varint(1); // 1 effect
+        bad_wire.write_varint(1); // id
+        bad_wire.write_varint(0); // amplifier
+        bad_wire.write_varint(-2); // invalid duration < -1
+        bad_wire.write_bool(false);
+        bad_wire.write_bool(true);
+        bad_wire.write_bool(true);
+        bad_wire.write_bool(false);
+        let bad_raw = modded(
+            registered_id("minecraft:potion_contents"),
+            &bad_wire.into_vec(),
+        );
+        assert!(VerifiedComponent::decode(&bad_raw).is_err());
+    }
+
+    #[test]
+    fn custom_model_data_and_map_id_roundtrip_negative_varints() {
+        for value in [i32::MIN, -42, -1, 0, 1, i32::MAX] {
+            let cmd = VerifiedComponent::CustomModelData(value);
+            let raw_cmd = cmd.to_raw().expect("custom_model_data encodes");
+            assert_eq!(
+                VerifiedComponent::decode(&raw_cmd).expect("custom_model_data decodes"),
+                cmd
+            );
+
+            let map = VerifiedComponent::MapId(value);
+            let raw_map = map.to_raw().expect("map_id encodes");
+            assert_eq!(
+                VerifiedComponent::decode(&raw_map).expect("map_id decodes"),
+                map
+            );
+        }
     }
 }

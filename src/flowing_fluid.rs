@@ -1025,45 +1025,6 @@ fn run_flow<W: Reader>(
     }
     let down = (0, -1, 0);
     let below = add(p, down);
-    let below_state = cx.get(below)?;
-    if let LiquidCell::Fluid {
-        liquid: other,
-        level: other_level,
-    } = below_state
-    {
-        if other != liquid {
-            let reaction = match (liquid, other) {
-                // `LavaFluid.spreadTo(Direction.DOWN)` turns a water `LiquidBlock`
-                // below into `minecraft:stone`. Another modded fluid is not water,
-                // so it must not take this vanilla stone arm.
-                (Liquid::Vanilla(Kind::Lava), Liquid::Vanilla(Kind::Water)) => {
-                    Some(Reaction::Solidification(Solidification::Stone))
-                }
-                // Water spreading down onto lava.
-                (Liquid::Vanilla(Kind::Water), Liquid::Vanilla(Kind::Lava)) => {
-                    Some(Reaction::Solidification(if is_source_level(other_level) {
-                        Solidification::Obsidian
-                    } else {
-                        Solidification::Cobblestone
-                    }))
-                }
-                // A modded fluid consults its own contact table for what is below, and a
-                // vanilla fluid meeting one it has no rule for writes nothing.
-                _ => cx.custom_contact(below, is_source_level(current))?,
-            };
-            if let Some(reaction) = reaction {
-                cx.reactions.push((below, reaction));
-            }
-            // Either way the tick stops at the foreign fluid: vanilla always has a result
-            // here, and a modded fluid with no rule writes nothing rather than guessing.
-            return Ok(Flow {
-                writes: cx.writes,
-                reactions: cx.reactions,
-                updated_self,
-                self_rise,
-            });
-        }
-    }
     // `spread`'s DOWN gate is `canSpreadTo(level, pos, blockState, DOWN, below, belowState,
     // level.getFluidState(below), newLiquid.getType())` (`FlowingFluid.java:435-437`), whose
     // cell-level half is `canPassThrough` — `!isSourceBlockOfThisType(belowFluidState) &&
@@ -1071,7 +1032,9 @@ fn run_flow<W: Reader>(
     // `can_pass(p, DOWN)`: a *source* of this fluid below is already the full column and blocks
     // the fall, while a *flowing* cell of this fluid does not — `spreadTo` overwrites it with
     // the computed falling state, which is what turns a half-filled hole under a source into a
-    // cascade.
+    // cascade. Foreign fluids below (such as lava turning water into stone in
+    // `LavaFluid.spreadTo(Direction.DOWN)`) are gated by this same DOWN wall check and still
+    // run the `sourceNeighborCount >= 3` side-spread arm afterwards (`epc.a` offsets 40-102).
     //
     // One arm of vanilla's `canSpreadTo` is **not** modelled here: its first conjunct is
     // `belowFluidState.canBeReplacedWith(level, below, newLiquid.getType(), DOWN)
@@ -1087,7 +1050,39 @@ fn run_flow<W: Reader>(
     // needs a runtime oracle first. Recorded, not hidden: see `lane-rs-fluid-c-report.md`
     // (P2: `canSpreadTo`'s `canBeReplacedWith` arm).
     if cx.can_pass(p, down)? {
-        if let Some(next) = cx.new_liquid(below)? {
+        let below_state = cx.get(below)?;
+        if let LiquidCell::Fluid {
+            liquid: other,
+            level: other_level,
+        } = below_state
+        {
+            if other != liquid {
+                let reaction = match (liquid, other) {
+                    // `LavaFluid.spreadTo(Direction.DOWN)` turns a water `LiquidBlock`
+                    // below into `minecraft:stone`. Another modded fluid is not water,
+                    // so it must not take this vanilla stone arm.
+                    (Liquid::Vanilla(Kind::Lava), Liquid::Vanilla(Kind::Water)) => {
+                        Some(Reaction::Solidification(Solidification::Stone))
+                    }
+                    // Water spreading down onto lava.
+                    (Liquid::Vanilla(Kind::Water), Liquid::Vanilla(Kind::Lava)) => {
+                        Some(Reaction::Solidification(if is_source_level(other_level) {
+                            Solidification::Obsidian
+                        } else {
+                            Solidification::Cobblestone
+                        }))
+                    }
+                    // A modded fluid consults its own contact table for what is below, and a
+                    // vanilla fluid meeting one it has no rule for writes nothing.
+                    _ => cx.custom_contact(below, is_source_level(current))?,
+                };
+                if let Some(reaction) = reaction {
+                    cx.reactions.push((below, reaction));
+                }
+            } else if let Some(next) = cx.new_liquid(below)? {
+                cx.spread_to(below, next)?;
+            }
+        } else if let Some(next) = cx.new_liquid(below)? {
             cx.spread_to(below, next)?;
         }
         let mut sources = 0;
@@ -3521,5 +3516,37 @@ mod tests {
         assert_eq!(custom_fluid_by_name("  mymod:brine  "), Some(id));
         clear_custom_fluids();
         assert!(!custom_fluids().is_armed());
+    }
+
+    #[test]
+    fn downward_lava_water_solidification_respects_wall_and_spreads_sides_with_three_sources() {
+        // Case A: a closed DOWN face between lava above and water below stops
+        // downward solidification (`FlowingFluid.spread` `canSpreadTo` gate)
+        // and routes the source lava into horizontal spread instead.
+        let mut blocked_cells = open_floor();
+        blocked_cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+        blocked_cells.insert((0, 1, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        let mut blocked = WallWorld::new(blocked_cells);
+        blocked.close((0, 1, 0), (0, -1, 0));
+        let blocked_plan = tick(&mut blocked, (0, 1, 0), Kind::Lava, true, false).unwrap();
+        assert!(blocked_plan.solidifications.is_empty());
+        assert!(!blocked_plan.writes.is_empty());
+
+        // Case B: with an open DOWN face and >= 3 horizontal same-fluid
+        // sources, lava both solidifies water below into stone and spreads
+        // horizontally (`FlowingFluid.spread` `epc.a` offsets 69-102).
+        let mut open_cells = open_floor();
+        open_cells.insert((0, 0, 0), Cell::Fluid(fluid(Kind::Water, 0)));
+        open_cells.insert((0, 1, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        open_cells.insert((1, 1, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        open_cells.insert((-1, 1, 0), Cell::Fluid(fluid(Kind::Lava, 0)));
+        open_cells.insert((0, 1, 1), Cell::Fluid(fluid(Kind::Lava, 0)));
+        let mut open = WallWorld::new(open_cells);
+        let open_plan = tick(&mut open, (0, 1, 0), Kind::Lava, true, false).unwrap();
+        assert_eq!(
+            open_plan.solidifications,
+            vec![((0, 0, 0), Solidification::Stone)]
+        );
+        assert!(open_plan.writes.iter().any(|(pos, _)| *pos == (0, 1, -1)));
     }
 }

@@ -4573,6 +4573,29 @@ fn portal_can_replace<W: TemplateWorld>(
         && (placement == PortalPlacement::InNether || name != "minecraft:lava")
 }
 
+/// `Block.isFaceFull(state.getCollisionShape(level, pos), direction)` for horizontal
+/// directions (`2 = north`, `3 = south`, `4 = west`, `5 = east`).
+fn is_collision_face_full(reg: &BReg, state: u32, direction: u8) -> bool {
+    if reg.is_collision_shape_full_block(state) {
+        return true;
+    }
+    let rects: Vec<[f64; 4]> = reg
+        .collision_boxes(state)
+        .filter_map(|(min, max)| match direction {
+            2 if min[2] <= 1.0e-7 && max[2] > 1.0e-7 => Some([min[0], min[1], max[0], max[1]]),
+            3 if max[2] >= 1.0 - 1.0e-7 && min[2] < 1.0 - 1.0e-7 => {
+                Some([min[0], min[1], max[0], max[1]])
+            }
+            4 if min[0] <= 1.0e-7 && max[0] > 1.0e-7 => Some([min[2], min[1], max[2], max[1]]),
+            5 if max[0] >= 1.0 - 1.0e-7 && min[0] < 1.0 - 1.0e-7 => {
+                Some([min[2], min[1], max[2], max[1]])
+            }
+            _ => None,
+        })
+        .collect();
+    rects_cover(&rects, [0.0, 0.0, 1.0, 1.0])
+}
+
 /// `RuinedPortalPiece.maybeAddVine` (`a(RandomSource, LevelAccessor, BlockPos)`).
 fn maybe_vine<W: TemplateWorld>(world: &mut W, rng: &mut Xor, pos: Pos, reg: &BReg) {
     let state = world.get(pos.0, pos.1, pos.2);
@@ -4592,7 +4615,7 @@ fn maybe_vine<W: TemplateWorld>(world: &mut W, rng: &mut Xor, pos: Pos, reg: &BR
     if !reg.is_air(world.get(target.0, target.1, target.2)) {
         return;
     }
-    if !reg.is_collision_shape_full_block(state) {
+    if !is_collision_face_full(reg, state, direction) {
         return;
     }
     // `VineBlock.getPropertyForFace(direction.getOpposite())`.

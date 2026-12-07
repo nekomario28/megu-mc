@@ -1543,14 +1543,17 @@ impl Goal for MeleeAttackGoal {
         let target = ctx.target?;
         let reach_sq = f64::from((ctx.width * 2.0).powi(2) + target.width);
         let in_reach = entity_distance_sq(ctx.position, target.position) <= reach_sq;
-        let attack_target = if in_reach && self.attack_cooldown == 0 {
+        // Vanilla `MeleeAttackGoal.canPerformAttack` (`caw.b(btn)`): requires
+        // cooldown ready, reach, and `mob.getSensing().hasLineOfSight(target)`.
+        let can_attack = in_reach && target.line_of_sight;
+        let attack_target = if can_attack && self.attack_cooldown == 0 {
             self.attack_cooldown = 20;
             Some(target.entity_id)
         } else {
             None
         };
         Some(GoalOutput {
-            move_target: (!in_reach).then_some(target.position),
+            move_target: (!can_attack).then_some(target.position),
             look_target: Some(target.position),
             attack_target,
             ..GoalOutput::default()
@@ -1883,6 +1886,10 @@ impl BreakDoorGoal {
 
 impl Goal for BreakDoorGoal {
     goal_accessors!(GoalFlags::MOVE | GoalFlags::JUMP);
+    fn requires_update_every_tick(&self) -> bool {
+        // Inherited from `DoorInteractGoal.requiresUpdateEveryTick` (`cad.V_()`).
+        true
+    }
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.mob_griefing.check()
             && self.difficulty_test.check()
@@ -1893,9 +1900,15 @@ impl Goal for BreakDoorGoal {
             && self.difficulty_test.check()
             && self.break_time < DOOR_BREAK_TICKS
             && self.door.is_some_and(|(x, y, z)| {
-                ctx.world.is_some_and(|world| {
-                    world.path_type(x, y, z) == BlockPathType::DoorWoodClosed
-                })
+                // Vanilla `BreakDoorGoal.canContinueToUse` (`bzw.c()`):
+                // `doorPos.closerToCenterThan(mob.position(), 2.0)` (`kh.a`, strict `< 4.0`).
+                entity_distance_sq(
+                    ctx.position,
+                    (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                ) < 4.0
+                    && ctx.world.is_some_and(|world| {
+                        world.path_type(x, y, z) == BlockPathType::DoorWoodClosed
+                    })
             })
     }
     fn start(&mut self, ctx: &GoalContext<'_>) {
@@ -2122,7 +2135,9 @@ impl FleeSunGoal {
 impl Goal for FleeSunGoal {
     goal_accessors!(GoalFlags::MOVE);
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
-        self.daytime.check()
+        // Vanilla `FleeSunGoal.canUse` (`caf.b()`): returns false when `mob.getTarget() != null`.
+        ctx.target.is_none()
+            && self.daytime.check()
             && ctx.on_fire
             && mob_in_open_daylight(ctx, self.daytime)
             && self.find_shade(ctx).is_some()
@@ -2278,7 +2293,7 @@ impl RangedBowAttackGoal {
             hard: RuleProbe(difficulty_is_hard),
             seed,
             see_time: 0,
-            attack_time: 0,
+            attack_time: -1,
             bow_pull: 0,
             strafe_time: -1,
             strafe_clockwise: false,
@@ -2304,6 +2319,12 @@ impl Goal for RangedBowAttackGoal {
         let target = ctx.target?;
         let distance_sq = entity_distance_sq(ctx.position, target.position);
         let distance = distance_sq.sqrt();
+        // Vanilla `RangedBowAttackGoal.tick` (`cbm.a()` offsets 33-97):
+        // reset `seeTime` to 0 whenever line-of-sight flips across the `> 0` sign boundary.
+        let was_seeing = self.see_time > 0;
+        if target.line_of_sight != was_seeing {
+            self.see_time = 0;
+        }
         if target.line_of_sight {
             self.see_time = self.see_time.saturating_add(1);
         } else {
@@ -2391,7 +2412,7 @@ impl Goal for RangedBowAttackGoal {
     }
     fn stop(&mut self, _: &GoalContext<'_>) {
         self.see_time = 0;
-        self.attack_time = 0;
+        self.attack_time = -1;
         self.bow_pull = 0;
         self.strafe_time = -1;
     }
@@ -7199,5 +7220,146 @@ mod mob_ai_tests {
             });
             assert!(!goal.can_use(&ctx));
         }
+    }
+
+    #[test]
+    fn melee_attack_requires_line_of_sight_and_keeps_chasing_when_occluded() {
+        let mut selector = GoalSelector::default();
+        selector.add_goal(Box::new(MeleeAttackGoal::new(3)));
+        let mut occluded = target(7, 1.0, 0.0, 0.0);
+        occluded.line_of_sight = false;
+        let occluded_ctx = GoalContext {
+            target: Some(occluded),
+            ..GoalContext::default()
+        };
+        let out = selector.tick(&occluded_ctx);
+        assert_eq!(out.attack_target, None);
+        assert_eq!(out.move_target, Some((1.0, 0.0, 0.0)));
+
+        let visible_ctx = GoalContext {
+            target: Some(target(7, 1.0, 0.0, 0.0)),
+            ..GoalContext::default()
+        };
+        let hit = selector.tick(&visible_ctx);
+        assert_eq!(hit.attack_target, Some(7));
+        assert_eq!(hit.move_target, None);
+    }
+
+    #[test]
+    fn break_door_goal_ticks_every_game_tick_and_stops_when_pushed_away() {
+        let mut world = GridWorld::default();
+        world.set(0, 1, 1, BlockPathType::DoorWoodClosed);
+        let ctx = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            world: Some(&world),
+            ..GoalContext::default()
+        };
+        let mut goal = BreakDoorGoal::new(1);
+        goal.mob_griefing = RuleProbe(|| true);
+        goal.difficulty_test = RuleProbe(|| true);
+        assert!(goal.requires_update_every_tick());
+
+        let mut selector = GoalSelector::default();
+        selector.add_goal(Box::new(goal));
+        let mut destroyed_tick = None;
+        for tick in 1..=240 {
+            let out = if tick % 2 == 1 {
+                selector.tick(&ctx)
+            } else {
+                selector.tick_running_goals(&ctx, true)
+            };
+            if out.destroy_block == Some((0, 1, 1)) {
+                destroyed_tick = Some(tick);
+                break;
+            }
+        }
+        assert_eq!(destroyed_tick, Some(240));
+
+        // Pushing the mob out of vanilla's `closerToCenterThan(2.0)` radius
+        // stops door breaking immediately.
+        let mut pushed = BreakDoorGoal::new(1);
+        pushed.mob_griefing = RuleProbe(|| true);
+        pushed.difficulty_test = RuleProbe(|| true);
+        pushed.start(&ctx);
+        assert!(pushed.can_continue_to_use(&ctx));
+        let at_exact_radius = GoalContext {
+            position: (0.5, 1.5, 3.5),
+            ..ctx
+        };
+        assert!(!pushed.can_continue_to_use(&at_exact_radius));
+        let far_away = GoalContext {
+            position: (0.5, 1.0, 4.5),
+            ..ctx
+        };
+        assert!(!pushed.can_continue_to_use(&far_away));
+    }
+
+    #[test]
+    fn flee_sun_goal_yields_when_mob_has_active_target() {
+        let mut world = GridWorld::default();
+        world.set(3, 3, 0, BlockPathType::Blocked);
+        let mut flee = FleeSunGoal::new(3);
+        flee.daytime = RuleProbe(|| true);
+        let idle_sunlit = GoalContext {
+            position: (0.5, 1.0, 0.5),
+            on_fire: true,
+            world: Some(&world),
+            ..GoalContext::default()
+        };
+        assert!(flee.can_use(&idle_sunlit));
+        let combat_sunlit = GoalContext {
+            target: Some(target(9, 6.0, 1.0, 0.5)),
+            ..idle_sunlit
+        };
+        assert!(!flee.can_use(&combat_sunlit));
+    }
+
+    #[test]
+    fn ranged_bow_attack_resets_see_time_on_line_of_sight_transitions() {
+        let mut goal = RangedBowAttackGoal::new(4, 1.74, None, 7);
+        goal.hard = RuleProbe(|| false);
+        let visible = GoalContext {
+            position: (0.0, 1.0, 0.0),
+            target: Some(target(9, 10.0, 1.0, 0.0)),
+            ..GoalContext::default()
+        };
+        goal.start(&visible);
+        let mut last_visible_move = Some((0.0, 0.0, 0.0));
+        for _ in 0..100 {
+            last_visible_move = goal.tick(&visible).unwrap().move_target;
+        }
+        assert_eq!(goal.see_time, 100);
+        assert_eq!(last_visible_move, None);
+
+        // Losing line of sight resets `see_time` to 0 before decrementing, so
+        // the mob immediately resumes chasing instead of waiting 80+ ticks.
+        let mut hidden = target(9, 10.0, 1.0, 0.0);
+        hidden.line_of_sight = false;
+        let occluded = GoalContext {
+            target: Some(hidden),
+            ..visible
+        };
+        let first_occluded = goal.tick(&occluded).unwrap();
+        assert_eq!(goal.see_time, -1);
+        assert_eq!(first_occluded.move_target, Some((10.0, 1.0, 0.0)));
+
+        // After 60 more occluded ticks (`see_time == -61 < -60`), the bow draw
+        // cancels; regaining sight resets `see_time` to 0 before incrementing,
+        // so strafing resumes after 20 visible ticks instead of 81.
+        for _ in 0..60 {
+            goal.tick(&occluded);
+        }
+        assert_eq!(goal.see_time, -61);
+        assert_eq!(goal.bow_pull, 0);
+
+        let first_regained = goal.tick(&visible).unwrap();
+        assert_eq!(goal.see_time, 1);
+        assert_eq!(first_regained.move_target, Some((10.0, 1.0, 0.0)));
+        let mut move_at_20 = Some((0.0, 0.0, 0.0));
+        for _ in 1..20 {
+            move_at_20 = goal.tick(&visible).unwrap().move_target;
+        }
+        assert_eq!(goal.see_time, 20);
+        assert_eq!(move_at_20, None);
     }
 }

@@ -1170,8 +1170,8 @@ impl<'a> FC<'a> {
             Some(chunk) != active && world.pop_done.contains(&chunk)
         };
         let (cx, cz) = (x >> 4, z >> 4);
-        for sx in cx - 2..=cx + 2 {
-            for sz in cz - 2..=cz + 2 {
+        for sx in cx - 1..=cx + 1 {
+            for sz in cz - 1..=cz + 1 {
                 if completed((sx, sz))
                     && (-1..=1).all(|dx| (-1..=1).all(|dz| completed((sx + dx, sz + dz))))
                 {

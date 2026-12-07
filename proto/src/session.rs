@@ -360,7 +360,8 @@ impl ServerSession {
         let server_port = r.read_u16()?;
         let next_state = r.read_varint()?;
         r.finish()?;
-        if !matches!(next_state, 1 | 2) {
+        // Vanilla 1.21.1 `ClientIntent` (`aii`): 1=STATUS, 2=LOGIN, 3=TRANSFER.
+        if !matches!(next_state, 1..=3) {
             return Err(ProtoError::InvalidDiscriminant {
                 value: i64::from(next_state),
                 what: "handshake next state",
@@ -1276,5 +1277,30 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a[6] & 0xf0, 0x40);
         assert_eq!(a[8] & 0xc0, 0x80);
+    }
+
+    #[test]
+    fn handshake_transfer_intent_enters_login_phase() {
+        let mut s = ServerSession::new(cfg(true));
+        let outputs = s.on_frame(&handshake_frame(767, 3)).unwrap();
+        assert!(outputs.iter().any(|out| matches!(
+            out,
+            SessionOutput::Event(SessionEvent::Negotiated {
+                protocol_version: 767,
+                next_state: 3,
+                matched: true,
+                ..
+            })
+        )));
+        assert!(matches!(s.phase, SessionPhase::Login { .. }));
+
+        let mut bad = ServerSession::new(cfg(true));
+        assert!(matches!(
+            bad.on_frame(&handshake_frame(767, 4)),
+            Err(ProtoError::InvalidDiscriminant {
+                value: 4,
+                what: "handshake next state",
+            })
+        ));
     }
 }
