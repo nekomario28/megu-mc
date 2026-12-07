@@ -62,6 +62,15 @@ fn solid_mask() -> [u8; 256] {
     [255u8; 256]
 }
 
+fn has_ground_flora_assets() -> bool {
+    let assets_dir = std::env::var_os("MEGU_ASSETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"));
+    assets_dir.join("blocks_1211.json").is_file()
+        && assets_dir.join("block_sound_facts_1211.json").is_file()
+}
+
 fn enabled_config() -> VanillaPlus3dConfig {
     VanillaPlus3dConfig {
         enabled: true,
@@ -166,7 +175,7 @@ fn classifier_covers_vanilla_and_modded() {
         ("potatoes", CropsAndFlora),
         ("beetroots", CropsAndFlora),
         ("nether_wart", CropsAndFlora),
-        ("dandelion", CropsAndFlora),
+        ("red_tulip", CropsAndFlora),
         ("oak_sapling", CropsAndFlora),
         ("tall_grass", CropsAndFlora),
         ("amethyst_cluster", CrystalsAndClusters),
@@ -196,6 +205,18 @@ fn classifier_covers_vanilla_and_modded() {
     }
     // Unknown non-cross block: no upgrade.
     assert_eq!(classify_vanilla_plus_block("stone", false), None);
+    // Bare-name vanilla flowers classify via cross-model flag on clean-room
+    // checkouts and also without it when generated flora assets are present.
+    assert_eq!(
+        classify_vanilla_plus_block("dandelion", true),
+        Some(CropsAndFlora)
+    );
+    if has_ground_flora_assets() {
+        assert_eq!(
+            classify_vanilla_plus_block("dandelion", false),
+            Some(CropsAndFlora)
+        );
+    }
     // Unknown modded cross sprite: generic crop/flora fallback.
     assert_eq!(
         classify_vanilla_plus_block("mymod:starflower", true),

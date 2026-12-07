@@ -1386,12 +1386,12 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     // attack
     // `LeashFenceKnotEntity.hurt`: the knot breaks and every
     // tether it anchored detaches with its lead.
-    if let Some(same_dim) = leash_knots()
+    let leash_same_dim = leash_knots()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&target)
-        .map(|&(kdim, _)| kdim == attacker_dim)
-    {
+        .map(|&(kdim, _)| kdim == attacker_dim);
+    if let Some(same_dim) = leash_same_dim {
         if same_dim {
             break_leash_knot(target);
         }
@@ -1438,14 +1438,14 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     // PvP: target may be another player
     if target != me.eid {
         let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cdim) = generated_content()
+        let cart_dim = generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .iter()
             .find(|c| c.eid == target)
-            .map(generated_content::Cart::dim)
-        {
+            .map(generated_content::Cart::dim);
+        if let Some(cdim) = cart_dim {
             if cdim == attacker_dim && gm != 3 {
                 break_generated_cart(target, gm != 1);
             }

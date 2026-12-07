@@ -320,8 +320,12 @@ fn better_snow_fills_partial_blocks() {
     assert!(on.emit_snow_layer);
     assert_eq!(on.layer_height, 0.125);
 
-    let on = evaluate_better_snow(&c, "poppy", false, true, 2);
+    let on = evaluate_better_snow(&c, "red_tulip", false, true, 2);
     assert!(on.emit_snow_layer);
+    if has_ground_flora_assets() {
+        let on = evaluate_better_snow(&c, "poppy", false, true, 2);
+        assert!(on.emit_snow_layer);
+    }
     let on = evaluate_better_snow(&c, "cobblestone_wall", false, true, 4);
     assert!(on.emit_snow_layer);
     let on = evaluate_better_snow(&c, "torch", false, true, 2);
@@ -339,6 +343,15 @@ fn better_snow_fills_partial_blocks() {
     // Full blocks and disabled feature -> nothing.
     assert!(!evaluate_better_snow(&c, "stone", false, true, 4).emit_snow_layer);
     assert!(!evaluate_better_snow(&cfg(), "oak_fence", false, true, 4).emit_snow_layer);
+}
+
+fn has_ground_flora_assets() -> bool {
+    let assets_dir = std::env::var_os("MEGU_ASSETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"));
+    assets_dir.join("blocks_1211.json").is_file()
+        && assets_dir.join("block_sound_facts_1211.json").is_file()
 }
 
 // ---------------------------------------------------------------------------

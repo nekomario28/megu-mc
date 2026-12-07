@@ -923,8 +923,8 @@ check "property remapping cannot reuse positional state offsets" \
   setting_a_property_lower_than_its_current_value_stays_inside_the_block
 
 check "a predicate reads solidity, not replaceability" \
-  src/generation_providers.rs '        Pr::Solid => reg.is_solid(ctx.get(x, y, z)),' \
-  '        Pr::Solid => reg.is_replaceable(ctx.get(x, y, z)),' \
+  src/generation_providers.rs '            reg.is_solid(st) || reg.name_of(st) == "minecraft:cobweb"' \
+  '            reg.is_replaceable(st) || reg.name_of(st) == "minecraft:cobweb"' \
   provider_values_and_following_rng_match_pre_extraction
 
 check "block columns read native provider fields" \

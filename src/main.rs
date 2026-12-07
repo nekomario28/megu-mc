@@ -33941,6 +33941,17 @@ mod mineshaft_runtime_tests {
                 break;
             }
         }
+        // Acknowledge the initial 3x3 chunk batch (`0x0c` Chunk Batch Finished
+        // -> `0x08` Chunk Batch Received) so `run_play_session` does not trip
+        // `chunk_ack.timed_out()` (`ACK_TIMEOUT = 15s`) while the test runs.
+        loop {
+            let (pid, _) =
+                read_server_packet(&mut cli, deadline).expect("initial chunk batch finished");
+            if pid == 0x0c {
+                send_packet(&mut cli, 0x08, 9.0f32.to_be_bytes().to_vec()).unwrap();
+                break;
+            }
+        }
 
         let reg_deadline = Instant::now() + Duration::from_secs(2);
         let me = loop {
@@ -34001,9 +34012,15 @@ mod mineshaft_runtime_tests {
     fn wait_packet(rx: &mut TcpStream, target_id: i64) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let (pid, body) = read_server_packet(rx, deadline).expect("expected server packet");
+            let (pid, body) = read_server_packet(rx, deadline)
+                .unwrap_or_else(|| panic!("expected server packet 0x{target_id:02x}"));
             if pid == target_id {
                 return body;
+            }
+            if pid == 0x0c {
+                let _ = send_packet(rx, 0x08, 9.0f32.to_be_bytes().to_vec());
+            } else if pid == 0x26 {
+                let _ = send_packet(rx, 0x18, body);
             }
         }
     }
@@ -34020,7 +34037,7 @@ mod mineshaft_runtime_tests {
         crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 1.5, 0.0);
+        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 1.5, 180.0);
         forceloaded()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

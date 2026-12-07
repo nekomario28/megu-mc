@@ -1069,7 +1069,9 @@ fn installed_world_facts_supply_the_entity_rig_dimensions() {
     // Re-emit the artifact's own rows so the install perturbs exactly one id.
     // Without an artifact (clean-room) the document carries that row alone, and
     // every other id reads the clean-room table as it did before the install.
-    let mut rows: Vec<String> = world_facts_artifact()
+    let artifact = world_facts_artifact();
+    let has_artifact = artifact.is_some();
+    let mut rows: Vec<String> = artifact
         .map(|text| {
             install_entity_rig_facts_from_json(&text).expect("the generated artifact must parse")
         })
@@ -1092,19 +1094,30 @@ fn installed_world_facts_supply_the_entity_rig_dimensions() {
     let installed = install_entity_rig_facts_from_json(&facts_document(&rows.join(",")))
         .expect("the sentinel document must parse");
 
-    let bobber = installed.entity(129).expect("sentinel row");
+    // With `vanilla_world_facts_1211.json` on disk, canonical protocol-767
+    // order places `minecraft:fishing_bobber` at id 129; on a clean-room
+    // checkout without generated assets, `EntityRigFacts::parse` indexes rows
+    // positionally (slot 0 for this single-row sentinel document).
+    let bobber_id = installed
+        .index_of_path("fishing_bobber")
+        .expect("sentinel row must be indexed");
+    if has_artifact {
+        assert_eq!(bobber_id, 129);
+    }
+
+    let bobber = installed.entity(bobber_id).expect("sentinel row");
     assert_eq!((bobber.width, bobber.height), (3.5, 4.5));
     assert_eq!(bobber.eye_height, Some(4.25));
     assert!(bobber.fire_immune);
     assert_eq!(bobber.client_tracking_range, 12);
 
-    let spec = classify_entity_rig(129).expect("bobber rig");
+    let spec = classify_entity_rig(bobber_id).expect("bobber rig");
     assert_eq!(
         (spec.width, spec.height),
         (3.5, 4.5),
         "the installed row is the dimension the rig reports"
     );
-    assert_eq!(entity_eye_height(129), Some(4.25));
+    assert_eq!(entity_eye_height(bobber_id), Some(4.25));
 
     // An id the document omits keeps the pinned collision size, so the artifact
     // is a per-row override and not an all-or-nothing switch.

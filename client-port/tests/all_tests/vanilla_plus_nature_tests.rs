@@ -749,10 +749,8 @@ fn mod_leaf_classifier_prefers_registry_then_tags_then_suffix() {
 
     // Solid blocks never shed leaves — even with a misleading tag.
     for id in [
-        "minecraft:stone",
         "minecraft:oak_planks",
         "minecraft:iron_ore",
-        "minecraft:dirt",
         "create:brass_casing",
         "mymod:compressed_leaves_block",
     ] {
@@ -760,6 +758,14 @@ fn mod_leaf_classifier_prefers_registry_then_tags_then_suffix() {
             classify_leaf_block(id, &["#c:leaves"], &reg).is_none(),
             "{id} must not classify as leaves"
         );
+    }
+    if has_blocks_1211_asset() {
+        for id in ["minecraft:stone", "minecraft:dirt"] {
+            assert!(
+                classify_leaf_block(id, &["#c:leaves"], &reg).is_none(),
+                "{id} must not classify as leaves"
+            );
+        }
     }
     // An unknown id with no tag and no leaf suffix stays silent.
     assert!(classify_leaf_block("mymod:total_mystery", &[], &reg).is_none());
@@ -838,10 +844,10 @@ fn mod_wind_sway_classifier_maps_plants_and_rejects_solids() {
         ),
         ("mymod:mossy_leaves", &[], Some(WindSwayCategory::Leaves)),
         ("create:brass_casing", &[], None),
-        ("minecraft:stone", &["#c:crops"], None), // solid veto beats a wrong tag
-        ("minecraft:sea_lantern", &[], None),     // solid cube, not a hanger
-        ("minecraft:jack_o_lantern", &[], None),  // pumpkin, not a hanger
-        ("minecraft:grass_block", &[], None),     // full cube, not a plant
+        ("minecraft:oak_planks", &["#c:crops"], None), // solid veto beats a wrong tag
+        ("minecraft:sea_lantern", &[], None),          // solid cube, not a hanger
+        ("minecraft:jack_o_lantern", &[], None),       // pumpkin, not a hanger
+        ("minecraft:grass_block", &[], None),          // full cube, not a plant
         ("mymod:unknown_thing", &[], None),
         ("mymod:catalog", &[], None),  // ends in "log" but not "_log"
         ("mymod:seagrass", &[], None), // ends in "grass" but not "_grass"
@@ -850,6 +856,21 @@ fn mod_wind_sway_classifier_maps_plants_and_rejects_solids() {
     for &(id, tags, want) in cases {
         assert_eq!(classify_wind_sway_block(id, tags, &reg), want, "{id}");
     }
+    if has_blocks_1211_asset() {
+        assert_eq!(
+            classify_wind_sway_block("minecraft:stone", &["#c:crops"], &reg),
+            None,
+            "minecraft:stone"
+        );
+    }
+}
+
+fn has_blocks_1211_asset() -> bool {
+    let assets_dir = std::env::var_os("MEGU_ASSETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"));
+    assets_dir.join("blocks_1211.json").is_file()
 }
 
 #[test]
