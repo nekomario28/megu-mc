@@ -6191,11 +6191,19 @@ fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
             run.sort_by_key(|(y, _)| if up { *y } else { -*y });
             tips += run.len();
             let first_y = run[0].0;
-            let want_y = if up { floor_y + 1 } else { ceil_y - 1 };
-            assert_eq!(
-                first_y, want_y,
-                "a {want} tip at {px},{pz} must start at the span's own neighbour cell"
-            );
+            if up {
+                assert!(
+                    first_y == floor_y + 1 || first_y == floor_y,
+                    "an up tip at {px},{pz} must start at floor_y+1 ({}) or pool floor_y ({floor_y}), got {first_y}",
+                    floor_y + 1
+                );
+            } else {
+                assert_eq!(
+                    first_y,
+                    ceil_y - 1,
+                    "a down tip at {px},{pz} must start at the ceiling's own neighbour cell"
+                );
+            }
             let n = run.len() as i32;
             let mut expect: Vec<&str> = Vec::new();
             if n >= 3 {
@@ -6239,24 +6247,27 @@ fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
     assert_eq!((tips, blocks), (209, 675), "golden cell counts");
 }
 
-/// The same feature with a **water** span. `canPlacePool` wants base stone or water on
-/// all four sides and above the floor cell, which a dry gallery's air cannot provide -
-/// so a pool only appears in an already-wet column. The pool turns the floor endpoint
-/// into water and moves the column's floor one cell *down* into the rock, so the
-/// stalagmite that follows starts one cell lower than in the dry case, replaces the
-/// pool's own water, and is waterlogged. That lowered tip is what this pins.
+/// `canPlacePool` (`eby.b`) rejects a cell whose `pos.above()` already holds water fluid
+/// (`FluidTags.WATER`) and requires `#base_stone_overworld` or water on all four horizontal
+/// neighbours and `pos.below()`. A dry (air-filled) gallery satisfies this at the stone floor,
+/// turning the floor endpoint into water and moving the column's floor one cell *down* so the
+/// stalagmite starts at `floor_y` and is waterlogged; an already water-filled gallery rejects
+/// pool placement (`lowered == 0`).
 #[test]
 fn dripstone_cluster_pools_lower_the_stalagmite_into_the_water() {
-        // Touches process-global generator/registry state; serialized on the world guard.
-        let _guard = crate::world_guard();
+    // Touches process-global generator/registry state; serialized on the world guard.
+    let _guard = crate::world_guard();
     let reg = breg().unwrap();
     let cf = pack_cf("dripstone_cluster");
     let mut g = Gen::load(0, crate::name_to_state).expect("datapack");
-    let mut ctx = context(&mut g);
+    let air = reg.state_of("minecraft:air", None);
     let water = reg.state_of("minecraft:water", None);
     let (ox, oz, oy) = (8, 8, 64);
     let floor_y = 59;
-    dripstone_gallery(&mut ctx, ox, oz, floor_y, 7, water);
+
+    // Dry gallery: `pos.above()` is air and all 4 sides + `pos.below()` are stone -> pools form.
+    let mut ctx = context(&mut g);
+    dripstone_gallery(&mut ctx, ox, oz, floor_y, 7, air);
 
     let before = ctx.wr.clone();
     let mut rng = Xor::seed(31);
@@ -6281,8 +6292,7 @@ fn dripstone_cluster_pools_lower_the_stalagmite_into_the_water() {
             );
             lowered += 1;
         }
-        // Otherwise the column kept its water: that happens when the floor tip is not
-        // grown at all, and the two never share a cell.
+        // Otherwise the column kept its water or placed dripstone_block.
         assert!(
             reg.name_of(st) == "minecraft:water"
                 || reg.name_of(st) == "minecraft:pointed_dripstone"
@@ -6291,10 +6301,27 @@ fn dripstone_cluster_pools_lower_the_stalagmite_into_the_water() {
             reg.name_of(st)
         );
     }
-    println!("DRIPSTONE wet: lowered_tips={lowered} water_cells={water}");
+    println!("DRIPSTONE dry pools: lowered_tips={lowered}");
     assert!(
         lowered > 0,
-        "a water-filled span must produce pools for this seed"
+        "a dry gallery over stone must produce pools for this seed"
+    );
+
+    // Water-filled gallery: `pos.above()` holds water fluid -> `canPlacePool` rejects every cell.
+    let mut wet_ctx = context(&mut g);
+    dripstone_gallery(&mut wet_ctx, ox, oz, floor_y, 7, water);
+    let wet_before = wet_ctx.wr.clone();
+    let mut wet_rng = Xor::seed(31);
+    gen_cf(&cf, freg(), &mut wet_ctx, &mut wet_rng, (ox, oy, oz));
+    let wet_lowered = changed(&wet_before, &wet_ctx)
+        .into_iter()
+        .filter(|&((_, py, _), st)| {
+            py == floor_y && reg.name_of(st) == "minecraft:pointed_dripstone"
+        })
+        .count();
+    assert_eq!(
+        wet_lowered, 0,
+        "a water-filled gallery must reject pool placement because pos.above() is water"
     );
 }
 

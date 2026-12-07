@@ -1087,8 +1087,8 @@ check "the lake grid is anchored down only" \
   '            let anchor = (pos.0 - 8, pos.1 - 4, pos.2 - 8);' \
   feature::generation_contract_tests::lake_grid_anchor_is_down_only
 check "the vegetation patch walks its surface set in HashSet order" \
-  src/feature.rs '            let spread = (h ^ ((h as u32) >> 16) as i32) as u32;' \
-  '            let spread = i as u32;' \
+  src/feature.rs '            let h = spread_hash(p);' \
+  '            let h = self.size as i32;' \
   feature::generation_contract_tests::java_hashset_order_matches_java_util_hashset_iteration
 
 check "the ore vein radius matches vanilla's own output" \

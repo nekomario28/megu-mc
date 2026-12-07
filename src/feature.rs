@@ -1280,13 +1280,12 @@ fn drip_height(
     fp_clamped_normal(rng, mean, cfg.height_deviation as f32, 0.0, max as f32).trunc() as i32
 }
 
-/// `DripstoneClusterFeature.canBeAdjacentToWater` (`eby.a(dcx,jd)`): base stone, or a
-/// water fluid state (the port models water as a block, so the fluid test is a name
-/// test).
+/// `DripstoneClusterFeature.canBeAdjacentToWater` (`eby.a(dcx,jd)`): `#base_stone_overworld`
+/// or `state.getFluidState().is(FluidTags.WATER)` (`reg.has_water`).
 fn drip_can_be_adjacent_to_water(ctx: &mut FC, pos: (i32, i32, i32)) -> bool {
     let Some(reg) = breg() else { return false };
     let st = ctx.get(pos.0, pos.1, pos.2);
-    reg.in_tag(st, "minecraft:base_stone_overworld") || reg.name_of(st) == "minecraft:water"
+    reg.in_tag(st, "minecraft:base_stone_overworld") || reg.has_water(st)
 }
 
 /// `DripstoneClusterFeature.isLava` (`eby.a(dcz,jd)`). Note the decompiled call sites
@@ -1298,10 +1297,9 @@ fn drip_is_lava(ctx: &mut FC, pos: (i32, i32, i32)) -> bool {
     reg.name_of(ctx.get(pos.0, pos.1, pos.2)) == "minecraft:lava"
 }
 
-/// `DripstoneClusterFeature.canPlacePool` (`eby.b`). The water-below test is *negated*
-/// in the bytecode as it appears here: a cell that already has water under it is
-/// rejected, and the cell must instead be base stone / water on all four sides and
-/// above.
+/// `DripstoneClusterFeature.canPlacePool` (`eby.b`): reject if `pos` is water/dripstone or
+/// `pos.above()` (`jd.d()`) holds water fluid (`FluidTags.WATER`); otherwise all four horizontal
+/// neighbours and `pos.below()` (`jd.e()`) must satisfy `canBeAdjacentToWater`.
 fn drip_can_place_pool(ctx: &mut FC, pos: (i32, i32, i32)) -> bool {
     let Some(reg) = breg() else { return false };
     let n = reg.name_of(ctx.get(pos.0, pos.1, pos.2));
@@ -1311,7 +1309,7 @@ fn drip_can_place_pool(ctx: &mut FC, pos: (i32, i32, i32)) -> bool {
     {
         return false;
     }
-    if reg.name_of(ctx.get(pos.0, pos.1 - 1, pos.2)) == "minecraft:water" {
+    if reg.has_water(ctx.get(pos.0, pos.1 + 1, pos.2)) {
         return false;
     }
     // `Direction.Plane.HORIZONTAL` is NORTH, EAST, SOUTH, WEST.
@@ -1320,7 +1318,7 @@ fn drip_can_place_pool(ctx: &mut FC, pos: (i32, i32, i32)) -> bool {
             return false;
         }
     }
-    drip_can_be_adjacent_to_water(ctx, (pos.0, pos.1 + 1, pos.2))
+    drip_can_be_adjacent_to_water(ctx, (pos.0, pos.1 - 1, pos.2))
 }
 
 /// `DripstoneUtils.placeDripstoneBlockIfPossible` (`ebz.c(dcx,jd)`): a block in the
@@ -1564,12 +1562,12 @@ fn gen_iceberg(ctx: &mut FC, rng: &mut Xor, origin: (i32, i32, i32), state: u32)
         for dz in -k1..k1 {
             let mut y = -1;
             while y > -i1 {
-                // `Mth.floor((float)k1 * (1.0f - (float)Math.pow(y, 2.0) / ((float)i1 * 8.0f)))`:
-                // single-precision float arithmetic in `ecr.a(ecg)` bytecode (offsets 219..234).
+                // `Mth.ceil((float)k1 * (1.0f - (float)Math.pow(y, 2.0) / ((float)i1 * 8.0f)))`:
+                // single-precision float arithmetic in `ecr.a(ecg)` bytecode (offsets 452..475;
+                // `ayo.f(F)I` is `Mth.ceil`).
                 let r = if tall {
-                    (k1 as f32
-                        * (1.0f32 - (y as f64).powi(2) as f32 / (i1 as f32 * 8.0f32)))
-                    .floor() as i32
+                    (k1 as f32 * (1.0f32 - (y as f64).powi(2) as f32 / (i1 as f32 * 8.0f32)))
+                        .ceil() as i32
                 } else {
                     k1
                 };
@@ -1607,21 +1605,22 @@ fn iceberg_radius_ellipse(rng: &mut Xor, y: i32, max_height: i32, scale: i32) ->
         let v = if y < 3 + rng.next_bound(6) { y / 2 } else { y };
         f1 = (1.0 - v as f32 / (max_height as f32 * f * 0.4)) * scale as f32;
     }
-    (f1 / 2.0).floor() as i32
+    (f1 / 2.0).ceil() as i32
 }
 
 /// `heightDependentRadiusRound`: no draws. Same single-precision chain as the
-/// ellipse helper: `(1.0f - (float)pow(y, 2) / (float)maxHeight) * (float)scale`.
+/// ellipse helper: `(1.0f - (float)pow(y, 2) / (float)maxHeight) * (float)scale`,
+/// rounded with `Mth.ceil` (`ayo.f(F)I`).
 fn iceberg_radius_round(y: i32, max_height: i32, scale: i32) -> i32 {
     let f1 = (1.0f32 - (y as f64).powi(2) as f32 / max_height as f32) * scale as f32;
-    (f1 / 2.0).floor() as i32
+    (f1 / 2.0).ceil() as i32
 }
 
-/// `heightDependentRadiusSteep`: one `nextFloat`.
+/// `heightDependentRadiusSteep`: one `nextFloat`, rounded with `Mth.ceil` (`ayo.f(F)I`).
 fn iceberg_radius_steep(rng: &mut Xor, y: i32, max_height: i32, scale: i32) -> i32 {
     let f = 1.0 + rng.next_f32() / 2.0;
     let f1 = (1.0 - y as f32 / (max_height as f32 * f)) * scale as f32;
-    (f1 / 2.0).floor() as i32
+    (f1 / 2.0).ceil() as i32
 }
 
 /// `isIcebergState`: the feature's own three materials.
@@ -2067,19 +2066,21 @@ mod iceberg_parity_tests {
 
     /// `heightDependentRadiusRound` is a single-precision chain in the reference:
     /// `fconst_1`, `i2d` + `Math.pow`, `d2f`, `i2f`, `fdiv`, `fsub`, `fmul`, then
-    /// `fconst_2` + `fdiv` + `Mth.floor`. Widening the division to `f64` and rounding
-    /// once at the end lands on the other side of an integer for the cases below, which
-    /// is a whole block of radius.
+    /// `fconst_2` + `fdiv` + `Mth.ceil` (`ayo.f(F)I`). Widening the division to `f64`
+    /// or substituting `Mth.floor` lands on the wrong integer for the cases below,
+    /// shifting both the radius and the downstream RNG stream in `gen_iceberg`.
     #[test]
     fn iceberg_height_dependent_radius_round_stays_single_precision() {
-        // `(y, maxHeight, scale) -> radius`, computed from the float chain above.
-        // The first four differ from an `f64` division rounded once at the end.
+        // `(y, maxHeight, scale) -> radius`, verified against Vanilla 1.21.1 `ecr.b` / `ayo.f`.
+        // The first four differ from `f64::ceil`; `(1,3,6)`, `(2,5,10)`, `(0,12,11)` differ from `floor`.
         for (y, max_height, scale, want) in [
-            (1, 3, 6, 1),
-            (2, 5, 10, 0),
-            (2, 6, 12, 1),
-            (4, 6, 18, -16),
-            (0, 12, 11, 5),
+            (2, 3, 6, -1),
+            (1, 3, 9, 3),
+            (2, 3, 12, -2),
+            (4, 6, 18, -15),
+            (1, 3, 6, 2),
+            (2, 5, 10, 1),
+            (0, 12, 11, 6),
             (6, 12, 11, -11),
             (11, 11, 11, -55),
         ] {
@@ -7020,29 +7021,521 @@ fn gen_placed_feature_by_name(
 /// block in place but swaps which point receives which vegetation (`short_grass` vs
 /// `moss_carpet` land on each other's cells).
 ///
+/// Exact OpenJDK `java.util.HashSet<BlockPos>` (`HashMap`) iteration order for
+/// `VegetationPatchFeature` (`edt.class`) and `WaterloggedVegetationPatchFeature` (`edw.class`).
+///
 /// A bucket is `spread(hashCode) & (capacity - 1)`, where `spread(h) = h ^ (h >>> 16)` and
-/// `Vec3i.hashCode() = (y + z * 31) * 31 + x` (pinned from `kh.hashCode` bytecode). The table
-/// starts at 16 and doubles while `size > capacity * 0.75`; `HashMap` appends a new node to the
-/// end of its bin, so a bin keeps insertion order.
+/// `Vec3i.hashCode() = (y + z * 31) * 31 + x` (`kh.hashCode` bytecode), with `Vec3i.compareTo`
+/// ordering `(y, z, x)` (`kh.i`). Because `961 == 1 (mod 64)`, flat Lush Caves anti-diagonals
+/// `x + z = const` collide in the same bin mod 64 and hit `TREEIFY_THRESHOLD = 8` (9th entry in
+/// a bin): below `MIN_TREEIFY_CAPACITY = 64` `HashMap.treeifyBin` calls `resize()` early, and at
+/// `cap >= 64` it converts the bin into a red-black `TreeNode` and calls `moveRootToFront`, which
+/// reorders the bin's linked-list `next` chain and persists across subsequent `split`/`untreeify`.
 fn java_hashset_order(pts: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32)> {
-    let mut cap = 16usize;
-    while pts.len() > cap - cap / 4 {
-        cap *= 2;
+    const NONE: usize = usize::MAX;
+    const TREEIFY_THRESHOLD: usize = 8;
+    const UNTREEIFY_THRESHOLD: usize = 6;
+    const MIN_TREEIFY_CAPACITY: usize = 64;
+
+    if pts.is_empty() {
+        return Vec::new();
     }
-    let mut keyed: Vec<(usize, usize, (i32, i32, i32))> = pts
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| {
-            let h =
-                p.1.wrapping_add(p.2.wrapping_mul(31))
-                    .wrapping_mul(31)
-                    .wrapping_add(p.0);
-            let spread = (h ^ ((h as u32) >> 16) as i32) as u32;
-            ((spread as usize) & (cap - 1), i, p)
-        })
-        .collect();
-    keyed.sort_unstable_by_key(|&(bucket, ins, _)| (bucket, ins));
-    keyed.into_iter().map(|(_, _, p)| p).collect()
+
+    struct Node {
+        pos: (i32, i32, i32),
+        hash: i32,
+        next: usize,
+        prev: usize,
+        parent: usize,
+        left: usize,
+        right: usize,
+        red: bool,
+        is_tree: bool,
+    }
+
+    struct JavaHashMap {
+        nodes: Vec<Node>,
+        tab: Vec<usize>,
+        threshold: usize,
+        size: usize,
+    }
+
+    #[inline]
+    fn spread_hash(p: (i32, i32, i32)) -> i32 {
+        let h =
+            p.1.wrapping_add(p.2.wrapping_mul(31))
+                .wrapping_mul(31)
+                .wrapping_add(p.0);
+        h ^ ((h as u32) >> 16) as i32
+    }
+
+    #[inline]
+    fn cmp_pos(a: (i32, i32, i32), b: (i32, i32, i32)) -> std::cmp::Ordering {
+        (a.1, a.2, a.0).cmp(&(b.1, b.2, b.0))
+    }
+
+    impl JavaHashMap {
+        fn new(expected: usize) -> Self {
+            Self {
+                nodes: Vec::with_capacity(expected),
+                tab: Vec::new(),
+                threshold: 0,
+                size: 0,
+            }
+        }
+
+        fn alloc(&mut self, pos: (i32, i32, i32), hash: i32, next: usize, is_tree: bool) -> usize {
+            let idx = self.nodes.len();
+            self.nodes.push(Node {
+                pos,
+                hash,
+                next,
+                prev: NONE,
+                parent: NONE,
+                left: NONE,
+                right: NONE,
+                red: false,
+                is_tree,
+            });
+            idx
+        }
+
+        fn rotate_left(&mut self, mut root: usize, p: usize) -> usize {
+            if p != NONE {
+                let r = self.nodes[p].right;
+                if r != NONE {
+                    let rl = self.nodes[r].left;
+                    self.nodes[p].right = rl;
+                    if rl != NONE {
+                        self.nodes[rl].parent = p;
+                    }
+                    let pp = self.nodes[p].parent;
+                    self.nodes[r].parent = pp;
+                    if pp == NONE {
+                        root = r;
+                        self.nodes[r].red = false;
+                    } else if self.nodes[pp].left == p {
+                        self.nodes[pp].left = r;
+                    } else {
+                        self.nodes[pp].right = r;
+                    }
+                    self.nodes[r].left = p;
+                    self.nodes[p].parent = r;
+                }
+            }
+            root
+        }
+
+        fn rotate_right(&mut self, mut root: usize, p: usize) -> usize {
+            if p != NONE {
+                let l = self.nodes[p].left;
+                if l != NONE {
+                    let lr = self.nodes[l].right;
+                    self.nodes[p].left = lr;
+                    if lr != NONE {
+                        self.nodes[lr].parent = p;
+                    }
+                    let pp = self.nodes[p].parent;
+                    self.nodes[l].parent = pp;
+                    if pp == NONE {
+                        root = l;
+                        self.nodes[l].red = false;
+                    } else if self.nodes[pp].right == p {
+                        self.nodes[pp].right = l;
+                    } else {
+                        self.nodes[pp].left = l;
+                    }
+                    self.nodes[l].right = p;
+                    self.nodes[p].parent = l;
+                }
+            }
+            root
+        }
+
+        fn balance_insertion(&mut self, mut root: usize, mut x: usize) -> usize {
+            self.nodes[x].red = true;
+            loop {
+                let mut xp = self.nodes[x].parent;
+                if xp == NONE {
+                    self.nodes[x].red = false;
+                    return x;
+                }
+                let mut xpp = self.nodes[xp].parent;
+                if !self.nodes[xp].red || xpp == NONE {
+                    return root;
+                }
+                let xppl = self.nodes[xpp].left;
+                if xp == xppl {
+                    let xppr = self.nodes[xpp].right;
+                    if xppr != NONE && self.nodes[xppr].red {
+                        self.nodes[xppr].red = false;
+                        self.nodes[xp].red = false;
+                        self.nodes[xpp].red = true;
+                        x = xpp;
+                    } else {
+                        if x == self.nodes[xp].right {
+                            x = xp;
+                            root = self.rotate_left(root, x);
+                            xp = self.nodes[x].parent;
+                            xpp = if xp == NONE {
+                                NONE
+                            } else {
+                                self.nodes[xp].parent
+                            };
+                        }
+                        if xp != NONE {
+                            self.nodes[xp].red = false;
+                            if xpp != NONE {
+                                self.nodes[xpp].red = true;
+                                root = self.rotate_right(root, xpp);
+                            }
+                        }
+                    }
+                } else if xppl != NONE && self.nodes[xppl].red {
+                    self.nodes[xppl].red = false;
+                    self.nodes[xp].red = false;
+                    self.nodes[xpp].red = true;
+                    x = xpp;
+                } else {
+                    if x == self.nodes[xp].left {
+                        x = xp;
+                        root = self.rotate_right(root, x);
+                        xp = self.nodes[x].parent;
+                        xpp = if xp == NONE {
+                            NONE
+                        } else {
+                            self.nodes[xp].parent
+                        };
+                    }
+                    if xp != NONE {
+                        self.nodes[xp].red = false;
+                        if xpp != NONE {
+                            self.nodes[xpp].red = true;
+                            root = self.rotate_left(root, xpp);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn move_root_to_front(&mut self, root: usize) {
+            if root != NONE && !self.tab.is_empty() {
+                let idx = (self.tab.len() - 1) & (self.nodes[root].hash as u32 as usize);
+                let first = self.tab[idx];
+                if root != first {
+                    self.tab[idx] = root;
+                    let rp = self.nodes[root].prev;
+                    let rn = self.nodes[root].next;
+                    if rn != NONE {
+                        self.nodes[rn].prev = rp;
+                    }
+                    if rp != NONE {
+                        self.nodes[rp].next = rn;
+                    }
+                    if first != NONE {
+                        self.nodes[first].prev = root;
+                    }
+                    self.nodes[root].next = first;
+                    self.nodes[root].prev = NONE;
+                }
+            }
+        }
+
+        fn treeify(&mut self, hd: usize) {
+            let mut root = NONE;
+            let mut x = hd;
+            while x != NONE {
+                let next_x = self.nodes[x].next;
+                self.nodes[x].left = NONE;
+                self.nodes[x].right = NONE;
+                if root == NONE {
+                    self.nodes[x].parent = NONE;
+                    self.nodes[x].red = false;
+                    root = x;
+                } else {
+                    let k = self.nodes[x].pos;
+                    let h = self.nodes[x].hash;
+                    let mut p = root;
+                    loop {
+                        let ph = self.nodes[p].hash;
+                        let go_left = if ph > h {
+                            true
+                        } else if ph < h {
+                            false
+                        } else {
+                            !matches!(cmp_pos(k, self.nodes[p].pos), std::cmp::Ordering::Greater)
+                        };
+                        let xp = p;
+                        p = if go_left {
+                            self.nodes[p].left
+                        } else {
+                            self.nodes[p].right
+                        };
+                        if p == NONE {
+                            self.nodes[x].parent = xp;
+                            if go_left {
+                                self.nodes[xp].left = x;
+                            } else {
+                                self.nodes[xp].right = x;
+                            }
+                            root = self.balance_insertion(root, x);
+                            break;
+                        }
+                    }
+                }
+                x = next_x;
+            }
+            self.move_root_to_front(root);
+        }
+
+        fn untreeify(&mut self, hd: usize) -> usize {
+            let mut q = hd;
+            while q != NONE {
+                let n = &mut self.nodes[q];
+                n.is_tree = false;
+                n.prev = NONE;
+                n.parent = NONE;
+                n.left = NONE;
+                n.right = NONE;
+                n.red = false;
+                q = n.next;
+            }
+            hd
+        }
+
+        fn put_tree_val(&mut self, first: usize, h: i32, k: (i32, i32, i32)) -> bool {
+            let mut root = first;
+            while self.nodes[root].parent != NONE {
+                root = self.nodes[root].parent;
+            }
+            let mut p = root;
+            loop {
+                let ph = self.nodes[p].hash;
+                let go_left = if ph > h {
+                    true
+                } else if ph < h {
+                    false
+                } else {
+                    if self.nodes[p].pos == k {
+                        return false;
+                    }
+                    !matches!(cmp_pos(k, self.nodes[p].pos), std::cmp::Ordering::Greater)
+                };
+                let xp = p;
+                p = if go_left {
+                    self.nodes[p].left
+                } else {
+                    self.nodes[p].right
+                };
+                if p == NONE {
+                    let xpn = self.nodes[xp].next;
+                    let x = self.alloc(k, h, xpn, true);
+                    if go_left {
+                        self.nodes[xp].left = x;
+                    } else {
+                        self.nodes[xp].right = x;
+                    }
+                    self.nodes[xp].next = x;
+                    self.nodes[x].parent = xp;
+                    self.nodes[x].prev = xp;
+                    if xpn != NONE {
+                        self.nodes[xpn].prev = x;
+                    }
+                    let new_root = self.balance_insertion(root, x);
+                    self.move_root_to_front(new_root);
+                    return true;
+                }
+            }
+        }
+
+        fn resize(&mut self) {
+            let old_cap = self.tab.len();
+            let (new_cap, new_thr) = if old_cap == 0 {
+                (16usize, 12usize)
+            } else {
+                (old_cap << 1, self.threshold << 1)
+            };
+            self.threshold = new_thr;
+            let old_tab = std::mem::replace(&mut self.tab, vec![NONE; new_cap]);
+            if old_cap == 0 {
+                return;
+            }
+            for (j, &e) in old_tab.iter().enumerate() {
+                if e == NONE {
+                    continue;
+                }
+                if self.nodes[e].next == NONE {
+                    let idx = (self.nodes[e].hash as u32 as usize) & (new_cap - 1);
+                    self.tab[idx] = e;
+                } else if self.nodes[e].is_tree {
+                    let (mut lo_head, mut lo_tail, mut hi_head, mut hi_tail) =
+                        (NONE, NONE, NONE, NONE);
+                    let (mut lc, mut hc) = (0usize, 0usize);
+                    let mut cur = e;
+                    while cur != NONE {
+                        let next_c = self.nodes[cur].next;
+                        self.nodes[cur].next = NONE;
+                        if (self.nodes[cur].hash as u32 as usize) & old_cap == 0 {
+                            self.nodes[cur].prev = lo_tail;
+                            if lo_tail == NONE {
+                                lo_head = cur;
+                            } else {
+                                self.nodes[lo_tail].next = cur;
+                            }
+                            lo_tail = cur;
+                            lc += 1;
+                        } else {
+                            self.nodes[cur].prev = hi_tail;
+                            if hi_tail == NONE {
+                                hi_head = cur;
+                            } else {
+                                self.nodes[hi_tail].next = cur;
+                            }
+                            hi_tail = cur;
+                            hc += 1;
+                        }
+                        cur = next_c;
+                    }
+                    if lo_head != NONE {
+                        if lc <= UNTREEIFY_THRESHOLD {
+                            self.tab[j] = self.untreeify(lo_head);
+                        } else {
+                            self.tab[j] = lo_head;
+                            if hi_head != NONE {
+                                self.treeify(lo_head);
+                            }
+                        }
+                    }
+                    if hi_head != NONE {
+                        if hc <= UNTREEIFY_THRESHOLD {
+                            self.tab[j + old_cap] = self.untreeify(hi_head);
+                        } else {
+                            self.tab[j + old_cap] = hi_head;
+                            if lo_head != NONE {
+                                self.treeify(hi_head);
+                            }
+                        }
+                    }
+                } else {
+                    let (mut lo_head, mut lo_tail, mut hi_head, mut hi_tail) =
+                        (NONE, NONE, NONE, NONE);
+                    let mut cur = e;
+                    while cur != NONE {
+                        let next_c = self.nodes[cur].next;
+                        if (self.nodes[cur].hash as u32 as usize) & old_cap == 0 {
+                            if lo_tail == NONE {
+                                lo_head = cur;
+                            } else {
+                                self.nodes[lo_tail].next = cur;
+                            }
+                            lo_tail = cur;
+                        } else {
+                            if hi_tail == NONE {
+                                hi_head = cur;
+                            } else {
+                                self.nodes[hi_tail].next = cur;
+                            }
+                            hi_tail = cur;
+                        }
+                        cur = next_c;
+                    }
+                    if lo_tail != NONE {
+                        self.nodes[lo_tail].next = NONE;
+                        self.tab[j] = lo_head;
+                    }
+                    if hi_tail != NONE {
+                        self.nodes[hi_tail].next = NONE;
+                        self.tab[j + old_cap] = hi_head;
+                    }
+                }
+            }
+        }
+
+        fn treeify_bin(&mut self, h: i32) {
+            if self.tab.len() < MIN_TREEIFY_CAPACITY {
+                self.resize();
+            } else {
+                let idx = (self.tab.len() - 1) & (h as u32 as usize);
+                let e = self.tab[idx];
+                if e != NONE {
+                    let (mut hd, mut tl) = (NONE, NONE);
+                    let mut cur = e;
+                    while cur != NONE {
+                        let next_c = self.nodes[cur].next;
+                        self.nodes[cur].is_tree = true;
+                        self.nodes[cur].prev = tl;
+                        if tl == NONE {
+                            hd = cur;
+                        } else {
+                            self.nodes[tl].next = cur;
+                        }
+                        tl = cur;
+                        cur = next_c;
+                    }
+                    self.tab[idx] = hd;
+                    if hd != NONE {
+                        self.treeify(hd);
+                    }
+                }
+            }
+        }
+
+        fn insert(&mut self, p: (i32, i32, i32)) {
+            let h = spread_hash(p);
+            if self.tab.is_empty() {
+                self.resize();
+            }
+            let idx = (self.tab.len() - 1) & (h as u32 as usize);
+            let first = self.tab[idx];
+            let inserted = if first == NONE {
+                self.tab[idx] = self.alloc(p, h, NONE, false);
+                true
+            } else if self.nodes[first].hash == h && self.nodes[first].pos == p {
+                false
+            } else if self.nodes[first].is_tree {
+                self.put_tree_val(first, h, p)
+            } else {
+                let mut cur = first;
+                let mut bin_count = 0usize;
+                loop {
+                    let e = self.nodes[cur].next;
+                    if e == NONE {
+                        let n = self.alloc(p, h, NONE, false);
+                        self.nodes[cur].next = n;
+                        if bin_count >= TREEIFY_THRESHOLD - 1 {
+                            self.treeify_bin(h);
+                        }
+                        break true;
+                    }
+                    if self.nodes[e].hash == h && self.nodes[e].pos == p {
+                        break false;
+                    }
+                    cur = e;
+                    bin_count += 1;
+                }
+            };
+            if inserted {
+                self.size += 1;
+                if self.size > self.threshold {
+                    self.resize();
+                }
+            }
+        }
+    }
+
+    let mut map = JavaHashMap::new(pts.len());
+    for &p in pts {
+        map.insert(p);
+    }
+    let mut out = Vec::with_capacity(map.size);
+    for &head in &map.tab {
+        let mut cur = head;
+        while cur != NONE {
+            out.push(map.nodes[cur].pos);
+            cur = map.nodes[cur].next;
+        }
+    }
+    out
 }
 
 /// `VEG_COL_TRACE=cx,cz`: every candidate column of a vegetation patch whose origin is in that
@@ -15428,6 +15921,64 @@ mod placement_resample_and_ice_basalt_shape_tests {
             basalt,
             "the |dx| * |dz| product is 6, so this seed's draw of 2 accepts the cell; \
              the squared-distance reading would reject it"
+        );
+    }
+
+    /// `HashMap.treeifyBin` resizes the table early when a bin reaches `TREEIFY_THRESHOLD` (9th
+    /// entry in one bin) while `capacity < MIN_TREEIFY_CAPACITY` (64). With 8 anti-diagonal
+    /// points in bin 14 (mod 32) plus `(116, 0, 200)` (bin 14 mod 16, bin 30 mod 32) as the 9th
+    /// entry and `(101, 0, 200)` (bin 15 mod 32) as the 10th, the flat capacity-16 sort puts
+    /// `(116, 0, 200)` before `(101, 0, 200)`, whereas OpenJDK `HashSet<BlockPos>` resizes to 32
+    /// and emits `(101, 0, 200)` before `(116, 0, 200)`.
+    #[test]
+    fn java_hashset_order_early_resizes_below_min_treeify_capacity() {
+        let mut pts: Vec<(i32, i32, i32)> = (0..8).map(|k| (100 + k, 0, 200 - k)).collect();
+        pts.push((116, 0, 200));
+        pts.push((101, 0, 200));
+        let ord = java_hashset_order(&pts);
+        assert_eq!(
+            &ord[ord.len() - 2..],
+            &[(101, 0, 200), (116, 0, 200)],
+            "early resize at cap=16 -> 32 must place bin 15 before bin 30"
+        );
+    }
+
+    /// At `capacity >= MIN_TREEIFY_CAPACITY` (64), `HashMap.treeifyBin` builds a red-black
+    /// `TreeNode` ordered by `(hash, Vec3i.compareTo)` and calls `moveRootToFront`, reordering
+    /// the bin's linked-list `next` chain; subsequent `putTreeVal` inserts after its BST parent
+    /// and again moves the root to front. Pinned against OpenJDK `java.util.HashSet<BlockPos>`
+    /// (reproducing the W41 `(24, 177)` Patch #0 lush-cave ceiling vine swap).
+    #[test]
+    fn java_hashset_order_treeifies_and_moves_root_to_front_at_cap_64() {
+        let mut pts: Vec<(i32, i32, i32)> = (1..=25).map(|i| (i, 1, 0)).collect();
+        pts.extend((0..9).map(|k| (100 + k, 0, 200 - k)));
+        let ord = java_hashset_order(&pts);
+        let b46: Vec<(i32, i32, i32)> = ord
+            .into_iter()
+            .filter(|&(x, y, z)| {
+                let h = y
+                    .wrapping_add(z.wrapping_mul(31))
+                    .wrapping_mul(31)
+                    .wrapping_add(x);
+                let sp = (h ^ ((h as u32) >> 16) as i32) as u32;
+                (sp & 63) == 46
+            })
+            .collect();
+        assert_eq!(
+            b46,
+            vec![
+                (103, 0, 197),
+                (15, 1, 0),
+                (108, 0, 192),
+                (100, 0, 200),
+                (101, 0, 199),
+                (102, 0, 198),
+                (104, 0, 196),
+                (105, 0, 195),
+                (106, 0, 194),
+                (107, 0, 193),
+            ],
+            "bin 46 at cap=64 must match OpenJDK treeifyBin + putTreeVal + moveRootToFront order"
         );
     }
 }

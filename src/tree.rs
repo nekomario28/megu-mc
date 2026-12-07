@@ -33,6 +33,9 @@ struct TreeTables {
     /// Pre-resolved `schedule_leaf_edge_state` inputs: `0` means not a `*_leaves` with `distance`.
     edge_leaf_dist: Box<[u8]>,
     edge_leaf_default: Box<[u32]>,
+    /// Block IDs whose `updateShape` can respond to an adjacent tree voxel in
+    /// `StructureTemplate.updateShapeAtEdge` (double plants, walls, fences, stairs, panes/bars).
+    edge_shape_blocks: [u64; BLOCK_BITSET_WORDS],
 }
 
 fn fill_tag_bitset(reg: &BReg, tag: &str) -> [u64; BLOCK_BITSET_WORDS] {
@@ -82,11 +85,30 @@ impl TreeTables {
         let mut dist_states: Vec<[u32; 7]> = Vec::new();
         let mut edge_leaf_dist = vec![0u8; n];
         let mut edge_leaf_default = vec![0u32; n];
+        let mut edge_shape_blocks = [0u64; BLOCK_BITSET_WORDS];
+        for tag in ["minecraft:walls", "minecraft:fences", "minecraft:stairs"] {
+            let bits = fill_tag_bitset(reg, tag);
+            for i in 0..BLOCK_BITSET_WORDS {
+                edge_shape_blocks[i] |= bits[i];
+            }
+        }
         const NUMS: [&str; 7] = ["1", "2", "3", "4", "5", "6", "7"];
         for st in 0..state_count {
             let si = st as usize;
             if let Some(d) = reg.distance_from_log(st) {
                 dist_of_state[si] = d;
+            }
+            if let Some(bi) = reg.block_id_of(st) {
+                let idx = (bi as usize) >> 6;
+                if idx < BLOCK_BITSET_WORDS {
+                    let name = reg.name_of(st);
+                    if reg.is_double_plant(st)
+                        || name.ends_with("_pane")
+                        || name == "minecraft:iron_bars"
+                    {
+                        edge_shape_blocks[idx] |= 1u64 << (bi & 63);
+                    }
+                }
             }
             if let Some(d_str) = reg.get_prop(st, "distance") {
                 if dist_states.len() < u16::MAX as usize {
@@ -124,6 +146,7 @@ impl TreeTables {
             dist_states,
             edge_leaf_dist: edge_leaf_dist.into_boxed_slice(),
             edge_leaf_default: edge_leaf_default.into_boxed_slice(),
+            edge_shape_blocks,
         }
     }
 
@@ -2903,6 +2926,23 @@ fn handle_edge_face_cached(
         if let Some(st) = vine_edge_state(ctx, reg, q, outside, direction ^ 1) {
             ctx.set(q.0, q.1, q.2, st);
             cache[q_idx] = st;
+        }
+    } else if reg
+        .block_id_of(outside)
+        .is_some_and(|bi| bitset_has(&tables.edge_shape_blocks, bi))
+    {
+        if let Some(st) = crate::structure_template::update_tree_edge_outside(
+            reg,
+            outside,
+            direction ^ 1,
+            inside,
+            ctx,
+            q,
+        ) {
+            if st != outside {
+                ctx.set(q.0, q.1, q.2, st);
+                cache[q_idx] = st;
+            }
         }
     }
 }
