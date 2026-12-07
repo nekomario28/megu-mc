@@ -1164,6 +1164,8 @@ def main() -> int:
             rep_s, rep_r = min(members, key=lambda pair: _scenario_size(pair[0]))
             if args.shrink_rounds > 0:
                 shrunk_s, shrunk_r = delta_shrink(rep_s, sig, evaluator.evaluate, max_rounds=args.shrink_rounds)
+                if not shrunk_r["failures"]:
+                    shrunk_s, shrunk_r = rep_s, rep_r
             else:
                 shrunk_s, shrunk_r = rep_s, rep_r
             matching_fail = next((f for f in shrunk_r["failures"] if f["signature"] == sig), shrunk_r["failures"][0])

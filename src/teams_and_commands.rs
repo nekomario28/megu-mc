@@ -3216,6 +3216,28 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     "HandItems",
                     extra("HandItems").cloned().unwrap_or(default_hand),
                 );
+                let default_attributes = if spec
+                    .and_then(|s| entity_type_fact_row(s.name))
+                    .and_then(|row| row.get("can_pick_up_loot_owner").map(J::str))
+                    == Some("net.minecraft.world.entity.monster.Zombie")
+                {
+                    let mut entry = BTreeMap::new();
+                    entry.insert(
+                        NbtString::text("base"),
+                        ExecTag::Double(f64::from(0.23f32).to_bits()),
+                    );
+                    entry.insert(
+                        NbtString::text("id"),
+                        ExecTag::String(NbtString::text("minecraft:generic.movement_speed")),
+                    );
+                    ExecTag::List(10, vec![ExecTag::Compound(entry)])
+                } else {
+                    ExecTag::List(10, Vec::new())
+                };
+                put(
+                    "attributes",
+                    extra("attributes").cloned().unwrap_or(default_attributes),
+                );
             }
             if is_mob {
                 let default_can_pick_up = spec.is_some_and(|spec| {
@@ -3311,6 +3333,10 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             put(
                                 "InWaterTime",
                                 extra("InWaterTime").cloned().unwrap_or(ExecTag::Int(-1)),
+                            );
+                            put(
+                                "IsBaby",
+                                extra("IsBaby").cloned().unwrap_or(ExecTag::Byte(0)),
                             );
                         }
                         if row.get("can_pick_up_loot_owner").map(J::str)

@@ -11806,6 +11806,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     mob
                 };
                 if let Some(tag) = &nbt {
+                    // Vanilla `SummonCommand` skips `Mob.finalizeSpawn` whenever
+                    // explicit NBT is supplied, so the mob starts bare-handed
+                    // rather than receiving default spawn equipment on first view.
+                    mob_equipment()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(mob.eid)
+                        .or_default();
                     summon_apply_mob_nbt(&mob, tag);
                 }
             }

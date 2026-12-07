@@ -2136,7 +2136,8 @@ fn run_play_session(session: PlaySession) {
                 0x02 => play_c2s_change_difficulty(&mut cx, &b),
                 0x08 => play_c2s_chunk_batch_received(&mut cx, &b),
                 0x0a => play_c2s_client_information(&mut cx, &b),
-                id if id == i64::from(brigadier_wire::SERVERBOUND_COMMAND_SUGGESTION) => {
+                0x0b => {
+                    debug_assert_eq!(0x0b, brigadier_wire::SERVERBOUND_COMMAND_SUGGESTION);
                     play_c2s_command_suggestion(&mut cx, &b)
                 }
                 0x1a | 0x1b => play_c2s_player_movement(&mut cx, pid, &b),

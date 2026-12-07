@@ -37,6 +37,7 @@ EXPECTED_CRATES = (
     "proto",
     "state-store",
     "server-files",
+    "command",
     "core",
     "wasm-mod-runtime",
 )
