@@ -171,6 +171,185 @@ fn parse_item_comps(arg: &str) -> Comps {
             "hide_tooltip" => {
                 comp_set(&mut out, COMP_HIDE_TOOLTIP, Vec::new());
             }
+            "hide_additional_tooltip" => {
+                comp_set(&mut out, COMP_HIDE_ADDITIONAL_TOOLTIP, Vec::new());
+            }
+            "rarity" => {
+                let name = v.trim().trim_matches(['\'', '"']);
+                if let Some(id) = encode_rarity_name(name) {
+                    comp_set_varint(&mut out, COMP_RARITY, id);
+                }
+            }
+            "base_color" => {
+                let name = v.trim().trim_matches(['\'', '"']);
+                if let Some(id) = encode_base_color_name(name) {
+                    comp_set_varint(&mut out, COMP_BASE_COLOR, id);
+                }
+            }
+            "note_block_sound" => {
+                let sound = v.trim().trim_matches(['\'', '"']);
+                if !sound.is_empty() {
+                    let mut data = Vec::new();
+                    comp_write_string(&mut data, sound);
+                    comp_set(&mut out, COMP_NOTE_BLOCK_SOUND, data);
+                }
+            }
+            "attribute_modifiers" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_attribute_modifiers_nbt(&tag) {
+                            comp_set(&mut out, COMP_ATTRIBUTE_MODIFIERS, data);
+                        }
+                    }
+                }
+            }
+            "bundle_contents" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_bundle_contents_nbt(&tag, 0) {
+                            comp_set(&mut out, COMP_BUNDLE_CONTENTS, data);
+                        }
+                    }
+                }
+            }
+            "container" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_container_nbt(&tag, 0) {
+                            comp_set(&mut out, COMP_CONTAINER, data);
+                        }
+                    }
+                }
+            }
+            "dyed_color" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_dyed_color_nbt(&tag) {
+                            comp_set(&mut out, COMP_DYED_COLOR, data);
+                        }
+                    }
+                }
+            }
+            "jukebox_playable" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = jukebox_playable_data(&tag) {
+                            comp_set(&mut out, COMP_JUKEBOX_PLAYABLE, data);
+                        }
+                    }
+                }
+            }
+            "instrument" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_instrument_nbt(&tag) {
+                            comp_set(&mut out, COMP_INSTRUMENT, data);
+                        }
+                    }
+                }
+            }
+            "bees" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_bees_nbt(&tag) {
+                            comp_set(&mut out, COMP_BEES, data);
+                        }
+                    }
+                }
+            }
+            "trim" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_trim_nbt(&tag) {
+                            comp_set(&mut out, COMP_TRIM, data);
+                        }
+                    }
+                }
+            }
+            "recipes" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_recipes_nbt(&tag) {
+                            comp_set(&mut out, COMP_RECIPES, data);
+                        }
+                    }
+                }
+            }
+            "debug_stick_state" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
+                            comp_set(&mut out, COMP_DEBUG_STICK_STATE, bytes);
+                        }
+                    }
+                }
+            }
+            "custom_data" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        let compound = match tag {
+                            c @ ExecTag::Compound(_) => Some(c),
+                            ExecTag::String(s) => s.to_utf8().ok().and_then(|txt| {
+                                let mut inner = brigadier::StringReader::new(&txt);
+                                match execute_read_snbt(&mut inner, 0) {
+                                    Some(c @ ExecTag::Compound(_)) if !inner.can_read() => Some(c),
+                                    _ => None,
+                                }
+                            }),
+                            _ => None,
+                        };
+                        if let Some(c) = compound {
+                            if let Ok(bytes) = crate::nbt::write_network_nbt(&c) {
+                                comp_set(&mut out, COMP_CUSTOM_DATA, bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            "firework_explosion" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_firework_explosion_nbt(&tag) {
+                            comp_set(&mut out, COMP_FIREWORK_EXPLOSION, data);
+                        }
+                    }
+                }
+            }
+            "block_state" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_block_state_nbt(&tag) {
+                            comp_set(&mut out, COMP_BLOCK_STATE, data);
+                        }
+                    }
+                }
+            }
             "ominous_bottle_amplifier" => {
                 if let Ok(n) = v.trim().parse::<i64>() {
                     comp_set_varint(&mut out, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);

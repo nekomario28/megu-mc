@@ -6674,6 +6674,8 @@ fn loot_trim_holder_ids() -> std::sync::Arc<LootTrimHolderIds> {
 struct LootTrimHolderIds {
     material: std::collections::HashMap<String, i64>,
     pattern: std::collections::HashMap<String, i64>,
+    material_names: Vec<String>,
+    pattern_names: Vec<String>,
 }
 
 /// Build the trim holder maps from the same Configuration stream the client is
@@ -6690,9 +6692,17 @@ fn load_loot_trim_holder_ids() -> LootTrimHolderIds {
     } else {
         Vec::new()
     };
-    for (registry, out) in [
-        ("minecraft:trim_material", &mut ids.material),
-        ("minecraft:trim_pattern", &mut ids.pattern),
+    for (registry, out, names) in [
+        (
+            "minecraft:trim_material",
+            &mut ids.material,
+            &mut ids.material_names,
+        ),
+        (
+            "minecraft:trim_pattern",
+            &mut ids.pattern,
+            &mut ids.pattern_names,
+        ),
     ] {
         let Some(entries) = packets
             .iter()
@@ -6703,7 +6713,14 @@ fn load_loot_trim_holder_ids() -> LootTrimHolderIds {
             continue;
         };
         for (index, (name, _)) in entries.iter().enumerate() {
-            out.insert(crate::dp_bare_id(name).to_owned(), index as i64 + 1);
+            let bare = crate::dp_bare_id(name).to_owned();
+            out.insert(bare, index as i64 + 1);
+            let full = if name.contains(':') {
+                (*name).to_owned()
+            } else {
+                format!("minecraft:{name}")
+            };
+            names.push(full);
         }
     }
     ids
@@ -10432,6 +10449,564 @@ fn tool_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
     Some(Tag::Compound(inner))
 }
 
+fn canonical_json_text_component(s: &str) -> String {
+    let raw = s.trim();
+    if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+        || (raw.starts_with('{') && raw.ends_with('}'))
+        || (raw.starts_with('[') && raw.ends_with(']'))
+    {
+        raw.to_string()
+    } else {
+        json_text(s)
+    }
+}
+
+fn nbt_int_or_float_val(tag: &crate::nbt::Tag) -> Option<i64> {
+    match tag {
+        crate::nbt::Tag::Float(bits) => Some(f32::from_bits(*bits) as i64),
+        crate::nbt::Tag::Double(bits) => Some(f64::from_bits(*bits) as i64),
+        _ => nbt_int_val(tag),
+    }
+}
+
+fn encode_attribute_modifiers_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    let (entries, show_in_tooltip) = match tag {
+        Tag::List(_, list) => (list.as_slice(), true),
+        Tag::Compound(_) => {
+            let list = tag
+                .get("modifiers")
+                .and_then(Tag::list)
+                .unwrap_or(&[]);
+            let show = tag
+                .get("show_in_tooltip")
+                .and_then(nbt_int_val)
+                .map(|n| n != 0)
+                .unwrap_or(true);
+            (list, show)
+        }
+        _ => return None,
+    };
+    let mut modifiers = Vec::new();
+    for e in entries {
+        let Some(aname) = e
+            .get("type")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+        else {
+            continue;
+        };
+        let Some(attribute_id) = attr_key_id(&aname) else {
+            continue;
+        };
+        let modifier_id = e
+            .get("id")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+            .unwrap_or_else(|| "megu:custom".to_string());
+        let amount = e
+            .get("amount")
+            .and_then(|t| match t {
+                Tag::Double(bits) => Some(f64::from_bits(*bits)),
+                Tag::Float(bits) => Some(f64::from(f32::from_bits(*bits))),
+                _ => nbt_int_val(t).map(|n| n as f64),
+            })
+            .unwrap_or(0.0);
+        let operation = e
+            .get("operation")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+            .as_deref()
+            .and_then(ItemAttrOp::from_snbt)
+            .unwrap_or(ItemAttrOp::AddValue);
+        let slot = e
+            .get("slot")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+            .as_deref()
+            .and_then(ItemAttrSlotGroup::from_snbt)
+            .unwrap_or(ItemAttrSlotGroup::Any);
+        modifiers.push(ItemAttributeModifier {
+            attribute_id: attribute_id as i32,
+            modifier_id,
+            amount,
+            operation,
+            slot,
+        });
+    }
+    Some(attr_modifiers_data(&AttributeModifiersComponent {
+        modifiers,
+        show_in_tooltip,
+    }))
+}
+
+fn encode_dyed_color_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    let (rgb, show) = if let Some(n) = nbt_int_val(tag) {
+        (n as i32, true)
+    } else if matches!(tag, crate::nbt::Tag::Compound(_)) {
+        let rgb = tag.get("rgb").and_then(nbt_int_val)? as i32;
+        let show = tag
+            .get("show_in_tooltip")
+            .and_then(nbt_int_val)
+            .map(|n| n != 0)
+            .unwrap_or(true);
+        (rgb, show)
+    } else {
+        return None;
+    };
+    let mut data = rgb.to_be_bytes().to_vec();
+    data.push(u8::from(show));
+    Some(data)
+}
+
+fn dyed_color_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    let rgb = i32::from_be_bytes(bytes);
+    let show = data.get(4).copied().unwrap_or(1) != 0;
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(NbtString::text("rgb"), Tag::Int(rgb));
+    if !show {
+        inner.insert(NbtString::text("show_in_tooltip"), Tag::Byte(0));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn encode_instrument_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if let Some(s) = tag.string().and_then(|s| s.to_utf8().ok()) {
+        let holder = crate::chest_loot::instrument_holder_id(&s)?;
+        let mut out = Vec::new();
+        write_varint(&mut out, holder);
+        return Some(out);
+    }
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let sound_tag = tag.get("sound_event")?;
+    let (sound_id, sound_range) = if let Some(s) = sound_tag.string().and_then(|s| s.to_utf8().ok())
+    {
+        (s, None)
+    } else if matches!(sound_tag, Tag::Compound(_)) {
+        let sid = sound_tag
+            .get("sound_id")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok())?;
+        let sr = sound_tag.get("range").and_then(nbt_f32_val);
+        (sid, sr)
+    } else {
+        return None;
+    };
+    let use_duration = tag
+        .get("use_duration")
+        .and_then(nbt_int_or_float_val)
+        .filter(|&n| n > 0)?;
+    let range = tag
+        .get("range")
+        .and_then(nbt_f32_val)
+        .filter(|r| r.is_finite() && *r > 0.0)?;
+    let mut out = Vec::new();
+    write_varint(&mut out, 0);
+    write_varint(&mut out, 0);
+    comp_write_string(&mut out, &sound_id);
+    match sound_range {
+        Some(r) => {
+            out.push(1);
+            out.extend_from_slice(&r.to_bits().to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    write_varint(&mut out, use_duration);
+    out.extend_from_slice(&range.to_bits().to_be_bytes());
+    Some(out)
+}
+
+fn instrument_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let id = slot_read_varint(data, &mut p)?;
+    if id > 0 {
+        if p != data.len() {
+            return None;
+        }
+        let name = item_facts()?.instruments.get((id - 1) as usize)?;
+        return Some(Tag::String(NbtString::text(&format!("minecraft:{name}"))));
+    }
+    if id != 0 {
+        return None;
+    }
+    let sound_holder = slot_read_varint(data, &mut p)?;
+    if sound_holder != 0 {
+        return None;
+    }
+    let sound_id = comp_read_string(data, &mut p)?;
+    let has_sound_range = slot_read_bool(data, &mut p)?;
+    let sound_event = if has_sound_range {
+        let bits = u32::from_be_bytes(data.get(p..p + 4)?.try_into().ok()?);
+        p += 4;
+        let mut se = std::collections::BTreeMap::new();
+        se.insert(
+            NbtString::text("sound_id"),
+            Tag::String(NbtString::text(&sound_id)),
+        );
+        se.insert(NbtString::text("range"), Tag::Float(bits));
+        Tag::Compound(se)
+    } else {
+        Tag::String(NbtString::text(&sound_id))
+    };
+    let use_duration = slot_read_varint(data, &mut p)?;
+    let range_bits = u32::from_be_bytes(data.get(p..p + 4)?.try_into().ok()?);
+    p += 4;
+    if p != data.len() {
+        return None;
+    }
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(NbtString::text("sound_event"), sound_event);
+    inner.insert(NbtString::text("use_duration"), Tag::Int(use_duration as i32));
+    inner.insert(NbtString::text("range"), Tag::Float(range_bits));
+    Some(Tag::Compound(inner))
+}
+
+fn encode_bees_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    let entries = tag.list()?;
+    if entries.len() > 256 {
+        return None;
+    }
+    let mut out = Vec::new();
+    write_varint(&mut out, entries.len() as i64);
+    for entry in entries {
+        let entity_data = entry.get("entity_data")?;
+        if !matches!(entity_data, Tag::Compound(_)) {
+            return None;
+        }
+        let nbt_bytes = crate::nbt::write_network_nbt(entity_data).ok()?;
+        let ticks = entry
+            .get("ticks_in_hive")
+            .and_then(nbt_int_val)
+            .unwrap_or(0);
+        let min_ticks = entry
+            .get("min_ticks_in_hive")
+            .and_then(nbt_int_val)
+            .unwrap_or(0);
+        out.extend_from_slice(&nbt_bytes);
+        write_varint(&mut out, ticks);
+        write_varint(&mut out, min_ticks);
+    }
+    Some(out)
+}
+
+fn bees_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let n = slot_read_count(data, &mut p, 256)?;
+    let mut list = Vec::with_capacity(n);
+    for _ in 0..n {
+        let start = p;
+        slot_read_nbt(data, &mut p)?;
+        let mut rest = &data[start..p];
+        let entity_data = crate::nbt::read_network_nbt(&mut rest).ok()?;
+        let ticks = slot_read_varint(data, &mut p)?;
+        let min_ticks = slot_read_varint(data, &mut p)?;
+        let mut entry = std::collections::BTreeMap::new();
+        entry.insert(NbtString::text("entity_data"), entity_data);
+        entry.insert(NbtString::text("ticks_in_hive"), Tag::Int(ticks as i32));
+        entry.insert(
+            NbtString::text("min_ticks_in_hive"),
+            Tag::Int(min_ticks as i32),
+        );
+        list.push(Tag::Compound(entry));
+    }
+    if p != data.len() {
+        return None;
+    }
+    let kind = if list.is_empty() { 0 } else { 10 };
+    Some(Tag::List(kind, list))
+}
+
+fn encode_base_color_name(name: &str) -> Option<i64> {
+    megu_core::dye_and_items::DyeColor::ALL
+        .iter()
+        .find(|color| color.name() == name)
+        .map(|color| i64::from(color.id()))
+}
+
+fn base_color_name_for_id(id: i64) -> Option<&'static str> {
+    megu_core::dye_and_items::DyeColor::ALL
+        .iter()
+        .find(|color| i64::from(color.id()) == id)
+        .map(|color| color.name())
+}
+
+fn encode_rarity_name(name: &str) -> Option<i64> {
+    match name {
+        "common" => Some(0),
+        "uncommon" => Some(1),
+        "rare" => Some(2),
+        "epic" => Some(3),
+        _ => None,
+    }
+}
+
+fn rarity_name_for_id(id: i64) -> Option<&'static str> {
+    match id {
+        0 => Some("common"),
+        1 => Some("uncommon"),
+        2 => Some("rare"),
+        3 => Some("epic"),
+        _ => None,
+    }
+}
+
+fn encode_trim_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    let material = tag
+        .get("material")
+        .and_then(Tag::string)
+        .and_then(|s| s.to_utf8().ok())?;
+    let pattern = tag
+        .get("pattern")
+        .and_then(Tag::string)
+        .and_then(|s| s.to_utf8().ok())?;
+    let show = tag
+        .get("show_in_tooltip")
+        .and_then(nbt_int_val)
+        .map(|n| n != 0)
+        .unwrap_or(true);
+    let ids = loot_trim_holder_ids();
+    let mat_id = *ids.material.get(crate::dp_bare_id(&material))?;
+    let pat_id = *ids.pattern.get(crate::dp_bare_id(&pattern))?;
+    let mut out = Vec::new();
+    write_varint(&mut out, mat_id);
+    write_varint(&mut out, pat_id);
+    out.push(u8::from(show));
+    Some(out)
+}
+
+fn trim_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let mat_id = slot_read_varint(data, &mut p)?;
+    let pat_id = slot_read_varint(data, &mut p)?;
+    let show = slot_read_bool(data, &mut p)?;
+    if p != data.len() || mat_id <= 0 || pat_id <= 0 {
+        return None;
+    }
+    let ids = loot_trim_holder_ids();
+    let material = ids.material_names.get((mat_id - 1) as usize)?;
+    let pattern = ids.pattern_names.get((pat_id - 1) as usize)?;
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(
+        NbtString::text("material"),
+        Tag::String(NbtString::text(material)),
+    );
+    inner.insert(
+        NbtString::text("pattern"),
+        Tag::String(NbtString::text(pattern)),
+    );
+    if !show {
+        inner.insert(NbtString::text("show_in_tooltip"), Tag::Byte(0));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn encode_recipes_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    let entries = tag.list()?;
+    if entries.len() > 256 {
+        return None;
+    }
+    let mut strings = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let s = entry.string().and_then(|s| s.to_utf8().ok())?;
+        if s.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        strings.push(s);
+    }
+    let mut out = Vec::new();
+    out.push(9);
+    out.push(8);
+    out.extend_from_slice(&(strings.len() as i32).to_be_bytes());
+    for s in strings {
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    Some(out)
+}
+
+fn recipes_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let ids = recipes_wire_ids(data)?;
+    let list: Vec<Tag> = ids
+        .into_iter()
+        .map(|s| Tag::String(NbtString::text(&s)))
+        .collect();
+    let kind = if list.is_empty() { 0 } else { 8 };
+    Some(Tag::List(kind, list))
+}
+
+fn encode_firework_explosion_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let shape_str = tag
+        .get("shape")
+        .and_then(Tag::string)
+        .and_then(|s| s.to_utf8().ok())?;
+    let shape = match shape_str.as_str() {
+        "small_ball" => 0,
+        "large_ball" => 1,
+        "star" => 2,
+        "creeper" => 3,
+        "burst" => 4,
+        _ => return None,
+    };
+    let read_colors = |field: &str| -> Option<Vec<i32>> {
+        match tag.get(field) {
+            None => Some(Vec::new()),
+            Some(Tag::IntArray(arr)) if arr.len() <= 256 => Some(arr.clone()),
+            Some(Tag::List(_, items)) if items.len() <= 256 => items
+                .iter()
+                .map(|it| nbt_int_val(it).and_then(|n| i32::try_from(n).ok()))
+                .collect(),
+            _ => None,
+        }
+    };
+    let colors = read_colors("colors")?;
+    let fade_colors = read_colors("fade_colors")?;
+    let has_trail = tag
+        .get("has_trail")
+        .and_then(nbt_int_val)
+        .map(|n| n != 0)
+        .unwrap_or(false);
+    let has_twinkle = tag
+        .get("has_twinkle")
+        .and_then(nbt_int_val)
+        .map(|n| n != 0)
+        .unwrap_or(false);
+    let mut out = Vec::new();
+    write_varint(&mut out, shape);
+    write_varint(&mut out, colors.len() as i64);
+    for c in colors {
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+    write_varint(&mut out, fade_colors.len() as i64);
+    for c in fade_colors {
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+    out.push(u8::from(has_trail));
+    out.push(u8::from(has_twinkle));
+    Some(out)
+}
+
+fn firework_explosion_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let exp = decode_firework_explosion(data)?;
+    let shape = match exp.shape {
+        0 => "small_ball",
+        1 => "large_ball",
+        2 => "star",
+        3 => "creeper",
+        4 => "burst",
+        _ => return None,
+    };
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(
+        NbtString::text("shape"),
+        Tag::String(NbtString::text(shape)),
+    );
+    if !exp.colors.is_empty() {
+        inner.insert(NbtString::text("colors"), Tag::IntArray(exp.colors));
+    }
+    if !exp.fade.is_empty() {
+        inner.insert(NbtString::text("fade_colors"), Tag::IntArray(exp.fade));
+    }
+    if exp.has_trail {
+        inner.insert(NbtString::text("has_trail"), Tag::Byte(1));
+    }
+    if exp.has_twinkle {
+        inner.insert(NbtString::text("has_twinkle"), Tag::Byte(1));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn encode_block_state_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    let Tag::Compound(map) = tag else {
+        return None;
+    };
+    if map.len() > 256 {
+        return None;
+    }
+    let mut out = Vec::new();
+    write_varint(&mut out, map.len() as i64);
+    for (k, v) in map {
+        let key = k.to_utf8().ok()?;
+        let val = match v {
+            Tag::String(s) => s.to_utf8().ok()?,
+            Tag::Byte(b) => (if *b != 0 { "true" } else { "false" }).to_string(),
+            Tag::Short(n) => n.to_string(),
+            Tag::Int(n) => n.to_string(),
+            Tag::Long(n) => n.to_string(),
+            _ => return None,
+        };
+        comp_write_string(&mut out, &key);
+        comp_write_string(&mut out, &val);
+    }
+    Some(out)
+}
+
+fn block_state_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let n = slot_read_count(data, &mut p, 256)?;
+    let mut inner = std::collections::BTreeMap::new();
+    for _ in 0..n {
+        let key = comp_read_string(data, &mut p)?;
+        let val = comp_read_string(data, &mut p)?;
+        inner.insert(NbtString::text(&key), Tag::String(NbtString::text(&val)));
+    }
+    if p != data.len() {
+        return None;
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn encode_bundle_contents_nbt(tag: &crate::nbt::Tag, depth: usize) -> Option<Vec<u8>> {
+    let entries = tag.list()?;
+    if entries.len() > 256 {
+        return None;
+    }
+    let mut stacks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        stacks.push(stack_from_nbt_entry(entry, depth + 1)?);
+    }
+    Some(encode_stack_list(&stacks))
+}
+
+fn encode_container_nbt(tag: &crate::nbt::Tag, depth: usize) -> Option<Vec<u8>> {
+    let entries = tag.list()?;
+    if entries.len() > 256 {
+        return None;
+    }
+    let mut occupied = Vec::with_capacity(entries.len());
+    let mut last_slot = -1i64;
+    for entry in entries {
+        let slot = entry.get("slot").and_then(nbt_int_val)?;
+        if !(0..=255).contains(&slot) {
+            return None;
+        }
+        let item_tag = entry.get("item")?;
+        let st = stack_from_nbt_entry(item_tag, depth + 1)?;
+        if slot > last_slot {
+            last_slot = slot;
+        }
+        occupied.push((slot, st));
+    }
+    Some(container_contents_payload(&occupied, last_slot))
+}
+
 fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::Tag> {
     use crate::nbt::{NbtString, Tag};
     if *item <= 0 || *count == 0 {
@@ -10483,24 +11058,32 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                 COMP_CUSTOM_NAME => {
                     let mut p = 0;
                     if let Some(text) = read_nbt_string_bytes(data, &mut p) {
+                        let json = canonical_json_text_component(&text);
                         comp_map.insert(
                             NbtString::text("minecraft:custom_name"),
-                            Tag::String(NbtString::text(&text)),
+                            Tag::String(NbtString::text(&json)),
                         );
                     }
                 }
                 COMP_ITEM_NAME => {
                     let mut p = 0;
                     if let Some(text) = read_nbt_string_bytes(data, &mut p) {
+                        let json = canonical_json_text_component(&text);
                         comp_map.insert(
                             NbtString::text("minecraft:item_name"),
-                            Tag::String(NbtString::text(&text)),
+                            Tag::String(NbtString::text(&json)),
                         );
                     }
                 }
                 COMP_HIDE_TOOLTIP => {
                     comp_map.insert(
                         NbtString::text("minecraft:hide_tooltip"),
+                        Tag::Compound(std::collections::BTreeMap::new()),
+                    );
+                }
+                COMP_HIDE_ADDITIONAL_TOOLTIP => {
+                    comp_map.insert(
+                        NbtString::text("minecraft:hide_additional_tooltip"),
                         Tag::Compound(std::collections::BTreeMap::new()),
                     );
                 }
@@ -10529,6 +11112,18 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         comp_map.insert(NbtString::text("minecraft:block_entity_data"), tag);
                     }
                 }
+                COMP_CUSTOM_DATA => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:custom_data"), tag);
+                    }
+                }
+                COMP_DEBUG_STICK_STATE => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:debug_stick_state"), tag);
+                    }
+                }
                 COMP_POTION_CONTENTS => {
                     if let Some(tag) = potion_contents_nbt(data) {
                         comp_map.insert(NbtString::text("minecraft:potion_contents"), tag);
@@ -10539,11 +11134,110 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                     let mut list = Vec::new();
                     for _ in 0..n.min(128) {
                         if let Some(line) = read_nbt_string_bytes(data, &mut p) {
-                            list.push(Tag::String(NbtString::text(&line)));
+                            let json = canonical_json_text_component(&line);
+                            list.push(Tag::String(NbtString::text(&json)));
                         }
                     }
                     let kind = if list.is_empty() { 0 } else { 8 };
                     comp_map.insert(NbtString::text("minecraft:lore"), Tag::List(kind, list));
+                }
+                COMP_RARITY => {
+                    if let Some(rname) = rarity_name_for_id(read_varint_at(data, 0).0) {
+                        comp_map.insert(
+                            NbtString::text("minecraft:rarity"),
+                            Tag::String(NbtString::text(rname)),
+                        );
+                    }
+                }
+                COMP_BASE_COLOR => {
+                    if let Some(cname) = base_color_name_for_id(read_varint_at(data, 0).0) {
+                        comp_map.insert(
+                            NbtString::text("minecraft:base_color"),
+                            Tag::String(NbtString::text(cname)),
+                        );
+                    }
+                }
+                COMP_NOTE_BLOCK_SOUND => {
+                    let mut p = 0;
+                    if let Some(sound) = comp_read_string(data, &mut p) {
+                        if p == data.len() {
+                            comp_map.insert(
+                                NbtString::text("minecraft:note_block_sound"),
+                                Tag::String(NbtString::text(&sound)),
+                            );
+                        }
+                    }
+                }
+                COMP_DYED_COLOR => {
+                    if let Some(tag) = dyed_color_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:dyed_color"), tag);
+                    }
+                }
+                COMP_BUNDLE_CONTENTS => {
+                    if let Some(stacks) = decode_stack_list(data, 256) {
+                        let mut list = Vec::new();
+                        for st in &stacks {
+                            if let Some(Tag::Compound(mut item_fields)) = stack_to_nbt(0, st) {
+                                item_fields.remove(&NbtString::text("Slot"));
+                                list.push(Tag::Compound(item_fields));
+                            }
+                        }
+                        let kind = if list.is_empty() { 0 } else { 10 };
+                        comp_map.insert(
+                            NbtString::text("minecraft:bundle_contents"),
+                            Tag::List(kind, list),
+                        );
+                    }
+                }
+                COMP_CONTAINER => {
+                    if let Some(stacks) = decode_stack_list(data, 256) {
+                        let mut list = Vec::new();
+                        for (idx, st) in stacks.iter().enumerate() {
+                            if let Some(Tag::Compound(mut item_fields)) = stack_to_nbt(0, st) {
+                                item_fields.remove(&NbtString::text("Slot"));
+                                let mut entry_fields = std::collections::BTreeMap::new();
+                                entry_fields.insert(NbtString::text("slot"), Tag::Int(idx as i32));
+                                entry_fields
+                                    .insert(NbtString::text("item"), Tag::Compound(item_fields));
+                                list.push(Tag::Compound(entry_fields));
+                            }
+                        }
+                        let kind = if list.is_empty() { 0 } else { 10 };
+                        comp_map.insert(
+                            NbtString::text("minecraft:container"),
+                            Tag::List(kind, list),
+                        );
+                    }
+                }
+                COMP_TRIM => {
+                    if let Some(tag) = trim_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:trim"), tag);
+                    }
+                }
+                COMP_INSTRUMENT => {
+                    if let Some(tag) = instrument_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:instrument"), tag);
+                    }
+                }
+                COMP_RECIPES => {
+                    if let Some(tag) = recipes_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:recipes"), tag);
+                    }
+                }
+                COMP_FIREWORK_EXPLOSION => {
+                    if let Some(tag) = firework_explosion_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:firework_explosion"), tag);
+                    }
+                }
+                COMP_BLOCK_STATE => {
+                    if let Some(tag) = block_state_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:block_state"), tag);
+                    }
+                }
+                COMP_BEES => {
+                    if let Some(tag) = bees_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:bees"), tag);
+                    }
                 }
                 COMP_ENCHANTMENTS | COMP_STORED_ENCHANTMENTS => {
                     let (n, mut p) = read_varint_at(data, 0);
@@ -10677,6 +11371,316 @@ fn stacks_to_items_nbt(slots: &HashMap<i16, Stack>) -> crate::nbt::Tag {
         .collect();
     crate::nbt::Tag::List(if items.is_empty() { 0 } else { 10 }, items)
 }
+fn stack_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Option<Stack> {
+    if depth >= 16 {
+        return None;
+    }
+    let id = entry.get("id").and_then(crate::nbt::Tag::string)?.to_utf8().ok()?;
+    let item = name_to_item(&id)?;
+    let count_i = entry
+        .get("count")
+        .or_else(|| entry.get("Count"))
+        .and_then(nbt_int_val)
+        .unwrap_or(1);
+    if count_i <= 0 {
+        return None;
+    }
+    let count = u8::try_from(count_i).ok()?;
+    let comps = comps_from_nbt_entry(entry, depth);
+    Some((item, count, comps))
+}
+
+fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
+    use crate::nbt::Tag;
+    let mut comps: Comps = Vec::new();
+    let Some(Tag::Compound(cfields)) = entry.get("components") else {
+        return comps;
+    };
+    for (k, v) in cfields {
+        let Ok(key_str) = k.to_utf8() else {
+            continue;
+        };
+        match key_str.trim_start_matches("minecraft:") {
+            "max_stack_size" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_MAX_STACK_SIZE, n);
+                }
+            }
+            "max_damage" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_MAX_DAMAGE, n);
+                }
+            }
+            "damage" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_DAMAGE, n);
+                }
+            }
+            "repair_cost" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_REPAIR_COST, n);
+                }
+            }
+            "attribute_modifiers" => {
+                if let Some(data) = encode_attribute_modifiers_nbt(v) {
+                    comp_set(&mut comps, COMP_ATTRIBUTE_MODIFIERS, data);
+                }
+            }
+            "unbreakable" => {
+                let show = v
+                    .get("show_in_tooltip")
+                    .and_then(|t| match t {
+                        Tag::Byte(b) => Some(*b != 0),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                comp_set(&mut comps, COMP_UNBREAKABLE, vec![u8::from(show)]);
+            }
+            "custom_name" => {
+                if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
+                    comp_set(&mut comps, COMP_CUSTOM_NAME, nbt_string(&text));
+                }
+            }
+            "item_name" => {
+                if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
+                    comp_set(&mut comps, COMP_ITEM_NAME, nbt_string(&text));
+                }
+            }
+            "hide_tooltip" => {
+                comp_set(&mut comps, COMP_HIDE_TOOLTIP, Vec::new());
+            }
+            "hide_additional_tooltip" => {
+                comp_set(&mut comps, COMP_HIDE_ADDITIONAL_TOOLTIP, Vec::new());
+            }
+            "rarity" => {
+                if let Some(id) = v
+                    .string()
+                    .and_then(|s| s.to_utf8().ok())
+                    .as_deref()
+                    .and_then(encode_rarity_name)
+                {
+                    comp_set_varint(&mut comps, COMP_RARITY, id);
+                }
+            }
+            "base_color" => {
+                if let Some(id) = v
+                    .string()
+                    .and_then(|s| s.to_utf8().ok())
+                    .as_deref()
+                    .and_then(encode_base_color_name)
+                {
+                    comp_set_varint(&mut comps, COMP_BASE_COLOR, id);
+                }
+            }
+            "note_block_sound" => {
+                if let Some(sound) = v
+                    .string()
+                    .and_then(|s| s.to_utf8().ok())
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut data = Vec::new();
+                    comp_write_string(&mut data, &sound);
+                    comp_set(&mut comps, COMP_NOTE_BLOCK_SOUND, data);
+                }
+            }
+            "dyed_color" => {
+                if let Some(data) = encode_dyed_color_nbt(v) {
+                    comp_set(&mut comps, COMP_DYED_COLOR, data);
+                }
+            }
+            "bundle_contents" => {
+                if let Some(data) = encode_bundle_contents_nbt(v, depth) {
+                    comp_set(&mut comps, COMP_BUNDLE_CONTENTS, data);
+                }
+            }
+            "container" => {
+                if let Some(data) = encode_container_nbt(v, depth) {
+                    comp_set(&mut comps, COMP_CONTAINER, data);
+                }
+            }
+            "trim" => {
+                if let Some(data) = encode_trim_nbt(v) {
+                    comp_set(&mut comps, COMP_TRIM, data);
+                }
+            }
+            "instrument" => {
+                if let Some(data) = encode_instrument_nbt(v) {
+                    comp_set(&mut comps, COMP_INSTRUMENT, data);
+                }
+            }
+            "recipes" => {
+                if let Some(data) = encode_recipes_nbt(v) {
+                    comp_set(&mut comps, COMP_RECIPES, data);
+                }
+            }
+            "debug_stick_state" => {
+                if matches!(v, Tag::Compound(_)) {
+                    if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                        comp_set(&mut comps, COMP_DEBUG_STICK_STATE, bytes);
+                    }
+                }
+            }
+            "custom_data" => {
+                if matches!(v, Tag::Compound(_)) {
+                    if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                        comp_set(&mut comps, COMP_CUSTOM_DATA, bytes);
+                    }
+                }
+            }
+            "firework_explosion" => {
+                if let Some(data) = encode_firework_explosion_nbt(v) {
+                    comp_set(&mut comps, COMP_FIREWORK_EXPLOSION, data);
+                }
+            }
+            "block_state" => {
+                if let Some(data) = encode_block_state_nbt(v) {
+                    comp_set(&mut comps, COMP_BLOCK_STATE, data);
+                }
+            }
+            "bees" => {
+                if let Some(data) = encode_bees_nbt(v) {
+                    comp_set(&mut comps, COMP_BEES, data);
+                }
+            }
+            "enchantment_glint_override" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set(
+                        &mut comps,
+                        COMP_ENCHANTMENT_GLINT_OVERRIDE,
+                        vec![u8::from(n != 0)],
+                    );
+                }
+            }
+            "map_id" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_MAP_ID, n);
+                }
+            }
+            "ominous_bottle_amplifier" => {
+                if let Some(n) = nbt_int_val(v) {
+                    comp_set_varint(&mut comps, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
+                }
+            }
+            "block_entity_data" => {
+                if matches!(v, Tag::Compound(_)) {
+                    if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                        comp_set(&mut comps, COMP_BLOCK_ENTITY_DATA, bytes);
+                    }
+                }
+            }
+            "potion_contents" => {
+                let potion_id = v
+                    .get("potion")
+                    .and_then(Tag::string)
+                    .and_then(|s| s.to_utf8().ok())
+                    .and_then(|p| {
+                        let name = p.strip_prefix("minecraft:").unwrap_or(&p);
+                        LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
+                    })
+                    .map(|id| id as i64);
+                let custom_color = v
+                    .get("custom_color")
+                    .and_then(nbt_int_val)
+                    .and_then(|n| i32::try_from(n).ok());
+                let custom_effects: Vec<CustomPotionEffect> = v
+                    .get("custom_effects")
+                    .and_then(Tag::list)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|e| parse_snbt_custom_potion_effect(e, 0, true))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if potion_id.is_some()
+                    || custom_color.is_some()
+                    || !custom_effects.is_empty()
+                {
+                    comp_set(
+                        &mut comps,
+                        COMP_POTION_CONTENTS,
+                        encode_potion_contents_payload(
+                            potion_id,
+                            custom_color,
+                            &custom_effects,
+                        ),
+                    );
+                }
+            }
+            "lore" => {
+                if let Some(lines) = v.list() {
+                    let mut d = Vec::new();
+                    write_varint(&mut d, lines.len() as i64);
+                    for line in lines {
+                        if let Some(s) = line.string().and_then(|s| s.to_utf8().ok()) {
+                            d.extend_from_slice(&nbt_string(&s));
+                        }
+                    }
+                    comp_set(&mut comps, COMP_LORE, d);
+                }
+            }
+            name @ ("enchantments" | "stored_enchantments") => {
+                let comp_ty = if name == "stored_enchantments" {
+                    COMP_STORED_ENCHANTMENTS
+                } else {
+                    COMP_ENCHANTMENTS
+                };
+                let show = v
+                    .get("show_in_tooltip")
+                    .and_then(|t| match t {
+                        Tag::Byte(b) => Some(*b != 0),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                let levels_tag = v.get("levels").unwrap_or(v);
+                if let Tag::Compound(lmap) = levels_tag {
+                    let mut list = Vec::new();
+                    for (ek, ev) in lmap {
+                        if let (Ok(ename), Some(lvl)) = (ek.to_utf8(), nbt_int_val(ev)) {
+                            if let Some(eid) = enchant_id(&ename) {
+                                list.push((eid, lvl));
+                            }
+                        }
+                    }
+                    comp_set(&mut comps, comp_ty, enchantments_data(&list, show));
+                }
+            }
+            "writable_book_content" | "written_book_content" => {
+                let comp_ty = if key_str.ends_with("written_book_content")
+                    && !key_str.ends_with("writable_book_content")
+                {
+                    COMP_WRITTEN_BOOK_CONTENT
+                } else {
+                    COMP_WRITABLE_BOOK_CONTENT
+                };
+                if let Some(data) = book_content_data(comp_ty, v) {
+                    comp_set(&mut comps, comp_ty, data);
+                }
+            }
+            "jukebox_playable" => {
+                if let Some(data) = jukebox_playable_data(v) {
+                    comp_set(&mut comps, COMP_JUKEBOX_PLAYABLE, data);
+                }
+            }
+            "lodestone_tracker" => {
+                if let Some(data) = encode_lodestone_tracker_nbt(v) {
+                    comp_set(&mut comps, COMP_LODESTONE_TRACKER, data);
+                }
+            }
+            "tool" => {
+                if let Some(data) = encode_tool_component_nbt(v) {
+                    comp_set(&mut comps, COMP_TOOL, data);
+                }
+            }
+            _ => {
+                if let (Some(id), Tag::ByteArray(bytes)) = (comp_id_for_name(&key_str), v) {
+                    comp_set(&mut comps, id, bytes.clone());
+                }
+            }
+        }
+    }
+    comps
+}
+
 fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<HashMap<i16, Stack>, &'static str> {
     use crate::nbt::Tag;
     let list = tag.list().ok_or("cart Items is not a list")?;
@@ -10704,261 +11708,7 @@ fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<HashMap<i16, Stack>, &'s
             continue;
         }
         let count = u8::try_from(count_i).map_err(|_| "cart item count out of range")?;
-        let mut comps: Comps = Vec::new();
-        if let Some(Tag::Compound(cfields)) = entry.get("components") {
-            for (k, v) in cfields {
-                let Ok(key_str) = k.to_utf8() else {
-                    continue;
-                };
-                match key_str.trim_start_matches("minecraft:") {
-                    "max_stack_size" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_MAX_STACK_SIZE, n);
-                        }
-                    }
-                    "max_damage" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_MAX_DAMAGE, n);
-                        }
-                    }
-                    "damage" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_DAMAGE, n);
-                        }
-                    }
-                    "repair_cost" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_REPAIR_COST, n);
-                        }
-                    }
-                    "attribute_modifiers" => {
-                        let mut modifiers = Vec::new();
-                        if let Some(list) = v.get("modifiers").and_then(|t| t.list()) {
-                            for e in list {
-                                let Some(aname) = e
-                                    .get("type")
-                                    .and_then(|t| t.string())
-                                    .and_then(|s| s.to_utf8().ok())
-                                else {
-                                    continue;
-                                };
-                                let Some(attribute_id) = attr_key_id(&aname) else {
-                                    continue;
-                                };
-                                let modifier_id = e
-                                    .get("id")
-                                    .and_then(|t| t.string())
-                                    .and_then(|s| s.to_utf8().ok())
-                                    .unwrap_or_else(|| "megu:custom".to_string());
-                                let amount = e
-                                    .get("amount")
-                                    .and_then(|t| match t {
-                                        Tag::Double(bits) => Some(f64::from_bits(*bits)),
-                                        Tag::Float(bits) => Some(f64::from(f32::from_bits(*bits))),
-                                        _ => nbt_int_val(t).map(|n| n as f64),
-                                    })
-                                    .unwrap_or(0.0);
-                                let operation = e
-                                    .get("operation")
-                                    .and_then(|t| t.string())
-                                    .and_then(|s| s.to_utf8().ok())
-                                    .as_deref()
-                                    .and_then(ItemAttrOp::from_snbt)
-                                    .unwrap_or(ItemAttrOp::AddValue);
-                                let slot = e
-                                    .get("slot")
-                                    .and_then(|t| t.string())
-                                    .and_then(|s| s.to_utf8().ok())
-                                    .as_deref()
-                                    .and_then(ItemAttrSlotGroup::from_snbt)
-                                    .unwrap_or(ItemAttrSlotGroup::Any);
-                                modifiers.push(ItemAttributeModifier {
-                                    attribute_id: attribute_id as i32,
-                                    modifier_id,
-                                    amount,
-                                    operation,
-                                    slot,
-                                });
-                            }
-                        }
-                        let show_in_tooltip = v
-                            .get("show_in_tooltip")
-                            .and_then(|t| match t {
-                                Tag::Byte(b) => Some(*b != 0),
-                                _ => None,
-                            })
-                            .unwrap_or(true);
-                        comp_set(
-                            &mut comps,
-                            COMP_ATTRIBUTE_MODIFIERS,
-                            attr_modifiers_data(&AttributeModifiersComponent {
-                                modifiers,
-                                show_in_tooltip,
-                            }),
-                        );
-                    }
-                    "unbreakable" => {
-                        let show = v
-                            .get("show_in_tooltip")
-                            .and_then(|t| match t {
-                                Tag::Byte(b) => Some(*b != 0),
-                                _ => None,
-                            })
-                            .unwrap_or(true);
-                        comp_set(&mut comps, COMP_UNBREAKABLE, vec![u8::from(show)]);
-                    }
-                    "custom_name" => {
-                        if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
-                            comp_set(&mut comps, COMP_CUSTOM_NAME, nbt_string(&text));
-                        }
-                    }
-                    "item_name" => {
-                        if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
-                            comp_set(&mut comps, COMP_ITEM_NAME, nbt_string(&text));
-                        }
-                    }
-                    "hide_tooltip" => {
-                        comp_set(&mut comps, COMP_HIDE_TOOLTIP, Vec::new());
-                    }
-                    "enchantment_glint_override" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set(
-                                &mut comps,
-                                COMP_ENCHANTMENT_GLINT_OVERRIDE,
-                                vec![u8::from(n != 0)],
-                            );
-                        }
-                    }
-                    "map_id" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_MAP_ID, n);
-                        }
-                    }
-                    "ominous_bottle_amplifier" => {
-                        if let Some(n) = nbt_int_val(v) {
-                            comp_set_varint(&mut comps, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
-                        }
-                    }
-                    "block_entity_data" => {
-                        if matches!(v, Tag::Compound(_)) {
-                            if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
-                                comp_set(&mut comps, COMP_BLOCK_ENTITY_DATA, bytes);
-                            }
-                        }
-                    }
-                    "potion_contents" => {
-                        let potion_id = v
-                            .get("potion")
-                            .and_then(Tag::string)
-                            .and_then(|s| s.to_utf8().ok())
-                            .and_then(|p| {
-                                let name = p.strip_prefix("minecraft:").unwrap_or(&p);
-                                LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
-                            })
-                            .map(|id| id as i64);
-                        let custom_color = v
-                            .get("custom_color")
-                            .and_then(nbt_int_val)
-                            .and_then(|n| i32::try_from(n).ok());
-                        let custom_effects: Vec<CustomPotionEffect> = v
-                            .get("custom_effects")
-                            .and_then(Tag::list)
-                            .map(|list| {
-                                list.iter()
-                                    .filter_map(|e| parse_snbt_custom_potion_effect(e, 0, true))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if potion_id.is_some()
-                            || custom_color.is_some()
-                            || !custom_effects.is_empty()
-                        {
-                            comp_set(
-                                &mut comps,
-                                COMP_POTION_CONTENTS,
-                                encode_potion_contents_payload(
-                                    potion_id,
-                                    custom_color,
-                                    &custom_effects,
-                                ),
-                            );
-                        }
-                    }
-                    "lore" => {
-                        if let Some(lines) = v.list() {
-                            let mut d = Vec::new();
-                            write_varint(&mut d, lines.len() as i64);
-                            for line in lines {
-                                if let Some(s) = line.string().and_then(|s| s.to_utf8().ok()) {
-                                    d.extend_from_slice(&nbt_string(&s));
-                                }
-                            }
-                            comp_set(&mut comps, COMP_LORE, d);
-                        }
-                    }
-                    name @ ("enchantments" | "stored_enchantments") => {
-                        let comp_ty = if name == "stored_enchantments" {
-                            COMP_STORED_ENCHANTMENTS
-                        } else {
-                            COMP_ENCHANTMENTS
-                        };
-                        let show = v
-                            .get("show_in_tooltip")
-                            .and_then(|t| match t {
-                                Tag::Byte(b) => Some(*b != 0),
-                                _ => None,
-                            })
-                            .unwrap_or(true);
-                        let levels_tag = v.get("levels").unwrap_or(v);
-                        if let Tag::Compound(lmap) = levels_tag {
-                            let mut list = Vec::new();
-                            for (ek, ev) in lmap {
-                                if let (Ok(ename), Some(lvl)) = (ek.to_utf8(), nbt_int_val(ev)) {
-                                    if let Some(eid) = enchant_id(&ename) {
-                                        list.push((eid, lvl));
-                                    }
-                                }
-                            }
-                            comp_set(&mut comps, comp_ty, enchantments_data(&list, show));
-                        }
-                    }
-                    "writable_book_content" | "written_book_content" => {
-                        let comp_ty = if key_str.ends_with("written_book_content")
-                            && !key_str.ends_with("writable_book_content")
-                        {
-                            COMP_WRITTEN_BOOK_CONTENT
-                        } else {
-                            COMP_WRITABLE_BOOK_CONTENT
-                        };
-                        if let Some(data) = book_content_data(comp_ty, v) {
-                            comp_set(&mut comps, comp_ty, data);
-                        }
-                    }
-                    "jukebox_playable" => {
-                        if let Some(data) = jukebox_playable_data(v) {
-                            comp_set(&mut comps, COMP_JUKEBOX_PLAYABLE, data);
-                        }
-                    }
-                    "lodestone_tracker" => {
-                        if let Some(data) = encode_lodestone_tracker_nbt(v) {
-                            comp_set(&mut comps, COMP_LODESTONE_TRACKER, data);
-                        }
-                    }
-                    "tool" => {
-                        if let Some(data) = encode_tool_component_nbt(v) {
-                            comp_set(&mut comps, COMP_TOOL, data);
-                        }
-                    }
-                    _ => {
-                        if let (Some(id), Tag::ByteArray(bytes)) =
-                            (comp_id_for_name(&key_str), v)
-                        {
-                            comp_set(&mut comps, id, bytes.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let comps = comps_from_nbt_entry(entry, 0);
         out.insert(slot, (item, count, comps));
     }
     Ok(out)
@@ -29641,10 +30391,9 @@ fn jukebox_playable_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
         NbtString::text("song"),
         Tag::String(NbtString::text(&song)),
     );
-    fields.insert(
-        NbtString::text("show_in_tooltip"),
-        Tag::Byte(i8::from(show)),
-    );
+    if !show {
+        fields.insert(NbtString::text("show_in_tooltip"), Tag::Byte(0));
+    }
     Some(Tag::Compound(fields))
 }
 
