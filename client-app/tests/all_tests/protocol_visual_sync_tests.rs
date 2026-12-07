@@ -287,6 +287,28 @@ fn typed_entity_visual_accessors_cover_shared_and_mob_metadata() {
 
 #[test]
 fn block_entity_visual_state_uses_nbt_and_block_event_updates() {
+    // On clean checkouts where `assets/block_entity_facts_1211.json` is absent,
+    // supply the NBT `"id"` fallback; when the asset is present, omit `"id"` so
+    // the protocol-767 registry ordinal path is exercised strictly.
+    let registry_loaded = {
+        let mut probe = test_world();
+        let _ = probe.apply_play_event(&PlayEvent::BlockEntityData {
+            pos: [0, 0, 0],
+            kind: 3,
+            nbt_bytes: nbt_compound(vec![]),
+        });
+        matches!(
+            probe.block_entity_visual_state([0, 0, 0]),
+            Some(megu_client::world::BlockEntityVisualState::Chest { ender: true, .. })
+        )
+    };
+    let be_nbt = |fallback_id: &str, mut fields: Vec<Vec<u8>>| {
+        if !registry_loaded {
+            fields.push(nbt_string("id", fallback_id));
+        }
+        nbt_compound(fields)
+    };
+
     let mut world = test_world();
     let pos = [4, 70, -3];
     let raw = nbt_compound(vec![nbt_string("id", "minecraft:trapped_chest")]);
@@ -328,7 +350,7 @@ fn block_entity_visual_state_uses_nbt_and_block_event_updates() {
         .apply_play_event(&PlayEvent::BlockEntityData {
             pos: ender_pos,
             kind: 3,
-            nbt_bytes: nbt_compound(vec![]),
+            nbt_bytes: be_nbt("minecraft:ender_chest", vec![]),
         })
         .unwrap();
     assert_eq!(
@@ -341,19 +363,22 @@ fn block_entity_visual_state_uses_nbt_and_block_event_updates() {
     );
 
     let sign_pos = [5, 70, -3];
-    let sign = nbt_compound(vec![
-        nbt_named_compound(
-            "front_text",
-            vec![
-                nbt_string_list("messages", &["line one", "line two", "", ""]),
-                [&[1, 0, 16][..], b"has_glowing_text", &[1]].concat(),
-            ],
-        ),
-        nbt_named_compound(
-            "back_text",
-            vec![nbt_string_list("messages", &["back", "", "", ""])],
-        ),
-    ]);
+    let sign = be_nbt(
+        "minecraft:sign",
+        vec![
+            nbt_named_compound(
+                "front_text",
+                vec![
+                    nbt_string_list("messages", &["line one", "line two", "", ""]),
+                    [&[1, 0, 16][..], b"has_glowing_text", &[1]].concat(),
+                ],
+            ),
+            nbt_named_compound(
+                "back_text",
+                vec![nbt_string_list("messages", &["back", "", "", ""])],
+            ),
+        ],
+    );
     world
         .apply_play_event(&PlayEvent::BlockEntityData {
             pos: sign_pos,
@@ -380,42 +405,57 @@ fn block_entity_visual_state_uses_nbt_and_block_event_updates() {
         (
             [10, 70, 0],
             23,
+            "minecraft:shulker_box",
             vec![nbt_int("Color", 4), nbt_int("Peek", 9)],
         ),
-        ([11, 70, 0], 30, vec![nbt_int("ticks", 8)]),
+        (
+            [11, 70, 0],
+            30,
+            "minecraft:bell",
+            vec![nbt_int("ticks", 8)],
+        ),
         (
             [12, 70, 0],
             19,
+            "minecraft:banner",
             vec![nbt_int("Base", 5), nbt_empty_list("Patterns")],
         ),
         (
             [13, 70, 0],
             14,
+            "minecraft:beacon",
             vec![
                 nbt_int("Levels", 4),
                 nbt_int("Primary", 1),
                 nbt_int("Secondary", 2),
             ],
         ),
-        ([14, 70, 0], 12, vec![]),
-        ([15, 70, 0], 32, vec![nbt_empty_list("Items")]),
+        ([14, 70, 0], 12, "minecraft:enchanting_table", vec![]),
+        (
+            [15, 70, 0],
+            32,
+            "minecraft:campfire",
+            vec![nbt_empty_list("Items")],
+        ),
         (
             [16, 70, 0],
             42,
+            "minecraft:trial_spawner",
             vec![nbt_int("ominous", 1), nbt_string("state", "active")],
         ),
         (
             [17, 70, 0],
             43,
+            "minecraft:vault",
             vec![nbt_int("ominous", 1), nbt_string("state", "EJECTING")],
         ),
     ];
-    for (pos, kind, fields) in cases {
+    for (pos, kind, fallback_id, fields) in cases {
         world
             .apply_play_event(&PlayEvent::BlockEntityData {
                 pos,
                 kind,
-                nbt_bytes: nbt_compound(fields),
+                nbt_bytes: be_nbt(fallback_id, fields),
             })
             .unwrap();
     }
