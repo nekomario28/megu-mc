@@ -4124,7 +4124,11 @@ fn dispense_launch_projectile(dim: DimId, pos: BlockPos, facing: (i32, i32, i32)
                     dy: velocity[1],
                     dz: velocity[2],
                     ttl: server_ticks(SNOWBALL_TTL_GT) as i32,
-                    egg: entity == "egg",
+                    kind: if entity == "egg" {
+                        ThrownKind::Egg
+                    } else {
+                        ThrownKind::Snowball
+                    },
                 });
         }
         "small_fireball" => {
@@ -8388,12 +8392,21 @@ fn container_exists(key: ContainerKey) -> bool {
             is_ender_key((pos.1, pos.2, pos.3))
                 || container_kind(block_at_dim(pos.0, pos.1, pos.2, pos.3)).is_some()
         }
-        ContainerKey::Cart(uuid) => generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .carts
-            .iter()
-            .any(|c| c.uuid().ok() == Some(uuid)),
+        ContainerKey::Cart(uuid) => {
+            generated_content()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .carts
+                .iter()
+                .any(|c| c.uuid().ok() == Some(uuid))
+                || name_to_etype("chest_minecart").is_some_and(|chest_cart_etype| {
+                    mobs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|m| m.uuid == uuid && m.etype == chest_cart_etype)
+                })
+        }
     }
 }
 
@@ -9316,13 +9329,28 @@ fn chest_still_valid(
             }
         }
         (ContainerKey::Cart(uuid), _) => {
+            let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
             let cart_pos = generated_content()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .carts
                 .iter()
-                .find(|cart| cart.uuid().ok() == Some(uuid))
-                .and_then(|cart| cart.pos().ok());
+                .find(|cart| cart.uuid().ok() == Some(uuid) && cart.dim() == client_dim)
+                .and_then(|cart| cart.pos().ok())
+                .or_else(|| {
+                    let chest_cart_etype = name_to_etype("chest_minecart")?;
+                    mobs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|m| {
+                            m.uuid == uuid && m.dim == client_dim && m.etype == chest_cart_etype
+                        })
+                        .map(|m| {
+                            let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            [x, y, z]
+                        })
+                });
             let Some(pos) = cart_pos else {
                 return false;
             };
@@ -21768,7 +21796,11 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 dy: -pr.sin() * 1.5 + 0.25,
                 dz: yr.cos() * pr.cos() * 1.5,
                 ttl: server_ticks(SNOWBALL_TTL_GT) as i32,
-                egg: used_item == 927,
+                kind: if used_item == 927 {
+                    ThrownKind::Egg
+                } else {
+                    ThrownKind::Snowball
+                },
             };
             snowballs().lock().unwrap_or_else(|e| e.into_inner()).push(sb);
             // spawn streams via interest_tick
@@ -21898,16 +21930,30 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             return;
         }
         if item_to_name(used_item) == Some("experience_bottle") {
-            // `ExperienceBottleItem.use`: consume 1 bottle in survival, play
-            // throw/shatter sounds, and award 3..=11 XP (`3 + nextInt(5) + nextInt(5)`).
+            // `ExperienceBottleItem.use`: consume 1 bottle in survival, spawn a
+            // thrown `experience_bottle` projectile (`shootFromRotation` pitch
+            // offset -20, speed 0.7), and shatter into XP orbs (`3 + nextInt(5)
+            // + nextInt(5)`) on impact.
             drop(inv);
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let xp = experience_bottle_xp_roll(world_rng::next_u64(), world_rng::next_u64());
-            let _ = send_player_xp(me, |xp_state| {
-                let _ = add_player_xp_points(xp_state, xp);
-                Ok(())
-            });
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let yr = (yaw as f64).to_radians();
+            let pr = ((pitch - 20.0) as f64).to_radians();
+            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+            set_entity_dim(eid, dim);
+            let sb = Snowball {
+                eid,
+                owner: me.eid,
+                x,
+                y: y + 1.52,
+                z,
+                dx: -yr.sin() * pr.cos() * 0.7,
+                dy: -pr.sin() * 0.7,
+                dz: yr.cos() * pr.cos() * 0.7,
+                ttl: server_ticks(SNOWBALL_TTL_GT) as i32,
+                kind: ThrownKind::ExperienceBottle,
+            };
+            snowballs().lock().unwrap_or_else(|e| e.into_inner()).push(sb);
             play_world_sound(
                 dim,
                 "entity.experience_bottle.throw",
@@ -21917,16 +21963,6 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 z,
                 0.5,
                 0.5,
-            );
-            play_world_sound(
-                dim,
-                "entity.experience_orb.pickup",
-                SOUND_SOURCE_PLAYERS,
-                x,
-                y,
-                z,
-                0.1,
-                1.0,
             );
             consume_exact_hand_stack(me, use_slot, used_item);
             inventory_slot_resync(me, use_slot);
@@ -37269,6 +37305,36 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(place_on_water_block_name("lily_pad"), Some("minecraft:lily_pad"));
         assert_eq!(place_on_water_block_name("frogspawn"), Some("minecraft:frogspawn"));
         assert_eq!(place_on_water_block_name("stone"), None);
+    }
+
+    #[test]
+    fn xp_bottle_use_spawns_experience_bottle_projectile_and_consumes_one() {
+        let _guard = world_guard();
+        let (me, _rx) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *lk(&me.pos) = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
+        let bottle_item = name_to_item("experience_bottle").expect("experience_bottle item");
+        lk(&me.inv).insert(36, (bottle_item, 2, Vec::new()));
+        let before_len = lk(snowballs()).len();
+
+        air_use_item(&me, 0, 1, Some(0), false);
+
+        assert_eq!(
+            lk(&me.inv).get(&36).map(|st| st.1),
+            Some(1),
+            "throwing an experience_bottle must consume 1 from survival hand"
+        );
+        let spawned: Vec<i32> = lk(snowballs())
+            .iter()
+            .skip(before_len)
+            .filter(|sb| sb.owner == me.eid && sb.kind == ThrownKind::ExperienceBottle)
+            .map(|sb| sb.eid)
+            .collect();
+        assert_eq!(spawned.len(), 1, "expected 1 thrown experience_bottle projectile");
+
+        let spawned_eid = spawned[0];
+        lk(snowballs()).retain(|sb| sb.eid != spawned_eid);
+        clear_entity_dim(spawned_eid);
     }
 
     #[cfg(megu_vanilla_data)]

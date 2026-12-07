@@ -238,8 +238,8 @@ type ChunkBlockEntity = (BlockPos, i64, Vec<u8>);
 /// packet write, from the sign/spawner/live producers above.
 type ChunkBeRow = (BlockPos, i64, std::sync::Arc<[u8]>);
 /// A throwable's hit, carried out of the borrow before it is applied:
-/// (eid, mob hit, dx, dz, egg, x, y, z).
-type ThrowHit = (DimId, i32, Option<i32>, f64, f64, bool, f64, f64, f64);
+/// (dim, eid, mob hit, dx, dz, kind, x, y, z).
+type ThrowHit = (DimId, i32, Option<i32>, f64, f64, ThrownKind, f64, f64, f64);
 /// The advancement tree: player -> advancement -> finished criteria.
 type Advancements = HashMap<String, HashMap<String, HashSet<String>>>;
 /// `PENDING_BLOCKS` regrouped per chunk for the batched `0x49` emission:
@@ -3014,10 +3014,9 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                 continue;
             }
             let path = ProjectilePath {
-                kind: if p0.egg {
-                    ProjectileKind::Egg
-                } else {
-                    ProjectileKind::Snowball
+                kind: match p0.kind {
+                    ThrownKind::Egg => ProjectileKind::Egg,
+                    ThrownKind::Snowball | ThrownKind::ExperienceBottle => ProjectileKind::Snowball,
                 },
                 dim,
                 owner: p0.owner,
@@ -3034,7 +3033,7 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                     ProjectileContact::Entity(id) => Some(id),
                     _ => None,
                 });
-                done.push((dim, p0.eid, entity, p0.dx, p0.dz, p0.egg, x, y, z));
+                done.push((dim, p0.eid, entity, p0.dx, p0.dz, p0.kind, x, y, z));
             } else {
                 ([p0.x, p0.y, p0.z], [p0.dx, p0.dy, p0.dz]) = path.step(pos, vel);
                 broadcast_seen_net_budget(p0.eid, (p0.x, p0.y, p0.z), true, |_c| {
@@ -3045,34 +3044,59 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                 });
             }
         }
-        for (dim, seid, hit, pdx, pdz, is_egg, ix, iy, iz) in done {
+        for (dim, seid, hit, pdx, pdz, kind, ix, iy, iz) in done {
             sl2.retain(|p0| p0.eid != seid);
             broadcast_seen_destroy(seid);
             clear_entity_dim(seid);
-            // vanilla: an egg that lands has a 1/8 chance to hatch a chicken
-            if is_egg && world_rng::next_u64().is_multiple_of(8) {
-                let m = Arc::new(Mob {
-                    dim,
-                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                    uuid: [0u8; 16],
-                    etype: 19,
-                    pos: Mutex::new((ix, iy, iz, 0.0, 0.0)),
-                    hp: Mutex::new(4.0),
-                    last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                    hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                    last_hurt_tick: Mutex::new(None),
-                    vel: Mutex::new([0.0; 3]),
-                    fuse: Mutex::new(0),
-                    fire_ticks: Mutex::new(0),
-                    love: Mutex::new(0),
-                    air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-                });
-                mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m);
-            }
-            if let Some(meid) = hit {
-                if is_egg || !snowball_hit_mob(dim, meid, pdx, pdz) {
-                    broadcast_seen(meid, |_c| (0x24, hurt_anim(meid)));
-                    mob_hurt_sound_eid(meid);
+            match kind {
+                ThrownKind::ExperienceBottle => {
+                    let xp =
+                        experience_bottle_xp_roll(world_rng::next_u64(), world_rng::next_u64());
+                    xp_award_dim(dim, ix, iy, iz, xp, None);
+                    play_world_sound(
+                        dim,
+                        "entity.splash_potion.break",
+                        SOUND_SOURCE_NEUTRAL,
+                        ix,
+                        iy,
+                        iz,
+                        1.0,
+                        1.0,
+                    );
+                }
+                ThrownKind::Egg => {
+                    // vanilla: an egg that lands has a 1/8 chance to hatch a chicken
+                    if world_rng::next_u64().is_multiple_of(8) {
+                        let m = Arc::new(Mob {
+                            dim,
+                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                            uuid: [0u8; 16],
+                            etype: 19,
+                            pos: Mutex::new((ix, iy, iz, 0.0, 0.0)),
+                            hp: Mutex::new(4.0),
+                            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
+                            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+                            last_hurt_tick: Mutex::new(None),
+                            vel: Mutex::new([0.0; 3]),
+                            fuse: Mutex::new(0),
+                            fire_ticks: Mutex::new(0),
+                            love: Mutex::new(0),
+                            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+                        });
+                        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m);
+                    }
+                    if let Some(meid) = hit {
+                        broadcast_seen(meid, |_c| (0x24, hurt_anim(meid)));
+                        mob_hurt_sound_eid(meid);
+                    }
+                }
+                ThrownKind::Snowball => {
+                    if let Some(meid) = hit {
+                        if !snowball_hit_mob(dim, meid, pdx, pdz) {
+                            broadcast_seen(meid, |_c| (0x24, hurt_anim(meid)));
+                            mob_hurt_sound_eid(meid);
+                        }
+                    }
                 }
             }
         }

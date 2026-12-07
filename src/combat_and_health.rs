@@ -197,6 +197,12 @@ static PEARLS: OnceLock<Mutex<Vec<Pearl>>> = OnceLock::new();
 fn pearls() -> &'static Mutex<Vec<Pearl>> {
     PEARLS.get_or_init(|| Mutex::new(Vec::new()))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThrownKind {
+    Snowball,
+    Egg,
+    ExperienceBottle,
+}
 struct Snowball {
     eid: i32,
     owner: i32,
@@ -207,7 +213,7 @@ struct Snowball {
     dy: f64,
     dz: f64,
     ttl: i32,
-    egg: bool,
+    kind: ThrownKind,
 }
 /// A firework rocket in flight (`charged_projectiles` and `firework_rocket`
 /// item uses). `explosions` is the count of `firework_explosion` stars, which

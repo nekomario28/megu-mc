@@ -4569,15 +4569,20 @@ fn interest_tick() {
     }
     for sb in snowballs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let (eid, x, y, z) = (sb.eid, sb.x, sb.y, sb.z);
+        let etype = match sb.kind {
+            ThrownKind::Snowball => 97,
+            ThrownKind::Egg => 28,
+            ThrownKind::ExperienceBottle => 37,
+        };
         queue(
             entity_dim_of(eid),
-            97,
+            etype,
             eid,
             x,
             z,
             SpawnDescriptor::Typed {
                 eid,
-                etype: 97,
+                etype,
                 x,
                 y,
                 z,

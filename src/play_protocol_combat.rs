@@ -643,7 +643,16 @@ fn play_c2s_use_entity_interact(
         .carts
         .iter()
         .find(|c| c.eid == target && c.dim() == dim)
-        .and_then(|c| c.uuid().ok());
+        .and_then(|c| c.uuid().ok())
+        .or_else(|| {
+            let chest_cart_etype = name_to_etype("chest_minecart")?;
+            mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|m| m.eid == target && m.dim == dim && m.etype == chest_cart_etype)
+                .map(|m| m.uuid)
+        });
     if let Some(uuid) = cart_uuid {
         if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 3 {
             unpack_cart_loot_if_needed(uuid);
@@ -2633,6 +2642,29 @@ mod melee_dimension_tests {
         assert!(lk(&me.open_chest).is_some());
 
         lk(generated_content()).carts.retain(|c| c.eid != cart_eid);
+    }
+
+    #[test]
+    fn summoned_chest_minecart_mob_opens_persisted_container() {
+        let _guard = world_guard();
+        let (me, _rx) = crate::effect_tests::client_pair();
+        let me = Arc::new(me);
+        *lk(&me.pos) = (1010.0, 64.0, -500.0, 0.0, 0.0, true);
+        let etype = name_to_etype("chest_minecart").expect("chest_minecart etype");
+        let cart = new_live_mob(etype, DimId::Overworld, (1010.5, 64.1, -500.5, 0.0, 0.0), 6.0, None);
+        let cart_eid = cart.eid;
+        let cart_uuid = cart.uuid;
+        lk(mobs()).push(cart);
+
+        play_c2s_use_entity_interact(&me, cart_eid, held_player_menu_slot(0));
+        let key = ContainerKey::Cart(cart_uuid);
+        assert_eq!(*lk(&me.open_chest), Some((key, None)));
+        assert!(container_exists(key));
+        assert!(chest_still_valid(&me, (key, None), None));
+
+        close_live_menu(&me, false, true);
+        lk(chests()).remove(&key);
+        lk(mobs()).retain(|m| m.eid != cart_eid);
     }
 }
 
