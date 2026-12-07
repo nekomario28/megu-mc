@@ -5400,6 +5400,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     #[cfg(not(feature = "neoforge-events"))]
     set_block_dim(dim, x, y, z, replacement);
     note_block_update_dim(dim, x, y, z, replacement);
+    tripwire_break_notify(dim, (x, y, z), old, is_shear_tool(held.0));
     if replacement != 0 {
         schedule_water_source_tick(dim, (x, y, z));
     }
@@ -17849,12 +17850,12 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     // `Pig.mobInteract` (`cfv.b(cmx,bqq)`:10-18) and `Strider.mobInteract`
     // (`ckq.b(cmx,bqq)`:10-18) open their mount arm with the guard
     // `!isFood(player.getItemInHand(hand)) && isSaddled() && !isVehicle() &&
-    // !player.isSecondaryUseActive()`: a `#minecraft:<kind>_food` stack never
-    // mounts, it falls through to `Animal.mobInteract`'s feed. The saddle half
-    // of that guard has no live state to read yet — neither species carries a
-    // saddle slot in this runtime, so an unsaddled ride stays reachable. That
-    // is debt for the equipment lane, not a parity fact.
+    // !player.isSecondaryUseActive()`: a `#minecraft:<kind>_food` stack or an
+    // unsaddled pig/strider never mounts.
     if matches!(kind, VehicleKind::Pig | VehicleKind::Strider) {
+        if !is_mob_saddled(target) {
+            return false;
+        }
         let held = {
             let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
             inv.get(&hand_slot).map(|st| st.0).unwrap_or(0)
@@ -19589,6 +19590,54 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         grow_sapling_tree(reg, dim, x, y, z, name);
         return true;
     }
+    // `GrassBlock.isValidBonemealTarget` / `performBonemeal`: requires air
+    // directly above, then walks outward across nearby `grass_block` cells
+    // placing `short_grass` and occasional flowers (`dandelion`/`poppy`).
+    if name == "minecraft:grass_block" && reg.is_air(block_at_dim(dim, x, y + 1, z)) {
+        let short_grass = reg.state_of("minecraft:short_grass", None);
+        if short_grass == 0 {
+            return false;
+        }
+        let dandelion = reg.state_of("minecraft:dandelion", None);
+        let poppy = reg.state_of("minecraft:poppy", None);
+        for i in 0..128usize {
+            let (mut bx, mut by, mut bz) = (x, y + 1, z);
+            let mut valid = true;
+            for _ in 0..(i / 16) {
+                let r = world_rng::next_u64();
+                bx += (r % 3) as i32 - 1;
+                let dy_a = ((r >> 4) % 3) as i32 - 1;
+                let dy_b = ((r >> 8) % 3) as i32;
+                by += (dy_a * dy_b) / 2;
+                bz += ((r >> 12) % 3) as i32 - 1;
+                if reg.name_of(block_at_dim(dim, bx, by - 1, bz)) != "minecraft:grass_block" {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let cur = block_at_dim(dim, bx, by, bz);
+            if !reg.is_air(cur)
+                || reg.name_of(block_at_dim(dim, bx, by - 1, bz)) != "minecraft:grass_block"
+            {
+                continue;
+            }
+            let roll = world_rng::next_u64() % 8;
+            let plant = if roll == 0 && dandelion != 0 {
+                dandelion
+            } else if roll == 1 && poppy != 0 {
+                poppy
+            } else {
+                short_grass
+            };
+            if set_block_if_dim(dim, bx, by, bz, plant, Some(cur)) {
+                note_block_update_dim(dim, bx, by, bz, plant);
+            }
+        }
+        return true;
+    }
     false
 }
 
@@ -20567,6 +20616,68 @@ fn candle_cake_named(name: &str) -> bool {
     name == "minecraft:candle_cake" || name.ends_with("_candle_cake")
 }
 
+/// `CakeBlock.useItemOn`: placing any `*candle` onto an uneaten `cake[bites=0]`
+/// converts the block in place into the matching `minecraft:*candle_cake[lit=false]`
+/// resolved directly from the block registry, plays `block.cake.add_candle`,
+/// and consumes one candle in non-creative mode.
+fn try_place_candle_on_cake(
+    me: &Arc<Client>,
+    dim: DimId,
+    pos: BlockPos,
+    clicked: u32,
+    held_slot: i16,
+) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    if reg.name_of(clicked) != "minecraft:cake"
+        || reg.get_prop(clicked, "bites").as_deref() != Some("0")
+    {
+        return false;
+    }
+    let held_item = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&held_player_menu_slot(held_slot))
+        .map(|stack| stack.0)
+        .unwrap_or(0);
+    let Some(held_name) = item_to_name(held_item) else {
+        return false;
+    };
+    if held_name != "candle" && !held_name.ends_with("_candle") {
+        return false;
+    }
+    let cake_name = format!("minecraft:{held_name}_cake");
+    if !candle_cake_named(&cake_name) {
+        return false;
+    }
+    let base = reg.state_of(&cake_name, None);
+    if base == 0 {
+        return false;
+    }
+    let (x, y, z) = pos;
+    if !can_player_modify_block(dim, x, z, &me.name, client_permission_level(me)) {
+        return true;
+    }
+    let next = reg.with_prop(base, "lit", "false");
+    if set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+        note_block_update_dim(dim, x, y, z, next);
+        play_world_sound(
+            dim,
+            "block.cake.add_candle",
+            SOUND_SOURCE_BLOCKS,
+            f64::from(x) + 0.5,
+            f64::from(y) + 0.5,
+            f64::from(z) + 0.5,
+            1.0,
+            1.0,
+        );
+        consume_one_held_item(me, held_slot);
+    }
+    true
+}
+
 /// `CakeBlock.useWithoutItem` -> `CakeBlock.eat`, plus the candle that
 /// `CandleCakeBlock.useWithoutItem` removes after a successful slice. Returns
 /// true when the click was consumed, including the `canEat` rejection that
@@ -20618,11 +20729,23 @@ fn try_eat_cake(me: &Arc<Client>, dim: DimId, pos: BlockPos, state: u32) -> bool
     }
     note_block_update_dim(dim, x, y, z, next);
     if candle_cake {
-        // `CandleCakeBlock` keeps its candle in the block; the slice leaves the
-        // cake behind and hands the candle back. `<colour>_candle_cake` pairs
-        // with `<colour>_candle`, so the name carries the item.
+        // `CandleCakeBlock.eat` calls `dropResources(state, level, pos)`,
+        // spawning the candle as a world item entity with default pickup delay.
         if let Some(candle) = name.strip_suffix("_cake").and_then(name_to_item) {
-            player_give_or_drop_dim(me, (candle, 1, Vec::new()));
+            drop_spawn_in_dim(
+                dim,
+                DropSpawn {
+                    x: f64::from(x) + 0.5,
+                    y: f64::from(y) + 0.5,
+                    z: f64::from(z) + 0.5,
+                    item: candle,
+                    cnt: 1,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                },
+            );
         }
     }
     true
@@ -20970,19 +21093,35 @@ fn try_use_block_family(
             note_block_update_dim(dim, x, y, z, carved);
         }
         if let Some(seeds) = name_to_item("pumpkin_seeds") {
-            let (sx, sy, sz) = match facing_name {
-                "north" => (cx - 0.65, cy + 0.1, cz),
-                "south" => (cx + 0.65, cy + 0.1, cz),
-                "west" => (cx, cy + 0.1, cz - 0.65),
-                "east" => (cx, cy + 0.1, cz + 0.65),
-                _ => (cx, cy + 0.1, cz),
+            let sy = f64::from(y) + 0.1;
+            let (sx, sz) = match facing_name {
+                "north" => (cx, cz - 0.65),
+                "south" => (cx, cz + 0.65),
+                "west" => (cx - 0.65, cz),
+                "east" => (cx + 0.65, cz),
+                _ => (cx, cz),
             };
-            drop_live_stack_dim(dim, (sx, sy, sz), (seeds, 4, Vec::new()));
+            drop_spawn_in_dim(
+                dim,
+                DropSpawn {
+                    x: sx,
+                    y: sy,
+                    z: sz,
+                    item: seeds,
+                    cnt: 4,
+                    comps: Vec::new(),
+                    age: 0,
+                    target: None,
+                    thrower: None,
+                },
+            );
         }
         // `ItemStack.hurtAndBreak(1, ...)`: durability, not consumption —
         // creative's instabuild skips the damage entirely.
         if !creative {
-            damage_inv_slot(me, held_player_menu_slot(held_slot));
+            let slot = held_player_menu_slot(held_slot);
+            damage_inv_slot(me, slot);
+            inventory_slot_resync(me, slot);
         }
         return true;
     }
@@ -22806,11 +22945,28 @@ fn play_c2s_world_interaction(
                     return PlayPacketControl::Skip;
                 }
             }
+            // `CakeBlock.useItemOn`: placing a candle onto an uneaten cake
+            // converts it into `minecraft:*candle_cake[lit=false]` before eating.
+            if block_use && try_place_candle_on_cake(&me, dim, (x, y, z), clicked, held_slot) {
+                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                return PlayPacketControl::Skip;
+            }
+            // `CandleCakeBlock.useItemOn` returns `SKIP_DEFAULT_BLOCK_INTERACTION`
+            // for flint_and_steel / fire_charge so the igniter lights the candle
+            // instead of eating the cake when the player is hungry.
+            let lighting_candle_cake = breg().is_some_and(|reg| candle_cake_named(reg.name_of(clicked)))
+                && me
+                    .inv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&held_player_menu_slot(held_slot))
+                    .and_then(|stack| item_to_name(stack.0))
+                    .is_some_and(|n| matches!(n, "flint_and_steel" | "fire_charge"));
             // `CakeBlock.useWithoutItem` -> `CakeBlock.eat`: a slice tops the food
             // bar up by 2 food and 0.4 saturation, advances `bites`, and removes
             // the block on the last slice. A candle cake eats slice zero and
             // leaves `cake[bites=1]` behind.
-            if block_use && try_eat_cake(&me, dim, (x, y, z), clicked) {
+            if block_use && !lighting_candle_cake && try_eat_cake(&me, dim, (x, y, z), clicked) {
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -23283,6 +23439,60 @@ fn play_c2s_world_interaction(
                 // portal (soul fire does not). Block interactions above keep
                 // priority; the TNT special case is already handled.
                 if let Some(igniter @ ("flint_and_steel" | "fire_charge")) = item_to_name(item) {
+                    if let Some(reg) = crate::block_registry::breg() {
+                        let cname = reg.name_of(clicked);
+                        let lightable = (cname == "minecraft:candle"
+                            || cname.ends_with("_candle")
+                            || candle_cake_named(cname)
+                            || cname == "minecraft:campfire"
+                            || cname == "minecraft:soul_campfire")
+                            && reg.get_prop(clicked, "lit").as_deref() == Some("false")
+                            && reg.get_prop(clicked, "waterlogged").as_deref() != Some("true");
+                        if lightable {
+                            if can_player_modify_block(
+                                dim,
+                                x,
+                                z,
+                                &me.name,
+                                client_permission_level(&me),
+                            ) {
+                                let next = reg.with_prop(clicked, "lit", "true");
+                                if next != clicked
+                                    && set_block_if_dim(dim, x, y, z, next, Some(clicked))
+                                {
+                                    note_block_update_dim(dim, x, y, z, next);
+                                    play_world_sound(
+                                        dim,
+                                        if igniter == "fire_charge" {
+                                            "item.firecharge.use"
+                                        } else {
+                                            "item.flintandsteel.use"
+                                        },
+                                        SOUND_SOURCE_BLOCKS,
+                                        f64::from(x) + 0.5,
+                                        f64::from(y) + 0.5,
+                                        f64::from(z) + 0.5,
+                                        1.0,
+                                        1.0,
+                                    );
+                                    if igniter == "fire_charge" {
+                                        consume_one_held_item(&me, held_slot);
+                                    } else if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1
+                                    {
+                                        let slot = held_player_menu_slot(held_slot);
+                                        damage_inv_slot(&me, slot);
+                                        inventory_slot_resync(&me, slot);
+                                    }
+                                }
+                            }
+                            let _ = send_packet(
+                                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                0x05,
+                                ack(seq),
+                            );
+                            return PlayPacketControl::Skip;
+                        }
+                    }
                     let soul = crate::block_registry::breg().is_some_and(|reg| {
                         matches!(
                             reg.name_of(clicked),
@@ -38918,13 +39128,22 @@ mod block_use_parity_tests {
         assert_eq!(reg.name_of(after), "minecraft:cake");
         assert_eq!(reg.get_prop(after, "bites").as_deref(), Some("1"));
         let candle = name_to_item("red_candle").expect("red_candle item");
-        let held = me
-            .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|stack| stack.0 == candle && stack.1 >= 1);
-        assert!(held, "the candle is handed back");
+        let dropped = {
+            let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let found = ds.iter().any(|d| {
+                d.item == candle
+                    && d.cnt == 1
+                    && (d.x - (pos.0 as f64 + 0.5)).abs() < 1.5
+                    && (d.z - (pos.2 as f64 + 0.5)).abs() < 1.5
+            });
+            ds.retain(|d| {
+                !(d.item == candle
+                    && (d.x - (pos.0 as f64 + 0.5)).abs() < 1.5
+                    && (d.z - (pos.2 as f64 + 0.5)).abs() < 1.5)
+            });
+            found
+        };
+        assert!(dropped, "eating candle_cake spawns the candle as a world drop");
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
     }
 

@@ -721,6 +721,14 @@ fn play_c2s_use_entity_interact(
     if live_mob_interact(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
+    // `MinecartFurnace.interact` with coal/charcoal fuels and pushes the cart.
+    if furnace_minecart_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
+    // `SaddleItem.interactLivingEntity` equips a saddle on an unsaddled pig or strider.
+    if saddle_mob_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
     // Boats, minecarts and the rideable mobs: `interact` on a
     // free seat starts the ride and updates every tracker with
     // the new SetPassengers list.

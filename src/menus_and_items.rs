@@ -10099,6 +10099,127 @@ fn nbt_int_val(tag: &crate::nbt::Tag) -> Option<i64> {
         _ => None,
     }
 }
+fn parse_snbt_custom_potion_effect(
+    tag: &crate::nbt::Tag,
+    depth: usize,
+    require_id: bool,
+) -> Option<CustomPotionEffect> {
+    if depth >= 16 {
+        return None;
+    }
+    let effect = match tag.get("id") {
+        Some(crate::nbt::Tag::String(s)) => {
+            let id = s.to_utf8().ok()?;
+            effects::effect_registry_id(&id)? - 1
+        }
+        None if !require_id => 0,
+        _ => return None,
+    };
+    let amplifier = tag.get("amplifier").and_then(nbt_int_val).unwrap_or(0) as i32;
+    let duration = tag.get("duration").and_then(nbt_int_val).unwrap_or(0) as i32;
+    let ambient = tag
+        .get("ambient")
+        .and_then(nbt_int_val)
+        .is_some_and(|n| n != 0);
+    let visible = tag.get("show_particles").and_then(nbt_int_val) != Some(0);
+    let show_icon = tag
+        .get("show_icon")
+        .and_then(nbt_int_val)
+        .map_or(visible, |n| n != 0);
+    let hidden = tag
+        .get("hidden_effect")
+        .and_then(|h| parse_snbt_custom_potion_effect(h, depth + 1, false))
+        .map(Box::new);
+    Some(CustomPotionEffect {
+        effect,
+        amplifier,
+        duration,
+        ambient,
+        visible,
+        show_icon,
+        hidden,
+    })
+}
+
+fn custom_potion_effect_nbt(effect: &CustomPotionEffect, include_id: bool) -> crate::nbt::Tag {
+    use crate::nbt::{NbtString, Tag};
+    let mut fields = std::collections::BTreeMap::new();
+    if include_id {
+        if let Some(name) = effects::effect_registry_name(effect.effect + 1) {
+            let id = if name.contains(':') {
+                name.to_string()
+            } else {
+                format!("minecraft:{name}")
+            };
+            fields.insert(NbtString::text("id"), Tag::String(NbtString::text(&id)));
+        }
+    }
+    if effect.amplifier != 0 {
+        fields.insert(
+            NbtString::text("amplifier"),
+            Tag::Byte(effect.amplifier as i8),
+        );
+    }
+    if effect.duration != 0 {
+        fields.insert(NbtString::text("duration"), Tag::Int(effect.duration));
+    }
+    if effect.ambient {
+        fields.insert(NbtString::text("ambient"), Tag::Byte(1));
+    }
+    if !effect.visible {
+        fields.insert(NbtString::text("show_particles"), Tag::Byte(0));
+    }
+    fields.insert(
+        NbtString::text("show_icon"),
+        Tag::Byte(i8::from(effect.show_icon)),
+    );
+    if let Some(hidden) = &effect.hidden {
+        fields.insert(
+            NbtString::text("hidden_effect"),
+            custom_potion_effect_nbt(hidden, false),
+        );
+    }
+    Tag::Compound(fields)
+}
+
+fn potion_contents_nbt(mut data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut inner = std::collections::BTreeMap::new();
+    if read_merchant_bool(&mut data)? {
+        let id = usize::try_from(read_protocol_i32(&mut data)?).ok()?;
+        let (name, _) = LIVE_POTIONS.get(id)?;
+        inner.insert(
+            NbtString::text("potion"),
+            Tag::String(NbtString::text(&format!("minecraft:{name}"))),
+        );
+    }
+    if read_merchant_bool(&mut data)? {
+        let bytes = data.get(..4)?;
+        data = data.get(4..)?;
+        let color = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        inner.insert(NbtString::text("custom_color"), Tag::Int(color));
+    }
+    let count = read_protocol_i32(&mut data)?;
+    if !(0..=256).contains(&count) {
+        return None;
+    }
+    let mut effects_list = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let eff = read_potion_effect_entry(&mut data, 0)?;
+        effects_list.push(custom_potion_effect_nbt(&eff, true));
+    }
+    if !data.is_empty() {
+        return None;
+    }
+    if !effects_list.is_empty() {
+        inner.insert(
+            NbtString::text("custom_effects"),
+            Tag::List(10, effects_list),
+        );
+    }
+    Some(Tag::Compound(inner))
+}
+
 fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::Tag> {
     use crate::nbt::{NbtString, Tag};
     if *item <= 0 || *count == 0 {
@@ -10154,6 +10275,51 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                             NbtString::text("minecraft:custom_name"),
                             Tag::String(NbtString::text(&text)),
                         );
+                    }
+                }
+                COMP_ITEM_NAME => {
+                    let mut p = 0;
+                    if let Some(text) = read_nbt_string_bytes(data, &mut p) {
+                        comp_map.insert(
+                            NbtString::text("minecraft:item_name"),
+                            Tag::String(NbtString::text(&text)),
+                        );
+                    }
+                }
+                COMP_HIDE_TOOLTIP => {
+                    comp_map.insert(
+                        NbtString::text("minecraft:hide_tooltip"),
+                        Tag::Compound(std::collections::BTreeMap::new()),
+                    );
+                }
+                COMP_ENCHANTMENT_GLINT_OVERRIDE => {
+                    let flag = data.first().copied().unwrap_or(0) != 0;
+                    comp_map.insert(
+                        NbtString::text("minecraft:enchantment_glint_override"),
+                        Tag::Byte(i8::from(flag)),
+                    );
+                }
+                COMP_MAP_ID => {
+                    comp_map.insert(
+                        NbtString::text("minecraft:map_id"),
+                        Tag::Int(read_varint_at(data, 0).0 as i32),
+                    );
+                }
+                COMP_OMINOUS_BOTTLE_AMPLIFIER => {
+                    comp_map.insert(
+                        NbtString::text("minecraft:ominous_bottle_amplifier"),
+                        Tag::Int(read_varint_at(data, 0).0 as i32),
+                    );
+                }
+                COMP_BLOCK_ENTITY_DATA => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:block_entity_data"), tag);
+                    }
+                }
+                COMP_POTION_CONTENTS => {
+                    if let Some(tag) = potion_contents_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:potion_contents"), tag);
                     }
                 }
                 COMP_LORE => {
@@ -10422,6 +10588,78 @@ fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<HashMap<i16, Stack>, &'s
                     "custom_name" => {
                         if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
                             comp_set(&mut comps, COMP_CUSTOM_NAME, nbt_string(&text));
+                        }
+                    }
+                    "item_name" => {
+                        if let Some(text) = v.string().and_then(|s| s.to_utf8().ok()) {
+                            comp_set(&mut comps, COMP_ITEM_NAME, nbt_string(&text));
+                        }
+                    }
+                    "hide_tooltip" => {
+                        comp_set(&mut comps, COMP_HIDE_TOOLTIP, Vec::new());
+                    }
+                    "enchantment_glint_override" => {
+                        if let Some(n) = nbt_int_val(v) {
+                            comp_set(
+                                &mut comps,
+                                COMP_ENCHANTMENT_GLINT_OVERRIDE,
+                                vec![u8::from(n != 0)],
+                            );
+                        }
+                    }
+                    "map_id" => {
+                        if let Some(n) = nbt_int_val(v) {
+                            comp_set_varint(&mut comps, COMP_MAP_ID, n);
+                        }
+                    }
+                    "ominous_bottle_amplifier" => {
+                        if let Some(n) = nbt_int_val(v) {
+                            comp_set_varint(&mut comps, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
+                        }
+                    }
+                    "block_entity_data" => {
+                        if matches!(v, Tag::Compound(_)) {
+                            if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                                comp_set(&mut comps, COMP_BLOCK_ENTITY_DATA, bytes);
+                            }
+                        }
+                    }
+                    "potion_contents" => {
+                        let potion_id = v
+                            .get("potion")
+                            .and_then(Tag::string)
+                            .and_then(|s| s.to_utf8().ok())
+                            .and_then(|p| {
+                                let name = p.strip_prefix("minecraft:").unwrap_or(&p);
+                                LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
+                            })
+                            .map(|id| id as i64);
+                        let custom_color = v
+                            .get("custom_color")
+                            .and_then(nbt_int_val)
+                            .and_then(|n| i32::try_from(n).ok());
+                        let custom_effects: Vec<CustomPotionEffect> = v
+                            .get("custom_effects")
+                            .and_then(Tag::list)
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|e| parse_snbt_custom_potion_effect(e, 0, true))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if potion_id.is_some()
+                            || custom_color.is_some()
+                            || !custom_effects.is_empty()
+                        {
+                            comp_set(
+                                &mut comps,
+                                COMP_POTION_CONTENTS,
+                                encode_potion_contents_payload(
+                                    potion_id,
+                                    custom_color,
+                                    &custom_effects,
+                                ),
+                            );
                         }
                     }
                     "lore" => {
@@ -13722,14 +13960,22 @@ fn crafter_dispense_item(
         remaining.1 -= 1;
     }
     if remaining.1 > 0 {
-        drop_live_stack_dim(
+        // Vanilla `DefaultDispenseItemBehavior.spawnItem` constructs an
+        // `ItemEntity` with the default 10-tick pickup delay (`age: 0`), not
+        // `Player.drop`'s 40-tick delay.
+        drop_spawn_in_dim(
             dim,
-            (
-                f64::from(target.0) + 0.5,
-                f64::from(target.1) + 0.5,
-                f64::from(target.2) + 0.5,
-            ),
-            remaining,
+            DropSpawn {
+                x: f64::from(target.0) + 0.5,
+                y: f64::from(target.1) + 0.5,
+                z: f64::from(target.2) + 0.5,
+                item: remaining.0,
+                cnt: remaining.1,
+                comps: remaining.2,
+                age: 0,
+                target: None,
+                thrower: None,
+            },
         );
     }
 }
@@ -20912,7 +21158,9 @@ fn spawn_brewed_potion_projectile(
 ) {
     let (x, y, z, yaw, pitch, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
     let yr = f64::from(yaw).to_radians();
-    let pr = f64::from(pitch + 20.0).to_radians();
+    // Vanilla `SplashPotionItem.use` / `LingeringPotionItem.use`:
+    // `shootFromRotation(player, xRot, yRot, -20.0F, 0.5F, 1.0F)` — pitch - 20 deg.
+    let pr = f64::from(pitch - 20.0).to_radians();
     let speed = 0.5;
     let velocity = [
         -yr.sin() * pr.cos() * speed,
@@ -20946,6 +21194,95 @@ fn spawn_brewed_potion_projectile(
     inventory_slot_resync(me, slot);
 }
 
+fn potion_apply_effect_to_mob(
+    mob: &Arc<Mob>,
+    owner: Option<i32>,
+    effect: &CustomPotionEffect,
+    instant_scale: f32,
+) {
+    let facts = potion_facts();
+    let Some(row) = usize::try_from(effect.effect)
+        .ok()
+        .and_then(|id| facts.mob_effects.get(id))
+    else {
+        return;
+    };
+    if !row.is_instantenous {
+        return;
+    }
+    let is_harm = match row.name {
+        "instant_damage" => true,
+        "instant_health" => false,
+        _ => return,
+    };
+    let delta = effects::instant_effect_health_delta(
+        is_harm,
+        effect.amplifier,
+        enchantment_targets_undead(mob.etype),
+        instant_scale,
+    )
+    .round();
+    if delta.abs() < 0.5 {
+        return;
+    }
+    if delta > 0.0 {
+        let max_hp = entity_spec_by_id(mob.etype)
+            .map(|spec| spec.max_health)
+            .unwrap_or(20.0);
+        let next_hp = {
+            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+            if *hp <= 0.0 {
+                return;
+            }
+            *hp = (*hp + delta).min(max_hp);
+            *hp
+        };
+        broadcast_mob_meta(mob.eid, 9, MetaValue::Float(next_hp));
+    } else {
+        let amount = -delta;
+        let Some(accepted) = mob_melee_hurt_gate(mob, amount) else {
+            return;
+        };
+        let dmg = (f64::from(accepted)
+            * mob_resistance_damage_factor(mob)
+            * (1.0 - 0.04 * mob_melee_epf(mob) as f64)) as f32;
+        if dmg <= 0.0 {
+            return;
+        }
+        let (next_hp, dead) = {
+            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+            if *hp <= 0.0 {
+                return;
+            }
+            *hp -= dmg;
+            (*hp, *hp <= 0.0)
+        };
+        broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
+        let source = match owner {
+            Some(eid) => DamageSource::new("indirect_magic").with_cause(eid),
+            None => DamageSource::new("magic"),
+        };
+        if let Some(body) = damage_event_packet(mob.eid, &source) {
+            broadcast_seen_packet(mob.eid, 0x1a, &body);
+        }
+        broadcast_mob_meta(mob.eid, 9, MetaValue::Float(next_hp.max(0.0)));
+        mob_hurt_sound_eid(mob.eid);
+        if dead {
+            let (mx, my, mz) = {
+                let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                (p.0, p.1, p.2)
+            };
+            let burning = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+            mob_env_die(mob.eid, mob.etype, mx, my, mz, burning);
+            if remove_live_mob(mob.eid).is_some() {
+                live_mount_forget(mob.eid);
+                lk(mob_equipment()).remove(&mob.eid);
+                broadcast_seen_destroy(mob.eid);
+            }
+        }
+    }
+}
+
 fn potion_effect_area_apply(
     dim: DimId,
     owner: Option<i32>,
@@ -20976,6 +21313,42 @@ fn potion_effect_area_apply(
             skip_harmful,
         );
     }
+    let mob_snap: Vec<Arc<Mob>> = {
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|m| {
+                m.dim == dim
+                    && entity_spec_by_id(m.etype).is_some_and(|spec| spec.max_health > 0.0)
+            })
+            .cloned()
+            .collect()
+    };
+    for mob in mob_snap {
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let half_h = entity_spec_by_id(mob.etype)
+            .map(|spec| f64::from(spec.height) * 0.5)
+            .unwrap_or(0.5);
+        let distance =
+            ((mx - pos[0]).powi(2) + (my + half_h - pos[1]).powi(2) + (mz - pos[2]).powi(2)).sqrt();
+        if distance > 4.0 {
+            continue;
+        }
+        let scale = if distance <= 0.75 {
+            1.0
+        } else {
+            (1.0 - distance / 4.0).max(0.0)
+        };
+        if let Some(kind) = contents.kind {
+            for effect in potion_effect_specs(kind) {
+                potion_apply_effect_to_mob(&mob, owner, effect, scale as f32);
+            }
+        }
+        for effect in &contents.custom_effects {
+            potion_apply_effect_to_mob(&mob, owner, effect, scale as f32);
+        }
+    }
 }
 
 fn spawn_brewed_potion_cloud(dim: DimId, owner: i32, pos: [f64; 3], contents: LivePotionContents) {
@@ -20998,6 +21371,38 @@ fn spawn_brewed_potion_cloud(dim: DimId, owner: i32, pos: [f64; 3], contents: Li
 }
 
 fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
+    // Snapshot living mob hitboxes before locking `live_potion_projectiles()`
+    // so we never hold two global locks at once.
+    let mob_boxes: Vec<(DimId, f64, f64, f64, f64, f64)> = {
+        let has_proj = !live_potion_projectiles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if has_proj {
+            mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|m| {
+                    let spec = entity_spec_by_id(m.etype)?;
+                    if spec.max_health <= 0.0 {
+                        return None;
+                    }
+                    let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    Some((
+                        m.dim,
+                        mx,
+                        my,
+                        mz,
+                        f64::from(spec.width) * 0.5 + 0.25,
+                        f64::from(spec.height) + 0.25,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let mut impacts = Vec::new();
     {
         let mut projectiles = live_potion_projectiles()
@@ -21030,13 +21435,20 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
                             && pos[1] < y + 2.0
                     }
             });
+            let mob_hit = mob_boxes.iter().any(|&(mdim, mx, my, mz, half_w, h)| {
+                mdim == projectile.dim
+                    && (mx - pos[0]).abs() < half_w
+                    && (mz - pos[2]).abs() < half_w
+                    && pos[1] >= my - 0.1
+                    && pos[1] <= my + h
+            });
             let blocked = block_at_dim(
                 projectile.dim,
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,
                 pos[2].floor() as i32,
             ) != 0;
-            if player_hit || blocked {
+            if player_hit || mob_hit || blocked {
                 impacts.push(projectile.clone());
                 broadcast_seen_destroy(projectile.eid);
                 clear_entity_dim(projectile.eid);
@@ -21665,14 +22077,25 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     let Some(item_name) = item_to_name(used_item) else {
         return false;
     };
+    let mob_etype = mob_bucket_entity_type(used_item);
+    let is_water_like = item_name == "water_bucket" || mob_etype.is_some();
     if !matches!(
         item_name,
         "bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket"
-    ) {
+    ) && mob_etype.is_none()
+    {
         return false;
     }
     let Some(reg) = breg() else {
         return true;
+    };
+    let used_stack = {
+        me.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&use_slot)
+            .cloned()
+            .unwrap_or((used_item, 1, Vec::new()))
     };
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let (px, py, pz, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -21730,7 +22153,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     };
     let (hx, hy, hz) = hit.pos;
     let (nx, ny, nz) = hit.face_normal;
-    let can_waterlog = item_name == "water_bucket"
+    let can_waterlog = is_water_like
         && reg.get_prop(hit.state, "waterlogged").as_deref() == Some("false");
     let target = if can_waterlog || reg.is_replaceable(hit.state) {
         (hx, hy, hz)
@@ -21741,8 +22164,16 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         return true;
     }
     let target_state = block_at_dim(dim, target.0, target.1, target.2);
-    if item_name == "water_bucket" && dim_ultrawarm(dim) {
+    if is_water_like && dim_ultrawarm(dim) {
         evaporate_water_in_ultrawarm(dim, target);
+        if let Some(etype) = mob_etype {
+            if let Some(mob) = spawn_item_entity(dim, target, etype, &used_stack) {
+                if let Some(tag) = item_entity_data(&used_stack, COMP_BUCKET_ENTITY_DATA) {
+                    load_mob_bucket_tag(&mob, &tag);
+                }
+                mark_mob_bucket_spawned(mob.eid);
+            }
+        }
         if !creative {
             if let Some(empty_bucket) = name_to_item("bucket") {
                 fill_held_result(me, use_slot, (empty_bucket, 1, Vec::new()));
@@ -21750,20 +22181,29 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         }
         return true;
     }
-    let target_can_waterlog = item_name == "water_bucket"
+    let target_can_waterlog = is_water_like
         && reg.get_prop(target_state, "waterlogged").as_deref() == Some("false");
     let (placed_state, sound, extinguish_sound) = if target_can_waterlog {
         let (wl, ext) = waterlog_block_state(reg, target_state);
-        (wl, "item.bucket.empty", ext)
+        let s = if mob_etype.is_some() {
+            "item.bucket.empty_fish"
+        } else {
+            "item.bucket.empty"
+        };
+        (wl, s, ext)
     } else {
         if !reg.is_replaceable(target_state) {
             return true;
         }
-        let (block_name, sound, set_level_zero) = match item_name {
-            "water_bucket" => ("water", "item.bucket.empty", true),
-            "lava_bucket" => ("lava", "item.bucket.empty_lava", true),
-            "powder_snow_bucket" => ("powder_snow", "item.bucket.empty_powder_snow", false),
-            _ => return true,
+        let (block_name, sound, set_level_zero) = if mob_etype.is_some() {
+            ("water", "item.bucket.empty_fish", true)
+        } else {
+            match item_name {
+                "water_bucket" => ("water", "item.bucket.empty", true),
+                "lava_bucket" => ("lava", "item.bucket.empty_lava", true),
+                "powder_snow_bucket" => ("powder_snow", "item.bucket.empty_powder_snow", false),
+                _ => return true,
+            }
         };
         let Some(base) = name_to_state(block_name) else {
             return true;
@@ -21777,6 +22217,14 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     };
     set_block_dim(dim, target.0, target.1, target.2, placed_state);
     note_block_update_dim(dim, target.0, target.1, target.2, placed_state);
+    if let Some(etype) = mob_etype {
+        if let Some(mob) = spawn_item_entity(dim, target, etype, &used_stack) {
+            if let Some(tag) = item_entity_data(&used_stack, COMP_BUCKET_ENTITY_DATA) {
+                load_mob_bucket_tag(&mob, &tag);
+            }
+            mark_mob_bucket_spawned(mob.eid);
+        }
+    }
     if let Some(ext_sound) = extinguish_sound {
         play_world_sound(
             dim,
@@ -22172,10 +22620,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             }
             return;
         }
-        if !eat_release && matches!(
-            item_to_name(used_item),
-            Some("bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket")
-        ) {
+        if !eat_release
+            && (matches!(
+                item_to_name(used_item),
+                Some("bucket" | "water_bucket" | "lava_bucket" | "powder_snow_bucket")
+            ) || mob_bucket_entity_type(used_item).is_some())
+        {
             drop(inv);
             let _ = try_use_bucket_air(me, use_slot, used_item);
             return;
@@ -26593,12 +27043,14 @@ fn stack_food(st: &Stack) -> Option<FoodComponent> {
             always_edible(st.0),
         )
     };
-    let converts_to = if ominous || stew {
-        (
-            name_to_item(if ominous { "glass_bottle" } else { "bowl" }).unwrap_or(0),
-            1,
-            Vec::new(),
-        )
+    let bowl_food = matches!(
+        item_to_name(st.0),
+        Some("mushroom_stew" | "beetroot_soup" | "rabbit_stew" | "suspicious_stew")
+    );
+    let converts_to = if ominous {
+        (name_to_item("glass_bottle").unwrap_or(0), 1, Vec::new())
+    } else if bowl_food {
+        (name_to_item("bowl").unwrap_or(0), 1, Vec::new())
     } else {
         (0, 0, Vec::new())
     };

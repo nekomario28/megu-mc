@@ -149,40 +149,101 @@ fn parse_item_comps(arg: &str) -> Comps {
                 let t = v.trim().trim_matches('\'').trim_matches('"');
                 comp_set(&mut out, COMP_CUSTOM_NAME, nbt_string(t));
             }
+            "item_name" => {
+                let raw = v.trim();
+                let json = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+                    raw[1..raw.len() - 1].to_string()
+                } else if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                    || raw.starts_with('{')
+                    || raw.starts_with('[')
+                {
+                    raw.to_string()
+                } else {
+                    json_text(raw)
+                };
+                comp_set(&mut out, COMP_ITEM_NAME, nbt_string(&json));
+            }
+            "map_id" => {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    comp_set_varint(&mut out, COMP_MAP_ID, n);
+                }
+            }
+            "hide_tooltip" => {
+                comp_set(&mut out, COMP_HIDE_TOOLTIP, Vec::new());
+            }
+            "ominous_bottle_amplifier" => {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    comp_set_varint(&mut out, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
+                }
+            }
+            "enchantment_glint_override" => {
+                let flag = match v.trim() {
+                    "true" | "1" | "1b" | "1B" => Some(true),
+                    "false" | "0" | "0b" | "0B" => Some(false),
+                    _ => None,
+                };
+                if let Some(flag) = flag {
+                    comp_set(&mut out, COMP_ENCHANTMENT_GLINT_OVERRIDE, vec![u8::from(flag)]);
+                }
+            }
+            "block_entity_data" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
+                            comp_set(&mut out, COMP_BLOCK_ENTITY_DATA, bytes);
+                        }
+                    }
+                }
+            }
             "potion_contents" => {
                 let raw = v.trim();
-                let (potion_name, custom_color): (Option<String>, Option<i32>) =
-                    if raw.starts_with('{') {
-                        let mut reader = brigadier::StringReader::new(raw);
-                        match execute_read_snbt(&mut reader, 0) {
-                            Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => {
-                                let p = match tag.get("potion") {
-                                    Some(ExecTag::String(s)) => s.to_utf8().ok(),
-                                    _ => None,
-                                };
-                                let c = tag.get("custom_color").and_then(|t| match t {
-                                    ExecTag::Int(n) => Some(*n),
-                                    ExecTag::Byte(n) => Some(i32::from(*n)),
-                                    ExecTag::Short(n) => Some(i32::from(*n)),
-                                    ExecTag::Long(n) => i32::try_from(*n).ok(),
-                                    _ => None,
-                                });
-                                (p, c)
-                            }
-                            _ => (None, None),
+                let (potion_name, custom_color, custom_effects): (
+                    Option<String>,
+                    Option<i32>,
+                    Vec<CustomPotionEffect>,
+                ) = if raw.starts_with('{') {
+                    let mut reader = brigadier::StringReader::new(raw);
+                    match execute_read_snbt(&mut reader, 0) {
+                        Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => {
+                            let p = match tag.get("potion") {
+                                Some(ExecTag::String(s)) => s.to_utf8().ok(),
+                                _ => None,
+                            };
+                            let c = tag
+                                .get("custom_color")
+                                .and_then(nbt_int_val)
+                                .and_then(|n| i32::try_from(n).ok());
+                            let effects = tag
+                                .get("custom_effects")
+                                .and_then(ExecTag::list)
+                                .map(|list| {
+                                    list.iter()
+                                        .filter_map(|e| parse_snbt_custom_potion_effect(e, 0, true))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (p, c, effects)
                         }
-                    } else {
-                        (Some(raw.trim_matches(['\'', '"']).to_string()), None)
-                    };
+                        _ => (None, None, Vec::new()),
+                    }
+                } else {
+                    (
+                        Some(raw.trim_matches(['\'', '"']).to_string()),
+                        None,
+                        Vec::new(),
+                    )
+                };
                 let potion_id = potion_name.as_deref().and_then(|p| {
                     let name = p.strip_prefix("minecraft:").unwrap_or(p);
                     LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
                 });
-                if potion_id.is_some() || custom_color.is_some() {
+                if potion_id.is_some() || custom_color.is_some() || !custom_effects.is_empty() {
                     let data = encode_potion_contents_payload(
                         potion_id.map(|id| id as i64),
                         custom_color,
-                        &[],
+                        &custom_effects,
                     );
                     comp_set(&mut out, COMP_POTION_CONTENTS, data);
                 }

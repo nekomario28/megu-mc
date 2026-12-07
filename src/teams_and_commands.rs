@@ -3112,6 +3112,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     let ExecTag::Compound(fields) = &mut root else {
         return root;
     };
+    let existing_armor = fields.get(&NbtString::text("ArmorItems")).cloned();
+    let existing_hand = fields.get(&NbtString::text("HandItems")).cloned();
     let mut put = |name: &str, value: ExecTag| {
         fields.insert(NbtString::text(name), value);
     };
@@ -3157,6 +3159,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             put("HandItems", data_hand_items(&inv, held));
         }
         ExecuteEntity::Mob(mob) => {
+            let is_living = entity_spec_by_id(mob.etype).is_some_and(|spec| spec.max_health > 0.0);
+            let is_mob = is_living && entity.kind() != "minecraft:armor_stand";
             put(
                 "Air",
                 ExecTag::Short((*mob.air.lock().unwrap_or_else(|e| e.into_inner())).clamp(-300, 30_000) as i16),
@@ -3169,19 +3173,35 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 "Invulnerable",
                 extra("Invulnerable").cloned().unwrap_or(ExecTag::Byte(0)),
             );
-            put("NoAI", extra("NoAI").cloned().unwrap_or(ExecTag::Byte(0)));
-            put(
-                "ArmorItems",
-                extra("ArmorItems")
-                    .cloned()
-                    .unwrap_or_else(|| ExecTag::List(10, vec![data_empty_item(); 4])),
-            );
-            put(
-                "HandItems",
-                extra("HandItems")
-                    .cloned()
-                    .unwrap_or_else(|| ExecTag::List(10, vec![data_empty_item(); 2])),
-            );
+            if is_living {
+                put(
+                    "AbsorptionAmount",
+                    extra("AbsorptionAmount")
+                        .cloned()
+                        .unwrap_or_else(|| ExecTag::Float(0.0f32.to_bits())),
+                );
+                let default_armor = existing_armor
+                    .unwrap_or_else(|| ExecTag::List(10, vec![data_empty_item(); 4]));
+                put(
+                    "ArmorItems",
+                    extra("ArmorItems").cloned().unwrap_or(default_armor),
+                );
+                let default_hand = existing_hand
+                    .unwrap_or_else(|| ExecTag::List(10, vec![data_empty_item(); 2]));
+                put(
+                    "HandItems",
+                    extra("HandItems").cloned().unwrap_or(default_hand),
+                );
+            }
+            if is_mob {
+                put("NoAI", extra("NoAI").cloned().unwrap_or(ExecTag::Byte(0)));
+                put(
+                    "ArmorDropChances",
+                    extra("ArmorDropChances").cloned().unwrap_or_else(|| {
+                        ExecTag::List(5, vec![ExecTag::Float(0.085f32.to_bits()); 4])
+                    }),
+                );
+            }
         }
         ExecuteEntity::Other { .. } => {
             put(

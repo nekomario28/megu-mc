@@ -316,7 +316,9 @@ impl ExecuteEntity {
     fn health(&self) -> Option<f32> {
         match self {
             Self::Player(player) => Some(*player.hp.lock().unwrap_or_else(|e| e.into_inner())),
-            Self::Mob(mob) => Some(*mob.hp.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Mob(mob) => entity_spec_by_id(mob.etype)
+                .is_some_and(|spec| spec.max_health > 0.0)
+                .then(|| *mob.hp.lock().unwrap_or_else(|e| e.into_inner())),
             Self::Other { .. } => None,
         }
     }
@@ -1971,7 +1973,28 @@ fn execute_read_snbt(reader: &mut brigadier::StringReader, depth: u32) -> Option
 fn execute_tag_snbt(tag: &ExecTag) -> String {
     fn quoted(text: &NbtString) -> String {
         let text = String::from_utf16_lossy(&text.0);
-        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+        let mut quote = '\0';
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push(' ');
+        for ch in text.chars() {
+            if ch == '\\' {
+                out.push('\\');
+            } else if ch == '"' || ch == '\'' {
+                if quote == '\0' {
+                    quote = if ch == '"' { '\'' } else { '"' };
+                }
+                if quote == ch {
+                    out.push('\\');
+                }
+            }
+            out.push(ch);
+        }
+        if quote == '\0' {
+            quote = '"';
+        }
+        out.replace_range(0..1, &quote.to_string());
+        out.push(quote);
+        out
     }
     match tag {
         ExecTag::End => String::new(),
@@ -2133,6 +2156,12 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         .split('[')
         .next()?
         .trim_start_matches("minecraft:");
+    if name.ends_with("_bed") {
+        return Some(execute_nbt_compound([(
+            "id",
+            ExecTag::String(NbtString::text("minecraft:bed")),
+        )]));
+    }
     // DEBT (AGENTS.md exception): the vanilla half of this is "the block's block
     // entity serializes its contents under `Items`", which is
     // `ContainerHelper.saveAllItems` in the block entity's `saveAdditional`.
@@ -2165,11 +2194,15 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
 /// would. Lines are JSON-string components, matching `sign_side_nbt`.
 fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
     let store = signs().lock().unwrap_or_else(|e| e.into_inner());
-    let side = |front: u8| {
+    let meta = sign_meta_at(dim, x, y, z);
+    let side = |front: u8, side_meta: &SignSideMeta| {
         let lines = store.get(&(dim, x, y, z, front)).cloned().unwrap_or_default();
         execute_nbt_compound([
-            ("color", ExecTag::String(NbtString::text("white"))),
-            ("has_glowing_text", ExecTag::Byte(0)),
+            ("color", ExecTag::String(NbtString::text(&side_meta.color))),
+            (
+                "has_glowing_text",
+                ExecTag::Byte(i8::from(side_meta.has_glowing_text)),
+            ),
             (
                 "messages",
                 ExecTag::List(
@@ -2183,9 +2216,9 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
         ])
     };
     execute_nbt_compound([
-        ("front_text", side(1)),
-        ("back_text", side(0)),
-        ("is_waxed", ExecTag::Byte(0)),
+        ("front_text", side(1, &meta.front)),
+        ("back_text", side(0, &meta.back)),
+        ("is_waxed", ExecTag::Byte(i8::from(meta.is_waxed))),
     ])
 }
 
@@ -2319,6 +2352,8 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             }
         }
         ExecuteEntity::Mob(mob) => {
+            let kind = entity.kind();
+            let is_living = entity_spec_by_id(mob.etype).is_some_and(|spec| spec.max_health > 0.0);
             fields.insert(NbtString::text("OnGround"), ExecTag::Byte(1));
             fields.insert(
                 NbtString::text("Air"),
@@ -2334,33 +2369,41 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
-            fields.insert(
-                NbtString::text("Fuse"),
-                ExecTag::Short(*mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) as i16),
-            );
+            if matches!(kind, "minecraft:creeper" | "minecraft:tnt") {
+                fields.insert(
+                    NbtString::text("Fuse"),
+                    ExecTag::Short(*mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) as i16),
+                );
+            }
             let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
             fields.insert(
                 NbtString::text("Motion"),
                 ExecTag::List(6, vel.map(|n| ExecTag::Double(n.to_bits())).into()),
             );
-            if let Some(loadout) = mob_equipment()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&mob.eid)
-                .cloned()
-            {
-                let armor_list = vec![
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Feet))),
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Legs))),
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Chest))),
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Head))),
-                ];
-                let hand_list = vec![
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::MainHand))),
-                    execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::OffHand))),
-                ];
-                fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
-                fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
+            if is_living {
+                fields.insert(
+                    NbtString::text("AbsorptionAmount"),
+                    ExecTag::Float(0.0f32.to_bits()),
+                );
+                if let Some(loadout) = mob_equipment()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob.eid)
+                    .cloned()
+                {
+                    let armor_list = vec![
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Feet))),
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Legs))),
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Chest))),
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::Head))),
+                    ];
+                    let hand_list = vec![
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::MainHand))),
+                        execute_slot_item_nbt(Some(loadout.get(EquipmentSlot::OffHand))),
+                    ];
+                    fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
+                    fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
+                }
             }
         }
         ExecuteEntity::Other {
@@ -3630,7 +3673,7 @@ mod execute_dimension_tests {
         );
         assert_eq!(
             execute_console(
-                "/execute in minecraft:the_nether if data block 56 80 40 front_text {color:\"white\"}"
+                "/execute in minecraft:the_nether if data block 56 80 40 front_text {color:\"black\"}"
             ),
             "Test passed"
         );
