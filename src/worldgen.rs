@@ -16978,7 +16978,7 @@ impl Gen {
     }
 
     pub(crate) fn store_sky_light_sources(&mut self, cx: i32, cz: i32, sources: Box<[i16; 256]>) {
-        self.sky_light_sources.entry((cx, cz)).or_insert(sources);
+        self.sky_light_sources.insert((cx, cz), sources);
     }
 
     pub(crate) fn sky_light_source(&self, x: i32, z: i32) -> Option<i32> {

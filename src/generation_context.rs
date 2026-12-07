@@ -1183,14 +1183,17 @@ impl<'a> FC<'a> {
         15
     }
 
-    /// Snapshot `ChunkSkyLightSources.fillFrom` (`eoo.a(duy)`) for chunk `(cx, cz)` the
-    /// first time it enters `INITIALIZE_LIGHT`.
+    /// Refresh `ChunkSkyLightSources` (`eoo`) for chunk `(cx, cz)` at promotion time:
+    /// `INITIALIZE_LIGHT` calls `ChunkSkyLightSources.fillFrom` (`eoo.a(duy)`), and every
+    /// later `ProtoChunk.setBlockState` (`dvs`) calls `ChunkSkyLightSources.update`
+    /// (`eoo.a(dcc,III)`) until the chunk is promoted to `FULL`, after which no `FEATURES`
+    /// pass can write into it.
     pub(crate) fn ensure_sky_light_sources(&mut self, cx: i32, cz: i32) {
         #[cfg(test)]
         if self.test_default_air {
             return;
         }
-        if self.g.has_sky_light_sources(cx, cz) {
+        if self.g.chunk_promoted(cx, cz) && self.g.has_sky_light_sources(cx, cz) {
             return;
         }
         let Some(reg) = breg() else { return };

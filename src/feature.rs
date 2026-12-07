@@ -14026,8 +14026,9 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
             if ctx.g.has_skylight() {
                 // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
                 // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its
-                // full 3x3. Snapshot each chunk's sky-light sources once here, before later
-                // neighboring FEATURES passes can write overhanging leaves into it.
+                // full 3x3, and later `ProtoChunk.setBlockState` (`dvs`) calls
+                // `ChunkSkyLightSources.update` (`eoo.a(dcc,III)`) on any overhanging writes
+                // until a chunk is promoted to `FULL`.
                 for ox in -1..=1 {
                     for oz in -1..=1 {
                         ctx.ensure_sky_light_sources(cx + ox, cz + oz);
