@@ -7108,6 +7108,8 @@ const SOUND_SOURCE_BLOCKS: u32 = 4;
 const SOUND_SOURCE_HOSTILE: u32 = 5;
 /// `SoundSource.NEUTRAL`
 const SOUND_SOURCE_NEUTRAL: u32 = 6;
+/// `SoundSource.AMBIENT`
+const SOUND_SOURCE_AMBIENT: u32 = 8;
 // `SoundSource.PLAYERS` (= 7) lives next to its first consumer in
 // `combat_and_health.rs`; every `include!`d file shares the module scope.
 
@@ -20917,7 +20919,9 @@ fn try_use_block_family(
         if held_name == Some("fire_charge") {
             consume_one_held_item(me, held_slot);
         } else if !creative {
-            damage_inv_slot(me, held_player_menu_slot(held_slot));
+            let slot = held_player_menu_slot(held_slot);
+            damage_inv_slot(me, slot);
+            inventory_slot_resync(me, slot);
         }
         return true;
     }
@@ -23209,6 +23213,25 @@ fn play_c2s_world_interaction(
                         }
                     }
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    return PlayPacketControl::Skip;
+                }
+                // `FireworkRocketItem.useOn`: launch a firework rocket from the
+                // clicked block face hit point, broadcast `add_entity`, play the
+                // launch sound, and consume one rocket in non-creative mode.
+                if item_to_name(item) == Some("firework_rocket") {
+                    firework_rocket_use_on(
+                        &me,
+                        dim,
+                        (x, y, z),
+                        face.clamp(0, 5) as usize,
+                        cursor,
+                        held_player_menu_slot(held_slot),
+                    );
+                    let _ = send_packet(
+                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        0x05,
+                        ack(seq),
+                    );
                     return PlayPacketControl::Skip;
                 }
                 // `ArmorStandItem.useOn`, `HangingEntityItem.useOn` and the
@@ -41355,6 +41378,164 @@ mod w15_server_spawn_exec_tests {
             queued_state,
             Some(world_state),
             "pending block update must carry recomputed power=11, not stale power=0"
+        );
+    }
+}
+
+
+#[cfg(all(test, megu_vanilla_data))]
+mod w50_p8_parity_tests {
+    use super::*;
+
+    fn drain_packets(peer: &mut std::net::TcpStream) -> Vec<(i64, Vec<u8>)> {
+        use std::io::Read;
+        peer.set_read_timeout(Some(Duration::from_millis(120))).ok();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut quiet = 0u8;
+        while quiet < 2 {
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    quiet = 0;
+                }
+                Err(_) => quiet += 1,
+            }
+        }
+        let mut out = Vec::new();
+        let mut s = raw.as_slice();
+        while let Some(len) = read_varint(&mut s) {
+            if len < 0 || len as usize > s.len() {
+                break;
+            }
+            let mut body = &s[..len as usize];
+            s = &s[len as usize..];
+            let Some(id) = read_varint(&mut body) else {
+                break;
+            };
+            out.push((id, body.to_vec()));
+        }
+        out
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn tnt_flint_and_steel_damages_and_resyncs_slot() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(flint) = name_to_item("flint_and_steel") else {
+            return;
+        };
+        let (x, y, z) = (41_130, 120, 41_130);
+        let prev = block_at_dim(DimId::Overworld, x, y, z);
+        let tnt = reg.state_of("minecraft:tnt", None);
+        set_block_dim(DimId::Overworld, x, y, z, tnt);
+        let clicked = block_at_dim(DimId::Overworld, x, y, z);
+
+        let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_079);
+        let client = Arc::new(client);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (flint, 1, Vec::new()));
+        let primed_before = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 3);
+        let after_block = block_at_dim(DimId::Overworld, x, y, z);
+        let slot_after = client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&36)
+            .cloned();
+        let primed_after = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        set_block_dim(DimId::Overworld, x, y, z, prev);
+        primed()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .truncate(primed_before);
+
+        let packets = drain_packets(&mut receiver);
+        assert!(handled, "TNT flint_and_steel right-click must be handled");
+        assert_eq!(after_block, 0, "TNT block must clear to air");
+        assert_eq!(
+            primed_after,
+            primed_before + 1,
+            "primed TNT entity must spawn"
+        );
+        let st = slot_after.expect("flint_and_steel remains in hotbar slot 36");
+        assert_eq!(
+            comp_varint(&st.2, COMP_DAMAGE),
+            Some(1),
+            "flint_and_steel must take 1 durability damage"
+        );
+        assert!(
+            packets.iter().any(|(id, _)| *id == 0x15),
+            "S2C_CONTAINER_SET_SLOT (0x15) must sync damaged flint_and_steel to client"
+        );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn firework_rocket_use_on_spawns_broadcasts_and_consumes() {
+        let _guard = world_guard();
+        let Some(rocket) = name_to_item("firework_rocket") else {
+            return;
+        };
+        let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_083);
+        let client = Arc::new(client);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 65.0, 12.5, 180.0, 0.0, true);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (rocket, 4, Vec::new()));
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&client));
+
+        firework_rocket_use_on(&client, DimId::Overworld, (10, 64, 10), 1, (0.5, 1.0, 0.5), 36);
+
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != client.eid);
+        let spawned = fireworks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|fw| fw.owner == client.eid)
+            .map(|fw| (fw.x, fw.y, fw.z));
+        fireworks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|fw| fw.owner != client.eid);
+        let remaining = client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&36)
+            .map(|st| st.1);
+
+        let packets = drain_packets(&mut receiver);
+        assert_eq!(remaining, Some(3), "survival use_on must consume 1 firework_rocket");
+        let (fx, fy, fz) = spawned.expect("firework_rocket entity must be spawned");
+        assert!((fx - 10.5).abs() < 1e-6);
+        assert!((fy - 65.15).abs() < 1e-6);
+        assert!((fz - 10.5).abs() < 1e-6);
+        assert!(
+            packets.iter().any(|(id, _)| *id == 0x01),
+            "S2C_ADD_ENTITY (0x01) must be broadcast for firework_rocket"
+        );
+        assert!(
+            packets.iter().any(|(id, _)| *id == 0x15),
+            "S2C_CONTAINER_SET_SLOT (0x15) must sync consumed firework_rocket slot"
         );
     }
 }

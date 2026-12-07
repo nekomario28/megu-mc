@@ -2902,6 +2902,13 @@ fn hopper_push_furnace(pos: DimBlockPos, face: (i32, i32, i32), stack: &Stack) -
     let slot = if face == (0, 1, 0) { 0 } else { 1 };
     let (item, _, comps) = stack;
     let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+    if let std::collections::hash_map::Entry::Vacant(e) = fs.entry(pos) {
+        let empty = Furnace::empty();
+        if slot == 1 && !furnace_fuel_place_ok(&empty, *item) {
+            return false;
+        }
+        e.insert(empty);
+    }
     let Some(furnace) = fs.get_mut(&pos) else { return false };
     if slot == 1 && !furnace_fuel_place_ok(furnace, *item) {
         return false;
@@ -25268,6 +25275,82 @@ mod f2_hopper_furnace_tests {
         assert_eq!(fs.get(&(b, furnace.0, furnace.1, furnace.2)).unwrap().input, (ore, 1, Vec::new()));
         assert_eq!(fs.get(&(c, furnace.0, furnace.1, furnace.2)).unwrap().fuel, (coal, 1, Vec::new()));
     }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn f2_hopper_push_materializes_unopened_furnace_and_lights() {
+        let _guard = world_guard();
+        let dim = DimId::Overworld;
+        let (reg, hopper, furnace_state, _) = states();
+        let furnace = (7, 80, 7);
+        let top = (7, 81, 7);
+        let side = (8, 80, 7);
+        let block_positions = [(dim, furnace.0, furnace.1, furnace.2)];
+        let _saved = SavedWorld::take(&block_positions, warm_for(&block_positions));
+
+        // Freshly placed furnace block: no pre-existing entry in `furnaces()`.
+        place(dim, furnace, furnace_state);
+        assert!(
+            !furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(dim, furnace.0, furnace.1, furnace.2)),
+            "fresh furnace starts without a furnaces() map entry"
+        );
+
+        let raw_iron = name_to_item("raw_iron").expect("raw_iron item");
+        let ingot = name_to_item("iron_ingot").expect("iron_ingot item");
+        let coal = name_to_item("coal").expect("coal item");
+        let cobble = name_to_item("cobblestone").expect("cobblestone item");
+        json_smelts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((Ingr::Item(raw_iron), ingot, 1, 0.7));
+        CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
+
+        let side_state = hopper_state(reg, hopper, "west", true);
+        let top_state = hopper_state(reg, hopper, "down", true);
+
+        // Non-fuel into side face must be rejected without creating a ghost entry.
+        put(dim, side, 0, (cobble, 1, Vec::new()));
+        assert!(!hopper_transfer_dim(dim, side, side_state).unwrap().1);
+        assert!(
+            !furnaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(dim, furnace.0, furnace.1, furnace.2)),
+            "rejected side push must not create an empty furnace entry"
+        );
+
+        // Valid fuel from side hopper materializes the furnace and fills slot 1.
+        put(dim, side, 0, (coal, 2, Vec::new()));
+        assert!(hopper_transfer_dim(dim, side, side_state).unwrap().1);
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs
+                .get(&(dim, furnace.0, furnace.1, furnace.2))
+                .expect("side hopper fuel push materializes furnace");
+            assert_eq!(f.fuel, (coal, 1, Vec::new()));
+        }
+
+        // Top hopper inserts raw_iron into slot 0 and wakes the furnace.
+        put(dim, top, 0, (raw_iron, 2, Vec::new()));
+        assert!(hopper_transfer_dim(dim, top, top_state).unwrap().1);
+        furnace_tick();
+        {
+            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs
+                .get(&(dim, furnace.0, furnace.1, furnace.2))
+                .expect("furnace present after top push");
+            assert_eq!(f.input, (raw_iron, 1, Vec::new()));
+            assert!(f.burn_left > 0, "furnace must ignite once both fuel and input arrive");
+        }
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, furnace.0, furnace.1, furnace.2), "lit").as_deref(),
+            Some("true"),
+            "furnace block state must transition to lit=true"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -28308,19 +28391,42 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         world_rng::next_u64(),
         world_rng::next_u64(),
     )) as i32;
+    let velocity = [
+        -yr.sin() * pr.cos() * 1.5,
+        -pr.sin() * 1.5 + 0.1,
+        yr.cos() * pr.cos() * 1.5,
+    ];
     fireworks().lock().unwrap_or_else(|e| e.into_inner()).push(Firework {
         eid,
         owner: me.eid,
         x,
         y: y + 1.5,
         z,
-        dx: -yr.sin() * pr.cos() * 1.5,
-        dy: -pr.sin() * 1.5 + 0.1,
-        dz: yr.cos() * pr.cos() * 1.5,
+        dx: velocity[0],
+        dy: velocity[1],
+        dz: velocity[2],
         ttl,
         explosions,
     });
     set_entity_dim(eid, dim);
+    broadcast_simple_entity_spawn(
+        dim,
+        eid,
+        "firework_rocket",
+        [x, y + 1.5, z],
+        velocity,
+        i64::from(me.eid),
+    );
+    play_world_sound(
+        dim,
+        "entity.firework_rocket.launch",
+        SOUND_SOURCE_AMBIENT,
+        x,
+        y + 1.5,
+        z,
+        3.0,
+        1.0,
+    );
     if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
         let mut boosts = elytra_firework_boosts()
             .lock()
@@ -28339,6 +28445,92 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
             );
         }
     }
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = inv.get_mut(&selected) {
+            st.1 = st.1.saturating_sub(1);
+            if st.1 == 0 {
+                inv.remove(&selected);
+            }
+        }
+    }
+    inventory_slot_resync(me, selected);
+}
+
+/// `FireworkRocketItem.useOn`: launch a firework rocket from the clicked block
+/// face hit point, broadcast `add_entity`, play the launch sound, and consume
+/// one rocket in non-creative mode.
+fn firework_rocket_use_on(
+    me: &Arc<Client>,
+    dim: DimId,
+    pos: BlockPos,
+    face: usize,
+    cursor: (f32, f32, f32),
+    selected: i16,
+) {
+    let held = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&selected)
+        .cloned()
+        .unwrap_or_default();
+    if held.1 == 0 {
+        return;
+    }
+    let (flight, explosions) = comp_get(&held.2, COMP_FIREWORKS)
+        .and_then(decode_fireworks)
+        .unwrap_or((1, 0));
+    let (fx, fy, fz) = match face {
+        0 => (0.0, -1.0, 0.0),
+        1 => (0.0, 1.0, 0.0),
+        2 => (0.0, 0.0, -1.0),
+        3 => (0.0, 0.0, 1.0),
+        4 => (-1.0, 0.0, 0.0),
+        5 => (1.0, 0.0, 0.0),
+        _ => (0.0, 1.0, 0.0),
+    };
+    let sx = f64::from(pos.0) + f64::from(cursor.0) + fx * 0.15;
+    let sy = f64::from(pos.1) + f64::from(cursor.1) + fy * 0.15;
+    let sz = f64::from(pos.2) + f64::from(cursor.2) + fz * 0.15;
+    let velocity = [0.0, 0.05, 0.0];
+    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+    let ttl = server_ticks(firework_lifetime_game_ticks(
+        flight.max(1),
+        world_rng::next_u64(),
+        world_rng::next_u64(),
+    )) as i32;
+    fireworks().lock().unwrap_or_else(|e| e.into_inner()).push(Firework {
+        eid,
+        owner: me.eid,
+        x: sx,
+        y: sy,
+        z: sz,
+        dx: velocity[0],
+        dy: velocity[1],
+        dz: velocity[2],
+        ttl,
+        explosions,
+    });
+    set_entity_dim(eid, dim);
+    broadcast_simple_entity_spawn(
+        dim,
+        eid,
+        "firework_rocket",
+        [sx, sy, sz],
+        velocity,
+        i64::from(me.eid),
+    );
+    play_world_sound(
+        dim,
+        "entity.firework_rocket.launch",
+        SOUND_SOURCE_AMBIENT,
+        sx,
+        sy,
+        sz,
+        3.0,
+        1.0,
+    );
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = inv.get_mut(&selected) {

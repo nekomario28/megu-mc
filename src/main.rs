@@ -1168,7 +1168,7 @@ fn powered_plates() -> &'static PoweredPlateSet {
 // (`power`, 0..=15, the entity weight) for the weighted pair. A numeric state
 // range here would be a copy of one jar's numbering and would silently stop
 // matching after `gen_vanilla_data.sh` regenerated the tables.
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 mod plate_test_helpers {
     use super::breg;
 
