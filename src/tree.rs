@@ -1850,10 +1850,10 @@ impl Deco {
                         places.push((lp.0 + ox, lp.1, lp.2 + oz));
                     }
                 }
-                for i in (1..places.len()).rev() {
-                    let j = rng.next_bound(i as i32 + 1) as usize;
-                    places.swap(i, j);
-                }
+                // Vanilla 1.21.1 `BeehiveDecorator.place` (`egx.a` @183) calls
+                // `Collections.shuffle(list)`, which uses Java's static `Random`
+                // and consumes zero draws from the worldgen `RandomSource`.
+                // Drawing from `rng` here shifts subsequent trees in the same chunk.
                 let nest = tables.bee_nest_south;
                 for p in places {
                     let front = (p.0, p.1, p.2 + 1); // south

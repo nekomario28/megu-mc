@@ -1942,6 +1942,37 @@ fn update_neighbor_survival_shapes<W: TemplateWorld>(
     {
         return Some(air);
     }
+    // `BushBlock.updateShape` (`dgh.a`): `!state.canSurvive(level, pos) -> AIR`
+    // on every direction; `BushBlock.mayPlaceOn` accepts `#minecraft:dirt` or
+    // `minecraft:farmland`. Covers `TallGrassBlock` (`short_grass`, `fern`),
+    // `#minecraft:small_flowers` (excluding `wither_rose`, which overrides
+    // `mayPlaceOn` to also accept netherrack/soul sand/soul soil),
+    // `SweetBerryBushBlock`, `AzaleaBlock`, `PinkPetalsBlock`, and
+    // `DeadBushBlock` (`#minecraft:dead_bush_may_place_on`).
+    if matches!(
+        bare,
+        "short_grass" | "fern" | "sweet_berry_bush" | "azalea" | "flowering_azalea" | "pink_petals"
+    ) || (reg.in_tag(state, "minecraft:small_flowers") && bare != "wither_rose")
+    {
+        let below = if direction == 0 {
+            neighbor
+        } else {
+            world.get(pos.0, pos.1.wrapping_sub(1), pos.2)
+        };
+        if !reg.in_tag(below, "minecraft:dirt") && reg.name_of(below) != "minecraft:farmland" {
+            return Some(air);
+        }
+    }
+    if bare == "dead_bush" {
+        let below = if direction == 0 {
+            neighbor
+        } else {
+            world.get(pos.0, pos.1.wrapping_sub(1), pos.2)
+        };
+        if !reg.in_tag(below, "minecraft:dead_bush_may_place_on") {
+            return Some(air);
+        }
+    }
     // `SeagrassBlock.updateShape` (`dmx.a`): `direction == DOWN &&
     // !canSurvive -> AIR`; `canSurvive` = the block below's FULL sturdy UP
     // face, with magma explicitly excluded.
@@ -8752,10 +8783,18 @@ mod template_structures_tests {
         ctx.set(6, 70, 0, double_ok_lower);
         ctx.set(6, 71, 0, double_ok_upper);
 
-        // Shared `apply_shape_passes` must NOT remove plants during structure placement.
-        apply_shape_passes(&[(0, 70, 0), (1, 70, 0)], &mut ctx, reg);
-        assert_eq!(ctx.get(0, 70, 0), fern);
-        assert_eq!(ctx.get(1, 70, 0), short_grass);
+        // `BushBlock.updateShape` (`dgh.a`) runs in `update_shape` / `apply_shape_passes`
+        // for `fern` and `short_grass`, removing unsupported plants while keeping valid ones.
+        let air = reg.state_of("minecraft:air", None);
+        apply_shape_passes(&[(0, 70, 0), (1, 70, 0), (2, 70, 0), (3, 70, 0)], &mut ctx, reg);
+        assert_eq!(ctx.get(0, 70, 0), air);
+        assert_eq!(ctx.get(1, 70, 0), air);
+        assert_eq!(ctx.get(2, 70, 0), fern);
+        assert_eq!(ctx.get(3, 70, 0), dandelion);
+
+        // Re-place the unsupported bushes so `postprocess_shape_marks` is also exercised on them.
+        ctx.set(0, 70, 0, fern);
+        ctx.set(1, 70, 0, short_grass);
 
         let marks = vec![
             (0, 70, 0),

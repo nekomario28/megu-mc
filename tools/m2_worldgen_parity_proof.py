@@ -1466,10 +1466,16 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
             ox, oz = int(window["origin"][0]), int(window["origin"][1])
             wn = int(window["n"])
             prefix = dim_decos.get(dim_id, ())[:window_deco_end.get(win_index, None)]
-            cone = [
-                (x, z) for (x, z) in prefix
-                if ox - 4 <= x <= ox + wn + 3 and oz - 4 <= z <= oz + wn + 3
-            ]
+            # Exact transitive backward causal cone under `WorldGenRegion`'s
+            # 1-chunk `writeRadiusCutoff`: multi-chunk sculk cascades (e.g.
+            # ancient_city) can propagate across >4 chunks in recorded order.
+            reach = set(window_chunks(window))
+            cone_rev = []
+            for x, z in reversed(prefix):
+                if any((x + dx, z + dz) in reach for dx in (-1, 0, 1) for dz in (-1, 0, 1)):
+                    cone_rev.append((x, z))
+                    reach.add((x, z))
+            cone = list(reversed(cone_rev))
             if cone:
                 opath = order_dir / f"w{win_index:02d}_{dimension_key(dim_id)}_{ox}_{oz}.tsv"
                 opath.write_text("".join(f"{x}\t{z}\n" for x, z in cone))
