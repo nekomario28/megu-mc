@@ -18243,7 +18243,9 @@ fn live_chat_message(
     if !connection_limits::chat_text_valid(&m) {
         return Err("Illegal characters in chat");
     }
-    if !chat_throttle.allow(Instant::now()) {
+    // Vanilla `ServerGamePacketListenerImpl.detectRateSpam()`: operators are
+    // exempt from the spam disconnect.
+    if !chat_throttle.allow(Instant::now()) && client_permission_level(me) == 0 {
         return Err("Kicked for spamming!");
     }
     #[cfg(feature = "neoforge-events")]

@@ -435,7 +435,9 @@ fn play_c2s_chat_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             );
             return PlayPacketControl::Break;
         }
-        if !cx.chat_throttle.allow(Instant::now()) {
+        // Vanilla `ServerGamePacketListenerImpl.detectRateSpam()`: increment
+        // the counter unconditionally, but never kick operators for spam.
+        if !cx.chat_throttle.allow(Instant::now()) && client_permission_level(&me) == 0 {
             eprintln!("[spine] {} disconnected: chat spam", me.name);
             play_disconnect(
                 &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),

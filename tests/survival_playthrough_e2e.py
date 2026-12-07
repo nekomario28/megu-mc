@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import struct
@@ -478,6 +479,8 @@ def isolated_server(binary, root, extra_env=None):
         except Exception as exc:
             failure = exc
             log.flush()
+            log.seek(0)
+            print(log.read()[-4000:], file=sys.stderr)
             raise
         finally:
             if proc.poll() is None:
@@ -684,14 +687,16 @@ def main():
         summary["error"] = f"missing-server-binary:{binary}"
         print(json.dumps(summary, sort_keys=True))
         return 1
+    root = Path(tempfile.mkdtemp(prefix="megu-survival-playthrough-"))
     try:
-        with tempfile.TemporaryDirectory(prefix="megu-survival-playthrough-") as root:
-            results = run_live(binary, Path(root))
+        results = run_live(binary, root)
         for idx, _name in enumerate(results):
             summary["stages"][idx]["status"] = "PASS"
         summary["success"] = len(results) == len(STAGES)
+        shutil.rmtree(root, ignore_errors=True)
     except (AssertionError, OSError, TimeoutError, ValueError) as exc:
         summary["error"] = f"{type(exc).__name__}: {exc}"
+        summary["preserved_root"] = str(root)
         summary["success"] = False
         for stage in summary["stages"]:
             if stage["name"] in LIVE_COMPLETED:
