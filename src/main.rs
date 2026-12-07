@@ -20980,6 +20980,7 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
                 && (matches!(below_name, "minecraft:kelp" | "minecraft:kelp_plant")
                     || up_sturdy(below))
         }
+        "minecraft:sugar_cane" => sugar_cane_can_survive(reg, dim, tx, ty, tz),
         "minecraft:redstone_wire" | "minecraft:repeater" | "minecraft:comparator" => {
             up_sturdy(below) || reg.name_of(below) == "minecraft:hopper"
         }
@@ -44290,6 +44291,54 @@ mod wave49_phase7_parity_tests {
         assert!(ok1 && ok2);
         assert_eq!(l1.as_deref(), Some("2"));
         assert_eq!(l2.as_deref(), Some("8"));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave60_sugar_cane_placement_requires_water() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_460_000, 140, 9_460_000);
+        let air = reg.state_of("minecraft:air", None);
+        let sand = reg.state_of("minecraft:sand", None);
+        let water = reg.state_of("minecraft:water", None);
+        let cane_item = name_to_item("sugar_cane").expect("sugar_cane item");
+
+        // Dry sand at (bx, by-1, bz); wet sand at (bx+4, by-1, bz) with water at (bx+5, by-1, bz).
+        set_block_dim(dim, bx, by - 1, bz, sand);
+        set_block_dim(dim, bx + 4, by - 1, bz, sand);
+        set_block_dim(dim, bx + 5, by - 1, bz, water);
+
+        let (c, _rx) = effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (cane_item, 4, Vec::new()));
+
+        let ok_dry = try_live_block_placement(&c, (dim, bx, by - 1, bz), 1, (0.5, 1.0, 0.5), 0, cane_item, sand);
+        let dry_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
+        let ok_wet = try_live_block_placement(&c, (dim, bx + 4, by - 1, bz), 1, (0.5, 1.0, 0.5), 0, cane_item, sand);
+        let wet_after = reg.name_of(block_at_dim(dim, bx + 4, by, bz)).to_string();
+        let cane_st = block_at_dim(dim, bx + 4, by, bz);
+        let ok_top = try_live_block_placement(&c, (dim, bx + 4, by, bz), 1, (0.5, 1.0, 0.5), 0, cane_item, cane_st);
+        let top_after = reg.name_of(block_at_dim(dim, bx + 4, by + 1, bz)).to_string();
+
+        for (x, y, z) in [
+            (bx, by - 1, bz),
+            (bx, by, bz),
+            (bx + 4, by - 1, bz),
+            (bx + 5, by - 1, bz),
+            (bx + 4, by, bz),
+            (bx + 4, by + 1, bz),
+        ] {
+            set_block_dim(dim, x, y, z, air);
+        }
+
+        assert!(ok_dry && ok_wet && ok_top);
+        assert_eq!(dry_after, "minecraft:air", "sugar_cane on dry sand must be rejected");
+        assert_eq!(wet_after, "minecraft:sugar_cane", "sugar_cane on wet sand must place");
+        assert_eq!(top_after, "minecraft:sugar_cane", "sugar_cane on sugar_cane must place");
     }
 
     #[cfg(megu_vanilla_data)]

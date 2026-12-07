@@ -10220,6 +10220,218 @@ fn potion_contents_nbt(mut data: &[u8]) -> Option<crate::nbt::Tag> {
     Some(Tag::Compound(inner))
 }
 
+/// Encode a `minecraft:lodestone_tracker` SNBT/NBT compound into the wire
+/// payload `decode_lodestone_tracker` reads.
+fn encode_lodestone_tracker_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let tracked = tag
+        .get("tracked")
+        .and_then(nbt_int_val)
+        .map(|n| n != 0)
+        .unwrap_or(true);
+    let target = match tag.get("target") {
+        Some(t @ Tag::Compound(_)) => {
+            let dim = t
+                .get("dimension")
+                .and_then(Tag::string)
+                .and_then(|s| s.to_utf8().ok())?;
+            let pos = match t.get("pos")? {
+                Tag::IntArray(arr) if arr.len() == 3 => (arr[0], arr[1], arr[2]),
+                Tag::List(_, items) if items.len() == 3 => (
+                    i32::try_from(nbt_int_val(&items[0])?).ok()?,
+                    i32::try_from(nbt_int_val(&items[1])?).ok()?,
+                    i32::try_from(nbt_int_val(&items[2])?).ok()?,
+                ),
+                _ => return None,
+            };
+            Some((dim, pos))
+        }
+        None => None,
+        Some(_) => return None,
+    };
+    let mut data = Vec::with_capacity(32);
+    match target {
+        Some((dim, pos)) => {
+            data.push(1);
+            comp_write_string(&mut data, &dim);
+            data.extend_from_slice(&pack_block_pos(pos).to_be_bytes());
+        }
+        None => data.push(0),
+    }
+    data.push(u8::from(tracked));
+    Some(data)
+}
+
+/// Render a `minecraft:lodestone_tracker` wire payload into Vanilla 1.21.1's
+/// `LodestoneTracker.CODEC` NBT shape (`tracked` omitted when `true`, `pos`
+/// serialized as `IntArray`).
+fn lodestone_tracker_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let (target, tracked) = decode_lodestone_tracker(data)?;
+    let mut inner = std::collections::BTreeMap::new();
+    if let Some((dim, packed)) = target {
+        let (x, y, z) = unpack_block_pos(packed);
+        let mut target_map = std::collections::BTreeMap::new();
+        target_map.insert(
+            NbtString::text("dimension"),
+            Tag::String(NbtString::text(&dim)),
+        );
+        target_map.insert(NbtString::text("pos"), Tag::IntArray(vec![x, y, z]));
+        inner.insert(NbtString::text("target"), Tag::Compound(target_map));
+    }
+    if !tracked {
+        inner.insert(NbtString::text("tracked"), Tag::Byte(0));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn nbt_f32_val(tag: &crate::nbt::Tag) -> Option<f32> {
+    use crate::nbt::Tag;
+    match tag {
+        Tag::Float(bits) => Some(f32::from_bits(*bits)),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as f32),
+        _ => nbt_int_val(tag).map(|n| n as f32),
+    }
+}
+
+/// Encode a `minecraft:tool` SNBT/NBT compound into the wire payload
+/// `decode_tool_component` reads.
+fn encode_tool_component_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let reg = breg()?;
+    let rules = tag.get("rules").and_then(Tag::list)?;
+    let mut data = Vec::new();
+    write_varint(&mut data, rules.len() as i64);
+    for rule in rules {
+        match rule.get("blocks")? {
+            Tag::String(s) => {
+                let text = s.to_utf8().ok()?;
+                if let Some(tag_name) = text.strip_prefix('#') {
+                    write_varint(&mut data, 0);
+                    comp_write_string(&mut data, &block_registry::ns_name(tag_name));
+                } else {
+                    let st = reg.checked_state(&text, &[])?;
+                    let bid = i64::from(reg.block_id_of(st)?);
+                    write_varint(&mut data, 2);
+                    write_varint(&mut data, bid);
+                }
+            }
+            Tag::List(_, items) => {
+                let mut ids = Vec::with_capacity(items.len());
+                for item in items {
+                    let text = item.string()?.to_utf8().ok()?;
+                    let st = reg.checked_state(&text, &[])?;
+                    ids.push(i64::from(reg.block_id_of(st)?));
+                }
+                write_varint(&mut data, 1 + ids.len() as i64);
+                for bid in ids {
+                    write_varint(&mut data, bid);
+                }
+            }
+            _ => return None,
+        }
+        if let Some(speed) = rule
+            .get("speed")
+            .and_then(nbt_f32_val)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            data.push(1);
+            data.extend_from_slice(&speed.to_be_bytes());
+        } else {
+            data.push(0);
+        }
+        if let Some(correct) = rule
+            .get("correct_for_drops")
+            .and_then(nbt_int_val)
+            .map(|n| n != 0)
+        {
+            data.push(1);
+            data.push(u8::from(correct));
+        } else {
+            data.push(0);
+        }
+    }
+    let default_speed = tag
+        .get("default_mining_speed")
+        .and_then(nbt_f32_val)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+    data.extend_from_slice(&default_speed.to_be_bytes());
+    let damage_per_block = tag
+        .get("damage_per_block")
+        .and_then(nbt_int_val)
+        .unwrap_or(1)
+        .max(0);
+    write_varint(&mut data, damage_per_block);
+    Some(data)
+}
+
+/// Render a `minecraft:tool` wire payload into Vanilla 1.21.1's `Tool.CODEC`
+/// NBT shape (`default_mining_speed` omitted when `1.0f`, `damage_per_block`
+/// omitted when `1`, single-block `blocks` collapsed to a string).
+fn tool_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let tool = decode_tool_component(data)?;
+    let reg = breg()?;
+    let mut rules_nbt = Vec::with_capacity(tool.rules.len());
+    for rule in &tool.rules {
+        let mut rmap = std::collections::BTreeMap::new();
+        let blocks_tag = if let Some(tag_name) = &rule.tag {
+            Tag::String(NbtString::text(&format!(
+                "#{}",
+                block_registry::ns_name(tag_name)
+            )))
+        } else if rule.ids.len() == 1 {
+            let bi = u32::try_from(rule.ids[0]).ok()?;
+            Tag::String(NbtString::text(reg.name_of(reg.default_state(bi))))
+        } else {
+            let mut names = Vec::with_capacity(rule.ids.len());
+            for &id in &rule.ids {
+                let bi = u32::try_from(id).ok()?;
+                names.push(Tag::String(NbtString::text(
+                    reg.name_of(reg.default_state(bi)),
+                )));
+            }
+            Tag::List(if names.is_empty() { 0 } else { 8 }, names)
+        };
+        rmap.insert(NbtString::text("blocks"), blocks_tag);
+        if let Some(speed) = rule.speed {
+            rmap.insert(NbtString::text("speed"), Tag::Float(speed.to_bits()));
+        }
+        if let Some(correct) = rule.correct_for_drops {
+            rmap.insert(
+                NbtString::text("correct_for_drops"),
+                Tag::Byte(i8::from(correct)),
+            );
+        }
+        rules_nbt.push(Tag::Compound(rmap));
+    }
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(
+        NbtString::text("rules"),
+        Tag::List(if rules_nbt.is_empty() { 0 } else { 10 }, rules_nbt),
+    );
+    if tool.default_speed != 1.0 {
+        inner.insert(
+            NbtString::text("default_mining_speed"),
+            Tag::Float(tool.default_speed.to_bits()),
+        );
+    }
+    if tool.damage_per_block != 1 {
+        inner.insert(
+            NbtString::text("damage_per_block"),
+            Tag::Int(tool.damage_per_block as i32),
+        );
+    }
+    Some(Tag::Compound(inner))
+}
+
 fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::Tag> {
     use crate::nbt::{NbtString, Tag};
     if *item <= 0 || *count == 0 {
@@ -10428,6 +10640,16 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                             NbtString::text("minecraft:jukebox_playable"),
                             fields,
                         );
+                    }
+                }
+                COMP_LODESTONE_TRACKER => {
+                    if let Some(tag) = lodestone_tracker_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:lodestone_tracker"), tag);
+                    }
+                }
+                COMP_TOOL => {
+                    if let Some(tag) = tool_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:tool"), tag);
                     }
                 }
                 _ => {
@@ -10715,6 +10937,16 @@ fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<HashMap<i16, Stack>, &'s
                     "jukebox_playable" => {
                         if let Some(data) = jukebox_playable_data(v) {
                             comp_set(&mut comps, COMP_JUKEBOX_PLAYABLE, data);
+                        }
+                    }
+                    "lodestone_tracker" => {
+                        if let Some(data) = encode_lodestone_tracker_nbt(v) {
+                            comp_set(&mut comps, COMP_LODESTONE_TRACKER, data);
+                        }
+                    }
+                    "tool" => {
+                        if let Some(data) = encode_tool_component_nbt(v) {
+                            comp_set(&mut comps, COMP_TOOL, data);
                         }
                     }
                     _ => {

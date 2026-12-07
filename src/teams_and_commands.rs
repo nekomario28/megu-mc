@@ -3112,6 +3112,9 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     let ExecTag::Compound(fields) = &mut root else {
         return root;
     };
+    // Vanilla `EntityDataAccessor.getData` calls `Entity.saveWithoutId`, which
+    // never writes `id` on entity NBT.
+    fields.remove(&NbtString::text("id"));
     let existing_armor = fields.get(&NbtString::text("ArmorItems")).cloned();
     let existing_hand = fields.get(&NbtString::text("HandItems")).cloned();
     let mut put = |name: &str, value: ExecTag| {
@@ -3136,6 +3139,10 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         _ => [0.0; 3],
     };
     put("Motion", doubles(motion));
+    put(
+        "PortalCooldown",
+        extra("PortalCooldown").cloned().unwrap_or(ExecTag::Int(0)),
+    );
     match entity {
         ExecuteEntity::Player(player) => {
             let air = *player.air.lock().unwrap_or_else(|e| e.into_inner());
@@ -3159,7 +3166,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             put("HandItems", data_hand_items(&inv, held));
         }
         ExecuteEntity::Mob(mob) => {
-            let is_living = entity_spec_by_id(mob.etype).is_some_and(|spec| spec.max_health > 0.0);
+            let spec = entity_spec_by_id(mob.etype);
+            let is_living = spec.is_some_and(|spec| spec.max_health > 0.0);
             let is_mob = is_living && entity.kind() != "minecraft:armor_stand";
             put(
                 "Air",
@@ -3180,6 +3188,22 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                         .cloned()
                         .unwrap_or_else(|| ExecTag::Float(0.0f32.to_bits())),
                 );
+                put(
+                    "DeathTime",
+                    extra("DeathTime").cloned().unwrap_or(ExecTag::Short(0)),
+                );
+                put(
+                    "FallFlying",
+                    extra("FallFlying").cloned().unwrap_or(ExecTag::Byte(0)),
+                );
+                put(
+                    "HurtByTimestamp",
+                    extra("HurtByTimestamp").cloned().unwrap_or(ExecTag::Int(0)),
+                );
+                put(
+                    "HurtTime",
+                    extra("HurtTime").cloned().unwrap_or(ExecTag::Short(0)),
+                );
                 let default_armor = existing_armor
                     .unwrap_or_else(|| ExecTag::List(10, vec![data_empty_item(); 4]));
                 put(
@@ -3194,13 +3218,123 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 );
             }
             if is_mob {
-                put("NoAI", extra("NoAI").cloned().unwrap_or(ExecTag::Byte(0)));
+                let default_can_pick_up = spec.is_some_and(|spec| {
+                    match entity_can_pick_up_loot_site(spec.name) {
+                        Some("always") => true,
+                        Some("spawn_roll") => mob_can_pick_up_loot_rolls()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&mob.eid)
+                            .copied()
+                            .unwrap_or(false),
+                        _ => false,
+                    }
+                });
+                put(
+                    "CanPickUpLoot",
+                    extra("CanPickUpLoot")
+                        .cloned()
+                        .unwrap_or(ExecTag::Byte(i8::from(default_can_pick_up))),
+                );
                 put(
                     "ArmorDropChances",
                     extra("ArmorDropChances").cloned().unwrap_or_else(|| {
                         ExecTag::List(5, vec![ExecTag::Float(0.085f32.to_bits()); 4])
                     }),
                 );
+                put(
+                    "HandDropChances",
+                    extra("HandDropChances").cloned().unwrap_or_else(|| {
+                        ExecTag::List(5, vec![ExecTag::Float(0.085f32.to_bits()); 2])
+                    }),
+                );
+                put(
+                    "LeftHanded",
+                    extra("LeftHanded").cloned().unwrap_or(ExecTag::Byte(0)),
+                );
+                put(
+                    "PersistenceRequired",
+                    extra("PersistenceRequired")
+                        .cloned()
+                        .unwrap_or(ExecTag::Byte(0)),
+                );
+                if let Some(spec) = spec {
+                    if entity_persists_from_bucket(spec.name) == Some(true) {
+                        put(
+                            "FromBucket",
+                            extra("FromBucket").cloned().unwrap_or(ExecTag::Byte(0)),
+                        );
+                    }
+                    if let Some(row) = entity_type_fact_row(spec.name) {
+                        if row.get("remove_when_far_away_owner").map(J::str)
+                            == Some("net.minecraft.world.entity.raid.Raider")
+                        {
+                            put(
+                                "CanJoinRaid",
+                                extra("CanJoinRaid").cloned().unwrap_or(ExecTag::Byte(0)),
+                            );
+                            put(
+                                "PatrolLeader",
+                                extra("PatrolLeader").cloned().unwrap_or(ExecTag::Byte(0)),
+                            );
+                            put(
+                                "Patrolling",
+                                extra("Patrolling").cloned().unwrap_or(ExecTag::Byte(0)),
+                            );
+                            put("Wave", extra("Wave").cloned().unwrap_or(ExecTag::Int(0)));
+                            if matches!(
+                                row.get("entity_class").map(J::str),
+                                Some(
+                                    "net.minecraft.world.entity.monster.Evoker"
+                                        | "net.minecraft.world.entity.monster.Illusioner"
+                                )
+                            ) {
+                                put(
+                                    "SpellTicks",
+                                    extra("SpellTicks").cloned().unwrap_or(ExecTag::Int(0)),
+                                );
+                            }
+                        }
+                        if row.get("can_pick_up_loot_owner").map(J::str)
+                            == Some("net.minecraft.world.entity.monster.Zombie")
+                        {
+                            put(
+                                "CanBreakDoors",
+                                extra("CanBreakDoors").cloned().unwrap_or(ExecTag::Byte(0)),
+                            );
+                            put(
+                                "DrownedConversionTime",
+                                extra("DrownedConversionTime")
+                                    .cloned()
+                                    .unwrap_or(ExecTag::Int(-1)),
+                            );
+                            put(
+                                "InWaterTime",
+                                extra("InWaterTime").cloned().unwrap_or(ExecTag::Int(-1)),
+                            );
+                        }
+                        if row.get("can_pick_up_loot_owner").map(J::str)
+                            == Some("net.minecraft.world.entity.monster.piglin.AbstractPiglin")
+                        {
+                            put(
+                                "TimeInOverworld",
+                                extra("TimeInOverworld")
+                                    .cloned()
+                                    .unwrap_or(ExecTag::Int(0)),
+                            );
+                        }
+                        if row.get("category").map(J::str) == Some("AXOLOTLS") {
+                            put(
+                                "ForcedAge",
+                                extra("ForcedAge").cloned().unwrap_or(ExecTag::Int(0)),
+                            );
+                            put(
+                                "Variant",
+                                extra("Variant").cloned().unwrap_or(ExecTag::Int(0)),
+                            );
+                        }
+                    }
+                }
             }
         }
         ExecuteEntity::Other { .. } => {
@@ -3219,7 +3353,9 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         .map(|tag| ExecTag::String(NbtString::text(tag)))
         .collect();
     entity_tags.sort_by_key(execute_tag_snbt);
-    put("Tags", ExecTag::List(8, entity_tags));
+    if !entity_tags.is_empty() {
+        put("Tags", ExecTag::List(8, entity_tags));
+    }
     if let Some(ExecTag::Compound(extra_fields)) = extras {
         for (key, value) in extra_fields {
             fields.insert(key.clone(), value.clone());
@@ -3540,7 +3676,30 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 }
             }
         }
-        "CustomName" | "NoAI" => extra(entity, name, value),
+        "CustomName" => {
+            let normalized = match value {
+                ExecTag::String(raw) => match raw.to_utf8() {
+                    Ok(text) => {
+                        let canonical = match crate::json::jparse(text.as_bytes()) {
+                            Some(crate::json::J::Obj(entries)) if entries.len() == 1 => {
+                                match entries.first() {
+                                    Some((k, crate::json::J::Str(literal))) if k == "text" => {
+                                        json_text(literal)
+                                    }
+                                    _ => text,
+                                }
+                            }
+                            _ => text,
+                        };
+                        ExecTag::String(NbtString::text(&canonical))
+                    }
+                    Err(_) => value.clone(),
+                },
+                _ => value.clone(),
+            };
+            extra(entity, name, &normalized);
+        }
+        "NoAI" => extra(entity, name, value),
         _ => extra(entity, name, value),
     }
 }
@@ -9938,7 +10097,7 @@ mod p6d_parity_tests {
         assert!(pos.contains("-2.5d"), "{pos}");
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Health"),
-            "p6d_data has the following entity data: 20f"
+            "p6d_data has the following entity data: 20.0f"
         );
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Air"),

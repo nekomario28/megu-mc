@@ -2002,7 +2002,19 @@ fn execute_tag_snbt(tag: &ExecTag) -> String {
         ExecTag::Short(n) => format!("{n}s"),
         ExecTag::Int(n) => n.to_string(),
         ExecTag::Long(n) => format!("{n}l"),
-        ExecTag::Float(n) => format!("{}f", f32::from_bits(*n)),
+        ExecTag::Float(n) => {
+            let value = f32::from_bits(*n);
+            let text = value.to_string();
+            if value.is_finite()
+                && !text.contains('.')
+                && !text.contains('e')
+                && !text.contains('E')
+            {
+                format!("{text}.0f")
+            } else {
+                format!("{text}f")
+            }
+        }
         ExecTag::Double(n) => format!("{}d", f64::from_bits(*n)),
         ExecTag::String(text) => quoted(text),
         ExecTag::List(_, tags) => format!(
@@ -2149,7 +2161,7 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         return Some(tag);
     }
     if is_sign_block_state(state) {
-        return Some(execute_sign_block_data(dim, (x, y, z)));
+        return Some(execute_sign_block_data(dim, (x, y, z), state));
     }
     let state_name = breg()?.canonical_state(state);
     let name = state_name
@@ -2192,7 +2204,10 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
 /// The sign's stored text projected into the same compound shape the chunk packet's
 /// `front_text`/`back_text`/`is_waxed` carries, so `if data`/`store` see what a client
 /// would. Lines are JSON-string components, matching `sign_side_nbt`.
-fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
+fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos, state: u32) -> ExecTag {
+    let id = breg()
+        .and_then(|reg| block_entity_type_of(reg.name_of(state)))
+        .unwrap_or("minecraft:sign");
     let store = signs().lock().unwrap_or_else(|e| e.into_inner());
     let meta = sign_meta_at(dim, x, y, z);
     let side = |front: u8, side_meta: &SignSideMeta| {
@@ -2216,6 +2231,7 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos) -> ExecTag {
         ])
     };
     execute_nbt_compound([
+        ("id", ExecTag::String(NbtString::text(id))),
         ("front_text", side(1, &meta.front)),
         ("back_text", side(0, &meta.back)),
         ("is_waxed", ExecTag::Byte(i8::from(meta.is_waxed))),

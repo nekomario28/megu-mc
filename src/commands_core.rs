@@ -197,6 +197,28 @@ fn parse_item_comps(arg: &str) -> Comps {
                     }
                 }
             }
+            "lodestone_tracker" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_lodestone_tracker_nbt(&tag) {
+                            comp_set(&mut out, COMP_LODESTONE_TRACKER, data);
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_tool_component_nbt(&tag) {
+                            comp_set(&mut out, COMP_TOOL, data);
+                        }
+                    }
+                }
+            }
             "potion_contents" => {
                 let raw = v.trim();
                 let (potion_name, custom_color, custom_effects): (

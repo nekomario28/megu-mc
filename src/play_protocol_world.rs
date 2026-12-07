@@ -100,15 +100,11 @@ fn play_c2s_entity_tag_query(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
 
 fn play_c2s_jigsaw_generate(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    // jigsaw_generate: OP>=2 + creative; the request is recorded
-    // against the block position like a structure edit.
+    // jigsaw_generate: OP>=2 + creative (`ServerGamePacketListenerImpl.handleJigsawGenerate`).
     if let Some((pos, levels, keep_jigsaws)) = decode_jigsaw_generate(b) {
         if sender_gamemaster_permitted(&me) {
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            jigsaw_generate_requests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((dim, pos.0, pos.1, pos.2), (levels, keep_jigsaws));
+            let _ = apply_jigsaw_generate(dim, pos, levels, keep_jigsaws);
         }
     }
     PlayPacketControl::Handled

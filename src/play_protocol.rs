@@ -10967,9 +10967,10 @@ fn jigsaw_block_payload(update: &JigsawBlockUpdate) -> Tag {
     .to_nbt()
 }
 
-/// `ServerGamePacketListenerImpl.handleSetStructureBlock`: the same gate and
-/// notification shape as the jigsaw arm, over the `StructureBlockEntity`
-/// fields the packet carries.
+/// `ServerGamePacketListenerImpl.handleSetStructureBlock`: writes the packet's
+/// `StructureBlockEntity` fields, dispatches `SAVE_AREA`, `LOAD_AREA`, or
+/// `SCAN_AREA`, broadcasts `S2C_BLOCK_ENTITY_DATA` (`0x07`) when the server
+/// updates `offset`/`size`, and notifies chunk viewers with `0x09`.
 fn apply_set_structure_block(
     dim: DimId,
     pos: BlockPos,
@@ -10978,23 +10979,69 @@ fn apply_set_structure_block(
     if !block_cell_carries_block_entity(dim, pos, STRUCTURE_BLOCK_ENTITY_TYPE) {
         return false;
     }
-    // `handleSetStructureBlock` writes the packet's fields into the block
-    // entity for every update type and then dispatches on it: `SAVE_AREA`,
-    // `LOAD_AREA` and `SCAN_AREA` run the structure save/place/scan machinery,
-    // which this binary does not have. The field write lands; the request is
-    // logged rather than silently answered.
     let key = (dim, pos.0, pos.1, pos.2);
     let action = update.action;
-    if action != STRUCTURE_BLOCK_UPDATE_DATA {
-        eprintln!(
-            "[spine] structure block update type {action} at {key:?} needs the save/load/scan machinery this binary does not have"
-        );
+    let payload = structure_block_payload(key, &update);
+    let mut block = StructureBlock::from_nbt(&payload);
+    store_edited_block_entity(key, STRUCTURE_BLOCK_ENTITY_TYPE, payload);
+
+    match action {
+        STRUCTURE_BLOCK_UPDATE_DATA => {}
+        STRUCTURE_BLOCK_UPDATE_SAVE_AREA => {
+            if block.mode == "SAVE"
+                && !block.name.is_empty()
+                && block.size.0 > 0
+                && block.size.1 > 0
+                && block.size.2 > 0
+            {
+                if let Some(reg) = breg() {
+                    if let Err(reason) = structure_block_save_area(dim, pos, &block, reg) {
+                        eprintln!("[spine] structure block SAVE_AREA at {key:?} failed: {reason}");
+                    }
+                }
+            }
+        }
+        STRUCTURE_BLOCK_UPDATE_LOAD_AREA => {
+            if block.mode == "LOAD" && !block.name.is_empty() {
+                if let Some(reg) = breg() {
+                    match structure_block_load_area(dim, pos, &block, reg) {
+                        Ok((tpl_size, _placed)) => {
+                            block.size = (
+                                tpl_size.0.clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+                                tpl_size.1.clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+                                tpl_size.2.clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+                            );
+                            store_edited_block_entity(
+                                key,
+                                STRUCTURE_BLOCK_ENTITY_TYPE,
+                                block.to_nbt(),
+                            );
+                            broadcast_live_block_entity_data(dim, pos, STRUCTURE_BLOCK_ENTITY_TYPE);
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "[spine] structure block LOAD_AREA at {key:?} failed: {reason}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        STRUCTURE_BLOCK_UPDATE_SCAN_AREA
+            if block.mode == "SAVE" && !block.name.is_empty() =>
+        {
+            if let Some((detected_offset, detected_size)) =
+                structure_block_scan_area(dim, pos, &block.name)
+            {
+                block.offset = detected_offset;
+                block.size = detected_size;
+                store_edited_block_entity(key, STRUCTURE_BLOCK_ENTITY_TYPE, block.to_nbt());
+                broadcast_live_block_entity_data(dim, pos, STRUCTURE_BLOCK_ENTITY_TYPE);
+            }
+        }
+        _ => {}
     }
-    store_edited_block_entity(
-        key,
-        STRUCTURE_BLOCK_ENTITY_TYPE,
-        structure_block_payload(key, &update),
-    );
+
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
     broadcast_block_update_dim(&client_snapshot(), dim, pos, state);
     true
@@ -11012,9 +11059,479 @@ const STRUCTURE_BLOCK_ROTATIONS: [&str; 4] = [
     "CLOCKWISE_180",
     "COUNTERCLOCKWISE_90",
 ];
-/// `UpdateType.UPDATE_DATA`: the only update type whose field write this binary
-/// implements (the decode arm already bounds the ordinal to `0..=3`).
+/// `StructureBlockEntity.UpdateType` ordinals (bounded to `0..=3` at decode).
 const STRUCTURE_BLOCK_UPDATE_DATA: i64 = 0;
+const STRUCTURE_BLOCK_UPDATE_SAVE_AREA: i64 = 1;
+const STRUCTURE_BLOCK_UPDATE_LOAD_AREA: i64 = 2;
+const STRUCTURE_BLOCK_UPDATE_SCAN_AREA: i64 = 3;
+/// `StructureBlockEntity.SCAN_CORNER_BLOCKS_RANGE` (`80` blocks per axis in 1.21.1).
+const STRUCTURE_BLOCK_SCAN_RANGE: i32 = 80;
+
+/// Validate and normalize a structure template identifier into `(namespace, path)`,
+/// rejecting path traversal (`..`), leading/trailing `/`, and non-ResourceLocation bytes.
+fn structure_block_parse_id(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ns, path) = match trimmed.split_once(':') {
+        Some((n, p)) => (n, p),
+        None => ("minecraft", trimmed),
+    };
+    if ns.is_empty()
+        || path.is_empty()
+        || !ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b))
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some((ns.to_owned(), path.to_owned()))
+}
+
+/// Vanilla 1.21.1 saved structure path: `<world>/generated/<namespace>/structures/<path>.nbt`.
+fn structure_template_disk_path(ns: &str, path: &str) -> std::path::PathBuf {
+    world_save_dir()
+        .join("generated")
+        .join(ns)
+        .join("structures")
+        .join(format!("{path}.nbt"))
+}
+
+fn structure_block_mirror(raw: &str) -> crate::structure_transform::Mirror {
+    match raw {
+        "LEFT_RIGHT" => crate::structure_transform::Mirror::LeftRight,
+        "FRONT_BACK" => crate::structure_transform::Mirror::FrontBack,
+        _ => crate::structure_transform::Mirror::None,
+    }
+}
+
+fn structure_block_rotation(raw: &str) -> crate::structure_transform::Rotation {
+    match raw {
+        "CLOCKWISE_90" => crate::structure_transform::Rotation::Clockwise90,
+        "CLOCKWISE_180" => crate::structure_transform::Rotation::Clockwise180,
+        "COUNTERCLOCKWISE_90" => crate::structure_transform::Rotation::Counterclockwise90,
+        _ => crate::structure_transform::Rotation::None,
+    }
+}
+
+/// Broadcast `ClientboundBlockEntityDataPacket` (`0x07`) for a live block entity
+/// so open Structure Block / Jigsaw UIs refresh server-computed fields.
+fn broadcast_live_block_entity_data(dim: DimId, pos: BlockPos, entity_type_name: &str) {
+    let Some((_, tag)) = live_block_entity_snapshot((dim, pos.0, pos.1, pos.2)) else {
+        return;
+    };
+    let Some(type_id) = crate::block_registry::block_entity_facts()
+        .and_then(|facts| facts.type_id_of(entity_type_name))
+    else {
+        return;
+    };
+    let Ok(nbt_bytes) = crate::nbt::write_network_nbt(&tag) else {
+        return;
+    };
+    let mut packet = Vec::with_capacity(16 + nbt_bytes.len());
+    write_pos(&mut packet, pos.0, pos.1, pos.2);
+    write_varint(&mut packet, i64::from(type_id));
+    packet.extend_from_slice(&nbt_bytes);
+    broadcast_chunk_dim_packet(
+        dim,
+        pos.0.div_euclid(16),
+        pos.2.div_euclid(16),
+        0x07,
+        &packet,
+    );
+}
+
+/// `StructureBlockEntity.saveStructure`: capture blocks in `[pos+offset .. pos+offset+size)`
+/// (skipping `minecraft:structure_void`), serialize Vanilla 1.21.1 structure template NBT,
+/// and write gzipped `.nbt` to `<world>/generated/<ns>/structures/<name>.nbt`.
+fn structure_block_save_area(
+    dim: DimId,
+    pos: BlockPos,
+    block: &StructureBlock,
+    reg: &crate::block_registry::BReg,
+) -> Result<usize, String> {
+    let (ns, path) = structure_block_parse_id(&block.name)
+        .ok_or_else(|| format!("invalid structure name '{}'", block.name))?;
+    let (sx, sy, sz) = block.size;
+    if sx <= 0 || sy <= 0 || sz <= 0 {
+        return Err("empty structure size".to_owned());
+    }
+    let origin = (
+        pos.0 + block.offset.0,
+        pos.1 + block.offset.1,
+        pos.2 + block.offset.2,
+    );
+    let be_facts = crate::block_registry::block_entity_facts();
+
+    let mut palette_index: HashMap<u32, i32> = HashMap::new();
+    let mut palette_tags: Vec<Tag> = Vec::new();
+    let mut block_tags: Vec<Tag> = Vec::new();
+
+    for dy in 0..sy {
+        for dx in 0..sx {
+            for dz in 0..sz {
+                let (wx, wy, wz) = (origin.0 + dx, origin.1 + dy, origin.2 + dz);
+                if check_modification_bounds(dim, (wx, wy, wz)).is_err() {
+                    continue;
+                }
+                let state = block_at_dim(dim, wx, wy, wz);
+                if reg.name_of(state) == "minecraft:structure_void" {
+                    continue;
+                }
+                let p_idx = if let Some(&idx) = palette_index.get(&state) {
+                    idx
+                } else {
+                    let idx = palette_tags.len() as i32;
+                    palette_index.insert(state, idx);
+                    let mut entry = BTreeMap::new();
+                    entry.insert(
+                        crate::nbt::NbtString::text("Name"),
+                        Tag::String(crate::nbt::NbtString::text(reg.name_of(state))),
+                    );
+                    if let Some(props) = reg.properties_of(state) {
+                        if !props.is_empty() {
+                            let mut prop_map = BTreeMap::new();
+                            for (k, v) in props {
+                                prop_map.insert(
+                                    crate::nbt::NbtString::text(&k),
+                                    Tag::String(crate::nbt::NbtString::text(&v)),
+                                );
+                            }
+                            entry.insert(
+                                crate::nbt::NbtString::text("Properties"),
+                                Tag::Compound(prop_map),
+                            );
+                        }
+                    }
+                    palette_tags.push(Tag::Compound(entry));
+                    idx
+                };
+
+                let mut b_entry = BTreeMap::new();
+                b_entry.insert(
+                    crate::nbt::NbtString::text("pos"),
+                    Tag::List(3, vec![Tag::Int(dx), Tag::Int(dy), Tag::Int(dz)]),
+                );
+                b_entry.insert(crate::nbt::NbtString::text("state"), Tag::Int(p_idx));
+
+                let has_be = be_facts.is_some_and(|f| f.state_entry(state).is_some());
+                if has_be {
+                    if let Some((_, Tag::Compound(mut be_fields))) =
+                        live_block_entity_snapshot((dim, wx, wy, wz))
+                    {
+                        be_fields.remove(&crate::nbt::NbtString::text("x"));
+                        be_fields.remove(&crate::nbt::NbtString::text("y"));
+                        be_fields.remove(&crate::nbt::NbtString::text("z"));
+                        b_entry.insert(
+                            crate::nbt::NbtString::text("nbt"),
+                            Tag::Compound(be_fields),
+                        );
+                    }
+                }
+                block_tags.push(Tag::Compound(b_entry));
+            }
+        }
+    }
+
+    let mut root_fields = BTreeMap::new();
+    root_fields.insert(
+        crate::nbt::NbtString::text("DataVersion"),
+        Tag::Int(megu_core::version::TargetVersion::V1_21_1.data_version()),
+    );
+    root_fields.insert(
+        crate::nbt::NbtString::text("size"),
+        Tag::List(3, vec![Tag::Int(sx), Tag::Int(sy), Tag::Int(sz)]),
+    );
+    root_fields.insert(
+        crate::nbt::NbtString::text("palette"),
+        Tag::List(if palette_tags.is_empty() { 0 } else { 10 }, palette_tags),
+    );
+    let saved_count = block_tags.len();
+    root_fields.insert(
+        crate::nbt::NbtString::text("blocks"),
+        Tag::List(if block_tags.is_empty() { 0 } else { 10 }, block_tags),
+    );
+    root_fields.insert(crate::nbt::NbtString::text("entities"), Tag::List(0, Vec::new()));
+
+    let raw_nbt = crate::nbt::write_named(
+        &crate::nbt::NbtString::text(""),
+        &Tag::Compound(root_fields),
+    )
+    .map_err(|e| format!("serialize structure NBT: {e}"))?;
+
+    let gz_bytes = {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&raw_nbt)
+            .map_err(|e| format!("gzip structure NBT: {e}"))?;
+        encoder
+            .finish()
+            .map_err(|e| format!("finish gzip structure NBT: {e}"))?
+    };
+
+    let disk_path = structure_template_disk_path(&ns, &path);
+    if let Some(parent) = disk_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create structure dir {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&disk_path, &gz_bytes)
+        .map_err(|e| format!("write structure file {}: {e}", disk_path.display()))?;
+    Ok(saved_count)
+}
+
+/// Restore a template block's NBT compound onto a placed cell, filling `"id"` from
+/// the placed block state when the template omitted it.
+fn restore_template_block_nbt(
+    dim: DimId,
+    pos: BlockPos,
+    state: u32,
+    nbt: &Tag,
+    reg: &crate::block_registry::BReg,
+) {
+    let Tag::Compound(mut fields) = nbt.clone() else {
+        return;
+    };
+    if !fields.contains_key(&crate::nbt::NbtString::text("id")) {
+        if let Some(id) = live_block_entity_id(reg.name_of(state)) {
+            block_entity_put(&mut fields, "id", block_entity_string(id));
+        }
+    }
+    let _ = restore_live_block_entity((dim, pos.0, pos.1, pos.2), &Tag::Compound(fields));
+}
+
+/// `StructureBlockEntity.loadStructure`: load from `<world>/generated/<ns>/structures/<name>.nbt`
+/// first, falling back to vanilla/datapack `structure/<id>.nbt`, apply rotation/mirror/integrity,
+/// place blocks at `pos + offset`, and broadcast block updates to viewers.
+fn structure_block_load_area(
+    dim: DimId,
+    pos: BlockPos,
+    block: &StructureBlock,
+    reg: &crate::block_registry::BReg,
+) -> Result<((i32, i32, i32), usize), String> {
+    let (ns, path) = structure_block_parse_id(&block.name)
+        .ok_or_else(|| format!("invalid structure name '{}'", block.name))?;
+    let canonical_id = format!("{ns}:{path}");
+    let disk_path = structure_template_disk_path(&ns, &path);
+    let bytes = if disk_path.is_file() {
+        std::fs::read(&disk_path)
+            .map_err(|e| format!("read structure file {}: {e}", disk_path.display()))?
+    } else {
+        worldgen::Gen::dp_resource("structure", &canonical_id, "nbt")
+            .ok_or_else(|| format!("no such structure template '{canonical_id}'"))?
+    };
+
+    let (_, root) = crate::nbt::read_gzip(&bytes, 16 * 1024 * 1024)
+        .map_err(|e| format!("read structure NBT '{canonical_id}': {e}"))?;
+    let template = crate::structure_template::Template::load(&root, reg)
+        .map_err(|e| format!("load structure template '{canonical_id}': {e}"))?;
+    let tpl_size = template.size;
+    if template.palettes.first().is_none_or(Vec::is_empty) {
+        return Ok((tpl_size, 0));
+    }
+
+    let placement = TemplatePlacement {
+        rotation: structure_block_rotation(&block.rotation),
+        mirror: structure_block_mirror(&block.mirror),
+        integrity: block.integrity.clamp(0.0, 1.0),
+        seed: block.seed,
+    };
+    let blocks = template
+        .transformed_blocks(0, placement.mirror, placement.rotation, (0, 0, 0), (0, 0, 0))
+        .map_err(|e| format!("transform structure template '{canonical_id}': {e}"))?;
+    let anchor = (
+        pos.0 + block.offset.0,
+        pos.1 + block.offset.1,
+        pos.2 + block.offset.2,
+    );
+
+    let audience = client_snapshot();
+    let mut placed_updates: Vec<(BlockPos, u32)> = Vec::new();
+    with_save_guard(|| {
+        for info in blocks {
+            if !placement.keeps(info.pos) {
+                continue;
+            }
+            let target = (
+                anchor.0 + info.pos.0,
+                anchor.1 + info.pos.1,
+                anchor.2 + info.pos.2,
+            );
+            if check_modification_bounds(dim, target).is_err() {
+                continue;
+            }
+            if reg.name_of(info.state) == "minecraft:structure_void" {
+                continue;
+            }
+            place_block_dim(dim, target.0, target.1, target.2, info.state);
+            if let Some(nbt) = info.nbt.as_ref() {
+                restore_template_block_nbt(dim, target, info.state, nbt, reg);
+            }
+            placed_updates.push((target, info.state));
+        }
+    });
+    for &(target, state) in &placed_updates {
+        broadcast_block_update_dim(&audience, dim, target, state);
+    }
+    Ok((tpl_size, placed_updates.len()))
+}
+
+/// `StructureBlockEntity.detectSize`: scan `CORNER` structure blocks with matching
+/// `name` within `±80` blocks of `pos` on each axis and compute the enclosed interior
+/// `(offset, size)`.
+fn structure_block_scan_area(
+    dim: DimId,
+    pos: BlockPos,
+    name: &str,
+) -> Option<(BlockPos, BlockPos)> {
+    if name.is_empty() {
+        return None;
+    }
+    let corners: Vec<BlockPos> = {
+        let store = live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .entries
+            .iter()
+            .filter_map(|(&(c_dim, cx, cy, cz), (_, entity))| {
+                if c_dim != dim {
+                    return None;
+                }
+                if (cx - pos.0).abs() > STRUCTURE_BLOCK_SCAN_RANGE
+                    || (cy - pos.1).abs() > STRUCTURE_BLOCK_SCAN_RANGE
+                    || (cz - pos.2).abs() > STRUCTURE_BLOCK_SCAN_RANGE
+                {
+                    return None;
+                }
+                let LiveBlockEntity::StructureBlock(sb) = entity else {
+                    return None;
+                };
+                if sb.mode == "CORNER" && sb.name == name {
+                    Some((cx, cy, cz))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if corners.len() < 2 {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut min_z) = corners[0];
+    let (mut max_x, mut max_y, mut max_z) = corners[0];
+    for &(cx, cy, cz) in &corners[1..] {
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        min_z = min_z.min(cz);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+        max_z = max_z.max(cz);
+    }
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let span_z = max_z - min_z;
+    if span_x <= 1 || span_y <= 1 || span_z <= 1 {
+        return None;
+    }
+    let offset = (
+        (min_x - pos.0 + 1).clamp(-STRUCTURE_BLOCK_MAX_OFFSET, STRUCTURE_BLOCK_MAX_OFFSET),
+        (min_y - pos.1 + 1).clamp(-STRUCTURE_BLOCK_MAX_OFFSET, STRUCTURE_BLOCK_MAX_OFFSET),
+        (min_z - pos.2 + 1).clamp(-STRUCTURE_BLOCK_MAX_OFFSET, STRUCTURE_BLOCK_MAX_OFFSET),
+    );
+    let size = (
+        (span_x - 1).clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+        (span_y - 1).clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+        (span_z - 1).clamp(0, STRUCTURE_BLOCK_MAX_SIZE),
+    );
+    Some((offset, size))
+}
+
+/// `ServerGamePacketListenerImpl.handleJigsawGenerate` -> `JigsawBlockEntity.generate`:
+/// reads the live `minecraft:jigsaw` block entity at `pos`, clamps `levels` to `0..=20`,
+/// expands pieces from `pos + front_facing`, places them into live chunks, and broadcasts
+/// `0x09` block updates to chunk viewers.
+fn apply_jigsaw_generate(
+    dim: DimId,
+    pos: BlockPos,
+    levels: i64,
+    keep_jigsaws: bool,
+) -> usize {
+    let clamped_levels = levels.clamp(0, 20);
+    jigsaw_generate_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((dim, pos.0, pos.1, pos.2), (clamped_levels, keep_jigsaws));
+
+    if !block_cell_carries_block_entity(dim, pos, JIGSAW_BLOCK_ENTITY_TYPE) {
+        return 0;
+    }
+    let Some(reg) = breg() else {
+        return 0;
+    };
+    let Some((state, tag)) = live_block_entity_snapshot((dim, pos.0, pos.1, pos.2)) else {
+        return 0;
+    };
+    let jigsaw = JigsawBlock::from_nbt(&tag);
+    if jigsaw.pool.is_empty() || jigsaw.pool == "minecraft:empty" {
+        return 0;
+    }
+
+    let front = crate::feature::jigsaw_block_front_offset(state, reg);
+    let start_pos = (pos.0 + front.0, pos.1 + front.1, pos.2 + front.2);
+    let tick = TICK_IDX.load(Ordering::Relaxed);
+    let seed = (tick as i64)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(i64::from(pos.0).wrapping_mul(341_873_128_712))
+        .wrapping_add(i64::from(pos.1).wrapping_mul(132_897_987_541))
+        .wrapping_add(i64::from(pos.2).wrapping_mul(42_317_861))
+        .wrapping_add(clamped_levels);
+
+    let placed = match crate::feature::expand_jigsaw_block_live(
+        &jigsaw.pool,
+        &jigsaw.target,
+        start_pos,
+        clamped_levels as i32,
+        keep_jigsaws,
+        seed,
+        dim.min_y(),
+        dim.min_y() + dim.height(),
+        reg,
+    ) {
+        Ok(blocks) => blocks,
+        Err(reason) => {
+            eprintln!("[spine] jigsaw generate at ({dim:?}, {pos:?}) failed: {reason}");
+            return 0;
+        }
+    };
+
+    let audience = client_snapshot();
+    let mut updates: Vec<(BlockPos, u32)> = Vec::with_capacity(placed.len());
+    with_save_guard(|| {
+        for entry in placed {
+            if check_modification_bounds(dim, entry.pos).is_err() {
+                continue;
+            }
+            place_block_dim(dim, entry.pos.0, entry.pos.1, entry.pos.2, entry.state);
+            if let Some(nbt) = entry.nbt.as_ref() {
+                restore_template_block_nbt(dim, entry.pos, entry.state, nbt, reg);
+            }
+            updates.push((entry.pos, entry.state));
+        }
+    });
+    for &(target, st) in &updates {
+        broadcast_block_update_dim(&audience, dim, target, st);
+    }
+    updates.len()
+}
 /// `ServerboundSetStructureBlockPacket`'s flags byte: `0x01` ignoreEntities,
 /// `0x02` showAir, `0x04` showBoundingBox.
 const STRUCTURE_BLOCK_FLAG_IGNORE_ENTITIES: u8 = 0x01;
@@ -40816,6 +41333,9 @@ mod gamemaster_editor_packet_tests {
     }
 
     fn block_state(name: &str) -> u32 {
+        if matches!(name, "air" | "minecraft:air") {
+            return 0;
+        }
         let state = breg().map_or(0, |reg| reg.state_of(name, None));
         let state = if state != 0 {
             state
@@ -41227,6 +41747,193 @@ mod gamemaster_editor_packet_tests {
             !sender_gamemaster_permitted(&spectator),
             "creative-only: spectator is gamemode 3"
         );
+    }
+
+    /// `SAVE_AREA` writes a Vanilla 1.21.1 gzipped structure `.nbt` under
+    /// `<world>/generated/<ns>/structures/<name>.nbt` (skipping `structure_void`),
+    /// and `LOAD_AREA` stamps it back with rotation/mirror and `0x09` block updates.
+    #[test]
+    fn structure_block_save_and_load_roundtrip_with_rotation() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let save_cell = (STRUCTURE_CELL.0, STRUCTURE_CELL.1, STRUCTURE_CELL.2);
+        let load_cell = (STRUCTURE_CELL.0 + 12, STRUCTURE_CELL.1, STRUCTURE_CELL.2);
+        set_block(save_cell.0, save_cell.1, save_cell.2, block_state("structure_block"));
+        set_block(load_cell.0, load_cell.1, load_cell.2, block_state("structure_block"));
+
+        let gold = block_state("gold_block");
+        let diamond = block_state("diamond_block");
+        let svoid = block_state("structure_void");
+        let air = block_state("air");
+        // Build a 2x1x1 pattern at save_cell + (0, 1, 0): [gold, diamond], plus a structure_void cell.
+        set_block(save_cell.0, save_cell.1 + 1, save_cell.2, gold);
+        set_block(save_cell.0 + 1, save_cell.1 + 1, save_cell.2, diamond);
+        set_block(save_cell.0, save_cell.1 + 2, save_cell.2, svoid);
+        set_block(save_cell.0 + 1, save_cell.1 + 2, save_cell.2, air);
+
+        let save_body = structure_body(
+            save_cell,
+            1, // SAVE_AREA
+            0, // SAVE
+            "megu:w60_roundtrip",
+            [0, 1, 0],
+            [2, 2, 1],
+            0, // NONE
+            0, // NONE
+            "",
+            1.0,
+            0,
+            0x05,
+        );
+        let (pos, update) = decode_set_structure_block(&save_body).expect("save packet decodes");
+        assert!(apply_set_structure_block(DimId::Overworld, pos, update));
+
+        let saved_file = structure_template_disk_path("megu", "w60_roundtrip");
+        assert!(saved_file.is_file(), "SAVE_AREA must write generated .nbt");
+
+        // Pre-fill load destination with stone to verify structure_void does NOT overwrite it.
+        let stone = block_state("stone");
+        set_block(load_cell.0, load_cell.1 + 1, load_cell.2, air);
+        set_block(load_cell.0, load_cell.1 + 1, load_cell.2 + 1, air);
+        set_block(load_cell.0, load_cell.1 + 2, load_cell.2, stone);
+
+        let (_me, mut peer) = editor_player("W60StructLoad", 42670, 1, true, load_cell);
+        let load_body = structure_body(
+            load_cell,
+            2, // LOAD_AREA
+            1, // LOAD
+            "megu:w60_roundtrip",
+            [0, 1, 0],
+            [0, 0, 0],
+            0, // NONE
+            1, // CLOCKWISE_90: (x, z) -> (-z, x), so (1, 0) lands at (0, 1)
+            "",
+            1.0,
+            0,
+            0x05,
+        );
+        let (lpos, lupdate) = decode_set_structure_block(&load_body).expect("load packet decodes");
+        assert!(apply_set_structure_block(DimId::Overworld, lpos, lupdate));
+
+        assert_eq!(block_at_dim(DimId::Overworld, load_cell.0, load_cell.1 + 1, load_cell.2), gold);
+        assert_eq!(
+            block_at_dim(DimId::Overworld, load_cell.0, load_cell.1 + 1, load_cell.2 + 1),
+            diamond
+        );
+        assert_eq!(
+            block_at_dim(DimId::Overworld, load_cell.0, load_cell.1 + 2, load_cell.2),
+            stone,
+            "structure_void in saved template must not overwrite existing destination block"
+        );
+        let (_, tag) = live_block_entity_snapshot((DimId::Overworld, load_cell.0, load_cell.1, load_cell.2))
+            .expect("load block entity");
+        assert_eq!(StructureBlock::from_nbt(&tag).size, (2, 2, 1));
+
+        let frames = drain_frames(&mut peer);
+        assert!(
+            frames.iter().any(|(id, _)| *id == 0x07),
+            "LOAD_AREA must broadcast S2C_BLOCK_ENTITY_DATA with template size"
+        );
+        assert!(
+            frames.iter().filter(|(id, _)| *id == 0x09).count() >= 3,
+            "LOAD_AREA must broadcast block updates for placed blocks"
+        );
+        let _ = std::fs::remove_file(&saved_file);
+    }
+
+    /// `SCAN_AREA` computes `posX/Y/Z` and `sizeX/Y/Z` from matching `CORNER`
+    /// structure blocks within ±80 blocks and broadcasts `S2C_BLOCK_ENTITY_DATA` (`0x07`).
+    #[test]
+    fn structure_block_scan_area_detects_corners_and_broadcasts_0x07() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+        let origin = (STRUCTURE_CELL.0, STRUCTURE_CELL.1, STRUCTURE_CELL.2);
+        let c1 = (origin.0 + 2, origin.1, origin.2 + 2);
+        let c2 = (origin.0 + 7, origin.1 + 4, origin.2 + 6);
+        let far = (origin.0 + 95, origin.1, origin.2); // outside ±80 range
+
+        for cell in [origin, c1, c2, far] {
+            set_block(cell.0, cell.1, cell.2, block_state("structure_block"));
+        }
+        for corner in [c1, c2, far] {
+            let corner_body = structure_body(
+                corner,
+                0, // UPDATE_DATA
+                2, // CORNER
+                "megu:scan_box",
+                [0, 0, 0],
+                [0, 0, 0],
+                0,
+                0,
+                "",
+                1.0,
+                0,
+                0,
+            );
+            let (p, u) = decode_set_structure_block(&corner_body).expect("corner decodes");
+            assert!(apply_set_structure_block(DimId::Overworld, p, u));
+        }
+
+        let (_me, mut peer) = editor_player("W60StructScan", 42671, 1, true, origin);
+        let scan_body = structure_body(
+            origin,
+            3, // SCAN_AREA
+            0, // SAVE
+            "megu:scan_box",
+            [0, 1, 0],
+            [0, 0, 0],
+            0,
+            0,
+            "",
+            1.0,
+            0,
+            0x04,
+        );
+        let (pos, update) = decode_set_structure_block(&scan_body).expect("scan decodes");
+        assert!(apply_set_structure_block(DimId::Overworld, pos, update));
+
+        let (_, tag) = live_block_entity_snapshot((DimId::Overworld, origin.0, origin.1, origin.2))
+            .expect("scanned block entity");
+        let sb = StructureBlock::from_nbt(&tag);
+        assert_eq!(sb.offset, (3, 1, 3), "min corner + 1 relative to origin");
+        assert_eq!(sb.size, (4, 3, 3), "max - min - 1 interior box, ignoring far corner");
+
+        let frames = drain_frames(&mut peer);
+        assert!(
+            frames.iter().any(|(id, _)| *id == 0x07),
+            "SCAN_AREA must broadcast S2C_BLOCK_ENTITY_DATA (0x07)"
+        );
+    }
+
+    /// `C2S_JIGSAW_GENERATE` (`0x17`) clamps `levels`, ignores non-jigsaw cells, and
+    /// refuses path traversal in structure names.
+    #[test]
+    fn jigsaw_generate_and_structure_id_validation() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+        let _world = EditorWorld::take();
+
+        assert!(structure_block_parse_id("megu:house/roof_1").is_some());
+        assert_eq!(
+            structure_block_parse_id("simple_box"),
+            Some(("minecraft".to_owned(), "simple_box".to_owned()))
+        );
+        assert!(structure_block_parse_id("../escape").is_none());
+        assert!(structure_block_parse_id("megu:a/../b").is_none());
+        assert!(structure_block_parse_id("megu:/leading").is_none());
+        assert!(structure_block_parse_id("").is_none());
+
+        // Non-jigsaw cell places 0 blocks.
+        set_block(JIGSAW_CELL.0, JIGSAW_CELL.1, JIGSAW_CELL.2, block_state("stone"));
+        assert_eq!(apply_jigsaw_generate(DimId::Overworld, JIGSAW_CELL, 99, false), 0);
+        let recorded = jigsaw_generate_requests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(DimId::Overworld, JIGSAW_CELL.0, JIGSAW_CELL.1, JIGSAW_CELL.2))
+            .copied();
+        assert_eq!(recorded, Some((20, false)), "levels clamped to 0..=20");
     }
 }
 

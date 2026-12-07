@@ -3545,6 +3545,411 @@ fn place_chunk(
     Ok((entries.len(), w_sha, rng_after, buf))
 }
 
+/// One block emitted by live `C2S_JIGSAW_GENERATE` expansion.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveJigsawPlacedBlock {
+    pub(crate) pos: Pos,
+    pub(crate) state: u32,
+    pub(crate) nbt: Option<Tag>,
+}
+
+/// Vanilla `JigsawStructure.MAX_DEPTH` (`20`) and `JigsawPlacement.generateJigsaw`
+/// search radius (`128`), with defensive caps on total pieces and emitted blocks.
+const LIVE_JIGSAW_MAX_DEPTH: i32 = 20;
+const LIVE_JIGSAW_MAX_DISTANCE: i32 = 128;
+const LIVE_JIGSAW_MAX_PIECES: usize = 256;
+const LIVE_JIGSAW_MAX_BLOCKS: usize = 200_000;
+
+/// Front-face step offset of a `minecraft:jigsaw` block state (`JigsawBlock.getFrontFacing`).
+pub(crate) fn jigsaw_block_front_offset(state: u32, reg: &BReg) -> Pos {
+    let (front, _) = jigsaw_front_top(state, reg);
+    dir_normal(front)
+}
+
+fn collect_live_element_blocks<D: JigsawData>(
+    repo: &mut D,
+    el: &PoolElement,
+    pos: Pos,
+    rot: Rotation,
+    keep_jigsaws: bool,
+    reg: &BReg,
+    out: &mut Vec<LiveJigsawPlacedBlock>,
+) -> Result<(), String> {
+    match el {
+        PoolElement::Empty | PoolElement::Feature { .. } => Ok(()),
+        PoolElement::List { elements, .. } => {
+            for child in elements {
+                collect_live_element_blocks(repo, child, pos, rot, keep_jigsaws, reg, out)?;
+            }
+            Ok(())
+        }
+        PoolElement::Single { location, .. } | PoolElement::LegacySingle { location, .. } => {
+            let legacy = matches!(el, PoolElement::LegacySingle { .. });
+            let tpl = repo.template(location, reg)?;
+            if tpl.palettes.first().is_none_or(Vec::is_empty) {
+                return Ok(());
+            }
+            let blocks = tpl
+                .transformed_blocks(0, Mirror::None, rot, (0, 0, 0), pos)
+                .map_err(str::to_owned)?;
+            for mut b in blocks {
+                if out.len() >= LIVE_JIGSAW_MAX_BLOCKS {
+                    break;
+                }
+                let bname = reg.name_of(b.state);
+                if bname == "minecraft:structure_block" || bname == "minecraft:structure_void" {
+                    continue;
+                }
+                if legacy && bname == "minecraft:air" {
+                    continue;
+                }
+                if !keep_jigsaws && bname == "minecraft:jigsaw" {
+                    let final_str = b
+                        .nbt
+                        .as_ref()
+                        .and_then(|t| nbt_str(t, "final_state"))
+                        .unwrap_or_else(|| "minecraft:air".to_owned());
+                    let Some(st) = parse_final_state(&final_str, reg) else {
+                        continue;
+                    };
+                    if reg.name_of(st) == "minecraft:structure_void" {
+                        continue;
+                    }
+                    b.state = st;
+                    b.nbt = None;
+                }
+                out.push(LiveJigsawPlacedBlock {
+                    pos: b.pos,
+                    state: b.state,
+                    nbt: b.nbt,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `JigsawPlacement.generateJigsaw` expansion over any [`JigsawData`]
+/// repository: chooses a starting template from `pool_id`, aligns a jigsaw matching
+/// `target_name` to `start_pos` when present, expands child pieces up to
+/// `max_depth.clamp(0, 20)` with collision checks, and flattens every piece's
+/// transformed blocks (honoring `keep_jigsaws`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Vanilla JigsawPlacement.generateJigsaw parameters plus dimension bounds"
+)]
+fn expand_jigsaw_with_repo<D: JigsawData>(
+    repo: &mut D,
+    pool_id: &str,
+    target_name: &str,
+    start_pos: Pos,
+    max_depth: i32,
+    keep_jigsaws: bool,
+    seed: i64,
+    dim_min_y: i32,
+    dim_max_y_excl: i32,
+    reg: &BReg,
+) -> Result<Vec<LiveJigsawPlacedBlock>, String> {
+    let depth_limit = max_depth.clamp(0, LIVE_JIGSAW_MAX_DEPTH);
+    let pool_key = ns_name(pool_id);
+    let pool = repo
+        .pool(&pool_key)
+        .cloned()
+        .ok_or_else(|| format!("unknown template pool {pool_key}"))?;
+    if pool.templates.is_empty() {
+        return Err(format!("empty template pool {pool_key}"));
+    }
+
+    let mut gen_rng = Lcg::new(seed as u64);
+    let mut rots = [
+        Rotation::None,
+        Rotation::Clockwise90,
+        Rotation::Clockwise180,
+        Rotation::Counterclockwise90,
+    ];
+    util_shuffle(&mut rots, &mut gen_rng);
+    let start_rot = rots[0];
+    let start_element = pool.get_random_template(&mut gen_rng);
+    if matches!(start_element, PoolElement::Empty) {
+        return Ok(Vec::new());
+    }
+
+    let mut piece_pos = start_pos;
+    let mut piece_bb = element_bounding_box(repo, &start_element, piece_pos, start_rot, reg)?;
+    let target_key = ns_name(target_name);
+    if !target_name.is_empty() && target_key != "minecraft:empty" {
+        let start_jigs =
+            element_shuffled_jigsaws(repo, &start_element, piece_pos, start_rot, &mut gen_rng, reg)?;
+        if let Some(matched) = start_jigs.iter().find(|j| {
+            j.nbt
+                .as_ref()
+                .and_then(|t| nbt_str(t, "name"))
+                .map(|s| ns_name(&s))
+                .as_deref()
+                == Some(target_key.as_str())
+        }) {
+            let dx = start_pos.0 - matched.pos.0;
+            let dy = start_pos.1 - matched.pos.1;
+            let dz = start_pos.2 - matched.pos.2;
+            piece_pos = (piece_pos.0 + dx, piece_pos.1 + dy, piece_pos.2 + dz);
+            piece_bb = bb_move(piece_bb, dx, dy, dz);
+        }
+    }
+
+    let mut pieces = vec![JigsawPiece {
+        gld: start_element.ground_level_delta(),
+        element: start_element,
+        pos: piece_pos,
+        rot: start_rot,
+        bb: piece_bb,
+        liquid_settings: LiquidSettings::ApplyWaterlogging,
+        junctions: Vec::new(),
+    }];
+
+    let root_bb: BBox = [
+        start_pos.0 - LIVE_JIGSAW_MAX_DISTANCE,
+        dim_min_y.max(start_pos.1 - LIVE_JIGSAW_MAX_DISTANCE),
+        start_pos.2 - LIVE_JIGSAW_MAX_DISTANCE,
+        start_pos.0 + LIVE_JIGSAW_MAX_DISTANCE,
+        (dim_max_y_excl - 1).min(start_pos.1 + LIVE_JIGSAW_MAX_DISTANCE),
+        start_pos.2 + LIVE_JIGSAW_MAX_DISTANCE,
+    ];
+    let mut root_shape = FreeShape::from_aabb(Aabb::of_bb(root_bb));
+    root_shape.cut_out(Aabb::of_bb(pieces[0].bb));
+
+    if depth_limit > 0 {
+        #[derive(Clone)]
+        enum LiveShapeSlot {
+            Root,
+            Local(usize),
+        }
+        let mut local_shapes: Vec<Option<FreeShape>> = Vec::new();
+        let mut queue: PriorityQueue<(usize, LiveShapeSlot, i32)> = PriorityQueue::new();
+        queue.push((0, LiveShapeSlot::Root, 0), 0);
+
+        while let Some((parent_idx, parent_shape_slot, depth)) = queue.pop() {
+            if pieces.len() >= LIVE_JIGSAW_MAX_PIECES {
+                break;
+            }
+            let (parent_element, parent_pos, parent_bb, parent_gld, parent_rot) = {
+                let p = &pieces[parent_idx];
+                (p.element.clone(), p.pos, p.bb, p.gld, p.rot)
+            };
+            let parent_rigid = parent_element.projection() == Projection::Rigid;
+            let parent_min_y = parent_bb[1];
+            let parent_jigsaws = element_shuffled_jigsaws(
+                repo,
+                &parent_element,
+                parent_pos,
+                parent_rot,
+                &mut gen_rng,
+                reg,
+            )?;
+            let parent_children_idx = local_shapes.len();
+            local_shapes.push(None);
+
+            for p_jig in parent_jigsaws {
+                if pieces.len() >= LIVE_JIGSAW_MAX_PIECES {
+                    break;
+                }
+                let (p_front, _) = jigsaw_front_top(p_jig.state, reg);
+                let p_jig_pos = p_jig.pos;
+                let n = dir_normal(p_front);
+                let target_pos = (p_jig_pos.0 + n.0, p_jig_pos.1 + n.1, p_jig_pos.2 + n.2);
+                let parent_jig_rel_y = p_jig_pos.1 - parent_min_y;
+
+                let raw_pool = p_jig
+                    .nbt
+                    .as_ref()
+                    .and_then(|t| nbt_str(t, "pool"))
+                    .unwrap_or_else(|| "minecraft:empty".to_owned());
+                let child_pool_id = ns_name(&raw_pool);
+                let Some(child_pool) = repo.pool(&child_pool_id).cloned() else {
+                    continue;
+                };
+                let fallback_id = child_pool.fallback.clone();
+                let fallback = repo.pool(&fallback_id).cloned();
+
+                let use_local = bb_contains_pos(parent_bb, target_pos);
+                let mut candidates = Vec::new();
+                if depth < depth_limit {
+                    candidates.extend(child_pool.get_shuffled_templates(&mut gen_rng));
+                }
+                if let Some(fb) = fallback {
+                    candidates.extend(fb.get_shuffled_templates(&mut gen_rng));
+                }
+
+                let placement_priority = p_jig
+                    .nbt
+                    .as_ref()
+                    .and_then(|t| nbt_int(t, "placement_priority"))
+                    .unwrap_or(0);
+
+                'cand_loop: for cand_el in candidates {
+                    if matches!(cand_el, PoolElement::Empty) {
+                        break 'cand_loop;
+                    }
+                    let mut cand_rots = [
+                        Rotation::None,
+                        Rotation::Clockwise90,
+                        Rotation::Clockwise180,
+                        Rotation::Counterclockwise90,
+                    ];
+                    util_shuffle(&mut cand_rots, &mut gen_rng);
+                    for cand_rot in cand_rots {
+                        let cand_jigs = element_shuffled_jigsaws(
+                            repo,
+                            &cand_el,
+                            (0, 0, 0),
+                            cand_rot,
+                            &mut gen_rng,
+                            reg,
+                        )?;
+                        for cand_jig in &cand_jigs {
+                            if !jigsaws_can_attach(&p_jig, cand_jig.as_ref(), reg) {
+                                continue;
+                            }
+                            let cj_pos = cand_jig.pos;
+                            let cand_offset = (
+                                target_pos.0 - cj_pos.0,
+                                target_pos.1 - cj_pos.1,
+                                target_pos.2 - cj_pos.2,
+                            );
+                            let cand_bb_at_off =
+                                element_bounding_box(repo, &cand_el, cand_offset, cand_rot, reg)?;
+                            let cand_bb_min_y = cand_bb_at_off[1];
+                            let cand_rigid = cand_el.projection() == Projection::Rigid;
+                            let cj_y = cj_pos.1;
+                            let y_diff = parent_jig_rel_y - cj_y + n.1;
+                            let child_anchor_y = if parent_rigid && cand_rigid {
+                                parent_min_y + y_diff
+                            } else {
+                                start_pos.1 - cj_y
+                            };
+                            let move_y = child_anchor_y - cand_bb_min_y;
+                            let final_bb = bb_move(cand_bb_at_off, 0, move_y, 0);
+                            let final_pos = (
+                                cand_offset.0,
+                                cand_offset.1 + move_y,
+                                cand_offset.2,
+                            );
+
+                            let deflated = Aabb::of_bb(final_bb).deflate(0.25);
+                            let blocked = if use_local {
+                                let slot = local_shapes[parent_children_idx]
+                                    .get_or_insert_with(|| {
+                                        FreeShape::from_aabb(Aabb::of_bb(parent_bb))
+                                    });
+                                slot.blocks_cand(&deflated)
+                            } else {
+                                match &parent_shape_slot {
+                                    LiveShapeSlot::Root => root_shape.blocks_cand(&deflated),
+                                    LiveShapeSlot::Local(idx) => local_shapes
+                                        .get(*idx)
+                                        .and_then(|s| s.as_ref())
+                                        .is_none_or(|s| s.blocks_cand(&deflated)),
+                                }
+                            };
+                            if blocked {
+                                continue;
+                            }
+
+                            let active_slot = if use_local {
+                                if let Some(slot) = local_shapes[parent_children_idx].as_mut() {
+                                    slot.cut_out(Aabb::of_bb(final_bb));
+                                }
+                                LiveShapeSlot::Local(parent_children_idx)
+                            } else {
+                                match &parent_shape_slot {
+                                    LiveShapeSlot::Root => {
+                                        root_shape.cut_out(Aabb::of_bb(final_bb));
+                                    }
+                                    LiveShapeSlot::Local(idx) => {
+                                        if let Some(slot) =
+                                            local_shapes.get_mut(*idx).and_then(|s| s.as_mut())
+                                        {
+                                            slot.cut_out(Aabb::of_bb(final_bb));
+                                        }
+                                    }
+                                }
+                                parent_shape_slot.clone()
+                            };
+
+                            let child_gld = if cand_rigid {
+                                parent_gld - y_diff
+                            } else {
+                                cand_el.ground_level_delta()
+                            };
+
+                            let child_idx = pieces.len();
+                            pieces.push(JigsawPiece {
+                                element: cand_el.clone(),
+                                pos: final_pos,
+                                gld: child_gld,
+                                rot: cand_rot,
+                                bb: final_bb,
+                                liquid_settings: LiquidSettings::ApplyWaterlogging,
+                                junctions: Vec::new(),
+                            });
+                            if depth < depth_limit {
+                                queue.push((child_idx, active_slot, depth + 1), placement_priority);
+                            }
+                            break 'cand_loop;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for piece in &pieces {
+        collect_live_element_blocks(
+            repo,
+            &piece.element,
+            piece.pos,
+            piece.rot,
+            keep_jigsaws,
+            reg,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+/// Live entry point for `C2S_JIGSAW_GENERATE` (`0x17`), reading pools and templates
+/// from the loaded datapack registry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Vanilla JigsawPlacement.generateJigsaw parameters plus dimension bounds"
+)]
+pub(crate) fn expand_jigsaw_block_live(
+    pool_id: &str,
+    target_name: &str,
+    start_pos: Pos,
+    max_depth: i32,
+    keep_jigsaws: bool,
+    seed: i64,
+    dim_min_y: i32,
+    dim_max_y_excl: i32,
+    reg: &BReg,
+) -> Result<Vec<LiveJigsawPlacedBlock>, String> {
+    let defs = live_jigsaw_defs(reg).ok_or_else(|| "jigsaw definitions unavailable".to_owned())?;
+    let mut repo = LiveJigsawRepo(defs);
+    expand_jigsaw_with_repo(
+        &mut repo,
+        pool_id,
+        target_name,
+        start_pos,
+        max_depth,
+        keep_jigsaws,
+        seed,
+        dim_min_y,
+        dim_max_y_excl,
+        reg,
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod jigsaw_structures {
 #[cfg(megu_vanilla_data)]
@@ -4938,6 +5343,172 @@ mod jigsaw_refusal_tests {
             "the root must still draw its fallback children at depth == maxDepth: {}",
             jigsaw_refusal_summary()
         );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn live_jigsaw_expansion_respects_depth_and_keep_jigsaws() {
+        let reg = crate::block_registry::breg().expect("vanilla block registry");
+        let stone = reg.state_of("minecraft:stone", None);
+        let planks = reg.state_of("minecraft:oak_planks", None);
+        let jig_east = reg
+            .checked_state("minecraft:jigsaw", &[("orientation".into(), "east_up".into())])
+            .expect("jigsaw east_up");
+        let jig_west = reg
+            .checked_state("minecraft:jigsaw", &[("orientation".into(), "west_up".into())])
+            .expect("jigsaw west_up");
+
+        let make_jigsaw_nbt = |name: &str, target: &str, pool: &str, final_state: &str| {
+            let mut m = BTreeMap::new();
+            m.insert(crate::nbt::NbtString::text("name"), Tag::String(crate::nbt::NbtString::text(name)));
+            m.insert(crate::nbt::NbtString::text("target"), Tag::String(crate::nbt::NbtString::text(target)));
+            m.insert(crate::nbt::NbtString::text("pool"), Tag::String(crate::nbt::NbtString::text(pool)));
+            m.insert(crate::nbt::NbtString::text("final_state"), Tag::String(crate::nbt::NbtString::text(final_state)));
+            m.insert(crate::nbt::NbtString::text("joint"), Tag::String(crate::nbt::NbtString::text("aligned")));
+            Tag::Compound(m)
+        };
+
+        let root_tpl = Template {
+            size: (2, 1, 1),
+            palettes: vec![vec![
+                BlockInfo { pos: (0, 0, 0), state: stone, nbt: None },
+                BlockInfo {
+                    pos: (1, 0, 0),
+                    state: jig_east,
+                    nbt: Some(make_jigsaw_nbt(
+                        "minecraft:start",
+                        "minecraft:link",
+                        "megu:child_pool",
+                        "minecraft:oak_planks",
+                    )),
+                },
+            ]],
+            entities: Vec::new(),
+        };
+        let child_tpl = Template {
+            size: (2, 1, 1),
+            palettes: vec![vec![
+                BlockInfo {
+                    pos: (0, 0, 0),
+                    state: jig_west,
+                    nbt: Some(make_jigsaw_nbt(
+                        "minecraft:link",
+                        "minecraft:empty",
+                        "minecraft:empty",
+                        "minecraft:oak_planks",
+                    )),
+                },
+                BlockInfo { pos: (1, 0, 0), state: planks, nbt: None },
+            ]],
+            entities: Vec::new(),
+        };
+
+        let root_el = PoolElement::Single {
+            location: "megu:root_piece".to_owned(),
+            processors: ProcessorRef::Named("minecraft:empty".to_owned()),
+            projection: Projection::Rigid,
+            override_liquid_settings: None,
+        };
+        let child_el = PoolElement::Single {
+            location: "megu:child_piece".to_owned(),
+            processors: ProcessorRef::Named("minecraft:empty".to_owned()),
+            projection: Projection::Rigid,
+            override_liquid_settings: None,
+        };
+
+        let mut pools = HashMap::new();
+        pools.insert(
+            "megu:root_pool".to_owned(),
+            TemplatePool {
+                fallback: "minecraft:empty".to_owned(),
+                raw_elements: vec![(1, root_el.clone())],
+                templates: vec![root_el],
+            },
+        );
+        pools.insert(
+            "megu:child_pool".to_owned(),
+            TemplatePool {
+                fallback: "minecraft:empty".to_owned(),
+                raw_elements: vec![(1, child_el.clone())],
+                templates: vec![child_el],
+            },
+        );
+        pools.insert(
+            "minecraft:empty".to_owned(),
+            TemplatePool {
+                fallback: "minecraft:empty".to_owned(),
+                raw_elements: Vec::new(),
+                templates: Vec::new(),
+            },
+        );
+
+        let mut templates = HashMap::new();
+        templates.insert("megu:root_piece".to_owned(), std::sync::Arc::new(root_tpl));
+        templates.insert("megu:child_piece".to_owned(), std::sync::Arc::new(child_tpl));
+
+        let mut repo = DatapackRepo {
+            structures: HashMap::new(),
+            pools,
+            processor_lists: HashMap::new(),
+            templates,
+        };
+
+        // depth 0 with keep_jigsaws=true: only the root piece (2 blocks), jigsaw kept.
+        let depth0 = expand_jigsaw_with_repo(
+            &mut repo,
+            "megu:root_pool",
+            "minecraft:start",
+            (10, 64, 10),
+            0,
+            true,
+            42,
+            -64,
+            320,
+            reg,
+        )
+        .expect("depth 0 expansion");
+        assert_eq!(depth0.len(), 2);
+        assert!(depth0.iter().any(|b| reg.name_of(b.state) == "minecraft:jigsaw"));
+
+        // depth 1 with keep_jigsaws=false: root + attached child (4 blocks), all jigsaws replaced by final_state.
+        let depth1 = expand_jigsaw_with_repo(
+            &mut repo,
+            "megu:root_pool",
+            "minecraft:start",
+            (10, 64, 10),
+            1,
+            false,
+            42,
+            -64,
+            320,
+            reg,
+        )
+        .expect("depth 1 expansion");
+        assert_eq!(depth1.len(), 4);
+        assert!(
+            depth1.iter().all(|b| reg.name_of(b.state) != "minecraft:jigsaw"),
+            "keep_jigsaws=false must replace jigsaw blocks with final_state"
+        );
+        assert_eq!(
+            depth1.iter().filter(|b| b.state == planks).count(),
+            3,
+            "two replaced jigsaws + child planks"
+        );
+
+        // Unknown pool fails cleanly.
+        assert!(expand_jigsaw_with_repo(
+            &mut repo,
+            "megu:nonexistent_pool",
+            "minecraft:empty",
+            (10, 64, 10),
+            1,
+            false,
+            42,
+            -64,
+            320,
+            reg,
+        )
+        .is_err());
     }
 
     /// A new variant must not silently share another reason's counter.
