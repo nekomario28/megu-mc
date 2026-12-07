@@ -1784,6 +1784,17 @@ impl BReg {
             reg.tag_bits.push(bits);
         }
         reg.tag_ids = tag_ids;
+        // Vanilla `#minecraft:anvil` (`anvil`, `chipped_anvil`, `damaged_anvil`)
+        // extends `FallingBlock`: classify every block in the datapack tag as
+        // `B_FALLING` so gravity scheduling and landing stay data-driven.
+        if let Some(&anvil_tid) = reg.tag_ids.get("minecraft:anvil") {
+            let bits = &reg.tag_bits[anvil_tid as usize];
+            for (bi, behav) in reg.behaviour.iter_mut().enumerate() {
+                if (bits[bi >> 6] & (1u64 << (bi & 63))) != 0 {
+                    *behav = B_FALLING;
+                }
+            }
+        }
         #[cfg(feature = "mod-suite")]
         reg.extend_mod_blocks();
         // Loader-agnostic dynamic blocks: appended after the adapter registry so the id

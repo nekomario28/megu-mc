@@ -59,20 +59,70 @@ fn parse_item_comps(arg: &str) -> Comps {
         };
         let kn = k.trim().trim_start_matches("minecraft:");
         match kn {
-            "enchantments" => {
-                // {name:lvl,...} — vanilla 1.21.1 map form
-                let inner = v.trim().trim_start_matches('{').trim_end_matches('}');
-                let mut list: Vec<(i64, i64)> = enchantments_get(&out);
-                for e in inner.split(',') {
-                    if let Some((en, lv)) = e.rsplit_once(':') {
-                        let en = en.trim().trim_matches('"').trim_matches('\'');
-                        if let (Some(id), Ok(l)) = (enchant_id(en), lv.trim().parse::<i64>()) {
-                            list.retain(|(x, _)| *x != id);
-                            list.push((id, l.max(1)));
+            "enchantments" | "stored_enchantments" => {
+                // Vanilla 1.21.1 `ItemEnchantments.CODEC` accepts both the full
+                // compound `{levels:{"minecraft:sharpness":3},show_in_tooltip:true}`
+                // and the shorthand map `{"minecraft:sharpness":3}`.
+                let comp_ty = if kn == "stored_enchantments" {
+                    COMP_STORED_ENCHANTMENTS
+                } else {
+                    COMP_ENCHANTMENTS
+                };
+                let mut list: Vec<(i64, i64)> = if comp_ty == COMP_STORED_ENCHANTMENTS {
+                    wm_stored_enchantments_get(&out)
+                } else {
+                    enchantments_get(&out)
+                };
+                let mut show_tip = true;
+                let raw = v.trim();
+                let mut parsed_snbt = false;
+                if raw.starts_with('{') {
+                    let mut reader = brigadier::StringReader::new(raw);
+                    if let Some(ref tag @ ExecTag::Compound(ref root)) =
+                        execute_read_snbt(&mut reader, 0)
+                    {
+                        if !reader.can_read() {
+                            parsed_snbt = true;
+                            if matches!(
+                                tag.get("show_in_tooltip"),
+                                Some(ExecTag::Byte(0)) | Some(ExecTag::Int(0))
+                            ) {
+                                show_tip = false;
+                            }
+                            let entries = match tag.get("levels") {
+                                Some(ExecTag::Compound(levels)) => levels,
+                                _ => root,
+                            };
+                            for (name, val) in entries {
+                                let key = String::from_utf16_lossy(&name.0);
+                                let lvl = match val {
+                                    ExecTag::Int(n) => Some(i64::from(*n)),
+                                    ExecTag::Byte(n) => Some(i64::from(*n)),
+                                    ExecTag::Short(n) => Some(i64::from(*n)),
+                                    ExecTag::Long(n) => Some(*n),
+                                    _ => None,
+                                };
+                                if let (Some(id), Some(l)) = (enchant_id(&key), lvl) {
+                                    list.retain(|(x, _)| *x != id);
+                                    list.push((id, l.max(1)));
+                                }
+                            }
                         }
                     }
                 }
-                comp_set(&mut out, COMP_ENCHANTMENTS, enchantments_data(&list, true));
+                if !parsed_snbt {
+                    let inner = raw.trim_start_matches('{').trim_end_matches('}');
+                    for e in inner.split(',') {
+                        if let Some((en, lv)) = e.rsplit_once(':') {
+                            let en = en.trim().trim_matches('"').trim_matches('\'');
+                            if let (Some(id), Ok(l)) = (enchant_id(en), lv.trim().parse::<i64>()) {
+                                list.retain(|(x, _)| *x != id);
+                                list.push((id, l.max(1)));
+                            }
+                        }
+                    }
+                }
+                comp_set(&mut out, comp_ty, enchantments_data(&list, show_tip));
             }
             "damage" => {
                 if let Ok(n) = v.parse() {
@@ -18264,5 +18314,24 @@ mod w26_player_commands_tests {
         let decoded2 = live_potion_stack(&(potion_item, 1, shorthand))
             .expect("shorthand potion_contents must decode");
         assert_eq!(decoded2.kind, PotionKind::Awkward);
+    }
+
+    #[test]
+    fn give_enchantments_parses_snbt_levels_compound_and_shorthand() {
+        let sharpness = enchant_id("minecraft:sharpness").expect("sharpness id");
+        let full = parse_item_comps(
+            r#"minecraft:diamond_sword[minecraft:enchantments={levels:{"minecraft:sharpness":3}}]"#,
+        );
+        assert_eq!(enchantments_get(&full), vec![(sharpness, 3)]);
+
+        let shorthand = parse_item_comps(
+            r#"minecraft:diamond_sword[minecraft:enchantments={"minecraft:sharpness":4}]"#,
+        );
+        assert_eq!(enchantments_get(&shorthand), vec![(sharpness, 4)]);
+
+        let stored = parse_item_comps(
+            r#"minecraft:enchanted_book[minecraft:stored_enchantments={levels:{"minecraft:sharpness":2}}]"#,
+        );
+        assert_eq!(wm_stored_enchantments_get(&stored), vec![(sharpness, 2)]);
     }
 }

@@ -5271,7 +5271,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
         .filter(|&st| reg.behaviour_of(st) == crate::block_registry::B_FALLING)
         .map(|st| reg.name_of(st).trim_start_matches("minecraft:").to_string())
         .collect();
-    assert_eq!(names.len(), 19, "the asset set changed: {names:?}");
+    assert_eq!(names.len(), 22, "the asset set changed: {names:?}");
     let base = 150;
     let mut x = 20;
     for n in &names {
@@ -5305,12 +5305,21 @@ fn every_falling_block_becomes_an_entity_and_lands() {
             ticks += 1;
         }
         assert!(ticks < 30, "{n} must land");
-        assert_eq!(
-            reg.name_of(block_at(x, base + 1, 9))
-                .trim_start_matches("minecraft:"),
-            n.as_str(),
-            "{n} must land on the floor's top face"
-        );
+        let landed = block_at(x, base + 1, 9);
+        if reg.in_tag(st, "minecraft:anvil") {
+            assert!(
+                reg.in_tag(landed, "minecraft:anvil")
+                    || (n == "damaged_anvil" && reg.is_air(landed)),
+                "{n} must land as an anvil (or shatter if damaged_anvil), got {}",
+                reg.name_of(landed)
+            );
+        } else {
+            assert_eq!(
+                reg.name_of(landed).trim_start_matches("minecraft:"),
+                n.as_str(),
+                "{n} must land on the floor's top face"
+            );
+        }
     }
     *falling().lock().unwrap_or_else(|e| e.into_inner()) = old_falling;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;

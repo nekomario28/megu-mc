@@ -1440,13 +1440,16 @@ fn the_falling_set_is_the_asset_set() {
     falling.dedup();
     assert_eq!(
         falling.len(),
-        19,
-        "sand, red_sand, gravel and 16 concrete powders: {falling:?}"
+        22,
+        "sand, red_sand, gravel, 16 concrete powders, and 3 anvils: {falling:?}"
     );
     for expect in [
         "sand",
         "red_sand",
         "gravel",
+        "anvil",
+        "chipped_anvil",
+        "damaged_anvil",
         "white_concrete_powder",
         "orange_concrete_powder",
         "magenta_concrete_powder",

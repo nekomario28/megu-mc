@@ -182,6 +182,17 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 note: read("note")?.parse().ok()?,
                 powered: powered(),
             }),
+            "minecraft:bell" => Some(RsBlock::Bell {
+                attachment: RsBellAttachment::from_property(&read("attachment")?)?,
+                facing: facing()?,
+                powered: powered(),
+            }),
+            "minecraft:powered_rail" | "minecraft:activator_rail" => Some(RsBlock::PoweredRail {
+                activator: reg.name_of(state) == "minecraft:activator_rail",
+                shape: RsRailShape::from_property(&read("shape")?)?,
+                powered: powered(),
+                waterlogged: read("waterlogged").as_deref() == Some("true"),
+            }),
             _ if reg.in_tag(state, "minecraft:buttons") => Some(RsBlock::Button {
                 block_id: reg.block_id_of(state)? as u32,
                 face: RsMountFace::from_property(&read("face")?)?,
@@ -566,6 +577,31 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
         RsBlock::Tnt { unstable } => {
             prop("unstable", unstable.to_string());
             "minecraft:tnt"
+        }
+        RsBlock::Bell {
+            attachment,
+            facing,
+            powered,
+        } => {
+            prop("attachment", attachment.property().into());
+            prop("facing", facing.property().into());
+            prop("powered", powered.to_string());
+            "minecraft:bell"
+        }
+        RsBlock::PoweredRail {
+            activator,
+            shape,
+            powered,
+            waterlogged,
+        } => {
+            prop("powered", powered.to_string());
+            prop("shape", shape.property().into());
+            prop("waterlogged", waterlogged.to_string());
+            if activator {
+                "minecraft:activator_rail"
+            } else {
+                "minecraft:powered_rail"
+            }
         }
     };
     reg.checked_state(name, &properties)
@@ -1348,6 +1384,13 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
     /// the sound broadcast.
     fn play_note_block(&mut self, pos: RsPos) {
         self.world.play_note_block(pos);
+    }
+
+    /// `BellBlock.attemptToRing` — emits `Level.blockEvent(pos, bell, 1, facing)`
+    /// through the host's block-event queue and plays `block.bell.use`.
+    fn ring_bell(&mut self, pos: RsPos, facing: RsDir) {
+        self.world.piston_event(pos, 1, facing as u8);
+        self.world.queue_world_sound(pos, "block.bell.use");
     }
 
     /// `TntBlock.neighborChanged`: `explode` then `removeBlock` — the air

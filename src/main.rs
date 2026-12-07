@@ -7589,8 +7589,8 @@ fn w1_vehicle_tick() {
                                 reg.is_redstone_conductor(block_at_dim(dim, bx + dx, ry, bz + dz))
                             };
                             let (neg, pos_conductor) = match shape {
-                                WmRailShape::EastWest => (conductor(1, 0), conductor(-1, 0)),
-                                WmRailShape::NorthSouth => (conductor(0, 1), conductor(0, -1)),
+                                WmRailShape::EastWest => (conductor(-1, 0), conductor(1, 0)),
+                                WmRailShape::NorthSouth => (conductor(0, -1), conductor(0, 1)),
                                 WmRailShape::Other => (false, false),
                             };
                             let (vx, vz) = wm_minecart_powered_boost(
@@ -18946,6 +18946,10 @@ fn redstone_component(reg: &BReg, state: u32) -> bool {
             | "minecraft:jukebox"
             | "minecraft:sculk_sensor"
             | "minecraft:calibrated_sculk_sensor"
+            | "minecraft:bell"
+            | "minecraft:powered_rail"
+            | "minecraft:activator_rail"
+            | "minecraft:detector_rail"
     ) || name.ends_with("copper_bulb")
         || is_target_name(name)
         || reg.in_tag(state, "minecraft:buttons")

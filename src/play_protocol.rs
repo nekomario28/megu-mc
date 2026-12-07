@@ -11568,17 +11568,15 @@ fn splice_chunk_block_entities(packet: &mut Vec<u8>, extra: Vec<ChunkBlockEntity
     packet.extend_from_slice(&tail);
 }
 
-/// `minecraft:mob_effect` registry ids for the six effects a beacon offers.
+/// `minecraft:mob_effect` 0-indexed registry ids (Protocol 767 / 1.21.1
+/// `ServerboundSetBeaconPacket` via `MobEffect.STREAM_CODEC`) for the six
+/// effects a beacon offers.
 fn beacon_effect_from_wire(id: i64) -> Option<BeaconEffect> {
-    Some(match id {
-        1 => BeaconEffect::Speed,
-        3 => BeaconEffect::Haste,
-        5 => BeaconEffect::Strength,
-        8 => BeaconEffect::JumpBoost,
-        10 => BeaconEffect::Regeneration,
-        11 => BeaconEffect::Resistance,
-        _ => return None,
-    })
+    let target = i32::try_from(id).ok()?;
+    BeaconEffect::IDS
+        .iter()
+        .find(|&&(_, name)| name_to_effect(name) == Some(target))
+        .map(|&(effect, _)| effect)
 }
 
 /// The beacon block a player last used without sneaking, keyed by entity id —

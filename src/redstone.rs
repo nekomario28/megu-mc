@@ -426,6 +426,73 @@ impl RsTrapdoorHalf {
     }
 }
 
+/// `BellBlock.ATTACHMENT` — `floor`/`ceiling`/`single_wall`/`double_wall`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsBellAttachment {
+    Floor,
+    Ceiling,
+    SingleWall,
+    DoubleWall,
+}
+
+impl RsBellAttachment {
+    fn from_property(value: &str) -> Option<Self> {
+        Some(match value {
+            "floor" => Self::Floor,
+            "ceiling" => Self::Ceiling,
+            "single_wall" => Self::SingleWall,
+            "double_wall" => Self::DoubleWall,
+            _ => return None,
+        })
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::Floor => "floor",
+            Self::Ceiling => "ceiling",
+            Self::SingleWall => "single_wall",
+            Self::DoubleWall => "double_wall",
+        }
+    }
+}
+
+/// `PoweredRailBlock.SHAPE` — the six straight/ascending rail shapes shared by
+/// `minecraft:powered_rail` and `minecraft:activator_rail`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsRailShape {
+    NorthSouth,
+    EastWest,
+    AscendingEast,
+    AscendingWest,
+    AscendingNorth,
+    AscendingSouth,
+}
+
+impl RsRailShape {
+    fn from_property(value: &str) -> Option<Self> {
+        Some(match value {
+            "north_south" => Self::NorthSouth,
+            "east_west" => Self::EastWest,
+            "ascending_east" => Self::AscendingEast,
+            "ascending_west" => Self::AscendingWest,
+            "ascending_north" => Self::AscendingNorth,
+            "ascending_south" => Self::AscendingSouth,
+            _ => return None,
+        })
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::NorthSouth => "north_south",
+            Self::EastWest => "east_west",
+            Self::AscendingEast => "ascending_east",
+            Self::AscendingWest => "ascending_west",
+            Self::AscendingNorth => "ascending_north",
+            Self::AscendingSouth => "ascending_south",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum RsBlock {
     #[default]
@@ -568,6 +635,24 @@ enum RsBlock {
     /// removes the block. `UNSTABLE` survives the round-trip.
     Tnt {
         unstable: bool,
+    },
+    /// `BellBlock`: `POWERED` is the rising-edge latch `neighborChanged` flips;
+    /// the rising edge calls `attemptToRing(level, pos, null)`, which emits
+    /// `Level.blockEvent(pos, block, 1, facing.get3DDataValue())` and plays
+    /// `block.bell.use`.
+    Bell {
+        attachment: RsBellAttachment,
+        facing: RsDir,
+        powered: bool,
+    },
+    /// `PoweredRailBlock` (`powered_rail` and `activator_rail`): `POWERED`
+    /// tracks direct neighbor signal plus up-to-8-block collinear propagation
+    /// along same-type rails (`PoweredRailBlock.findPoweredRailSignal`).
+    PoweredRail {
+        activator: bool,
+        shape: RsRailShape,
+        powered: bool,
+        waterlogged: bool,
     },
 }
 
@@ -2289,6 +2374,11 @@ trait RedstoneUpdates: RedstoneWorld {
     /// instrument sound.
     fn play_note_block(&mut self, _pos: RsPos) {}
 
+    /// `BellBlock.neighborChanged`'s rising edge calls `attemptToRing`: emits
+    /// `Level.blockEvent(pos, block, 1, facing.get3DDataValue())` and plays
+    /// `block.bell.use`.
+    fn ring_bell(&mut self, _pos: RsPos, _facing: RsDir) {}
+
     /// `TntBlock.neighborChanged`: a signal at the cell removes the block
     /// and primes the entity (`TntBlock.explode` + `removeBlock`). The host
     /// owns the cell clear and the spawn; hosts that cannot spawn keep the
@@ -2368,6 +2458,8 @@ struct RedstoneSimGrid {
     powerable_sounds: Vec<(RsPos, bool)>,
     /// `playNote` rising-edge events.
     note_block_events: Vec<RsPos>,
+    /// `BellBlock.attemptToRing` rising-edge events — `(pos, facing)`.
+    bell_rings: Vec<(RsPos, RsDir)>,
     /// Cells a `TntBlock` signal primed.
     ignited_tnt: Vec<RsPos>,
 }
@@ -2504,6 +2596,10 @@ mod redstone_sim_test_support {
             std::mem::take(&mut self.note_block_events)
         }
 
+        pub(super) fn take_bell_rings(&mut self) -> Vec<(RsPos, RsDir)> {
+            std::mem::take(&mut self.bell_rings)
+        }
+
         pub(super) fn take_ignited_tnt(&mut self) -> Vec<RsPos> {
             std::mem::take(&mut self.ignited_tnt)
         }
@@ -2565,6 +2661,10 @@ mod redstone_sim_test_support {
 
         fn play_note_block(&mut self, pos: RsPos) {
             self.note_block_events.push(pos);
+        }
+
+        fn ring_bell(&mut self, pos: RsPos, facing: RsDir) {
+            self.bell_rings.push((pos, facing));
         }
 
         fn ignite_tnt(&mut self, pos: RsPos) {
@@ -3030,10 +3130,203 @@ fn rs_update_device(world: &mut impl RedstoneUpdates, pos: RsPos, block: RsBlock
             }
             block
         }
+        // `BellBlock.neighborChanged`: `POWERED` is the rising-edge latch;
+        // the rising edge rings the bell in its facing direction.
+        RsBlock::Bell {
+            attachment,
+            facing,
+            powered,
+        } => {
+            let flag = rs_neighbor_signal(world, pos, true) != 0;
+            if flag == powered {
+                block
+            } else {
+                if flag {
+                    world.ring_bell(pos, facing);
+                }
+                RsBlock::Bell {
+                    attachment,
+                    facing,
+                    powered: flag,
+                }
+            }
+        }
+        // `PoweredRailBlock.updateState`: powered by direct neighbor signal or
+        // up-to-8-block propagation along same-type collinear rails.
+        RsBlock::PoweredRail {
+            activator,
+            shape,
+            powered,
+            waterlogged,
+        } => {
+            let next_powered = rs_neighbor_signal(world, pos, true) != 0
+                || rs_find_powered_rail_signal(world, pos, activator, shape, true, 0)
+                || rs_find_powered_rail_signal(world, pos, activator, shape, false, 0);
+            if next_powered == powered {
+                block
+            } else {
+                RsBlock::PoweredRail {
+                    activator,
+                    shape,
+                    powered: next_powered,
+                    waterlogged,
+                }
+            }
+        }
         _ => block,
     };
     if updated != block {
         world.set_component(pos, updated);
+    }
+}
+
+/// `PoweredRailBlock.findPoweredRailSignal`: walks up to 8 collinear rails of
+/// the same block (`powered_rail` vs `activator_rail`), following flat and
+/// ascending transitions, to see whether an already-powered rail in the line
+/// is backed by a direct redstone signal.
+fn rs_find_powered_rail_signal(
+    world: &impl RedstoneWorld,
+    pos: RsPos,
+    activator: bool,
+    shape: RsRailShape,
+    search_forward: bool,
+    recursion_count: u8,
+) -> bool {
+    if recursion_count >= 8 {
+        return false;
+    }
+    let RsPos(mut x, mut y, mut z) = pos;
+    let mut check_below = true;
+    let axis_shape = match shape {
+        RsRailShape::NorthSouth => {
+            if search_forward {
+                z += 1;
+            } else {
+                z -= 1;
+            }
+            RsRailShape::NorthSouth
+        }
+        RsRailShape::EastWest => {
+            if search_forward {
+                x -= 1;
+            } else {
+                x += 1;
+            }
+            RsRailShape::EastWest
+        }
+        RsRailShape::AscendingEast => {
+            if search_forward {
+                x -= 1;
+            } else {
+                x += 1;
+                y += 1;
+                check_below = false;
+            }
+            RsRailShape::EastWest
+        }
+        RsRailShape::AscendingWest => {
+            if search_forward {
+                x -= 1;
+                y += 1;
+                check_below = false;
+            } else {
+                x += 1;
+            }
+            RsRailShape::EastWest
+        }
+        RsRailShape::AscendingNorth => {
+            if search_forward {
+                z += 1;
+            } else {
+                z -= 1;
+                y += 1;
+                check_below = false;
+            }
+            RsRailShape::NorthSouth
+        }
+        RsRailShape::AscendingSouth => {
+            if search_forward {
+                z += 1;
+                y += 1;
+                check_below = false;
+            } else {
+                z -= 1;
+            }
+            RsRailShape::NorthSouth
+        }
+    };
+    if rs_is_same_rail_with_power(
+        world,
+        RsPos(x, y, z),
+        activator,
+        search_forward,
+        recursion_count,
+        axis_shape,
+    ) {
+        return true;
+    }
+    check_below
+        && rs_is_same_rail_with_power(
+            world,
+            RsPos(x, y - 1, z),
+            activator,
+            search_forward,
+            recursion_count,
+            axis_shape,
+        )
+}
+
+/// `PoweredRailBlock.isSameRailWithPower`: verifies same rail type, compatible
+/// axis, and `POWERED == true`, then either confirms a direct signal at `pos`
+/// or recurses one step further along the track.
+fn rs_is_same_rail_with_power(
+    world: &impl RedstoneWorld,
+    pos: RsPos,
+    activator: bool,
+    search_forward: bool,
+    recursion_count: u8,
+    axis_shape: RsRailShape,
+) -> bool {
+    let RsBlock::PoweredRail {
+        activator: next_activator,
+        shape: next_shape,
+        powered: next_powered,
+        ..
+    } = world.redstone_block(pos)
+    else {
+        return false;
+    };
+    if next_activator != activator {
+        return false;
+    }
+    if axis_shape == RsRailShape::EastWest
+        && matches!(
+            next_shape,
+            RsRailShape::NorthSouth | RsRailShape::AscendingNorth | RsRailShape::AscendingSouth
+        )
+    {
+        return false;
+    }
+    if axis_shape == RsRailShape::NorthSouth
+        && matches!(
+            next_shape,
+            RsRailShape::EastWest | RsRailShape::AscendingEast | RsRailShape::AscendingWest
+        )
+    {
+        return false;
+    }
+    if next_powered {
+        rs_neighbor_signal(world, pos, true) != 0
+            || rs_find_powered_rail_signal(
+                world,
+                pos,
+                next_activator,
+                next_shape,
+                search_forward,
+                recursion_count + 1,
+            )
+    } else {
+        false
     }
 }
 
@@ -5027,6 +5320,156 @@ mod redstone_tests {
         world.drain_updates(&mut torches);
         assert_eq!(world.state_at(note), note_id("false"));
         assert_eq!(world.note_blocks.len(), 1, "no replay on the falling edge");
+    }
+
+    /// `BellBlock.neighborChanged`: `POWERED` is the rising-edge latch — the
+    /// bell rings once on rising edge with its facing direction and clears
+    /// `POWERED` silently on the falling edge.
+    #[test]
+    fn bell_rings_only_on_rising_edge() {
+        let _guard = crate::world_guard();
+
+        let mut grid = RedstoneSimGrid::default();
+        let bell = RsPos(0, 0, 0);
+        let source = RsPos(-1, 0, 0);
+        let bell_block = |powered| RsBlock::Bell {
+            attachment: RsBellAttachment::Floor,
+            facing: RsDir::North,
+            powered,
+        };
+        grid.set_block(bell, bell_block(false));
+        grid.set_block(source, RsBlock::RedstoneBlock);
+        assert_eq!(grid.redstone_block(bell), bell_block(true));
+        assert_eq!(grid.take_bell_rings(), [(bell, RsDir::North)]);
+
+        // A held signal must not re-ring the bell.
+        grid.set_block(RsPos(9, 0, 9), RsBlock::Solid);
+        assert!(grid.take_bell_rings().is_empty());
+
+        // Falling edge clears `powered` without ringing.
+        grid.set_block(source, RsBlock::Air);
+        assert_eq!(grid.redstone_block(bell), bell_block(false));
+        assert!(grid.take_bell_rings().is_empty());
+
+        // Next rising edge rings again.
+        grid.set_block(source, RsBlock::RedstoneBlock);
+        assert_eq!(grid.redstone_block(bell), bell_block(true));
+        assert_eq!(grid.take_bell_rings(), [(bell, RsDir::North)]);
+    }
+
+    /// `BellBlock.neighborChanged` on real registry states: placing an adjacent
+    /// `redstone_block` flips `powered=true`, emits `S2C_BLOCK_EVENT` action=1
+    /// with `facing.get3DDataValue()`, and queues `block.bell.use`.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn bell_latches_powered_and_emits_ring_event_on_real_states() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let bell = RsPos(5, 0, 7);
+        let source = RsPos(4, 0, 7);
+        let bell_id = |powered| {
+            registered(
+                reg,
+                "bell",
+                &[
+                    ("attachment", "floor"),
+                    ("facing", "north"),
+                    ("powered", powered),
+                ],
+            )
+        };
+        let redstone_block = registered(reg, "redstone_block", &[]);
+        let air = registered(reg, "air", &[]);
+
+        world.states.insert(bell, bell_id("false"));
+        world.apply_redstone_change(source, redstone_block, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(bell), bell_id("true"));
+        assert_eq!(world.piston_events, [(bell, 1, RsDir::North as u8)]);
+        assert_eq!(world.sounds, [(bell, "block.bell.use".to_string())]);
+
+        world.apply_redstone_change(source, air, None);
+        world.drain_updates(&mut torches);
+        assert_eq!(world.state_at(bell), bell_id("false"));
+        assert_eq!(
+            world.piston_events.len(),
+            1,
+            "falling edge must not re-ring the bell"
+        );
+    }
+
+    /// `PoweredRailBlock.updateState` on real registry states: a `redstone_block`
+    /// beneath a `powered_rail` lights it and propagates along up to 8 collinear
+    /// powered rails, stopping at distance 9 and never crossing into activator
+    /// rails or perpendicular rails.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn powered_rail_lights_from_redstone_block_below_and_chains_up_to_eight() {
+        let _guard = crate::world_guard();
+        let reg = breg().unwrap();
+        let mut world = MemoryWorld::new(reg);
+        let mut torches = BTreeMap::new();
+        let rail_state = |name, shape, powered| {
+            registered(
+                reg,
+                name,
+                &[
+                    ("shape", shape),
+                    ("powered", powered),
+                    ("waterlogged", "false"),
+                ],
+            )
+        };
+        let redstone_block = registered(reg, "redstone_block", &[]);
+        let air = registered(reg, "air", &[]);
+
+        // Place 10 collinear east-west powered rails at x=0..=9, plus an
+        // activator rail at x=-1 to verify type isolation.
+        for x in 0..=9 {
+            world.states.insert(
+                RsPos(x, 1, 0),
+                rail_state("powered_rail", "east_west", "false"),
+            );
+        }
+        world.states.insert(
+            RsPos(-1, 1, 0),
+            rail_state("activator_rail", "east_west", "false"),
+        );
+
+        // Place a redstone_block directly beneath x=0.
+        world.apply_redstone_change(RsPos(0, 0, 0), redstone_block, None);
+        world.drain_updates(&mut torches);
+
+        for x in 0..=8 {
+            assert_eq!(
+                world.state_at(RsPos(x, 1, 0)),
+                rail_state("powered_rail", "east_west", "true"),
+                "powered_rail at x={x} must be lit"
+            );
+        }
+        assert_eq!(
+            world.state_at(RsPos(9, 1, 0)),
+            rail_state("powered_rail", "east_west", "false"),
+            "powered_rail beyond distance 8 must remain unpowered"
+        );
+        assert_eq!(
+            world.state_at(RsPos(-1, 1, 0)),
+            rail_state("activator_rail", "east_west", "false"),
+            "powered_rail signal must not cross into activator_rail"
+        );
+
+        // Removing the redstone_block unpowers the entire chain.
+        world.apply_redstone_change(RsPos(0, 0, 0), air, None);
+        world.drain_updates(&mut torches);
+        for x in 0..=8 {
+            assert_eq!(
+                world.state_at(RsPos(x, 1, 0)),
+                rail_state("powered_rail", "east_west", "false"),
+                "powered_rail at x={x} must turn off when source is removed"
+            );
+        }
     }
 
     /// A vanilla wooden trapdoor takes its `BlockSetType` sound names from

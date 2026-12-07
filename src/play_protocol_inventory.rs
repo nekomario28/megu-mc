@@ -275,9 +275,14 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     let secondary = secondary.and_then(beacon_effect_from_wire);
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((bdim, bx, by, bz)) = live_beacon_anchor(&me, dim) {
-        let applied = with_save_guard(|| {
+        let (applied, resync_held) = with_save_guard(|| {
+            if let Some(confirmed) =
+                live_confirm_beacon_menu(&me, (bdim, bx, by, bz), primary, secondary)
+            {
+                return (confirmed, false);
+            }
             let Some(reg) = crate::block_registry::breg() else {
-                return false;
+                return (false, false);
             };
             let state = block_at_dim(bdim, bx, by, bz);
             let mut store = live_block_entities()
@@ -285,7 +290,7 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 .unwrap_or_else(|e| e.into_inner());
             let Some(LiveBlockEntity::Beacon(beacon)) = store.at(reg, (bdim, bx, by, bz), state)
             else {
-                return false;
+                return (false, false);
             };
             let held_slot =
                 held_player_menu_slot(*me.held.lock().unwrap_or_else(|e| e.into_inner()));
@@ -298,14 +303,14 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 .unwrap_or_default();
             let mut payment = BlockEntityItem::from_stack(&stack);
             if !beacon.confirm(primary, secondary, &mut payment) {
-                return false;
+                return (false, false);
             }
             map_take(
                 &mut me.inv.lock().unwrap_or_else(|e| e.into_inner()),
                 held_slot,
                 1,
             );
-            true
+            (true, true)
         });
         if applied {
             // The beacon's changed state is the confirmation: the
@@ -336,7 +341,9 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                     write_varint(&mut pkt, i64::from(ty));
                     pkt.extend_from_slice(&nbt);
                     broadcast_chunk_dim_packet(bdim, bx >> 4, bz >> 4, 0x07, &pkt);
-                    held_slot_resync(&me);
+                    if resync_held {
+                        held_slot_resync(&me);
+                    }
                 }
             }
         }

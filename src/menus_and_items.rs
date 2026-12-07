@@ -10815,6 +10815,94 @@ fn beacon_payment_item(stack: &Stack) -> bool {
     })
 }
 
+/// The pyramid tier that unlocks an effect on the vanilla beacon screen:
+/// tier 1 Speed/Haste, tier 2 Resistance/Jump Boost, tier 3 Strength,
+/// tier 4 Regeneration.
+fn beacon_effect_tier(effect: BeaconEffect) -> i16 {
+    match effect {
+        BeaconEffect::Speed | BeaconEffect::Haste => 1,
+        BeaconEffect::Resistance | BeaconEffect::JumpBoost => 2,
+        BeaconEffect::Strength => 3,
+        BeaconEffect::Regeneration => 4,
+    }
+}
+
+/// Vanilla `BeaconScreen`/`BeaconMenu` gating: a primary effect must be
+/// unlocked by the pyramid's level, and a secondary exists only at level 4 —
+/// either Regeneration or the primary again (which vanilla applies as Tier II).
+fn beacon_selection_allowed(
+    power_level: i16,
+    primary: Option<BeaconEffect>,
+    secondary: Option<BeaconEffect>,
+) -> bool {
+    if power_level < 1 || (primary.is_none() && secondary.is_some()) {
+        return false;
+    }
+    if let Some(primary) = primary {
+        if beacon_effect_tier(primary) > power_level {
+            return false;
+        }
+    }
+    if let Some(secondary) = secondary {
+        if power_level < 4 {
+            return false;
+        }
+        if secondary != BeaconEffect::Regeneration && Some(secondary) != primary {
+            return false;
+        }
+    }
+    true
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handleSetBeaconPacket` ->
+/// `BeaconMenu.updateEffects`: when the player has an open `BeaconMenu`
+/// anchored at `anchor`, validate slot 0's payment item and pyramid tier
+/// gating, update the anchored `Beacon` block entity, consume one payment
+/// item, and broadcast the menu delta. Returns `None` when no matching open
+/// `BeaconMenu` exists.
+fn live_confirm_beacon_menu(
+    c: &Client,
+    anchor: DimBlockPos,
+    primary: Option<BeaconEffect>,
+    secondary: Option<BeaconEffect>,
+) -> Option<bool> {
+    let connection = live_menu_connection(c)?;
+    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let session = active.as_mut().filter(|s| s.anchor == Some(anchor))?;
+    let LiveMenu::Beacon(menu) = &mut session.menu else {
+        return None;
+    };
+    if !beacon_payment_item(&menu.payment) {
+        return Some(false);
+    }
+    let Some(reg) = breg() else {
+        return Some(false);
+    };
+    let (dim, x, y, z) = anchor;
+    let state = block_at_dim(dim, x, y, z);
+    {
+        let mut store = live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(LiveBlockEntity::Beacon(beacon)) = store.at(reg, anchor, state) else {
+            return Some(false);
+        };
+        menu.power_level = beacon.levels() as i16;
+        if !beacon_selection_allowed(menu.power_level, primary, secondary) {
+            return Some(false);
+        }
+        beacon.primary = primary;
+        beacon.secondary = secondary;
+    }
+    menu.payment = if menu.payment.1 <= 1 {
+        Stack::default()
+    } else {
+        (menu.payment.0, menu.payment.1 - 1, menu.payment.2.clone())
+    };
+    broadcast_live_menu_changes(c, session);
+    Some(true)
+}
+
 /// `minecraft:mob_effect` registry id a beacon `ContainerData` row carries
 /// (the same id space `set_beacon_effect` decodes; -1 when no effect is set).
 fn beacon_effect_wire_id(effect: BeaconEffect) -> i16 {
@@ -14180,6 +14268,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                             // cadence and reads the committed `beam_clear`.
                             let surface_top = world_surface_dim(dim, x, z)
                                 .saturating_add(1)
+                                .max(y.saturating_add(1))
                                 .min(dim.min_y() + dim.height());
                             beacon.tick_beam_scan(y, surface_top, dim.min_y(), |cy| {
                                 let above = block_at_dim(dim, x, cy, z);
@@ -16649,7 +16738,22 @@ fn dp_slot_matches(
             .any(|ig| dp_ingr_match_locked(registry, legacy, ig, stack.0, 0))
 }
 
-/// Datapack `stonecutting` recipes matching one input item, in stable order.
+/// Vanilla 1.21.1 `RecipeManager.getRecipesFor` sorts matching stonecutting
+/// recipes by `ItemStack.getDescriptionId()` (`"block.minecraft.<name>"` before
+/// `"item.minecraft.<name>"`, then lexicographically by item path).
+fn stonecutter_result_sort_key(item: i64) -> (bool, &'static str, i64) {
+    let name = item_to_name(item).unwrap_or("");
+    let is_non_block = !breg().is_some_and(|reg| {
+        !name.is_empty()
+            && reg
+                .checked_state(&format!("minecraft:{name}"), &[])
+                .is_some()
+    });
+    (is_non_block, name, item)
+}
+
+/// Datapack `stonecutting` recipes matching one input item, sorted in Vanilla
+/// 1.21.1 `RecipeManager.getRecipesFor` (`ItemStack.getDescriptionId`) order.
 /// `Ingr::Tag` alternatives resolve through the loaded `item` tags.
 fn live_dp_stonecut_recipes(item: i64) -> Vec<(i64, u8)> {
     let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
@@ -16665,21 +16769,26 @@ fn live_dp_stonecut_recipes(item: i64) -> Vec<(i64, u8)> {
         })
         .map(|recipe| (recipe.result, recipe.count))
         .collect();
-    out.sort_unstable();
+    out.sort_unstable_by_key(|&(result, count)| (stonecutter_result_sort_key(result), count));
     out.dedup();
     out
 }
 
 /// The offered list the live stonecutter actually crafts from: datapack
 /// recipes first, then the builtin table for inputs the loaded packs do not
-/// cover (and the whole table when no datapack is loaded).
+/// cover (and the whole table when no datapack is loaded), each sorted in
+/// Vanilla 1.21.1 `ItemStack.getDescriptionId()` order.
 fn live_stonecutter_recipes(input: &Stack) -> Vec<(i64, u8)> {
     if input.1 == 0 {
         return Vec::new();
     }
     let mut out = live_dp_stonecut_recipes(input.0);
     if let Some(name) = item_to_name(input.0) {
-        for recipe in wm_stonecut_recipes(name) {
+        let mut builtin = wm_stonecut_recipes(name);
+        builtin.sort_unstable_by_key(|&(result, count)| {
+            (stonecutter_result_sort_key(result), count)
+        });
+        for recipe in builtin {
             if !out.contains(&recipe) {
                 out.push(recipe);
             }
@@ -19121,11 +19230,41 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             }
             LiveMenu::Smithing(menu) => live_smithing_take(menu, receive),
             LiveMenu::Stonecutter(menu) => {
-                let result = live_stonecutter_result(menu);
-                if result.1 != 0 && receive(&result) {
-                    live_stonecutter_take(menu)
+                if click == ClickType::QuickMove {
+                    // Vanilla `AbstractContainerMenu.doClick` QUICK_MOVE loop:
+                    // keep crafting while input remains and the player
+                    // inventory can accept the full recipe output.
+                    let mut trial = inventory.clone();
+                    let mut crafted = None;
+                    while menu.input.1 > 0 {
+                        let result = live_stonecutter_result(menu);
+                        if result.1 == 0 {
+                            break;
+                        }
+                        let mut next_trial = trial.clone();
+                        let mut remainder = result.clone();
+                        if !move_item_stack_to(&mut next_trial, &mut remainder, LIVE_PLAYER_SLOTS, true)
+                            || remainder.1 != 0
+                        {
+                            break;
+                        }
+                        let Some(taken) = live_stonecutter_take(menu) else {
+                            break;
+                        };
+                        trial = next_trial;
+                        crafted = Some(taken);
+                    }
+                    if crafted.is_some() {
+                        quick_move_inventory = Some(trial);
+                    }
+                    crafted
                 } else {
-                    None
+                    let result = live_stonecutter_result(menu);
+                    if result.1 != 0 && receive(&result) {
+                        live_stonecutter_take(menu)
+                    } else {
+                        None
+                    }
                 }
             }
             LiveMenu::Grindstone(menu) => menu.compute().and_then(|(result, _)| {
@@ -19574,15 +19713,32 @@ fn live_menu_tick() {
         // moves on its own (a hopper pushing into a chest, a dropper firing),
         // so the tick resyncs when the store no longer matches what was sent —
         // vanilla `AbstractContainerMenu.broadcastChanges`.
-        let moved = active.as_ref().is_some_and(|session| {
-            let LiveMenu::Container(menu) = session.menu else {
-                return false;
-            };
-            let Some((dim, x, y, z)) = session.anchor else {
-                return false;
-            };
-            container_menu_slots(dim, (x, y, z), menu)
-                .is_some_and(|slots| slots != session.sent_container)
+        let moved = active.as_ref().is_some_and(|session| match &session.menu {
+            LiveMenu::Container(menu) => {
+                let Some((dim, x, y, z)) = session.anchor else {
+                    return false;
+                };
+                container_menu_slots(dim, (x, y, z), *menu)
+                    .is_some_and(|slots| slots != session.sent_container)
+            }
+            LiveMenu::Beacon(menu) => {
+                let Some(anchor @ (dim, x, y, z)) = session.anchor else {
+                    return false;
+                };
+                let Some(reg) = breg() else {
+                    return false;
+                };
+                let state = block_at_dim(dim, x, y, z);
+                let mut store = live_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                matches!(
+                    store.at(reg, anchor, state),
+                    Some(LiveBlockEntity::Beacon(beacon))
+                        if beacon.levels() as i16 != menu.power_level
+                )
+            }
+            _ => false,
         });
         if moved {
             let mut active = active;
@@ -22300,45 +22456,6 @@ mod p1_combat_item_tests {
 mod p5a_beacon_tests {
     use super::*;
 
-    /// The pyramid tier that unlocks an effect on the vanilla beacon screen:
-    /// tier 1 Speed/Haste, tier 2 Resistance/Jump Boost, tier 3 Strength,
-    /// tier 4 Regeneration.
-    fn beacon_effect_tier(effect: BeaconEffect) -> i16 {
-        match effect {
-            BeaconEffect::Speed | BeaconEffect::Haste => 1,
-            BeaconEffect::Resistance | BeaconEffect::JumpBoost => 2,
-            BeaconEffect::Strength => 3,
-            BeaconEffect::Regeneration => 4,
-        }
-    }
-
-    /// Vanilla `BeaconScreen`/`BeaconMenu` gating: a primary effect must be
-    /// unlocked by the pyramid's level, and a secondary exists only at level 4 —
-    /// either Regeneration or the primary again (which vanilla applies as Tier II).
-    fn beacon_selection_allowed(
-        power_level: i16,
-        primary: Option<BeaconEffect>,
-        secondary: Option<BeaconEffect>,
-    ) -> bool {
-        if power_level < 1 || (primary.is_none() && secondary.is_some()) {
-            return false;
-        }
-        if let Some(primary) = primary {
-            if beacon_effect_tier(primary) > power_level {
-                return false;
-            }
-        }
-        if let Some(secondary) = secondary {
-            if power_level < 4 {
-                return false;
-            }
-            if secondary != BeaconEffect::Regeneration && Some(secondary) != primary {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Applies a beacon menu confirmation (vanilla `BeaconMenu`'s effect choice
     /// reaching `BeaconBlockEntity`): validates the effects against the pyramid
     /// tiers, consumes one `#minecraft:beacon_payment_items` item from slot 0,
@@ -22813,6 +22930,216 @@ mod p5a_beacon_tests {
         };
         assert_eq!(menu.payment.1, 0);
         drop(active);
+        close_live_menu(&c, false, false);
+    }
+
+    #[test]
+    fn w47_beacon_effect_from_wire_uses_protocol_767_zero_indexed_ids() {
+        assert_eq!(beacon_effect_from_wire(0), Some(BeaconEffect::Speed));
+        assert_eq!(beacon_effect_from_wire(2), Some(BeaconEffect::Haste));
+        assert_eq!(beacon_effect_from_wire(4), Some(BeaconEffect::Strength));
+        assert_eq!(beacon_effect_from_wire(7), Some(BeaconEffect::JumpBoost));
+        assert_eq!(beacon_effect_from_wire(9), Some(BeaconEffect::Regeneration));
+        assert_eq!(beacon_effect_from_wire(10), Some(BeaconEffect::Resistance));
+        assert_eq!(beacon_effect_from_wire(1), None);
+        assert_eq!(beacon_effect_from_wire(11), None);
+        assert_eq!(beacon_effect_from_wire(-1), None);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w47_beacon_live_confirm_and_pyramid_level_sync() {
+        let _guard = world_guard();
+        let mut world = BeaconWorld::new();
+        let key @ (dim, x, y, z) = (DimId::Overworld, 9_300_020, 220, 9_300_020);
+        let state = world.place(key, "beacon");
+        let iron_block_state = breg().unwrap().state_of("minecraft:iron_block", None);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let pkey = (dim, x + dx, y - 1, z + dz);
+                world.cells.push((pkey, block_at_dim(dim, pkey.1, pkey.2, pkey.3)));
+                place_block_dim(dim, pkey.1, pkey.2, pkey.3, iron_block_state);
+            }
+        }
+        let (mut c, mut rx) = client_pair();
+        c.eid = 5260;
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(x) + 0.5,
+            f64::from(y) + 1.0,
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        attach(&c);
+        let client_arc = Arc::new(c);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&client_arc));
+        assert!(open_live_block_menu(&client_arc, key, state));
+        let initial_frames = read_frames(&mut rx);
+        let window = initial_frames
+            .iter()
+            .find(|(id, _)| *id == 0x33)
+            .map(|(_, body)| {
+                let mut b = body.as_slice();
+                read_varint(&mut b).unwrap() as u8
+            })
+            .expect("open packet");
+        // Advance beacon pyramid level to 1 and run live_menu_tick -> must emit
+        // S2C_CONTAINER_SET_DATA (0x14) with property 0 = 1.
+        {
+            let reg = breg().unwrap();
+            let mut store = live_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(LiveBlockEntity::Beacon(beacon)) =
+                store.at(reg, key, block_at_dim(dim, x, y, z))
+            else {
+                panic!("beacon entity expected");
+            };
+            beacon.levels = 1;
+        }
+        live_menu_tick();
+        let tick_frames = read_frames(&mut rx);
+        let level_prop = tick_frames
+            .iter()
+            .filter(|(id, _)| *id == 0x14)
+            .find_map(|(_, b)| {
+                (b.len() == 5 && b[0] == window && i16::from_be_bytes([b[1], b[2]]) == 0)
+                    .then(|| i16::from_be_bytes([b[3], b[4]]))
+            });
+        assert_eq!(level_prop, Some(1), "open beacon menu must sync power_level=1");
+
+        // Place iron_ingot into slot 0 and confirm Speed via live_confirm_beacon_menu.
+        let iron = name_to_item("iron_ingot").unwrap();
+        *client_arc.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (iron, 1, Vec::new());
+        live_menu_click(&client_arc, window, 0, 0, 0);
+        let _ = read_frames(&mut rx);
+        assert_eq!(
+            live_confirm_beacon_menu(&client_arc, key, Some(BeaconEffect::Speed), None),
+            Some(true)
+        );
+        assert_eq!(beacon_of(key), (Some(BeaconEffect::Speed), None, 1));
+        close_live_menu(&client_arc, false, false);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w47_stonecutter_orders_by_description_id_and_quick_moves_full_stack() {
+        let _guard = world_guard();
+        let mut world = BeaconWorld::new();
+        let stone = name_to_item("stone").unwrap();
+        let chiseled = name_to_item("chiseled_stone_bricks").unwrap();
+        let recipes = live_stonecutter_recipes(&(stone, 2, Vec::new()));
+        assert_eq!(
+            recipes.first(),
+            Some(&(chiseled, 1)),
+            "stone recipe index 0 must match Vanilla getDescriptionId order: {recipes:?}"
+        );
+
+        let key @ (_dim, x, y, z) = (DimId::Overworld, 9_300_021, 220, 9_300_021);
+        let state = world.place(key, "stonecutter");
+        let (mut c, _rx) = client_pair();
+        c.eid = 5261;
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(x) + 0.5,
+            f64::from(y) + 1.0,
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        c.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (stone, 2, Vec::new()));
+        attach(&c);
+        assert!(open_live_block_menu(&c, key, state));
+        let window = live_menu_id(&c).expect("stonecutter window");
+        // Pick up 2x stone from hotbar 0 (slot 29) and place in input slot 0.
+        live_menu_click(&c, window, 29, 0, 0);
+        live_menu_click(&c, window, 0, 0, 0);
+        // Select button 0 (chiseled_stone_bricks) and shift-click result slot 1.
+        live_enchant_button(&c, i32::from(window), 0);
+        live_menu_click(&c, window, 1, 0, 1);
+
+        let conn = live_menu_connection(&c).unwrap();
+        let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+        let LiveMenu::Stonecutter(menu) = &active.as_ref().unwrap().menu else {
+            panic!("stonecutter menu expected");
+        };
+        assert_eq!(menu.input.1, 0, "shift-click must consume full stone input stack");
+        drop(active);
+        let crafted_total: u32 = c
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|st| st.0 == chiseled)
+            .map(|st| u32::from(st.1))
+            .sum();
+        assert_eq!(crafted_total, 2);
+        close_live_menu(&c, false, false);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w47_grindstone_quick_move_disenchants_and_awards_xp() {
+        let _guard = world_guard();
+        let mut world = BeaconWorld::new();
+        let key @ (_dim, x, y, z) = (DimId::Overworld, 9_300_022, 220, 9_300_022);
+        let state = world.place(key, "grindstone");
+        let sword = name_to_item("diamond_sword").unwrap();
+        let comps = parse_item_comps(
+            r#"minecraft:diamond_sword[minecraft:enchantments={levels:{"minecraft:sharpness":3}}]"#,
+        );
+        let (mut c, _rx) = client_pair();
+        c.eid = 5262;
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+            f64::from(x) + 0.5,
+            f64::from(y) + 1.0,
+            f64::from(z) + 0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        c.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (sword, 1, comps));
+        attach(&c);
+        assert!(open_live_block_menu(&c, key, state));
+        let window = live_menu_id(&c).expect("grindstone window");
+        // Move enchanted diamond_sword from hotbar 0 (slot 30) into slot 0.
+        live_menu_click(&c, window, 30, 0, 0);
+        live_menu_click(&c, window, 0, 0, 0);
+        {
+            let conn = live_menu_connection(&c).unwrap();
+            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let LiveMenu::Grindstone(menu) = &active.as_ref().unwrap().menu else {
+                panic!("grindstone menu expected");
+            };
+            let (out, xp_base) = menu.compute().expect("grindstone output must be present");
+            assert_eq!(out.0, sword);
+            assert!(out.2.is_empty(), "non-curse sharpness must be stripped");
+            assert!(xp_base > 0);
+        }
+        // Shift-click output slot 2: consumes slot 0 and awards XP.
+        live_menu_click(&c, window, 2, 0, 1);
+        {
+            let conn = live_menu_connection(&c).unwrap();
+            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let LiveMenu::Grindstone(menu) = &active.as_ref().unwrap().menu else {
+                panic!("grindstone menu expected");
+            };
+            assert_eq!(menu.top.1, 0, "input slot 0 must be consumed");
+        }
+        assert!(
+            *c.xp.lock().unwrap_or_else(|e| e.into_inner()) > 0,
+            "grindstone disenchant must award XP"
+        );
         close_live_menu(&c, false, false);
     }
 }
@@ -36570,7 +36897,6 @@ mod container_wire_oracle_tests {
 #[cfg(test)]
 mod w12_enchant_beacon_parity_tests {
     use super::*;
-    #[cfg(megu_vanilla_data)]
     use crate::effect_tests::client_pair;
 
     #[test]
