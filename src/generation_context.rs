@@ -1152,9 +1152,12 @@ impl<'a> FC<'a> {
     }
 
     /// At FEATURES, a cold sky column reads 15 from SkyLightSectionStorage.
-    /// Once any chunk in the 3x3 completes FEATURES, `INITIALIZE_LIGHT` (`aqx.a(duy,dcd)` ->
-    /// `LayerLightSectionStorage.updateSectionStatus` `eos.d(J,Z)`) marks its non-empty sections
-    /// and allocates zero-filled sections across their 3x3x3 neighbor halo.
+    /// In Vanilla 1.21.1 `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`), `ChunkGenerationTask`
+    /// runs `FEATURES` across a target chunk `(tx, tz)`'s full 3x3 before advancing that 3x3
+    /// to `INITIALIZE_LIGHT` (`aqx.a(duy,dcd)` -> `LayerLightSectionStorage.updateSectionStatus`
+    /// `eos.d(J,Z)`), which allocates zero-filled sections across each initialized chunk's
+    /// 3x3x3 neighbor halo. Thus `(cx, cz)` has an allocated halo section iff some target
+    /// `(tx, tz)` within Chebyshev distance 2 has completed `FEATURES` across its entire 3x3.
     pub(crate) fn feature_brightness(&self, x: i32, y: i32, z: i32) -> u8 {
         if !self.g.has_skylight() {
             return self.block_light(x, y, z);
@@ -1170,14 +1173,47 @@ impl<'a> FC<'a> {
             Some(chunk) != active && world.pop_done.contains(&chunk)
         };
         let (cx, cz) = (x >> 4, z >> 4);
-        for sx in cx - 1..=cx + 1 {
-            for sz in cz - 1..=cz + 1 {
-                if completed((sx, sz)) {
+        for tx in cx - 2..=cx + 2 {
+            for tz in cz - 2..=cz + 2 {
+                if (-1..=1).all(|dx| (-1..=1).all(|dz| completed((tx + dx, tz + dz)))) {
                     return self.block_light(x, y, z);
                 }
             }
         }
         15
+    }
+
+    /// Snapshot `ChunkSkyLightSources.fillFrom` (`eoo.a(duy)`) for chunk `(cx, cz)` the
+    /// first time it enters `INITIALIZE_LIGHT`.
+    pub(crate) fn ensure_sky_light_sources(&mut self, cx: i32, cz: i32) {
+        #[cfg(test)]
+        if self.test_default_air {
+            return;
+        }
+        if self.g.has_sky_light_sources(cx, cz) {
+            return;
+        }
+        let Some(reg) = breg() else { return };
+        let min_y = self.g.world_min_y;
+        let top = min_y + self.g.world_height - 1;
+        let mut sources = Box::new([min_y as i16; 256]);
+        for lz in 0..16i32 {
+            for lx in 0..16i32 {
+                let wx = cx * 16 + lx;
+                let wz = cz * 16 + lz;
+                let mut yy = (self.heightmap(HeightmapKind::WorldSurface, wx, wz) - 1).min(top);
+                let mut lowest = min_y;
+                while yy >= min_y {
+                    if reg.opacity_of(self.get(wx, yy, wz)) > 0 {
+                        lowest = yy + 1;
+                        break;
+                    }
+                    yy -= 1;
+                }
+                sources[(lz as usize) * 16 + lx as usize] = lowest as i16;
+            }
+        }
+        self.g.store_sky_light_sources(cx, cz, sources);
     }
 
     /// The chunk-promotion boundary: sample the light the pass reads once.
@@ -1302,28 +1338,42 @@ impl<'a> FC<'a> {
         Some(block.max(sky))
     }
 
-    /// Direct vertical sky light at `(x, y, z)` before sideways spread: `15 - sum(getLightBlock)`
-    /// over `y + 1 ..= top`, matching `SkyLightEngine`'s zero-cost downward propagation through
-    /// transparent (`opacity == 0`) cells.
+    /// Direct vertical sky light at `(x, y, z)` before sideways spread, matching
+    /// `SkyLightEngine` (`eox.class`): cells at `y >= lowestSourceY` (from the chunk's
+    /// `ChunkSkyLightSources` snapshot) receive direct skylight `15`; downward movement
+    /// through `opacity == 0` costs `0` only while `v == 15`, and `max(1, opacity)` once
+    /// attenuated (`v < 15`).
     fn direct_column_sky(&mut self, reg: &BReg, x: i32, y: i32, z: i32) -> u8 {
         let top = self.g.world_min_y + self.g.world_height - 1;
-        let mut stopped: u16 = 0;
-        let mut yy = y + 1;
-        while yy <= top {
-            stopped += reg.opacity_of(self.get(x, yy, z)) as u16;
-            if stopped >= 15 {
+        let src_y = self.g.sky_light_source(x, z);
+        if let Some(sy) = src_y {
+            if y >= sy {
+                return 15;
+            }
+        }
+        let start = src_y.map_or(top, |sy| (sy - 1).min(top));
+        let mut v: u8 = 15;
+        let mut yy = start;
+        while yy >= y {
+            let op = reg.opacity_of(self.get(x, yy, z));
+            v = if v == 15 && op == 0 {
+                15
+            } else {
+                v.saturating_sub(op.max(1))
+            };
+            if v == 0 {
                 return 0;
             }
-            yy += 1;
+            yy -= 1;
         }
-        15 - stopped as u8
+        v
     }
 
     /// The sky term of [`FC::raw_brightness`]: direct vertical sky light plus local sideways
-    /// sky-light propagation (`SkyLightEngine` `eox`: moving down into `opacity == 0` costs `0`;
-    /// all other steps cost `max(1, opacity)`). Sideways spread from open-sky columns adjacent to
-    /// a canopy edge raises under-canopy sky light from 12 to 13, popping `MushroomBlock` during
-    /// `LevelChunk.postProcessGeneration`.
+    /// sky-light propagation (`SkyLightEngine` `eox`: moving down into `opacity == 0` costs `0`
+    /// only when `v == 15`; all other steps cost `max(1, opacity)`). Sideways spread from
+    /// open-sky columns adjacent to a canopy edge raises under-canopy sky light from 12 to 13,
+    /// popping `MushroomBlock` during `LevelChunk.postProcessGeneration`.
     fn sky_light(&mut self, x: i32, y: i32, z: i32) -> u8 {
         let Some(reg) = breg() else { return 15 };
         let s0 = self.direct_column_sky(reg, x, y, z);
@@ -1347,10 +1397,23 @@ impl<'a> FC<'a> {
         for nx in x - max_d..=x + max_d {
             let rem = max_d - (nx - x).abs();
             for nz in z - rem..=z + rem {
-                let mut v = self.direct_column_sky(reg, nx, top_y, nz);
+                let src_y = self.g.sky_light_source(nx, nz);
+                let mut v = if top_y < top {
+                    self.direct_column_sky(reg, nx, top_y + 1, nz)
+                } else {
+                    15
+                };
                 for py in (bot_y..=top_y).rev() {
-                    let op = reg.opacity_of(self.get(nx, py, nz));
-                    v = v.saturating_sub(op);
+                    v = if src_y.is_some_and(|sy| py >= sy) {
+                        15
+                    } else {
+                        let op = reg.opacity_of(self.get(nx, py, nz));
+                        if v == 15 && op == 0 {
+                            15
+                        } else {
+                            v.saturating_sub(op.max(1))
+                        }
+                    };
                     if v == 0 {
                         break;
                     }
@@ -1383,7 +1446,11 @@ impl<'a> FC<'a> {
                         continue;
                     }
                     let op = reg.opacity_of(self.get(nx, ny, nz));
-                    let cost = if dy == -1 && op == 0 { 0 } else { op.max(1) };
+                    let cost = if v == 15 && dy == -1 && op == 0 {
+                        0
+                    } else {
+                        op.max(1)
+                    };
                     let nv = v.saturating_sub(cost);
                     let hdist = (nx - x).abs() + (nz - z).abs() + (y - ny).max(0);
                     if i32::from(nv) > i32::from(s0) + hdist {
@@ -1742,7 +1809,6 @@ fn perf2a_flat_wr_view_stays_authoritative() {
 /// measuring the flat window against the `HashMap` it replaces. The numbers
 /// are printed (not asserted) so the check stays stable across hardware; the
 /// correctness of every written cell *is* asserted.
-#[cfg(test)]
 #[test]
 fn perf2a_flat_wr_ore_vein_bench() {
     // Touches process-global server state; serialized on the world guard.

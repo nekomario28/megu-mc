@@ -12507,6 +12507,11 @@ fn populate_worker(
     });
     let preset = owner.preset;
     let t0 = crate::worldgen::m3_start();
+    // `ChunkGenerator.applyBiomeDecoration` (`duz.class`) allocates one `WorldgenRandom`
+    // for the chunk and re-seeds it per feature (`setFeatureSeed` -> `dzx.b(J)`), leaving
+    // its inherited `MarsagliaPolarGaussian` cache intact across features (e.g.
+    // `dripstone_cluster` -> `pointed_dripstone`).
+    let mut rng = Xor::seed_worldgen(pop);
     for step in 0..order.len().max(structures.step_count()) {
         structures.place_step(&mut ctx, step, pop, sx, sz);
         let Some(entries) = order.get(step) else {
@@ -12544,7 +12549,7 @@ fn populate_worker(
             let deco = pop
                 .wrapping_add(*gi as u64)
                 .wrapping_add(10_000u64.wrapping_mul(step as u64));
-            let mut rng = Xor::seed_worldgen(deco);
+            rng.reseed_worldgen(deco);
             if use_bits {
                 let mask = slot.expect("step entry parallel to order").ball_mask;
                 gen_pf_with_mask(pf, mask, fr, &mut ctx, &mut rng, (sx * 16, 0, sz * 16));
@@ -14017,6 +14022,17 @@ fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
             // run `LevelChunk.postProcessGeneration` (`dvi.H`) at most once per chunk.
             if !ctx.g.mark_chunk_promoted(cx, cz) {
                 continue;
+            }
+            if ctx.g.has_skylight() {
+                // `ChunkPyramid.GENERATION_PYRAMID` (`dvy.a`): `LIGHT` on `(cx, cz)` requires
+                // `INITIALIZE_LIGHT` (`ChunkSkyLightSources.fillFrom`, `eoo.a(duy)`) on its
+                // full 3x3. Snapshot each chunk's sky-light sources once here, before later
+                // neighboring FEATURES passes can write overhanging leaves into it.
+                for ox in -1..=1 {
+                    for oz in -1..=1 {
+                        ctx.ensure_sky_light_sources(cx + ox, cz + oz);
+                    }
+                }
             }
             // In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and
             // `SURFACE` always precede `FULL` (`dvi.H`). Non-prefetched callers (e.g.

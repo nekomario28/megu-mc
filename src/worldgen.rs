@@ -3806,6 +3806,12 @@ pub struct Gen {
     /// deliberately independent of `pop_done`: promotion suppresses later feature writes
     /// while a completed but unpromoted proto chunk remains writable.
     promoted_chunks: HashSet<(i32, i32)>,
+    /// `ChunkSkyLightSources` (`eoo.a(duy)`) snapshotted when a chunk first crosses
+    /// `INITIALIZE_LIGHT` (`ChunkPyramid`: when any target in its 3x3 completes `FEATURES`
+    /// across its 3x3). `ProtoChunk.setBlockState` (`dvs.a`) does not update sky-light
+    /// sources, so overhanging blocks written later by a neighbor chunk do not block direct
+    /// skylight in the already-initialized column.
+    sky_light_sources: HashMap<(i32, i32), Box<[i16; 256]>>,
     /// The window a recorded population plan covers (`None` outside a planned run): the
     /// chunks the input decorates. Native decorated three rings around the request and the
     /// plan keeps one (`parse_population_order`), so a chunk outside this box is one native
@@ -13718,6 +13724,7 @@ impl Gen {
             deep_ord: std::collections::VecDeque::new(),
             pop_done: HashSet::new(),
             promoted_chunks: HashSet::new(),
+            sky_light_sources: HashMap::default(),
             pop_plan_window: None,
             shape_marks: HashMap::default(),
             mark_pool: Vec::new(),
@@ -16964,6 +16971,20 @@ impl Gen {
     /// change. Promotion is permanent for the generator's lifetime.
     pub(crate) fn chunk_promoted(&self, cx: i32, cz: i32) -> bool {
         self.promoted_chunks.contains(&(cx, cz))
+    }
+
+    pub(crate) fn has_sky_light_sources(&self, cx: i32, cz: i32) -> bool {
+        self.sky_light_sources.contains_key(&(cx, cz))
+    }
+
+    pub(crate) fn store_sky_light_sources(&mut self, cx: i32, cz: i32, sources: Box<[i16; 256]>) {
+        self.sky_light_sources.entry((cx, cz)).or_insert(sources);
+    }
+
+    pub(crate) fn sky_light_source(&self, x: i32, z: i32) -> Option<i32> {
+        let map = self.sky_light_sources.get(&(x >> 4, z >> 4))?;
+        let idx = ((z & 15) as usize) * 16 + (x & 15) as usize;
+        Some(i32::from(map[idx]))
     }
 
     pub(crate) fn feature_write_allowed(&self, x: i32, z: i32) -> bool {
