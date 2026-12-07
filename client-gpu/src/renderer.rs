@@ -164,6 +164,9 @@ impl std::fmt::Display for RendererError {
 
 impl std::error::Error for RendererError {}
 
+/// Maximum wall-clock wait for synchronous GPU readback buffer maps.
+const GPU_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Map a `COPY_DST` readback buffer and un-pad rows into a tight RGBA vec.
 pub(crate) fn map_rgba_readback(
     device: &wgpu::Device,
@@ -178,10 +181,13 @@ pub(crate) fn map_rgba_readback(
         let _ = tx.send(result);
     });
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(GPU_READBACK_TIMEOUT),
+        })
         .map_err(|e| RendererError::Readback(e.to_string()))?;
-    rx.recv()
-        .map_err(|_| RendererError::Readback("map_async channel closed".to_string()))?
+    rx.recv_timeout(GPU_READBACK_TIMEOUT)
+        .map_err(|e| RendererError::Readback(format!("map_async recv: {e}")))?
         .map_err(|e| RendererError::Readback(format!("map_async: {e}")))?;
     let mapped = slice
         .get_mapped_range()
@@ -19648,9 +19654,12 @@ impl GpuRenderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(GPU_READBACK_TIMEOUT),
+        });
         let mapped = rx
-            .recv()
+            .recv_timeout(GPU_READBACK_TIMEOUT)
             .ok()
             .and_then(|r| r.ok())
             .and_then(|_| slice.get_mapped_range().ok())

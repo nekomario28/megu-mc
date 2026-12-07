@@ -1109,7 +1109,7 @@ def audit_gaps(root, data, detectors, vanilla=None):
             words = words | {t[3:] for t in have_tokens if t.startswith("id:")}
             long_words = [w for w in words if "_" in w or len(w) >= 6]
 
-            def _spelled(ident):
+            def _spelled(ident, words=words, long_words=long_words):
                 if ident in words:
                     return True
                 return any(ident.endswith("_" + w) or w.endswith("_" + ident) for w in long_words)

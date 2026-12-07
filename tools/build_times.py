@@ -22,7 +22,6 @@ import math
 import os
 import platform
 import re
-import resource
 import shutil
 import signal
 import stat

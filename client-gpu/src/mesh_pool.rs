@@ -34,9 +34,10 @@
 //! that no longer exists. Workers contain no `unwrap`/panicking calls.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use std::collections::HashMap;
 
@@ -412,10 +413,14 @@ fn worker_loop(
     // on the worker.
     let mut hiz_scratch = HiZScratch::default();
     let mut baked_scratch = BakedWorkerScratch::default();
+    const WORKER_RECV_TIMEOUT: Duration = Duration::from_millis(100);
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let job = {
             let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
-            rx.recv()
+            rx.recv_timeout(WORKER_RECV_TIMEOUT)
         };
         // Shutdown/resize: a stale job dequeued from a closing pool has
         // no receiver to deliver to, so meshing it would only delay the
@@ -423,8 +428,10 @@ fn worker_loop(
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        let Ok(job) = job else {
-            return;
+        let job = match job {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
         };
         let (result, baked) = execute(
             job,

@@ -877,6 +877,11 @@ impl SessionRunner {
             }
             PlayEvent::Ping(id) => self.client.send_pong(id)?,
             PlayEvent::CookieRequest(key) => self.client.send_cookie_response(&key)?,
+            PlayEvent::StartConfiguration => {
+                self.world.apply_play_event(&event)?;
+                self.client
+                    .acknowledge_and_reconfigure(Duration::from_secs(10))?;
+            }
             PlayEvent::Teleport(tp) => {
                 // Apply first so 26.x can echo the resulting pose back in
                 // `accept_teleportation`; on 767 the wire output is identical.

@@ -698,7 +698,13 @@ fn skin_worker(
         .max_redirects(0)
         .build()
         .into();
-    while let Ok(request) = request_rx.recv() {
+    const SKIN_WORKER_RECV_TIMEOUT: Duration = Duration::from_millis(250);
+    loop {
+        let request = match request_rx.recv_timeout(SKIN_WORKER_RECV_TIMEOUT) {
+            Ok(request) => request,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let (skin, succeeded) = match resolve_request(assets_dir, &agent, &request) {
             Ok(skin) => (skin, true),
             Err(_) => (fallback_skin(request.uuid), false),

@@ -2530,6 +2530,24 @@ pub enum PlayEvent {
     ChunksBiomes {
         chunks: Vec<ChunkBiomeData>,
     },
+    /// `add_experience_orb` (767 play `0x02`, `ClientboundAddExperienceOrbPacket`).
+    AddExperienceOrb {
+        eid: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        amount: i16,
+    },
+    /// `bundle_delimiter` (767 play `0x00`, `ClientboundBundleDelimiterPacket`).
+    /// Marks the start or end of an atomic server packet bundle.
+    BundleDelimiter,
+    /// `start_configuration` (767 play `0x69`, `ClientboundStartConfigurationPacket`).
+    /// Signals a server-initiated Play -> Configuration phase transition.
+    StartConfiguration,
+    /// `update_tags` (767 play `0x78`, `ClientboundUpdateTagsPacket`).
+    UpdateTags {
+        registries: Vec<WireTagRegistry>,
+    },
     Disconnect(String),
     Other(i32),
 }
@@ -7149,10 +7167,16 @@ pub struct ProtocolClient {
     pub server_links: Vec<WireServerLink>,
     /// `custom_report_details` (`0x0f`/`0x7a`) — the free-form report pairs.
     pub report_details: Vec<(String, String)>,
-    /// `update_tags` (`0x0d`) registry count, the only field of that body the
-    /// client keeps: the tag members themselves belong to the world's registry
-    /// snapshot, not the protocol layer.
+    /// `update_tags` (`0x0d` / `0x78`) registry count; the full tag sets are
+    /// forwarded to `WorldState` via `PlayEvent::UpdateTags`.
     pub tag_registry_count: usize,
+    /// Whether the client is currently inside an open `bundle_delimiter`
+    /// (`0x00`) atomic packet bundle.
+    pub in_packet_bundle: bool,
+    /// Completed atomic packet bundles (paired `bundle_delimiter` frames).
+    pub completed_bundles: u64,
+    /// Completed server-initiated Play -> Configuration -> Play transitions.
+    pub reconfiguration_count: u64,
     /// The server's advertised `minecraft:brand` from a configuration-phase
     /// `custom_payload` (`0x01`).
     pub server_brand: Option<String>,
@@ -7268,6 +7292,9 @@ impl ProtocolClient {
             server_links: Vec::new(),
             report_details: Vec::new(),
             tag_registry_count: 0,
+            in_packet_bundle: false,
+            completed_bundles: 0,
+            reconfiguration_count: 0,
             server_brand: None,
             transfer_target: None,
             audio: crate::audio_out::session_audio_config()
@@ -7624,17 +7651,34 @@ impl ProtocolClient {
         // Vanilla's configuration phase opens with the client's own
         // `minecraft:brand` announce on the configuration `custom_payload`.
         client.send_configuration_brand()?;
+        client.run_configuration_loop(timeout)?;
+
+        let report = HandshakeReport {
+            login_ok: true,
+            config_ok: true,
+            compression_threshold: client.compression,
+            uuid: server_uuid,
+            server_username,
+            biome_count: client.biome_count,
+        };
+        Ok((client, report))
+    }
+
+    /// Drive the Configuration-phase receive loop until the server sends
+    /// `finish_configuration`, replying with Configuration C2S
+    /// `finish_configuration` to enter/re-enter the Play phase.
+    fn run_configuration_loop(&mut self, timeout: Duration) -> Result<(), String> {
         let config_deadline = Instant::now() + timeout;
         loop {
             let remaining = config_deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| "configuration timed out".to_string())?;
-            let Some((pid, body)) = client.recv_raw(remaining)? else {
+            let Some((pid, body)) = self.recv_raw(remaining)? else {
                 return Err("configuration timed out waiting for server".to_string());
             };
-            match client.s2c_name(PacketPhase::Configuration, pid).as_deref() {
+            match self.s2c_name(PacketPhase::Configuration, pid).as_deref() {
                 Some("reset_chat") => {
-                    client.chat_log.clear();
+                    self.chat_log.clear();
                 }
                 Some("custom_payload") => {
                     // The configuration channel set is the server's own brand
@@ -7642,12 +7686,12 @@ impl ProtocolClient {
                     // because no configuration channel is implemented.
                     let frame = decode_play_custom_payload(&body)?;
                     if let Some(brand) = frame.brand {
-                        client.server_brand = Some(brand);
+                        self.server_brand = Some(brand);
                     }
                 }
                 Some("store_cookie") => {
                     let (key, payload) = decode_store_cookie(&body)?;
-                    client.cookies.insert(key, payload);
+                    self.cookies.insert(key, payload);
                 }
                 Some("remove_resource_pack") => {
                     // No pack download runs in this phase, so the pop only has to
@@ -7659,19 +7703,19 @@ impl ProtocolClient {
                     let host = r.read_string(255)?;
                     let port = r.read_varint()?;
                     expect_consumed(&r, "transfer")?;
-                    client.transfer_target = Some(handle_transfer_packet(&host, port)?);
+                    self.transfer_target = Some(handle_transfer_packet(&host, port)?);
                 }
                 Some("feature_flags") => {
-                    client.enabled_features = decode_feature_flags(&body)?;
+                    self.enabled_features = decode_feature_flags(&body)?;
                 }
                 Some("update_tags") => {
-                    client.tag_registry_count = decode_update_tags(&body)?.len();
+                    self.tag_registry_count = decode_update_tags(&body)?.len();
                 }
                 Some("custom_report_details") => {
-                    client.report_details = decode_custom_report_details(&body)?;
+                    self.report_details = decode_custom_report_details(&body)?;
                 }
                 Some("server_links") => {
-                    client.server_links = decode_server_links(&body)?;
+                    self.server_links = decode_server_links(&body)?;
                 }
                 // Cookie Request — or the legacy 8-byte keepalive fallback on
                 // pid 0x00 in the 767 table.
@@ -7679,21 +7723,21 @@ impl ProtocolClient {
                     let mut r = WireReader::new(&body);
                     if let Ok(key) = r.read_string(MAX_RESOURCE_LOCATION_LEN) {
                         if r.remaining() == 0 {
-                            client.send_configuration_cookie_response(&key)?;
+                            self.send_configuration_cookie_response(&key)?;
                             continue;
                         }
                     }
                     if body.len() == 8 {
-                        client.send_named(PacketPhase::Configuration, "keep_alive", &body)?;
+                        self.send_named(PacketPhase::Configuration, "keep_alive", &body)?;
                     }
                 }
                 Some("keep_alive") => {
-                    client.send_named(PacketPhase::Configuration, "keep_alive", &body)?;
+                    self.send_named(PacketPhase::Configuration, "keep_alive", &body)?;
                 }
                 Some("ping") => {
                     // Configuration-phase latency probe: echo the i32 id
                     // back on `pong` (same payload, different table entry).
-                    client.send_named(PacketPhase::Configuration, "pong", &body)?;
+                    self.send_named(PacketPhase::Configuration, "pong", &body)?;
                 }
                 Some("resource_pack_push") => {
                     // Decode the full offer and gate the answer on the
@@ -7708,14 +7752,14 @@ impl ProtocolClient {
                     if let Ok(offer) = decode_resource_pack_push(&body) {
                         match resource_pack_offer_rejection(&offer) {
                             Some(status) => {
-                                client.send_configuration_resource_pack(offer.uuid, status)?;
+                                self.send_configuration_resource_pack(offer.uuid, status)?;
                             }
                             None => {
-                                client.send_configuration_resource_pack(
+                                self.send_configuration_resource_pack(
                                     offer.uuid,
                                     RESOURCE_PACK_ACCEPTED,
                                 )?;
-                                client.send_configuration_resource_pack(
+                                self.send_configuration_resource_pack(
                                     offer.uuid,
                                     RESOURCE_PACK_SUCCESSFULLY_LOADED,
                                 )?;
@@ -7731,30 +7775,33 @@ impl ProtocolClient {
                     return Err(format!("disconnected during configuration: {msg}"));
                 }
                 Some("registry_data") => {
-                    client.parse_registry_data(&body)?;
+                    self.parse_registry_data(&body)?;
                 }
                 Some("select_known_packs") => {
                     let mut packs = Vec::new();
                     write_varint(&mut packs, 0);
-                    client.send_named(PacketPhase::Configuration, "select_known_packs", &packs)?;
+                    self.send_named(PacketPhase::Configuration, "select_known_packs", &packs)?;
                 }
                 Some("finish_configuration") => {
-                    client.send_named(PacketPhase::Configuration, "finish_configuration", &[])?;
+                    self.send_named(PacketPhase::Configuration, "finish_configuration", &[])?;
                     break;
                 }
                 _ => {}
             }
         }
+        Ok(())
+    }
 
-        let report = HandshakeReport {
-            login_ok: true,
-            config_ok: true,
-            compression_threshold: client.compression,
-            uuid: server_uuid,
-            server_username,
-            biome_count: client.biome_count,
-        };
-        Ok((client, report))
+    /// Complete a server-initiated Play -> Configuration -> Play transition
+    /// after receiving `start_configuration` (`0x69`): send Play C2S
+    /// `configuration_acknowledged`, drive the Configuration phase until
+    /// `finish_configuration`, and return to Play.
+    pub fn acknowledge_and_reconfigure(&mut self, timeout: Duration) -> Result<(), String> {
+        self.in_packet_bundle = false;
+        self.send_configuration_acknowledged()?;
+        self.run_configuration_loop(timeout)?;
+        self.reconfiguration_count = self.reconfiguration_count.saturating_add(1);
+        Ok(())
     }
 
     fn parse_registry_data(&mut self, body: &[u8]) -> Result<(), String> {
@@ -9106,26 +9153,24 @@ impl ProtocolClient {
             // consumer owns them yet, and `PlayEvent` cannot be extended from
             // this lane — see [`S2cLedger`]).
             Some("add_experience_orb") if !self.wire_26x() => {
-                let impact = decode_add_experience_orb(body);
-                self.note_decoded_summary(
-                    pid,
-                    "add_experience_orb",
-                    impact.map(|orb| {
-                        format!(
-                            "entity {} amount {} at {}, {}, {}",
-                            orb.entity_id, orb.amount, orb.x, orb.y, orb.z
-                        )
-                    }),
-                );
-                Ok(PlayEvent::Other(pid))
+                let orb = decode_add_experience_orb(body)?;
+                Ok(PlayEvent::AddExperienceOrb {
+                    eid: orb.entity_id,
+                    x: orb.x,
+                    y: orb.y,
+                    z: orb.z,
+                    amount: orb.amount,
+                })
             }
             Some("bundle_delimiter") if !self.wire_26x() => {
-                self.note_decoded_summary(
-                    pid,
-                    "bundle_delimiter",
-                    decode_bundle_delimiter(body).map(|()| "bundle boundary".to_string()),
-                );
-                Ok(PlayEvent::Other(pid))
+                decode_bundle_delimiter(body)?;
+                if self.in_packet_bundle {
+                    self.in_packet_bundle = false;
+                    self.completed_bundles = self.completed_bundles.saturating_add(1);
+                } else {
+                    self.in_packet_bundle = true;
+                }
+                Ok(PlayEvent::BundleDelimiter)
             }
             Some("custom_payload") if !self.wire_26x() => {
                 // `recv_play_with_custom_channels` still surfaces the typed
@@ -9179,31 +9224,13 @@ impl ProtocolClient {
                 Ok(PlayEvent::Other(pid))
             }
             Some("start_configuration") if !self.wire_26x() => {
-                // Vanilla's server waits for `acknowledge_configuration`; this
-                // client has no configuration re-entry yet, so the frame is
-                // validated and reported rather than answered with a half
-                // transition.
-                self.note_decoded_summary(
-                    pid,
-                    "start_configuration",
-                    decode_start_configuration(body).map(|()| {
-                        "server requested the configuration phase (no re-entry implemented)"
-                            .to_string()
-                    }),
-                );
-                Ok(PlayEvent::Other(pid))
+                decode_start_configuration(body)?;
+                Ok(PlayEvent::StartConfiguration)
             }
             Some("update_tags") if !self.wire_26x() => {
-                let tags = decode_update_tags(body);
-                self.note_decoded_summary(
-                    pid,
-                    "update_tags",
-                    tags.map(|registries| {
-                        let tags: usize = registries.iter().map(|r| r.tags.len()).sum();
-                        format!("{} registries, {} tags", registries.len(), tags)
-                    }),
-                );
-                Ok(PlayEvent::Other(pid))
+                let registries = decode_update_tags(body)?;
+                self.tag_registry_count = registries.len();
+                Ok(PlayEvent::UpdateTags { registries })
             }
             // `commands` and `update_recipes` decode into the client's packet
             // state rather than a `PlayEvent`: no consumer owns a command
@@ -11449,19 +11476,9 @@ mod tests {
     }
 
     #[test]
-    fn the_nine_unmodeled_play_families_are_decoded_and_accounted() {
+    fn remaining_unmodeled_play_families_are_decoded_and_accounted() {
         let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
         let expect = [
-            (
-                "bundle_delimiter",
-                Vec::new(),
-                S2cUnmodeled::DecodedNoConsumer,
-            ),
-            (
-                "add_experience_orb",
-                orb_body(7, 3),
-                S2cUnmodeled::DecodedNoConsumer,
-            ),
             (
                 "custom_payload",
                 play_custom_payload_body("minecraft:brand", b"\x04megu"),
@@ -11475,16 +11492,6 @@ mod tests {
             (
                 "recipe",
                 recipe_book_body(1, &["minecraft:torch"], &[]),
-                S2cUnmodeled::DecodedNoConsumer,
-            ),
-            (
-                "start_configuration",
-                Vec::new(),
-                S2cUnmodeled::DecodedNoConsumer,
-            ),
-            (
-                "update_tags",
-                update_tags_body("minecraft:block", &[("minecraft:logs", &[1])]),
                 S2cUnmodeled::DecodedNoConsumer,
             ),
             // The two content-table families: `commands` now walks the
@@ -11520,10 +11527,181 @@ mod tests {
             assert_eq!(tally.frames, 1, "{name}");
             assert_eq!(tally.cause, cause, "{name}");
         }
-        assert_eq!(client.s2c_ledger.families(), 9);
-        assert_eq!(client.unmodeled_s2c_frames(), 9);
+        assert_eq!(client.s2c_ledger.families(), 5);
+        assert_eq!(client.unmodeled_s2c_frames(), 5);
         let summary = client.unmodeled_s2c_summary().expect("summary");
-        assert!(summary.contains('9'), "{summary}");
+        assert!(summary.contains('5'), "{summary}");
+    }
+
+    #[test]
+    fn modeled_play_events_decode_experience_orb_bundle_reconfig_and_tags() {
+        let mut client = table_client(megu_proto::ProtocolVersion::V1_21_1);
+
+        let orb_pid = play_id(&client, "add_experience_orb");
+        let orb_ev = client
+            .decode_play_event(orb_pid, &orb_body(7, 3))
+            .expect("add_experience_orb decodes");
+        assert!(matches!(
+            orb_ev,
+            PlayEvent::AddExperienceOrb {
+                eid: 7,
+                amount: 3,
+                ..
+            }
+        ));
+
+        let bundle_pid = play_id(&client, "bundle_delimiter");
+        assert!(!client.in_packet_bundle);
+        assert_eq!(client.completed_bundles, 0);
+        let open = client
+            .decode_play_event(bundle_pid, &[])
+            .expect("bundle open");
+        assert!(matches!(open, PlayEvent::BundleDelimiter));
+        assert!(client.in_packet_bundle);
+        assert_eq!(client.completed_bundles, 0);
+        let close = client
+            .decode_play_event(bundle_pid, &[])
+            .expect("bundle close");
+        assert!(matches!(close, PlayEvent::BundleDelimiter));
+        assert!(!client.in_packet_bundle);
+        assert_eq!(client.completed_bundles, 1);
+
+        let start_cfg_pid = play_id(&client, "start_configuration");
+        let cfg_ev = client
+            .decode_play_event(start_cfg_pid, &[])
+            .expect("start_configuration decodes");
+        assert!(matches!(cfg_ev, PlayEvent::StartConfiguration));
+
+        let tags_pid = play_id(&client, "update_tags");
+        let tags_ev = client
+            .decode_play_event(
+                tags_pid,
+                &update_tags_body("minecraft:block", &[("minecraft:logs", &[1, 2])]),
+            )
+            .expect("update_tags decodes");
+        let PlayEvent::UpdateTags { registries } = tags_ev else {
+            panic!("expected PlayEvent::UpdateTags");
+        };
+        assert_eq!(registries.len(), 1);
+        assert_eq!(registries[0].registry, "minecraft:block");
+        assert_eq!(client.tag_registry_count, 1);
+        assert_eq!(client.unmodeled_s2c_frames(), 0);
+    }
+
+    #[test]
+    fn acknowledge_and_reconfigure_completes_play_to_config_roundtrip() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback addr");
+        let codec = megu_proto::VersionRouter::with_v767_and_v777()
+            .select(PROTOCOL_767)
+            .expect("v767 codec");
+        let ack_id = codec
+            .table()
+            .packet_id(
+                PacketPhase::Play,
+                PacketDir::Serverbound,
+                "configuration_acknowledged",
+            )
+            .expect("ack id") as i32;
+        let cfg_tags_id = codec
+            .table()
+            .packet_id(
+                PacketPhase::Configuration,
+                PacketDir::Clientbound,
+                "update_tags",
+            )
+            .expect("cfg tags id") as i32;
+        let cfg_ping_id = codec
+            .table()
+            .packet_id(PacketPhase::Configuration, PacketDir::Clientbound, "ping")
+            .expect("cfg ping id") as i32;
+        let cfg_pong_id = codec
+            .table()
+            .packet_id(PacketPhase::Configuration, PacketDir::Serverbound, "pong")
+            .expect("cfg pong id") as i32;
+        let cfg_finish_s2c = codec
+            .table()
+            .packet_id(
+                PacketPhase::Configuration,
+                PacketDir::Clientbound,
+                "finish_configuration",
+            )
+            .expect("cfg finish s2c") as i32;
+        let cfg_finish_c2s = codec
+            .table()
+            .packet_id(
+                PacketPhase::Configuration,
+                PacketDir::Serverbound,
+                "finish_configuration",
+            )
+            .expect("cfg finish c2s") as i32;
+
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            peer.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            peer.set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("write timeout");
+
+            let read_frame = |s: &mut TcpStream| -> (i32, Vec<u8>) {
+                let mut len_buf = Vec::new();
+                loop {
+                    let mut b = [0u8; 1];
+                    s.read_exact(&mut b).expect("read len byte");
+                    len_buf.push(b[0]);
+                    if b[0] & 0x80 == 0 {
+                        break;
+                    }
+                }
+                let len = WireReader::new(&len_buf).read_varint().expect("frame len") as usize;
+                let mut frame = vec![0u8; len];
+                s.read_exact(&mut frame).expect("read frame body");
+                let mut r = WireReader::new(&frame);
+                let pid = r.read_varint().expect("packet id");
+                (pid, r.rest().to_vec())
+            };
+            let write_frame = |s: &mut TcpStream, pid: i32, payload: &[u8]| {
+                let mut inner = Vec::new();
+                write_varint(&mut inner, pid);
+                inner.extend_from_slice(payload);
+                let mut outer = Vec::new();
+                write_varint(&mut outer, inner.len() as i32);
+                outer.extend_from_slice(&inner);
+                s.write_all(&outer).expect("write frame");
+            };
+
+            let (got_ack, got_ack_body) = read_frame(&mut peer);
+            assert_eq!(got_ack, ack_id);
+            assert!(got_ack_body.is_empty());
+
+            let tags_payload =
+                update_tags_body("minecraft:block", &[("minecraft:logs", &[10, 11])]);
+            write_frame(&mut peer, cfg_tags_id, &tags_payload);
+            write_frame(&mut peer, cfg_ping_id, &42i32.to_be_bytes());
+            let (got_pong, got_pong_body) = read_frame(&mut peer);
+            assert_eq!(got_pong, cfg_pong_id);
+            assert_eq!(got_pong_body, 42i32.to_be_bytes());
+
+            write_frame(&mut peer, cfg_finish_s2c, &[]);
+            let (got_finish, got_finish_body) = read_frame(&mut peer);
+            assert_eq!(got_finish, cfg_finish_c2s);
+            assert!(got_finish_body.is_empty());
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut client = ProtocolClient::on_stream(
+            stream,
+            codec,
+            megu_proto::ProtocolVersion::V1_21_1,
+            OnlineAuthOptions::default(),
+        );
+        client
+            .acknowledge_and_reconfigure(Duration::from_secs(2))
+            .expect("reconfigure succeeds");
+        server.join().expect("server thread");
+        assert_eq!(client.reconfiguration_count, 1);
+        assert_eq!(client.tag_registry_count, 1);
     }
 
     #[test]

@@ -4903,7 +4903,7 @@ impl AudioMixThread {
         match std::thread::Builder::new()
             .name("megu-audio-mix".to_string())
             .spawn(move || {
-                let Ok(mut core) = rx.recv() else {
+                let Ok(mut core) = rx.recv_timeout(Duration::from_secs(5)) else {
                     return;
                 };
                 Self::run(core.as_mut(), &ring, &telemetry, &shutdown, period);

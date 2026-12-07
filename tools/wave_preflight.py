@@ -348,13 +348,11 @@ def run_preflight(
         chosen: list[str] = []
         higher_order_conflicts: list[dict] = []
         head_commit = base_commit
-        head_tree = base_tree
         for name in maximal:
             merged, tree, files = igit.trial_merge(head_commit, alone_commit[name], name)
             if merged is not None and tree is not None:
                 chosen.append(name)
                 head_commit = merged
-                head_tree = tree
             else:
                 higher_order_conflicts.append({"candidate": name, "against": list(chosen), "files": files})
 

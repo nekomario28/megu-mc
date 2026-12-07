@@ -2578,6 +2578,13 @@ fn wind_charge_ages() -> &'static Mutex<HashMap<i32, u16>> {
     AGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Optional thrower entity id for thrown `wind_charge` projectiles so they do
+/// not collide with their own thrower on spawn and can credit fall-reset/damage.
+fn wind_charge_throwers() -> &'static Mutex<HashMap<i32, i32>> {
+    static THROWERS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
+    THROWERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// `AbstractWindCharge.onHitEntity`: the first living entity one charge meets
 /// takes `WIND_CHARGE_DIRECT_HIT_DAMAGE` of `minecraft:wind_charge` damage —
 /// through the same hurt window, wolf armor, armor/resistance pipeline as any
@@ -2711,7 +2718,16 @@ fn wind_charge_projectile_step() {
     };
     // Snapshot the charges before any per-charge work: both the direct hit and
     // the burst take the mob table again.
-    let charges: Vec<(i32, DimId, WindChargeKind, [f64; 3])> = {
+    struct WindChargeSnapshot {
+        eid: i32,
+        dim: DimId,
+        kind: WindChargeKind,
+        at: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        vel: [f64; 3],
+    }
+    let charges: Vec<WindChargeSnapshot> = {
         let mobs = lk(mobs());
         mobs.iter()
             .filter_map(|mob| {
@@ -2722,22 +2738,69 @@ fn wind_charge_projectile_step() {
                 } else {
                     return None;
                 };
-                let (x, y, z, ..) = *lk(&mob.pos);
-                Some((mob.eid, mob.dim, kind, [x, y, z]))
+                let (x, y, z, yaw, pitch) = *lk(&mob.pos);
+                let vel = *lk(&mob.vel);
+                Some(WindChargeSnapshot {
+                    eid: mob.eid,
+                    dim: mob.dim,
+                    kind,
+                    at: [x, y, z],
+                    yaw,
+                    pitch,
+                    vel,
+                })
             })
             .collect()
     };
     let mut bursts = Vec::new();
     let mut seen = HashSet::new();
-    for (eid, dim, kind, at) in charges {
-        let hit_entity = wind_charge_strike_entity(dim, eid, at, -1);
-        let hit_solid = !hit_entity
+    for WindChargeSnapshot {
+        eid,
+        dim,
+        kind,
+        at,
+        yaw,
+        pitch,
+        vel,
+    } in charges
+    {
+        let thrower_eid = lk(wind_charge_throwers()).get(&eid).copied().unwrap_or(-1);
+        let mut hit_entity = wind_charge_strike_entity(dim, eid, at, thrower_eid);
+        let mut hit_solid = !hit_entity
             && reg.is_solid(block_at_dim(
                 dim,
                 at[0].floor() as i32,
                 at[1].floor() as i32,
                 at[2].floor() as i32,
             ));
+        let mut cur = at;
+        if !hit_entity && !hit_solid {
+            let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+            if speed.is_finite() && speed > 1e-6 {
+                let steps = ((speed / 0.25).ceil() as usize).clamp(1, 16);
+                let inv = 1.0 / (steps as f64);
+                for _ in 0..steps {
+                    cur = [
+                        cur[0] + vel[0] * inv,
+                        cur[1] + vel[1] * inv,
+                        cur[2] + vel[2] * inv,
+                    ];
+                    if wind_charge_strike_entity(dim, eid, cur, thrower_eid) {
+                        hit_entity = true;
+                        break;
+                    }
+                    if reg.is_solid(block_at_dim(
+                        dim,
+                        cur[0].floor() as i32,
+                        cur[1].floor() as i32,
+                        cur[2].floor() as i32,
+                    )) {
+                        hit_solid = true;
+                        break;
+                    }
+                }
+            }
+        }
         let expired = {
             let mut ages = lk(wind_charge_ages());
             let age = ages.entry(eid).or_insert(0);
@@ -2756,14 +2819,24 @@ fn wind_charge_projectile_step() {
             if let Some(charge) = charge {
                 *lk(&charge.hp) = 0.0;
             }
-            bursts.push((dim, kind, at));
+            bursts.push((dim, kind, cur, thrower_eid));
         } else {
+            if cur != at {
+                let charge = {
+                    let mobs = lk(mobs());
+                    mobs.iter().find(|m| m.eid == eid).cloned()
+                };
+                if let Some(charge) = charge {
+                    *lk(&charge.pos) = (cur[0], cur[1], cur[2], yaw, pitch);
+                }
+            }
             seen.insert(eid);
         }
     }
     lk(wind_charge_ages()).retain(|eid, _| seen.contains(eid));
-    for (dim, kind, impact) in bursts {
-        wind_charge_burst(dim, kind, impact, -1);
+    lk(wind_charge_throwers()).retain(|eid, _| seen.contains(eid));
+    for (dim, kind, impact, thrower_eid) in bursts {
+        wind_charge_burst(dim, kind, impact, thrower_eid);
     }
 }
 

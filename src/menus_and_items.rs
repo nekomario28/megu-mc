@@ -13918,7 +13918,23 @@ fn live_block_entity_loot(table: &ResourceLocation, seed: i64) -> Vec<BlockEntit
 
 fn emit_block_entity_item((dim, x, y, z): DimBlockPos, item: BlockEntityItem) {
     if let Some(stack) = item.to_stack() {
-        drop_live_stack_dim(dim, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5), stack);
+        // Vanilla `JukeboxSongPlayer` / block-entity pop-out spawns an
+        // `ItemEntity` above the block with the default 10-tick pickup delay
+        // (`age: 0`), not `Player.drop`'s 40-tick throw delay.
+        drop_spawn_in_dim(
+            dim,
+            DropSpawn {
+                x: f64::from(x) + 0.5,
+                y: f64::from(y) + 1.01,
+                z: f64::from(z) + 0.5,
+                item: stack.0,
+                cnt: stack.1,
+                comps: stack.2,
+                age: 0,
+                target: None,
+                thrower: None,
+            },
+        );
     }
 }
 
@@ -22454,6 +22470,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         -pr.sin() * 1.5 + jitter(),
                         yr.cos() * pr.cos() * 1.5 + jitter(),
                     ];
+                    wind_charge_throwers()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(mob.eid, me.eid);
                 }
             }
             let snd_pitch =

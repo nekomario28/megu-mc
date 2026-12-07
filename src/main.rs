@@ -19979,6 +19979,7 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
     }
     let was_disarmed =
         broken_with_shears || reg.get_prop(old, "disarmed").as_deref() == Some("true");
+    let wire_was_attached = reg.get_prop(old, "attached").as_deref() == Some("true");
     let origin = RsPos(x, y, z);
     let mut hooks: Vec<(RsPos, u32)> = Vec::new();
     for dir in RsDir::HORIZONTAL {
@@ -20003,11 +20004,16 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
     }
     let now = TICK_IDX.load(Ordering::Relaxed);
     for (hpos, hstate) in hooks {
-        let was_attached = reg.get_prop(hstate, "attached").as_deref() == Some("true");
+        let was_attached =
+            wire_was_attached || reg.get_prop(hstate, "attached").as_deref() == Some("true");
         if !was_disarmed && was_attached {
-            let pulsed = reg.with_prop(hstate, "powered", "true");
+            let mut pulsed = reg.with_prop(hstate, "attached", "false");
+            pulsed = reg.with_prop(pulsed, "powered", "true");
             if pulsed != hstate {
-                set_block_dim(dim, hpos.0, hpos.1, hpos.2, pulsed);
+                with_save_guard(|| {
+                    set_block_if_inner_dim_opts(dim, hpos.0, hpos.1, hpos.2, pulsed, None, true)
+                });
+                note_block_update_dim(dim, hpos.0, hpos.1, hpos.2, pulsed);
             }
             if let Some(block_id) = reg.block_id_of(pulsed) {
                 let block_id = block_id as u32;
@@ -20033,7 +20039,10 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
             let mut cleared = reg.with_prop(hstate, "attached", "false");
             cleared = reg.with_prop(cleared, "powered", "false");
             if cleared != hstate {
-                set_block_dim(dim, hpos.0, hpos.1, hpos.2, cleared);
+                with_save_guard(|| {
+                    set_block_if_inner_dim_opts(dim, hpos.0, hpos.1, hpos.2, cleared, None, true)
+                });
+                note_block_update_dim(dim, hpos.0, hpos.1, hpos.2, cleared);
             }
         }
     }

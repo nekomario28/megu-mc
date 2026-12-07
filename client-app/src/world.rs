@@ -39,6 +39,7 @@ use crate::protocol::{
     ChunkBiomeData, DecodedBlockEntity, DecodedBossBarAction, DecodedChunk,
     DecodedEntityMetadataEntry, DecodedLightData, DecodedParticleOptions, DimensionMeta,
     MapItemIcon, NbtValue, PlayEvent, PlayerTeamInfo, VisualLevelEvent, WireAttribute, WireReader,
+    WireTagRegistry,
     bitset_get, decode_boss_bar_action, decode_entity_metadata, decode_paletted_container,
     decode_particle_options, visual_level_event,
 };
@@ -3073,6 +3074,20 @@ fn component_text(bytes: &[u8]) -> String {
 /// `rotate_head`, `set_entity_motion`, `hurt_animation`, `entity_event`,
 /// `set_equipment`, `remove_entities`). Only `add_entity` creates rows;
 /// every other packet updates an already-tracked id or is ignored.
+/// Live experience orb tracked from `add_experience_orb` (`0x02`,
+/// `ClientboundAddExperienceOrbPacket`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackedExperienceOrb {
+    pub eid: i32,
+    pub pos: [f64; 3],
+    /// 1/4096-block fixed-point mirror matching `TrackedEntity::pos_q` for
+    /// relative-move accumulation (`MoveEntityPos`, `MoveEntityPosRot`).
+    pub pos_q: [i64; 3],
+    pub vel: [f64; 3],
+    pub amount: i16,
+    pub on_ground: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackedEntity {
     /// Server entity id.
@@ -4379,6 +4394,9 @@ pub struct WorldState {
     /// Live entities tracked from S2C entity packets, bounded by
     /// [`MAX_TRACKED_ENTITIES`].
     pub entities: BTreeMap<i32, TrackedEntity>,
+    /// Live experience orbs tracked from `add_experience_orb` (`0x02`), bounded
+    /// by [`MAX_TRACKED_ENTITIES`].
+    pub experience_orbs: BTreeMap<i32, TrackedExperienceOrb>,
     pub local_player_entity_id: Option<i32>,
     pub camera_entity_id: Option<i32>,
     pub combat: CombatState,
@@ -4488,6 +4506,15 @@ pub struct WorldState {
     /// Decoded NBT replies from `tag_query` (`(transaction_id, decoded_nbt)`),
     /// bounded to the most recent 16 responses.
     pub tag_query_responses: VecDeque<(i32, Option<NbtValue>)>,
+    /// Whether an atomic `bundle_delimiter` (`0x00`) packet group is open.
+    pub in_bundle: bool,
+    /// Completed atomic packet bundles (`bundle_delimiter` open/close pairs).
+    pub bundle_count: u64,
+    /// Server-initiated Play -> Configuration transitions (`start_configuration`).
+    pub reconfiguration_count: u64,
+    /// Active registry tags published by `update_tags` (`0x78`), keyed by
+    /// registry id -> tag id -> member registry ids.
+    pub tags: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
 }
 
 /// Candidate directories holding the pinned `assets/` pair, mirroring
@@ -4765,6 +4792,7 @@ impl WorldState {
             metrics: MeshMetrics::default(),
             animations: WorldAnimationHost::new(),
             entities: BTreeMap::new(),
+            experience_orbs: BTreeMap::new(),
             local_player_entity_id: None,
             camera_entity_id: None,
             combat: CombatState::default(),
@@ -4818,6 +4846,10 @@ impl WorldState {
             custom_report_details: Vec::new(),
             server_links: Vec::new(),
             tag_query_responses: VecDeque::new(),
+            in_bundle: false,
+            bundle_count: 0,
+            reconfiguration_count: 0,
+            tags: BTreeMap::new(),
         }
     }
 
@@ -5053,6 +5085,8 @@ impl WorldState {
         // weather, and block-break state; the server re-publishes destination
         // time, weather, and boss bars after the respawn packet.
         self.entities.clear();
+        self.experience_orbs.clear();
+        self.in_bundle = false;
         self.boss_bars.clear();
         self.is_raining = false;
         self.rain_level = 0.0;
@@ -6774,6 +6808,28 @@ impl WorldState {
                     self.entities.insert(*eid, entity);
                 }
             }
+            PlayEvent::AddExperienceOrb {
+                eid,
+                x,
+                y,
+                z,
+                amount,
+            } => {
+                if has_capacity(&self.experience_orbs, eid, MAX_TRACKED_ENTITIES) {
+                    let pos = [clean_f64(*x), clean_f64(*y), clean_f64(*z)];
+                    self.experience_orbs.insert(
+                        *eid,
+                        TrackedExperienceOrb {
+                            eid: *eid,
+                            pos_q: pos.map(quantize_pos_4096),
+                            pos,
+                            vel: [0.0; 3],
+                            amount: *amount,
+                            on_ground: false,
+                        },
+                    );
+                }
+            }
             PlayEvent::SetCamera { eid } => {
                 self.camera_entity_id =
                     Some(*eid).filter(|id| Some(*id) != self.local_player_entity_id);
@@ -6828,8 +6884,11 @@ impl WorldState {
                 }
             }
             PlayEvent::SetEntityMotion { eid, vx, vy, vz } => {
+                let vel = [clean_f64(*vx), clean_f64(*vy), clean_f64(*vz)];
                 if let Some(entity) = self.entities.get_mut(eid) {
-                    entity.vel = [clean_f64(*vx), clean_f64(*vy), clean_f64(*vz)];
+                    entity.vel = vel;
+                } else if let Some(orb) = self.experience_orbs.get_mut(eid) {
+                    orb.vel = vel;
                 }
             }
             PlayEvent::SetProjectilePower { eid, acceleration } => {
@@ -7161,6 +7220,21 @@ impl WorldState {
                 self.tag_query_responses
                     .push_back((*transaction_id, decoded));
             }
+            PlayEvent::BundleDelimiter => {
+                if self.in_bundle {
+                    self.in_bundle = false;
+                    self.bundle_count = self.bundle_count.saturating_add(1);
+                } else {
+                    self.in_bundle = true;
+                }
+            }
+            PlayEvent::StartConfiguration => {
+                self.in_bundle = false;
+                self.reconfiguration_count = self.reconfiguration_count.saturating_add(1);
+            }
+            PlayEvent::UpdateTags { registries } => {
+                self.apply_update_tags(registries);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -7469,12 +7543,39 @@ impl WorldState {
         }
     }
 
+    /// Replace per-registry tag tables from `update_tags` (`0x78`), bounded
+    /// against hostile server allocations.
+    fn apply_update_tags(&mut self, registries: &[WireTagRegistry]) {
+        const MAX_TAG_REGISTRIES: usize = 128;
+        const MAX_TAGS_PER_REGISTRY: usize = 4096;
+        for reg in registries.iter().take(MAX_TAG_REGISTRIES) {
+            if !self.tags.contains_key(&reg.registry) && self.tags.len() >= MAX_TAG_REGISTRIES {
+                break;
+            }
+            let mut map = BTreeMap::new();
+            for (tag_name, ids) in reg.tags.iter().take(MAX_TAGS_PER_REGISTRY) {
+                map.insert(tag_name.clone(), ids.clone());
+            }
+            self.tags.insert(reg.registry.clone(), map);
+        }
+    }
+
+    /// True when `id` belongs to `tag` in `registry` according to the latest
+    /// `update_tags` snapshot.
+    pub fn registry_has_tag(&self, registry: &str, tag: &str, id: i32) -> bool {
+        self.tags
+            .get(registry)
+            .and_then(|reg| reg.get(tag))
+            .is_some_and(|ids| ids.contains(&id))
+    }
+
     /// Drop every row keyed by `eid` from the tracked-entity families.
     fn forget_entity(&mut self, eid: i32) {
         if self.camera_entity_id == Some(eid) {
             self.camera_entity_id = None;
         }
         self.entities.remove(&eid);
+        self.experience_orbs.remove(&eid);
         self.entity_metadata.remove(&eid);
         self.entity_poses.remove(&eid);
         self.entity_animation_ticks.remove(&eid);
@@ -7667,24 +7768,35 @@ impl WorldState {
         rot: Option<(f32, f32)>,
         on_ground: bool,
     ) {
-        let Some(entity) = self.entities.get_mut(&eid) else {
-            return;
-        };
-        for ((pos, pos_q), &d) in entity
-            .pos
-            .iter_mut()
-            .zip(entity.pos_q.iter_mut())
-            .zip(delta.iter())
-        {
-            let d = clean_f64(d);
-            *pos = clean_f64(*pos + d);
-            *pos_q = pos_q.saturating_add(quantize_pos_4096(d));
+        if let Some(entity) = self.entities.get_mut(&eid) {
+            for ((pos, pos_q), &d) in entity
+                .pos
+                .iter_mut()
+                .zip(entity.pos_q.iter_mut())
+                .zip(delta.iter())
+            {
+                let d = clean_f64(d);
+                *pos = clean_f64(*pos + d);
+                *pos_q = pos_q.saturating_add(quantize_pos_4096(d));
+            }
+            if let Some((yaw, pitch)) = rot {
+                entity.yaw_deg = clean_f32(yaw);
+                entity.pitch_deg = clean_f32(pitch);
+            }
+            entity.on_ground = on_ground;
+        } else if let Some(orb) = self.experience_orbs.get_mut(&eid) {
+            for ((pos, pos_q), &d) in orb
+                .pos
+                .iter_mut()
+                .zip(orb.pos_q.iter_mut())
+                .zip(delta.iter())
+            {
+                let d = clean_f64(d);
+                *pos = clean_f64(*pos + d);
+                *pos_q = pos_q.saturating_add(quantize_pos_4096(d));
+            }
+            orb.on_ground = on_ground;
         }
-        if let Some((yaw, pitch)) = rot {
-            entity.yaw_deg = clean_f32(yaw);
-            entity.pitch_deg = clean_f32(pitch);
-        }
-        entity.on_ground = on_ground;
     }
 
     /// `teleport_entity`: absolute overwrite of position (f64 + fixed-point
@@ -7697,19 +7809,22 @@ impl WorldState {
         pitch: f32,
         on_ground: bool,
     ) {
-        let Some(entity) = self.entities.get_mut(&eid) else {
-            return;
-        };
         let pos = [
             clean_f64(pos_in[0]),
             clean_f64(pos_in[1]),
             clean_f64(pos_in[2]),
         ];
-        entity.pos_q = pos.map(quantize_pos_4096);
-        entity.pos = pos;
-        entity.yaw_deg = clean_f32(yaw);
-        entity.pitch_deg = clean_f32(pitch);
-        entity.on_ground = on_ground;
+        if let Some(entity) = self.entities.get_mut(&eid) {
+            entity.pos_q = pos.map(quantize_pos_4096);
+            entity.pos = pos;
+            entity.yaw_deg = clean_f32(yaw);
+            entity.pitch_deg = clean_f32(pitch);
+            entity.on_ground = on_ground;
+        } else if let Some(orb) = self.experience_orbs.get_mut(&eid) {
+            orb.pos_q = pos.map(quantize_pos_4096);
+            orb.pos = pos;
+            orb.on_ground = on_ground;
+        }
     }
 
     /// Weather `game_event`s, mirroring vanilla `ClientPacketListener`:
@@ -11321,5 +11436,100 @@ mod survival_wiring_tests {
         assert_eq!(world.tag_query_responses.len(), 1);
         assert_eq!(world.tag_query_responses[0].0, 9);
         assert!(world.tag_query_responses[0].1.is_some());
+    }
+
+    #[test]
+    fn experience_orb_bundle_reconfig_and_tags_apply_to_world_state() {
+        let mut world = WorldState::new_without_registry(
+            DimensionMeta {
+                name: "minecraft:overworld".to_string(),
+                min_y: -64,
+                height: 384,
+                has_skylight: true,
+            },
+            BlockTable::builtin(),
+        );
+
+        world
+            .apply_play_event(&PlayEvent::AddExperienceOrb {
+                eid: 77,
+                x: 10.5,
+                y: 64.0,
+                z: -3.25,
+                amount: 11,
+            })
+            .expect("spawn xp orb");
+        let orb = world.experience_orbs.get(&77).expect("orb tracked");
+        assert_eq!(orb.amount, 11);
+        assert_eq!(orb.pos, [10.5, 64.0, -3.25]);
+
+        world
+            .apply_play_event(&PlayEvent::MoveEntityPos {
+                eid: 77,
+                dx: 0.5,
+                dy: -1.0,
+                dz: 0.25,
+                on_ground: true,
+            })
+            .expect("move xp orb");
+        let orb = world.experience_orbs.get(&77).expect("orb moved");
+        assert_eq!(orb.pos, [11.0, 63.0, -3.0]);
+        assert!(orb.on_ground);
+
+        world
+            .apply_play_event(&PlayEvent::SetEntityMotion {
+                eid: 77,
+                vx: 0.1,
+                vy: 0.2,
+                vz: -0.3,
+            })
+            .expect("xp orb motion");
+        assert_eq!(world.experience_orbs[&77].vel, [0.1, 0.2, -0.3]);
+
+        world
+            .apply_play_event(&PlayEvent::TeleportEntity {
+                eid: 77,
+                x: 20.0,
+                y: 70.0,
+                z: 5.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: false,
+            })
+            .expect("teleport xp orb");
+        assert_eq!(world.experience_orbs[&77].pos, [20.0, 70.0, 5.0]);
+        assert!(!world.experience_orbs[&77].on_ground);
+
+        world
+            .apply_play_event(&PlayEvent::RemoveEntities { eids: vec![77] })
+            .expect("remove xp orb");
+        assert!(!world.experience_orbs.contains_key(&77));
+
+        world
+            .apply_play_event(&PlayEvent::BundleDelimiter)
+            .expect("bundle open");
+        assert!(world.in_bundle);
+        assert_eq!(world.bundle_count, 0);
+        world
+            .apply_play_event(&PlayEvent::BundleDelimiter)
+            .expect("bundle close");
+        assert!(!world.in_bundle);
+        assert_eq!(world.bundle_count, 1);
+
+        world
+            .apply_play_event(&PlayEvent::StartConfiguration)
+            .expect("start_configuration");
+        assert_eq!(world.reconfiguration_count, 1);
+
+        world
+            .apply_play_event(&PlayEvent::UpdateTags {
+                registries: vec![WireTagRegistry {
+                    registry: "minecraft:block".to_string(),
+                    tags: vec![("minecraft:logs".to_string(), vec![17, 18])],
+                }],
+            })
+            .expect("update_tags");
+        assert!(world.registry_has_tag("minecraft:block", "minecraft:logs", 17));
+        assert!(!world.registry_has_tag("minecraft:block", "minecraft:logs", 99));
     }
 }
