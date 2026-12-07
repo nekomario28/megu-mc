@@ -1859,6 +1859,13 @@ impl Deco {
                     let front = (p.0, p.1, p.2 + 1); // south
                     if ctx.is_air(p.0, p.1, p.2) && ctx.is_air(front.0, front.1, front.2) {
                         set(ctx, p, nest);
+                        // Vanilla 1.21.1 `BeehiveDecorator.place` (`egx.a` @250-276 -> `egx.a(ayw, dqe)`):
+                        // `int count = 2 + random.nextInt(2);` then `count` calls to
+                        // `Occupant.create(random.nextInt(599))` (hardcoded `minTicksInHive = 600`).
+                        let bees = 2 + rng.next_bound(2);
+                        for _ in 0..bees {
+                            let _ticks_in_hive = rng.next_bound(599);
+                        }
                         break;
                     }
                 }
@@ -2597,13 +2604,10 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
                                     places.push((lp.0 + ox, lp.1, lp.2 + oz));
                                 }
                             }
-                            // Vanilla 1.21.1 `BeehiveDecorator.place`: `Util.shuffle(list3, randomSource)`
-                            // draws directly from the feature RNG so subsequent decorators/trees
-                            // stay aligned with vanilla's stream.
-                            for i in (1..places.len()).rev() {
-                                let j = rng.next_bound(i as i32 + 1) as usize;
-                                places.swap(i, j);
-                            }
+                            // Vanilla 1.21.1 `BeehiveDecorator.place` (`egx.a` @183) calls
+                            // `Collections.shuffle(list)`, which uses Java's static `Random`
+                            // and consumes zero draws from the worldgen `RandomSource`.
+                            // Drawing from `rng` here shifts subsequent trees in the same chunk.
                             let nest = tables.bee_nest_south;
                             for p in places {
                                 let front = (p.0, p.1, p.2 + 1);
@@ -2612,17 +2616,14 @@ pub(crate) fn gen_tree(ctx: &mut FC, rng: &mut Xor, pos: P3, t: &TreeExtra) -> b
                                 {
                                     decorations.push(p);
                                     ctx.set(p.0, p.1, p.2, nest);
-                                    // Hive creation draws two or three bee occupants on
-                                    // the feature RNG. The draws are made here so the
-                                    // decoration stream stays byte-identical to vanilla;
-                                    // the occupant timers are not carried into the live
-                                    // block-entity layer yet, so they are consumed and
-                                    // dropped rather than staged for a drainer that does
-                                    // not exist.
+                                    // Vanilla 1.21.1 `BeehiveDecorator.place` (`egx.a` @250-276
+                                    // -> `egx.a(ayw, dqe)`): `int count = 2 + random.nextInt(2);`
+                                    // then `count` calls to `Occupant.create(random.nextInt(599))`
+                                    // (`dqe$c.a(I)` hardcodes `minTicksInHive = 600` with zero
+                                    // extra RNG draws).
                                     let bees = 2 + rng.next_bound(2);
                                     for _ in 0..bees {
-                                        let _ticks_in_hive = rng.next_bound(20);
-                                        let _min_ticks_in_hive = 20 + rng.next_bound(20);
+                                        let _ticks_in_hive = rng.next_bound(599);
                                     }
                                     break;
                                 }

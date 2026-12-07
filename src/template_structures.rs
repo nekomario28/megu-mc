@@ -1677,27 +1677,25 @@ fn update_shape<W: TemplateWorld>(
         }
     }
     // `GrowingPlantHeadBlock`/`GrowingPlantBodyBlock.updateShape` (`djn.a`/`djm.a`):
-    // the attach-direction cell (`growthDirection.getOpposite()`) must be
-    // attachable - the head/body of the same plant or a FULL sturdy face
-    // toward the plant - or the plant becomes AIR. A head whose
-    // growth-direction neighbour IS the same plant (head or body) turns into the
-    // body block (`djn.a` @33-72), and a body whose growth-direction neighbour
-    // is neither body nor head turns back into the head (`djm.a` @39-76). Kelp's
-    // `canAttachTo` is the only override: magma fails it. `direction` == attach
-    // direction means `neighbor` is the support itself.
+    // `GrowingPlantHeadBlock.updateShape` (`djn.a` @0-72) and
+    // `GrowingPlantBodyBlock.updateShape` (`djm.a` @0-76): when `direction ==
+    // growthDirection.getOpposite()` and `!canSurvive`, vanilla ONLY calls
+    // `level.scheduleTick(pos, this, 1)` and returns `state` unchanged (never
+    // `AIR`). A head whose growth-direction neighbour IS the same plant (head
+    // or body) turns into the body block, and a body whose growth-direction
+    // neighbour is neither body nor head turns back into the head.
     let growing = match bare {
-        "kelp" => Some((1u8, true, "kelp_plant", true)),
-        "kelp_plant" => Some((1u8, false, "kelp", true)),
-        "twisting_vines" => Some((1u8, true, "twisting_vines_plant", false)),
-        "twisting_vines_plant" => Some((1u8, false, "twisting_vines", false)),
-        "weeping_vines" => Some((0u8, true, "weeping_vines_plant", false)),
-        "weeping_vines_plant" => Some((0u8, false, "weeping_vines", false)),
-        "cave_vines" => Some((0u8, true, "cave_vines_plant", false)),
-        "cave_vines_plant" => Some((0u8, false, "cave_vines", false)),
+        "kelp" => Some((1u8, true, "kelp_plant")),
+        "kelp_plant" => Some((1u8, false, "kelp")),
+        "twisting_vines" => Some((1u8, true, "twisting_vines_plant")),
+        "twisting_vines_plant" => Some((1u8, false, "twisting_vines")),
+        "weeping_vines" => Some((0u8, true, "weeping_vines_plant")),
+        "weeping_vines_plant" => Some((0u8, false, "weeping_vines")),
+        "cave_vines" => Some((0u8, true, "cave_vines_plant")),
+        "cave_vines_plant" => Some((0u8, false, "cave_vines")),
         _ => None,
     };
-    if let Some((growth, head, partner, magma_fails)) = growing {
-        let attach = growth ^ 1;
+    if let Some((growth, head, partner)) = growing {
         let family = |st: u32| {
             matches!(reg.name_of(st), "minecraft:kelp" | "minecraft:kelp_plant")
                 && bare.starts_with("kelp")
@@ -1728,12 +1726,6 @@ fn update_shape<W: TemplateWorld>(
                 head_st = reg.with_prop(head_st, "berries", &berries);
             }
             return head_st;
-        }
-        if direction == attach {
-            let can_attach = !(magma_fails && reg.name_of(neighbor) == "minecraft:magma_block");
-            if !can_attach || !(family(neighbor) || is_face_sturdy(reg, neighbor, growth)) {
-                return air;
-            }
         }
     }
     // `VineBlock.updateShape` (`don.a`): a DOWN change defers to
@@ -2453,12 +2445,10 @@ impl<W: TemplateWorld> FluidTickTarget for W {
             "minecraft:air" | "minecraft:empty" => {
                 if reg.is_air(state) {
                     Some(FluidCell::Air)
-                } else if reg.is_solid_render(state) {
-                    Some(FluidCell::Solid)
                 } else if holds_fluid(reg, state) {
                     Some(FluidCell::Passable)
                 } else {
-                    None
+                    Some(FluidCell::Solid)
                 }
             }
             "minecraft:water" | "minecraft:flowing_water" => Some(FluidCell::Fluid {
@@ -2527,8 +2517,9 @@ fn holds_fluid(reg: &BReg, state: u32) -> bool {
     if reg.get_prop(state, "waterlogged").is_some() {
         return false;
     }
+    let name = reg.name_of(state);
     let refused = matches!(
-        reg.name_of(state),
+        name,
         "minecraft:ladder"
             | "minecraft:sugar_cane"
             | "minecraft:bubble_column"
@@ -2537,7 +2528,35 @@ fn holds_fluid(reg: &BReg, state: u32) -> bool {
             | "minecraft:end_gateway"
             | "minecraft:structure_void"
     ) || reg.in_tag(state, "minecraft:signs");
-    !refused && reg.is_collision_empty(state) && !reg.blocks_motion(state)
+    if refused {
+        return false;
+    }
+    if matches!(
+        name,
+        "minecraft:vine"
+            | "minecraft:cave_vines"
+            | "minecraft:cave_vines_plant"
+            | "minecraft:weeping_vines"
+            | "minecraft:weeping_vines_plant"
+            | "minecraft:twisting_vines"
+            | "minecraft:twisting_vines_plant"
+            | "minecraft:spore_blossom"
+            | "minecraft:moss_carpet"
+            | "minecraft:pink_petals"
+            | "minecraft:cobweb"
+            | "minecraft:redstone_wire"
+            | "minecraft:lever"
+            | "minecraft:tripwire"
+            | "minecraft:tripwire_hook"
+            | "minecraft:dead_bush"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+    ) {
+        return true;
+    }
+    reg.is_collision_empty(state) && !reg.blocks_motion(state)
 }
 
 /// `LevelChunk.postProcessGeneration`'s per-cell rule, for the positions a `WorldGenRegion`
@@ -7728,15 +7747,29 @@ mod template_structures_tests {
             Some(FluidCell::Fluid { water: true, level: 0 })
         );
         assert_eq!(world.fluid_cell((0, -30, 3)), Some(FluidCell::Air));
+        world.set(0, -30, 7, reg.state_of("minecraft:cobweb", None));
+        world.set(0, -30, 8, reg.state_of("minecraft:moss_carpet", None));
+        world.set(0, -30, 9, reg.state_of("minecraft:oak_fence", None));
+        assert_eq!(
+            world.fluid_cell((0, -30, 7)),
+            Some(FluidCell::Passable),
+            "cobweb is washed away by flowing water"
+        );
+        assert_eq!(
+            world.fluid_cell((0, -30, 8)),
+            Some(FluidCell::Passable),
+            "moss_carpet is washed away by flowing water"
+        );
         for (z, name) in [
             (4, "ladder"),
             (5, "sugar_cane"),
             (6, "oak_sign (waterlogged-capable)"),
+            (9, "oak_fence (waterlogged-capable)"),
         ] {
             assert_eq!(
                 world.fluid_cell((0, -30, z)),
-                None,
-                "{name} keeps its refusal: canHoldFluid answers it by name"
+                Some(FluidCell::Solid),
+                "{name} blocks spread as Solid without aborting the tick"
             );
         }
     }
@@ -9322,7 +9355,10 @@ mod template_structures_tests {
         let out = shape_case(reg, kelp, pos, 0, stone, &cells[..]);
         assert_eq!(out, kelp, "kelp over a full block under water");
         let out = shape_case(reg, kelp, pos, 0, air, &cells[..]);
-        assert_eq!(out, air, "kelp over air dies");
+        assert_eq!(
+            out, kelp,
+            "GrowingPlantHeadBlock.updateShape (djn.a) schedules a tick instead of returning air"
+        );
         // GrowingPlantHeadBlock.updateShape (`djn.a` @33-72): a kelp head whose
         // growth-direction (UP) neighbour is water stays a head; only a same-family
         // neighbour (kelp/kelp_plant) converts it into kelp_plant.

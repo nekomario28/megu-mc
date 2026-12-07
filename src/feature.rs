@@ -13812,6 +13812,10 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
     // and write-out below. Load-dependent by construction (it is a stopwatch), which is why
     // the P1a conclusion rests on the M1-M4 counts and this only splits the remainder.
     let feat_t0 = crate::worldgen::m3_start();
+    // `ChunkGenerator.applyBiomeDecoration` allocates one `WorldgenRandom` for the chunk
+    // and re-seeds it per feature (`setFeatureSeed` -> `dzx.b(J)`), which leaves its
+    // `LegacyRandomSource` Gaussian cache intact across features.
+    let mut rng = Xor::seed_worldgen(pop);
     for step in 0..order.len().max(structures.step_count()) {
         // Structures have steps even when the biome has no placed features.
         // Their registry slots and RNG streams are independent.
@@ -13866,8 +13870,8 @@ fn populate_body(g: &mut Gen, sx: i32, sz: i32) {
                 ((*gi as i64) << 32) | step as i64,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            // feature placement sees a `WorldgenRandom` (legacy draw semantics)
-            let mut rng = Xor::seed_worldgen(deco);
+            // feature placement re-seeds the chunk's `WorldgenRandom` (legacy draw semantics)
+            rng.reseed_worldgen(deco);
             if let Some(spec) = fseed_arm {
                 let arm = if spec
                     .split(';')

@@ -1152,9 +1152,9 @@ impl<'a> FC<'a> {
     }
 
     /// At FEATURES, a cold sky column reads 15 from SkyLightSectionStorage.
-    /// LIGHT requires INITIALIZE_LIGHT in a 3x3, and section storage allocates
-    /// a one-chunk halo around those initialized columns. Model that halo as
-    /// zero-filled until the port has a FEATURES-time light field.
+    /// Once any chunk in the 3x3 completes FEATURES, `INITIALIZE_LIGHT` (`aqx.a(duy,dcd)` ->
+    /// `LayerLightSectionStorage.updateSectionStatus` `eos.d(J,Z)`) marks its non-empty sections
+    /// and allocates zero-filled sections across their 3x3x3 neighbor halo.
     pub(crate) fn feature_brightness(&self, x: i32, y: i32, z: i32) -> u8 {
         if !self.g.has_skylight() {
             return self.block_light(x, y, z);
@@ -1172,9 +1172,7 @@ impl<'a> FC<'a> {
         let (cx, cz) = (x >> 4, z >> 4);
         for sx in cx - 1..=cx + 1 {
             for sz in cz - 1..=cz + 1 {
-                if completed((sx, sz))
-                    && (-1..=1).all(|dx| (-1..=1).all(|dz| completed((sx + dx, sz + dz))))
-                {
+                if completed((sx, sz)) {
                     return self.block_light(x, y, z);
                 }
             }
@@ -1304,13 +1302,10 @@ impl<'a> FC<'a> {
         Some(block.max(sky))
     }
 
-    /// The sky term of [`FC::raw_brightness`]: 15 minus the light the column above the cell
-    /// stops, capped at 15 (`15 - sum(getLightBlock)`), which is the value `SkyLightSectionStorage`
-    /// answers for a cell that sees the sky straight up. A model, not a light engine: it does not
-    /// spread sideways from a neighbouring lit column, which is the one thing the shape rules in
-    /// this pass do not need (a mushroom under a canopy reads its own column).
-    fn sky_light(&mut self, x: i32, y: i32, z: i32) -> u8 {
-        let Some(reg) = breg() else { return 15 };
+    /// Direct vertical sky light at `(x, y, z)` before sideways spread: `15 - sum(getLightBlock)`
+    /// over `y + 1 ..= top`, matching `SkyLightEngine`'s zero-cost downward propagation through
+    /// transparent (`opacity == 0`) cells.
+    fn direct_column_sky(&mut self, reg: &BReg, x: i32, y: i32, z: i32) -> u8 {
         let top = self.g.world_min_y + self.g.world_height - 1;
         let mut stopped: u16 = 0;
         let mut yy = y + 1;
@@ -1322,6 +1317,86 @@ impl<'a> FC<'a> {
             yy += 1;
         }
         15 - stopped as u8
+    }
+
+    /// The sky term of [`FC::raw_brightness`]: direct vertical sky light plus local sideways
+    /// sky-light propagation (`SkyLightEngine` `eox`: moving down into `opacity == 0` costs `0`;
+    /// all other steps cost `max(1, opacity)`). Sideways spread from open-sky columns adjacent to
+    /// a canopy edge raises under-canopy sky light from 12 to 13, popping `MushroomBlock` during
+    /// `LevelChunk.postProcessGeneration`.
+    fn sky_light(&mut self, x: i32, y: i32, z: i32) -> u8 {
+        let Some(reg) = breg() else { return 15 };
+        let s0 = self.direct_column_sky(reg, x, y, z);
+        if s0 >= 14 {
+            return s0;
+        }
+        let min_y = self.g.world_min_y;
+        let top = min_y + self.g.world_height - 1;
+        let max_d = (14 - s0) as i32;
+        let top_y = (y + max_d).min(top);
+        let bot_y = (y - max_d).max(min_y);
+        let sx = (2 * max_d + 1) as usize;
+        let sy = (top_y - bot_y + 1) as usize;
+        let x0 = x - max_d;
+        let z0 = z - max_d;
+        let idx = |px: i32, py: i32, pz: i32| -> usize {
+            ((py - bot_y) as usize * sx + (pz - z0) as usize) * sx + (px - x0) as usize
+        };
+        let mut grid = vec![0u8; sx * sx * sy];
+        let mut buckets: [Vec<(i32, i32, i32)>; 16] = std::array::from_fn(|_| Vec::new());
+        for nx in x - max_d..=x + max_d {
+            let rem = max_d - (nx - x).abs();
+            for nz in z - rem..=z + rem {
+                let mut v = self.direct_column_sky(reg, nx, top_y, nz);
+                for py in (bot_y..=top_y).rev() {
+                    let op = reg.opacity_of(self.get(nx, py, nz));
+                    v = v.saturating_sub(op);
+                    if v == 0 {
+                        break;
+                    }
+                    grid[idx(nx, py, nz)] = v;
+                    let hdist = (nx - x).abs() + (nz - z).abs() + (y - py).max(0);
+                    if i32::from(v) > i32::from(s0) + hdist {
+                        buckets[v as usize].push((nx, py, nz));
+                    }
+                }
+            }
+        }
+        for v in (s0 + 1..=15).rev() {
+            while let Some((px, py, pz)) = buckets[v as usize].pop() {
+                if grid[idx(px, py, pz)] != v {
+                    continue;
+                }
+                if (px, py, pz) == (x, y, z) {
+                    return v;
+                }
+                for (dx, dy, dz) in [
+                    (0i32, -1i32, 0i32),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                ] {
+                    let (nx, ny, nz) = (px + dx, py + dy, pz + dz);
+                    if ny < bot_y || ny > top_y || (nx - x).abs() + (nz - z).abs() > max_d {
+                        continue;
+                    }
+                    let op = reg.opacity_of(self.get(nx, ny, nz));
+                    let cost = if dy == -1 && op == 0 { 0 } else { op.max(1) };
+                    let nv = v.saturating_sub(cost);
+                    let hdist = (nx - x).abs() + (nz - z).abs() + (y - ny).max(0);
+                    if i32::from(nv) > i32::from(s0) + hdist {
+                        let ni = idx(nx, ny, nz);
+                        if nv > grid[ni] {
+                            grid[ni] = nv;
+                            buckets[nv as usize].push((nx, ny, nz));
+                        }
+                    }
+                }
+            }
+        }
+        grid[idx(x, y, z)].max(s0)
     }
     pub(crate) fn out_of_h(&self, y: i32) -> bool {
         // `Level.isOutsideBuildHeight`: the *world* window. A feature may legitimately

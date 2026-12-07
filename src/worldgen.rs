@@ -15167,18 +15167,22 @@ impl Gen {
         let lava_st = self.lava_st;
         let top = self.min_y + self.height - 1;
         let has_aq = self.aq.is_some();
-        let probe_cap = if has_aq {
-            (self.sea + 4).min(top)
-        } else {
-            self.sea.min(top)
-        };
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let sy = cc.surf[lz * 16 + lx] as i32;
                 let mut wt = sy;
+                let wx = cx * 16 + lx as i32;
+                let wz = cz * 16 + lz as i32;
+                let probe_cap = if has_aq {
+                    let prelim = self.prelim_est(wx, wz);
+                    self.sea
+                        .max(prelim.saturating_add(8))
+                        .saturating_add(4)
+                        .min(top)
+                } else {
+                    self.sea.min(top)
+                };
                 if sy < probe_cap {
-                    let wx = cx * 16 + lx as i32;
-                    let wz = cz * 16 + lz as i32;
                     let mut yy = probe_cap;
                     while yy > sy {
                         let aq = if has_aq {

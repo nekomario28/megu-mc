@@ -213,6 +213,17 @@ impl Xor {
         x.legacy = true;
         x
     }
+    /// `WorldgenRandom.setSeed(long)` (`dzx.b(J)`): re-seeds the underlying
+    /// `XoroshiroRandomSource` (`dzz.b(J)`) without clearing `LegacyRandomSource`'s
+    /// inherited `MarsagliaPolarGaussian` cache (`self.g`), so an odd Gaussian count in
+    /// one feature (e.g. `dripstone_cluster`) carries its paired sample into the next
+    /// feature (`pointed_dripstone`) of the same `applyBiomeDecoration` pass.
+    pub(crate) fn reseed_worldgen(&mut self, seed: u64) {
+        let fresh = Self::seed_worldgen(seed);
+        self.lo = fresh.lo;
+        self.hi = fresh.hi;
+        self.legacy = true;
+    }
     /// Non-consuming observation; unlike nextLong this must not move the stream.
     #[cfg(test)]
     pub(crate) fn state128(&self) -> (u64, u64) {
