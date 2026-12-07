@@ -47,7 +47,7 @@ fn sin_table() -> &'static [f32; 65536] {
     T.get_or_init(|| {
         let mut t = Box::new([0.0f32; 65536]);
         for (i, v) in t.iter_mut().enumerate() {
-            *v = (i as f64 * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32;
+            *v = crate::jmath::sin(i as f64 * std::f64::consts::PI * 2.0 / 65536.0) as f32;
         }
         t
     })

@@ -45,7 +45,7 @@ fn marsaglia(next_double: &mut impl FnMut() -> f64, spare: &mut Option<f64>) -> 
         if s >= 1.0 || s == 0.0 {
             continue;
         }
-        let m = (-2.0 * s.ln() / s).sqrt();
+        let m = (-2.0 * crate::jmath::log(s) / s).sqrt();
         *spare = Some(v2 * m);
         return v1 * m;
     }

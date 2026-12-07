@@ -28983,7 +28983,7 @@ fn dwal_save_checkpointed(
     // The epoch is read before the write: an edit that lands while the
     // snapshot serializes still counts as unsaved, so the dirty-epoch gate
     // can only ever under-skip, never lose a change.
-    let _writer = SAVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let writer = SAVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     SAVE_GUARD.with(|g| g.set(true));
     struct Reset;
@@ -29005,6 +29005,7 @@ fn dwal_save_checkpointed(
     .map_err(|e| e.to_string())?;
     drop(save);
     write(snapshot)?;
+    drop(writer);
     let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut journal = live_dwal().lock().unwrap_or_else(|e| e.into_inner());
     // If any persisted mutation landed while the snapshot was being written,

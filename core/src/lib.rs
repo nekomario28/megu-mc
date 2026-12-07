@@ -495,6 +495,7 @@ pub mod hw_adaptive_engine;
 pub mod id;
 pub mod i18n;
 pub mod intern;
+pub mod jmath;
 pub mod json;
 pub mod landlock_sandbox;
 pub mod linux_desktop;

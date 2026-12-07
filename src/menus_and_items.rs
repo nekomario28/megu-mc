@@ -2029,6 +2029,7 @@ fn ensure_drop_cells() {
             .or_default()
             .push(snap);
     }
+    drop(dims);
     let mut dc = drop_cells().lock().unwrap_or_else(|e| e.into_inner());
     dc.len = len;
     dc.mark = mark;
@@ -4806,14 +4807,28 @@ fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
 /// The count is read back out of the row's own projection, so a merge that joined
 /// this orb earlier in the tick is not undone by the take.
 fn xp_orb_spend_unit(eid: i32, player_eid: i32) -> bool {
-    let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = rows.iter().position(|x| x.eid == eid) else {
-        return false;
-    };
-    let mut model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
-    let mut pool = xp_orbs::XpOrbPool::from_orbs(vec![xp_orb_of(&rows[at], &model)]);
-    let Some(pickup) = pool.pick_up(eid, &mut xp_orbs::PickupCooldown::new()) else {
-        return false;
+    let gone = {
+        let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = rows.iter().position(|x| x.eid == eid) else {
+            return false;
+        };
+        let mut model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = xp_orbs::XpOrbPool::from_orbs(vec![xp_orb_of(&rows[at], &model)]);
+        let Some(pickup) = pool.pick_up(eid, &mut xp_orbs::PickupCooldown::new()) else {
+            return false;
+        };
+        if pickup.orb_gone {
+            rows.remove(at);
+            model.remove(&eid);
+            true
+        } else {
+            let left = pool.orbs()[0];
+            // `Xp.val` is points, so the row loses one unit's `value` rather than the
+            // whole total a merged orb carries.
+            rows[at].val = (left.value * left.count) as i16;
+            model.insert(eid, left);
+            false
+        }
     };
     take_xp_delays()
         .lock()
@@ -4821,17 +4836,7 @@ fn xp_orb_spend_unit(eid: i32, player_eid: i32) -> bool {
         .entry(player_eid)
         .or_default()
         .arm();
-    if pickup.orb_gone {
-        rows.remove(at);
-        model.remove(&eid);
-        return true;
-    }
-    let left = pool.orbs()[0];
-    // `Xp.val` is points, so the row loses one unit's `value` rather than the
-    // whole total a merged orb carries.
-    rows[at].val = (left.value * left.count) as i16;
-    model.insert(eid, left);
-    false
+    gone
 }
 
 fn drop_tick() {
@@ -4840,7 +4845,8 @@ fn drop_tick() {
     // cell build, the neighbourhood walk or the despawn pass.
     let __prof = tickprof::enabled();
     let mut __t = __prof.then(std::time::Instant::now);
-    let region = region_guard();
+    let hot = region_guard().hot.clone();
+    let is_hot = |x: i32, z: i32| hot.contains(&(x.div_euclid(16), z.div_euclid(16)));
     // A spawn burst (explosion coalesced stacks, a farm's loot stream)
     // collapses into its older neighbours before the pickup scan sees it.
     drop_merge_pending();
@@ -4876,7 +4882,7 @@ fn drop_tick() {
             })
             .collect();
         for (d_eid, drop_dim, dx, dz, d_target, d_aabb) in ds.iter() {
-            if !region.is_hot(*dx as i32, *dz as i32) {
+            if !is_hot(*dx as i32, *dz as i32) {
                 continue;
             }
             for (c, &(spectator, alive, player_dim, player_aabb)) in cls.iter().zip(touches.iter()) {
@@ -5080,7 +5086,7 @@ fn drop_tick() {
         let mut dp = drops().lock().unwrap_or_else(|e| e.into_inner());
         let life = server_ticks(DROP_LIFE_GT) as i32;
         for d in dp.iter_mut() {
-            if region.is_hot(d.x as i32, d.z as i32) {
+            if is_hot(d.x as i32, d.z as i32) {
                 d.age += 1;
             }
         }
@@ -5112,7 +5118,7 @@ fn drop_tick() {
                     dp.iter()
                         .filter(|d| {
                             !drop_fireproof(d.item, &d.comps)
-                                && region.is_hot(d.x as i32, d.z as i32)
+                                && is_hot(d.x as i32, d.z as i32)
                                 && breg().is_some_and(|reg| {
                                     drop_burns_at(reg.name_of(block_at_dim(
                                         drop_dim_in(&dims, d.eid),
@@ -25181,33 +25187,55 @@ mod f2_hopper_furnace_tests {
                 .iter()
                 .map(|&(dim, x, y, z)| ((dim, x, y, z), block_at_dim(dim, x, y, z)))
                 .collect();
+            let containers =
+                std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
+            let furnaces =
+                std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
             let furnace_due = std::mem::replace(
                 &mut *furnace_due_queue()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()),
                 tick_queue::DueMachineQueue::new(),
             );
+            let recipes =
+                std::mem::take(&mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner()));
+            let furnace_seq = FURNACE_TICK_SEQ.swap(0, Ordering::Relaxed);
+            let furnace_visits = FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed);
+            let content_revision = CONTENT_REVISION.swap(0, Ordering::Relaxed);
+            let region = test_region();
+            let hoppers =
+                std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+            let dim_hoppers =
+                std::mem::take(&mut *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+            let hopper_queue = std::mem::replace(
+                &mut *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()),
+                tick_queue::TickQueue::new(),
+            );
+            let dim_hopper_queues = std::mem::take(
+                &mut *dim_hopper_queues()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let backoff =
+                std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+            let hopper_sleep =
+                std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
             let saved = Self {
                 blocks: old_blocks,
-                containers: std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner())),
-                furnaces: std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner())),
+                containers,
+                furnaces,
                 furnace_due,
-                recipes: std::mem::take(&mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner())),
-                furnace_seq: FURNACE_TICK_SEQ.swap(0, Ordering::Relaxed),
-                furnace_visits: FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed),
-                content_revision: CONTENT_REVISION.swap(0, Ordering::Relaxed),
-                region: test_region(),
-                hoppers: std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner())),
-                dim_hoppers: std::mem::take(&mut *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner())),
-                hopper_queue: std::mem::replace(
-                    &mut *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()),
-                    tick_queue::TickQueue::new(),
-                ),
-                dim_hopper_queues: std::mem::take(
-                    &mut *dim_hopper_queues().lock().unwrap_or_else(|e| e.into_inner()),
-                ),
-                backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
-                hopper_sleep: std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner())),
+                recipes,
+                furnace_seq,
+                furnace_visits,
+                content_revision,
+                region,
+                hoppers,
+                dim_hoppers,
+                hopper_queue,
+                dim_hopper_queues,
+                backoff,
+                hopper_sleep,
             };
             let hot = warm.clone();
             set_test_region(hot, warm);
