@@ -18483,6 +18483,8 @@ struct LiveRedstoneState {
     ticks: BinaryHeap<LiveRedstoneTick>,
     pending: BTreeMap<(RsPos, u32), u64>,
     sequence: u64,
+    /// Transient sculk vibrations staged for the active redstone pass.
+    sculk_vibrations: BTreeMap<RsPos, RsSculkVibration>,
     /// Compiled dust topology from the last pass, reusable while every
     /// covered section revision holds (`live_wire_settle`).
     netlist: Option<LiveWireNetlist>,
@@ -18769,6 +18771,10 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         // furnaces, in whichever dimension this pass runs in.
         self.state_at(pos);
         live_comparator_signal_at(self.dim, x, y, z)
+    }
+
+    fn sculk_vibration(&self, pos: RsPos) -> Option<RsSculkVibration> {
+        self.state.sculk_vibrations.get(&pos).cloned()
     }
 
     fn apply_redstone_change(&mut self, pos: RsPos, state: u32, comparator_output: Option<u8>) {
@@ -19132,6 +19138,137 @@ fn commit_live_redstone_effects(
     }
     for RsPos(x, y, z) in note_blocks {
         note_block_play_effect_dim(dim, (x, y, z));
+    }
+}
+
+fn sculk_vibration_wool_occluded(
+    reg: &BReg,
+    dim: DimId,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+) -> bool {
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let steps = (dist * 4.0).ceil().max(1.0) as i32;
+    let start_cell = (from.0.floor() as i32, from.1.floor() as i32, from.2.floor() as i32);
+    let end_cell = (to.0.floor() as i32, to.1.floor() as i32, to.2.floor() as i32);
+    for step in 1..steps {
+        let t = f64::from(step) / f64::from(steps);
+        let cell = (
+            (from.0 + dx * t).floor() as i32,
+            (from.1 + dy * t).floor() as i32,
+            (from.2 + dz * t).floor() as i32,
+        );
+        if cell == start_cell || cell == end_cell {
+            continue;
+        }
+        let st = block_at_dim(dim, cell.0, cell.1, cell.2);
+        let name = reg.name_of(st);
+        if name.ends_with("_wool") || name.ends_with("_carpet") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dispatch a game-event vibration (e.g. `block_place`, frequency 13) to every
+/// inactive `sculk_sensor` (within 8 blocks) and `calibrated_sculk_sensor`
+/// (within 16 blocks) in `dim`, updating its `sculk_sensor_phase`/`power`,
+/// scheduling the vanilla active->cooldown->inactive ticks, and settling
+/// adjacent redstone wires and devices.
+fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &str) {
+    let Some(reg) = breg() else { return };
+    if rs_sculk_frequency(event).is_none() {
+        return;
+    }
+    let (bx, by, bz) = (
+        origin.0.floor() as i32,
+        origin.1.floor() as i32,
+        origin.2.floor() as i32,
+    );
+    let cx_min = (bx - 16) >> 4;
+    let cx_max = (bx + 16) >> 4;
+    let cz_min = (bz - 16) >> 4;
+    let cz_max = (bz + 16) >> 4;
+    let mut sensors: Vec<(RsPos, f64)> = Vec::new();
+    for cx in cx_min..=cx_max {
+        for cz in cz_min..=cz_max {
+            let guard = world().read(&(dim, cx, cz));
+            let Some(chunk) = guard.get(&(dim, cx, cz)) else {
+                continue;
+            };
+            for (&idx, &st) in chunk.iter() {
+                let name = reg.name_of(st);
+                let range = match name {
+                    "minecraft:sculk_sensor" => 8.0,
+                    "minecraft:calibrated_sculk_sensor" => 16.0,
+                    _ => continue,
+                };
+                if reg.get_prop(st, "sculk_sensor_phase").as_deref() != Some("inactive") {
+                    continue;
+                }
+                let sx = (cx << 4) + (idx & 15) as i32;
+                let sz = (cz << 4) + ((idx >> 4) & 15) as i32;
+                let sy = MIN_Y + (idx >> 8) as i32;
+                if (sy - by).abs() > 16 {
+                    continue;
+                }
+                let dx = f64::from(sx) + 0.5 - origin.0;
+                let dy = f64::from(sy) + 0.5 - origin.1;
+                let dz = f64::from(sz) + 0.5 - origin.2;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist <= range {
+                    sensors.push((RsPos(sx, sy, sz), dist));
+                }
+            }
+        }
+    }
+    for (sensor_pos @ RsPos(sx, sy, sz), dist) in sensors {
+        let occluded = sculk_vibration_wool_occluded(
+            reg,
+            dim,
+            origin,
+            (f64::from(sx) + 0.5, f64::from(sy) + 0.5, f64::from(sz) + 0.5),
+        );
+        let vibration = RsSculkVibration {
+            event: event.to_owned(),
+            distance: dist,
+            wool_occluded: occluded,
+            emitter_no_physics: false,
+        };
+        let before = block_at_dim(dim, sx, sy, sz);
+        {
+            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            dimensions
+                .entry(dim)
+                .or_default()
+                .sculk_vibrations
+                .insert(sensor_pos, vibration);
+        }
+        run_redstone_pass(dim, sensor_pos, None);
+        {
+            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = dimensions.get_mut(&dim) {
+                state.sculk_vibrations.remove(&sensor_pos);
+            }
+        }
+        let after = block_at_dim(dim, sx, sy, sz);
+        if after != before {
+            // Re-settle neighbors now that the sensor's active power is committed.
+            run_redstone_pass(dim, sensor_pos, None);
+            if reg.get_prop(after, "waterlogged").as_deref() != Some("true") {
+                play_world_sound(
+                    dim,
+                    "block.sculk_sensor.clicking",
+                    SOUND_SOURCE_BLOCKS,
+                    f64::from(sx) + 0.5,
+                    f64::from(sy) + 0.5,
+                    f64::from(sz) + 0.5,
+                    1.0,
+                    1.0,
+                );
+            }
+        }
     }
 }
 
@@ -21026,6 +21163,17 @@ fn try_live_block_placement(
     }
     if let Some(state) = placed_state {
         apply_placed_fluid_hooks(dim, tx, ty, tz, state);
+        if matches!(
+            reg.name_of(state),
+            "minecraft:carved_pumpkin" | "minecraft:jack_o_lantern"
+        ) {
+            live_construct_golem(dim, (tx, ty, tz));
+        }
+        dispatch_sculk_sensor_vibration(
+            dim,
+            (f64::from(tx) + 0.5, f64::from(ty) + 0.5, f64::from(tz) + 0.5),
+            "block_place",
+        );
     }
     // `BlockItem.place` → `World.playSound(player, pos, group.getPlaceSound(),
     // BLOCKS, (group.volume+1)/2, group.pitch*0.8)` at the target cell's centre,
@@ -42572,5 +42720,235 @@ mod w10_root_parity_main_tests {
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
         set_test_region(old_hot, old_warm);
+    }
+
+    #[test]
+    fn wave48_dispenser_tnt_broadcasts_add_entity_and_tracks_seen() {
+        let _guard = world_guard();
+        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tnts = std::mem::take(&mut *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()));
+
+        let (near_c, mut near_rx) = effect_tests::client_pair();
+        *near_c.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *near_c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, 12.5, 0.0, 0.0, true);
+        let near = Arc::new(near_c);
+
+        let (far_c, mut far_rx) = effect_tests::client_pair();
+        *far_c.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *far_c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, 12.5, 0.0, 0.0, true);
+        let far = Arc::new(far_c);
+
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(near.clone());
+        clients().lock().unwrap_or_else(|e| e.into_inner()).push(far.clone());
+
+        dispense_spawn_primed_tnt(DimId::Overworld, 10.5, 70.0, 10.5);
+
+        let tnt_eid = dispense_tnts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|t| t.eid);
+        let mut near_buf = Vec::new();
+        let _ = near_rx.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+        let _ = std::io::Read::read_to_end(&mut near_rx, &mut near_buf);
+        let mut far_buf = Vec::new();
+        let _ = far_rx.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+        let _ = std::io::Read::read_to_end(&mut far_rx, &mut far_buf);
+
+        let near_seen = near.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let far_seen = far.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()) = old_tnts;
+        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
+
+        let eid = tnt_eid.expect("dispensed primed TNT must be tracked");
+        assert!(near_seen.contains(&eid), "nearby Overworld client must track dispensed TNT");
+        assert!(!far_seen.contains(&eid), "wrong-dimension client must not track dispensed TNT");
+        // Verify first packet on wire is S2C 0x01 (add_entity).
+        let mut sl = near_buf.as_slice();
+        let len = read_varint(&mut sl).expect("frame length") as usize;
+        let mut frame = &sl[..len];
+        let pid = read_varint(&mut frame).expect("packet id");
+        assert_eq!(pid, 0x01, "dispenser TNT must emit S2C add_entity (0x01)");
+        assert!(far_buf.is_empty(), "wrong-dimension client must receive no spawn packet");
+    }
+
+    #[test]
+    fn wave48_chiseled_bookshelf_packet_hit_inserts_slots_and_updates_comparator() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(book_item) = name_to_item("book") else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_410_000, 140, 9_410_000);
+        let key = (dim, bx, by, bz);
+        let prev = block_at_dim(dim, bx, by, bz);
+
+        let shelf_state = reg.with_prop(
+            reg.state_of("minecraft:chiseled_bookshelf", None),
+            "facing",
+            "south",
+        );
+        set_block_dim(dim, bx, by, bz, shelf_state);
+        live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_entry(key);
+
+        let (c, _rx) = effect_tests::client_pair();
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        // Look direction deliberately misses the block so only packet_hit resolves the slot.
+        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 1.5, 180.0, 10.0, true);
+        c.inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (book_item, 4, Vec::new()));
+
+        let ok0 = open_live_block_menu_for_hit(
+            &c,
+            key,
+            block_at_dim(dim, bx, by, bz),
+            0,
+            true,
+            Some((RsDir::South, [0.15, 0.8, 1.0])),
+        );
+        let st1 = block_at_dim(dim, bx, by, bz);
+        let sig1 = live_comparator_signal_at(dim, bx, by, bz);
+        let count1 = c
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&36)
+            .map_or(0, |s| s.1);
+
+        let ok1 = open_live_block_menu_for_hit(
+            &c,
+            key,
+            st1,
+            0,
+            true,
+            Some((RsDir::South, [0.5, 0.8, 1.0])),
+        );
+        let st2 = block_at_dim(dim, bx, by, bz);
+        let sig2 = live_comparator_signal_at(dim, bx, by, bz);
+
+        live_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_entry(key);
+        set_block_dim(dim, bx, by, bz, prev);
+
+        assert!(ok0 && ok1, "packet-hit bookshelf clicks must succeed");
+        assert_eq!(count1, 3, "inserting one book must decrement stack 4 -> 3");
+        assert_eq!(reg.get_prop(st1, "slot_0_occupied").as_deref(), Some("true"));
+        assert_eq!(sig1, Some(1), "slot 0 interaction must report comparator signal 1");
+        assert_eq!(reg.get_prop(st2, "slot_1_occupied").as_deref(), Some("true"));
+        assert_eq!(sig2, Some(2), "slot 1 interaction must report comparator signal 2");
+    }
+
+    #[test]
+    fn wave48_golem_summon_clears_and_queues_block_updates_for_all_pattern_blocks() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_420_000, 140, 9_420_000);
+        let air = reg.state_of("minecraft:air", None);
+        let snow = reg.state_of("minecraft:snow_block", None);
+        let iron = reg.state_of("minecraft:iron_block", None);
+        let pumpkin = reg.state_of("minecraft:carved_pumpkin", None);
+
+        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_pending = std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+
+        let snow_cells = [(bx, by, bz), (bx, by + 1, bz), (bx, by + 2, bz)];
+        set_block_dim(dim, bx, by, bz, snow);
+        set_block_dim(dim, bx, by + 1, bz, snow);
+        set_block_dim(dim, bx, by + 2, bz, pumpkin);
+        let snow_mob = live_construct_golem(dim, (bx, by + 2, bz));
+
+        let ix = bx + 6;
+        let iron_cells = [
+            (ix, by, bz),
+            (ix, by + 1, bz),
+            (ix - 1, by + 1, bz),
+            (ix + 1, by + 1, bz),
+            (ix, by + 2, bz),
+        ];
+        set_block_dim(dim, ix, by, bz, iron);
+        set_block_dim(dim, ix, by + 1, bz, iron);
+        set_block_dim(dim, ix - 1, by + 1, bz, iron);
+        set_block_dim(dim, ix + 1, by + 1, bz, iron);
+        set_block_dim(dim, ix, by + 2, bz, pumpkin);
+        let iron_mob = live_construct_golem(dim, (ix, by + 2, bz));
+
+        let queued = pending_blocks().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let all_air = snow_cells
+            .iter()
+            .chain(iron_cells.iter())
+            .all(|&(x, y, z)| block_at_dim(dim, x, y, z) == air);
+        let all_queued = snow_cells.iter().chain(iron_cells.iter()).all(|&(x, y, z)| {
+            let key = (dim, x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
+            let local = (((x & 15) << 8) | ((z & 15) << 4) | (y & 15)) as u16;
+            queued.get(&key).and_then(|m| m.get(&local)) == Some(&air)
+        });
+
+        for &(x, y, z) in snow_cells.iter().chain(iron_cells.iter()) {
+            set_block_dim(dim, x, y, z, air);
+        }
+        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = old_mobs;
+        *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()) = old_pending;
+
+        assert!(snow_mob.is_some(), "snow golem must spawn");
+        assert!(iron_mob.is_some(), "iron golem must spawn");
+        assert!(all_air, "all golem pattern blocks must be cleared to air");
+        assert!(all_queued, "all cleared golem pattern blocks must be queued for client block updates");
+    }
+
+    #[test]
+    fn wave48_sculk_sensor_vibration_activates_sensor_and_powers_adjacent_wire() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_430_000, 140, 9_430_000);
+        let air = reg.state_of("minecraft:air", None);
+        let sensor = reg.state_of("minecraft:sculk_sensor", None);
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+        let wool = reg.state_of("minecraft:white_wool", None);
+
+        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        set_block_dim(dim, bx, by, bz, sensor);
+        set_block_dim(dim, bx + 1, by, bz, wire);
+        set_block_dim(dim, bx, by, bz + 1, air);
+
+        // Wool-occluded vibration must not activate the sensor.
+        set_block_dim(dim, bx, by, bz + 1, wool);
+        dispatch_sculk_sensor_vibration(
+            dim,
+            (f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz + 2) + 0.5),
+            "block_place",
+        );
+        let occluded_phase = reg.get_prop(block_at_dim(dim, bx, by, bz), "sculk_sensor_phase");
+
+        // Unoccluded block_place 2 blocks away must activate the sensor and power adjacent wire.
+        set_block_dim(dim, bx, by, bz + 1, air);
+        dispatch_sculk_sensor_vibration(
+            dim,
+            (f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz + 2) + 0.5),
+            "block_place",
+        );
+        let active_st = block_at_dim(dim, bx, by, bz);
+        let wire_st = block_at_dim(dim, bx + 1, by, bz);
+
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx + 1, by, bz, air);
+        set_block_dim(dim, bx, by, bz + 1, air);
+        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+
+        assert_eq!(occluded_phase.as_deref(), Some("inactive"), "wool must occlude sculk vibration");
+        assert_eq!(reg.get_prop(active_st, "sculk_sensor_phase").as_deref(), Some("active"));
+        let sp = reg.get_prop(active_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        let wp = reg.get_prop(wire_st, "power").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        assert!(sp > 0, "active sculk_sensor must emit power > 0 (got {sp})");
+        assert!(wp > 0, "adjacent redstone_wire must be powered > 0 (got {wp})");
     }
 }

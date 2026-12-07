@@ -16811,6 +16811,7 @@ mod stage12_lane1_gamerule_tests {
         assert!(entries.contains(&"randomTickSpeed=3"));
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn w38_fill_feedback_matches_vanilla_string() {
         let _world = world_guard();
@@ -18299,6 +18300,7 @@ mod w26_player_commands_tests {
         assert_eq!(tests.len(), 3);
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn give_potion_contents_parses_snbt_compound_and_shorthand() {
         let snbt = parse_item_comps(

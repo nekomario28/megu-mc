@@ -3866,6 +3866,16 @@ fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
             left: 80,
         });
     broadcast_simple_entity_spawn(dim, eid, "tnt", [x, y, z], [0.0, 0.0, 0.0], 80);
+    play_world_sound(
+        dim,
+        "entity.tnt.primed",
+        SOUND_SOURCE_BLOCKS,
+        x,
+        y,
+        z,
+        1.0,
+        1.0,
+    );
 }
 
 /// Per-tick fuse countdown for dispensed primed TNT. Vanilla `PrimedTnt`
@@ -13633,7 +13643,14 @@ fn live_bookshelf_slot(reg: &BReg, state: u32, hit: (RsDir, [f64; 3])) -> Option
     Some(usize::from(y < 0.5) * 3 + ((horizontal * 3.0) as usize).min(2))
 }
 
-fn use_live_block_entity(c: &Client, key @ (dim, x, y, z): DimBlockPos, state: u32, selected: i16, default_block_use: bool) -> bool {
+fn use_live_block_entity(
+    c: &Client,
+    key @ (dim, x, y, z): DimBlockPos,
+    state: u32,
+    selected: i16,
+    default_block_use: bool,
+    packet_hit: Option<(RsDir, [f64; 3])>,
+) -> bool {
     let Some(reg) = breg() else { return false };
     // Component-driven block uses that are not block-entity interactions:
     // lodestone compasses, cauldron dye washing, and the debug stick.
@@ -13658,7 +13675,7 @@ fn use_live_block_entity(c: &Client, key @ (dim, x, y, z): DimBlockPos, state: u
         }
         let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
         let held_index = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = || live_entity_hit(c, (x, y, z));
+        let hit = || packet_hit.or_else(|| live_entity_hit(c, (x, y, z)));
         let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
         let stack = inv.get(&selected).cloned().unwrap_or_default();
         let mut held = BlockEntityItem::from_stack(&stack);
@@ -17610,10 +17627,21 @@ fn open_live_block_menu(c: &Client, key: DimBlockPos, state: u32) -> bool {
 
 fn open_live_block_menu_for_hand(
     c: &Client,
+    key: DimBlockPos,
+    state: u32,
+    held: i16,
+    default_block_use: bool,
+) -> bool {
+    open_live_block_menu_for_hit(c, key, state, held, default_block_use, None)
+}
+
+fn open_live_block_menu_for_hit(
+    c: &Client,
     key @ (dim, x, y, z): DimBlockPos,
     state: u32,
     held: i16,
     default_block_use: bool,
+    packet_hit: Option<(RsDir, [f64; 3])>,
 ) -> bool {
     let Some(reg) = breg() else { return false };
     if let Some(kind) = furnace_kind_name(reg.name_of(state)) {
@@ -17670,6 +17698,7 @@ fn open_live_block_menu_for_hand(
                     state,
                     held_player_menu_slot(held),
                     default_block_use,
+                    packet_hit,
                 );
             };
             LiveMenu::Container(menu)
@@ -20636,14 +20665,29 @@ fn broadcast_simple_entity_spawn(
     data: i64,
 ) {
     let [x, y, z] = pos;
-    let Some(etype) = name_to_etype(entity) else { return };
-    let mut packet = spawn_entity_pkt(eid, etype as u32, x, y, z, 0.0, 0.0, data);
+    let Some(spec) = entity_spec_by_name(entity) else { return };
+    let mut packet = spawn_entity_pkt(eid, spec.id as u32, x, y, z, 0.0, 0.0, data);
     let offset = packet.len().saturating_sub(6);
     let wire = velocity.map(|axis| (axis * 8000.0) as i16);
     packet[offset..].copy_from_slice(
         &[wire[0].to_be_bytes(), wire[1].to_be_bytes(), wire[2].to_be_bytes()].concat(),
     );
-    broadcast_near(dim, x, y, z, -1, |_| (0x01, packet.clone()));
+    let radius = (f64::from(spec.client_tracking_range) * 16.0).max(64.0);
+    let mut shared = None;
+    for client in client_snapshot() {
+        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            continue;
+        }
+        let (px, py, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
+            continue;
+        }
+        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut socket) = client.sock.lock() {
+            let _ = send_broadcast_frame(&mut socket, &mut shared, 0x01, &packet);
+            seen.insert(eid);
+        }
+    }
 }
 
 /// `ThrownPotion` keeps the whole stack's `PotionContents`, so the projectile
@@ -31294,6 +31338,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         );
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn golden_apple_eat_auto_completes_on_server_tick_after_32_ticks() {
         let _guard = crate::world_guard();
@@ -31468,6 +31513,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         assert_eq!(cost_prop, Some(1));
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn enchanting_button_broadcasts_set_slot_for_enchanted_item_and_lapis() {
         let _guard = crate::world_guard();

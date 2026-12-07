@@ -4032,8 +4032,10 @@ fn live_construct_golem(dim: DimId, pumpkin: BlockPos) -> Option<Arc<Mob>> {
         if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= MOB_CAP {
             return None;
         }
+        let air = reg.state_of("minecraft:air", None);
         for (x, y, z) in blocks {
-            set_block_dim(dim, x, y, z, reg.state_of("minecraft:air", None));
+            set_block_dim(dim, x, y, z, air);
+            note_block_update_dim(dim, x, y, z, air);
         }
         let mob = new_live_mob(
             spec.id, dim,

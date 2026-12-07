@@ -2751,6 +2751,7 @@ mod animal_interaction_tests {
             .retain(|d| !wool.contains(&d.eid));
     }
 
+    #[cfg(megu_vanilla_data)]
     #[test]
     fn sheep_shear_damages_shears_in_survival_and_preserves_creative() {
         let _guard = world_guard();

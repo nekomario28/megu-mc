@@ -827,14 +827,17 @@ fn gamerule_commands_query_and_set_all_vanilla_rules() {
     for rule in VANILLA_1211_GAMERULES {
         let query = |command: &str| run_command_ctx(&ctx, command, &mut None);
         let original = query(&format!("/gamerule {}", rule.name));
-        let (_, previous) = original.split_once(" = ").expect(&original);
+        let (_, previous) = original.split_once(" is currently set to: ").expect(&original);
         let new_value = match rule.kind {
             GameRuleKind::Bool => if previous == "true" { "false" } else { "true" },
             GameRuleKind::Int => "17",
         };
         let result = query(&format!("/gamerule {} {}", rule.name, new_value));
         assert!(result.ends_with(new_value), "{result}");
-        assert_eq!(query(&format!("/gamerule {}", rule.name)), format!("{} = {}", rule.name, new_value));
+        assert_eq!(
+            query(&format!("/gamerule {}", rule.name)),
+            format!("Gamerule {} is currently set to: {}", rule.name, new_value)
+        );
         query(&format!("/gamerule {} {}", rule.name, previous));
     }
 }

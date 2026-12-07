@@ -22727,7 +22727,25 @@ fn play_c2s_world_interaction(
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(me.eid, (dim, x, y, z));
             }
-            if (block_use && open_live_block_menu_for_hand(&me, (dim, x, y, z), clicked, held_slot, default_block_use))
+            let packet_hit = match face {
+                0 => Some(RsDir::Down),
+                1 => Some(RsDir::Up),
+                2 => Some(RsDir::North),
+                3 => Some(RsDir::South),
+                4 => Some(RsDir::West),
+                5 => Some(RsDir::East),
+                _ => None,
+            }
+            .map(|dir| (dir, [f64::from(cursor.0), f64::from(cursor.1), f64::from(cursor.2)]));
+            if (block_use
+                && open_live_block_menu_for_hit(
+                    &me,
+                    (dim, x, y, z),
+                    clicked,
+                    held_slot,
+                    default_block_use,
+                    packet_hit,
+                ))
                 || (default_block_use && use_redstone_component(&me, (dim, x, y, z), clicked))
             {
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
@@ -23232,6 +23250,11 @@ fn play_c2s_world_interaction(
                             consume_wither_pattern_at(dim, (tx, ty, tz));
                         }
                         dispatch_player_shrieker_vibration(&me, (tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5));
+                        dispatch_sculk_sensor_vibration(
+                            dim,
+                            (tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5),
+                            "block_place",
+                        );
                     }
                 }
             }
