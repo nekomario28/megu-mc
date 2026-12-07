@@ -2159,6 +2159,7 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(megu_vanilla_data)]
     use megu_core::json::JsonValue;
 
     /// The horse coat catalogue is the artifact's `Variant` order, not a
@@ -2184,6 +2185,7 @@ mod tests {
     /// `VanillaOfficialExtras` with a two-entry `painting_variant` registry
     /// catalog — enough to pin the wire-id -> asset-id -> sheet-path chain
     /// without a client jar.
+    #[cfg(megu_vanilla_data)]
     fn painting_extras() -> VanillaOfficialExtras {
         let mut extras = VanillaOfficialExtras::default();
         for (key, asset) in [
@@ -2205,6 +2207,7 @@ mod tests {
     /// name must select that variant's own `textures/painting/<asset>.png`
     /// sheet instead of collapsing every painting onto `kebab.png`.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn painting_variant_resolves_its_own_sheet() {
         let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
         let extras = painting_extras();

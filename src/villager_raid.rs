@@ -3777,6 +3777,12 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
                     pos.1 = dy;
                     pos.2 = dz;
                 }
+                let packet = mounts()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .registry
+                    .encode_set_passengers(mob.eid);
+                broadcast_seen_packet(mob.eid, 0x5f, &packet);
             }
         }
     }

@@ -27182,6 +27182,7 @@ mod tests {
     /// index-17 attack-target metadata) must land on the lit fx lane with
     /// the vanilla atlas windows, never the particle billboard fallback.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn beams_stage_onto_the_lit_fx_lane_with_vanilla_textures() {
         use megu_client::protocol::{ClientPlayEvent, PlayEvent};
 
@@ -28522,6 +28523,7 @@ mod tests {
     /// `F3 + B` / `F3 + G` build the vanilla world-space segment set, and
     /// `F3 + I` names the entity it copies.
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn f3_hitboxes_borders_and_entity_copy_are_wired() {
         let mut live = LiveSession::offline_with_null_audio();
         live.pose = Some(PlayerPose {

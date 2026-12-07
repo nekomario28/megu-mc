@@ -5686,6 +5686,8 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     }
     if let Some(hp) = pet_hp {
         *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
+        let meta = mob_health_metadata(target, hp);
+        broadcast_seen_packet(target, 0x58, &meta);
     }
     if let Some((sitting, tamed)) = pet_update {
         if etype_is(mob.etype, "cat") {
@@ -9366,6 +9368,8 @@ fn commit_live_mob_dimension(
             };
             *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
+            let health_meta = mob_health_metadata(m.eid, hp.max(0.0));
+            broadcast_seen_packet(m.eid, 0x58, &health_meta);
             // `mp` is this mob's `pos` guard, held across the whole iteration:
             // the sound must fire with the coordinates already in hand, since
             // the emit path cannot re-lock `pos` on the same thread.
@@ -21516,7 +21520,22 @@ fn try_live_block_placement(
                 rail_update_at(reg, dim, (tx + dx, ty + dy, tz + dz));
             }
             rail_update_at(reg, dim, (tx, ty, tz));
-            ac_consume_placed_item(c, held);
+            if item_name == "powder_snow_bucket" {
+                if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+                    if let Some(empty_bucket) = name_to_item("minecraft:bucket") {
+                        let slot = 36 + held;
+                        c.inv
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(slot, (empty_bucket, 1, Vec::new()));
+                        inventory_slot_resync(c, slot);
+                    } else {
+                        ac_consume_placed_item(c, held);
+                    }
+                }
+            } else {
+                ac_consume_placed_item(c, held);
+            }
         }
     });
     // `BlockEntity.setChanged` half of the component apply, fired once the save

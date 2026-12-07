@@ -315,7 +315,10 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         return false;
     }
     ignite_creeper(target);
-    damage_inv_slot(me, slot);
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+        damage_inv_slot(me, slot);
+        inventory_slot_resync(me, slot);
+    }
     let (x, y, z, ..) = mobs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -323,8 +326,9 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         .find(|m| m.eid == target)
         .map(|m| *m.pos.lock().unwrap_or_else(|e| e.into_inner()))
         .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
+    let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     play_world_sound(
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+        sound_dim,
         "entity.creeper.primed",
         SOUND_SOURCE_NEUTRAL,
         x,
@@ -1664,8 +1668,9 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                             *p
                         };
+                        let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                         play_world_sound(
-                            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                            sound_dim,
                             "entity.item.break",
                             SOUND_SOURCE_PLAYERS,
                             pxx,
@@ -1928,8 +1933,9 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                         *p
                     };
+                    let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                     play_world_sound(
-                        *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                        sound_dim,
                         "entity.item.break",
                         SOUND_SOURCE_PLAYERS,
                         pxx,
@@ -1952,14 +1958,16 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     false,
                     accepted_damage > 0.0,
                 );
-                let h = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-                if *h <= 0.0 {
+                let hp_now = *m.hp.lock().unwrap_or_else(|e| e.into_inner());
+                if hp_now <= 0.0 {
                     let (mx, my, mz, ..) = {
                         let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
                         *p
                     };
                     dead.push((m.eid, m.etype, mx, my, mz));
                 }
+                let health_meta = mob_health_metadata(m.eid, hp_now.max(0.0));
+                broadcast_seen_packet(m.eid, 0x58, &health_meta);
                 let ha = hurt_anim(m.eid);
                 let _ = send_packet(
                     &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
@@ -4031,5 +4039,110 @@ mod animal_interaction_tests {
         // Forced crouch under a 1.5-block ceiling and forced crawl under a 1-block ceiling.
         assert_eq!(player_hitbox_height_for_pose(false, false, false, false, true), 1.5);
         assert_eq!(player_hitbox_height_for_pose(false, false, false, false, false), 0.6);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w55_creeper_flint_ignite_does_not_self_deadlock_on_client_dim() {
+        let _guard = world_guard();
+        let flint = name_to_item("minecraft:flint_and_steel").expect("flint_and_steel item");
+        let slot = held_player_menu_slot(0);
+        let me = held_client(955_001, slot, flint, 1);
+        let creeper = test_mob(
+            955_002,
+            name_to_etype("minecraft:creeper").expect("creeper etype"),
+            DimId::Overworld,
+        );
+        me.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(creeper.eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(me.clone());
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(creeper.clone());
+
+        // Must complete without self-deadlocking `me.dim` inside `play_world_sound`.
+        assert!(creeper_flint_ignite_interact(&me, creeper.eid, slot));
+        assert!(is_creeper_ignited(creeper.eid));
+
+        forget_mob_meta(creeper.eid);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != creeper.eid);
+        clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.eid != me.eid);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w55_summon_horse_tame_nbt_marks_equine_tamed() {
+        let _guard = world_guard();
+        let horse = test_mob(
+            955_010,
+            name_to_etype("minecraft:horse").expect("horse etype"),
+            DimId::Overworld,
+        );
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(crate::nbt::NbtString::text("Tame"), ExecTag::Byte(1));
+        summon_apply_mob_nbt(&horse, &ExecTag::Compound(fields));
+        assert!(live_equine_tamed(horse.eid));
+
+        live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&horse.eid);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w55_powder_snow_bucket_placement_returns_empty_bucket_in_survival() {
+        let _guard = world_guard();
+        let reg = crate::block_registry::breg().expect("vanilla block registry");
+        let ps_bucket = name_to_item("minecraft:powder_snow_bucket").expect("powder_snow_bucket");
+        let empty_bucket = name_to_item("minecraft:bucket").expect("bucket");
+        let slot = held_player_menu_slot(0);
+        let me = held_client(955_020, slot, ps_bucket, 1);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (955.5, 64.0, 955.5, 0.0, 0.0, true);
+        let stone = reg.state_of("minecraft:stone", None);
+        let air = reg.state_of("minecraft:air", None);
+        set_block_dim(DimId::Overworld, 955, 63, 953, stone);
+        set_block_dim(DimId::Overworld, 955, 64, 953, air);
+
+        let placed = try_live_block_placement(
+            &me,
+            (DimId::Overworld, 955, 63, 953),
+            1,
+            (0.5, 1.0, 0.5),
+            0,
+            ps_bucket,
+            stone,
+        );
+        assert!(placed, "powder_snow_bucket must place powder_snow");
+        assert_eq!(
+            reg.name_of(block_at_dim(DimId::Overworld, 955, 64, 953)),
+            "minecraft:powder_snow"
+        );
+        let held_after = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned();
+        assert_eq!(
+            held_after,
+            Some((empty_bucket, 1, Vec::new())),
+            "survival placement must replace powder_snow_bucket with empty minecraft:bucket"
+        );
+        set_block_dim(DimId::Overworld, 955, 64, 953, air);
+        set_block_dim(DimId::Overworld, 955, 63, 953, air);
     }
 }

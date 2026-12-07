@@ -2420,6 +2420,29 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
     {
         summon_apply_villager_nbt(mob, tag);
     }
+    if let Some(kind) = equine_kind_of(mob.etype) {
+        let tamed = tag
+            .get("Tame")
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0);
+        if tamed {
+            let mut states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(mob.eid).or_insert_with(|| {
+                let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
+                NativeUtilityState::Equine(EquineState::spawned(
+                    kind,
+                    [roll(), roll(), roll()],
+                    [roll(), roll(), roll()],
+                    [roll(), roll()],
+                ))
+            });
+            if let NativeUtilityState::Equine(equine) = state {
+                equine.tamed = true;
+            }
+        }
+    }
 }
 
 /// Parse `VillagerData`, `Xp`, and `Offers.Recipes` from a `/summon villager`

@@ -5463,8 +5463,9 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
                     let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                     *p
                 };
+                let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 play_world_sound(
-                    *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                    sound_dim,
                     "entity.item.break",
                     SOUND_SOURCE_MASTER,
                     pxx,
@@ -21940,8 +21941,9 @@ fn play_c2s_world_interaction(
                         );
                         // vanilla: firing a bow/crossbow wears it
                         if damage_inv_slot(&me, held_player_menu_slot(held_slot)) {
+                            let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                             play_world_sound(
-                                *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                                sound_dim,
                                 "entity.item.break",
                                 SOUND_SOURCE_MASTER,
                                 x,

@@ -7231,6 +7231,8 @@ fn explosion_hurt_entities(
                 *h
             };
             broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
+            let health_meta = mob_health_metadata(mob.eid, hp.max(0.0));
+            broadcast_seen_packet(mob.eid, 0x58, &health_meta);
             mob_hurt_sound_eid(mob.eid);
             if hp > 0.0 {
                 // `Explosion.hurtEntities` pushes every entity in range, not just

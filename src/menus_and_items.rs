@@ -13829,6 +13829,7 @@ fn use_live_block_entity(
         let mut brush_breaks = false;
         let mut event = None;
         let mut inventory_changed = false;
+        let mut sync_block_entity = false;
         let used = {
             let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let Some(entity) = store.at(reg, key, state) else {
@@ -13838,10 +13839,15 @@ fn use_live_block_entity(
                 LiveBlockEntity::Campfire(fire)
                     if reg.get_prop(state, "lit").as_deref() == Some("true") =>
                 {
-                    fire.place(&mut held, |item| {
-                        live_campfire_recipe(item).map(|recipe| recipe.game_ticks as i32)
-                    })
-                        .is_some()
+                    let placed = fire
+                        .place(&mut held, |item| {
+                            live_campfire_recipe(item).map(|recipe| recipe.game_ticks as i32)
+                        })
+                        .is_some();
+                    if placed {
+                        sync_block_entity = true;
+                    }
+                    placed
                 }
                 LiveBlockEntity::Lectern(lectern, _) => {
                     if lectern.place(&mut held) {
@@ -13986,6 +13992,22 @@ fn use_live_block_entity(
             inventory_slot_resync(c, selected);
         }
         update_live_block_entity_state(key, state, next_state);
+        if sync_block_entity {
+            if let Some((_, tag)) = live_block_entity_snapshot(key) {
+                if let Ok(nbt) = crate::nbt::write_network_nbt(&tag) {
+                    if let Some(ty) = crate::block_registry::block_entity_facts()
+                        .and_then(|facts| facts.state_entry(next_state))
+                        .map(|(type_id, _)| type_id)
+                    {
+                        let mut pkt = Vec::new();
+                        write_pos(&mut pkt, key.1, key.2, key.3);
+                        write_varint(&mut pkt, i64::from(ty));
+                        pkt.extend_from_slice(&nbt);
+                        broadcast_chunk_dim_packet(key.0, key.1 >> 4, key.3 >> 4, 0x07, &pkt);
+                    }
+                }
+            }
+        }
         // The interaction mutated the entity's contents (campfire item, book,
         // record, pot item, vault key): vanilla `setChanged` wakes the
         // output-signal neighbours of every non-air block entity. The store

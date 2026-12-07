@@ -20265,9 +20265,11 @@ mod tests {
         RendererError, OFFSCREEN_FORMAT,
     };
     use crate::Camera;
+    #[cfg(megu_vanilla_data)]
+    use megu_client::protocol::EquipmentEntry;
     use megu_client::protocol::{
         decode_chunk_packet, decode_custom_payload_packet, decode_packet_body, encode_packet,
-        write_varint, DecodedMotionPhase, EquipmentEntry, WireReader, CHANNEL_ANIM_V1,
+        write_varint, DecodedMotionPhase, WireReader, CHANNEL_ANIM_V1,
         CHANNEL_MAGIC_V1, CHANNEL_MOTION_V1, CHANNEL_SEASON_V1, CHANNEL_VFX_V1, SSN1_MAGIC,
         SSN1_VERSION,
     };
@@ -22260,6 +22262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn player_subworld_binding_and_mainhand_item_helpers() {
         let (mut live, _tx) = session();
         // An unflagged pose registers in the bank but binds nobody.
@@ -24486,6 +24489,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn play_events_drive_screens_equipment_rigs_and_transfers() {
         let (mut live, _tx) = session();
         live.apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
@@ -24906,6 +24910,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn cem_models_bind_entities_by_pack_stem() {
         let (mut live, _tx) = session();
         live.world
@@ -26600,6 +26605,7 @@ mod tests {
         }
     }
 
+    #[cfg(megu_vanilla_data)]
     fn slot_wire(item_id: i32) -> Vec<u8> {
         let mut wire = Vec::new();
         write_varint(&mut wire, 1);
@@ -26986,6 +26992,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn collect_dynamic_lights_mobs_fire_drops_and_remote_held_items() {
         let (mut live, _tx) = session();
         live.vanilla_plus_cfg.nature.enabled = true;
@@ -27063,6 +27070,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn collect_dynamic_lights_caps_at_wgsl_64_light_budget() {
         let (mut live, _tx) = session();
         live.vanilla_plus_cfg.nature.enabled = true;
