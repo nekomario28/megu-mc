@@ -638,6 +638,7 @@ enum Cf {
 
 pub(crate) struct MultifaceCfg {
     block_id: i32,
+    is_sculk_vein: bool,
     base_state: u32,
     waterlogged_base: u32,
     on: HashSet<String>,
@@ -4110,6 +4111,19 @@ fn spc_spread(
         }
         return match multiface_state(ctx, reg, target, SPC_VEIN, face) {
             Some(st) => {
+                // `MultifaceSpreader$SpreadConfig.placeBlock(..., markForPostprocessing)`:
+                // both `ChargeCursor.update` (`dmu$a.a`) and `SculkVeinBlock.attemptPlaceSculk`
+                // (`dmv.a`) pass `spreader.isWorldGeneration()` (`true`), so every worldgen
+                // sculk vein placement marks `target` for post-processing before `setBlock`.
+                if !ctx.out_of_h(target.1) {
+                    ctx.g.note_mark_source(
+                        target.0,
+                        target.1,
+                        target.2,
+                        crate::worldgen::MarkSrc::Multiface,
+                    );
+                    ctx.mark_shape(target.0, target.1, target.2);
+                }
                 spc_set(ctx, target, st, tag);
                 true
             }
@@ -5943,6 +5957,7 @@ fn p_cave_feature(j: &J, ty: &str) -> Option<Cf> {
             let on_bits = FeatBlockBitset::from_names(reg, on.iter().map(String::as_str));
             Cf::Multiface(Box::new(MultifaceCfg {
                 block_id,
+                is_sculk_vein: name == SPC_VEIN,
                 base_state,
                 waterlogged_base,
                 on,
@@ -7103,7 +7118,12 @@ fn fast_test_pred(
         Pr::Blocks(names) if names.len() == 1 && names[0] == "minecraft:air" => {
             reg.block_id_of(ctx.get(x, y, z)) == Some(ft.air_bid)
         }
-        Pr::Solid => reg.is_solid(ctx.get(x, y, z)),
+        // `SolidPredicate` (`eap.a`) tests `BlockStateBase.isSolid()` (`dtb$a.e()`), where
+        // `minecraft:cobweb` (`forceSolidOn()`) is solid even though `blocksMotion()` is false.
+        Pr::Solid => {
+            let st = ctx.get(x, y, z);
+            reg.is_solid(st) || reg.name_of(st) == "minecraft:cobweb"
+        }
         Pr::Replaceable => reg.is_replaceable(ctx.get(x, y, z)),
         Pr::All(v) => v.iter().all(|p| fast_test_pred(p, reg, ft, ctx, x, y, z)),
         Pr::Any(v) => v.iter().any(|p| fast_test_pred(p, reg, ft, ctx, x, y, z)),
@@ -8355,10 +8375,18 @@ fn multiface_spread(
             (multiface_relative(next, from), to ^ 1),
         ] {
             let cur = ctx.get(target.0, target.1, target.2);
-            if !(reg.is_air(cur)
-                || reg.block_id_of(cur) == Some(cfg.block_id)
-                || (is_water_st(reg, cur) && reg.fluid_name(cur) == "minecraft:water"))
-            {
+            // `MultifaceGrowthFeature.placeGrowthIfPossible` calls `config.placeBlock.getSpreader()`:
+            // for `SculkVeinBlock` (`dmv`), that is `SculkVeinSpreaderConfig` (`dmv$a`), which
+            // rejects sculk/catalyst/moving_piston supports, checks the source corner on wrap-around,
+            // rejects fire/non-water fluids, and accepts `state.canBeReplaced()`.
+            let can_replace = if cfg.is_sculk_vein {
+                spc_vein_can_spread(ctx, reg, p, target, face, cur)
+            } else {
+                reg.is_air(cur)
+                    || reg.block_id_of(cur) == Some(cfg.block_id)
+                    || (is_water_st(reg, cur) && reg.fluid_name(cur) == "minecraft:water")
+            };
+            if !can_replace {
                 continue;
             }
             if let Some(st) = multiface_state_cfg(ctx, reg, target, cfg, face) {
@@ -8366,9 +8394,8 @@ fn multiface_spread(
                     break;
                 }
                 ctx.set(target.0, target.1, target.2, st);
-                // `MultifaceSpreader$SpreadConfig.spread(..., mark=true)`: the bonus spread the
-                // growth feature runs marks the cell it spreads into (`dkz$b`, site 7). The
-                // sculk vein spreader passes `!spreadOnly` (no mark) and does not come here.
+                // `MultifaceSpreader$SpreadConfig.placeBlock(..., mark=true)`: the bonus spread
+                // the growth feature runs marks the cell it spreads into (`dkz$b`, site 7).
                 ctx.g.note_mark_source(
                     target.0,
                     target.1,

@@ -1676,15 +1676,15 @@ fn update_shape<W: TemplateWorld>(
             return air;
         }
     }
-    // `GrowingPlantHeadBlock`/`GrowingPlantBodyBlock.updateShape`: the
-    // attach-direction cell (`growthDirection.getOpposite()`) must be
+    // `GrowingPlantHeadBlock`/`GrowingPlantBodyBlock.updateShape` (`djn.a`/`djm.a`):
+    // the attach-direction cell (`growthDirection.getOpposite()`) must be
     // attachable - the head/body of the same plant or a FULL sturdy face
     // toward the plant - or the plant becomes AIR. A head whose
-    // growth-direction neighbour stops being the same plant turns into the
-    // body block, and a body whose growth-direction neighbour is neither
-    // body nor head turns back into the head. Kelp's `canAttachTo` is the
-    // only override: magma fails it. `direction` == attach direction means
-    // `neighbor` is the support itself.
+    // growth-direction neighbour IS the same plant (head or body) turns into the
+    // body block (`djn.a` @33-72), and a body whose growth-direction neighbour
+    // is neither body nor head turns back into the head (`djm.a` @39-76). Kelp's
+    // `canAttachTo` is the only override: magma fails it. `direction` == attach
+    // direction means `neighbor` is the support itself.
     let growing = match bare {
         "kelp" => Some((1u8, true, "kelp_plant", true)),
         "kelp_plant" => Some((1u8, false, "kelp", true)),
@@ -1699,7 +1699,8 @@ fn update_shape<W: TemplateWorld>(
     if let Some((growth, head, partner, magma_fails)) = growing {
         let attach = growth ^ 1;
         let family = |st: u32| {
-            matches!(reg.name_of(st), "minecraft:kelp" | "minecraft:kelp_plant") && growth == 1
+            matches!(reg.name_of(st), "minecraft:kelp" | "minecraft:kelp_plant")
+                && bare.starts_with("kelp")
                 || matches!(
                     reg.name_of(st),
                     "minecraft:twisting_vines" | "minecraft:twisting_vines_plant"
@@ -1714,12 +1715,18 @@ fn update_shape<W: TemplateWorld>(
                 ) && bare.starts_with("cave")
         };
         if direction == growth && head {
-            if !family(neighbor) && reg.name_of(neighbor) != name {
-                let body = reg.state_of(&format!("minecraft:{partner}"), None);
+            if family(neighbor) {
+                let mut body = reg.state_of(&format!("minecraft:{partner}"), None);
+                if let Some(berries) = reg.get_prop(state, "berries") {
+                    body = reg.with_prop(body, "berries", &berries);
+                }
                 return body;
             }
         } else if direction == growth && !family(neighbor) {
-            let head_st = reg.state_of(&format!("minecraft:{partner}"), None);
+            let mut head_st = reg.state_of(&format!("minecraft:{partner}"), None);
+            if let Some(berries) = reg.get_prop(state, "berries") {
+                head_st = reg.with_prop(head_st, "berries", &berries);
+            }
             return head_st;
         }
         if direction == attach {
@@ -9221,6 +9228,21 @@ mod template_structures_tests {
         assert_eq!(out, kelp, "kelp over a full block under water");
         let out = shape_case(reg, kelp, pos, 0, air, &cells[..]);
         assert_eq!(out, air, "kelp over air dies");
+        // GrowingPlantHeadBlock.updateShape (`djn.a` @33-72): a kelp head whose
+        // growth-direction (UP) neighbour is water stays a head; only a same-family
+        // neighbour (kelp/kelp_plant) converts it into kelp_plant.
+        let kelp_age22 = reg.with_prop(kelp, "age", "22");
+        let kelp_plant = reg.state_of("minecraft:kelp_plant", None);
+        assert_eq!(
+            shape_case(reg, kelp_age22, pos, 1, water, &[]),
+            kelp_age22,
+            "kelp head under water stays kelp head"
+        );
+        assert_eq!(
+            shape_case(reg, kelp_age22, pos, 1, kelp_plant, &[]),
+            kelp_plant,
+            "kelp head below kelp_plant converts to kelp_plant"
+        );
     }
 
     #[test]

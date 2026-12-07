@@ -4375,8 +4375,9 @@ fn falling_booking_is_two_game_ticks_and_support_rescue_cancels_it() {
 }
 
 /// Sand over air falls as a vanilla falling-block entity: the block leaves the world, the
-/// entity integrates `dy -= 0.04` per tick (`y_n = y0 - 0.02 n(n+1)`), and it lands on the
-/// first solid block below. The bytecode contract is evidence/gameplay/falling-vanilla.
+/// entity integrates `dy -= 0.04; y += dy; dy *= 0.98` per tick (vanilla `FallingBlockEntity.tick`
+/// gravity and vertical air drag), and it lands on the first solid block below. The bytecode
+/// contract is evidence/gameplay/falling-vanilla.
 #[cfg(megu_vanilla_data)]
 #[test]
 fn sand_falls_under_vanilla_gravity_until_it_lands() {
@@ -4442,9 +4443,12 @@ fn sand_falls_under_vanilla_gravity_until_it_lands() {
 
     // The exact gravity trace, tick by tick, for the nine airborne ticks.
     let mut expected = (base + 3) as f64;
+    let mut expected_dy = 0.0f64;
     for n in 1..=9 {
         falling_tick();
-        expected -= 0.04 * n as f64;
+        expected_dy -= 0.04;
+        expected += expected_dy;
+        expected_dy *= 0.98;
         let cur = falling().lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(cur.len(), 1, "still in flight at tick {n}");
         assert!(

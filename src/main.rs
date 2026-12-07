@@ -13802,8 +13802,9 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     let epoch = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     let generated = worldgen::peek_generated_leaf_ticks();
+    let has_generated = !generated.is_empty();
     let mut preview = block_ticks().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if !generated.is_empty() {
+    if has_generated {
         preview.unpack_generated(generated, now);
     }
     // Resolve eligible chunks lazily: when the queue is empty `collect`
@@ -13818,7 +13819,7 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
         return ScheduledBlockReadPrelude {
             epoch,
             states: HashMap::new(),
-            none_due: true,
+            none_due: !has_generated,
         };
     }
     const STRIDE: usize = 7;

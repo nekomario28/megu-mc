@@ -1302,6 +1302,10 @@ pub(crate) fn can_place(reg: &BReg, ctx: &mut FC, name: &str, x: i32, y: i32, z:
         // gates the write on `BlockState.canSurvive`, so the RNG stream is unchanged by
         // the refusal - only the writes were missing.
         "minecraft:dead_bush" => reg.in_tag(below, "minecraft:dead_bush_may_place_on"),
+        // `CarpetBlock.canSurvive` (`dgp.a(dtc,dcz,jd)`): `!level.isEmptyBlock(pos.below())`.
+        // Without this arm `minecraft:moss_carpet` fell through to `BushBlock.mayPlaceOn`
+        // (`#minecraft:dirt | farmland`), rejecting non-dirt supports.
+        "minecraft:moss_carpet" => !reg.is_air(below),
         _ => {
             // `BushBlock.mayPlaceOn` (`dgh.b(dtc,dcc,jd)`): `state.is(Blocks.FARMLAND)` or
             // `state.is(BlockTags.DIRT)` below, and nothing else. The family is saplings,
@@ -1333,7 +1337,13 @@ pub(crate) fn test_pred(pr: &Pr, reg: &BReg, ctx: &mut FC, x: i32, y: i32, z: i3
             let f = reg.fluid_name(st);
             names.iter().any(|t| t == f)
         }
-        Pr::Solid => reg.is_solid(ctx.get(x, y, z)),
+        // `SolidPredicate` (`eap.a`) tests `BlockStateBase.isSolid()` (`dtb$a.e()`), not
+        // `blocksMotion()` (`dtb$a.d()`). `Blocks.COBWEB` (`dga.bs`) calls `forceSolidOn()`
+        // so `isSolid() == true` while `blocksMotion() == false`.
+        Pr::Solid => {
+            let st = ctx.get(x, y, z);
+            reg.is_solid(st) || reg.name_of(st) == "minecraft:cobweb"
+        }
         Pr::Replaceable => reg.is_replaceable(ctx.get(x, y, z)),
         Pr::WouldSurvive(want) => {
             // vanilla's `would_survive` tests the *configured* state

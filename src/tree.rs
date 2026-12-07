@@ -1227,13 +1227,15 @@ fn hanging_square(
     gen_square(fp, out, ctx, rng, center, radius, y, giant, fsp);
     let i = giant as i32;
     let log_pos = (center.0, center.1 - 1, center.2);
-    for along in [2u8, 3, 5, 4] {
-        // north, south, east, west; to_edge = rotate clockwise
+    // `FoliagePlacer.placeLeavesRowWithHangingLeavesBelow` (`efu.a` @45-80):
+    // iterates `Direction.Plane.HORIZONTAL` (`NORTH, EAST, SOUTH, WEST`) and
+    // sets `direction2 = direction.getClockWise()` (`ji.h()`).
+    for along in plane_horizontal() {
         let to_edge = match along {
-            2 => 4u8,
-            3 => 5,
-            4 => 3,
-            _ => 2,
+            2 => 5u8, // north -> east
+            5 => 3,   // east -> south
+            3 => 4,   // south -> west
+            _ => 2,   // west -> north
         };
         let (ex, ez) = hoff(to_edge);
         let (ax, az) = hoff(along);
