@@ -239,24 +239,24 @@ def modifications(game):
         box = f"{x} {y} {z} {x + 2} {y + 2} {z + 2}"
         stone, gold, air = BLOCK["stone"], BLOCK["gold_block"], BLOCK["air"]
 
-        client.command(f"fill {box} stone replace", "Filled 27 blocks")
+        client.command(f"fill {box} stone replace", "Successfully filled 27 block(s)")
         client.block_changes({src: stone, center: stone})
-        client.command(f"fill {box} gold_block outline", "Filled 26 blocks")
+        client.command(f"fill {box} gold_block outline", "Successfully filled 26 block(s)")
         client.block_changes({src: gold, center: stone})
-        client.command(f"fill {box} gold_block hollow", "Filled 1 blocks")
+        client.command(f"fill {box} gold_block hollow", "Successfully filled 1 block(s)")
         client.block_changes({src: gold, center: air})
-        client.command(f"fill {box} stone keep", "Filled 1 blocks")
+        client.command(f"fill {box} stone keep", "Successfully filled 1 block(s)")
         client.block_changes({src: gold, center: stone})
 
         line = f"{x} {y} {z} {x + 1} {y} {z}"
-        client.command(f"fill {x} {y} {z} {x} {y} {z} stone replace gold_block", "Filled 1 blocks")
+        client.command(f"fill {x} {y} {z} {x} {y} {z} stone replace gold_block", "Successfully filled 1 block(s)")
         client.block_changes({src: stone, second: gold})
-        client.command(f"clone {line} {x + 5} {y} {z} filtered stone move", "Cloned 2 blocks")
+        client.command(f"clone {line} {x + 5} {y} {z} filtered stone move", "Successfully cloned 2 block(s)")
         client.block_changes({src: air, second: gold, target: stone, next_target: air})
         client.command(f"clone {line} {x + 1} {y} {z} replace normal", "Clone regions overlap")
-        client.command(f"clone {line} {x - 1} {y} {z} masked force", "Cloned 1 blocks")
+        client.command(f"clone {line} {x - 1} {y} {z} masked force", "Successfully cloned 1 block(s)")
         client.block_changes({(x - 1, y, z): air, src: gold, second: gold})
-        client.command(f"fill {x + 5} {y} {z} {x + 5} {y} {z} air destroy", "Filled 1 blocks")
+        client.command(f"fill {x + 5} {y} {z} {x + 5} {y} {z} air destroy", "Successfully filled 1 block(s)")
         client.block_changes({target: air})
 
         # A fresh chunk stream must see the edits independently of the deltas above.

@@ -163,7 +163,7 @@ fn play_c2s_player_movement(
             dispatch_player_shrieker_vibration(&me, (px, py, pz));
         }
         drop(teleport);
-        landing::player_move(&me, prev_gnd);
+        landing::player_move(&me, before.1, prev_gnd);
         // Portal waits advance on the game tick (vanilla
         // `handleInsidePortal`), not on movement packets — a player
         // standing still in a portal must still transit, and a
@@ -238,7 +238,7 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
         let after = *p;
         drop(p);
         drop(teleport);
-        landing::player_move(&me, prev_gnd);
+        landing::player_move(&me, before.1, prev_gnd);
         if ingress_guard::movement_pose_changed(before, after) {
             let (px, py, pz, g) = (after.0, after.1, after.2, after.5);
             broadcast_seen(me.eid, |_c| {
@@ -322,7 +322,7 @@ fn play_c2s_player_flying(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
         p.5 = gnd;
         drop(p);
         drop(teleport);
-        landing::player_move(&me, prev_gnd);
+        landing::player_move(&me, at.1, prev_gnd);
     }
     PlayPacketControl::Handled
 }

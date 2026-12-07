@@ -2158,6 +2158,7 @@ fn tick_environment_players(
                 let mut invulnerable = c.invulnerable.lock().unwrap_or_else(|e| e.into_inner());
                 *invulnerable = (*invulnerable - 1).max(0);
             }
+            tick_player_item_use(c);
             let exhaustion = player_movement_exhaustion(c, (px, py, pz));
             let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
             let mut dirty = tick_player_food(c, &mut h, max_hp_of(&c.name), exhaustion, t);
@@ -4557,7 +4558,12 @@ fn lava_tick() {
                 .remove(&(x, y, z));
             continue;
         };
-        if water_intoable(block_at(x, y - 1, z)) {
+        if solidify_on_contact(x, y, z, lvl) {
+            sched_result(x, y, z, true);
+            continue;
+        }
+        let below = block_at(x, y - 1, z);
+        if water_intoable(below) {
             if !solidify_on_contact(x, y - 1, z, 8) {
                 // `LiquidBlock` pours downward as the falling sheet, level 8.
                 wash_away(x, y - 1, z);
@@ -4570,6 +4576,11 @@ fn lava_tick() {
             requeue_lava(x, y, z);
             continue;
         }
+        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+            sched_result(x, y, z, false);
+            requeue_lava(x, y, z);
+            continue;
+        }
         if lvl >= 3 || (8..=15).contains(&lvl) {
             sched_result(x, y, z, false);
             requeue_lava(x, y, z);
@@ -4577,7 +4588,7 @@ fn lava_tick() {
         }
         let mut spread = false;
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            if water_intoable(block_at(x + dx, y, z + dz)) && block_at(x + dx, y - 1, z + dz) != 0 {
+            if water_intoable(block_at(x + dx, y, z + dz)) {
                 if !solidify_on_contact(x + dx, y, z + dz, lvl + 1) {
                     wash_away(x + dx, y, z + dz);
                     if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
@@ -4653,6 +4664,13 @@ fn water_tick() {
             requeue_water(x, y, z);
             continue;
         }
+        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:water").is_some() {
+            // Vanilla `FlowingFluid.spread`: flowing water over a drop/water hole
+            // pours straight down instead of spreading horizontally past the step-down.
+            sched_result(x, y, z, false);
+            requeue_water(x, y, z);
+            continue;
+        }
         if lvl >= 7 {
             sched_result(x, y, z, false);
             requeue_water(x, y, z);
@@ -4670,7 +4688,7 @@ fn water_tick() {
                 spread = true;
                 continue;
             }
-            if water_intoable(cst) && block_at(x + dx, y - 1, z + dz) != 0 {
+            if water_intoable(cst) {
                 wash_away(x + dx, y, z + dz);
                 if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
                     set_block(x + dx, y, z + dz, nst);
@@ -17839,6 +17857,11 @@ fn dim_water_tick(dim: DimId) {
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
         }
+        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:water").is_some() {
+            sched_result_dim(dim, x, y, z, false);
+            requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
+            continue;
+        }
         if lvl >= 7 {
             sched_result_dim(dim, x, y, z, false);
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
@@ -17856,7 +17879,7 @@ fn dim_water_tick(dim: DimId) {
                 spread = true;
                 continue;
             }
-            if water_intoable(cst) && block_at_dim(dim, x + dx, y - 1, z + dz) != 0 {
+            if water_intoable(cst) {
                 wash_away_dim(dim, x + dx, y, z + dz);
                 if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
                     set_block_dim(dim, x + dx, y, z + dz, nst);
@@ -17898,7 +17921,12 @@ fn dim_lava_tick(dim: DimId) {
                 .remove(&(dim, x, y, z));
             continue;
         };
-        if water_intoable(block_at_dim(dim, x, y - 1, z)) {
+        if solidify_on_contact_dim(dim, x, y, z, lvl) {
+            sched_result_dim(dim, x, y, z, true);
+            continue;
+        }
+        let below = block_at_dim(dim, x, y - 1, z);
+        if water_intoable(below) {
             if !solidify_on_contact_dim(dim, x, y - 1, z, 8) {
                 wash_away_dim(dim, x, y - 1, z);
                 if let Some(falling) = fluid_cell_state(reg, "minecraft:lava", 8) {
@@ -17907,6 +17935,16 @@ fn dim_lava_tick(dim: DimId) {
                 }
             }
             sched_result_dim(dim, x, y, z, true);
+            requeue_fluid_dim(
+                dim_lava_queues(),
+                dim,
+                (x, y, z),
+                server_ticks(FLUID_TICK_GT),
+            );
+            continue;
+        }
+        if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
+            sched_result_dim(dim, x, y, z, false);
             requeue_fluid_dim(
                 dim_lava_queues(),
                 dim,
@@ -17927,9 +17965,7 @@ fn dim_lava_tick(dim: DimId) {
         }
         let mut spread = false;
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            if water_intoable(block_at_dim(dim, x + dx, y, z + dz))
-                && block_at_dim(dim, x + dx, y - 1, z + dz) != 0
-            {
+            if water_intoable(block_at_dim(dim, x + dx, y, z + dz)) {
                 if !solidify_on_contact_dim(dim, x + dx, y, z + dz, lvl + 1) {
                     wash_away_dim(dim, x + dx, y, z + dz);
                     if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
@@ -41963,6 +41999,85 @@ mod w10_root_parity_main_tests {
             reg.get_prop(dry_drip, "waterlogged").as_deref(),
             Some("false"),
             "pointed_dripstone landing in flowing water must stay dry"
+        );
+    }
+
+    #[test]
+    fn classic_cobblestone_generator_step_down_produces_cobblestone() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_forced =
+            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tick = TICK.swap(1, Ordering::Relaxed);
+        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
+        let (old_hot, old_warm) = test_region();
+
+        let (bx, by, bz) = (0, 140, 0);
+        forceloaded()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((bx >> 4, bz >> 4));
+        refresh_hot();
+
+        let stone = reg.state_of("minecraft:stone", None);
+        let water = reg.state_of("minecraft:water", None);
+        let lava = reg.state_of("minecraft:lava", None);
+        let cobble = reg.state_of("minecraft:cobblestone", None);
+
+        let mut saved = Vec::new();
+        for dx in -1..=4 {
+            for dy in -2..=1 {
+                for dz in -1..=1 {
+                    let pos = (bx + dx, by + dy, bz + dz);
+                    saved.push((pos, block_at(pos.0, pos.1, pos.2)));
+                }
+            }
+        }
+        // Classic 4-block trench: x=water, x+1=step-down hole, x+2=cobble meet, x+3=lava.
+        for dx in -1..=4 {
+            for dz in -1..=1 {
+                set_block(bx + dx, by - 1, bz + dz, stone);
+                set_block(bx + dx, by, bz + dz, stone);
+            }
+        }
+        for dx in 0..=3 {
+            set_block(bx + dx, by, bz, 0);
+        }
+        set_block(bx + 1, by - 1, bz, 0);
+        set_block(bx, by, bz, water);
+        set_block(bx + 3, by, bz, lava);
+
+        let lava_period = server_ticks(FLUID_TICK_GT);
+        for step in 1..=40u64 {
+            TICK_IDX.store(step, Ordering::Relaxed);
+            water_tick();
+            if step.is_multiple_of(lava_period) {
+                lava_tick();
+            }
+        }
+
+        let meet_state = block_at(bx + 2, by, bz);
+        let lava_src_state = block_at(bx + 3, by, bz);
+
+        for ((x, y, z), st) in saved {
+            set_block(x, y, z, st);
+        }
+        *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+        *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
+        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        TICK.store(old_tick, Ordering::Relaxed);
+        TICK_IDX.store(old_index, Ordering::Relaxed);
+        set_test_region(old_hot, old_warm);
+
+        assert_eq!(
+            meet_state, cobble,
+            "classic step-down cobblestone generator must produce cobblestone at x+2"
+        );
+        assert_eq!(
+            lava_src_state, lava,
+            "lava source at x+3 must remain intact"
         );
     }
 }

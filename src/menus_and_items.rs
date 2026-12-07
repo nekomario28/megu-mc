@@ -20276,6 +20276,48 @@ fn remember_use_item_hand(me: &Client, hand: i64) {
     hands.insert(me.eid, hand);
 }
 
+/// Vanilla `LivingEntity.updatingUsingItem`: complete an active eat/drink
+/// automatically once `eat_seconds * 20` game ticks have elapsed, without
+/// requiring a client `RELEASE_USE_ITEM` (`C2S_PLAYER_ACTION` status 5).
+fn tick_player_item_use(me: &Arc<Client>) {
+    if me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let Some(start) = item_use_start_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&me.eid)
+        .copied()
+    else {
+        *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    };
+    let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+    let eat_hand = use_item_hand_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&me.eid)
+        .copied()
+        .unwrap_or(0);
+    let eat_slot = held_player_menu_slot(if eat_hand == 1 {
+        OFFHAND_USE_INDEX
+    } else {
+        held_slot
+    });
+    let req_gt = {
+        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        inv.get(&eat_slot)
+            .and_then(stack_food)
+            .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
+            .unwrap_or(32)
+    };
+    if TICK_IDX.load(Ordering::Relaxed).saturating_sub(start) >= server_ticks(req_gt) {
+        me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = take_item_use_ticks(me);
+        air_use_item(me, held_slot, -1, None, true);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LivePotionProjectile {
     eid: i32,
@@ -21002,7 +21044,9 @@ fn is_water_source_for_surface_place(reg: &BReg, below_state: u32, target_state:
 // usable item is activated in the air (bow draw, crossbow load, throws,
 // food, shield). seq is acked here; callers must not ack again.
 fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, eat_release: bool) {
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+    if seq >= 0 {
+        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+    }
     let use_hand = if eat_release {
         use_item_hand_store()
             .lock()
@@ -30556,6 +30600,76 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
             16.0,
             "a stronger apple still raises the pool"
+        );
+    }
+
+    #[test]
+    fn golden_apple_eat_auto_completes_on_server_tick_after_32_ticks() {
+        let _guard = crate::world_guard();
+        let saved_tick = TICK_IDX.swap(100, Ordering::Relaxed);
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.held.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let apple = name_to_item("golden_apple").expect("golden_apple item id");
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(36, (apple, 1, Vec::new()));
+
+        note_item_use_start(&client);
+        air_use_item(&client, 0, 1, Some(0), false);
+        assert!(
+            client
+                .eat_start
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "eating must start when C2S_USE_ITEM is received"
+        );
+
+        // 31 ticks elapsed: not yet consumed.
+        TICK_IDX.store(100 + server_ticks(31), Ordering::Relaxed);
+        tick_player_item_use(&client);
+        assert!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&36),
+            "golden apple must not be consumed before 32 ticks"
+        );
+
+        // 32 ticks elapsed: auto-completes without C2S_PLAYER_ACTION release.
+        TICK_IDX.store(100 + server_ticks(32), Ordering::Relaxed);
+        tick_player_item_use(&client);
+
+        let consumed = !client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&36);
+        let mut eff_ids: Vec<i32> = client
+            .effs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        eff_ids.sort_unstable();
+        let still_eating = client
+            .eat_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
+        assert!(consumed, "golden apple must be consumed after 32 ticks");
+        assert!(!still_eating, "eat_start must clear after completion");
+        assert!(
+            eff_ids.contains(&9) && eff_ids.contains(&21),
+            "golden apple must grant Regeneration (9) and Absorption (21), got {eff_ids:?}"
         );
     }
 

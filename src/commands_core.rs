@@ -5490,11 +5490,12 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 TICK.load(Ordering::Relaxed),
             );
         }
-        let action = if cmd == "fill" { "Filled" } else { "Cloned" };
-        // Vanilla's `/fill` and `/clone` report the number of blocks they
-        // changed; that count is the command's result.
+        let action = if cmd == "fill" { "filled" } else { "cloned" };
+        // Vanilla's `/fill` (`commands.fill.success`) and `/clone`
+        // (`commands.clone.success`) report the number of blocks they changed;
+        // that count is the command's result.
         record_command_result(count as i32);
-        Ok(format!("{action} {count} blocks"))
+        Ok(format!("Successfully {action} {count} block(s)"))
     })
 }
 
@@ -12051,7 +12052,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 ],
             );
             if args.len() == 2 { format!("Gamerule {canonical} is now set to: {value}") }
-            else { format!("{canonical} = {value}") }
+            else { format!("Gamerule {canonical} is currently set to: {value}") }
         }
         "tag" => run_tag_command(&args, me),
         "damage" => run_damage_command_v26(ctx, &args, me),
@@ -16692,19 +16693,25 @@ mod stage12_lane1_gamerule_tests {
             "Gamerule doWeatherCycle is now set to: false"
         );
         assert_eq!(GR_WEATHER_CYCLE.load(Ordering::Relaxed), 0);
-        assert_eq!(run(&ctx, "/gamerule doWeatherCycle"), "doWeatherCycle = false");
+        assert_eq!(
+            run(&ctx, "/gamerule doWeatherCycle"),
+            "Gamerule doWeatherCycle is currently set to: false"
+        );
         run(&ctx, "/gamerule doWeatherCycle true");
         assert_eq!(GR_WEATHER_CYCLE.load(Ordering::Relaxed), saved);
         // Int rule: set, query, and the only bounded rule clamps to 0..=32.
         assert!(run(&ctx, "/gamerule randomTickSpeed 17").ends_with("17"));
-        assert_eq!(run(&ctx, "/gamerule randomTickSpeed"), "randomTickSpeed = 17");
+        assert_eq!(
+            run(&ctx, "/gamerule randomTickSpeed"),
+            "Gamerule randomTickSpeed is currently set to: 17"
+        );
         assert_eq!(
             run(&ctx, "/gamerule spawnChunkRadius 99"),
             "Gamerule spawnChunkRadius is now set to: 32"
         );
         assert_eq!(
             run(&ctx, "/gamerule spawnChunkRadius"),
-            "spawnChunkRadius = 32"
+            "Gamerule spawnChunkRadius is currently set to: 32"
         );
         run(&ctx, "/gamerule randomTickSpeed 3");
         run(&ctx, "/gamerule spawnChunkRadius 2");
@@ -16724,6 +16731,19 @@ mod stage12_lane1_gamerule_tests {
         assert_eq!(entries[0], "announceAdvancements=true");
         assert!(entries.contains(&"doWeatherCycle=true"));
         assert!(entries.contains(&"randomTickSpeed=3"));
+    }
+
+    #[test]
+    fn w38_fill_feedback_matches_vanilla_string() {
+        let _world = world_guard();
+        let ctx = ctx();
+        let reply = run(&ctx, "/fill 220 70 220 221 70 221 minecraft:gold_block");
+        assert_eq!(reply, "Successfully filled 4 block(s)");
+        let cleanup = run(
+            &ctx,
+            "/fill 220 70 220 221 70 221 minecraft:air replace minecraft:gold_block",
+        );
+        assert_eq!(cleanup, "Successfully filled 4 block(s)");
     }
 
     /// `/weather` must move the shared weather state machine, not just the

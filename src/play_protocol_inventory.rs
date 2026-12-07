@@ -28,6 +28,7 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             }
             held_slot = next_slot;
             *me.held.lock().unwrap_or_else(|e| e.into_inner()) = held_slot;
+            sync_main_hand_attack_ticker(&me);
             // `MapItem.inventoryTick` needs no help here: the per-tick pass in
             // `map_inventory_tick` already tracks the map in this slot, and the
             // selection change only decides which slot it reads next tick.
@@ -54,6 +55,7 @@ fn play_c2s_pick_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCon
         if held_slot != prev_held {
             cancel_active_item_use(&me);
         }
+        sync_main_hand_attack_ticker(&me);
     }
     *cx.held_slot = held_slot;
     PlayPacketControl::Handled
@@ -909,7 +911,7 @@ fn play_c2s_window_click_mode0(
         let mut p0 = vec![3u8];
         write_varint(&mut p0, i64::from(inv_state_next(me)));
         p0.extend_from_slice(&0i16.to_be_bytes());
-        p0.extend_from_slice(&slot_wire(&(out.0, out.1, Vec::new())));
+        p0.extend_from_slice(&slot_wire(&out));
         let _ = send_packet(
             &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
             0x15,

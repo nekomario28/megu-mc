@@ -20717,7 +20717,7 @@ fn try_use_block_family(
         let inverted = reg.get_prop(clicked, "inverted").as_deref() == Some("true");
         let next = reg.with_prop(clicked, "inverted", if inverted { "false" } else { "true" });
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
-            note_block_update_dim(dim, x, y, z, next);
+            note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
         }
         play_world_sound(dim, "block.daylight_detector.toggle", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
         return true;
@@ -20732,7 +20732,7 @@ fn try_use_block_family(
         let next_mode = if mode == "subtract" { "compare" } else { "subtract" };
         let next = reg.with_prop(clicked, "mode", next_mode);
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
-            note_block_update_dim(dim, x, y, z, next);
+            note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
         }
         play_world_sound(
             dim,
@@ -22789,15 +22789,9 @@ fn play_c2s_world_interaction(
                 write_varint(&mut p, 12); // crafting menu
                 p.extend_from_slice(&chat_nbt("Crafting"));
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x33, p);
-                let mut q = vec![3u8];
-                write_varint(&mut q, i64::from(inv_state_next(&me)));
-                write_varint(&mut q, 46);
-                for _ in 0..46 {
-                    q.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
-                }
-                q.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x13, q);
-                // now fill: grid empty, inv slots
+                // Vanilla `ServerPlayer.openMenu` -> `initMenu` -> `sendAllDataToRemote`:
+                // send a single `S2C_CONTAINER_SET_CONTENT` (0x13) with the empty 3x3
+                // grid (slots 0..10) and the player's live inventory (slots 10..46).
                 let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut r = vec![3u8];
                 write_varint(&mut r, i64::from(inv_state_next(&me)));
@@ -41297,5 +41291,60 @@ mod w15_server_spawn_exec_tests {
             "MyTitle"
         );
         assert_eq!(strip_book_formatting("§§aBypass", false), "Bypass");
+    }
+
+    #[test]
+    fn daylight_detector_invert_queues_recomputed_midnight_power() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let saved_time = WORLD_TIME.swap(18_000, Ordering::Relaxed);
+        let (x, y, z) = (41_120, 120, 41_120);
+        let prev = block_at_dim(DimId::Overworld, x, y, z);
+        let detector = reg.state_of("minecraft:daylight_detector", None);
+        set_block_dim(DimId::Overworld, x, y, z, detector);
+        let clicked = block_at_dim(DimId::Overworld, x, y, z);
+
+        let (client, _receiver) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        pending_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 1);
+        let world_state = block_at_dim(DimId::Overworld, x, y, z);
+        let key = (
+            DimId::Overworld,
+            x.div_euclid(16),
+            y.div_euclid(16),
+            z.div_euclid(16),
+        );
+        let packed = (((x & 15) << 8) | ((z & 15) << 4) | (y & 15)) as u16;
+        let queued_state = pending_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|m| m.get(&packed))
+            .copied();
+
+        set_block_dim(DimId::Overworld, x, y, z, prev);
+        WORLD_TIME.store(saved_time, Ordering::Relaxed);
+
+        assert!(handled, "daylight_detector right-click must be handled");
+        assert_eq!(
+            reg.get_prop(world_state, "inverted").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            reg.get_prop(world_state, "power").as_deref(),
+            Some("11"),
+            "inverted daylight detector at midnight must output power=11"
+        );
+        assert_eq!(
+            queued_state,
+            Some(world_state),
+            "pending block update must carry recomputed power=11, not stale power=0"
+        );
     }
 }

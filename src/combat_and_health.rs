@@ -1347,6 +1347,53 @@ static ATTACK_TICKERS: OnceLock<Mutex<HashMap<i32, AttackTicker>>> = OnceLock::n
 fn attack_tickers() -> &'static Mutex<HashMap<i32, AttackTicker>> {
     ATTACK_TICKERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+fn main_hand_item_id(c: &Client) -> (i16, i64) {
+    let held_slot = *lk(&c.held);
+    let item = lk(&c.inv)
+        .get(&(36 + held_slot))
+        .filter(|st| st.1 > 0)
+        .map_or(0, |st| st.0);
+    (held_slot, item)
+}
+
+/// Vanilla `Player.tick()` (`cmx.l()` offsets 341-372): whenever the main-hand
+/// item changes (`!ItemStack.isSameItem(lastItemInMainHand, mainHand)`), call
+/// `Player.resetAttackStrengthTicker()` (`cmx.gs()`). Called once per player
+/// per tick from `player_movement_exhaustion` and immediately on hotbar slot
+/// changes (`C2S_SET_HELD_SLOT` / `C2S_PICK_ITEM`).
+fn sync_main_hand_attack_ticker(c: &Client) {
+    let now_tick = TICK_IDX.load(Ordering::Relaxed);
+    let (held_slot, item) = main_hand_item_id(c);
+    let mut map = lk(attack_tickers());
+    match map.get_mut(&c.eid) {
+        Some(st) => {
+            if st.item != item {
+                st.tick = now_tick;
+                st.held_slot = held_slot;
+                st.item = item;
+                st.wall = None;
+            } else {
+                st.held_slot = held_slot;
+            }
+        }
+        None => {
+            // Vanilla initializes `lastItemInMainHand = ItemStack.EMPTY` (0):
+            // observing a non-empty main-hand item resets the ticker to
+            // `now_tick`; observing empty hand leaves the player ready.
+            let tick = if item == 0 { 0 } else { now_tick };
+            map.insert(
+                c.eid,
+                AttackTicker {
+                    tick,
+                    held_slot,
+                    item,
+                    wall: None,
+                },
+            );
+        }
+    }
+}
 // vanilla 1.9+ `Player.getAttackStrengthScale(0.5)`: ticks since the last
 // attack reset scaled by `20 / attack_speed`, clamped to 1.0. Driven by
 // TICK_IDX so `/tick freeze` and tick lag freeze the recharge instead of
@@ -1379,8 +1426,14 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
                 0
             }
         }
-        // Ticker reset by reset_attack_ticker (no wall stamp recorded yet).
-        Some(st) if st.wall.is_none() => now_tick.saturating_sub(st.tick),
+        // Ticker reset by `sync_main_hand_attack_ticker` (no wall stamp recorded yet).
+        Some(st) if st.wall.is_none() => {
+            if st.held_slot == held_slot && st.item == item {
+                now_tick.saturating_sub(st.tick)
+            } else {
+                0
+            }
+        }
         // Out-of-band write of last_melee (or first attack): treat the wall
         // age as the tick age, so direct field writes still mean what they
         // used to mean for callers that never touch TICK_IDX.
@@ -8285,6 +8338,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // because this hook is the one place that refreshes outside every lock the
     // melee path holds around the same call.
     sync_equip_attribute_rows(c);
+    sync_main_hand_attack_ticker(c);
     let (lx, ly, lz) = std::mem::replace(&mut *lk(&c.lastp), (x, y, z));
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     // Vanilla per-tick enchant consumers that ride the movement hook:
@@ -9811,6 +9865,43 @@ mod p1_combat_tests {
         *lk(&client.held) = 1;
         let c = f64::from(melee_charge(&client, sword));
         assert!((c - 0.5 / 12.5).abs() < 1e-6, "{c}");
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn w38_main_hand_item_change_resets_attack_strength_ticker() {
+        let _guard = crate::world_guard();
+        let _g = CombatGuard::new();
+        let (client, _rx) = client_pair();
+        let client = Arc::new(client);
+        let sword = name_to_item("diamond_sword").unwrap();
+        TICK_IDX.store(100, Ordering::Relaxed);
+        // Empty main hand observed on tick 100 (like a player after `/clear`).
+        sync_main_hand_attack_ticker(&client);
+        // `/give diamond_sword` into slot 0 without changing `held_slot` resets
+        // the attack strength ticker on the next observation (`Player.tick()`).
+        lk(&client.inv).insert(36, (sword, 1, Vec::new()));
+        TICK_IDX.store(101, Ordering::Relaxed);
+        sync_main_hand_attack_ticker(&client);
+        // 5 ticks (0.25s) later: same item stays in hand, charge = (5 + 0.5) / 12.5 = 0.44.
+        TICK_IDX.store(106, Ordering::Relaxed);
+        sync_main_hand_attack_ticker(&client);
+        let charge1 = melee_charge(&client, sword);
+        assert!(
+            (f64::from(charge1) - 5.5 / 12.5).abs() < 1e-6,
+            "expected 0.44 charge 5 ticks after weapon equip, got {charge1}"
+        );
+        let dmg1 = melee_hit_damage(7.0, 0.0, charge1, false);
+        // 15 ticks (0.75s) later: full recharge = 1.0 -> 7.0 damage.
+        TICK_IDX.store(121, Ordering::Relaxed);
+        sync_main_hand_attack_ticker(&client);
+        let charge2 = melee_charge(&client, sword);
+        assert_eq!(charge2, 1.0);
+        let dmg2 = melee_hit_damage(7.0, 0.0, charge2, false);
+        assert!(
+            dmg1 + dmg2 < 10.0,
+            "10 HP pig must survive cooldown-scaled hit 1 ({dmg1}) + full hit 2 ({dmg2})"
+        );
     }
 
     #[test]

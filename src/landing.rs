@@ -1314,7 +1314,7 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
     }
 }
 
-pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
+pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     // A spectator's move never lands on anything, so no trample, no fall
     // damage and no fall bookkeeping runs for them — the client still reports
     // `on_ground`, but vanilla never acts on it.
@@ -1376,10 +1376,18 @@ pub fn player_move(me: &Arc<Client>, previous_ground: bool) {
         dispatch_step_on(me, &step, step_pos, step_state);
         peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
     }
-    if !ground || previous_ground {
+    if !ground {
         return;
     }
-    let distance = *peak - y;
+    if previous_ground {
+        *peak = y;
+        return;
+    }
+    // Vanilla `Entity.checkFallDamage` (`bsr.a(DZLdtc;Ljd;)V`) accumulates
+    // `-dy` into `fallDistance` only when `!onGround`. On the `onGround == true`
+    // landing tick, `dy` for the landing step is not added before `fallOn` runs
+    // and `resetFallDistance()` clears it.
+    let distance = (*peak - previous_y).max(0.0);
     *peak = y;
     drop(peak);
     let position = (x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
@@ -1556,7 +1564,7 @@ mod tests {
             *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
                 (0.5, 70.0, 0.5, 0.0, 0.0, true);
             *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 70.5;
-            player_move(&client, false);
+            player_move(&client, 70.0, false);
             *client.fall_from.lock().unwrap_or_else(|e| e.into_inner())
         };
         assert_eq!(
@@ -1569,6 +1577,47 @@ mod tests {
             70.0,
             "a survival landing consumes the fall exactly once"
         );
+    }
+
+    /// Vanilla `Entity.checkFallDamage` (`bsr.a(DZLdtc;Ljd;)V`) only accumulates
+    /// `-dy` on `!onGround` ticks; the final `onGround == true` landing step is
+    /// not added to `fallDistance`. Stepping down 10 blocks in 2-block airborne
+    /// increments (`80 -> 78 -> 76 -> 74 -> 72`) and landing (`72 -> 70`) deals
+    /// `8 - 3 = 5.0` HP (`hp = 15.0`), not `10 - 3 = 7.0` HP (`hp = 13.0`).
+    #[test]
+    fn w38_landing_tick_does_not_accumulate_into_fall_distance() {
+        let _guard = crate::world_guard();
+        let (client, _peer) = crate::effect_tests::client_pair();
+        let client = Arc::new(client);
+        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_floor = block_at_dim(dim, 0, 69, 0);
+        let saved_gr = GR_FALL_DAMAGE.swap(1, Ordering::Relaxed);
+        let stone = name_to_state("stone").unwrap_or(1);
+        place_block_dim(dim, 0, 69, 0, stone);
+
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *client.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 80.0;
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 80.0, 0.5, 0.0, 0.0, false);
+
+        let mut prev_y = 80.0;
+        for next_y in [80.0, 78.0, 76.0, 74.0, 72.0] {
+            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                (0.5, next_y, 0.5, 0.0, 0.0, false);
+            player_move(&client, prev_y, false);
+            prev_y = next_y;
+        }
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        player_move(&client, prev_y, false);
+
+        let hp = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let peak = *client.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+        place_block_dim(dim, 0, 69, 0, saved_floor);
+        GR_FALL_DAMAGE.store(saved_gr, Ordering::Relaxed);
+
+        assert_eq!(hp, 15.0, "expected 5.0 fall damage (8 - 3), leaving 15.0 HP");
+        assert_eq!(peak, 70.0, "fall_from resets to landing height");
     }
 
     /// The attribute totals a vanilla player with no stored row lands with.
