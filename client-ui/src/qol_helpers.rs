@@ -1773,6 +1773,10 @@ mod tests {
 
     // -- food preview -----------------------------------------------------
 
+    fn has_food_behaviour_facts() -> bool {
+        !vanilla_food_stats_table().is_empty()
+    }
+
     fn assert_food_stats(item: &str, expected: (u8, f32)) {
         let actual = food_preview_stats(item)
             .unwrap_or_else(|| panic!("expected food stats for {item}"));
@@ -1787,6 +1791,13 @@ mod tests {
 
     #[test]
     fn food_preview_vanilla_values() {
+        assert_eq!(food_preview_stats("minecraft:stone"), None);
+        assert_eq!(food_preview_stats(""), None);
+        assert_eq!(food_preview_stats("diamond_pickaxe"), None);
+        if !has_food_behaviour_facts() {
+            eprintln!("skip: block_behaviour_facts_1211.json is not generated");
+            return;
+        }
         assert_food_stats("minecraft:apple", (4, 2.4));
         assert_food_stats("bread", (5, 6.0));
         assert_food_stats("cooked_beef", (8, 12.8));
@@ -1800,13 +1811,14 @@ mod tests {
         assert_food_stats("suspicious_stew", (6, 7.2));
         assert_food_stats("pumpkin_pie", (8, 4.8));
         assert_food_stats("rabbit_stew", (10, 12.0));
-        assert_eq!(food_preview_stats("minecraft:stone"), None);
-        assert_eq!(food_preview_stats(""), None);
-        assert_eq!(food_preview_stats("diamond_pickaxe"), None);
     }
 
     #[test]
     fn food_preview_covers_remaining_vanilla_1211_foods() {
+        if !has_food_behaviour_facts() {
+            eprintln!("skip: block_behaviour_facts_1211.json is not generated");
+            return;
+        }
         let cases = [
             ("dried_kelp", (1, 0.6)),
             ("cooked_mutton", (6, 9.6)),
@@ -1848,14 +1860,16 @@ mod tests {
             food_preview_stats_with_component("minecraft:apple", Some((8, 16.0))),
             Some((8, 16.0))
         );
-        // Absent or invalid component falls back to vanilla lookup (or None for non-foods).
+        // Absent or invalid component falls back to vanilla lookup (or None when
+        // extracted assets are absent or for non-foods).
+        let expected_fallback = has_food_behaviour_facts().then_some((4, 2.4));
         assert_eq!(
             food_preview_stats_with_component("minecraft:apple", None),
-            Some((4, 2.4))
+            expected_fallback
         );
         assert_eq!(
             food_preview_stats_with_component("minecraft:apple", Some((4, f32::NAN))),
-            Some((4, 2.4))
+            expected_fallback
         );
         assert_eq!(
             food_preview_stats_with_component("modid:inedible_rock", Some((0, 0.0))),

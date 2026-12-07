@@ -5017,10 +5017,10 @@ fn anvil_export_sections(
     sections
 }
 
-/// The 4x4x4 biome names for one section through the dimension's own generator
-/// (`biome_quart` + `biome_name_of_leaf`), or a per-dimension default when no
-/// generator is installed. This is the answer for a section no import decoded;
-/// an imported section keeps the source world's own cells
+/// The 4x4x4 biome names for one section from the chunk's `fillBiomesFromNoise`
+/// container (`biome_container_quart` + `biome_name_of_leaf`), or a per-dimension
+/// default when no generator is installed. This is the answer for a section no
+/// import decoded; an imported section keeps the source world's own cells
 /// (`anvil_section_biomes`), because a biome map is save data this build's
 /// generator cannot reconstruct.
 fn anvil_export_biomes(dim: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[String; 64]>> {
@@ -5038,16 +5038,12 @@ fn anvil_export_biomes(dim: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[Str
     let names = worldgen::with_gen_dim(dim, |g| {
         let mut out = Box::new(std::array::from_fn::<String, 64, _>(|_| String::new()));
         let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
-        let mut last = None;
-        for ly in 0..4 {
-            for lz in 0..4 {
-                for lx in 0..4 {
+        for lx in 0..4 {
+            for ly in 0..4 {
+                for lz in 0..4 {
                     let name = g
-                        .biome_quart(qx0 + lx, qy0 + ly, qz0 + lz, last)
-                        .and_then(|(_, leaf)| {
-                            last = Some(leaf);
-                            g.biome_name_of_leaf(leaf)
-                        })
+                        .biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz)
+                        .and_then(|(_, leaf)| g.biome_name_of_leaf(leaf))
                         .unwrap_or_else(|| fallback.to_string());
                     out[((ly << 4) | (lz << 2) | lx) as usize] = name;
                 }

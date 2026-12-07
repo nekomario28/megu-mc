@@ -11414,7 +11414,10 @@ impl Gen {
     ) -> ColExt {
         let e = self.ext;
         let world_top = self.min_y + self.height - 1;
-        let mut scan_top = (cc.surf[lz * 16 + lx] as i32).max(self.sea);
+        // `SurfaceSystem.buildSurface` (`dzq.a` @216-228) starts its vertical
+        // scan at `chunk.getHeight(WORLD_SURFACE_WG, x, z) + 1`, which includes
+        // aquifer-barrier `default_block` roofs above the pure-density `surf`.
+        let mut scan_top = (cc.wtop[lz * 16 + lx] as i32).max(self.sea);
         let mut roof = None;
         let mut ice = None;
         // Vanilla only runs both extensions for a column whose scan window exists at all.
@@ -11563,69 +11566,80 @@ impl Gen {
 
     /// `LevelReader.getNoiseBiome(qx, qy, qz)` (`dcz.getNoiseBiome`) ->
     /// `ChunkAccess.getNoiseBiome` (`duy.getNoiseBiome`): returns the biome leaf
-    /// stored in the 4x4x4 chunk section container filled by
-    /// `LevelChunkSection.fillBiomesFromNoise` (`dvj.a`, X outer -> Y -> Z inner,
-    /// retaining `Climate.RTree.lastResult` across the section).
+    /// stored in the chunk's `fillBiomesFromNoise` containers (`ChunkAccess.fillBiomesFromNoise`
+    /// `duy.a` walking sections bottom-to-top -> `LevelChunkSection.fillBiomesFromNoise`
+    /// `dvj.a` walking X outer -> Y -> Z inner, retaining `Climate.RTree.lastResult`
+    /// continuously across all sections of the chunk).
     ///
     /// `Climate.RTree.search` breaks exact squared-distance ties in favour of the
-    /// incumbent `lastResult`, so an unseeded `biome_quart(..., None)` disagrees
-    /// with the stored chunk container on climate-boundary ties (for example Nether
-    /// seed `-4291758` chunk `(0,0)` quart `(1, *, 3)` where `temperature == 2000`
-    /// ties `nether_wastes` and `crimson_forest`). Both `SurfaceRules` (`leaf_at_pos`)
-    /// and `BiomeFilter` (`biome_blended`) read through `BiomeManager.getBiome` ->
-    /// `LevelReader.getNoiseBiome`, so both share this section-filled container.
+    /// incumbent `lastResult`, so both an unseeded `biome_quart(..., None)` and a
+    /// per-section `lastResult` reset disagree with the stored chunk container on
+    /// climate-boundary ties (for example Nether seed `-4291758` chunk `(0,0)` quart
+    /// `(1, *, 3)` where `temperature == 2000` ties `nether_wastes` and
+    /// `crimson_forest`, and Overworld seed `0` chunk `(105,-169)` quart `(0, *, 0)`
+    /// where `desert` and `river` tie and the `desert` leaf from `(3, 3, 3)` of the
+    /// previous section carries into `(0, 0, 0)` of the next section). `SurfaceRules`
+    /// (`leaf_at_pos`), `BiomeFilter` (`biome_blended`), network chunk serialization
+    /// (`biome_section_dim`), and Anvil export (`anvil_export_biomes`) all read this
+    /// chunk-filled container.
     fn section_biome_leaf(&mut self, qx: i32, qy: i32, qz: i32) -> u16 {
         if let Some(leaf) = self.fixed_biome_leaf {
             return leaf;
         }
-        let qy = qy.clamp(
-            self.world_min_y >> 2,
-            (self.world_min_y + self.world_height - 1) >> 2,
-        );
+        let min_qy = self.world_min_y >> 2;
+        let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
+        let qy = qy.clamp(min_qy, max_qy);
         let key = (qx, qy, qz);
         if let Some(&leaf) = self.bioq.get(&key) {
             return leaf;
         }
-        let (qx0, qy0, qz0) = (key.0 & !3, key.1 & !3, key.2 & !3);
+        let (qx0, qz0) = (key.0 & !3, key.2 & !3);
+        let sec_min_qy = min_qy & !3;
+        let sec_max_qy = max_qy | 3;
         let mut last = None;
-        // LevelChunkSection.fillBiomesFromNoise walks X, then Y, then Z.
-        // Retain the preceding R-tree entry and its bounds across this section.
-        // The 64 quarts share only 16 (qx, qz) climate columns; keep them in a 4x4
-        // table so the inner walk hits memory instead of the `clim_c` map for the
-        // other 48 quarts.
+        // `ChunkAccess.fillBiomesFromNoise` (`duy.a`) walks sections from
+        // `minSection` to `maxSection`, calling `LevelChunkSection.fillBiomesFromNoise`
+        // (`dvj.a`, X outer -> Y -> Z inner) on each while `Climate.RTree.lastResult`
+        // persists across section boundaries. All sections of the chunk share the
+        // same 16 `(qx, qz)` climate columns, so compute them once in `col4`.
         type ClimCol = Option<([i64; 5], f64)>;
         let mut col4: [[ClimCol; 4]; 4] = [[None; 4]; 4];
-        for qx in qx0..qx0 + 4 {
-            for qy in qy0..qy0 + 4 {
-                for qz in qz0..qz0 + 4 {
-                    let pos = (qx, qy, qz);
-                    let leaf = if self.preset == NoisePreset::End {
-                        self.biome_quart_vanilla(qx, qy, qz, None).map(|(_, leaf)| leaf)
-                    } else if let Some(target) = {
-                        let (cx4, cz4) = ((qx - qx0) as usize, (qz - qz0) as usize);
-                        let col = match col4[cx4][cz4] {
-                            v @ Some(_) => v,
-                            None => {
-                                col4[cx4][cz4] = self.climate_col(qx, qz);
-                                col4[cx4][cz4]
-                            }
+        for qy0 in (sec_min_qy..=sec_max_qy).step_by(4) {
+            for qx in qx0..qx0 + 4 {
+                for qy in qy0..qy0 + 4 {
+                    for qz in qz0..qz0 + 4 {
+                        let pos = (qx, qy, qz);
+                        let leaf = if self.preset == NoisePreset::End {
+                            self.biome_quart_vanilla(qx, qy, qz, None)
+                                .map(|(_, leaf)| leaf)
+                        } else if let Some(target) = {
+                            let (cx4, cz4) = ((qx - qx0) as usize, (qz - qz0) as usize);
+                            let col = match col4[cx4][cz4] {
+                                v @ Some(_) => v,
+                                None => {
+                                    col4[cx4][cz4] = self.climate_col(qx, qz);
+                                    col4[cx4][cz4]
+                                }
+                            };
+                            col.and_then(|(c5, off)| self.target7_with_col(c5, off, qx, qy, qz))
+                        } {
+                            self.btree.as_ref().map(|tree| {
+                                let mut best =
+                                    last.as_ref().map_or((i64::MAX, 0), |(id, bounds)| {
+                                        (ps_dist(bounds, &target), *id)
+                                    });
+                                if let Some(bounds) = tree.search(&target, &mut best) {
+                                    last = Some((best.1, *bounds));
+                                }
+                                best.1
+                            })
+                        } else {
+                            None
                         };
-                        col.and_then(|(c5, off)| self.target7_with_col(c5, off, qx, qy, qz))
-                    } {
-                        self.btree.as_ref().map(|tree| {
-                            let mut best = last.as_ref().map_or((i64::MAX, 0), |(id, bounds)| {
-                                (ps_dist(bounds, &target), *id)
-                            });
-                            if let Some(bounds) = tree.search(&target, &mut best) {
-                                last = Some((best.1, *bounds));
-                            }
-                            best.1
-                        })
-                    } else {
-                        None
-                    };
-                    self.bioq.insert(pos, leaf.unwrap_or(u16::MAX));
-                    self.bioq_ord.push_back(pos);
+                        if self.bioq.insert(pos, leaf.unwrap_or(u16::MAX)).is_none() {
+                            self.bioq_ord.push_back(pos);
+                        }
+                    }
                 }
             }
         }
@@ -15067,19 +15081,38 @@ impl Gen {
 
     fn fill_water_heights(&mut self, cx: i32, cz: i32, cc: &mut ChunkCols) {
         // heightmap basis: topmost solid-or-fluid per column. Columns whose
-        // solid top sits below sea level probe the aquifer for water so
-        // OCEAN_FLOOR/WORLD_SURFACE_WG land on the water surface.
+        // solid top sits below sea level — or within the aquifer-barrier reach
+        // `sea + 4` where `NoiseBasedAquifer.calculatePressure` (`dzc$a.a`)
+        // still samples `barrier_noise` (`q >= -2.0`) and can emit a `None`
+        // (`default_block`) stone barrier above `d <= 0` — probe the aquifer
+        // with actual `block_density` so `WORLD_SURFACE_WG`, `OCEAN_FLOOR_WG`,
+        // and `SurfaceSystem.buildSurface` (`column_ext`) see both fluid
+        // surfaces and aquifer-barrier roofs.
         let water_st = self.def_fl;
+        let lava_st = self.lava_st;
+        let top = self.min_y + self.height - 1;
+        let has_aq = self.aq.is_some();
+        let probe_cap = if has_aq {
+            (self.sea + 4).min(top)
+        } else {
+            self.sea.min(top)
+        };
         for lz in 0..16usize {
             for lx in 0..16usize {
                 let sy = cc.surf[lz * 16 + lx] as i32;
                 let mut wt = sy;
-                if sy < self.sea {
+                if sy < probe_cap {
                     let wx = cx * 16 + lx as i32;
                     let wz = cz * 16 + lz as i32;
-                    let mut yy = self.sea;
+                    let mut yy = probe_cap;
                     while yy > sy {
-                        if self.aq_state(wx, yy, wz, -1.0) == Some(water_st) {
+                        let aq = if has_aq {
+                            let d = self.block_density(cc, wx, yy, wz);
+                            self.aq_state(wx, yy, wz, d)
+                        } else {
+                            self.aq_state(wx, yy, wz, -1.0)
+                        };
+                        if aq.is_none() || aq == Some(water_st) || aq == Some(lava_st) {
                             wt = yy;
                             break;
                         }
@@ -22722,6 +22755,38 @@ mod wg_tests {
             assert_eq!(
                 g.biome_names[leaf as usize], expected,
                 "blended biome mismatch at ({x}, {y}, {z})"
+            );
+        }
+    }
+
+    #[test]
+    fn biome_container_carries_rtree_last_result_across_chunk_sections() {
+        // Touches process-global generator/registry state; serialized on the world guard.
+        let _guard = crate::world_guard();
+        // Vanilla 1.21.1 `ChunkAccess.fillBiomesFromNoise` (`duy.a`) walks sections
+        // bottom-to-top while `Climate.RTree.lastResult` (`def$e`) persists across
+        // section boundaries. On Overworld seed 0:
+        // - Chunk (105, -169) quart (0, *, 0) = (420, *, -676) ties `desert` and `river`:
+        //   section sy=2 ends at (3, 3, 3) with `desert`, which carries into sy=3
+        //   (0, 0, 0) = (420, 12, -676, y=48..51) so SurfaceRules places desert sandstone;
+        //   section sy=-1 ends at (3, 3, 3) with `lush_caves`, so sy=0 (0, 0, 0) =
+        //   (420, 0, -676) resolves to `river`.
+        // - Chunk (23, -43) section sy=-2 ends at (3, 3, 3) with `lukewarm_ocean`,
+        //   which carries into sy=-1 (0, 0, 0) = (92, -4, -172) over `lush_caves`.
+        let mut g = Gen::load_preset(0, crate::name_to_state, NoisePreset::Overworld)
+            .expect("pinned overworld pack must load");
+        for (qx, qy, qz, expected) in [
+            (420, -12, -676, "minecraft:desert"),
+            (420, 0, -676, "minecraft:river"),
+            (420, 12, -676, "minecraft:desert"),
+            (92, -4, -172, "minecraft:lukewarm_ocean"),
+        ] {
+            let (_, leaf) = g
+                .biome_container_quart(qx, qy, qz)
+                .expect("container biome must resolve");
+            assert_eq!(
+                g.biome_names[leaf as usize], expected,
+                "section-carry biome mismatch at quart ({qx}, {qy}, {qz})"
             );
         }
     }
