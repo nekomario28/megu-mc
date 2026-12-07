@@ -6343,11 +6343,34 @@ fn export_anvil_world_window(
     // extracting sections, then iterate in deterministic `(dz, dx)` order rather
     // than grouping by `.mca` region first (which split windows straddling
     // region boundaries such as `cx = -1 | 0` and shifted cross-chunk tree order).
-    worldgen::with_gen_dim(dim, |g| {
-        for &(cx, cz) in &window_chunks {
-            g.populate_request_box(cx, cz, cx, cz, crate::feature::populate);
-        }
-    });
+    if let Ok(order_path) = std::env::var("MEGU_POP_ORDER") {
+        let text = std::fs::read_to_string(&order_path)
+            .map_err(|e| format!("cannot read MEGU_POP_ORDER {order_path}: {e}"))?;
+        let allow_extra = match std::env::var("MEGU_POP_ORDER_SCOPE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("exact") => false,
+            Ok("recorded") => true,
+            Ok(other) => {
+                return Err(format!(
+                    "invalid MEGU_POP_ORDER_SCOPE {other:?}; expected exact or recorded"
+                ));
+            }
+            Err(std::env::VarError::NotUnicode(other)) => {
+                return Err(format!(
+                    "invalid MEGU_POP_ORDER_SCOPE {other:?}; expected exact or recorded"
+                ));
+            }
+        };
+        let plan = worldgen::parse_population_order(&text, ox, oz, n, allow_extra)?;
+        worldgen::with_gen_dim(dim, |g| {
+            g.populate_plan(plan, crate::feature::populate);
+        });
+    } else {
+        worldgen::with_gen_dim(dim, |g| {
+            for &(cx, cz) in &window_chunks {
+                g.populate_request_box(cx, cz, cx, cz, crate::feature::populate);
+            }
+        });
+    }
     // Every window chunk's sections, generated first and serialized below: the drain
     // between the two passes reads and rewrites exactly the sections that get
     // written, so a chunk is never exported from a state its ticks did not see.

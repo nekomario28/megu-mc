@@ -2081,21 +2081,6 @@ check "a jigsaw piece stages its container Items" \
   src/jigsaw_structures.rs 'Ok(payload) => ctx.payloads.push((p, payload)),' 'Ok(_payload) => {}' \
   jigsaw_furnace_contents_reach_the_furnace_store
 
-# `SinglePoolElement.getSettings` places with `knownShape = true`, so
-# `placeInWorld` skips its shape passes; the connection a later piece needs is
-# deferred to `LevelChunk.postProcessGeneration`'s `SHAPE_CHECK_BLOCKS` pass,
-# which consumes the marks placement files. Dropping the mark leaves a
-# fence/pane/wall placed by an earlier piece unconnected to a block a later
-# piece writes beside it.
-check "a jigsaw piece files the shape marks chunk promotion consumes" \
-  src/jigsaw_structures.rs '        if reg.needs_postprocess_shape(placed) {
-            target.mark_shape(p);
-        }' \
-  '        if false && reg.needs_postprocess_shape(placed) {
-            target.mark_shape(p);
-        }' \
-  jigsaw_piece_marks_shape_check_block_and_promotion_disconnects_it
-
 check "a jungle temple dispenser is staged as a dispenser, not a chest" \
   src/single_piece_structures.rs '                kind: ContainerKind::BlockContainer(9),' '                kind: ContainerKind::Chest,' \
   single_piece_container_loot_is_staged_and_archaeology_is_not
@@ -3743,16 +3728,7 @@ check "entity_selector_push_other_teams_denies_different_team" \
         && same_team' \
   entity_push_tests::entity_selector_team_rules_match_the_bytecode_deny_shape
 
-# P2-1-T0: StructurePiece.placeBlock SHAPE_CHECK_BLOCKS marks on template & jigsaw placement.
-check "p2_1_t0_jigsaw_place_marks_shape_check_blocks" \
-  src/jigsaw_structures.rs '        if reg.needs_postprocess_shape(placed) {
-            target.mark_shape(p);
-        }' \
-  '        if false {
-            target.mark_shape(p);
-        }' \
-  feature::jigsaw_structures::tests::jigsaw_piece_marks_shape_check_block_and_promotion_disconnects_it
-
+# P2-1-T0: StructurePiece.placeBlock SHAPE_CHECK_BLOCKS marks on template placement.
 check "p2_1_t0_template_place_marks_shape_check_blocks" \
   src/template_structures.rs '        if reg.needs_postprocess_shape(state) {
             world.mark_shape(block.pos);

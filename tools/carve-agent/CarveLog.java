@@ -160,7 +160,9 @@ public class CarveLog {
 
     /** Decoration order: chunk coordinates as applyBiomeDecoration is entered. */
     public static void decoOrder(int x, int z) {
-        if (System.getProperty("decoorder") == null || !overworld()) return;
+        String mode = System.getProperty("decoorder");
+        if (mode == null) return;
+        if (!"all".equals(mode) && !overworld()) return;
         System.out.println("DECO " + x + " " + z);
     }
 

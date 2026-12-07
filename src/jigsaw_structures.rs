@@ -2750,16 +2750,6 @@ impl<'a, 'g> JigsawTarget<'a, 'g> {
         }
     }
 
-    fn mark_shape(&mut self, p: Pos) {
-        match self {
-            #[cfg(all(test, megu_vanilla_data))]
-            Self::Scene { .. } => {}
-            Self::Live(ctx) => {
-                ctx.mark_shape(p.0, p.1, p.2);
-            }
-        }
-    }
-
     fn gravity_surface(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         match self {
             #[cfg(all(test, megu_vanilla_data))]
@@ -3068,10 +3058,14 @@ fn place_single_or_legacy<D: JigsawData>(
                 placed
             );
         }
+        // `SinglePoolElement` (`eky.a`) places via `StructureTemplate.placeInWorld` (`ent.a`)
+        // -> `WorldGenRegion.setBlock` (`arb.a`), NOT `StructurePiece.placeBlock` (`ejv.a`).
+        // `WorldGenRegion.setBlock` only calls `markPosForPostprocessing` when
+        // `BlockState.hasPostProcess` (`dtb.q`) is true, never for `StructurePiece.SHAPE_CHECK_BLOCKS`
+        // (`iron_bars`, fences, torches, ladders). Marking them here caused `postprocess_shape_marks`
+        // to connect `trail_ruins/buildings/large_room_1` `iron_bars` at `(-442, 53..54, 731)` to
+        // exterior stone (`west=false -> west=true`).
         target.set_world(p, placed);
-        if reg.needs_postprocess_shape(placed) {
-            target.mark_shape(p);
-        }
 
         if let Some(nbt) = info.nbt.as_ref() {
             let bname = reg.name_of(placed);
@@ -3241,9 +3235,11 @@ fn place_single_or_legacy<D: JigsawData>(
         // `CropBlock.canSurvive` (`dht.a(dtc,dcz,jd)`: `getRawBrightness(pos,0) >= 8`
         // then `BushBlock.canSurvive`) answers false in a FEATURES-stage chunk, whose
         // light engine has not run, so running the pass deleted all 53 crops the
-        // pinned server keeps. Cross-piece connections (fences, panes, walls, stairs)
-        // belong to `LevelChunk.postProcessGeneration`'s `SHAPE_CHECK_BLOCKS` pass,
-        // which the writes below still file through `mark_shape`.
+        // pinned server keeps. Earlier procedural `StructurePiece.placeBlock` (`ejv.a`)
+        // pieces still file their own `SHAPE_CHECK_BLOCKS` marks for
+        // `LevelChunk.postProcessGeneration`, whereas `SinglePoolElement` (`eky.a`) /
+        // `StructureTemplate.placeInWorld` (`ent.a`) writes via `WorldGenRegion.setBlock`
+        // (`arb.a`) and never marks `SHAPE_CHECK_BLOCKS`.
         let placement = crate::structure_template::Placement {
             origin: piece_pos,
             pivot: (0, 0, 0),
@@ -4459,11 +4455,13 @@ pub(crate) mod jigsaw_structures {
         );
     }
 
-    /// P2-1-T0: placing a jigsaw piece files a `SHAPE_CHECK_BLOCKS` mark on `FC` for the
-    /// transformed/placed state so later chunk promotion (`postprocess_shape_marks`) updates the
-    /// cell if an adjacent carver/lake removes its neighbour.
+    /// Vanilla `SinglePoolElement` (`eky.a`) places via `StructureTemplate.placeInWorld` (`ent.a`)
+    /// with `knownShape = true` (`enp.b(true)`) and `WorldGenRegion.setBlock` (`arb.a`), never
+    /// `StructurePiece.placeBlock` (`ejv.a`). Thus jigsaw-placed `iron_bars`/fences must NOT file
+    /// a `SHAPE_CHECK_BLOCKS` mark on `FC` and must keep their template connection state across
+    /// chunk promotion (regression for `W25 trail_ruins` `(-442, 53..54, 731)`).
     #[test]
-    fn jigsaw_piece_marks_shape_check_block_and_promotion_disconnects_it() {
+    fn jigsaw_piece_does_not_mark_shape_check_block_for_promotion() {
         // Touches process-global generator/registry state; serialized on the world guard.
         let _guard = crate::world_guard();
         let reg = breg().expect("block registry");
@@ -4471,14 +4469,12 @@ pub(crate) mod jigsaw_structures {
         let mut repo = empty_repo();
         let mut ctx = FC::new(&mut g);
         ctx.test_default_air = true;
-        // Neighbour present when the fence piece is placed (connects `east=true` during placement),
-        // then carved away before promotion.
-        ctx.set(1, 70, 0, reg.state_of("minecraft:stone", None));
+        ctx.set(-1, 70, 0, reg.state_of("minecraft:stone", None));
         let mut rng = Xor::seed_worldgen(9);
         place_single_block_piece(
             &mut repo,
-            "spinetest:fence_piece",
-            reg.state_of("minecraft:oak_fence", None),
+            "spinetest:iron_bars_piece",
+            reg.state_of("minecraft:iron_bars", None),
             None,
             (0, 70, 0),
             7,
@@ -4486,35 +4482,19 @@ pub(crate) mod jigsaw_structures {
             &mut rng,
             reg,
         )
-        .expect("fence piece places");
+        .expect("iron_bars piece places");
 
         assert!(
-            ctx.shape_marks.contains(&(0, 70, 0)),
-            "oak_fence must file a shape mark on placement, got {:?}",
+            !ctx.shape_marks.contains(&(0, 70, 0)),
+            "jigsaw SinglePoolElement must not file SHAPE_CHECK_BLOCKS marks, got {:?}",
             ctx.shape_marks
         );
-        // `SinglePoolElement` places with `knownShape = true`, so the connection is
-        // computed when `postprocess_shape_marks` drains the filed mark.
-        assert_eq!(
-            reg.get_prop(ctx.get(0, 70, 0), "east").as_deref(),
-            Some("false"),
-            "knownShape=true leaves the template fence state unchanged until promotion"
-        );
-        let initial_marks = ctx.shape_marks.clone();
-        crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &initial_marks);
-        assert_eq!(
-            reg.get_prop(ctx.get(0, 70, 0), "east").as_deref(),
-            Some("true"),
-            "promotion connects the marked fence when its neighbour is present"
-        );
-
-        ctx.set(1, 70, 0, reg.state_of("minecraft:air", None));
         let marks = std::mem::take(&mut ctx.shape_marks);
         crate::structure_template::postprocess_shape_marks(&mut ctx, reg, &marks);
         assert_eq!(
-            reg.get_prop(ctx.get(0, 70, 0), "east").as_deref(),
+            reg.get_prop(ctx.get(0, 70, 0), "west").as_deref(),
             Some("false"),
-            "promotion must disconnect the marked fence after its neighbour is carved"
+            "promotion must keep template iron_bars state unconnected to exterior stone"
         );
     }
     }

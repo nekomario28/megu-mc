@@ -1139,7 +1139,7 @@ def captured_chunks(seed_dir, dimension_id):
     return {tuple(chunk) for chunk in list_region_chunks(Path(world) / "region")}
 
 
-def megu_window_env(seed, base=None):
+def megu_window_env(seed, base=None, *, pop_order=None):
     """The environment of one export: `MEGU_SEED`, and no inherited `MEGU_*` state.
 
     Every `MEGU_*` variable is dropped before `MEGU_SEED` is written, because an inherited
@@ -1149,6 +1149,9 @@ def megu_window_env(seed, base=None):
     env = {key: value for key, value in (os.environ if base is None else base).items()
            if not key.startswith("MEGU_")}
     env["MEGU_SEED"] = str(int(seed))
+    if pop_order is not None:
+        env["MEGU_POP_ORDER"] = str(pop_order)
+        env["MEGU_POP_ORDER_SCOPE"] = "recorded"
     return env
 
 
@@ -1246,7 +1249,7 @@ def capture_megu(plan, megu_binary, out_dir, *, runner=None, verify=True):
         world = root / f"seed{seed}" / "world"
         world.mkdir(parents=True, exist_ok=True)
         command = megu_window_command(binary, window["dimension"], window, world)
-        proc = run(command, megu_window_env(seed))
+        proc = run(command, megu_window_env(seed, pop_order=window.get("pop_order")))
         if getattr(proc, "returncode", 0) != 0:
             output = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
             tail = " | ".join(output.strip().splitlines()[-5:]) or "<no output>"
@@ -1333,11 +1336,28 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
     (seed_dir / "eula.txt").write_text("eula=true\n")
     (seed_dir / "server.properties").write_text(server_properties(seed))
 
-    command = [java_bin, "-Xms256M", f"-Xmx{java_xmx}", "-XX:ActiveProcessorCount=2",
-               "-jar", str(jar.resolve()), "nogui"]
+    agent_args = []
+    if native_root is not None:
+        agent_dir = seed_dir / "agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        agent_jar = agent_dir / "carveagent.jar"
+        if not agent_jar.is_file():
+            build = subprocess.run(
+                ["bash", str(TOOLS / "build_carve_agent.sh"), str(agent_dir)],
+                cwd=str(ROOT), capture_output=True, text=True, check=False,
+            )
+            if build.returncode != 0 or not agent_jar.is_file():
+                raise ProofError(f"failed to build carveagent.jar: {build.stderr or build.stdout}")
+        agent_args = [f"-javaagent:{agent_jar.resolve()}", "-Dcarverquiet=true", "-Ddecoorder=all"]
+
+    command = [java_bin, "-Xms256M", f"-Xmx{java_xmx}", "-XX:ActiveProcessorCount=1",
+               *agent_args, "-jar", str(jar.resolve()), "nogui"]
     session = ConsoleProcess(command, seed_dir, log_path=seed_dir / "locate.log")
     results = []
     windows = []
+    deco_re = re.compile(r"DECO (-?\d+) (-?\d+)")
+    dim_decos = {}
+    window_deco_end = {}
     session.start()
     try:
         session.wait(lambda lines: any(SERVER_READY in line for line in lines),
@@ -1354,6 +1374,8 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
                 # vanilla's worker pool does not invert cross-chunk feature population order.
                 for win_index, window in enumerate(windows):
                     dim = window["dimension"]
+                    dim_id = normalize_id(dim)
+                    win_mark = session.mark()
                     for chunk_index, (cx, cz) in enumerate(window_chunks(window)):
                         since = session.mark()
                         session.send(forceload_chunk_command(dim, cx, cz))
@@ -1378,6 +1400,16 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
                                  max(30.0, deadline - time.monotonic()),
                                  "save-all flush", since=save_mark)
                     session.send(f"execute in {dim} run forceload remove all")
+                    lst = dim_decos.setdefault(dim_id, [])
+                    seen = set(lst)
+                    for line in session.lines[win_mark:]:
+                        m = deco_re.search(line)
+                        if m:
+                            coord = (int(m.group(1)), int(m.group(2)))
+                            if coord not in seen:
+                                seen.add(coord)
+                                lst.append(coord)
+                    window_deco_end[win_index] = len(lst)
             else:
                 batch_size = 4
                 for batch_start in range(0, len(windows), batch_size):
@@ -1425,6 +1457,24 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
                     f"capture under {seed_dir}: {absent[:8]}")
             native_chunks[dimension_id] = len(present)
 
+    pop_orders = {}
+    if windows and native_root is not None and dim_decos:
+        order_dir = seed_dir / "pop_orders"
+        order_dir.mkdir(parents=True, exist_ok=True)
+        for win_index, window in enumerate(windows):
+            dim_id = normalize_id(window["dimension"])
+            ox, oz = int(window["origin"][0]), int(window["origin"][1])
+            wn = int(window["n"])
+            prefix = dim_decos.get(dim_id, ())[:window_deco_end.get(win_index, None)]
+            cone = [
+                (x, z) for (x, z) in prefix
+                if ox - 4 <= x <= ox + wn + 3 and oz - 4 <= z <= oz + wn + 3
+            ]
+            if cone:
+                opath = order_dir / f"w{win_index:02d}_{dimension_key(dim_id)}_{ox}_{oz}.tsv"
+                opath.write_text("".join(f"{x}\t{z}\n" for x, z in cone))
+                pop_orders[(dim_id, ox, oz, wn)] = str(opath)
+
     native_path = Path(native_root) if native_root is not None else scratch
     plan = targeted_plan(
         results, seed=seed, missing=missing, inventory_digest=inventory.get("digest"),
@@ -1443,6 +1493,12 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
     destination = Path(plan_out)
     if destination.is_dir():
         raise ProofError(f"--plan-out {destination} is a directory")
+    if pop_orders:
+        for window in plan.get("windows", ()):
+            key = (normalize_id(window["dimension"]), int(window["origin"][0]),
+                   int(window["origin"][1]), int(window["n"]))
+            if key in pop_orders:
+                window["pop_order"] = pop_orders[key]
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     return plan
