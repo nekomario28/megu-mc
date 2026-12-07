@@ -1469,7 +1469,7 @@ def locate_missing(*, jar_path, plan_out, receipt=None, packs=None, native_root=
             # Exact transitive backward causal cone under `WorldGenRegion`'s
             # 1-chunk `writeRadiusCutoff`: multi-chunk sculk cascades (e.g.
             # ancient_city) can propagate across >4 chunks in recorded order.
-            reach = set(window_chunks(window))
+            reach = {tuple(c) for c in window_chunks(window)}
             cone_rev = []
             for x, z in reversed(prefix):
                 if any((x + dx, z + dz) in reach for dx in (-1, 0, 1) for dz in (-1, 0, 1)):
