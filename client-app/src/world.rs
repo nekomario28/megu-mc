@@ -8450,9 +8450,19 @@ mod tests {
             BlockShape::Cube
         );
         assert_eq!(
-            classify_render_shape("poppy", &[], &[]),
+            classify_render_shape("oak_sapling", &[], &[]),
             BlockShape::CrossPlant
         );
+        let parsed_plants = parse_cross_plant_blocks_from_sound_facts(
+            r#"{"groups":[{"step":"block.grass.step","break":"block.grass.break"}],"blocks":[{"name":"poppy","group":0}]}"#,
+        );
+        assert!(parsed_plants.contains("poppy"));
+        if !vanilla_cross_plant_sound_blocks().is_empty() {
+            assert_eq!(
+                classify_render_shape("poppy", &[], &[]),
+                BlockShape::CrossPlant
+            );
+        }
         assert_eq!(
             classify_render_shape("oak_door", &[], &[]),
             BlockShape::DoorPanel
@@ -10636,6 +10646,26 @@ mod survival_wiring_tests {
         world.block_entity_visual_nbt.insert(pos, nbt);
     }
 
+    /// Like [`track_block_entity`], supplying the NBT `"id"` fallback only on
+    /// clean checkouts where `assets/block_entity_facts_1211.json` is absent.
+    /// When the generated asset is present, `"id"` is omitted so the registry
+    /// ordinal path is exercised strictly.
+    fn track_snapshot_block_entity(
+        world: &mut WorldState,
+        pos: [i32; 3],
+        kind: i32,
+        fallback_id: &str,
+        mut nbt: NbtValue,
+    ) {
+        if protocol_767_block_entity_type_names().is_empty() {
+            if let NbtValue::Compound(ref mut map) = nbt {
+                map.entry("id".to_string())
+                    .or_insert_with(|| nbt_text(fallback_id));
+            }
+        }
+        track_block_entity(world, pos, kind, nbt);
+    }
+
     fn nbt_compound(fields: Vec<(&str, NbtValue)>) -> NbtValue {
         NbtValue::Compound(
             fields
@@ -10709,10 +10739,11 @@ mod survival_wiring_tests {
         let lit = state_named(&table, "minecraft:campfire[facing=west,lit=true]");
         let unlit = state_named(&table, "minecraft:campfire[facing=north,lit=false]");
         let mut world = snapshot_world(table, &[([0, 0, 0], lit), ([1, 0, 0], unlit)]);
-        track_block_entity(
+        track_snapshot_block_entity(
             &mut world,
             [0, 0, 0],
             32,
+            "minecraft:campfire",
             nbt_compound(vec![(
                 "Items",
                 NbtValue::List(vec![
@@ -10745,7 +10776,13 @@ mod survival_wiring_tests {
             })
         );
         // An extinguished campfire keeps its four slots and loses the flame.
-        track_block_entity(&mut world, [1, 0, 0], 32, nbt_compound(Vec::new()));
+        track_snapshot_block_entity(
+            &mut world,
+            [1, 0, 0],
+            32,
+            "minecraft:campfire",
+            nbt_compound(Vec::new()),
+        );
         assert_eq!(
             world.block_entity_visual_snapshot([1, 0, 0]),
             Some(BlockEntityVisualSnapshot::Campfire {
@@ -10795,8 +10832,8 @@ mod survival_wiring_tests {
                 )]),
             ),
         ]);
-        track_block_entity(&mut world, [0, 0, 0], 7, nbt.clone());
-        track_block_entity(&mut world, [1, 0, 0], 7, nbt);
+        track_snapshot_block_entity(&mut world, [0, 0, 0], 7, "minecraft:sign", nbt.clone());
+        track_snapshot_block_entity(&mut world, [1, 0, 0], 7, "minecraft:sign", nbt);
         assert_eq!(
             world.block_entity_visual_snapshot([0, 0, 0]),
             Some(BlockEntityVisualSnapshot::Sign {
@@ -10862,13 +10899,26 @@ mod survival_wiring_tests {
                 ([2, 0, 0], banner),
             ],
         );
-        track_block_entity(&mut world, [0, 0, 0], 24, nbt_compound(Vec::new()));
-        track_block_entity(&mut world, [1, 0, 0], 24, nbt_compound(Vec::new()));
+        track_snapshot_block_entity(
+            &mut world,
+            [0, 0, 0],
+            24,
+            "minecraft:bed",
+            nbt_compound(Vec::new()),
+        );
+        track_snapshot_block_entity(
+            &mut world,
+            [1, 0, 0],
+            24,
+            "minecraft:bed",
+            nbt_compound(Vec::new()),
+        );
         // The pre-1.20.5 spelling: `Patterns: [{Pattern, Color: ordinal}]`.
-        track_block_entity(
+        track_snapshot_block_entity(
             &mut world,
             [2, 0, 0],
             19,
+            "minecraft:banner",
             nbt_compound(vec![(
                 "Patterns",
                 NbtValue::List(vec![

@@ -1741,7 +1741,10 @@ fn iceberg_block(
     } else {
         iceberg_circle_dist(dx, dz, ORIGIN, r, rng)
     };
-    if d0 >= 0.0 {
+    // `ecr.a` (`generateIcebergBlock` @49..53): `d0 < 0.0` (`dcmpg; ifge`). When
+    // `tall` and `iceberg_offset == 0` (e.g. `j == 3` at `y == max_height - 1`),
+    // `(0, 0)` divides `0.0 / 0.0 -> NaN`; rejecting `NaN` matches Java's `d0 < 0.0`.
+    if d0.is_nan() || d0 >= 0.0 {
         return;
     }
     let p = (pos.0 + dx, pos.1 + y, pos.2 + dz);
@@ -1869,7 +1872,10 @@ fn iceberg_top_ring(
     for dx in -r1..r1 {
         for dz in -r1..r1 {
             let d = iceberg_ellipse_dist(dx, dz, offset, r1, r2, angle);
-            if d >= 0.0 {
+            // `ecr.a` (`carve` @68..72): `d0 < 0.0` (`dcmpg; ifge`). When `r2 == 0`
+            // (e.g. `radius == 3, j == 3`), the ellipse centre evaluates `0.0 / 0.0 -> NaN`
+            // and must not be carved.
+            if d.is_nan() || d >= 0.0 {
                 continue;
             }
             let p = (pos.0 + dx, pos.1 + y, pos.2 + dz);
@@ -1897,7 +1903,7 @@ fn iceberg_top_ring(
 mod iceberg_parity_tests {
     use super::iceberg_radius_round;
     #[cfg(megu_vanilla_data)]
-    use super::{gen_iceberg, iceberg_smooth, iceberg_top_ring, Cf};
+    use super::{gen_iceberg, iceberg_block, iceberg_smooth, iceberg_top_ring, Cf};
     #[cfg(megu_vanilla_data)]
     use crate::block_registry::breg;
     #[cfg(megu_vanilla_data)]
@@ -2090,6 +2096,89 @@ mod iceberg_parity_tests {
                 "heightDependentRadiusRound(y={y}, maxHeight={max_height}, scale={scale})"
             );
         }
+    }
+
+    /// `IcebergFeature.carve` (`ecr.a` @68..72) uses `if (d0 < 0.0)` (`dcmpg; ifge`).
+    /// When `r2 = min(radius - 3, 3) + j / 2 - 1 == 0` (for example `radius = 3, j = 3`),
+    /// the ellipse centre `(dx, dz) == (offset.0, offset.2)` computes `0.0 / 0.0 = NaN`
+    /// and must remain uncarved both above sea level (`air`) and below (`water`).
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_carve_skips_center_when_minor_radius_is_zero_nan() {
+        let _guard = crate::world_guard();
+
+        let reg = breg().expect("block registry");
+        let packed = reg.state_of("minecraft:packed_ice", None);
+
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        ctx.set(1, 68, -2, packed);
+        ctx.set(1, 58, -2, packed);
+
+        // `radius = 3, i = 9, j = 3` -> `r1 = 7`, `r2 = 0`; centre at offset `(1, 0, -2)`.
+        iceberg_top_ring(&mut ctx, 3, 5, (0, 63, 0), false, 0.7, (1, 0, -2), 9, 3);
+        iceberg_top_ring(&mut ctx, 3, -5, (0, 63, 0), true, 0.7, (1, 0, -2), 9, 3);
+
+        assert_eq!(
+            ctx.get(1, 68, -2),
+            packed,
+            "above-sea carve must not erase the ellipse centre when r2 == 0 produces NaN"
+        );
+        assert_eq!(
+            ctx.get(1, 58, -2),
+            packed,
+            "below-sea carve must not flood the ellipse centre when r2 == 0 produces NaN"
+        );
+    }
+
+    /// `IcebergFeature.generateIcebergBlock` (`ecr.a` @49..53) uses `if (d0 < 0.0)`
+    /// (`dcmpg; ifge`). When `tall` and `j == 3` at `y == max_height - 1`,
+    /// `iceberg_offset` returns `0`, so `(dx, dz) == (0, 0)` computes `NaN` and must
+    /// neither place a block nor advance the RNG stream.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn iceberg_block_skips_origin_when_minor_radius_is_zero_nan() {
+        let _guard = crate::world_guard();
+
+        let reg = breg().expect("block registry");
+        let packed = reg.state_of("minecraft:packed_ice", None);
+        let air = reg.state_of("minecraft:air", None);
+
+        let mut g = Gen::load(0, crate::name_to_state).expect("gen");
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+
+        let mut rng = Xor::seed_worldgen(42);
+        let before = rng.state128();
+        iceberg_block(
+            &mut ctx,
+            &mut rng,
+            (0, 63, 0),
+            6,
+            0,
+            5,
+            0,
+            4,
+            8,
+            true,
+            3,
+            1.1,
+            false,
+            packed,
+        );
+
+        assert_eq!(
+            ctx.get(0, 68, 0),
+            air,
+            "generateIcebergBlock must not place at (0,0) when r2 == 0 produces NaN"
+        );
+        assert_eq!(
+            rng.state128(),
+            before,
+            "generateIcebergBlock must not draw RNG when d0 is NaN"
+        );
     }
 
     /// The dispatch the parity fix rides on: `minecraft:iceberg` must reach `gen_iceberg`
@@ -13227,6 +13316,7 @@ impl CarveRun<'_, '_> {
                 if nx * nx + nz * nz >= 1.0 {
                     continue;
                 }
+                let mut reached_surface = false;
                 let mut yy = y1;
                 while yy > y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
@@ -13240,7 +13330,7 @@ impl CarveRun<'_, '_> {
                         .unwrap_or(1.0) as f64;
                     if (nx * nx + nz * nz) * w + ny * ny / 6.0 < 1.0 && !self.mask_get(lx, yy, lz) {
                         self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(g, cc, c, bx, yy, bz);
+                        carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
                     }
                     yy -= 1;
                 }
@@ -13383,6 +13473,7 @@ impl CarveRun<'_, '_> {
                 if nx * nx + nz * nz >= 1.0 {
                     continue;
                 }
+                let mut reached_surface = false;
                 let mut yy = y1;
                 while yy > y0 {
                     // vanilla normalizes the y cell centre with `- 0.5`, not the
@@ -13398,7 +13489,7 @@ impl CarveRun<'_, '_> {
                         && (!self.mask_get(lx, yy, lz) || c.debug.on())
                     {
                         self.mask_set(lx, yy, lz);
-                        carved |= self.carve_block(g, cc, c, bx, yy, bz);
+                        carved |= self.carve_block(g, cc, c, bx, yy, bz, &mut reached_surface);
                     }
                     yy -= 1;
                 }
@@ -13410,6 +13501,7 @@ impl CarveRun<'_, '_> {
     /// `WorldCarver.carveBlock`: replace a `#overworld_carver_replaceables` cell
     /// with the aquifer's substance (lava below the lava level), and restore the
     /// top material under a cave mouth that was opened through the surface.
+    #[expect(clippy::too_many_arguments)]
     fn carve_block(
         &mut self,
         g: &mut Gen,
@@ -13418,6 +13510,7 @@ impl CarveRun<'_, '_> {
         x: i32,
         y: i32,
         z: i32,
+        reached_surface: &mut bool,
     ) -> bool {
         // The ``read`` below needs the level up front for the prefetch gate (see
         // `CarveRun::read`): the prefetched rows carry the state but not the aquifer's flag,
@@ -13428,8 +13521,14 @@ impl CarveRun<'_, '_> {
             Some(br) => br,
             None => return false,
         };
-        let reached_surface =
-            carve_reached_surface(br, cur, self.grass_block, self.mycelium_block);
+        // `WorldCarver.carveBlock` (`ebe.a` @8..35) latches the per-column
+        // `MutableBoolean reachedSurface` created in `carveEllipsoid` (`ebe.a` @327..456)
+        // before the replaceability check, so once a column crosses `grass_block` or
+        // `mycelium`, deeper carved cells in the same column still restore the biome top
+        // material onto `dirt` even across already-masked or non-dirt gaps.
+        if carve_reached_surface(br, cur, self.grass_block, self.mycelium_block) {
+            *reached_surface = true;
+        }
         // `if (!canReplaceBlock(config, state) && !isDebug(config)) return false;`
         let debug = c.debug.states();
         if debug.is_none() && !is_replaceable(c, br, cur) {
@@ -13485,7 +13584,7 @@ impl CarveRun<'_, '_> {
         }
         // `chunk.getBlockState(pos.below()).is(Blocks.j)`: a block comparison, so every state of
         // `dirt` restores the top material under the cave mouth.
-        if reached_surface
+        if *reached_surface
             && self.dirt_block != -1
             && block_of(br, self.read(g, cc, x, y - 1, z)) == self.dirt_block
         {

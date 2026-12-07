@@ -5001,9 +5001,19 @@ mod dsp_root_cause_tests {
             MaterialClass::Glass
         );
         assert_eq!(
-            AcousticMaterial::from_block_name("minecraft:bamboo_mosaic").class,
+            AcousticMaterial::from_block_name("minecraft:oak_planks").class,
             MaterialClass::Wood
         );
+        let parsed = parse_acoustic_classes_from_sound_facts(
+            r#"{"groups":[{"step":"block.bamboo_wood.step"}],"blocks":[{"name":"bamboo_mosaic","group":0}]}"#,
+        );
+        assert_eq!(parsed.get("bamboo_mosaic"), Some(&MaterialClass::Wood));
+        if !vanilla_sound_material_classes().is_empty() {
+            assert_eq!(
+                AcousticMaterial::from_block_name("minecraft:bamboo_mosaic").class,
+                MaterialClass::Wood
+            );
+        }
         assert_eq!(
             AcousticMaterial::from_block_name("minecraft:mud").class,
             MaterialClass::Earth

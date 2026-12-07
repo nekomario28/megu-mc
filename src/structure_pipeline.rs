@@ -2009,12 +2009,6 @@ struct RoundCache {
     /// Adapting-only starts: beard resolution asks for these without ever generating a
     /// non-adapting structure. `starts_cached` takes its adapting half from this cache.
     adapting_starts: AdaptingStartsFlight,
-    /// The scattered pieces' claimed height resolutions. Unlike the two flights above this is
-    /// *not* pure in its key: a placement writes the state the next chunk reads. It has to be
-    /// shared rather than per worker all the same, because two chunks of one `DesertPyramidPiece`
-    /// in the same wave would otherwise each resolve a height — which is exactly the cross-chunk
-    /// shift this cache exists to remove.
-    scattered: std::sync::Mutex<ScatteredCache>,
     #[cfg(all(test, megu_vanilla_data))]
     rings: RingsFlight,
     /// One lazily relocated chunk per `(seed, preset, set, ring index)`.
@@ -2035,7 +2029,6 @@ impl Default for RoundCache {
             // still asking for.
             starts: crate::worldgen::FlightCache::new(None),
             adapting_starts: crate::worldgen::FlightCache::new(None),
-            scattered: std::sync::Mutex::new(ScatteredCache::default()),
             #[cfg(all(test, megu_vanilla_data))]
             rings: crate::worldgen::FlightCache::new(None),
             ring_i: crate::worldgen::FlightCache::new(None),
@@ -2326,21 +2319,30 @@ impl ScatteredCache {
     }
 }
 
-thread_local! {
-    /// The resolutions a serial (round-less) generator shares between its chunks.
-    static SCATTERED: std::cell::RefCell<ScatteredCache> =
-        std::cell::RefCell::new(ScatteredCache::default());
+/// Shared scattered-piece height resolutions across all threads and rounds, keyed by
+/// `(seed, preset, structure_idx, origin_chunk)`.
+///
+/// Vanilla keeps `ScatteredFeaturePiece.heightPosition` (`HPos`) and the moved `BoundingBox` on
+/// the single `StructureStart` owned by the origin chunk for the world's lifetime. Keeping this
+/// store shared rather than thread-local or per-`RoundCache` ensures that sibling chunks decorated
+/// on another worker thread in a round-less `populate_parallel` wave (or in a later
+/// `starts_round`) inherit the exact resolution the first chunk froze instead of re-scanning
+/// `MotionBlockingNoLeaves` after an earlier chunk has already placed the pyramid floor/cutout.
+static SCATTERED: std::sync::OnceLock<std::sync::Mutex<ScatteredCache>> =
+    std::sync::OnceLock::new();
+
+fn shared_scattered() -> &'static std::sync::Mutex<ScatteredCache> {
+    SCATTERED.get_or_init(|| std::sync::Mutex::new(ScatteredCache::default()))
 }
 
-/// One placement pass' view of the store: the level tag every key carries, plus the cache the
-/// pass must read and write (the round's shared one for a worker, this thread's otherwise).
+/// One placement pass' view of the shared scattered-resolution store: the level tag every key
+/// carries.
 ///
-/// Taken once per `References::collect` / `place_step` so a placement never has to re-select the
-/// cache per start, and so the generator borrow those two hold stops mattering here.
+/// Taken once per `References::collect` / `place_step` so the generator borrow those two hold
+/// stops mattering here.
 struct ScatteredStore {
     seed: u64,
     preset: u8,
-    round: Option<std::sync::Arc<RoundCache>>,
 }
 
 impl ScatteredStore {
@@ -2348,7 +2350,6 @@ impl ScatteredStore {
         Self {
             seed: g.wseed(),
             preset: preset_tag(g.preset),
-            round: g.starts_round.and_then(round_cache),
         }
     }
 
@@ -2363,14 +2364,10 @@ impl ScatteredStore {
     /// earlier chunk has already post-processed, `HPos` and moved box included.
     fn get(&self, structure: usize, key: (i32, i32)) -> Option<ScatteredResolution> {
         let key = self.key(structure, key);
-        match &self.round {
-            Some(cache) => cache
-                .scattered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key),
-            None => SCATTERED.with(|slot| slot.borrow().get(&key)),
-        }
+        shared_scattered()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
     }
 
     /// Publish the resolution a placement just made, so this piece's other chunks inherit it
@@ -2378,14 +2375,10 @@ impl ScatteredStore {
     /// different one — the only way two chunks of one piece can place at different heights.
     fn record(&self, structure: usize, key: (i32, i32), resolution: ScatteredResolution) -> bool {
         let key = self.key(structure, key);
-        match &self.round {
-            Some(cache) => cache
-                .scattered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(key, resolution),
-            None => SCATTERED.with(|slot| slot.borrow_mut().record(key, resolution)),
-        }
+        shared_scattered()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(key, resolution)
     }
 
     /// Record `resolution` if no claim exists yet for `(structure, key)` and return the canonical
@@ -2397,14 +2390,10 @@ impl ScatteredStore {
         resolution: ScatteredResolution,
     ) -> ScatteredResolution {
         let key = self.key(structure, key);
-        match &self.round {
-            Some(cache) => cache
-                .scattered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resolve_or_record(key, resolution),
-            None => SCATTERED.with(|slot| slot.borrow_mut().resolve_or_record(key, resolution)),
-        }
+        shared_scattered()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_or_record(key, resolution)
     }
 }
 
@@ -2428,7 +2417,9 @@ pub(crate) fn reset_cache() {
     });
     RING_CACHE.with(|c| c.borrow_mut().clear());
     RING_CANDIDATES.with(|c| c.borrow_mut().clear());
-    SCATTERED.with(|slot| *slot.borrow_mut() = ScatteredCache::default());
+    *shared_scattered()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = ScatteredCache::default();
     RING_I_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         c.map.clear();
@@ -5842,6 +5833,78 @@ mod pipeline_tests {
             brushables(&rev_west),
             brushables(&orig_west),
             "origin chunk (0,-188) must stage the exact same brushable positions"
+        );
+    }
+
+    /// Round-less `populate_parallel` workers (`starts_round == None`, as in
+    /// `--export-anvil-window` and live-server delivery) run consecutive chunks on distinct OS
+    /// threads. Once origin chunk `(0,-188)` freezes `HPos = 71, bounds[1] = 69`, sibling chunks
+    /// `(1,-188)` and `(0,-187)` on another OS thread must inherit that exact frozen resolution
+    /// from the shared store instead of seeing a cold thread-local cache and re-scanning terrain
+    /// already lowered to `min_y = 70` by `(0,-188)`.
+    #[test]
+    fn desert_pyramid_roundless_cross_thread_shares_frozen_resolution() {
+        let _guard = crate::world_guard();
+
+        use crate::generation_context::GenerationPayload;
+
+        let d = defs().expect("structure definitions load");
+        let pyramid = d
+            .structures
+            .get("minecraft:desert_pyramid")
+            .expect("desert pyramid def");
+        let (step, idx) = (pyramid.step, pyramid.idx);
+
+        reset_cache();
+        let mut g_origin = Gen::load(0, crate::name_to_state).expect("overworld gen");
+        assert!(g_origin.starts_round.is_none());
+        crate::feature::carve_ring(&mut g_origin, 0, -188);
+        let (_west, west_written) = place_chunk(&mut g_origin, step, (0, -188));
+        assert!(west_written > 0);
+        let origin_res = frozen_resolution(&g_origin, idx, (0, -188))
+            .expect("origin chunk freezes the pyramid resolution");
+        assert_eq!(origin_res.h_pos, 71);
+        assert_eq!(origin_res.bounds, [0, 69, -3008, 20, 83, -2988]);
+
+        let conflicts = SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let east_brushables = std::thread::spawn(move || {
+            let mut g_worker = Gen::load(0, crate::name_to_state).expect("worker overworld gen");
+            assert!(g_worker.starts_round.is_none());
+            assert_eq!(
+                frozen_resolution(&g_worker, idx, (0, -188)),
+                Some(origin_res),
+                "round-less worker thread must see origin's frozen scattered resolution"
+            );
+            crate::feature::carve_ring(&mut g_worker, 1, -188);
+            let (east, east_written) = place_chunk(&mut g_worker, step, (1, -188));
+            assert!(east_written > 0);
+            let mut out: Vec<(i32, i32, i32)> = east
+                .into_iter()
+                .filter(|(_, p)| matches!(p, GenerationPayload::Brushable { .. }))
+                .map(|(pos, _)| pos)
+                .collect();
+            out.sort();
+            out
+        })
+        .join()
+        .expect("worker thread must not panic");
+
+        assert_eq!(
+            SCATTERED_RE_RESOLUTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            conflicts,
+            "cross-thread round-less placement must not trigger any scattered re-resolution"
+        );
+        assert_eq!(
+            east_brushables,
+            vec![
+                (16, 66, -3002),
+                (17, 66, -3001),
+                (17, 68, -3002),
+                (17, 68, -2999),
+                (18, 68, -3001),
+                (18, 69, -2999),
+            ],
+            "chunk (1,-188) on another thread must place all 6 vanilla brushable positions"
         );
     }
 }
