@@ -11666,7 +11666,44 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     );
                 }
             }
-            place_block_dim(dim, x, y, z, st);
+            let st = if let Some(reg) = crate::block_registry::breg() {
+                let name = reg.name_of(st);
+                if (name.ends_with("_pane") || name == "minecraft:iron_bars")
+                    && reg.has_prop(name, "north")
+                {
+                    let mut adjusted = st;
+                    for (dir, prop, (dx, dz)) in [
+                        (2u8, "north", (0, -1)),
+                        (3u8, "south", (0, 1)),
+                        (4u8, "west", (-1, 0)),
+                        (5u8, "east", (1, 0)),
+                    ] {
+                        let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                        let nname = reg.name_of(neighbor);
+                        let connect = reg.is_face_sturdy(
+                            neighbor,
+                            dir ^ 1,
+                            crate::block_registry::Support::Full,
+                        ) || nname.ends_with("_pane")
+                            || nname == "minecraft:iron_bars"
+                            || nname.ends_with("_wall");
+                        adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+                    }
+                    adjusted
+                } else {
+                    st
+                }
+            } else {
+                st
+            };
+            let is_daylight_detector = crate::block_registry::breg()
+                .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector");
+            if is_daylight_detector {
+                set_block_flight_dim(dim, x, y, z, st, None, false);
+                note_block_update_dim(dim, x, y, z, st);
+            } else {
+                place_block_dim(dim, x, y, z, st);
+            }
             // `BaseFireBlock.onPlace`: a fire write inside a complete obsidian
             // frame ignites the portal (spread/flint&steel take the same hook).
             if let Some(reg) = crate::block_registry::breg() {
@@ -11795,7 +11832,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(|tag| tag.get("Health"))
                     .and_then(data_nbt_f64)
                     .map(|v| v as f32)
-                    .unwrap_or_else(|| default_mob_hp(raw_name));
+                    .unwrap_or_else(|| {
+                        entity_spec_by_id(etype)
+                            .filter(|spec| spec.max_health > 0.0)
+                            .map(|spec| spec.max_health)
+                            .unwrap_or_else(|| default_mob_hp(raw_name))
+                    });
                 let mob = {
                     let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
                     if live.len() >= MOB_CAP {

@@ -2157,7 +2157,19 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let state = block_at_dim(dim, x, y, z);
     // Live block entities (beacon, lectern, banner, ...) snapshot through the same
     // store chunk packets and saves use; it is keyed by dimension already.
-    if let Some((_, tag)) = live_block_entity_snapshot(key) {
+    if let Some((_, mut tag)) = live_block_entity_snapshot(key) {
+        if let ExecTag::Compound(fields) = &mut tag {
+            if matches!(
+                fields.get(&NbtString::text("id")),
+                Some(ExecTag::String(id)) if id.to_utf8().ok().as_deref() == Some("minecraft:jigsaw")
+            ) {
+                if let Some(ExecTag::String(joint)) = fields.get_mut(&NbtString::text("joint")) {
+                    if let Ok(text) = joint.to_utf8() {
+                        *joint = NbtString::text(&text.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
         return Some(tag);
     }
     if is_sign_block_state(state) {
@@ -2172,6 +2184,12 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         return Some(execute_nbt_compound([(
             "id",
             ExecTag::String(NbtString::text("minecraft:bed")),
+        )]));
+    }
+    if name == "daylight_detector" {
+        return Some(execute_nbt_compound([(
+            "id",
+            ExecTag::String(NbtString::text("minecraft:daylight_detector")),
         )]));
     }
     // DEBT (AGENTS.md exception): the vanilla half of this is "the block's block

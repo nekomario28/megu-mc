@@ -3216,21 +3216,39 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     "HandItems",
                     extra("HandItems").cloned().unwrap_or(default_hand),
                 );
-                let default_attributes = if spec
-                    .and_then(|s| entity_type_fact_row(s.name))
+                let attr_entry = |id: &str, base: f64| -> ExecTag {
+                    let mut entry = BTreeMap::new();
+                    entry.insert(NbtString::text("base"), ExecTag::Double(base.to_bits()));
+                    entry.insert(NbtString::text("id"), ExecTag::String(NbtString::text(id)));
+                    ExecTag::Compound(entry)
+                };
+                let fact_row = spec.and_then(|s| entity_type_fact_row(s.name));
+                let default_attributes = if fact_row
                     .and_then(|row| row.get("can_pick_up_loot_owner").map(J::str))
                     == Some("net.minecraft.world.entity.monster.Zombie")
                 {
-                    let mut entry = BTreeMap::new();
-                    entry.insert(
-                        NbtString::text("base"),
-                        ExecTag::Double(f64::from(0.23f32).to_bits()),
-                    );
-                    entry.insert(
-                        NbtString::text("id"),
-                        ExecTag::String(NbtString::text("minecraft:generic.movement_speed")),
-                    );
-                    ExecTag::List(10, vec![ExecTag::Compound(entry)])
+                    ExecTag::List(
+                        10,
+                        vec![attr_entry(
+                            "minecraft:generic.movement_speed",
+                            f64::from(0.23f32),
+                        )],
+                    )
+                } else if fact_row.and_then(|row| row.get("entity_class").map(J::str))
+                    == Some("net.minecraft.world.entity.monster.MagmaCube")
+                {
+                    ExecTag::List(
+                        10,
+                        vec![
+                            attr_entry("minecraft:generic.attack_damage", 1.0),
+                            attr_entry("minecraft:generic.max_health", 1.0),
+                            attr_entry(
+                                "minecraft:generic.movement_speed",
+                                f64::from(0.3f32),
+                            ),
+                            attr_entry("minecraft:generic.armor", 3.0),
+                        ],
+                    )
                 } else {
                     ExecTag::List(10, Vec::new())
                 };
@@ -3360,6 +3378,174 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             );
                         }
                     }
+                }
+            }
+            if let Some(entity_class) = spec
+                .and_then(|s| entity_type_fact_row(s.name))
+                .and_then(|row| row.get("entity_class").map(J::str))
+            {
+                let mut put_default = |name: &str, default: ExecTag| {
+                    put(name, extra(name).cloned().unwrap_or(default));
+                };
+                let floats = |values: &[f32]| -> ExecTag {
+                    ExecTag::List(
+                        5,
+                        values
+                            .iter()
+                            .map(|v| ExecTag::Float(v.to_bits()))
+                            .collect(),
+                    )
+                };
+                match entity_class {
+                    "net.minecraft.world.entity.Display$BlockDisplay" => {
+                        put_default("billboard", ExecTag::String(NbtString::text("fixed")));
+                        put_default(
+                            "block_state",
+                            execute_nbt_compound([(
+                                "Name",
+                                ExecTag::String(NbtString::text("minecraft:air")),
+                            )]),
+                        );
+                        put_default("glow_color_override", ExecTag::Int(-1));
+                        put_default("height", ExecTag::Float(0.0f32.to_bits()));
+                        put_default("interpolation_duration", ExecTag::Int(0));
+                        put_default("shadow_radius", ExecTag::Float(0.0f32.to_bits()));
+                        put_default("shadow_strength", ExecTag::Float(1.0f32.to_bits()));
+                        put_default("teleport_duration", ExecTag::Int(0));
+                        put_default(
+                            "transformation",
+                            execute_nbt_compound([
+                                ("left_rotation", floats(&[0.0, 0.0, 0.0, 1.0])),
+                                ("right_rotation", floats(&[0.0, 0.0, 0.0, 1.0])),
+                                ("scale", floats(&[1.0, 1.0, 1.0])),
+                                ("translation", floats(&[0.0, 0.0, 0.0])),
+                            ]),
+                        );
+                        put_default("view_range", ExecTag::Float(1.0f32.to_bits()));
+                        put_default("width", ExecTag::Float(0.0f32.to_bits()));
+                    }
+                    "net.minecraft.world.entity.monster.MagmaCube" => {
+                        put_default("Size", ExecTag::Int(0));
+                        put_default("wasOnGround", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.animal.Parrot" => {
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Sitting", ExecTag::Byte(0));
+                        put_default("Variant", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.monster.warden.Warden" => {
+                        put_default(
+                            "anger",
+                            execute_nbt_compound([("suspects", ExecTag::List(0, Vec::new()))]),
+                        );
+                        put_default(
+                            "listener",
+                            execute_nbt_compound([
+                                ("event_delay", ExecTag::Int(0)),
+                                (
+                                    "selector",
+                                    execute_nbt_compound([("tick", ExecTag::Long(-1))]),
+                                ),
+                            ]),
+                        );
+                    }
+                    "net.minecraft.world.entity.animal.armadillo.Armadillo" => {
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("scute_time", ExecTag::Int(6000));
+                        put_default("state", ExecTag::String(NbtString::text("idle")));
+                    }
+                    "net.minecraft.world.entity.decoration.ArmorStand" => {
+                        put_default("DisabledSlots", ExecTag::Int(0));
+                        put_default("Invisible", ExecTag::Byte(0));
+                        put_default("NoBasePlate", ExecTag::Byte(0));
+                        put_default("Pose", ExecTag::Compound(BTreeMap::new()));
+                        put_default("ShowArms", ExecTag::Byte(0));
+                        put_default("Small", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.monster.Bogged" => {
+                        put_default("sheared", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.boss.enderdragon.EndCrystal" => {
+                        put_default("ShowBottom", ExecTag::Byte(1));
+                    }
+                    "net.minecraft.world.entity.monster.EnderMan" => {
+                        put_default("AngerTime", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.projectile.EvokerFangs" => {
+                        put_default("Warmup", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.projectile.LargeFireball" => {
+                        put_default("ExplosionPower", ExecTag::Byte(1));
+                        put_default("HasBeenShot", ExecTag::Byte(0));
+                        put_default(
+                            "Item",
+                            execute_nbt_compound([
+                                ("count", ExecTag::Int(1)),
+                                (
+                                    "id",
+                                    ExecTag::String(NbtString::text("minecraft:fire_charge")),
+                                ),
+                            ]),
+                        );
+                        put_default(
+                            "acceleration_power",
+                            ExecTag::Double(0.1f64.to_bits()),
+                        );
+                    }
+                    "net.minecraft.world.entity.animal.Fox" => {
+                        put_default("Crouching", ExecTag::Byte(0));
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Sitting", ExecTag::Byte(0));
+                        put_default("Sleeping", ExecTag::Byte(0));
+                        put_default("Trusted", ExecTag::List(0, Vec::new()));
+                        put_default("Type", ExecTag::String(NbtString::text("red")));
+                    }
+                    "net.minecraft.world.entity.animal.MushroomCow" => {
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Type", ExecTag::String(NbtString::text("red")));
+                    }
+                    "net.minecraft.world.entity.animal.Ocelot" => {
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Trusting", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.monster.Phantom" => {
+                        put_default("AX", ExecTag::Int(0));
+                        put_default("AY", ExecTag::Int(0));
+                        put_default("AZ", ExecTag::Int(0));
+                        put_default("Size", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.npc.Villager" => {
+                        put_default("FoodLevel", ExecTag::Byte(0));
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Gossips", ExecTag::List(0, Vec::new()));
+                        put_default("Inventory", ExecTag::List(0, Vec::new()));
+                        put_default("LastGossipDecay", ExecTag::Long(0));
+                        put_default("LastRestock", ExecTag::Long(0));
+                        put_default("RestocksToday", ExecTag::Int(0));
+                        put_default(
+                            "VillagerData",
+                            execute_nbt_compound([
+                                ("level", ExecTag::Int(1)),
+                                (
+                                    "profession",
+                                    ExecTag::String(NbtString::text("minecraft:none")),
+                                ),
+                                (
+                                    "type",
+                                    ExecTag::String(NbtString::text("minecraft:plains")),
+                                ),
+                            ]),
+                        );
+                        put_default("Xp", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.animal.horse.ZombieHorse" => {
+                        put_default("Bred", ExecTag::Byte(0));
+                        put_default("EatingHaystack", ExecTag::Byte(0));
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("Tame", ExecTag::Byte(0));
+                        put_default("Temper", ExecTag::Int(0));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -14504,5 +14690,126 @@ mod gcmd2a_teams_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove("a9src:gcmd2a");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave62a_blockstate_daylight_detector_jigsaw_and_pane_parity() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+        let (x, y, z) = (41_300, 100, 41_300);
+        let saved = [
+            block_at_dim(DimId::Overworld, x, y, z),
+            block_at_dim(DimId::Overworld, x - 1, y, z),
+            block_at_dim(DimId::Overworld, x + 1, y, z),
+            block_at_dim(DimId::Overworld, x, y, z - 1),
+            block_at_dim(DimId::Overworld, x, y, z + 1),
+        ];
+        for (px, py, pz) in [
+            (x, y, z),
+            (x - 1, y, z),
+            (x + 1, y, z),
+            (x, y, z - 1),
+            (x, y, z + 1),
+        ] {
+            set_block_dim(DimId::Overworld, px, py, pz, 0);
+        }
+
+        // 1. daylight_detector: preserves explicit power=6 on /setblock and exposes BE id
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/setblock {x} {y} {z} minecraft:daylight_detector[power=6] replace"),
+            &mut None,
+        );
+        let check_power = run_command_ctx(
+            &ctx,
+            &format!("/execute if block {x} {y} {z} minecraft:daylight_detector[power=6]"),
+            &mut None,
+        );
+        assert!(check_power.contains("Test passed"), "{check_power}");
+        let dd_data = run_command_ctx(&ctx, &format!("/data get block {x} {y} {z}"), &mut None);
+        assert!(
+            dd_data.contains("id: \"minecraft:daylight_detector\""),
+            "{dd_data}"
+        );
+
+        // 2. jigsaw: joint serializes as lowercase "rollable"
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/setblock {x} {y} {z} minecraft:jigsaw replace"),
+            &mut None,
+        );
+        let jigsaw_data = run_command_ctx(&ctx, &format!("/data get block {x} {y} {z}"), &mut None);
+        assert!(jigsaw_data.contains("joint: \"rollable\""), "{jigsaw_data}");
+
+        // 3. orange_stained_glass_pane[west=true] with air around disconnects west
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/setblock {x} {y} {z} minecraft:orange_stained_glass_pane[west=true] replace"),
+            &mut None,
+        );
+        let check_pane = run_command_ctx(
+            &ctx,
+            &format!("/execute if block {x} {y} {z} minecraft:orange_stained_glass_pane[west=true]"),
+            &mut None,
+        );
+        assert!(check_pane.contains("Test failed"), "{check_pane}");
+
+        for ((px, py, pz), st) in [
+            ((x, y, z), saved[0]),
+            ((x - 1, y, z), saved[1]),
+            ((x + 1, y, z), saved[2]),
+            ((x, y, z - 1), saved[3]),
+            ((x, y, z + 1), saved[4]),
+        ] {
+            set_block_dim(DimId::Overworld, px, py, pz, st);
+        }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave62a_summon_entity_default_health_and_subclass_nbt_parity() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+        let cases: &[(&str, &[&str])] = &[
+            ("minecraft:block_display", &["billboard: \"fixed\"", "glow_color_override: -1", "view_range: 1.0f"]),
+            ("minecraft:magma_cube", &["Health: 20.0f", "Size: 0", "wasOnGround: 0b", "minecraft:generic.armor"]),
+            ("minecraft:parrot", &["Health: 6.0f", "ForcedAge: 0", "Sitting: 0b", "Variant: 0"]),
+            ("minecraft:warden", &["Health: 500.0f", "anger: {suspects: []}", "event_delay: 0"]),
+            ("minecraft:armadillo", &["Health: 12.0f", "ForcedAge: 0", "state: \"idle\""]),
+            ("minecraft:armor_stand", &["DisabledSlots: 0", "NoBasePlate: 0b", "Pose: {}"]),
+            ("minecraft:bogged", &["Health: 16.0f", "sheared: 0b"]),
+            ("minecraft:end_crystal", &["ShowBottom: 1b"]),
+            ("minecraft:enderman", &["Health: 40.0f", "AngerTime: 0"]),
+            ("minecraft:evoker_fangs", &["Warmup: 0"]),
+            ("minecraft:fireball", &["ExplosionPower: 1b", "HasBeenShot: 0b", "minecraft:fire_charge"]),
+            ("minecraft:fox", &["Health: 10.0f", "Crouching: 0b", "Type: \"red\""]),
+            ("minecraft:mooshroom", &["Health: 10.0f", "ForcedAge: 0", "Type: \"red\""]),
+            ("minecraft:ocelot", &["Health: 10.0f", "ForcedAge: 0", "Trusting: 0b"]),
+            ("minecraft:phantom", &["AX: 0", "AY: 0", "AZ: 0", "Size: 0"]),
+            ("minecraft:vex", &["Health: 14.0f"]),
+            ("minecraft:villager", &["FoodLevel: 0b", "RestocksToday: 0", "profession: \"minecraft:none\"", "Xp: 0"]),
+            ("minecraft:zombie_horse", &["Health: 15.0f", "Bred: 0b", "Tame: 0b", "Temper: 0"]),
+        ];
+        for (idx, (entity, needles)) in cases.iter().enumerate() {
+            let tag = format!("w62a_{idx}");
+            let _ = run_command_ctx(
+                &ctx,
+                &format!("/summon {entity} 41310.5 100.0 41310.5 {{Tags:[\"{tag}\"]}}"),
+                &mut None,
+            );
+            let out = run_command_ctx(
+                &ctx,
+                &format!("/data get entity @e[type={entity},tag={tag},limit=1]"),
+                &mut None,
+            );
+            for needle in *needles {
+                assert!(
+                    out.contains(needle),
+                    "{entity} missing {needle:?} in: {out}"
+                );
+            }
+            let _ = run_command_ctx(&ctx, &format!("/kill @e[tag={tag}]"), &mut None);
+        }
     }
 }

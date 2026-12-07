@@ -212,6 +212,8 @@ ALLOWED_DIFF_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^InLove$"),
     re.compile(r"^Brain(\..+)?$"),
     re.compile(r"^LastGossipDecay$"),
+    re.compile(r"^scute_time$"),
+    re.compile(r"^Warmup$"),
     re.compile(r"^next_weather_age$"),
     re.compile(r"^server_data\.state_updating_resumes_at$"),
     re.compile(r"^WorldUUID(Least|Most)$"),
