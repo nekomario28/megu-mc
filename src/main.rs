@@ -827,6 +827,7 @@ const CREEPER_IGNITE_GT: u64 = 30; // 1.5s, creeper fuse before igniting
 #[cfg(all(test, megu_vanilla_data))]
 const STARVE_GT: u64 = 80; // 4s, starvation damage interval
 const FLUID_TICK_GT: u64 = 30; // 1.5s, scheduled lava/fluid tick
+const WATER_TICK_GT: u64 = 5; // 0.25s, Vanilla WaterFluid.getTickDelay
                                // Per-tick probabilities, not intervals: the denominator scales WITH ticks per
                                // second so the chance per real second is unchanged. This is the opposite
                                // direction from server_ticks, which divides. The production weather cycle now
@@ -4640,6 +4641,48 @@ fn lava_tick() {
         requeue_lava(x, y, z);
     }
 }
+/// Vanilla 1.21.1 `FlowingFluid.getNewLiquid` for a non-source water cell:
+/// recomputes the flowing/falling level from its four horizontal neighbors and
+/// the cell directly above, returning `None` when the cell should decay to air.
+fn water_recompute_flowing_level(
+    reg: &BReg,
+    x: i32,
+    y: i32,
+    z: i32,
+    read_block: impl Fn(i32, i32, i32) -> u32,
+) -> Option<u32> {
+    let mut max_amount = 0u32;
+    let mut sources = 0u8;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let nst = read_block(x + dx, y, z + dz);
+        if let Some(nlvl) = fluid_cell_level(reg, nst, "minecraft:water") {
+            let amount = if nlvl == 0 || nlvl >= 8 { 8 } else { 8 - nlvl };
+            max_amount = max_amount.max(amount);
+            if nlvl == 0 {
+                sources += 1;
+            }
+        } else if waterlogged_source(nst) {
+            max_amount = 8;
+            sources += 1;
+        }
+    }
+    if source_conversion_enabled(flowing_fluid::Kind::Water) && sources >= 2 {
+        let below = read_block(x, y - 1, z);
+        if reg.is_solid(below)
+            || fluid_cell_level(reg, below, "minecraft:water") == Some(0)
+            || waterlogged_source(below)
+        {
+            return Some(0);
+        }
+    }
+    let above = read_block(x, y + 1, z);
+    if fluid_cell_level(reg, above, "minecraft:water").is_some() || waterlogged_source(above) {
+        return Some(8);
+    }
+    let amount = max_amount.saturating_sub(1);
+    (amount > 0).then_some(8 - amount)
+}
+
 fn water_tick() {
     // vanilla-ish: source(80) spreads horizontally into air, level+1, max level 7
     // Only the cells that come due are visited, so a tick costs the cells that
@@ -4673,13 +4716,40 @@ fn water_tick() {
             continue;
         }
         let st = block_at(x, y, z);
-        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
+        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
             waters()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(x, y, z));
             continue;
         };
+        if lvl > 0 {
+            match water_recompute_flowing_level(reg, x, y, z, block_at) {
+                None => {
+                    set_block(x, y, z, 0);
+                    note_block_update(x, y, z, 0);
+                    waters()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(x, y, z));
+                    continue;
+                }
+                Some(next_lvl) if next_lvl != lvl => {
+                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
+                        set_block(x, y, z, nst);
+                        note_block_update(x, y, z, nst);
+                    }
+                    sched_result(x, y, z, true);
+                    requeue_water(x, y, z);
+                    if weakening {
+                        continue;
+                    }
+                    lvl = next_lvl;
+                }
+                Some(_) => {}
+            }
+        }
         let below = block_at(x, y - 1, z);
         if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
             if let Some(st) = solid_for(below) {
@@ -14815,7 +14885,19 @@ fn water_queue() -> &'static Mutex<tick_queue::TickQueue> {
     WATER_QUEUE.get_or_init(|| Mutex::new(tick_queue::TickQueue::new()))
 }
 fn requeue_water(x: i32, y: i32, z: i32) {
-    requeue_fluid(water_queue(), (x, y, z), 1)
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let delay = match backoff()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(DimId::Overworld, x, y, z))
+    {
+        Some((due, _)) if *due > now => (*due - now) as usize,
+        _ => server_ticks(WATER_TICK_GT) as usize,
+    };
+    water_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule((x, y, z), delay);
 }
 /// call after evaluating a cell: did_work=true resets, false backs off.
 fn sched_result(x: i32, y: i32, z: i32, did_work: bool) {
@@ -16182,7 +16264,10 @@ fn sched_invalidate(x: i32, y: i32, z: i32) {
         .is_empty()
     {
         let mut q = water_queue().lock().unwrap_or_else(|e| e.into_inner());
-        for c in cells {
+        // Only promote neighbors (`cells[1..]`), not `(x, y, z)` itself, so a
+        // freshly scheduled water cell keeps its Vanilla 5-GT `WATER_TICK_GT`
+        // delay instead of immediately collapsing to 1 tick on placement.
+        for &c in &cells[1..] {
             q.promote(c);
         }
     }
@@ -17466,7 +17551,7 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
                 water_queue()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .schedule((x, y, z), 1);
+                    .schedule((x, y, z), server_ticks(WATER_TICK_GT) as usize);
             }
         }
     } else {
@@ -17737,7 +17822,12 @@ fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
             if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(dim, x, y, z)) {
                 wtr.insert((dim, x, y, z));
-                dim_queue_schedule(dim_water_queues(), dim, (x, y, z), 1);
+                dim_queue_schedule(
+                    dim_water_queues(),
+                    dim,
+                    (x, y, z),
+                    server_ticks(WATER_TICK_GT) as usize,
+                );
             }
         } else {
             wtr.remove(&(dim, x, y, z));
@@ -17890,13 +17980,42 @@ fn dim_water_tick(dim: DimId) {
             continue;
         }
         let st = block_at_dim(dim, x, y, z);
-        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
+        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:water") else {
             dim_waters()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(dim, x, y, z));
             continue;
         };
+        if lvl > 0 {
+            match water_recompute_flowing_level(reg, x, y, z, |bx, by, bz| {
+                block_at_dim(dim, bx, by, bz)
+            }) {
+                None => {
+                    set_block_dim(dim, x, y, z, 0);
+                    note_block_update_dim(dim, x, y, z, 0);
+                    dim_waters()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(dim, x, y, z));
+                    continue;
+                }
+                Some(next_lvl) if next_lvl != lvl => {
+                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
+                        set_block_dim(dim, x, y, z, nst);
+                        note_block_update_dim(dim, x, y, z, nst);
+                    }
+                    sched_result_dim(dim, x, y, z, true);
+                    requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
+                    if weakening {
+                        continue;
+                    }
+                    lvl = next_lvl;
+                }
+                Some(_) => {}
+            }
+        }
         let below = block_at_dim(dim, x, y - 1, z);
         if fluid_cell_level(reg, below, "minecraft:lava").is_some() {
             if let Some(st) = solid_for(below) {
@@ -18653,8 +18772,10 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     }
 
     fn apply_redstone_change(&mut self, pos: RsPos, state: u32, comparator_output: Option<u8>) {
+        let mut changed = false;
         if let Some(output) = comparator_output {
             self.state.comparator_outputs.insert(pos, output);
+            changed = true;
         }
         if self.state_at(pos) != state {
             self.writes.insert(pos, state);
@@ -18662,6 +18783,18 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
             // at the same cell: vanilla's per-call flags cannot merge, so
             // the later, louder write wins the drain.
             self.flight_writes.remove(&pos);
+            changed = true;
+        }
+        if changed {
+            shared_section_revs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bump_block_local(
+                    megu_core::coords::DimIndex(self.dim.raw()),
+                    pos.0,
+                    pos.1,
+                    pos.2,
+                );
         }
     }
 
@@ -18677,13 +18810,27 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         neighbors: bool,
         clients: bool,
     ) {
+        let mut changed = false;
         if let Some(output) = comparator_output {
             self.state.comparator_outputs.insert(pos, output);
+            changed = true;
         }
         if self.state_at(pos) != state {
             self.writes.insert(pos, state);
             self.flight_writes
                 .insert(pos, u8::from(neighbors) | (u8::from(clients) << 1));
+            changed = true;
+        }
+        if changed {
+            shared_section_revs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bump_block_local(
+                    megu_core::coords::DimIndex(self.dim.raw()),
+                    pos.0,
+                    pos.1,
+                    pos.2,
+                );
         }
     }
 
@@ -42291,5 +42438,135 @@ mod w10_root_parity_main_tests {
         }
         assert_eq!(center_after, wet_sponge, "sponge next to water must become wet_sponge");
         assert_eq!(adj_after, 0, "adjacent water must be absorbed to air");
+    }
+
+    #[test]
+    fn respawn_anchor_comparator_updates_wire_from_11_to_15_across_warm_netlist_cache() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let old_tick = TICK_IDX.swap(500, Ordering::Relaxed);
+        let dim = DimId::Overworld;
+        let (ax, ay, az) = (12_400, 120, 12_400);
+        let stone = reg.state_of("minecraft:stone", None);
+        let anchor_base = reg.state_of("minecraft:respawn_anchor", None);
+        let comp_base = reg.state_of("minecraft:comparator", None);
+        let comp_state = reg.with_prop(
+            reg.with_prop(comp_base, "facing", "west"),
+            "mode",
+            "compare",
+        );
+        let wire_base = reg.state_of("minecraft:redstone_wire", None);
+
+        for dx in 0..=4 {
+            set_block_dim(dim, ax + dx, ay - 1, az, stone);
+            set_block_dim(dim, ax + dx, ay, az, 0);
+        }
+        set_block_dim(dim, ax, ay, az, reg.with_prop(anchor_base, "charges", "0"));
+        set_block_dim(dim, ax + 1, ay, az, comp_state);
+        set_block_dim(dim, ax + 2, ay, az, wire_base);
+
+        let expected = [(1u8, "3"), (2, "7"), (3, "11"), (4, "15")];
+        let mut tick = 500u64;
+        for (charges, want_power) in expected {
+            let next_anchor = reg.with_prop(anchor_base, "charges", &charges.to_string());
+            set_block_dim(dim, ax, ay, az, next_anchor);
+            // Advance 4 game ticks so the comparator's 2-game-tick scheduled tick fires.
+            for _ in 0..4 {
+                tick += server_ticks(1);
+                TICK_IDX.store(tick, Ordering::Relaxed);
+                live_redstone_tick();
+            }
+            let wire_state = block_at_dim(dim, ax + 2, ay, az);
+            assert_eq!(
+                reg.get_prop(wire_state, "power").as_deref(),
+                Some(want_power),
+                "respawn_anchor charges={charges} must drive wire power={want_power}"
+            );
+        }
+
+        for dx in 0..=4 {
+            set_block_dim(dim, ax + dx, ay, az, 0);
+            set_block_dim(dim, ax + dx, ay - 1, az, 0);
+        }
+        TICK_IDX.store(old_tick, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn water_source_pickup_decays_surrounding_flowing_water_to_air() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_queue = std::mem::replace(
+            &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
+            tick_queue::TickQueue::new(),
+        );
+        let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_forced =
+            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tick = TICK.swap(1, Ordering::Relaxed);
+        let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
+        let (old_hot, old_warm) = test_region();
+
+        let (bx, by, bz) = (12_448, 120, 12_448);
+        for cx in ((bx - 16) >> 4)..=((bx + 16) >> 4) {
+            for cz in ((bz - 16) >> 4)..=((bz + 16) >> 4) {
+                forceloaded()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((cx, cz));
+            }
+        }
+        refresh_hot();
+
+        let stone = reg.state_of("minecraft:stone", None);
+        let water_src = reg.with_prop(reg.state_of("minecraft:water", None), "level", "0");
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                set_block(bx + dx, by - 1, bz + dz, stone);
+                set_block(bx + dx, by, bz + dz, 0);
+            }
+        }
+
+        // Place source and let surrounding water spread for 5 ticks.
+        set_block(bx, by, bz, water_src);
+        for step in 1..=5u64 {
+            TICK_IDX.store(step, Ordering::Relaxed);
+            water_tick();
+        }
+        assert!(
+            fluid_cell_level(reg, block_at(bx + 1, by, bz), "minecraft:water").is_some(),
+            "water must spread to adjacent cell before pickup"
+        );
+
+        // Scoop the source back to air and tick 10 more times.
+        set_block(bx, by, bz, 0);
+        for step in 6..=15u64 {
+            TICK_IDX.store(step, Ordering::Relaxed);
+            water_tick();
+            assert_eq!(
+                block_at(bx, by, bz),
+                0,
+                "scooped source cell must stay air on tick {step} instead of refilling as flowing water"
+            );
+        }
+        assert_eq!(
+            block_at(bx + 1, by, bz),
+            0,
+            "adjacent flowing water must decay to air after source pickup"
+        );
+
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                set_block(bx + dx, by, bz + dz, 0);
+                set_block(bx + dx, by - 1, bz + dz, 0);
+            }
+        }
+        *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+        *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
+        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
+        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        TICK.store(old_tick, Ordering::Relaxed);
+        TICK_IDX.store(old_index, Ordering::Relaxed);
+        set_test_region(old_hot, old_warm);
     }
 }

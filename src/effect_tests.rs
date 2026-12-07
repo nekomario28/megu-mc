@@ -292,6 +292,16 @@ fn wither_death_protection_stops_old_effects_and_keeps_new_grants() {
         45,
         (name_to_item("totem_of_undying").unwrap(), 1, Vec::new()),
     );
+    // Start old Absorption I and spend its 4.0 shield before lethal Wither hits:
+    // Vanilla Wither drains Absorption before real HP, so an unspent shield would
+    // absorb the 1.0 Wither tick instead of triggering death protection.
+    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        id: 21,
+        amp: 0,
+        left: 2,
+    }];
+    effects::tick_effects(&client);
+    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
     *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
     *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
         Eff {

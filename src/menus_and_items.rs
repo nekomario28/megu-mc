@@ -13436,6 +13436,56 @@ fn emit_block_entity_item((dim, x, y, z): DimBlockPos, item: BlockEntityItem) {
     }
 }
 
+/// Vanilla 1.21.1 `FrontAndTop.front()` for `minecraft:crafter`'s `orientation`
+/// block state property (`down_*`, `up_*`, `north_up`, `south_up`, `west_up`,
+/// `east_up`).
+fn crafter_front_offset(reg: &BReg, state: u32) -> BlockPos {
+    match reg
+        .get_prop(state, "orientation")
+        .as_deref()
+        .and_then(|o| o.split('_').next())
+    {
+        Some("down") => (0, -1, 0),
+        Some("up") => (0, 1, 0),
+        Some("north") => (0, 0, -1),
+        Some("south") => (0, 0, 1),
+        Some("west") => (-1, 0, 0),
+        Some("east") => (1, 0, 0),
+        _ => (0, 0, -1),
+    }
+}
+
+/// Vanilla 1.21.1 `CrafterBlock.dispenseItem`: inserts the crafted stack (and
+/// any recipe remainder) into a container at `pos.relative(orientation.front())`
+/// via `HopperBlockEntity.addItem`-equivalent insertion, ejecting any uninserted
+/// remainder at the front face.
+fn crafter_dispense_item(
+    reg: &BReg,
+    (dim, x, y, z): DimBlockPos,
+    state: u32,
+    item: BlockEntityItem,
+) {
+    let Some(mut remaining) = item.to_stack() else {
+        return;
+    };
+    let (dx, dy, dz) = crafter_front_offset(reg, state);
+    let target = (x + dx, y + dy, z + dz);
+    while remaining.1 > 0 && dispense_container_insert(dim, target, &remaining) {
+        remaining.1 -= 1;
+    }
+    if remaining.1 > 0 {
+        drop_live_stack_dim(
+            dim,
+            (
+                f64::from(target.0) + 0.5,
+                f64::from(target.1) + 0.5,
+                f64::from(target.2) + 0.5,
+            ),
+            remaining,
+        );
+    }
+}
+
 fn update_live_block_entity_state((dim, x, y, z): DimBlockPos, before: u32, after: u32) {
     if before != after && set_block_if_inner_dim(dim, x, y, z, after, Some(before)) {
         note_block_update_dim(dim, x, y, z, after);
@@ -14245,7 +14295,8 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
             if after != state || !items.is_empty() || pulse.is_some() || event.is_some() {
                 wake_comparator_output_signal(key.0, (key.1, key.2, key.3));
             }
-            if reg.name_of(state) == "minecraft:crafter" {
+            let is_crafter = reg.name_of(state) == "minecraft:crafter";
+            if is_crafter {
                 for player in players {
                     let Some(connection) = live_menu_connection(player) else {
                         continue;
@@ -14259,7 +14310,11 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                 }
             }
             for item in items {
-                emit_block_entity_item(key, item);
+                if is_crafter {
+                    crafter_dispense_item(reg, key, after, item);
+                } else {
+                    emit_block_entity_item(key, item);
+                }
             }
             if let Some(pulse) = pulse {
                 live_beacon_pulse(key, pulse, players);
@@ -21176,6 +21231,25 @@ fn bucket_pov_raycast(
     None
 }
 
+/// Vanilla 1.21.1 `SimpleWaterloggedBlock.placeLiquid` +
+/// `CampfireBlock.placeLiquid` (`dgw`) + `AbstractCandleBlock.placeLiquid`:
+/// sets `waterlogged=true` and extinguishes lit `#minecraft:campfires` and
+/// `#minecraft:candles` (`lit=false`), returning any extinguish sound.
+fn waterlog_block_state(reg: &BReg, state: u32) -> (u32, Option<&'static str>) {
+    let mut wl = reg.with_prop(state, "waterlogged", "true");
+    if reg.get_prop(wl, "lit").as_deref() == Some("true") {
+        if reg.in_tag(wl, "minecraft:campfires") {
+            wl = reg.with_prop(wl, "lit", "false");
+            return (wl, Some("entity.generic.extinguish_fire"));
+        }
+        if reg.in_tag(wl, "minecraft:candles") {
+            wl = reg.with_prop(wl, "lit", "false");
+            return (wl, Some("block.candle.extinguish"));
+        }
+    }
+    (wl, None)
+}
+
 fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     let Some(item_name) = item_to_name(used_item) else {
         return false;
@@ -21265,12 +21339,11 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         }
         return true;
     }
-    let (placed_state, sound) = if item_name == "water_bucket" && can_waterlog && target == hit.pos
-    {
-        (
-            reg.with_prop(hit.state, "waterlogged", "true"),
-            "item.bucket.empty",
-        )
+    let target_can_waterlog = item_name == "water_bucket"
+        && reg.get_prop(target_state, "waterlogged").as_deref() == Some("false");
+    let (placed_state, sound, extinguish_sound) = if target_can_waterlog {
+        let (wl, ext) = waterlog_block_state(reg, target_state);
+        (wl, "item.bucket.empty", ext)
     } else {
         if !reg.is_replaceable(target_state) {
             return true;
@@ -21289,10 +21362,22 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         } else {
             base
         };
-        (state, sound)
+        (state, sound, None)
     };
     set_block_dim(dim, target.0, target.1, target.2, placed_state);
     note_block_update_dim(dim, target.0, target.1, target.2, placed_state);
+    if let Some(ext_sound) = extinguish_sound {
+        play_world_sound(
+            dim,
+            ext_sound,
+            SOUND_SOURCE_BLOCKS,
+            f64::from(target.0) + 0.5,
+            f64::from(target.1) + 0.5,
+            f64::from(target.2) + 0.5,
+            0.5,
+            1.0,
+        );
+    }
     play_world_sound(
         dim,
         sound,
@@ -36755,5 +36840,129 @@ mod w12_enchant_beacon_parity_tests {
                 .map(|s| s.0),
             Some(lava_bucket)
         );
+    }
+
+    #[test]
+    fn water_bucket_waterlogs_and_extinguishes_lit_campfire() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let (client, _rx) = client_pair();
+        let client = Arc::new(client);
+        let dim = DimId::Overworld;
+        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+
+        let campfire_lit = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true"),
+            "waterlogged",
+            "false",
+        );
+        let (wl_cf, cf_sound) = waterlog_block_state(reg, campfire_lit);
+        assert_eq!(reg.get_prop(wl_cf, "waterlogged").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(wl_cf, "lit").as_deref(), Some("false"));
+        assert_eq!(cf_sound, Some("entity.generic.extinguish_fire"));
+
+        let soul_lit = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:soul_campfire", None), "lit", "true"),
+            "waterlogged",
+            "false",
+        );
+        let (wl_soul, soul_sound) = waterlog_block_state(reg, soul_lit);
+        assert_eq!(reg.get_prop(wl_soul, "waterlogged").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(wl_soul, "lit").as_deref(), Some("false"));
+        assert_eq!(soul_sound, Some("entity.generic.extinguish_fire"));
+
+        // Live bucket raycast on lit campfire waterlogs and extinguishes it.
+        let (ax, ay, az) = (12_360, 120, 12_360);
+        let stone = reg.state_of("minecraft:stone", None);
+        for dx in 0..4 {
+            for dz in 0..4 {
+                set_block_dim(dim, ax + dx, ay - 1, az + dz, stone);
+                set_block_dim(dim, ax + dx, ay, az + dz, 0);
+            }
+        }
+        set_block_dim(dim, ax + 2, ay, az + 1, campfire_lit);
+        let slot0 = held_player_menu_slot(0);
+        let water_bucket = name_to_item("water_bucket").expect("water_bucket");
+        let bucket = name_to_item("bucket").expect("bucket");
+        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            (f64::from(ax) + 2.5, f64::from(ay), f64::from(az) + 3.0, 180.0, 35.0, true);
+        client
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot0, (water_bucket, 1, Vec::new()));
+        air_use_item(&client, 0, 1, Some(0), false);
+        let after = block_at_dim(dim, ax + 2, ay, az + 1);
+        assert_eq!(reg.get_prop(after, "waterlogged").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(after, "lit").as_deref(), Some("false"));
+        assert_eq!(
+            client
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot0)
+                .map(|s| s.0),
+            Some(bucket)
+        );
+    }
+
+    #[test]
+    fn crafter_dispense_inserts_into_front_chest_across_all_orientations() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let base = reg.state_of("minecraft:crafter", None);
+        for (orientation, expected_offset) in [
+            ("down_north", (0, -1, 0)),
+            ("down_east", (0, -1, 0)),
+            ("up_south", (0, 1, 0)),
+            ("up_west", (0, 1, 0)),
+            ("north_up", (0, 0, -1)),
+            ("south_up", (0, 0, 1)),
+            ("west_up", (-1, 0, 0)),
+            ("east_up", (1, 0, 0)),
+        ] {
+            let st = reg.with_prop(base, "orientation", orientation);
+            assert_eq!(
+                crafter_front_offset(reg, st),
+                expected_offset,
+                "orientation {orientation}"
+            );
+        }
+
+        // Crafter facing east_up inserts all 4 oak_planks into adjacent east chest.
+        let dim = DimId::Overworld;
+        let (cx, cy, cz) = (12_380, 120, 12_380);
+        let crafter_east = reg.with_prop(base, "orientation", "east_up");
+        let chest_state = reg.state_of("minecraft:chest", None);
+        set_block_dim(dim, cx, cy, cz, crafter_east);
+        set_block_dim(dim, cx + 1, cy, cz, chest_state);
+        let chest_key = ContainerKey::Block((dim, cx + 1, cy, cz));
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&chest_key);
+
+        let planks_item = BlockEntityItem::new("oak_planks", 4).expect("oak_planks");
+        crafter_dispense_item(reg, (dim, cx, cy, cz), crafter_east, planks_item);
+
+        let slot0 = chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chest_key)
+            .and_then(|slots| slots.get(&0))
+            .cloned();
+        assert_eq!(
+            slot0.map(|s| (s.0, s.1)),
+            name_to_item("oak_planks").map(|id| (id, 4)),
+            "crafter[orientation=east_up] must insert 4x oak_planks into east chest slot 0"
+        );
+
+        chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&chest_key);
+        set_block_dim(dim, cx, cy, cz, 0);
+        set_block_dim(dim, cx + 1, cy, cz, 0);
     }
 }

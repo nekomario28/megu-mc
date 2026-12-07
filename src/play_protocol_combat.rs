@@ -747,6 +747,12 @@ fn play_c2s_use_entity_interact(
                             None,
                         );
                     }
+                    // `Sheep.mobInteract`: `itemstack.hurtAndBreak(1, player, ...)`
+                    // damages shears by 1 outside creative and syncs the slot.
+                    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                        damage_inv_slot(me, hand_slot);
+                        inventory_slot_resync(me, hand_slot);
+                    }
                     return PlayPacketControl::Skip;
                 }
             }
@@ -2743,6 +2749,68 @@ mod animal_interaction_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|d| !wool.contains(&d.eid));
+    }
+
+    #[test]
+    fn sheep_shear_damages_shears_in_survival_and_preserves_creative() {
+        let _guard = world_guard();
+        let slot = held_player_menu_slot(0);
+        let shears = name_to_item("shears").unwrap();
+        let me = held_client(920_051, slot, shears, 1);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        let sheep = test_mob(920_052, name_to_etype("sheep").unwrap(), DimId::Overworld);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sheep.clone());
+        let before = drop_eids();
+
+        let control = play_c2s_use_entity_interact(&me, sheep.eid, slot);
+        assert!(matches!(control, PlayPacketControl::Skip));
+        let survival_damage = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .and_then(|st| comp_varint(&st.2, COMP_DAMAGE))
+            .unwrap_or(0);
+        assert_eq!(
+            survival_damage, 1,
+            "survival sheep shear must apply 1 durability damage to shears"
+        );
+
+        // Reset sheared state and verify creative mode leaves shears untouched.
+        sheared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sheep.eid);
+        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        let control_creative = play_c2s_use_entity_interact(&me, sheep.eid, slot);
+        assert!(matches!(control_creative, PlayPacketControl::Skip));
+        let creative_damage = me
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .and_then(|st| comp_varint(&st.2, COMP_DAMAGE))
+            .unwrap_or(0);
+        assert_eq!(
+            creative_damage, 1,
+            "creative sheep shear must not add extra durability damage"
+        );
+
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != sheep.eid);
+        sheared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sheep.eid);
+        drops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|d| before.contains(&d.eid));
     }
 
     #[test]

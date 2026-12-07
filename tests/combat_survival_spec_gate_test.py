@@ -224,6 +224,8 @@ class PlantedRegressions(unittest.TestCase):
         self.assert_red("combat.armor.formula")
 
     def test_epf_cap_removed_is_red(self):
+        # Replace both `enchant_epf` and `mob_enchant_epf` caps so no `epf.min(20)` remains.
+        edit(self.root, "src/combat_and_health.rs", "epf.min(20)", "epf.min(30)")
         edit(self.root, "src/combat_and_health.rs", "epf.min(20)", "epf.min(30)")
         self.assert_red("combat.enchant.epf_cap")
 
