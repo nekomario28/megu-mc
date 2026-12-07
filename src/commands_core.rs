@@ -11529,6 +11529,38 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(data_nbt_f64)
                     .map_or(TNT_FUSE_GT, |v| v.max(0.0) as u64);
                 primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed { eid, x, y, z, left: server_ticks(fuse) as i32 });
+            } else if entity_spec_by_id(etype).is_some_and(|spec| spec.name == "minecraft:item") {
+                let item_tag = nbt.as_ref().and_then(|tag| tag.get("Item"));
+                let item_id = item_tag
+                    .and_then(|it| it.get("id"))
+                    .and_then(crate::nbt::Tag::string)
+                    .and_then(|s| s.to_utf8().ok())
+                    .and_then(|s| name_to_item(&s))
+                    .or_else(|| name_to_item("minecraft:stone"))
+                    .unwrap_or(1);
+                let cnt = item_tag
+                    .and_then(|it| it.get("count").or_else(|| it.get("Count")))
+                    .and_then(data_nbt_f64)
+                    .map_or(1u8, |v| v.clamp(1.0, 99.0) as u8);
+                let age = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Age"))
+                    .and_then(data_nbt_f64)
+                    .map_or(0i32, |v| v as i32);
+                drop_spawn_in_dim(
+                    dim,
+                    DropSpawn {
+                        x,
+                        y,
+                        z,
+                        item: item_id,
+                        cnt,
+                        comps: Vec::new(),
+                        age,
+                        target: None,
+                        thrower: None,
+                    },
+                );
             } else {
                 // A Health tag wins over the per-type default the way
                 // Entity#load does; the summon path keeps the mob Arc so the

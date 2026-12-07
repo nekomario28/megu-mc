@@ -20430,19 +20430,36 @@ fn slab_absorbs(reg: &BReg, clicked_state: u32, block_name: &str, ctx: &Placemen
 /// `BlockPlaceContext`: the write target. The clicked cell absorbs the block
 /// when it is replaceable or an absorbing same-slab; otherwise the click is
 /// offset one cell along the face.
+fn snow_can_stack_onto(reg: &BReg, state: u32, item_name: &str, face: u8) -> bool {
+    item_name == "snow"
+        && face == 1
+        && reg.name_of(state) == "minecraft:snow"
+        && reg
+            .get_prop(state, "layers")
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|l| l < 8)
+}
+
 fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Option<PlacementCtx> {
     let (x, y, z) = ctx.clicked;
     let clicked = block_at_dim(ctx.dim, x, y, z);
     let name = placement_block_name(item_name, ctx.face)?;
     let absorb = slab_absorbs(reg, clicked, &name, &ctx);
+    let snow_stack = snow_can_stack_onto(reg, clicked, item_name, ctx.face);
+    let snow_full = item_name == "snow"
+        && reg.name_of(clicked) == "minecraft:snow"
+        && reg
+            .get_prop(clicked, "layers")
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|l| l >= 8);
     let (dx, dy, dz) = RsDir::ALL[ctx.face as usize].offset();
-    if absorb || reg.is_replaceable(clicked) {
+    if absorb || snow_stack || (!snow_full && reg.is_replaceable(clicked)) {
         ctx.target = ctx.clicked;
     } else {
         ctx.target = (x + dx, y + dy, z + dz);
     }
     ctx.target_old = block_at_dim(ctx.dim, ctx.target.0, ctx.target.1, ctx.target.2);
-    if !absorb && !reg.is_replaceable(ctx.target_old) {
+    if !absorb && !snow_stack && !reg.is_replaceable(ctx.target_old) {
         return Some(ctx); // occupied target: attempt, no write
     }
     Some(ctx)
@@ -20975,7 +20992,16 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
         st = reg.with_prop(st, "eggs", "1");
         st = reg.with_prop(st, "hatch", "0");
     } else if n == "snow" {
-        st = reg.with_prop(st, "layers", "1");
+        let layers = if reg.name_of(ctx.target_old) == "minecraft:snow" {
+            let cur = reg
+                .get_prop(ctx.target_old, "layers")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1);
+            (cur + 1).min(8)
+        } else {
+            1
+        };
+        st = reg.with_prop(st, "layers", &layers.to_string());
     } else if n == "pointed_dripstone" {
         let dir = match ctx.face {
             0 => "up",
@@ -21279,7 +21305,7 @@ fn try_live_block_placement(
         }
         return false;
     };
-    if !reg.is_replaceable(ctx.target_old) {
+    if !reg.is_replaceable(ctx.target_old) && !snow_can_stack_onto(reg, ctx.target_old, item_name, ctx.face) {
         // Occupied target: `ac_check_place` flags "target occupied" under a
         // live policy; under `off` the legacy path's unconditional write is the
         // preset's contract. `placement_target` already derived the vanilla
@@ -22085,6 +22111,49 @@ fn cactus_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
     ok_below && !matches!(reg.name_of(above), "minecraft:water" | "minecraft:lava")
 }
 
+fn bamboo_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let below = block_at_dim(dim, x, y - 1, z);
+    let below_name = reg.name_of(below);
+    matches!(below_name, "minecraft:bamboo" | "minecraft:bamboo_sapling")
+        || reg.in_tag(below, "minecraft:bamboo_plantable_on")
+        || reg.in_tag(below, "minecraft:dirt")
+        || reg.in_tag(below, "minecraft:sand")
+        || matches!(below_name, "minecraft:gravel" | "minecraft:suspicious_gravel")
+}
+
+fn kelp_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let below = block_at_dim(dim, x, y - 1, z);
+    let below_name = reg.name_of(below);
+    matches!(below_name, "minecraft:kelp" | "minecraft:kelp_plant")
+        || (below_name != "minecraft:magma_block" && reg.is_face_sturdy(below, 1, Support::Full))
+}
+
+fn scaffolding_distance(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> u8 {
+    let below = block_at_dim(dim, x, y - 1, z);
+    if reg.name_of(below) == "minecraft:scaffolding" {
+        return reg
+            .get_prop(below, "distance")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(7);
+    }
+    if reg.is_face_sturdy(below, 1, Support::Full) {
+        return 0;
+    }
+    let mut dist = 7u8;
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let adj = block_at_dim(dim, x + dx, y, z + dz);
+        if reg.name_of(adj) == "minecraft:scaffolding" {
+            let adj_dist = reg
+                .get_prop(adj, "distance")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            dist = dist.min(adj_dist.saturating_add(1));
+        }
+    }
+    dist.min(7)
+}
+
 /// Support loss is a neighbor update, not a periodic scan. Use the same
 /// compare-and-set that protects falling-block creation: repeated notifications
 /// and concurrent mutations may not duplicate drops.
@@ -22099,18 +22168,71 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
             continue;
         }
         let state = block_at(q.0, q.1, q.2);
+        let qname = reg.name_of(state);
         let toward = (dir as u8) ^ 1;
+        if qname == "minecraft:scaffolding" {
+            let new_dist = scaffolding_distance(reg, DimId::Overworld, q.0, q.1, q.2);
+            if new_dist >= 7 {
+                let waterlogged = reg.get_prop(state, "waterlogged").as_deref() == Some("true");
+                let repl = if waterlogged {
+                    reg.state_of("minecraft:water", None)
+                } else {
+                    0
+                };
+                if set_block_if(q.0, q.1, q.2, repl, Some(state)) {
+                    note_block_update(q.0, q.1, q.2, repl);
+                    if let Some(item) = reg
+                        .block_drop(state)
+                        .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
+                    {
+                        drop_spawn_scattered(
+                            DimId::Overworld,
+                            q.0 as f64 + 0.5,
+                            q.1 as f64 + 0.5,
+                            q.2 as f64 + 0.5,
+                            item,
+                            1,
+                            Vec::new(),
+                            0,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            } else {
+                let below = block_at(q.0, q.1 - 1, q.2);
+                let bottom = new_dist > 0 && reg.name_of(below) != "minecraft:scaffolding";
+                let mut next = reg.with_prop(state, "distance", &new_dist.to_string());
+                next = reg.with_prop(next, "bottom", if bottom { "true" } else { "false" });
+                if next != state && set_block_if(q.0, q.1, q.2, next, Some(state)) {
+                    note_block_update(q.0, q.1, q.2, next);
+                }
+            }
+            continue;
+        }
+        let is_kelp = matches!(qname, "minecraft:kelp" | "minecraft:kelp_plant");
         let loses = neighbor_loses_support(reg, state, toward, support)
-            || (reg.name_of(state) == "minecraft:sugar_cane"
+            || (qname == "minecraft:sugar_cane"
                 && toward == 0
                 && !sugar_cane_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
-            || (reg.name_of(state) == "minecraft:cactus"
-                && !cactus_can_survive(reg, DimId::Overworld, q.0, q.1, q.2));
+            || (qname == "minecraft:cactus"
+                && !cactus_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+            || (matches!(qname, "minecraft:bamboo" | "minecraft:bamboo_sapling")
+                && toward == 0
+                && !bamboo_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+            || (is_kelp
+                && toward == 0
+                && !kelp_can_survive(reg, DimId::Overworld, q.0, q.1, q.2));
         if !loses {
             continue;
         }
-        if set_block_if(q.0, q.1, q.2, 0, Some(state)) {
-            note_block_update(q.0, q.1, q.2, 0);
+        let repl = if is_kelp {
+            reg.state_of("minecraft:water", None)
+        } else {
+            0
+        };
+        if set_block_if(q.0, q.1, q.2, repl, Some(state)) {
+            note_block_update(q.0, q.1, q.2, repl);
             if let Some(item) = reg
                 .block_drop(state)
                 .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
@@ -43596,5 +43718,184 @@ mod wave49_phase7_parity_tests {
         assert_eq!(count_after_ins, 0, "inserting diamond must consume 1 in survival");
         assert_eq!(wire_after_ins.as_deref(), Some("1"), "comparator wire must read 1 after insert");
         assert_eq!(wire_after_rot.as_deref(), Some("2"), "comparator wire must read 2 after rotate");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave52_scaffolding_bamboo_kelp_support_cascade() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_450_000, 140, 9_450_000);
+        let air = reg.state_of("minecraft:air", None);
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let water = reg.state_of("minecraft:water", None);
+        let scaff = reg.state_of("minecraft:scaffolding", None);
+        let bamboo = reg.state_of("minecraft:bamboo", None);
+        let kelp_plant = reg.state_of("minecraft:kelp_plant", None);
+        let kelp = reg.state_of("minecraft:kelp", None);
+
+        // 1) Scaffolding 3-tall tower on stone: breaking bottom cascades to y+1 and y+2.
+        set_block_dim(dim, bx, by - 1, bz, stone);
+        set_block_dim(dim, bx, by, bz, reg.with_prop(scaff, "distance", "0"));
+        set_block_dim(dim, bx, by + 1, bz, reg.with_prop(scaff, "distance", "0"));
+        set_block_dim(dim, bx, by + 2, bz, reg.with_prop(scaff, "distance", "0"));
+        set_block_dim(dim, bx, by, bz, air);
+        let sc1 = reg.name_of(block_at_dim(dim, bx, by + 1, bz)).to_string();
+        let sc2 = reg.name_of(block_at_dim(dim, bx, by + 2, bz)).to_string();
+
+        // 2) Bamboo 3-tall stalk: breaking bottom cascades to y+1 and y+2.
+        let ax = bx + 4;
+        set_block_dim(dim, ax, by - 1, bz, dirt);
+        set_block_dim(dim, ax, by, bz, bamboo);
+        set_block_dim(dim, ax, by + 1, bz, bamboo);
+        set_block_dim(dim, ax, by + 2, bz, bamboo);
+        set_block_dim(dim, ax, by, bz, air);
+        let bm1 = reg.name_of(block_at_dim(dim, ax, by + 1, bz)).to_string();
+        let bm2 = reg.name_of(block_at_dim(dim, ax, by + 2, bz)).to_string();
+
+        // 3) Kelp 3-tall stalk: breaking bottom to water cascades upper kelp to water.
+        let kx = bx + 8;
+        set_block_dim(dim, kx, by - 1, bz, stone);
+        set_block_dim(dim, kx, by, bz, kelp_plant);
+        set_block_dim(dim, kx, by + 1, bz, kelp_plant);
+        set_block_dim(dim, kx, by + 2, bz, kelp);
+        set_block_dim(dim, kx, by, bz, water);
+        let kp1 = reg.name_of(block_at_dim(dim, kx, by + 1, bz)).to_string();
+        let kp2 = reg.name_of(block_at_dim(dim, kx, by + 2, bz)).to_string();
+
+        for (x, y, z) in [
+            (bx, by, bz), (bx, by + 1, bz), (bx, by + 2, bz),
+            (ax, by - 1, bz), (ax, by, bz), (ax, by + 1, bz), (ax, by + 2, bz),
+            (kx, by - 1, bz), (kx, by, bz), (kx, by + 1, bz), (kx, by + 2, bz),
+        ] {
+            set_block_dim(dim, x, y, z, air);
+        }
+
+        assert_eq!(sc1, "minecraft:air");
+        assert_eq!(sc2, "minecraft:air");
+        assert_eq!(bm1, "minecraft:air");
+        assert_eq!(bm2, "minecraft:air");
+        assert_eq!(kp1, "minecraft:water");
+        assert_eq!(kp2, "minecraft:water");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave52_snow_layer_stack_to_eight() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_451_000, 140, 9_451_000);
+        let air = reg.state_of("minecraft:air", None);
+        let snow_item = name_to_item("snow").expect("snow item");
+        let snow1 = reg.with_prop(reg.state_of("minecraft:snow", None), "layers", "1");
+        let snow7 = reg.with_prop(reg.state_of("minecraft:snow", None), "layers", "7");
+
+        set_block_dim(dim, bx, by, bz, snow1);
+        set_block_dim(dim, bx + 2, by, bz, snow7);
+
+        let (c, _rx) = effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (snow_item, 4, Vec::new()));
+
+        let ok1 = try_live_block_placement(&c, (dim, bx, by, bz), 1, (0.5, 0.125, 0.5), 0, snow_item, snow1);
+        let l1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "layers");
+        let ok2 = try_live_block_placement(&c, (dim, bx + 2, by, bz), 1, (0.5, 0.875, 0.5), 0, snow_item, snow7);
+        let l2 = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "layers");
+
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx + 2, by, bz, air);
+
+        assert!(ok1 && ok2);
+        assert_eq!(l1.as_deref(), Some("2"));
+        assert_eq!(l2.as_deref(), Some("8"));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave52_beehive_bottle_and_shear() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_452_000, 140, 9_452_000);
+        let air = reg.state_of("minecraft:air", None);
+        let hive = reg.with_prop(reg.state_of("minecraft:beehive", None), "honey_level", "5");
+        set_block_dim(dim, bx, by, bz, hive);
+        set_block_dim(dim, bx + 2, by, bz, hive);
+
+        let bottle = name_to_item("glass_bottle").expect("glass_bottle");
+        let honey_bottle = name_to_item("honey_bottle").expect("honey_bottle");
+        let shears = name_to_item("shears").expect("shears");
+        let (c, _rx) = effect_tests::client_pair();
+        let c = Arc::new(c);
+        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (bottle, 1, Vec::new()));
+
+        let ok_bot = try_use_block_family(&c, dim, (bx, by, bz), hive, 0, 3);
+        let lvl1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "honey_level");
+        let got_item = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| (s.0, s.1));
+
+        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (shears, 1, Vec::new()));
+        let ok_shr = try_use_block_family(&c, dim, (bx + 2, by, bz), hive, 0, 3);
+        let lvl2 = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "honey_level");
+        let shr_comps = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| s.2.len()).unwrap_or(0);
+
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx + 2, by, bz, air);
+
+        assert!(ok_bot && ok_shr);
+        assert_eq!(lvl1.as_deref(), Some("0"));
+        assert_eq!(got_item, Some((honey_bottle, 1)));
+        assert_eq!(lvl2.as_deref(), Some("0"));
+        assert!(shr_comps > 0, "shearing beehive must damage shears");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave52_hopper_pulls_from_hopper_minecart_above() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_453_000, 140, 9_453_000);
+        let air = reg.state_of("minecraft:air", None);
+        let hopper = reg.with_prop(reg.state_of("minecraft:hopper", None), "facing", "down");
+        let rail = reg.state_of("minecraft:rail", None);
+        let diamond = name_to_item("diamond").expect("diamond");
+        let cart_etype = name_to_etype("hopper_minecart").expect("hopper_minecart");
+
+        set_block_dim(dim, bx, by, bz, hopper);
+        set_block_dim(dim, bx, by + 1, bz, rail);
+        let mob = new_live_mob(
+            cart_etype,
+            dim,
+            (f64::from(bx) + 0.5, f64::from(by) + 1.0625, f64::from(bz) + 0.5, 0.0, 0.0),
+            6.0,
+            None,
+        );
+        let uuid = mob.uuid;
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob);
+        hopper_cart_insert(uuid, diamond, 1, &Vec::new());
+
+        let pulled = hopper_pull_dim(dim, bx, by, bz);
+        let in_hopper = chests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ContainerKey::Block((dim, bx, by, bz)))
+            .and_then(|m| m.get(&0))
+            .map(|s| (s.0, s.1));
+
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.uuid != uuid);
+        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::Block((dim, bx, by, bz)));
+        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::Cart(uuid));
+        set_block_dim(dim, bx, by, bz, air);
+        set_block_dim(dim, bx, by + 1, bz, air);
+
+        assert!(pulled, "hopper below must pull from hopper_minecart above");
+        assert_eq!(in_hopper, Some((diamond, 1)));
     }
 }

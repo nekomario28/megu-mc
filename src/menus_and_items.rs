@@ -2186,6 +2186,9 @@ fn hopper_probe_epoch_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: (i32, i
         if let Some(p) = dp {
             acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, p)));
         }
+        for (uuid, _) in hopper_carts_above_dim(dim, hx, hy, hz) {
+            acc = mix_container_map(acc, all.get(&ContainerKey::Cart(uuid)));
+        }
     }
     {
         let pend = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner());
@@ -3527,6 +3530,68 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
 
 /// Vanilla `suckInItems` container half: one item from the first extractable
 /// slot above the hopper, dimension-keyed through the same generic path.
+fn hopper_cart_slot_limit(name: &str) -> Option<i16> {
+    match name {
+        "minecraft:hopper_minecart" => Some(HOPPER_SLOTS),
+        "minecraft:chest_minecart" => Some(27),
+        _ => None,
+    }
+}
+
+fn hopper_carts_above_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> Vec<([u8; 16], i16)> {
+    let min_x = f64::from(hx);
+    let min_y = f64::from(hy + 1);
+    let min_z = f64::from(hz);
+    let max_x = min_x + 1.0;
+    let max_y = min_y + 1.0;
+    let max_z = min_z + 1.0;
+    let overlaps = |cx: f64, cy: f64, cz: f64| {
+        cx + 0.49 > min_x
+            && cx - 0.49 < max_x
+            && cy + 0.7 > min_y
+            && cy < max_y
+            && cz + 0.49 > min_z
+            && cz - 0.49 < max_z
+    };
+    let mut out = Vec::new();
+    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if mob.dim != dim {
+            continue;
+        }
+        let Some(limit) = entity_spec_by_id(mob.etype).and_then(|s| hopper_cart_slot_limit(s.name)) else {
+            continue;
+        };
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        if overlaps(mx, my, mz) {
+            out.push((mob.uuid, limit));
+        }
+    }
+    for cart in generated_content().lock().unwrap_or_else(|e| e.into_inner()).carts.iter() {
+        if cart.dim() != dim {
+            continue;
+        }
+        let Some(limit) = cart
+            .data
+            .get("id")
+            .and_then(crate::nbt::Tag::string)
+            .and_then(|id| id.to_utf8().ok())
+            .and_then(|id| hopper_cart_slot_limit(&id))
+        else {
+            continue;
+        };
+        if let Ok(pos) = cart.pos() {
+            if overlaps(pos[0], pos[1], pos[2]) {
+                if let Ok(uuid) = cart.uuid() {
+                    if !out.iter().any(|(u, _)| *u == uuid) {
+                        out.push((uuid, limit));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     let src = (hx, hy + 1, hz);
     if let Some(furnace_pos) = hopper_furnace_pos(dim, src) {
@@ -3598,6 +3663,49 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         return hopper_pull_mod_source(dim, hx, hy, hz);
     }
     let Some(src_slots) = hopper_container_slots(dim, src) else {
+        let carts = hopper_carts_above_dim(dim, hx, hy, hz);
+        if !carts.is_empty() {
+            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            for (uuid, limit) in carts {
+                let key = ContainerKey::Cart(uuid);
+                let stacks: std::collections::BTreeMap<i16, Stack> = all
+                    .get(&key)
+                    .map(|slots| {
+                        slots
+                            .iter()
+                            .filter(|(slot, stack)| **slot < limit && stack.1 > 0)
+                            .map(|(slot, stack)| (*slot, stack.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (source_slot, (item, count, comps)) in stacks {
+                    let max = item_stack_max(item, &comps) as u8;
+                    let own_key = ContainerKey::Block((dim, hx, hy, hz));
+                    let own = all.entry(own_key).or_default();
+                    let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+                        continue;
+                    };
+                    let current = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
+                    own.insert(slot, (item, current + 1, comps.clone()));
+                    let mut remove_source = false;
+                    if let Some(source) = all
+                        .get_mut(&key)
+                        .and_then(|slots| slots.get_mut(&source_slot))
+                    {
+                        if count <= 1 {
+                            remove_source = true;
+                        } else {
+                            source.1 -= 1;
+                        }
+                    }
+                    if remove_source {
+                        all.get_mut(&key).map(|slots| slots.remove(&source_slot));
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
         return hopper_pull_mod_source(dim, hx, hy, hz);
     };
     unpack_block_loot_if_needed((dim, src.0, src.1, src.2));
@@ -3663,6 +3771,7 @@ fn hopper_container_above_present(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool
     if hopper_furnace_pos(dim, above).is_some()
         || hopper_crafter_at(dim, above)
         || hopper_container_slots(dim, above).is_some()
+        || !hopper_carts_above_dim(dim, hx, hy, hz).is_empty()
         || live_brewing_stands()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

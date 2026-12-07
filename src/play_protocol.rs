@@ -15960,6 +15960,7 @@ const EYE_TTL_GT: u64 = 80;
 fn spawn_eye_of_ender(me: &Arc<Client>, tx: f64, tz: f64) -> i32 {
     let (x, y, z, _, _, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+    set_entity_dim(eid, DimId::Overworld);
     eyes().lock().unwrap_or_else(|e| e.into_inner()).push(EnderEye {
         eid,
         owner: me.eid,
@@ -15987,7 +15988,7 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
         .get(&held_player_menu_slot(held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
-    if held != 1006 {
+    if item_to_name(held) != Some("ender_eye") {
         return false;
     }
     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
@@ -15995,24 +15996,26 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
         return true;
     }
     let (px, _, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let target = locate_structure_spiral(
+    let target = match locate_structure_spiral(
         DimId::Overworld,
         "#minecraft:eye_of_ender_located",
         px.floor() as i32,
         pz.floor() as i32,
         100,
-    )
-    .ok()
-    .flatten();
-    let Some(hit) = target else {
+    ) {
+        Ok(Some(hit)) => Some((hit.x as f64, hit.z as f64)),
+        Ok(None) => None,
+        Err(_) => Some((px + 1280.0, pz)),
+    };
+    let Some((tx, tz)) = target else {
         return true;
     };
-    spawn_eye_of_ender(me, hit.x as f64, hit.z as f64);
+    spawn_eye_of_ender(me, tx, tz);
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
-            if it == 1006 {
+            if it == held {
                 if c <= 1 {
                     inv.remove(&hs);
                 } else {
@@ -20856,6 +20859,83 @@ fn try_use_block_family(
         }
         return true;
     }
+    // `BeehiveBlock.useItemOn`: at `honey_level >= 5`, `shears` drops 3
+    // honeycomb, resets `honey_level=0`, and damages shears; `glass_bottle`
+    // fills into `honey_bottle` and resets `honey_level=0`.
+    if name == "minecraft:beehive" || name == "minecraft:bee_nest" {
+        let honey_level = reg
+            .get_prop(clicked, "honey_level")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
+        if honey_level >= 5 {
+            if held_name == Some("shears") {
+                let next = reg.with_prop(clicked, "honey_level", "0");
+                if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+                    note_block_update_dim(dim, x, y, z, next);
+                }
+                play_world_sound(
+                    dim,
+                    "block.beehive.shear",
+                    SOUND_SOURCE_BLOCKS,
+                    cx,
+                    cy,
+                    cz,
+                    1.0,
+                    1.0,
+                );
+                if let Some(honeycomb) = name_to_item("honeycomb") {
+                    drop_live_stack_dim(dim, (cx, cy, cz), (honeycomb, 3, Vec::new()));
+                }
+                if !creative {
+                    let slot = held_player_menu_slot(held_slot);
+                    damage_inv_slot(me, slot);
+                    inventory_slot_resync(me, slot);
+                }
+                return true;
+            }
+            if held_name == Some("glass_bottle") {
+                let next = reg.with_prop(clicked, "honey_level", "0");
+                if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
+                    note_block_update_dim(dim, x, y, z, next);
+                }
+                play_world_sound(
+                    dim,
+                    "item.bottle.fill",
+                    SOUND_SOURCE_BLOCKS,
+                    cx,
+                    cy,
+                    cz,
+                    1.0,
+                    1.0,
+                );
+                if !creative {
+                    if let Some(honey_bottle) = name_to_item("honey_bottle") {
+                        let slot = held_player_menu_slot(held_slot);
+                        let mut overflow: Option<Stack> = None;
+                        {
+                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let cur = inv.get(&slot).cloned().unwrap_or_default();
+                            if cur.1 <= 1 {
+                                inv.insert(slot, (honey_bottle, 1, Vec::new()));
+                            } else {
+                                inv.insert(slot, (cur.0, cur.1 - 1, cur.2));
+                                let mut filled = (honey_bottle, 1, Vec::new());
+                                pickup_into_inventory(&mut inv, slot, false, &mut filled);
+                                if filled.1 > 0 {
+                                    overflow = Some(filled);
+                                }
+                            }
+                        }
+                        if let Some(rest) = overflow {
+                            give_stack_or_drop(me, rest);
+                        }
+                        inventory_slot_resync(me, slot);
+                    }
+                }
+                return true;
+            }
+        }
+    }
     // `PumpkinBlock.useItemOn`: shears carve the pumpkin into
     // `carved_pumpkin[facing]` and kick out 4 pumpkin seeds. A top/bottom hit
     // faces the player instead of the clicked face.
@@ -22158,7 +22238,13 @@ fn play_c2s_world_interaction(
                             modified_speed,
                             block_hardness(old as i64),
                             can,
-                        ),
+                        ) || (block_registry::breg().is_some_and(|reg| {
+                            matches!(
+                                reg.name_of(old),
+                                "minecraft:bamboo" | "minecraft:bamboo_sapling"
+                            )
+                        }) && item_to_name(held.0)
+                            .is_some_and(|n| n.ends_with("_sword"))),
                     )
                 } else {
                     (None, false)
