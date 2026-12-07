@@ -6984,6 +6984,9 @@ struct ExplosionSpec<'a> {
     /// `WindCharge` for free, so the burst must not push through the armor
     /// window. Every other caller leaves this `None` and the gate is untouched.
     boss_hit: Option<BossHit>,
+    /// Vanilla `MinecartTNT.shouldBlockExplode`: a primed TNT minecart blast
+    /// refuses to destroy `#minecraft:rails` or any block directly beneath one.
+    spare_rails: bool,
 }
 
 impl<'a> ExplosionSpec<'a> {
@@ -7007,6 +7010,7 @@ impl<'a> ExplosionSpec<'a> {
             damage_entities: true,
             knockback_multiplier: 1.0,
             boss_hit: None,
+            spare_rails: false,
         }
     }
 
@@ -7035,6 +7039,23 @@ impl<'a> ExplosionSpec<'a> {
         self.boss_hit = Some(hit);
         self
     }
+
+    /// Vanilla `MinecartTNT.shouldBlockExplode`: preserve rails and their
+    /// supporting blocks under a primed TNT minecart explosion.
+    fn sparing_rails(mut self) -> Self {
+        self.spare_rails = true;
+        self
+    }
+}
+
+/// Whether `(x, y, z)` is a rail (`#minecraft:rails`) or directly supports one
+/// at `(x, y + 1, z)`, matching Vanilla 1.21.1 `MinecartTNT.shouldBlockExplode`.
+fn is_rail_or_rail_support(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let is_rail = |st: u32| reg.in_tag(st, "minecraft:rails") || is_rail_name(reg.name_of(st));
+    is_rail(block_at_dim(dim, x, y, z)) || is_rail(block_at_dim(dim, x, y + 1, z))
 }
 
 /// Commit one pre-collected blast set to the world: applied immediately or
@@ -7046,6 +7067,7 @@ fn commit_exploded_blocks(
     power: f64,
     block_interaction: ExplosionBlockInteraction,
     drop_kind: ExplosionDropKind,
+    spare_rails: bool,
     out: BlastOut,
 ) -> BlastSlice {
     if power > MEGA_BLAST_IMMEDIATE_POWER || out.removal_count() > MEGA_BLAST_MAX_PER_TICK {
@@ -7066,7 +7088,11 @@ fn commit_exploded_blocks(
         origin[1].floor() as i32,
         origin[2].floor() as i32,
     ];
-    apply_blast_slice(dim, base, &out.into_removals())
+    let mut removals = out.into_removals();
+    if spare_rails {
+        removals.retain(|r| !is_rail_or_rail_support(dim, r.pos[0], r.pos[1], r.pos[2]));
+    }
+    apply_blast_slice(dim, base, &removals)
 }
 
 /// The single owner of `Level.explode`. Resolves the gamerule-mapped block
@@ -7111,7 +7137,15 @@ fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
         // block-entity spill inside `set_block_dim` reads it through
         // `w1_explosion_drop_allowed`, so no call site sets it.
         w1_explosion_scope(kind, spec.power, || {
-            commit_exploded_blocks(spec.dim, spec.pos, power, block_interaction, kind, out)
+            commit_exploded_blocks(
+                spec.dim,
+                spec.pos,
+                power,
+                block_interaction,
+                kind,
+                spec.spare_rails,
+                out,
+            )
         })
     } else {
         BlastSlice::default()
@@ -7493,6 +7527,22 @@ fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
         ExplosionInteraction::Tnt,
         DamageSource::new("explosion"),
     ));
+}
+
+/// `MinecartTNT` fuse detonation: TNT blast at `power` (4.0 in vanilla) that
+/// spares `#minecraft:rails` and the block directly beneath any rail
+/// (`MinecartTNT.shouldBlockExplode`).
+fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
+    explode_level(
+        &ExplosionSpec::new(
+            dim,
+            pos,
+            power as f32,
+            ExplosionInteraction::Tnt,
+            DamageSource::new("explosion"),
+        )
+        .sparing_rails(),
+    );
 }
 
 /// `Creeper.getEntityData().get(DATA_IS_POWERED)`: the `powered` byte the

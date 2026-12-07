@@ -8205,7 +8205,7 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
         write_varint(&mut remove_pkt, 1);
         write_varint(&mut remove_pkt, i64::from(eid));
         broadcast_seen(eid, |_| (0x42, remove_pkt.clone()));
-        explode_tnt(dim, pos, 4.0);
+        explode_tnt_minecart(dim, pos, 4.0);
     }
 }
 
@@ -21165,11 +21165,18 @@ fn rail_update_at(reg: &BReg, dim: DimId, pos: (i32, i32, i32)) {
         return;
     }
     let conns = rail_connections(reg, &|p| block_at_dim(dim, p.0, p.1, p.2), pos);
+    if conns.is_empty()
+        && matches!(
+            reg.get_prop(st, "shape").as_deref(),
+            Some("north_south" | "east_west")
+        )
+    {
+        return;
+    }
     if let Some(shape) = rail_shape_for(reg, st, &conns) {
         let next = reg.with_prop(st, "shape", shape);
-        if next != st {
-            set_block_if_dim(dim, pos.0, pos.1, pos.2, next, Some(st));
-            note_block_update_dim(dim, pos.0, pos.1, pos.2, next);
+        if next != st && set_block_if_dim(dim, pos.0, pos.1, pos.2, next, Some(st)) {
+            note_block_update_dim(dim, pos.0, pos.1, pos.2, block_at_dim(dim, pos.0, pos.1, pos.2));
         }
     }
 }
@@ -44567,6 +44574,141 @@ mod wave49_phase7_parity_tests {
         assert!(!still_alive, "tnt_minecart must be removed upon detonation");
         assert_eq!(west_after, air, "west dirt must be destroyed by tnt_minecart blast");
         assert_eq!(east_after, air, "east dirt must be destroyed by tnt_minecart blast");
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave61_activator_rail_powers_unpowers_and_tnt_minecart_spares_rails() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let dim = DimId::Overworld;
+        let (bx, by, bz) = (9_461_000, 140, 9_461_000);
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let redstone_block = reg.state_of("minecraft:redstone_block", None);
+        let rail_ew = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:activator_rail", None), "shape", "east_west"),
+            "powered",
+            "false",
+        );
+
+        // 1) Isolated east_west activator_rail powered by adjacent redstone_block:
+        //    must stay east_west, flip powered=true, queue powered=true to clients,
+        //    and return to powered=false when the redstone_block is removed.
+        set_block_dim(dim, bx, by - 1, bz, stone);
+        set_block_dim(dim, bx, by, bz, rail_ew);
+        pending_blocks().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        place_block_dim(dim, bx, by, bz - 1, redstone_block);
+
+        let rail_after_power = block_at_dim(dim, bx, by, bz);
+        assert_eq!(
+            reg.get_prop(rail_after_power, "shape").as_deref(),
+            Some("east_west"),
+            "adjacent non-rail block must not rotate an isolated east_west activator_rail"
+        );
+        assert_eq!(
+            reg.get_prop(rail_after_power, "powered").as_deref(),
+            Some("true"),
+            "adjacent redstone_block must power activator_rail"
+        );
+        let queued_rail = pending_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(dim, bx.div_euclid(16), by.div_euclid(16), bz.div_euclid(16)))
+            .and_then(|recs| {
+                recs.get(&((((bx & 15) << 8) | ((bz & 15) << 4) | (by & 15)) as u16))
+                    .copied()
+            });
+        assert_eq!(
+            queued_rail,
+            Some(rail_after_power),
+            "pending_blocks must broadcast the post-redstone powered=true activator_rail state"
+        );
+
+        // Remove redstone_block -> activator_rail must return to powered=false.
+        place_block_dim(dim, bx, by, bz - 1, air);
+        let rail_after_unpower = block_at_dim(dim, bx, by, bz);
+        assert_eq!(
+            reg.get_prop(rail_after_unpower, "powered").as_deref(),
+            Some("false"),
+            "removing redstone_block must unpower activator_rail"
+        );
+
+        // 2) Chain propagation up to 8 connected activator_rails (distance 9 stays unpowered).
+        for dx in 0..=9 {
+            set_block_dim(dim, bx + dx, by - 1, bz, stone);
+            set_block_dim(dim, bx + dx, by, bz, rail_ew);
+        }
+        place_block_dim(dim, bx, by, bz - 1, redstone_block);
+        for dx in 0..=8 {
+            assert_eq!(
+                reg.get_prop(block_at_dim(dim, bx + dx, by, bz), "powered").as_deref(),
+                Some("true"),
+                "activator_rail at distance {dx} must be powered"
+            );
+        }
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, bx + 9, by, bz), "powered").as_deref(),
+            Some("false"),
+            "activator_rail at distance 9 must remain unpowered"
+        );
+
+        // 3) Primed tnt_minecart explosion must spare rails and the block directly beneath them
+        //    while still destroying non-rail adjacent blocks.
+        set_block_dim(dim, bx, by, bz + 1, dirt);
+        let cart_etype = name_to_etype("minecraft:tnt_minecart").expect("tnt_minecart");
+        let cart = new_live_mob(
+            cart_etype,
+            dim,
+            (f64::from(bx) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5, 0.0, 0.0),
+            6.0,
+            None,
+        );
+        let cart_eid = cart.eid;
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(cart);
+        let cart_pos = [
+            f64::from(bx) + 0.5,
+            f64::from(by) + 0.1,
+            f64::from(bz) + 0.5,
+        ];
+        for _ in 0..server_ticks(TNT_FUSE_GT) {
+            w1_tick_tnt_minecarts(&[(cart_eid, dim, cart_pos)]);
+        }
+
+        let rail_post_blast = block_at_dim(dim, bx, by, bz);
+        let support_post_blast = block_at_dim(dim, bx, by - 1, bz);
+        let dirt_post_blast = block_at_dim(dim, bx, by, bz + 1);
+
+        // Cleanup
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != cart_eid);
+        tnt_minecart_fuses()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cart_eid);
+        for dx in 0..=9 {
+            set_block_dim(dim, bx + dx, by, bz, air);
+            set_block_dim(dim, bx + dx, by - 1, bz, air);
+        }
+        set_block_dim(dim, bx, by, bz - 1, air);
+        set_block_dim(dim, bx, by, bz + 1, air);
+
+        assert_eq!(
+            reg.name_of(rail_post_blast),
+            "minecraft:activator_rail",
+            "tnt_minecart explosion must spare the activator_rail"
+        );
+        assert_eq!(
+            support_post_blast, stone,
+            "tnt_minecart explosion must spare the block directly beneath a rail"
+        );
+        assert_eq!(
+            dirt_post_blast, air,
+            "tnt_minecart explosion must still destroy adjacent non-rail blocks"
+        );
     }
 
     #[cfg(megu_vanilla_data)]
