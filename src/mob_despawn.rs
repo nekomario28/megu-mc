@@ -422,7 +422,8 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
     flags.persistence_required |= mob_picked_up_items()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&mob.eid);
+        .contains_key(&mob.eid)
+        || mob_is_persistent(mob.eid);
     // Live mounting is authoritative. A passenger or a ridden mob cannot
     // despawn merely because nobody explicitly set the persistence bit.
     let mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());

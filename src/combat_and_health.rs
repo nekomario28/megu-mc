@@ -481,6 +481,64 @@ impl xp_orbs::OrbWorld for XpAwardWorld {
 /// orb a whole-dimension pool would have taken. Finding them is one linear pass
 /// over the store — the pin resolves the same query through a section index, and
 /// the store is capped at `XP_CAP` — and an empty store skips it entirely.
+/// Vanilla `ServerLevel.addFreshEntity` -> `ChunkMap.addEntity` ->
+/// `ServerEntity.addPairing`: immediately announce newly spawned XP orbs with
+/// `ClientboundAddExperienceOrbPacket` (`0x02`) to players in the same
+/// dimension whose loaded chunks and tracking range cover the orb, and record
+/// the eid in `client.seen` so the next `sync_entity_interest` sweep does not
+/// duplicate the spawn packet. Without this, an orb spawned within
+/// `PICKUP_RADIUS` (e.g. mining ore directly in front of the player) can be
+/// collected by `drop_tick` before the next interest sweep ever announces it.
+fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]) {
+    let clients = client_snapshot();
+    if clients.is_empty() {
+        return;
+    }
+    for client in clients {
+        let (cdim, px, _, pz, _, _) = client_dim_pos(&client);
+        if cdim != dim {
+            continue;
+        }
+        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_send: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
+        {
+            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            if chunks.is_empty() {
+                continue;
+            }
+            for &orb in orbs {
+                let chunk = (spatial_chunk_coord(orb.1), spatial_chunk_coord(orb.3));
+                if chunks.contains(&chunk)
+                    && entity_in_tracking_range((px, pz), (orb.1, orb.3), 6, view)
+                {
+                    to_send.push(orb);
+                }
+            }
+        }
+        if to_send.is_empty() {
+            continue;
+        }
+        let mut newly_seen: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
+        {
+            let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+            for orb in to_send {
+                if seen.insert(orb.0) {
+                    newly_seen.push(orb);
+                }
+            }
+        }
+        if newly_seen.is_empty() {
+            continue;
+        }
+        if let Ok(mut socket) = client.sock.lock() {
+            for (eid, x, y, z, value) in newly_seen {
+                let (pid, body) = encode_play_add_experience_orb(eid, x, y, z, value);
+                let _ = send_packet(&mut socket, pid, body);
+            }
+        }
+    }
+}
+
 fn xp_award_dim(
     dim: DimId,
     x: f64,
@@ -492,29 +550,44 @@ fn xp_award_dim(
     if amount <= 0 {
         return 0;
     }
-    let mut rows = lk(xps());
-    let mut model = lk(xp_orb_model());
-    let mut index: HashMap<i32, usize> = HashMap::new();
-    let mut candidates: Vec<xp_orbs::XpOrb> = Vec::new();
-    if !rows.is_empty() {
-        index.extend(rows.iter().enumerate().map(|(at, row)| (row.eid, at)));
-        candidates.extend(
-            rows.iter()
-                .filter(|row| {
-                    entity_dim_of(row.eid) == dim
-                        && (row.x - x).abs() <= 1.0
-                        && (row.y - y).abs() <= 1.0
-                        && (row.z - z).abs() <= 1.0
-                })
-                .map(|row| xp_orb_of(row, &model)),
-        );
+    let (first_created, spawned) = {
+        let mut rows = lk(xps());
+        let mut model = lk(xp_orb_model());
+        let mut index: HashMap<i32, usize> = HashMap::new();
+        let mut candidates: Vec<xp_orbs::XpOrb> = Vec::new();
+        if !rows.is_empty() {
+            index.extend(rows.iter().enumerate().map(|(at, row)| (row.eid, at)));
+            candidates.extend(
+                rows.iter()
+                    .filter(|row| {
+                        entity_dim_of(row.eid) == dim
+                            && (row.x - x).abs() <= 1.0
+                            && (row.y - y).abs() <= 1.0
+                            && (row.z - z).abs() <= 1.0
+                    })
+                    .map(|row| xp_orb_of(row, &model)),
+            );
+        }
+        let mut pool = xp_orbs::XpOrbPool::from_orbs(candidates);
+        let created = pool.award([x, y, z], amount, owner, &mut XpAwardWorld);
+        let mut spawned: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
+        for orb in pool.orbs() {
+            let before_len = rows.len();
+            xp_project_orb(orb, dim, &mut rows, &index, &mut model);
+            for row in &rows[before_len..] {
+                let wire_val = model
+                    .get(&row.eid)
+                    .and_then(|o| i16::try_from(o.value).ok())
+                    .unwrap_or(row.val);
+                spawned.push((row.eid, row.x, row.y, row.z, wire_val));
+            }
+        }
+        (created.first().copied().unwrap_or(0), spawned)
+    };
+    if !spawned.is_empty() {
+        broadcast_xp_orb_spawns_to_dim(dim, &spawned);
     }
-    let mut pool = xp_orbs::XpOrbPool::from_orbs(candidates);
-    let created = pool.award([x, y, z], amount, owner, &mut XpAwardWorld);
-    for orb in pool.orbs() {
-        xp_project_orb(orb, dim, &mut rows, &index, &mut model);
-    }
-    created.first().copied().unwrap_or(0)
+    first_created
 }
 
 /// Spawn experience worth `val` at `pos` in `dim` through the award, so a total
@@ -2464,6 +2537,58 @@ fn fireworks_step() {
         let fdim = entity_dim_of(eid);
         clear_entity_dim(eid);
         firework_explode(fdim, x, y, z, explosions, owner);
+        broadcast_seen_destroy(eid);
+    }
+    // Vanilla `FireworkRocketEntity.tick` for `/summon minecraft:firework_rocket`:
+    // increments `Life` every tick and explodes + discards once `Life > LifeTime`.
+    let summoned_rockets: Vec<(i32, DimId, f64, f64, f64)> = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| etype_is(m.etype, "firework_rocket"))
+        .map(|m| {
+            let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            (m.eid, m.dim, x, y, z)
+        })
+        .collect();
+    let mut summoned_expired = Vec::new();
+    if !summoned_rockets.is_empty() {
+        let mut extras = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (eid, dim, x, y, z) in summoned_rockets {
+            let key = format!("e:{eid}");
+            let life = extras
+                .get(&key)
+                .and_then(|t| t.get("Life"))
+                .and_then(data_nbt_f64)
+                .map_or(0i32, |v| v as i32)
+                .saturating_add(1);
+            let lifetime = extras
+                .get(&key)
+                .and_then(|t| t.get("LifeTime"))
+                .and_then(data_nbt_f64)
+                .map_or(0i32, |v| v as i32);
+            if life > lifetime {
+                extras.remove(&key);
+                summoned_expired.push((eid, dim, x, y, z));
+            } else {
+                let root = extras
+                    .entry(key)
+                    .or_insert_with(|| ExecTag::Compound(Default::default()));
+                if let ExecTag::Compound(fields) = root {
+                    fields.insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(life));
+                }
+            }
+        }
+    }
+    for (eid, dim, x, y, z) in summoned_expired {
+        let _ = remove_live_mob(eid);
+        tags()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("e:{eid}"));
+        firework_explode(dim, x, y, z, 0, -1);
         broadcast_seen_destroy(eid);
     }
 }

@@ -14826,6 +14826,23 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
             }
             continue;
         }
+        // `CoralBlock.tick` / `BaseCoralPlantTypeBlock.tick`: dry out to the
+        // dead variant if still unhydrated when the 60..100 GT tick fires.
+        if living_coral_dead_name(reg.name_of(tick.block)).is_some() {
+            if reg.name_of(st) == reg.name_of(tick.block)
+                && !coral_is_hydrated(reg, DimId::Overworld, x, y, z, st)
+            {
+                if let Some(dead_name) = living_coral_dead_name(reg.name_of(st)) {
+                    let props = reg.properties_of(st).unwrap_or_default();
+                    if let Some(dead_st) = reg.checked_state(&dead_name, &props) {
+                        if set_block_if(x, y, z, dead_st, Some(st)) {
+                            note_block_update(x, y, z, dead_st);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if leaf_block(reg, st) != Some(tick.block) {
             continue;
         }
@@ -22953,16 +22970,17 @@ fn falling_tick() {
     }
 }
 
-/// `AttachFace.getConnectedDirection` in direction-code space: floor -> 0 (down),
-/// ceiling -> 1 (up), wall -> the `facing` prop's own direction.
+/// Direction code pointing FROM a face-attached block TOWARD its supporting
+/// block (`FaceAttachedHorizontalDirectionalBlock.getConnectedDirection().getOpposite()`):
+/// floor -> 0 (down), ceiling -> 1 (up), wall -> opposite of `facing`.
 fn attach_face_toward(reg: &BReg, state: u32) -> u8 {
     match reg.get_prop(state, "face").as_deref() {
         Some("ceiling") => 1,
         Some("wall") => match reg.get_prop(state, "facing").as_deref() {
-            Some("north") => 2,
-            Some("south") => 3,
-            Some("west") => 4,
-            Some("east") => 5,
+            Some("north") => 3,
+            Some("south") => 2,
+            Some("west") => 5,
+            Some("east") => 4,
             _ => 0,
         },
         _ => 0,
@@ -22989,14 +23007,27 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
         }
         _ if name.ends_with("_carpet") => toward == 0 && !below_sturdy(support),
         // AttachFace blocks (lever, buttons, grindstone): face picks the support
-        // direction — floor attaches below, ceiling above, wall toward `facing`.
+        // direction — floor attaches below, ceiling above, wall behind `facing`.
         _ if (is_lever_name(name) || name == "minecraft:grindstone")
             && toward == attach_face_toward(reg, state) =>
         {
-            !below_sturdy(support)
+            !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
         }
         _ if name.ends_with("_button") && toward == attach_face_toward(reg, state) => {
-            !below_sturdy(support)
+            !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
+        }
+        // `StandingSignBlock.updateShape`: pops off when the cell below is not solid.
+        _ if reg.in_tag(state, "minecraft:standing_signs") && toward == 0 => !reg.is_solid(support),
+        // `WallSignBlock.updateShape`: pops off when the cell behind `facing` is not solid.
+        _ if reg.in_tag(state, "minecraft:wall_signs") => {
+            let behind = match reg.get_prop(state, "facing").as_deref() {
+                Some("north") => Some(3u8),
+                Some("south") => Some(2u8),
+                Some("west") => Some(5u8),
+                Some("east") => Some(4u8),
+                _ => None,
+            };
+            behind == Some(toward) && !reg.is_solid(support)
         }
         _ if reg.in_tag(state, "minecraft:flowers")
             || reg.in_tag(state, "minecraft:saplings")
@@ -23164,7 +23195,12 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                         0
                     };
                     if set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, repl, Some(cur_state)) {
-                        note_block_update(cur_pos.0, cur_pos.1, cur_pos.2, repl);
+                        note_block_update(
+                            cur_pos.0,
+                            cur_pos.1,
+                            cur_pos.2,
+                            block_at(cur_pos.0, cur_pos.1, cur_pos.2),
+                        );
                         if let Some(item) = reg
                             .block_drop(cur_state)
                             .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
@@ -23194,7 +23230,12 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                     if next != cur_state
                         && set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, next, Some(cur_state))
                     {
-                        note_block_update(cur_pos.0, cur_pos.1, cur_pos.2, next);
+                        note_block_update(
+                            cur_pos.0,
+                            cur_pos.1,
+                            cur_pos.2,
+                            block_at(cur_pos.0, cur_pos.1, cur_pos.2),
+                        );
                         true
                     } else {
                         false
@@ -23386,6 +23427,36 @@ fn note_doors(x: i32, y: i32, z: i32) {
     }
 }
 
+/// Vanilla `CoralBlock` / `BaseCoralPlantTypeBlock`: when a living coral block
+/// is placed or loses adjacent water, schedule its dry-out tick 60..100 GT out
+/// (`60 + random.nextInt(40)`).
+fn note_coral_dry_out(dim: DimId, x: i32, y: i32, z: i32) {
+    let Some(reg) = breg() else {
+        return;
+    };
+    for (dx, dy, dz) in [
+        (0, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+        (-1, 0, 0),
+        (1, 0, 0),
+    ] {
+        let (cx, cy, cz) = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
+        if !(MIN_Y..MIN_Y + 384).contains(&cy) {
+            continue;
+        }
+        let cst = block_at_dim(dim, cx, cy, cz);
+        let cname = reg.name_of(cst);
+        if living_coral_dead_name(cname).is_some() && !coral_is_hydrated(reg, dim, cx, cy, cz, cst)
+        {
+            let delay = 60 + u64::from(world_rng::next_below(40));
+            schedule_block_tick_gt(dim, cx, cy, cz, reg.state_of(cname, None), delay);
+        }
+    }
+}
+
 fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     // A block losing its support falls. Checked here rather than by scanning, because this is
     // called exactly when something under it changed. The support/door/shape cascades schedule
@@ -23396,6 +23467,7 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         note_fragile_supports(x, y, z);
         note_connected_shapes(x, y, z);
         note_doors(x, y, z);
+        note_coral_dry_out(dim, x, y, z);
     }
     if let Some(reg) = breg() {
         // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
@@ -45317,14 +45389,15 @@ mod wave49_phase7_parity_tests {
         assert!(parse_item_comps("minecraft:stone[minecraft:max_stack_size=64]").is_empty());
         assert!(!parse_item_comps("minecraft:stone[minecraft:max_stack_size=16]").is_empty());
 
-        // 4) brewing_stand has_bottle_* sync + isolated pointed_dripstone thickness=tip.
+        // 4) brewing_stand preserves explicit has_bottle_* on /setblock (Vanilla only
+        // syncs in BrewingStandBlockEntity.serverTick) + isolated pointed_dripstone thickness=tip.
         let bs = reg.with_prop(
             reg.state_of("minecraft:brewing_stand", None),
             "has_bottle_2",
             "true",
         );
         let bs_fixed = setblock_update_from_neighbour_shapes(dim, bx + 4, by, bz, bs);
-        assert_eq!(reg.get_prop(bs_fixed, "has_bottle_2").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(bs_fixed, "has_bottle_2").as_deref(), Some("true"));
         let drip = reg.with_prop(
             reg.state_of("minecraft:pointed_dripstone", None),
             "thickness",
@@ -45420,6 +45493,20 @@ mod wave49_phase7_parity_tests {
         note_fragile_supports(bx + 14, by, bz);
         assert_eq!(block_at_dim(dim, bx + 14, by + 1, bz), air);
         assert_eq!(block_at_dim(dim, bx + 15, by + 1, bz), air);
+        // Wall button attaches to the wall behind `facing` (north -> south = 3).
+        let btn = reg.state_of("minecraft:dark_oak_button", None);
+        assert_eq!(attach_face_toward(reg, btn), 3);
+        assert!(neighbor_loses_support(reg, btn, 3, btn));
+        assert!(!neighbor_loses_support(reg, btn, 2, btn));
+        // Standing sign loses support when cell below turns into non-solid water/air.
+        let sign = reg.with_prop(
+            reg.state_of("minecraft:dark_oak_sign", None),
+            "waterlogged",
+            "true",
+        );
+        let water = reg.state_of("minecraft:water", None);
+        assert!(neighbor_loses_support(reg, sign, 0, water));
+        assert!(!neighbor_loses_support(reg, sign, 0, stone));
 
         // Cleanup
         for dx in 0..=15 {

@@ -6216,13 +6216,28 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             );
         }
         // Vanilla FillCommand/CloneCommand run blockUpdated in a second pass
-        // after all cells in the box have been written.
+        // after all cells in the box have been written. `updateShape` /
+        // `neighborChanged` only fires on a cell when one of its 6 neighbors
+        // was also modified (a 1x1x1 `/clone` or `/fill` never notifies itself).
+        let written_set: std::collections::HashSet<(i32, i32, i32)> =
+            written.iter().map(|&(pos, _)| pos).collect();
         for ((x, y, z), state) in written {
             let mut live_state = block_at_dim(dim, x, y, z);
-            if let Some(reg) = crate::block_registry::breg() {
-                // `BaseRailBlock.neighborChanged`: unsupported rails over air
-                // pop off during `/fill`'s second-pass neighbor notifications.
-                if reg.in_tag(live_state, "minecraft:rails") {
+            let has_written_neighbor = [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ]
+            .into_iter()
+            .any(|(dx, dy, dz)| written_set.contains(&(x + dx, y + dy, z + dz)));
+            if has_written_neighbor {
+                if let Some(reg) = crate::block_registry::breg() {
+                    // `BaseRailBlock.neighborChanged`: unsupported rails over air
+                    // pop off during `/fill`'s second-pass neighbor notifications.
+                    if reg.in_tag(live_state, "minecraft:rails") {
                     let below = block_at_dim(dim, x, y - 1, z);
                     if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
                         set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
@@ -6254,6 +6269,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                         set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                         live_state = COMMAND_AIR_STATE;
                     }
+                }
                 }
             }
             note_block_update_dim(dim, x, y, z, live_state);
@@ -6450,21 +6466,6 @@ fn setblock_update_from_neighbour_shapes(
     ) && reg.get_prop(adjusted, "power").as_deref() != Some("0")
     {
         adjusted = reg.with_prop(adjusted, "power", "0");
-    }
-    // Vanilla `BrewingStandBlockEntity`: `has_bottle_0/1/2` reflects actual
-    // bottle slot occupancy (all `false` when the stand's inventory is empty).
-    if name == "minecraft:brewing_stand" {
-        let occupied = {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let slots = all.get(&ContainerKey::Block((dim, x, y, z)));
-            [0i16, 1, 2].map(|idx| slots.is_some_and(|m| m.get(&idx).is_some_and(|s| s.1 > 0)))
-        };
-        for (prop, has) in ["has_bottle_0", "has_bottle_1", "has_bottle_2"]
-            .into_iter()
-            .zip(occupied)
-        {
-            adjusted = reg.with_prop(adjusted, prop, if has { "true" } else { "false" });
-        }
     }
     // Vanilla `PointedDripstoneBlock.calculateDripstoneThickness`: recompute
     // `thickness` from vertical dripstone neighbors (`tip` when isolated).

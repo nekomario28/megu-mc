@@ -6960,6 +6960,39 @@ fn coral_cell_is_water(reg: &crate::block_registry::BReg, st: u32) -> bool {
         || reg.get_prop(st, "waterlogged").as_deref() == Some("true")
 }
 
+/// Vanilla `CoralBlock.scanForWater` (6 cardinal neighbors) and
+/// `BaseCoralPlantTypeBlock.isInWater` (self cell or 4 horizontal neighbors).
+fn coral_is_hydrated(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) -> bool {
+    let live_name = reg
+        .name_of(st)
+        .strip_prefix("minecraft:")
+        .unwrap_or_else(|| reg.name_of(st));
+    let is_coral_block = live_name.ends_with("_coral_block");
+    let offsets: &[(i32, i32, i32)] = if is_coral_block {
+        &[
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ]
+    } else {
+        &[(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
+    };
+    (!is_coral_block && coral_cell_is_water(reg, st))
+        || offsets.iter().any(|&(dx, dy, dz)| {
+            coral_cell_is_water(reg, block_at_cached_dim(dim, x + dx, y + dy, z + dz))
+        })
+}
+
 /// Suspicious-block brush state per position, keyed by dimension so a Nether
 /// dig site's progress can never alias the Overworld's. Entries live only
 /// while a brush left progress on the block; a settled or untouched block
@@ -7056,26 +7089,7 @@ pub(crate) fn player_mechanisms_random_block_tick(
         let Some(dead_name) = living_coral_dead_name(live_name) else {
             return Some(RandomBlockTickOutcome::NoChange);
         };
-        // `CoralBlock.scanForWater` checks all six neighbors; the plant/fan
-        // families check their own cell plus the four horizontal neighbors.
-        let is_coral_block = live_name.ends_with("_coral_block");
-        let offsets: &[(i32, i32, i32)] = if is_coral_block {
-            &[
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ]
-        } else {
-            &[(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
-        };
-        let hydrated = (!is_coral_block && coral_cell_is_water(reg, st))
-            || offsets.iter().any(|&(dx, dy, dz)| {
-                coral_cell_is_water(reg, block_at_cached_dim(dim, x + dx, y + dy, z + dz))
-            });
-        if hydrated {
+        if coral_is_hydrated(reg, dim, x, y, z, st) {
             return Some(RandomBlockTickOutcome::NoChange);
         }
         let props = reg.properties_of(st).unwrap_or_default();
