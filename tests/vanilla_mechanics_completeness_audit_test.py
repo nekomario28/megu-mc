@@ -430,7 +430,12 @@ class ReportingTest(unittest.TestCase):
         result = run_script("--report")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("gap", result.stdout)
-        self.assertIn("minecraft:", result.stdout)
+        for family in FAMILIES:
+            self.assertIn(f"\n{family} (", result.stdout)
+        if "0 gaps" in result.stdout:
+            self.assertIn("(none)", result.stdout)
+        else:
+            self.assertIn("minecraft:", result.stdout)
 
 
 if __name__ == "__main__":

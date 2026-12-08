@@ -2064,7 +2064,7 @@ mod block_entity_helpers {
                 panic!("stonecutter session lost")
             };
             assert_eq!(menu.input.1, 4);
-            menu.available_recipes()
+            live_stonecutter_recipes(&menu.input)
         };
         assert_eq!(recipes.len(), 7);
 
@@ -2126,8 +2126,33 @@ mod block_entity_helpers {
             assert_eq!(session.menu.screen(), (15, "Repair & Disenchant"));
         }
 
+        let grindstone_xp_at = || -> i64 {
+            let matching: Vec<(i32, i16)> = {
+                let rows = lk(xps());
+                rows.iter()
+                    .filter(|row| {
+                        entity_dim_of(row.eid) == dim
+                            && (row.x - (x as f64 + 0.5)).abs() <= 1.0
+                            && (row.y - (y as f64 + 0.5)).abs() <= 1.0
+                            && (row.z - (z as f64 + 0.5)).abs() <= 1.0
+                    })
+                    .map(|row| (row.eid, row.val))
+                    .collect()
+            };
+            let model = lk(xp_orb_model());
+            matching
+                .into_iter()
+                .map(|(eid, val)| {
+                    model
+                        .get(&eid)
+                        .map(|orb| i64::from(orb.value) * i64::from(orb.count))
+                        .unwrap_or_else(|| i64::from(val))
+                })
+                .sum()
+        };
+
         // Disenchant: one sword carrying sharpness II + binding_curse keeps only
-        // the curse and refunds XP in vanilla's [j, 2j-1] band.
+        // the curse and spawns XP orbs at the grindstone in vanilla's [j, 2j-1] band.
         let sword = name_to_item("diamond_sword").unwrap();
         let mut comps = Vec::new();
         comp_set(
@@ -2139,7 +2164,7 @@ mod block_entity_helpers {
         comp_set_varint(&mut comps, COMP_DAMAGE, 40);
         *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (sword, 1, comps);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        let xp_before = *client.xp.lock().unwrap_or_else(|e| e.into_inner());
+        let xp_before = grindstone_xp_at();
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
         let taken = client.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(taken.0, sword);
@@ -2147,7 +2172,7 @@ mod block_entity_helpers {
         assert_eq!(enchantments_get(&taken.2), vec![(2, 1)]);
         assert_eq!(comp_varint(&taken.2, COMP_DAMAGE), Some(40));
         // xp_base = min_cost(sharpness II) = 11 -> j = 6, xp in [6, 11].
-        let gained = *client.xp.lock().unwrap_or_else(|e| e.into_inner()) - xp_before;
+        let gained = grindstone_xp_at() - xp_before;
         assert!((6..=11).contains(&gained), "grindstone xp {gained}");
         {
             let connection = live_menu_connection(&client).unwrap();
@@ -2173,7 +2198,7 @@ mod block_entity_helpers {
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
         *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (sword, 1, damaged_b);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
-        let xp_before = *client.xp.lock().unwrap_or_else(|e| e.into_inner());
+        let xp_before = grindstone_xp_at();
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
         let repaired = client.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(repaired.0, sword);
@@ -2182,7 +2207,7 @@ mod block_entity_helpers {
         // 361 + 361 + 1561*5% = 800 remaining -> 1561 - 800 = 761 damage.
         assert_eq!(comp_varint(&repaired.2, COMP_DAMAGE), Some(761));
         // xp_base = 11 + 21 = 32 -> j = 16, xp in [16, 31].
-        let gained = *client.xp.lock().unwrap_or_else(|e| e.into_inner()) - xp_before;
+        let gained = grindstone_xp_at() - xp_before;
         assert!((16..=31).contains(&gained), "grindstone xp {gained}");
     }
 

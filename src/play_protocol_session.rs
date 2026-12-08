@@ -2728,12 +2728,14 @@ mod config_negotiation_session_tests {
         );
     }
 
-    /// With 0 mods loaded, `run_config_exchange` skips the NeoForge prologue
-    /// completely so vanilla clients never receive loader frames or pay the
-    /// 250 ms prologue wait.
+    /// Even with 0 mods loaded, `run_config_exchange` unconditionally sends the
+    /// NeoForge prologue (`minecraft:unregister`, `minecraft:register`,
+    /// `neoforge:register`, ping 0) so NeoForge clients can complete
+    /// `neoforge:frozen_registry*` sync, while a vanilla peer that answers
+    /// ping 0 immediately skips the 250 ms prologue wait and finishes login.
     #[cfg(all(not(feature = "mod-suite"), not(feature = "neoforge-events")))]
     #[test]
-    fn run_config_exchange_skips_neoforge_prologue_when_zero_mods() {
+    fn run_config_exchange_sends_neoforge_prologue_when_zero_mods() {
         let (mut server, mut peer) = loopback_pair();
         server
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -2753,7 +2755,23 @@ mod config_negotiation_session_tests {
         let cfg = vec![(0x01_i64, brand_pkt), (0x0e_i64, known_packs_pkt)];
 
         let peer_lane = std::thread::spawn(move || {
-            // First frame must be vanilla's `minecraft:brand`, not the NeoForge prologue.
+            // Unconditional NeoForge prologue frames precede vanilla `minecraft:brand`.
+            let (ch0, _) = read_custom_payload(&mut peer);
+            assert_eq!(ch0, "minecraft:unregister");
+            let (ch1, _) = read_custom_payload(&mut peer);
+            assert_eq!(ch1, "minecraft:register");
+            let (ch2, _) = read_custom_payload(&mut peer);
+            assert_eq!(
+                ch2,
+                megu_proto::neoforge_negotiation::NEOFORGE_REGISTER_CHANNEL
+            );
+            let (ping_id, ping_body) = read_frame(&mut peer).expect("prologue ping");
+            assert_eq!(ping_id, CONFIG_S2C_PING_ID);
+            assert_eq!(ping_body, CONFIG_NEO_PING_ID.to_be_bytes());
+            // Vanilla peer answers pong(0) without replying to `neoforge:register`.
+            peer.write_all(&config_frame(0x05, &CONFIG_NEO_PING_ID.to_be_bytes()))
+                .expect("vanilla pong");
+
             let (channel, _) = read_custom_payload(&mut peer);
             assert_eq!(channel, "minecraft:brand");
             let (id, _) = read_frame(&mut peer).expect("known packs");
@@ -2778,10 +2796,13 @@ mod config_negotiation_session_tests {
         ));
         let elapsed = started.elapsed();
         peer_lane.join().expect("peer lane completes");
-        assert!(link.neo.is_none(), "0-mod login must not arm NeoForge");
+        assert_eq!(
+            link.neo.expect("0-mod login arms NeoForge prologue").state,
+            ConfigNeoState::Querying
+        );
         assert!(
             elapsed < Duration::from_millis(CONFIG_NEO_PROLOGUE_WAIT_MS),
-            "0-mod login must not pay the 250 ms NeoForge prologue wait (took {elapsed:?})"
+            "vanilla pong(0) must short-circuit the 250 ms NeoForge prologue wait (took {elapsed:?})"
         );
     }
 

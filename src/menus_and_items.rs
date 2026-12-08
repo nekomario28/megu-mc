@@ -16081,9 +16081,25 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
     let Some(reg) = breg() else { return };
     with_save_guard(|| {
         let game_time = live_block_entity_time();
+        let crafter_powered: HashMap<DimBlockPos, bool> = {
+            let crafter_keys: Vec<DimBlockPos> = {
+                let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                store.discover(reg);
+                store
+                    .entries
+                    .iter()
+                    .filter_map(|(&key, (_, entity))| {
+                        matches!(entity, LiveBlockEntity::Crafter(..)).then_some(key)
+                    })
+                    .collect()
+            };
+            crafter_keys
+                .into_iter()
+                .map(|key| (key, live_crafter_powered(reg, key, game_time)))
+                .collect()
+        };
         let updates = {
             let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            store.discover(reg);
             let mut updates = Vec::new();
             for (&key @ (dim, x, y, z), (_, entity)) in &mut store.entries {
                 if matches!(
@@ -16167,7 +16183,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                                 after = reg.with_prop(after, "crafting", "false");
                             }
                             if now == game_time {
-                                let powered = live_crafter_powered(reg, key, now);
+                                let powered = crafter_powered.get(&key).copied().unwrap_or(false);
                                 if let Some(delay) = crafter.set_powered(powered) {
                                     due.get_or_insert(now.saturating_add(i64::from(delay)));
                                 }

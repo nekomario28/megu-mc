@@ -17,7 +17,7 @@
     "src/jigsaw_structures.rs": 1,
     "src/landing.rs": 1,
     "src/main.rs": 10,
-    "src/menus_and_items.rs": 3,
+    "src/menus_and_items.rs": 2,
     "src/mob_ai.rs": 1,
     "src/mob_behaviors.rs": 1,
     "src/play_protocol.rs": 1,
