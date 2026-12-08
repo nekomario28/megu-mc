@@ -120,11 +120,11 @@ use megu_ui::recipe_browser::{
 use megu_ui::sign_and_chat::SignEditorState;
 use megu_ui::state::{invite_code_display, tr, HudNametag, ScoreboardState, TitleOverlayState};
 use megu_ui::state::{
-    CrashReportMode as UiCrashReportMode, DisconnectedScreenState, FriendListEntry,
-    FriendShareMode as UiShareMode, FriendsScreenState, GpuBackend, LodMode, MinimapMode,
-    MultiplayerScreenState, MultiplayerServerEntry, PlayerRadarScope, Screen, SettingsTab,
-    UiAction, UiInputEvent, UiKey, UiSettings, UiState, VideoPreset, VisualStylePreset,
-    VisualStyleSettings, WorldLaunchOptions,
+    AdvancementFrame, AdvancementNode, AdvancementTab, CrashReportMode as UiCrashReportMode,
+    DisconnectedScreenState, FriendListEntry, FriendShareMode as UiShareMode, FriendsScreenState,
+    GpuBackend, LodMode, MinimapMode, MultiplayerScreenState, MultiplayerServerEntry,
+    PlayerRadarScope, Screen, SettingsTab, UiAction, UiInputEvent, UiKey, UiSettings, UiState,
+    VideoPreset, VisualStylePreset, VisualStyleSettings, WorldLaunchOptions,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -6752,13 +6752,43 @@ impl GpuApp {
                 self.friend_host = None;
             }
             UiAction::ShowAdvancements => {
-                if self.ui.screen == Screen::Pause {
-                    self.ui.navigate(Screen::InGameHud);
-                    self.paused = false;
+                self.advancements_open = false;
+                if let Some(live) = self.live.as_ref() {
+                    let nodes = live
+                        .advancements
+                        .iter()
+                        .map(|(key, adv)| {
+                            let done = live.advancement_progress.get(key).map_or(0, |p| p.done);
+                            AdvancementNode {
+                                key: key.clone(),
+                                parent_id: adv.parent_id.clone(),
+                                tab: AdvancementTab::from_key(key).unwrap_or(AdvancementTab::Story),
+                                title: if adv.title.is_empty() {
+                                    key.clone()
+                                } else {
+                                    adv.title.clone()
+                                },
+                                description: adv.description.clone(),
+                                frame: AdvancementFrame::from_id(adv.frame_type),
+                                hidden: adv.hidden,
+                                x: adv.x,
+                                y: adv.y,
+                                done,
+                                criteria_total: adv.criteria_total,
+                            }
+                        })
+                        .collect();
+                    let selected_tab = live
+                        .advancements_tab
+                        .as_deref()
+                        .and_then(AdvancementTab::from_key);
+                    self.ui.advancements.sync(nodes, selected_tab);
                 }
-                if !self.advancements_open {
-                    self.toggle_advancements();
+                self.ui.open_advancements();
+                if let Some(live) = &mut self.live {
+                    live.seen_advancements(Some(self.ui.advancements.active_tab.root_key()));
                 }
+                self.set_cursor_grab(false);
             }
             UiAction::ShowStatistics => {
                 let stats = self.live.as_ref().map_or_else(

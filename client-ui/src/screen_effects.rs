@@ -263,6 +263,26 @@ pub fn lightning_flash_alpha(
     }
 }
 
+/// Vanilla 1.21.1 `LoadingOverlay` background color derived from
+/// [`crate::vanilla_options::VanillaOptions::dark_mojang_studios_background`]:
+/// monochrome black `(0, 0, 0)` when enabled, Mojang Studios red
+/// `(239, 50, 61)` (`0xEF323D`) by default.
+pub const fn loading_overlay_background_rgb(
+    opts: &crate::vanilla_options::VanillaOptions,
+) -> (u8, u8, u8) {
+    if opts.dark_mojang_studios_background {
+        (0, 0, 0)
+    } else {
+        (239, 50, 61)
+    }
+}
+
+/// Vanilla `Options.hideSplashTexts`: returns `false` when the title screen
+/// splash text should be suppressed for accessibility.
+pub const fn should_show_title_splash(opts: &crate::vanilla_options::VanillaOptions) -> bool {
+    !opts.hide_splash_texts
+}
+
 /// `Gui.renderCameraOverlays`' pumpkin gate: first person, not scoping, and
 /// the helmet slot holds `minecraft:carved_pumpkin` (`getArmor(3)` compared
 /// against `Blocks.CARVED_PUMPKIN.asItem()` — a jack o'lantern does **not**

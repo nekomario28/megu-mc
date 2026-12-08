@@ -1081,6 +1081,10 @@ pub struct ChatRenderOptions {
     pub auto_suggest_commands: bool,
     pub hide_matched_names: bool,
     pub chat_links: bool,
+    pub chat_links_prompt: bool,
+    pub only_show_secure_chat: bool,
+    pub narrator_mode: u8,
+    pub narrator_hotkey: bool,
     pub non_chat_bg_alpha: f32,
 }
 
@@ -1119,6 +1123,10 @@ impl ChatRenderOptions {
             auto_suggest_commands: opts.auto_suggest_commands,
             hide_matched_names: opts.hide_matched_names,
             chat_links: opts.chat_links,
+            chat_links_prompt: opts.chat_links_prompt,
+            only_show_secure_chat: opts.only_show_secure_chat,
+            narrator_mode: opts.narrator.min(crate::vanilla_options::NARRATOR_SYSTEM),
+            narrator_hotkey: opts.narrator_hotkey,
             non_chat_bg_alpha: non_chat_background_alpha(opts),
         }
     }
@@ -1127,6 +1135,33 @@ impl ChatRenderOptions {
     /// `Options.chatLinks` is enabled.
     pub fn contains_clickable_url(&self, line: &str) -> bool {
         self.chat_links && (line.contains("https://") || line.contains("http://"))
+    }
+
+    /// `true` when clicking a URL in `line` must open the vanilla
+    /// confirmation prompt (`Options.chatLinksPrompt`).
+    pub fn should_prompt_before_opening_url(&self, line: &str) -> bool {
+        self.contains_clickable_url(line) && self.chat_links_prompt
+    }
+
+    /// `true` when a chat message passes `Options.onlyShowSecureChat`.
+    pub const fn accepts_chat_message(&self, is_signed_secure: bool) -> bool {
+        !self.only_show_secure_chat || is_signed_secure
+    }
+
+    /// `true` when `Options.narrator` should speak a chat (`is_system == false`)
+    /// or system (`is_system == true`) message.
+    pub const fn should_narrate(&self, is_system: bool) -> bool {
+        match self.narrator_mode {
+            crate::vanilla_options::NARRATOR_ALL => true,
+            crate::vanilla_options::NARRATOR_CHAT => !is_system,
+            crate::vanilla_options::NARRATOR_SYSTEM => is_system,
+            _ => false,
+        }
+    }
+
+    /// `true` when `Ctrl+B` toggles the narrator (`Options.narratorHotkey`).
+    pub const fn allows_narrator_hotkey(&self) -> bool {
+        self.narrator_hotkey
     }
 
     /// `true` when chat rows must not be painted (`Hidden` or `chat_scale == 0`).

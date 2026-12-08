@@ -1304,6 +1304,45 @@ pub fn scaled_screen_effect_intensity(
     (raw_intensity.clamp(0.0, 1.0) * scale).clamp(0.0, 1.0)
 }
 
+/// Scale a toast/notification display duration in milliseconds by Vanilla
+/// `Options.notificationDisplayTime` (`0.5..=10.0`, default `1.0`).
+pub fn scaled_toast_duration_ms(
+    base_ms: u64,
+    options: &crate::vanilla_options::VanillaOptions,
+) -> u64 {
+    let mult = if options.notifications_display_time.is_finite() {
+        options.notifications_display_time.clamp(0.5, 10.0)
+    } else {
+        1.0
+    };
+    ((base_ms as f64) * mult).round().max(1.0) as u64
+}
+
+/// `true` when a Realms news/invite notification badge may be surfaced
+/// (`Options.realmsNotifications`).
+pub const fn show_realms_notification_badge(
+    options: &crate::vanilla_options::VanillaOptions,
+    has_unread_invite: bool,
+) -> bool {
+    options.realms_notifications && has_unread_invite
+}
+
+/// `true` when the client opts into appearing on multiplayer server status
+/// player lists (`Options.allowServerListing`).
+pub const fn allows_online_server_listing(
+    options: &crate::vanilla_options::VanillaOptions,
+) -> bool {
+    options.allow_server_listing
+}
+
+/// `true` when optional telemetry events are enabled
+/// (`Options.telemetryOptInExtra`).
+pub const fn includes_optional_telemetry(
+    options: &crate::vanilla_options::VanillaOptions,
+) -> bool {
+    options.telemetry_opt_in_extra
+}
+
 // ---------------------------------------------------------------------------
 // Layout context
 // ---------------------------------------------------------------------------

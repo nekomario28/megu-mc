@@ -877,6 +877,9 @@ pub enum VanillaOpt {
     /// `options.japaneseGlyphVariants`. Same placement note as
     /// [`Self::ForceUnicodeFont`].
     JapaneseGlyphVariants,
+    /// `options.telemetry.button` (`telemetryOptInExtra`) on
+    /// `TelemetryInfoScreen` (`fsz`).
+    TelemetryOptInExtra,
 }
 
 /// Slider domain `(min, max, keyboard step)` for [`VanillaOpt`] rows that
@@ -1195,6 +1198,11 @@ impl VanillaOpt {
                 "日本語の字形",
                 onoff(lang, v.japanese_glyph_variants),
             ),
+            VanillaOpt::TelemetryOptInExtra => generic(
+                "Optional Telemetry",
+                "追加テレメトリー",
+                onoff(lang, v.telemetry_opt_in_extra),
+            ),
         }
     }
 
@@ -1330,6 +1338,7 @@ impl VanillaOpt {
             VanillaOpt::NarratorHotkey => flip(&mut v.narrator_hotkey),
             VanillaOpt::ForceUnicodeFont => flip(&mut v.force_unicode_font),
             VanillaOpt::JapaneseGlyphVariants => flip(&mut v.japanese_glyph_variants),
+            VanillaOpt::TelemetryOptInExtra => flip(&mut v.telemetry_opt_in_extra),
             _ => false,
         }
     }

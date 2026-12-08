@@ -373,6 +373,9 @@ pub enum Screen {
     /// Vanilla 1.21.1 `JigsawBlockEditScreen` — driven by
     /// [`UiState::jigsaw_block`].
     JigsawBlock,
+    /// Vanilla 1.21.1 `AdvancementsScreen` — 5-tab node-graph tree driven by
+    /// [`UiState::advancements`].
+    Advancements,
 }
 
 // ---------------------------------------------------------------------------
@@ -3738,6 +3741,10 @@ pub enum WidgetId {
     JigsawGenerate,
     JigsawDone,
     JigsawCancel,
+    // Advancements screen (`AdvancementsScreen`)
+    AdvancementTab(AdvancementTab),
+    AdvancementNode(usize),
+    AdvancementsDone,
     // Disconnected screen
     DisconnectedBack,
     // Settings chrome
@@ -4730,6 +4737,191 @@ impl JigsawBlockState {
     }
 }
 
+/// Vanilla 1.21.1 `AdvancementsScreen` root tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AdvancementTab {
+    #[default]
+    Story,
+    Nether,
+    TheEnd,
+    Adventure,
+    Husbandry,
+}
+
+impl AdvancementTab {
+    /// All five vanilla 1.21.1 advancement tabs in shipped order.
+    pub const ALL: [Self; 5] = [
+        Self::Story,
+        Self::Nether,
+        Self::TheEnd,
+        Self::Adventure,
+        Self::Husbandry,
+    ];
+
+    /// Canonical root advancement resource key for this tab.
+    pub const fn root_key(self) -> &'static str {
+        match self {
+            Self::Story => "minecraft:story/root",
+            Self::Nether => "minecraft:nether/root",
+            Self::TheEnd => "minecraft:end/root",
+            Self::Adventure => "minecraft:adventure/root",
+            Self::Husbandry => "minecraft:husbandry/root",
+        }
+    }
+
+    /// Infer the owning vanilla tab from an advancement resource key.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let path = key.strip_prefix("minecraft:").unwrap_or(key);
+        let category = path.split('/').next()?;
+        match category {
+            "story" => Some(Self::Story),
+            "nether" => Some(Self::Nether),
+            "end" => Some(Self::TheEnd),
+            "adventure" => Some(Self::Adventure),
+            "husbandry" => Some(Self::Husbandry),
+            _ => None,
+        }
+    }
+
+    /// Bilingual tab label (every JA glyph covered by `font_cjk`).
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Story => tr(lang, "Story", "ストーリー"),
+            Self::Nether => tr(lang, "Nether", "ネザー"),
+            Self::TheEnd => tr(lang, "The End", "ジ・エンド"),
+            Self::Adventure => tr(lang, "Adventure", "アドベンチャー"),
+            Self::Husbandry => tr(lang, "Husbandry", "のうぎょう"),
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `AdvancementType` frame style (`0` Task, `1` Challenge,
+/// `2` Goal).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AdvancementFrame {
+    /// Square frame (standard progression step).
+    #[default]
+    Task,
+    /// Spiked/ornate frame (high-difficulty challenge).
+    Challenge,
+    /// Rounded/chamfered frame (long-term milestone).
+    Goal,
+}
+
+impl AdvancementFrame {
+    /// Decode vanilla's `AdvancementType` wire ordinal (`0 = task`,
+    /// `1 = challenge`, `2 = goal`).
+    pub const fn from_id(id: i32) -> Self {
+        match id {
+            1 => Self::Challenge,
+            2 => Self::Goal,
+            _ => Self::Task,
+        }
+    }
+
+    /// Bilingual frame type label for tooltips.
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Task => tr(lang, "Task", "タスク"),
+            Self::Challenge => tr(lang, "Challenge", "チャレンジ"),
+            Self::Goal => tr(lang, "Goal", "ゴール"),
+        }
+    }
+}
+
+/// One node in the [`Screen::Advancements`] node-graph tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdvancementNode {
+    /// Resource-location key (e.g. `minecraft:story/mine_stone`).
+    pub key: String,
+    /// Parent advancement key, or `None` for tab roots.
+    pub parent_id: Option<String>,
+    /// Tab that owns this node.
+    pub tab: AdvancementTab,
+    /// Display title.
+    pub title: String,
+    /// Display description shown in the hover/selected tooltip.
+    pub description: String,
+    /// Vanilla frame shape (`Task`, `Goal`, or `Challenge`).
+    pub frame: AdvancementFrame,
+    /// `true` when hidden until completed (`flags & 0x04`).
+    pub hidden: bool,
+    /// Tab-grid X coordinate (columns grow left→right).
+    pub x: f32,
+    /// Tab-grid Y coordinate (rows grow top→bottom).
+    pub y: f32,
+    /// Completed criteria count.
+    pub done: usize,
+    /// Total required criteria count.
+    pub criteria_total: usize,
+}
+
+impl AdvancementNode {
+    /// `true` when every required criterion is satisfied.
+    pub fn is_complete(&self) -> bool {
+        self.done >= self.criteria_total.max(1)
+    }
+}
+
+/// State backing [`Screen::Advancements`] (`AdvancementsScreen`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdvancementsState {
+    /// Active root tab (`Story`, `Nether`, `The End`, `Adventure`, `Husbandry`).
+    pub active_tab: AdvancementTab,
+    /// All synced advancement nodes across tabs.
+    pub nodes: Vec<AdvancementNode>,
+    /// Horizontal pan offset in logical pixels.
+    pub scroll_x: f32,
+    /// Vertical pan offset in logical pixels.
+    pub scroll_y: f32,
+    /// Index into `nodes` of the clicked/selected node (fallback tooltip when
+    /// no node is hovered).
+    pub selected_node: Option<usize>,
+}
+
+impl AdvancementsState {
+    /// Switch active tab and clear per-tab scroll/selection state.
+    pub fn set_tab(&mut self, tab: AdvancementTab) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+            self.selected_node = None;
+        }
+    }
+
+    /// Replace the synced advancement set and optionally select a tab.
+    pub fn sync(&mut self, nodes: Vec<AdvancementNode>, selected_tab: Option<AdvancementTab>) {
+        self.nodes = nodes;
+        if let Some(tab) = selected_tab {
+            self.active_tab = tab;
+        }
+        self.selected_node = None;
+    }
+
+    /// Visible nodes belonging to `tab` (suppressing hidden incomplete nodes).
+    pub fn tab_nodes(&self, tab: AdvancementTab) -> Vec<(usize, &AdvancementNode)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.tab == tab && (!node.hidden || node.is_complete()))
+            .collect()
+    }
+
+    /// `(completed, total)` count of visible nodes on `tab`.
+    pub fn tab_progress(&self, tab: AdvancementTab) -> (usize, usize) {
+        let mut completed = 0usize;
+        let mut total = 0usize;
+        for (_, node) in self.tab_nodes(tab) {
+            total += 1;
+            if node.is_complete() {
+                completed += 1;
+            }
+        }
+        (completed, total)
+    }
+}
+
 /// The [`Screen::Disconnected`] kick/disconnect reason view. The host
 /// fills it when the live session reports `SessionStatus::Disconnected`
 /// and drops the session before the screen renders.
@@ -5024,6 +5216,8 @@ pub struct UiState {
     pub structure_block: StructureBlockState,
     /// The [`Screen::JigsawBlock`] editor state.
     pub jigsaw_block: JigsawBlockState,
+    /// The [`Screen::Advancements`] 5-tab node-graph tree state.
+    pub advancements: AdvancementsState,
 
     /// The crash being shown on [`Screen::CrashRecovery`].
     pub crash: Option<CrashContext>,
@@ -5150,6 +5344,7 @@ impl Default for UiState {
             command_block: CommandBlockState::default(),
             structure_block: StructureBlockState::default(),
             jigsaw_block: JigsawBlockState::default(),
+            advancements: AdvancementsState::default(),
             crash: None,
             crash_sent: false,
             support_url: String::new(),
@@ -5749,6 +5944,12 @@ impl UiState {
         state.focused_field = Some(JigsawField::TargetPool);
         self.jigsaw_block = state;
         self.navigate(Screen::JigsawBlock);
+    }
+
+    /// Open [`Screen::Advancements`] on the active tab.
+    pub fn open_advancements(&mut self) {
+        self.unfocus_fields();
+        self.navigate(Screen::Advancements);
     }
 
     /// Open the explicit mod mismatch recovery screen and discard stale navigation.
@@ -7562,6 +7763,17 @@ impl UiState {
             }
             WidgetId::JigsawDone => self.commit_jigsaw_block(),
             WidgetId::JigsawCancel => self.back_action(),
+            WidgetId::AdvancementTab(tab) => {
+                self.advancements.set_tab(tab);
+                Vec::new()
+            }
+            WidgetId::AdvancementNode(idx) => {
+                if idx < self.advancements.nodes.len() {
+                    self.advancements.selected_node = Some(idx);
+                }
+                Vec::new()
+            }
+            WidgetId::AdvancementsDone => self.back_action(),
             _ => return None,
         })
     }
@@ -11134,5 +11346,57 @@ mod vanilla_option_settings_tests {
                 keep_jigsaws: true,
             })
         ));
+    }
+
+    #[test]
+    fn advancements_screen_switches_tabs_and_selects_nodes() {
+        let mut ui = UiState::default();
+        ui.advancements.sync(
+            vec![
+                AdvancementNode {
+                    key: "minecraft:story/root".into(),
+                    parent_id: None,
+                    tab: AdvancementTab::Story,
+                    title: "Minecraft".into(),
+                    description: "Root".into(),
+                    frame: AdvancementFrame::Task,
+                    hidden: false,
+                    x: 0.0,
+                    y: 0.0,
+                    done: 1,
+                    criteria_total: 1,
+                },
+                AdvancementNode {
+                    key: "minecraft:nether/root".into(),
+                    parent_id: None,
+                    tab: AdvancementTab::Nether,
+                    title: "Nether".into(),
+                    description: "Bring summer clothes".into(),
+                    frame: AdvancementFrame::Task,
+                    hidden: false,
+                    x: 0.0,
+                    y: 0.0,
+                    done: 0,
+                    criteria_total: 1,
+                },
+            ],
+            Some(AdvancementTab::Story),
+        );
+        ui.open_advancements();
+        assert_eq!(ui.screen, Screen::Advancements);
+        ui.render(1280, 720);
+        let nether_tab = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::AdvancementTab(AdvancementTab::Nether))
+            .unwrap()
+            .rect;
+        let _ = ui.handle_input(UiInputEvent::Click {
+            x: nether_tab.x + 2,
+            y: nether_tab.y + 2,
+        });
+        assert_eq!(ui.advancements.active_tab, AdvancementTab::Nether);
+        assert_eq!(ui.advancements.tab_progress(AdvancementTab::Story), (1, 1));
+        assert_eq!(ui.advancements.tab_progress(AdvancementTab::Nether), (0, 1));
     }
 }
