@@ -7261,9 +7261,24 @@ fn play_world_sound(
     volume: f32,
     pitch: f32,
 ) {
+    play_world_sound_except(dim, None, name, source, [x, y, z], volume, pitch);
+}
+
+fn play_world_sound_except(
+    dim: DimId,
+    exclude_eid: Option<i32>,
+    name: &str,
+    source: u32,
+    [x, y, z]: [f64; 3],
+    volume: f32,
+    pitch: f32,
+) {
     let body = sound_pkt_named_ex(name, source, x, y, z, volume, pitch);
     let radius = f64::from(volume).mul_add(16.0, 0.0).max(16.0);
     for c in client_snapshot() {
+        if exclude_eid == Some(c.eid) {
+            continue;
+        }
         if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
             continue;
         }

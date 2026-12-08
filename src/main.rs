@@ -3024,6 +3024,7 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
                     cell: [x, y, z], ..
                 }) = hit.map(|h| h.contact)
                 {
+                    let _ = shatter_decorated_pot_on_projectile_hit(pdim, (x, y, z));
                     if is_end_gateway_state(block_at_dim(pdim, x, y, z)) {
                         end_gateway_warp(c, (x, y, z));
                         continue;
@@ -3062,7 +3063,54 @@ fn tick_environment_end_gateway() {
     }
 }
 
+/// Vanilla `DecoratedPotBlock.onProjectileHit`: any projectile impacting a
+/// `minecraft:decorated_pot` shatters it to air, spilling its stored item and
+/// cracked sherd/brick drops and broadcasting `S2C_BLOCK_UPDATE`.
+fn shatter_decorated_pot_on_projectile_hit(dim: DimId, (x, y, z): BlockPos) -> bool {
+    let Some(reg) = breg() else { return false };
+    let st = block_at_dim(dim, x, y, z);
+    if reg.name_of(st) != "minecraft:decorated_pot" {
+        return false;
+    }
+    let cracked = reg.with_prop(st, "cracked", "true");
+    let drops = block_loot_drop_stacks(cracked, None, Some((dim, x, y, z))).unwrap_or_else(|| {
+        name_to_item("brick")
+            .map(|id| vec![(id, 4, Vec::new())])
+            .unwrap_or_default()
+    });
+    set_block_dim(dim, x, y, z, 0);
+    note_block_update_dim(dim, x, y, z, 0);
+    for (it, cnt, comps) in drops {
+        if it > 0 && cnt > 0 {
+            drop_spawn_scattered(
+                dim,
+                f64::from(x) + 0.5,
+                f64::from(y) + 0.5,
+                f64::from(z) + 0.5,
+                it,
+                cnt,
+                comps,
+                0,
+                None,
+                None,
+            );
+        }
+    }
+    play_world_sound(
+        dim,
+        "minecraft:block.decorated_pot.shatter",
+        SOUND_SOURCE_BLOCKS,
+        f64::from(x) + 0.5,
+        f64::from(y) + 0.5,
+        f64::from(z) + 0.5,
+        1.0,
+        1.0,
+    );
+    true
+}
+
 fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
+    let mut pot_hits: Vec<(DimId, BlockPos)> = Vec::new();
     {
         let mut sl2 = lk(snowballs());
         static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
@@ -3094,6 +3142,9 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
             flight.age_ticks = flight.age_ticks.saturating_add(1);
             if hit.is_some() || p0.ttl <= 0 {
                 let [x, y, z] = hit.map_or(pos, |h| h.point);
+                if let Some(ProjectileContact::Block { cell, .. }) = hit.map(|h| h.contact) {
+                    pot_hits.push((dim, (cell[0], cell[1], cell[2])));
+                }
                 let entity = hit.and_then(|h| match h.contact {
                     ProjectileContact::Entity(id) => Some(id),
                     _ => None,
@@ -3165,6 +3216,9 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                 }
             }
         }
+    }
+    for (dim, pos) in pot_hits {
+        let _ = shatter_decorated_pot_on_projectile_hit(dim, pos);
     }
 }
 
@@ -7727,6 +7781,7 @@ fn w1_detector_power(dim: DimId, x: i32, y: i32, z: i32, on: bool) {
     if next != st {
         set_block_dim(dim, x, y, z, next);
         note_block_update_dim(dim, x, y, z, next);
+        wake_comparator_output_signal(dim, (x, y, z));
     }
 }
 
@@ -7796,7 +7851,9 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
-    if !matches!(item_to_name(held_id), Some("coal" | "charcoal")) {
+    if !item_in_tag(held_id, "minecraft:coals")
+        && !matches!(item_to_name(held_id), Some("coal" | "charcoal"))
+    {
         return false;
     }
     let (cx, _, cz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -7955,6 +8012,7 @@ fn w1_vehicle_tick() {
     let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
     let mut tnt_carts: Vec<(i32, DimId, [f64; 3])> = Vec::new();
     let mut fueled_furnace_carts: Vec<i32> = Vec::new();
+    let mut activator_eject_vehicles: Vec<i32> = Vec::new();
     for (mob, kind) in &snap {
         let (x, y, z, yaw, pitch, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         if !region.is_hot(x as i32, z as i32) {
@@ -8082,10 +8140,15 @@ fn w1_vehicle_tick() {
                     vel[0] = mx;
                     vel[2] = mz;
                     // Vanilla `MinecartFurnace.applyNaturalSlowdown` / `tick`:
-                    // while fueled, accelerate along the push vector up to 0.2 blocks/tick.
+                    // while fueled, accelerate along the push vector aligned to the rail up to 0.2 blocks/tick.
                     if etype_is(mob.etype, "furnace_minecart") {
-                        if let Some(&(xp, zp)) = furnace_pushes.get(&mob.eid) {
+                        if let Some(&(raw_xp, raw_zp)) = furnace_pushes.get(&mob.eid) {
                             fueled_furnace_carts.push(mob.eid);
+                            let (xp, zp) = match reg.get_prop(st, "shape").as_deref() {
+                                Some("east_west" | "ascending_east" | "ascending_west") => (raw_xp, 0.0),
+                                Some("north_south" | "ascending_north" | "ascending_south") => (0.0, raw_zp),
+                                _ => (raw_xp, raw_zp),
+                            };
                             let len = xp.hypot(zp);
                             if len > 1e-4 {
                                 let nx = xp / len;
@@ -8119,6 +8182,14 @@ fn w1_vehicle_tick() {
                     new_pos = [pos[0] + vel[0], f64::from(ry) + 0.0625, pos[2] + vel[2]];
                     if is_detector_rail_name(name) && wm_detector_rail_signal(true) == 15 {
                         occupied_rails.insert((dim, bx, ry, bz));
+                    }
+                    // Vanilla `Minecart.activateMinecart`: a powered `activator_rail`
+                    // ejects every seated passenger.
+                    if is_activator_rail_name(name)
+                        && reg.get_prop(st, "powered").as_deref() == Some("true")
+                        && has_passenger
+                    {
+                        activator_eject_vehicles.push(mob.eid);
                     }
                 } else {
                     vel[1] -= 0.04;
@@ -8279,6 +8350,25 @@ fn w1_vehicle_tick() {
         let mut mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
         for (eid, pos) in rider_updates {
             mounts.registry.register_rider(eid, pos);
+        }
+    }
+    if !activator_eject_vehicles.is_empty() {
+        let mut ejected_packets: Vec<(i32, Vec<u8>)> = Vec::new();
+        {
+            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            for vid in activator_eject_vehicles {
+                let pax: Vec<i32> = live.registry.passengers_of(vid).to_vec();
+                if pax.is_empty() {
+                    continue;
+                }
+                for rider in pax {
+                    let _ = live.registry.dismount(rider);
+                }
+                ejected_packets.push((vid, live.registry.encode_set_passengers(vid)));
+            }
+        }
+        for (vid, packet) in ejected_packets {
+            broadcast_seen_packet(vid, 0x5f, &packet);
         }
     }
     // Detector rails emit 15 exactly while a live cart stands on them.
@@ -21360,6 +21450,17 @@ fn turtle_egg_can_stack_onto(reg: &BReg, state: u32, item_name: &str) -> bool {
             .is_some_and(|e| e < 4)
 }
 
+/// `CandleBlock.canBeReplaced`: placing a matching `#minecraft:candles` item
+/// onto an existing candle block with `candles < 4` increments the count in place.
+fn candle_can_stack_onto(reg: &BReg, state: u32, item_name: &str) -> bool {
+    reg.in_tag(state, "minecraft:candles")
+        && reg.name_of(state).strip_prefix("minecraft:") == Some(item_name)
+        && reg
+            .get_prop(state, "candles")
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|c| c < 4)
+}
+
 fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Option<PlacementCtx> {
     let (x, y, z) = ctx.clicked;
     let clicked = block_at_dim(ctx.dim, x, y, z);
@@ -21367,6 +21468,7 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
     let absorb = slab_absorbs(reg, clicked, &name, &ctx);
     let snow_stack = snow_can_stack_onto(reg, clicked, item_name, ctx.face);
     let egg_stack = turtle_egg_can_stack_onto(reg, clicked, item_name);
+    let candle_stack = !ctx.sneaking && candle_can_stack_onto(reg, clicked, item_name);
     let snow_full = item_name == "snow"
         && reg.name_of(clicked) == "minecraft:snow"
         && reg
@@ -21374,13 +21476,23 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
             .and_then(|v| v.parse::<u8>().ok())
             .is_some_and(|l| l >= 8);
     let (dx, dy, dz) = RsDir::ALL[ctx.face as usize].offset();
-    if absorb || snow_stack || egg_stack || (!snow_full && reg.is_replaceable(clicked)) {
+    if absorb
+        || snow_stack
+        || egg_stack
+        || candle_stack
+        || (!snow_full && reg.is_replaceable(clicked))
+    {
         ctx.target = ctx.clicked;
     } else {
         ctx.target = (x + dx, y + dy, z + dz);
     }
     ctx.target_old = block_at_dim(ctx.dim, ctx.target.0, ctx.target.1, ctx.target.2);
-    if !absorb && !snow_stack && !egg_stack && !reg.is_replaceable(ctx.target_old) {
+    if !absorb
+        && !snow_stack
+        && !egg_stack
+        && !candle_stack
+        && !reg.is_replaceable(ctx.target_old)
+    {
         return Some(ctx); // occupied target: attempt, no write
     }
     Some(ctx)
@@ -21913,8 +22025,27 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
     } else if is("_pressure_plate") {
         st = reg.with_prop(st, "powered", "false");
     } else if is("_candle") {
-        st = reg.with_prop(st, "candles", "1");
-        st = reg.with_prop(st, "lit", "false");
+        let (candles, lit, waterlogged) = if reg.name_of(ctx.target_old) == full.as_str() {
+            let cur = reg
+                .get_prop(ctx.target_old, "candles")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1);
+            let lit = reg
+                .get_prop(ctx.target_old, "lit")
+                .unwrap_or_else(|| "false".to_string());
+            let wl = reg
+                .get_prop(ctx.target_old, "waterlogged")
+                .unwrap_or_else(|| "false".to_string());
+            ((cur + 1).min(4), lit, wl)
+        } else {
+            let wl = reg
+                .get_prop(st, "waterlogged")
+                .unwrap_or_else(|| "false".to_string());
+            (1, "false".to_string(), wl)
+        };
+        st = reg.with_prop(st, "candles", &candles.to_string());
+        st = reg.with_prop(st, "lit", &lit);
+        st = reg.with_prop(st, "waterlogged", &waterlogged);
     } else if n == "sea_pickle" {
         st = reg.with_prop(st, "pickles", "1");
     } else if n == "turtle_egg" {
@@ -22249,6 +22380,7 @@ fn try_live_block_placement(
     if !reg.is_replaceable(ctx.target_old)
         && !snow_can_stack_onto(reg, ctx.target_old, item_name, ctx.face)
         && !turtle_egg_can_stack_onto(reg, ctx.target_old, item_name)
+        && !candle_can_stack_onto(reg, ctx.target_old, item_name)
     {
         // Occupied target: `ac_check_place` flags "target occupied" under a
         // live policy; under `off` the legacy path's unconditional write is the
@@ -22370,6 +22502,14 @@ fn try_live_block_placement(
                 (0, 0, -1),
                 (0, 1, 0),
                 (0, -1, 0),
+                (1, 1, 0),
+                (-1, 1, 0),
+                (0, 1, 1),
+                (0, 1, -1),
+                (1, -1, 0),
+                (-1, -1, 0),
+                (0, -1, 1),
+                (0, -1, -1),
             ] {
                 rail_update_at(reg, dim, (tx + dx, ty + dy, tz + dz));
             }

@@ -7226,8 +7226,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                 broadcast_death_message(&c.name, &line);
             }
             // `LivingEntity.handleEntityEvent(2)` → `playHurtSound(source)`,
-            // whose family the entry's `effects` selects.
+            // whose family the entry's `effects` selects, plus `S2C_DAMAGE_EVENT` (0x1A).
             broadcast_entity_sound(c.eid, hurt_sound, 5);
+            broadcast_damage_event(c, &source);
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x24, hurt_anim(c.eid));
                 let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, c));
@@ -7292,6 +7293,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                 }
             }
             *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            if let Some(body) = damage_event_packet(eid, &source) {
+                broadcast_seen_packet(eid, 0x1a, &body);
+            }
             broadcast_seen(eid, |_c| (0x24, hurt_anim(eid)));
             mob_hurt_sound_eid(eid);
             if dead {

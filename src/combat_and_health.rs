@@ -3325,6 +3325,22 @@ fn broadcast_spin_flags(c: &Client, spinning: bool) {
     }
 }
 
+/// Generic `LivingEntity.setLivingEntityFlag` active-item-use metadata sync
+/// (`DATA_LIVING_ENTITY_FLAGS`, index 8: bit 0 = using item, bit 1 = offhand).
+/// Broadcasts `S2C_SET_ENTITY_DATA` (`0x58`) to trackers and the using player.
+fn broadcast_living_use_item_flags(c: &Client, using: bool, offhand: bool) {
+    let flags = if using {
+        0x01 | if offhand { 0x02 } else { 0x00 }
+    } else {
+        0x00
+    };
+    let pkt = living_entity_flags_pkt(c.eid, flags);
+    broadcast_seen_packet(c.eid, 0x58, &pkt);
+    if let Ok(mut sock) = c.sock.lock() {
+        let _ = send_packet(&mut sock, 0x58, pkt);
+    }
+}
+
 /// `TridentItem.releaseUsing`'s riptide impulse magnitude: the enchantment's
 /// `minecraft:trident_spin_attack_strength` value, an `add`/`linear` effect with
 /// `base 1.5` and `per_level_above_first 0.75`
@@ -5929,7 +5945,14 @@ fn arrow_tick() {
             };
             [a.x, a.y, a.z] = hit.point;
             let ProjectileContact::Entity(id) = hit.contact else {
-                if let ProjectileContact::Block { normal, .. } = hit.contact {
+                if let ProjectileContact::Block { cell, normal, .. } = hit.contact {
+                    if shatter_decorated_pot_on_projectile_hit(adim, (cell[0], cell[1], cell[2])) {
+                        if a.kind == 1 && a.loy > 0 {
+                            trident_return_whoosh(a);
+                            returning.insert(eid);
+                        }
+                        break;
+                    }
                     // Downstream consumers (`w1_arrow_tick_inner`,
                     // `projectilesCanBreakBlocks`) re-derive the struck
                     // cell with `floor(pos)`. A point on a max-side face

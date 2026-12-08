@@ -2912,6 +2912,16 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 }
             }
             "active_effects" => summon_apply_mob_effects(mob.eid, value),
+            "Items" if container_vehicle_menu_of(mob.etype).is_some() => {
+                if let Ok(slots) = items_nbt_to_stacks(value) {
+                    if !slots.is_empty() {
+                        chests()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ContainerKey::Cart(mob.uuid), slots);
+                    }
+                }
+            }
             "Color" if etype_is(mob.etype, "sheep") => {
                 if let Some(color) = data_nbt_f64(value) {
                     w1_wool_colors()
@@ -12593,6 +12603,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     live.push(mob.clone());
                     mob
                 };
+                register_live_vehicle_mob(&mob);
                 if let Some(tag) = &nbt {
                     // Vanilla `SummonCommand` skips `Mob.finalizeSpawn` whenever
                     // explicit NBT is supplied, so the mob starts bare-handed
@@ -12773,12 +12784,26 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     if args.get(1) == Some(&"entity") && args.len() >= 6 {
                         let tgts = resolve_selector_in(ctx, args[2]);
                         let (slot_sp, item_arg) = (args[3], args[5]);
-                        let cnt = args.get(6).and_then(|a| a.parse::<u8>().ok()).unwrap_or(1);
                         let item_name = item_arg.split('[').next().unwrap_or(item_arg);
                         let comps = parse_item_comps(item_arg);
                         let Some(item) = name_to_item(item_name) else {
                             return format!("Unknown item: {}", item_name)
                         };
+                        let raw_cnt = match args.get(6) {
+                            Some(raw) => match raw.parse::<u32>() {
+                                Ok(v) => v,
+                                Err(_) => return format!("Invalid item count: {}", raw),
+                            },
+                            None => 1,
+                        };
+                        let max_stack = item_stack_max(item, &comps).clamp(1, 99) as u32;
+                        if item != 0 && (raw_cnt == 0 || raw_cnt > max_stack) {
+                            return format!(
+                                "Item count {} exceeds maximum stack size {} for {}",
+                                raw_cnt, max_stack, item_name
+                            );
+                        }
+                        let cnt = raw_cnt.min(u32::from(u8::MAX)) as u8;
                         let mut done = 0;
                         {
                             let cls: Vec<Arc<Client>> = client_snapshot();
@@ -12810,9 +12835,26 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let (bx, by, bz) = (coord(args[2], ctx.x) as i32, coord(args[3], ctx.y) as i32, coord(args[4], ctx.z) as i32);
                         let slot: i16 = args[5].strip_prefix("container.").and_then(|v| v.parse().ok()).unwrap_or(0);
                         let item_arg = args.get(7).copied().unwrap_or("");
+                        let item_name = item_arg.split('[').next().unwrap_or(item_arg);
                         let comps = parse_item_comps(item_arg);
-                        let item = name_to_item(item_arg.split('[').next().unwrap_or(item_arg)).unwrap_or(0);
-                        let cnt = args.get(8).and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+                        let item = name_to_item(item_name).unwrap_or(0);
+                        let raw_cnt = match args.get(8) {
+                            Some(raw) => match raw.parse::<u32>() {
+                                Ok(v) => v,
+                                Err(_) => return format!("Invalid item count: {}", raw),
+                            },
+                            None => 1,
+                        };
+                        if item != 0 {
+                            let max_stack = item_stack_max(item, &comps).clamp(1, 99) as u32;
+                            if raw_cnt == 0 || raw_cnt > max_stack {
+                                return format!(
+                                    "Item count {} exceeds maximum stack size {} for {}",
+                                    raw_cnt, max_stack, item_name
+                                );
+                            }
+                        }
+                        let cnt = raw_cnt.min(u32::from(u8::MAX)) as u8;
                         let key = (bx, by, bz);
                         if is_furnace_at_dim(dim, bx, by, bz) && slot <= 2 {
                             let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());

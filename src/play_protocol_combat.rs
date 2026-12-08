@@ -775,23 +775,27 @@ fn play_c2s_use_entity_interact(
         return PlayPacketControl::Skip;
     }
     let dim = *lk(&me.dim);
-    let cart_uuid = generated_content()
+    let sneaking = *lk(&me.sneaking);
+    let cart_target: Option<([u8; 16], &'static str)> = generated_content()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .carts
         .iter()
         .find(|c| c.eid == target && c.dim() == dim)
         .and_then(|c| c.uuid().ok())
+        .map(|uuid| (uuid, "Minecart with Chest"))
         .or_else(|| {
-            let chest_cart_etype = name_to_etype("chest_minecart")?;
             mobs()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|m| m.eid == target && m.dim == dim && m.etype == chest_cart_etype)
-                .map(|m| m.uuid)
+                .find(|m| m.eid == target && m.dim == dim)
+                .and_then(|m| {
+                    let (_, title, requires_sneak) = container_vehicle_menu_of(m.etype)?;
+                    (!requires_sneak || sneaking).then_some((m.uuid, title))
+                })
         });
-    if let Some(uuid) = cart_uuid {
+    if let Some((uuid, title)) = cart_target {
         if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 3 {
             unpack_cart_loot_if_needed(uuid);
             let key = ContainerKey::Cart(uuid);
@@ -807,7 +811,7 @@ fn play_c2s_use_entity_interact(
                 };
             close_live_menu(me, false, true);
             let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            open_chest_for_client(me, (key, None), None, &inv, "Minecart with Chest");
+            open_chest_for_client(me, (key, None), None, &inv, title);
             if !before.is_empty() {
                 sync_chest_openers_dim(&audience, &before);
             }

@@ -8795,13 +8795,11 @@ fn container_exists(key: ContainerKey) -> bool {
                 .carts
                 .iter()
                 .any(|c| c.uuid().ok() == Some(uuid))
-                || name_to_etype("chest_minecart").is_some_and(|chest_cart_etype| {
-                    mobs()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .any(|m| m.uuid == uuid && m.etype == chest_cart_etype)
-                })
+                || mobs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|m| m.uuid == uuid && container_vehicle_menu_of(m.etype).is_some())
         }
     }
 }
@@ -9271,18 +9269,52 @@ fn block_menu(name: &str, wide: bool) -> Option<BlockMenu> {
     })
 }
 
-/// The window for the block behind a chest-family `open_chest` key.
+/// Canonical container-vehicle metadata for a live entity type: returns
+/// `(menu, default_title, requires_sneak)` for `chest_minecart`,
+/// `hopper_minecart`, and `chest_boat` (including bamboo chest rafts).
+fn container_vehicle_menu_of(etype: i64) -> Option<(BlockMenu, &'static str, bool)> {
+    match entity_spec_by_id(etype)?.name {
+        "minecraft:chest_minecart" => Some((BlockMenu::Chest { wide: false }, "Minecart with Chest", false)),
+        "minecraft:hopper_minecart" => Some((BlockMenu::Hopper, "Minecart with Hopper", false)),
+        "minecraft:chest_boat" => Some((BlockMenu::Chest { wide: false }, "Boat with Chest", true)),
+        _ => None,
+    }
+}
+
+/// The window for the block or vehicle behind a chest-family `open_chest` key.
 ///
 /// A key with a second half is a double chest (`generic_9x6`); otherwise the
-/// block's own menu decides, so a shulker box opens `shulker_box` (27 slots at
-/// the shulker origin) instead of a 3-row chest. A cart key keeps the chest
-/// menu, which is what `MinecartChest` uses.
+/// block's or container vehicle's own menu decides, so a shulker box opens
+/// `shulker_box` (27 slots), a `hopper_minecart` opens `hopper` (5 slots), and
+/// `chest_minecart` / `chest_boat` open `generic_9x3` (27 slots).
 fn chest_window_menu(open: (ContainerKey, Option<ContainerKey>)) -> BlockMenu {
-    match (open.1.is_some(), block_menu_for_key(open.0)) {
-        (true, _) => BlockMenu::Chest { wide: true },
-        (false, Some(BlockMenu::ShulkerBox)) => BlockMenu::ShulkerBox,
-        _ => BlockMenu::Chest { wide: false },
+    if open.1.is_some() {
+        return BlockMenu::Chest { wide: true };
     }
+    match open.0 {
+        ContainerKey::Block(_) => match block_menu_for_key(open.0) {
+            Some(BlockMenu::ShulkerBox) => BlockMenu::ShulkerBox,
+            _ => BlockMenu::Chest { wide: false },
+        },
+        ContainerKey::Cart(uuid) => mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|m| m.uuid == uuid)
+            .and_then(|m| container_vehicle_menu_of(m.etype).map(|(menu, _, _)| menu))
+            .unwrap_or(BlockMenu::Chest { wide: false }),
+    }
+}
+
+fn chest_window_slot_count(open: (ContainerKey, Option<ContainerKey>)) -> i16 {
+    if open.1.is_some() {
+        return 54;
+    }
+    let menu = chest_window_menu(open);
+    menu.container_slots().unwrap_or(match menu {
+        BlockMenu::Hopper => HOPPER_SLOTS,
+        _ => 27,
+    })
 }
 
 /// `HopperBlock.useWithoutItem` / `DispenserBlock.useWithoutItem`: a use click on
@@ -9734,13 +9766,14 @@ fn chest_still_valid(
                 .find(|cart| cart.uuid().ok() == Some(uuid) && cart.dim() == client_dim)
                 .and_then(|cart| cart.pos().ok())
                 .or_else(|| {
-                    let chest_cart_etype = name_to_etype("chest_minecart")?;
                     mobs()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .iter()
                         .find(|m| {
-                            m.uuid == uuid && m.dim == client_dim && m.etype == chest_cart_etype
+                            m.uuid == uuid
+                                && m.dim == client_dim
+                                && container_vehicle_menu_of(m.etype).is_some()
                         })
                         .map(|m| {
                             let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -9765,11 +9798,12 @@ fn chest_still_valid(
 }
 fn chest_window_slots(window: (ContainerKey, Option<ContainerKey>)) -> Vec<Stack> {
     let first = window.0;
-    let rows = if window.1.is_some() { 54usize } else { 27usize };
+    let rows = chest_window_slot_count(window) as usize;
+    let first_slots = rows.min(27) as i16;
     let mut out = vec![(0, 0, Vec::new()); rows];
     let all = chests().lock().unwrap_or_else(|e| e.into_inner());
     let ch = all.get(&first).cloned().unwrap_or_default();
-    for i in 0..27i16 {
+    for i in 0..first_slots {
         if let Some(st) = ch.get(&i) {
             if st.1 > 0 {
                 out[i as usize] = st.clone();
@@ -9830,7 +9864,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
         // one `chests()` hold, so an unchanged window costs the lock plus the
         // lookups — no per-tick clone of the slot map, no `Vec` rebuild. A
         // `Stack` only clones when the slot actually changed.
-        let rows = if win.1.is_some() { 54usize } else { 27usize };
+        let rows = chest_window_slot_count(win) as usize;
         updates.clear();
         {
             let all = chests().lock().unwrap_or_else(|e| e.into_inner());
@@ -15485,6 +15519,7 @@ fn use_live_block_entity(
         let held_index = *c.held.lock().unwrap_or_else(|e| e.into_inner());
         let hit = || packet_hit.or_else(|| live_entity_hit(c, (x, y, z)));
         let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv_before = inv.clone();
         let stack = inv.get(&selected).cloned().unwrap_or_default();
         let mut held = BlockEntityItem::from_stack(&stack);
         let held_before = held.as_ref().map_or(0, BlockEntityItem::count);
@@ -15641,19 +15676,14 @@ fn use_live_block_entity(
                 drop_live_stack_dim(dim, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5), stack);
             }
         }
-        let mut consumed_slot = false;
         if consumed != 0 && !creative {
             map_take(&mut inv, selected, consumed);
-            consumed_slot = true;
+            inventory_changed = true;
         }
-        if inventory_changed {
-            let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
-            let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
-            send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inv, 0..46, &cursor);
-        }
+        let inv_after = inventory_changed.then(|| inv.clone());
         drop(inv);
-        if consumed_slot && !inventory_changed {
-            inventory_slot_resync(c, selected);
+        if let Some(after) = inv_after {
+            sync_inventory_changes(c, &inv_before, &after);
         }
         if brush_breaks {
             damage_inv_slot(c, selected);
@@ -17647,7 +17677,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
             invalidate_client_chest_window(&client_snapshot(), me, (cp, cp2));
             return;
         }
-        let rows = if cp2.is_some() { 54i16 } else { 27i16 };
+        let rows = chest_window_slot_count((cp, cp2));
         let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         if wsl < 0 || wsl >= rows + 36 {
@@ -18853,7 +18883,63 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
         return Some(signal);
     }
     let fullness = |stack: &Stack| (u32::from(stack.1), stack_max_of(stack) as u32);
-    let name = breg()?.name_of(block_at_dim(dim, x, y, z));
+    let reg = breg()?;
+    let state = block_at_dim(dim, x, y, z);
+    let name = reg.name_of(state);
+    if is_detector_rail_name(name) {
+        if reg.get_prop(state, "powered").as_deref() != Some("true") {
+            return Some(0);
+        }
+        let cart_on_rail = |px: f64, py: f64, pz: f64| {
+            px.floor() as i32 == x
+                && pz.floor() as i32 == z
+                && (py.floor() as i32 == y || (py - 0.1).floor() as i32 == y)
+        };
+        let cart_info: Option<([u8; 16], usize)> = {
+            let gen = generated_content()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            gen.carts.iter().find_map(|cart| {
+                if cart.dim() != dim {
+                    return None;
+                }
+                let p = cart.pos().ok()?;
+                if !cart_on_rail(p[0], p[1], p[2]) {
+                    return None;
+                }
+                let uuid = cart.uuid().ok()?;
+                let size = cart
+                    .data
+                    .get("id")
+                    .and_then(crate::nbt::Tag::string)
+                    .and_then(|s| s.to_utf8().ok())
+                    .and_then(|id| hopper_cart_slot_limit(&id))
+                    .unwrap_or(27) as usize;
+                Some((uuid, size))
+            })
+        }
+        .or_else(|| {
+            let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            live.iter().find_map(|mob| {
+                if mob.dim != dim {
+                    return None;
+                }
+                let spec_name = entity_spec_by_id(mob.etype)?.name;
+                let size = hopper_cart_slot_limit(spec_name)? as usize;
+                let (px, py, pz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                cart_on_rail(px, py, pz).then_some((mob.uuid, size))
+            })
+        });
+        let Some((uuid, size)) = cart_info else {
+            return Some(0);
+        };
+        let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<(u32, u32)> = all
+            .get(&ContainerKey::Cart(uuid))
+            .map(|m| m.values().map(fullness).collect())
+            .unwrap_or_default();
+        return Some(container_analog_output_signal(&slots, size));
+    }
     if name == "minecraft:brewing_stand" {
         let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
         let slots = stands
@@ -24218,32 +24304,67 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             }
             return;
         }
+        if !eat_release
+            && vehicle_item_placement(used_item).is_some_and(|(_, _, rail_vehicle)| !rail_vehicle)
+        {
+            // `BoatItem.use`: fluid-inclusive raycast (`ClipContext.Fluid.ANY`,
+            // reach 5.0) over water or solid blocks to spawn any boat/chest_boat/raft.
+            drop(inv);
+            if let Some(reg) = breg() {
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let yr = f64::from(yaw).to_radians();
+                let pr = f64::from(pitch).to_radians();
+                let (dx, dy, dz) = (-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos());
+                let eye_y = y + 1.62;
+                let mut hit: Option<((i32, i32, i32), u32)> = None;
+                for step in 1..=20 {
+                    let dist = f64::from(step) * 0.25;
+                    let wx = (x + dx * dist).floor() as i32;
+                    let wy = (eye_y + dy * dist).floor() as i32;
+                    let wz = (z + dz * dist).floor() as i32;
+                    let st = block_at_loaded_dim(dim, wx, wy, wz).unwrap_or(0);
+                    if !reg.is_air(st) {
+                        hit = Some(((wx, wy, wz), st));
+                        break;
+                    }
+                }
+                if let Some(((wx, wy, wz), st)) = hit {
+                    if can_player_modify_block(dim, wx, wz, &me.name, client_permission_level(me)) {
+                        let _ = place_vehicle_item(me, (dim, wx, wy, wz), st, use_slot, &used_stack);
+                    }
+                }
+            }
+            return;
+        }
         if item_to_name(used_item) == Some("spyglass") {
-            // `SpyglassItem.use`: track active use-hand and play zoom sound.
+            // `SpyglassItem.use`: set living-entity active-hand metadata (idx 8
+            // bit 0) and play zoom sound to other viewers only (Vanilla plays
+            // spyglass audio client-side for the using player).
             drop(inv);
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             if !eat_release {
                 remember_use_item_hand(me, use_hand);
                 ac_v2_note_use_item(me);
-                play_world_sound(
+                broadcast_living_use_item_flags(me, true, use_hand == 1);
+                play_world_sound_except(
                     dim,
+                    Some(me.eid),
                     "item.spyglass.use",
                     SOUND_SOURCE_PLAYERS,
-                    x,
-                    y,
-                    z,
+                    [x, y, z],
                     1.0,
                     1.0,
                 );
             } else {
-                play_world_sound(
+                broadcast_living_use_item_flags(me, false, false);
+                play_world_sound_except(
                     dim,
+                    Some(me.eid),
                     "item.spyglass.stop_using",
                     SOUND_SOURCE_PLAYERS,
-                    x,
-                    y,
-                    z,
+                    [x, y, z],
                     1.0,
                     1.0,
                 );
@@ -30112,22 +30233,17 @@ fn comp_write_string(out: &mut Vec<u8>, text: &str) {
 fn vehicle_item_placement(item: i64) -> Option<(&'static str, VehicleKind, bool)> {
     let name = item_to_name(item)?;
     let path = name.strip_prefix("minecraft:").unwrap_or(name);
-    let boat = matches!(
-        path,
-        "oak_boat" | "spruce_boat" | "birch_boat" | "jungle_boat" | "acacia_boat"
-            | "dark_oak_boat" | "mangrove_boat" | "cherry_boat" | "bamboo_raft"
-    );
-    if boat {
-        return Some(("boat", VehicleKind::Boat, false));
-    }
-    let chest_boat = matches!(
-        path,
-        "oak_chest_boat" | "spruce_chest_boat" | "birch_chest_boat" | "jungle_chest_boat"
-            | "acacia_chest_boat" | "dark_oak_chest_boat" | "mangrove_chest_boat"
-            | "cherry_chest_boat" | "bamboo_chest_raft"
-    );
-    if chest_boat {
+    if item_in_tag(item, "minecraft:chest_boats")
+        || path.ends_with("_chest_boat")
+        || path.ends_with("_chest_raft")
+    {
         return Some(("chest_boat", VehicleKind::ChestBoat, false));
+    }
+    if item_in_tag(item, "minecraft:boats")
+        || path.ends_with("_boat")
+        || path.ends_with("_raft")
+    {
+        return Some(("boat", VehicleKind::Boat, false));
     }
     let cart = match path {
         "minecart" => Some("minecart"),
@@ -30139,6 +30255,20 @@ fn vehicle_item_placement(item: i64) -> Option<(&'static str, VehicleKind, bool)
         _ => None,
     }?;
     Some((cart, VehicleKind::Minecart, true))
+}
+
+/// Canonical registration for a live vehicle entity (`boat`, `chest_boat`, and
+/// all minecart variants) shared by player placement and `/summon`.
+fn register_live_vehicle_mob(mob: &Arc<Mob>) {
+    set_entity_dim(mob.eid, mob.dim);
+    if let Some(kind) = live_vehicle_kind_of(mob.etype) {
+        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        mounts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry
+            .register_vehicle(mob.eid, kind, [x, y, z]);
+    }
 }
 
 fn place_vehicle_item(
@@ -30173,29 +30303,24 @@ fn spawn_vehicle_placement(
     c: &Client,
     dim: DimId,
     entity: &str,
-    kind: VehicleKind,
+    _kind: VehicleKind,
     pos: [f64; 3],
     slot: i16,
     item: i64,
 ) -> bool {
     let Some(etype) = name_to_etype(entity) else { return false };
     let yaw = c.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
-    let eid = {
+    let mob = {
         let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
         if live.len() >= MOB_CAP {
             return false;
         }
         let mob = new_live_mob(etype, dim, (pos[0], pos[1], pos[2], yaw, 0.0), 1.0, None);
-        let eid = mob.eid;
-        live.push(mob);
-        eid
+        live.push(mob.clone());
+        mob
     };
-    set_entity_dim(eid, dim);
-    mounts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .registry
-        .register_vehicle(eid, kind, pos);
+    register_live_vehicle_mob(&mob);
+    broadcast_live_mob_spawn_to_dim(&mob);
     consume_exact_hand_stack(c, slot, item);
     inventory_slot_resync(c, slot);
     true
