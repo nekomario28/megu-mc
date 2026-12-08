@@ -3223,6 +3223,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     ExecTag::Compound(entry)
                 };
                 let fact_row = spec.and_then(|s| entity_type_fact_row(s.name));
+                let entity_class = fact_row.and_then(|row| row.get("entity_class").map(J::str));
                 let default_attributes = if fact_row
                     .and_then(|row| row.get("can_pick_up_loot_owner").map(J::str))
                     == Some("net.minecraft.world.entity.monster.Zombie")
@@ -3234,9 +3235,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             f64::from(0.23f32),
                         )],
                     )
-                } else if fact_row.and_then(|row| row.get("entity_class").map(J::str))
-                    == Some("net.minecraft.world.entity.monster.MagmaCube")
-                {
+                } else if entity_class == Some("net.minecraft.world.entity.monster.MagmaCube") {
                     ExecTag::List(
                         10,
                         vec![
@@ -3248,6 +3247,32 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             ),
                             attr_entry("minecraft:generic.armor", 3.0),
                         ],
+                    )
+                } else if entity_class == Some("net.minecraft.world.entity.monster.Slime") {
+                    ExecTag::List(
+                        10,
+                        vec![
+                            attr_entry("minecraft:generic.attack_damage", 1.0),
+                            attr_entry("minecraft:generic.max_health", 1.0),
+                            attr_entry(
+                                "minecraft:generic.movement_speed",
+                                f64::from(0.3f32),
+                            ),
+                        ],
+                    )
+                } else if matches!(
+                    entity_class,
+                    Some(
+                        "net.minecraft.world.entity.monster.warden.Warden"
+                            | "net.minecraft.world.entity.monster.EnderMan"
+                    )
+                ) {
+                    ExecTag::List(
+                        10,
+                        vec![attr_entry(
+                            "minecraft:generic.movement_speed",
+                            f64::from(0.3f32),
+                        )],
                     )
                 } else {
                     ExecTag::List(10, Vec::new())
@@ -3424,7 +3449,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                         put_default("view_range", ExecTag::Float(1.0f32.to_bits()));
                         put_default("width", ExecTag::Float(0.0f32.to_bits()));
                     }
-                    "net.minecraft.world.entity.monster.MagmaCube" => {
+                    "net.minecraft.world.entity.monster.MagmaCube"
+                    | "net.minecraft.world.entity.monster.Slime" => {
                         put_default("Size", ExecTag::Int(0));
                         put_default("wasOnGround", ExecTag::Byte(0));
                     }
@@ -3768,7 +3794,24 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     ExecuteEntity::Player(player) => {
                         *player.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp as f32;
                     }
-                    ExecuteEntity::Mob(mob) => *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp as f32,
+                    ExecuteEntity::Mob(mob) => {
+                        let hp = if etype_is(mob.etype, "magma_cube") || etype_is(mob.etype, "slime")
+                        {
+                            let size = data_entity_extras()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&entity.tag_key())
+                                .and_then(|t| t.get("Size"))
+                                .and_then(data_nbt_f64)
+                                .map(|n| (n as i32 + 1).clamp(1, 127))
+                                .unwrap_or(1);
+                            let max_hp = (size * size) as f32;
+                            (hp as f32).clamp(0.0, max_hp)
+                        } else {
+                            hp as f32
+                        };
+                        *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
+                    }
                     ExecuteEntity::Other { .. } => {}
                 }
             }
@@ -3911,7 +3954,13 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             };
             extra(entity, name, &normalized);
         }
-        "NoAI" => extra(entity, name, value),
+        "NoAI" => {
+            // Vanilla `ArmorStand` extends `LivingEntity` (not `Mob`), so it
+            // ignores and never serializes `NoAI`.
+            if entity.kind() != "minecraft:armor_stand" {
+                extra(entity, name, value);
+            }
+        }
         _ => extra(entity, name, value),
     }
 }
@@ -10305,7 +10354,7 @@ mod p6d_parity_tests {
         // Live reads: Pos/Health/Motion/Air/Tags out of the real player state.
         let pos = p6d_run(&ctx, "/data get entity p6d_data Pos");
         assert!(pos.contains("1.5d"), "{pos}");
-        assert!(pos.contains("64d"), "{pos}");
+        assert!(pos.contains("64.0d"), "{pos}");
         assert!(pos.contains("-2.5d"), "{pos}");
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Health"),
@@ -10317,7 +10366,7 @@ mod p6d_parity_tests {
         );
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Motion"),
-            "p6d_data has the following entity data: [0d, 0d, 0d]"
+            "p6d_data has the following entity data: [0.0d, 0.0d, 0.0d]"
         );
         // merge writes reach the live model: Health lands in the hp mutex.
         assert_eq!(
@@ -14811,5 +14860,117 @@ mod gcmd2a_teams_tests {
             }
             let _ = run_command_ctx(&ctx, &format!("/kill @e[tag={tag}]"), &mut None);
         }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave63_fuzz100_final_clusters_parity() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+
+        // 1. armor_stand must not serialize NoAI.
+        let _ = run_command_ctx(
+            &ctx,
+            "/summon minecraft:armor_stand 41312.5 100.0 41312.5 {NoAI:1b,Tags:[\"w63_as\"]}",
+            &mut None,
+        );
+        let as_out = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:armor_stand,tag=w63_as,limit=1]",
+            &mut None,
+        );
+        assert!(!as_out.contains("NoAI"), "armor_stand emitted NoAI: {as_out}");
+        let _ = run_command_ctx(&ctx, "/kill @e[tag=w63_as]", &mut None);
+
+        // 2. magma_cube Health clamps to 1.0f for Size:0 and Double attributes format with .0d.
+        let _ = run_command_ctx(
+            &ctx,
+            "/summon minecraft:magma_cube 41312.5 100.0 41312.5 {Health:4.2f,Tags:[\"w63_mc\"]}",
+            &mut None,
+        );
+        let mc_out = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:magma_cube,tag=w63_mc,limit=1]",
+            &mut None,
+        );
+        assert!(mc_out.contains("Health: 1.0f"), "{mc_out}");
+        assert!(mc_out.contains("base: 3.0d"), "{mc_out}");
+        assert!(mc_out.contains("base: 1.0d"), "{mc_out}");
+        let _ = run_command_ctx(&ctx, "/kill @e[tag=w63_mc]", &mut None);
+
+        // 3. villager LastRestock and warden listener.selector.tick use uppercase L;
+        // warden and enderman emit default movement_speed attribute.
+        for (entity, tag, needles) in [
+            ("minecraft:villager", "w63_vil", &["LastRestock: 0L"][..]),
+            (
+                "minecraft:warden",
+                "w63_war",
+                &["tick: -1L", "minecraft:generic.movement_speed"][..],
+            ),
+            (
+                "minecraft:enderman",
+                "w63_end",
+                &["minecraft:generic.movement_speed"][..],
+            ),
+        ] {
+            let _ = run_command_ctx(
+                &ctx,
+                &format!("/summon {entity} 41312.5 100.0 41312.5 {{Tags:[\"{tag}\"]}}"),
+                &mut None,
+            );
+            let out = run_command_ctx(
+                &ctx,
+                &format!("/data get entity @e[type={entity},tag={tag},limit=1]"),
+                &mut None,
+            );
+            for needle in needles {
+                assert!(out.contains(needle), "{entity} missing {needle:?} in: {out}");
+            }
+            let _ = run_command_ctx(&ctx, &format!("/kill @e[tag={tag}]"), &mut None);
+        }
+
+        // 4. Container item components: food, suspicious_stew_effects, fireworks.
+        let (cx, cy, cz) = (41314, 100, 41314);
+        let _ = run_command_ctx(&ctx, &format!("/setblock {cx} {cy} {cz} minecraft:chest replace"), &mut None);
+        let _ = run_command_ctx(
+            &ctx,
+            &format!(
+                "/item replace block {cx} {cy} {cz} container.0 with minecraft:cobblestone_wall[minecraft:suspicious_stew_effects=[{{id:\"minecraft:regeneration\",duration:160}},{{id:\"minecraft:poison\",duration:80}}]] 3"
+            ),
+            &mut None,
+        );
+        let _ = run_command_ctx(
+            &ctx,
+            &format!(
+                "/item replace block {cx} {cy} {cz} container.1 with minecraft:exposed_cut_copper_slab[minecraft:fireworks={{flight_duration:2b,explosions:[{{shape:\"large_ball\",colors:[11743532]}}]}}] 4"
+            ),
+            &mut None,
+        );
+        let _ = run_command_ctx(
+            &ctx,
+            &format!(
+                "/item replace block {cx} {cy} {cz} container.2 with minecraft:snow_golem_spawn_egg[minecraft:food={{nutrition:4,saturation:2.4f,can_always_eat:1b,eats_seconds:1.6f,using_converts_to:{{id:\"minecraft:honey_bottle\",count:1}},effects:[{{effect:{{id:\"minecraft:regeneration\",duration:100,amplifier:1,ambient:0b,show_particles:1b,show_icon:1b}},probability:0.75f}}]}}] 4"
+            ),
+            &mut None,
+        );
+        let items_out = run_command_ctx(&ctx, &format!("/data get block {cx} {cy} {cz} Items"), &mut None);
+        for needle in [
+            "minecraft:suspicious_stew_effects",
+            "\"minecraft:regeneration\"",
+            "duration: 80",
+            "minecraft:fireworks",
+            "flight_duration: 2b",
+            "[I;11743532]",
+            "minecraft:food",
+            "nutrition: 4",
+            "saturation: 2.4f",
+            "can_always_eat: 1b",
+            "using_converts_to: {id: \"minecraft:honey_bottle\"}",
+            "probability: 0.75f",
+            "amplifier: 1b",
+        ] {
+            assert!(items_out.contains(needle), "missing {needle:?} in: {items_out}");
+        }
+        let _ = run_command_ctx(&ctx, &format!("/setblock {cx} {cy} {cz} minecraft:air replace"), &mut None);
     }
 }

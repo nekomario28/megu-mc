@@ -10900,9 +10900,8 @@ fn encode_firework_explosion_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn firework_explosion_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+fn firework_explosion_to_nbt(exp: FireworkExplosion) -> Option<crate::nbt::Tag> {
     use crate::nbt::{NbtString, Tag};
-    let exp = decode_firework_explosion(data)?;
     let shape = match exp.shape {
         0 => "small_ball",
         1 => "large_ball",
@@ -10927,6 +10926,272 @@ fn firework_explosion_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
     }
     if exp.has_twinkle {
         inner.insert(NbtString::text("has_twinkle"), Tag::Byte(1));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn firework_explosion_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    firework_explosion_to_nbt(decode_firework_explosion(data)?)
+}
+
+fn encode_fireworks_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let flight = tag
+        .get("flight_duration")
+        .and_then(nbt_int_val)
+        .unwrap_or(0);
+    if !(0..=255).contains(&flight) {
+        return None;
+    }
+    let explosions = match tag.get("explosions") {
+        None => Vec::new(),
+        Some(Tag::List(_, items)) if items.len() <= 256 => {
+            let mut encoded = Vec::with_capacity(items.len());
+            for item in items {
+                encoded.push(encode_firework_explosion_nbt(item)?);
+            }
+            encoded
+        }
+        Some(_) => return None,
+    };
+    let mut out = Vec::new();
+    write_varint(&mut out, flight);
+    write_varint(&mut out, explosions.len() as i64);
+    for exp in explosions {
+        out.extend_from_slice(&exp);
+    }
+    Some(out)
+}
+
+fn fireworks_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let flight = slot_read_varint(data, &mut p)?;
+    if !(0..=255).contains(&flight) {
+        return None;
+    }
+    let count = slot_read_count(data, &mut p, 256)?;
+    let mut explosions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let exp = decode_firework_explosion_at(data, &mut p)?;
+        explosions.push(firework_explosion_to_nbt(exp)?);
+    }
+    if p != data.len() {
+        return None;
+    }
+    let mut inner = std::collections::BTreeMap::new();
+    if flight != 0 {
+        inner.insert(NbtString::text("flight_duration"), Tag::Byte(flight as i8));
+    }
+    if !explosions.is_empty() {
+        inner.insert(NbtString::text("explosions"), Tag::List(10, explosions));
+    }
+    Some(Tag::Compound(inner))
+}
+
+fn encode_suspicious_stew_effects_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    let entries = tag.list()?;
+    if entries.len() > 256 {
+        return None;
+    }
+    let mut out = Vec::new();
+    write_varint(&mut out, entries.len() as i64);
+    for entry in entries {
+        let id_str = entry
+            .get("id")
+            .and_then(crate::nbt::Tag::string)
+            .and_then(|s| s.to_utf8().ok())?;
+        let id = effects::effect_registry_id(&id_str)? - 1;
+        let duration = entry
+            .get("duration")
+            .and_then(nbt_int_val)
+            .unwrap_or(160);
+        if !(0..=i64::from(i32::MAX)).contains(&duration) {
+            return None;
+        }
+        write_varint(&mut out, i64::from(id));
+        write_varint(&mut out, duration);
+    }
+    Some(out)
+}
+
+fn suspicious_stew_effects_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let count = slot_read_count(data, &mut p, 256)?;
+    let mut list = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = slot_read_varint(data, &mut p)?;
+        let duration = slot_read_varint(data, &mut p)?;
+        let name = effects::effect_registry_name(i32::try_from(id).ok()? + 1)?;
+        let full_id = if name.contains(':') {
+            name.to_string()
+        } else {
+            format!("minecraft:{name}")
+        };
+        let mut entry = std::collections::BTreeMap::new();
+        entry.insert(NbtString::text("id"), Tag::String(NbtString::text(&full_id)));
+        if duration != 160 {
+            entry.insert(
+                NbtString::text("duration"),
+                Tag::Int(i32::try_from(duration).ok()?),
+            );
+        }
+        list.push(Tag::Compound(entry));
+    }
+    if p != data.len() {
+        return None;
+    }
+    let kind = if list.is_empty() { 0 } else { 10 };
+    Some(Tag::List(kind, list))
+}
+
+fn encode_food_nbt(tag: &crate::nbt::Tag, depth: usize) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if depth >= 16 || !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let nutrition = tag.get("nutrition").and_then(nbt_int_val)?;
+    if nutrition < 0 {
+        return None;
+    }
+    let saturation = tag.get("saturation").and_then(nbt_f32_val)?;
+    if !saturation.is_finite() || saturation < 0.0 {
+        return None;
+    }
+    let can_always_eat = tag
+        .get("can_always_eat")
+        .and_then(nbt_int_val)
+        .is_some_and(|n| n != 0);
+    let eat_seconds = tag
+        .get("eat_seconds")
+        .and_then(nbt_f32_val)
+        .unwrap_or(1.6f32);
+    if !eat_seconds.is_finite() || eat_seconds <= 0.0 {
+        return None;
+    }
+    let converts_to = match tag.get("using_converts_to") {
+        None => None,
+        Some(sub) => {
+            let mut st = stack_from_nbt_entry(sub, depth + 1)?;
+            st.1 = 1;
+            Some(st)
+        }
+    };
+    let effects = match tag.get("effects") {
+        None => Vec::new(),
+        Some(Tag::List(_, entries)) if entries.len() <= 256 => {
+            let mut parsed = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let eff_tag = entry.get("effect")?;
+                let eff = parse_snbt_custom_potion_effect(eff_tag, 0, true)?;
+                let probability = entry
+                    .get("probability")
+                    .and_then(nbt_f32_val)
+                    .unwrap_or(1.0f32);
+                if !(0.0..=1.0).contains(&probability) {
+                    return None;
+                }
+                parsed.push((eff, probability));
+            }
+            parsed
+        }
+        Some(_) => return None,
+    };
+    let mut out = Vec::new();
+    write_varint(&mut out, nutrition);
+    out.extend_from_slice(&saturation.to_be_bytes());
+    out.push(u8::from(can_always_eat));
+    out.extend_from_slice(&eat_seconds.to_be_bytes());
+    match converts_to {
+        Some(st) => {
+            out.push(1);
+            out.extend_from_slice(&slot_wire(&st));
+        }
+        None => out.push(0),
+    }
+    write_varint(&mut out, effects.len() as i64);
+    for (eff, probability) in effects {
+        write_potion_effect(&mut out, &eff);
+        out.extend_from_slice(&probability.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn food_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
+    use crate::nbt::{NbtString, Tag};
+    let mut p = 0;
+    let nutrition = slot_read_varint(data, &mut p)?;
+    let saturation = comp_read_f32(data, &mut p)?;
+    let can_always_eat = slot_read_bool(data, &mut p)?;
+    let eat_seconds = comp_read_f32(data, &mut p)?;
+    let converts_to = if slot_read_bool(data, &mut p)? {
+        Some(slot_read_stack(data, &mut p, 1)?)
+    } else {
+        None
+    };
+    let count = slot_read_count(data, &mut p, 256)?;
+    let mut effects = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut rest = data.get(p..)?;
+        let eff = read_potion_effect_entry(&mut rest, 0)?;
+        p = data.len() - rest.len();
+        let probability = comp_read_f32(data, &mut p)?;
+        effects.push((eff, probability));
+    }
+    if p != data.len() {
+        return None;
+    }
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert(
+        NbtString::text("nutrition"),
+        Tag::Int(i32::try_from(nutrition).ok()?),
+    );
+    inner.insert(
+        NbtString::text("saturation"),
+        Tag::Float(saturation.to_bits()),
+    );
+    if can_always_eat {
+        inner.insert(NbtString::text("can_always_eat"), Tag::Byte(1));
+    }
+    if eat_seconds != 1.6f32 {
+        inner.insert(
+            NbtString::text("eat_seconds"),
+            Tag::Float(eat_seconds.to_bits()),
+        );
+    }
+    if let Some(st) = converts_to {
+        if st.0 > 0 && st.1 > 0 {
+            if let Some(Tag::Compound(mut item_fields)) = stack_to_nbt(0, &st) {
+                item_fields.remove(&NbtString::text("Slot"));
+                item_fields.remove(&NbtString::text("count"));
+                inner.insert(
+                    NbtString::text("using_converts_to"),
+                    Tag::Compound(item_fields),
+                );
+            }
+        }
+    }
+    if !effects.is_empty() {
+        let mut list = Vec::with_capacity(effects.len());
+        for (eff, probability) in effects {
+            let mut entry = std::collections::BTreeMap::new();
+            entry.insert(
+                NbtString::text("effect"),
+                custom_potion_effect_nbt(&eff, true),
+            );
+            if probability != 1.0f32 {
+                entry.insert(
+                    NbtString::text("probability"),
+                    Tag::Float(probability.to_bits()),
+                );
+            }
+            list.push(Tag::Compound(entry));
+        }
+        inner.insert(NbtString::text("effects"), Tag::List(10, list));
     }
     Some(Tag::Compound(inner))
 }
@@ -11227,6 +11492,21 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                 COMP_FIREWORK_EXPLOSION => {
                     if let Some(tag) = firework_explosion_nbt(data) {
                         comp_map.insert(NbtString::text("minecraft:firework_explosion"), tag);
+                    }
+                }
+                COMP_FIREWORKS => {
+                    if let Some(tag) = fireworks_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:fireworks"), tag);
+                    }
+                }
+                COMP_SUSPICIOUS_STEW_EFFECTS => {
+                    if let Some(tag) = suspicious_stew_effects_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:suspicious_stew_effects"), tag);
+                    }
+                }
+                COMP_FOOD => {
+                    if let Some(tag) = food_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:food"), tag);
                     }
                 }
                 COMP_BLOCK_STATE => {
@@ -11530,6 +11810,21 @@ fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
             "firework_explosion" => {
                 if let Some(data) = encode_firework_explosion_nbt(v) {
                     comp_set(&mut comps, COMP_FIREWORK_EXPLOSION, data);
+                }
+            }
+            "fireworks" => {
+                if let Some(data) = encode_fireworks_nbt(v) {
+                    comp_set(&mut comps, COMP_FIREWORKS, data);
+                }
+            }
+            "suspicious_stew_effects" => {
+                if let Some(data) = encode_suspicious_stew_effects_nbt(v) {
+                    comp_set(&mut comps, COMP_SUSPICIOUS_STEW_EFFECTS, data);
+                }
+            }
+            "food" => {
+                if let Some(data) = encode_food_nbt(v, depth) {
+                    comp_set(&mut comps, COMP_FOOD, data);
                 }
             }
             "block_state" => {
@@ -29025,9 +29320,8 @@ struct FireworkExplosion {
     has_twinkle: bool,
 }
 
-fn decode_firework_explosion(data: &[u8]) -> Option<FireworkExplosion> {
-    let mut p = 0;
-    let shape = slot_read_varint(data, &mut p)?;
+fn decode_firework_explosion_at(data: &[u8], p: &mut usize) -> Option<FireworkExplosion> {
+    let shape = slot_read_varint(data, p)?;
     if !(0..=4).contains(&shape) {
         return None;
     }
@@ -29042,17 +29336,23 @@ fn decode_firework_explosion(data: &[u8]) -> Option<FireworkExplosion> {
                 .collect(),
         )
     };
-    let colors = read_colors(&mut p)?;
-    let fade = read_colors(&mut p)?;
-    let has_trail = slot_read_bool(data, &mut p)?;
-    let has_twinkle = slot_read_bool(data, &mut p)?;
-    (p == data.len()).then_some(FireworkExplosion {
+    let colors = read_colors(p)?;
+    let fade = read_colors(p)?;
+    let has_trail = slot_read_bool(data, p)?;
+    let has_twinkle = slot_read_bool(data, p)?;
+    Some(FireworkExplosion {
         shape,
         colors,
         fade,
         has_trail,
         has_twinkle,
     })
+}
+
+fn decode_firework_explosion(data: &[u8]) -> Option<FireworkExplosion> {
+    let mut p = 0;
+    let exp = decode_firework_explosion_at(data, &mut p)?;
+    (p == data.len()).then_some(exp)
 }
 
 /// `minecraft:charged_projectiles` on a crossbow: the loaded stacks.

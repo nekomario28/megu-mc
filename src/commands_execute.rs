@@ -2001,7 +2001,7 @@ fn execute_tag_snbt(tag: &ExecTag) -> String {
         ExecTag::Byte(n) => format!("{n}b"),
         ExecTag::Short(n) => format!("{n}s"),
         ExecTag::Int(n) => n.to_string(),
-        ExecTag::Long(n) => format!("{n}l"),
+        ExecTag::Long(n) => format!("{n}L"),
         ExecTag::Float(n) => {
             let value = f32::from_bits(*n);
             let text = value.to_string();
@@ -2015,7 +2015,19 @@ fn execute_tag_snbt(tag: &ExecTag) -> String {
                 format!("{text}f")
             }
         }
-        ExecTag::Double(n) => format!("{}d", f64::from_bits(*n)),
+        ExecTag::Double(n) => {
+            let value = f64::from_bits(*n);
+            let text = value.to_string();
+            if value.is_finite()
+                && !text.contains('.')
+                && !text.contains('e')
+                && !text.contains('E')
+            {
+                format!("{text}.0d")
+            } else {
+                format!("{text}d")
+            }
+        }
         ExecTag::String(text) => quoted(text),
         ExecTag::List(_, tags) => format!(
             "[{}]",
@@ -2044,7 +2056,7 @@ fn execute_tag_snbt(tag: &ExecTag) -> String {
             "[L;{}]",
             values
                 .iter()
-                .map(|n| format!("{n}l"))
+                .map(|n| format!("{n}L"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

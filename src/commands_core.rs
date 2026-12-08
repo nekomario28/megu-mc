@@ -339,6 +339,39 @@ fn parse_item_comps(arg: &str) -> Comps {
                     }
                 }
             }
+            "fireworks" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_fireworks_nbt(&tag) {
+                            comp_set(&mut out, COMP_FIREWORKS, data);
+                        }
+                    }
+                }
+            }
+            "suspicious_stew_effects" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_suspicious_stew_effects_nbt(&tag) {
+                            comp_set(&mut out, COMP_SUSPICIOUS_STEW_EFFECTS, data);
+                        }
+                    }
+                }
+            }
+            "food" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_food_nbt(&tag, 0) {
+                            comp_set(&mut out, COMP_FOOD, data);
+                        }
+                    }
+                }
+            }
             "block_state" => {
                 let raw = v.trim();
                 let mut reader = brigadier::StringReader::new(raw);
