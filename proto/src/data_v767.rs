@@ -378,7 +378,7 @@ pub(crate) static V767_BLOCKS: [&str; 1060] = [
 ];
 
 /// minecraft:item names, index = protocol id (1.21.1).
-pub(crate) static V767_ITEMS: [&str; 1333] = [
+pub static V767_ITEMS: [&str; 1333] = [
     "minecraft:air", "minecraft:stone", "minecraft:granite", "minecraft:polished_granite", "minecraft:diorite", "minecraft:polished_diorite", "minecraft:andesite", "minecraft:polished_andesite",
     "minecraft:deepslate", "minecraft:cobbled_deepslate", "minecraft:polished_deepslate", "minecraft:calcite", "minecraft:tuff", "minecraft:tuff_slab", "minecraft:tuff_stairs", "minecraft:tuff_wall",
     "minecraft:chiseled_tuff", "minecraft:polished_tuff", "minecraft:polished_tuff_slab", "minecraft:polished_tuff_stairs", "minecraft:polished_tuff_wall", "minecraft:tuff_bricks", "minecraft:tuff_brick_slab", "minecraft:tuff_brick_stairs",

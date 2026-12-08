@@ -1720,6 +1720,44 @@ fn schedule_composter_ready(dim: DimId, x: i32, y: i32, z: i32, block: u32) {
         });
 }
 
+/// Shared lightning-bolt strike effects for both `/summon minecraft:lightning_bolt`
+/// and natural/channeling strikes: spawn the bolt entity visual + thunder sound,
+/// power any struck `lightning_rod` for 8 game ticks, and deoxidize unwaxed
+/// copper blocks via Vanilla's `LightningBolt.clearCopperOnLightningStrike`.
+fn apply_lightning_bolt_strike(dim: DimId, x: f64, y: f64, z: f64) {
+    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+    bolts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((eid, server_ticks(BOLT_LIFE_GT) as i32));
+    broadcast(-1, |_c| (0x01, spawn_typed_pkt(eid, 64, x, y, z)));
+    let ts = sound_pkt_named_src(
+        "entity.lightning_bolt.thunder",
+        SOUND_SOURCE_WEATHER,
+        x,
+        y,
+        z,
+    );
+    broadcast(-1, |_c| (0x68, ts.clone()));
+    // Vanilla `LightningBolt.getStrikePosition()`: `BlockPos.containing(x, y - 1e-6, z)`.
+    let bx = x.floor() as i32;
+    let by = (y - 1e-6).floor() as i32;
+    let bz = z.floor() as i32;
+    let strike_pos = if let Some(reg) = breg() {
+        if reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:lightning_rod" {
+            (bx, by, bz)
+        } else if reg.is_air(block_at_dim(dim, bx, by, bz)) {
+            (bx, by - 1, bz)
+        } else {
+            (bx, by, bz)
+        }
+    } else {
+        (bx, by, bz)
+    };
+    power_lightning_rod(dim, strike_pos.0, strike_pos.1, strike_pos.2);
+    clear_copper_on_lightning_strike(dim, strike_pos.0, strike_pos.1, strike_pos.2);
+}
+
 /// One `ServerLevel.tickChunk` natural strike in a ticking Overworld chunk:
 /// the bolt goes through the same entity/sound/block-effect path a channeling
 /// trident uses, plus the fire block effect, the entity damage and the
@@ -1755,12 +1793,15 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     broadcast(-1, |_c| (0x68, ts.clone()));
     if rod.is_some() {
         // A lightning rod takes the bolt: no fire, no entity damage, no skeleton
-        // trap — but it does become a powered signal source for 8 game ticks.
+        // trap — but it does become a powered signal source for 8 game ticks
+        // and deoxidizes nearby unwaxed copper blocks.
         // `(bx, by - 1, bz)` is the rod block; `find_lightning_rod` answers the
         // cell above it, where the bolt entity spawns.
         power_lightning_rod(dim, bx, by - 1, bz);
+        clear_copper_on_lightning_strike(dim, bx, by - 1, bz);
         return;
     }
+    clear_copper_on_lightning_strike(dim, bx, by - 1, bz);
     // `LightningBolt` block effect: with `doFireTick` on, the strike can set
     // fire where it lands when the block below burns.
     if GR_DO_FIRE_TICK.load(Ordering::Relaxed) == 1 && world_rng::next_below(3) == 0 {
@@ -9369,6 +9410,21 @@ fn commit_live_mob_dimension(
         if dead_by_cramming[mob_idx] {
             continue;
         }
+        // Check `NoAI`/`Invulnerable` before acquiring `m.pos` so lock order stays flat.
+        let skip_sun_burn = {
+            let key = format!("e:{}", m.eid);
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .is_some_and(|tag| {
+                    tag.get("NoAI").and_then(data_nbt_f64).is_some_and(|v| v != 0.0)
+                        || tag
+                            .get("Invulnerable")
+                            .and_then(data_nbt_f64)
+                            .is_some_and(|v| v != 0.0)
+                })
+        };
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -9524,7 +9580,9 @@ fn commit_live_mob_dimension(
                 by + 1 >= height_at_dim(dim, bx, bz) && block_at_cached_dim(dim, bx, by + 2, bz) == 0
             });
             let sky_light = if in_water || raining { 0.0 } else { 1.0 };
-            let mut sun_burn = if etype_is(m.etype, "skeleton") {
+            let mut sun_burn = if skip_sun_burn {
+                false
+            } else if etype_is(m.etype, "skeleton") {
                 skeleton_burns_in_sun(day, sky_visible, sky_light, false)
             } else if etype_is(m.etype, "phantom") {
                 phantom_burns_in_sun(day, sky_visible, sky_light)
@@ -20615,6 +20673,102 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
             }
             return true;
         }
+        // `PotionItem.useOn`: right-clicking any `#minecraft:convertable_to_mud`
+        // block with a water bottle converts it to `minecraft:mud` and returns
+        // an empty `minecraft:glass_bottle`.
+        _ if reg.in_tag(state, "minecraft:convertable_to_mud")
+            || matches!(
+                reg.name_of(state),
+                "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:rooted_dirt"
+            ) =>
+        {
+            let held_slot = 36 + *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held_stack = c
+                .inv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&held_slot)
+                .cloned();
+            let is_water_bottle = held_stack.as_ref().is_some_and(|st| {
+                item_to_name(st.0) == Some("potion")
+                    && match comp_get(&st.2, COMP_POTION_CONTENTS) {
+                        None => true,
+                        Some(_) => live_potion_contents(st).is_some_and(|contents| {
+                            contents.kind == Some(PotionKind::Water)
+                                && contents.custom_effects.is_empty()
+                        }),
+                    }
+            });
+            if !is_water_bottle {
+                return false;
+            }
+            if !c.is_spectator() {
+                let mud = reg.state_of("minecraft:mud", None);
+                if set_block_if_dim(dim, x, y, z, mud, Some(state)) {
+                    note_block_update_dim(dim, x, y, z, mud);
+                }
+                play_world_sound(
+                    dim,
+                    "entity.generic.splash",
+                    SOUND_SOURCE_BLOCKS,
+                    x as f64 + 0.5,
+                    y as f64 + 0.5,
+                    z as f64 + 0.5,
+                    1.0,
+                    1.0,
+                );
+                if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                    let before = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut overflow: Option<Stack> = None;
+                    {
+                        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let bottle_id = name_to_item("minecraft:glass_bottle");
+                        let held = inv.get(&held_slot).cloned().unwrap_or_default();
+                        if held.1 > 0 {
+                            if held.1 <= 1 {
+                                if let Some(id) = bottle_id {
+                                    inv.insert(held_slot, (id, 1, Vec::new()));
+                                } else {
+                                    inv.remove(&held_slot);
+                                }
+                            } else {
+                                inv.insert(held_slot, (held.0, held.1 - 1, held.2));
+                                if let Some(id) = bottle_id {
+                                    let mut filled_stack = (id, 1, Vec::new());
+                                    pickup_into_inventory(
+                                        &mut inv,
+                                        held_slot,
+                                        false,
+                                        &mut filled_stack,
+                                    );
+                                    if filled_stack.1 > 0 {
+                                        overflow = Some(filled_stack);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    inventory_slot_resync(c, held_slot);
+                    for slot in before
+                        .keys()
+                        .chain(after.keys())
+                        .copied()
+                        .collect::<std::collections::BTreeSet<i16>>()
+                    {
+                        if slot != held_slot && before.get(&slot) != after.get(&slot) {
+                            inventory_slot_resync(c, slot);
+                        }
+                    }
+                    if let Some(filled_stack) = overflow {
+                        let (px, py, pz, ..) =
+                            *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
+                    }
+                }
+            }
+            return true;
+        }
         // `RespawnAnchorBlock.useItemOn`/`useWithoutItem`: glowstone charges,
         // a bare click on a charged anchor sets respawn where anchors work
         // and explodes where they do not.
@@ -22181,6 +22335,37 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
         let dry = reg.state_of("minecraft:sponge", None);
         set_block_dim(dim, wx, wy, wz, dry);
         note_block_update_dim(dim, wx, wy, wz, dry);
+    } else if let Some(prefix) = placed_name.strip_suffix("_concrete_powder") {
+        // `ConcretePowderBlock.touchesLiquid`: any `*_concrete_powder` placed
+        // adjacent to water (4 horizontal + above) immediately solidifies into
+        // the matching `*_concrete` block.
+        let touches_water = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
+            .into_iter()
+            .any(|(dx, dy, dz)| reg.has_water(block_at_dim(dim, wx + dx, wy + dy, wz + dz)));
+        if touches_water {
+            let concrete = format!("{prefix}_concrete");
+            let solid = reg.state_of(&concrete, None);
+            if reg.name_of(solid) == concrete {
+                set_block_dim(dim, wx, wy, wz, solid);
+                note_block_update_dim(dim, wx, wy, wz, solid);
+            }
+        }
+    }
+    if reg.has_water(st) {
+        // Water placed/flowing next to or above existing `*_concrete_powder`
+        // solidifies those neighboring powder blocks immediately.
+        for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0)] {
+            let (nx, ny, nz) = (wx + dx, wy + dy, wz + dz);
+            let nst = block_at_dim(dim, nx, ny, nz);
+            if let Some(prefix) = reg.name_of(nst).strip_suffix("_concrete_powder") {
+                let concrete = format!("{prefix}_concrete");
+                let solid = reg.state_of(&concrete, None);
+                if reg.name_of(solid) == concrete {
+                    set_block_dim(dim, nx, ny, nz, solid);
+                    note_block_update_dim(dim, nx, ny, nz, solid);
+                }
+            }
+        }
     }
     // `BubbleColumnBlock.updateColumn`: soul_sand / magma_block / water /
     // bubble_column edits refresh the water column immediately above.
@@ -22654,6 +22839,31 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
         let state = block_at(q.0, q.1, q.2);
         let qname = reg.name_of(state);
         let toward = (dir as u8) ^ 1;
+        if qname == "minecraft:pointed_dripstone"
+            && toward == 1
+            && reg.get_prop(state, "vertical_direction").as_deref() == Some("down")
+        {
+            // `PointedDripstoneBlock.spawnFallingStalactite`: when the ceiling
+            // block above a hanging stalactite breaks or becomes non-sturdy,
+            // detach the entire hanging stalactite column as falling blocks.
+            let above_supports = (reg.name_of(support) == "minecraft:pointed_dripstone"
+                && reg.get_prop(support, "vertical_direction").as_deref() == Some("down"))
+                || reg.is_face_sturdy(support, 0, crate::block_registry::Support::Full);
+            if !above_supports {
+                let mut cy = q.1;
+                while cy >= MIN_Y {
+                    let cur = block_at(q.0, cy, q.2);
+                    if reg.name_of(cur) != "minecraft:pointed_dripstone"
+                        || reg.get_prop(cur, "vertical_direction").as_deref() != Some("down")
+                    {
+                        break;
+                    }
+                    spawn_fall(q.0, cy, q.2, cur);
+                    cy -= 1;
+                }
+            }
+            continue;
+        }
         if qname == "minecraft:scaffolding" {
             let new_dist = scaffolding_distance(reg, DimId::Overworld, q.0, q.1, q.2);
             if new_dist >= 7 {

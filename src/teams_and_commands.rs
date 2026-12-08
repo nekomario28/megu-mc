@@ -3436,6 +3436,20 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                                 );
                             }
                         }
+                        if spec.name == "minecraft:turtle" {
+                            put(
+                                "HomePosX",
+                                extra("HomePosX").cloned().unwrap_or(ExecTag::Int(0)),
+                            );
+                            put(
+                                "HomePosY",
+                                extra("HomePosY").cloned().unwrap_or(ExecTag::Int(0)),
+                            );
+                            put(
+                                "HomePosZ",
+                                extra("HomePosZ").cloned().unwrap_or(ExecTag::Int(0)),
+                            );
+                        }
                         if row.get("can_pick_up_loot_owner").map(J::str)
                             == Some("net.minecraft.world.entity.monster.Zombie")
                         {
@@ -3914,7 +3928,7 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
                     .unwrap_or_else(|error| error.into_inner())
                     .get(selector.as_str())
                     .map(|actor| (actor.name.clone(), data_actor_root(actor)))
-                    .ok_or_else(|| "No entity found".to_owned()),
+                    .ok_or_else(|| "No entity was found".to_owned()),
                 _ => Err("Expected a single entity".into()),
             }
         }
@@ -4553,7 +4567,7 @@ fn data_write_root(
             let selected = source.select(selector)?;
             let [entity] = selected.as_slice() else {
                 return Err(if selected.is_empty() {
-                    "No entity found".into()
+                    "No entity was found".into()
                 } else {
                     "Expected a single entity".into()
                 });

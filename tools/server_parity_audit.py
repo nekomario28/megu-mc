@@ -38,7 +38,7 @@ DEFAULT_REPO = Path(__file__).resolve().parents[1]
 DEFAULT_WORLD_SPAWN_RATCHET = 23
 DEFAULT_DEAD_CODE_RATCHET = 5
 DEFAULT_SYSTEM_TIME_RATCHET = 1
-DEFAULT_HARDCODED_BLOCK_LIST_RATCHET = 1
+DEFAULT_HARDCODED_BLOCK_LIST_RATCHET = 0
 
 # Standard vanilla tag families used by the hardcoded block-list detector.
 VANILLA_TAG_SUFFIXES: dict[str, re.Pattern[str]] = {

@@ -6210,9 +6210,22 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         // Vanilla FillCommand/CloneCommand run blockUpdated in a second pass
         // after all cells in the box have been written.
         for ((x, y, z), state) in written {
-            let live_state = block_at_dim(dim, x, y, z);
+            let mut live_state = block_at_dim(dim, x, y, z);
+            if let Some(reg) = crate::block_registry::breg() {
+                // `BaseRailBlock.neighborChanged`: unsupported rails over air
+                // pop off during `/fill`'s second-pass neighbor notifications.
+                if reg.in_tag(live_state, "minecraft:rails") {
+                    let below = block_at_dim(dim, x, y - 1, z);
+                    if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
+                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                        live_state = COMMAND_AIR_STATE;
+                    }
+                }
+            }
             note_block_update_dim(dim, x, y, z, live_state);
-            if !breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column") {
+            if live_state != COMMAND_AIR_STATE
+                && !breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column")
+            {
                 apply_placed_fluid_hooks(dim, x, y, z, state);
             }
         }
@@ -6394,6 +6407,15 @@ fn setblock_update_from_neighbour_shapes(
             });
             adjusted = reg.with_prop(adjusted, "in_wall", if in_wall { "true" } else { "false" });
         }
+    }
+    // Vanilla `SculkSensorBlock.onPlace`: a newly placed sculk sensor with
+    // `power > 0` and no pending scheduled tick resets `power` back to `0`.
+    if matches!(
+        name,
+        "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
+    ) && reg.get_prop(adjusted, "power").as_deref() != Some("0")
+    {
+        adjusted = reg.with_prop(adjusted, "power", "0");
     }
     if name.ends_with("_stairs") {
         if let Some(shaped) =
@@ -12270,9 +12292,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 }
             }
             let st = setblock_update_from_neighbour_shapes(dim, x, y, z, st);
-            let is_daylight_detector = crate::block_registry::breg()
-                .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector");
-            if is_daylight_detector {
+            // Vanilla `SetBlockCommand` uses `setBlock(pos, state, 2)` (no
+            // self-`neighborChanged`), so explicit `power` on `daylight_detector`
+            // and explicit `powered` on `#minecraft:doors` / `#minecraft:trapdoors`
+            // are preserved rather than immediately overwritten by a redstone pass.
+            let preserve_self_redstone_state = crate::block_registry::breg().is_some_and(|reg| {
+                reg.name_of(st) == "minecraft:daylight_detector"
+                    || reg.in_tag(st, "minecraft:doors")
+                    || reg.in_tag(st, "minecraft:trapdoors")
+            });
+            if preserve_self_redstone_state {
                 set_block_flight_dim(dim, x, y, z, st, None, false);
                 note_block_update_dim(dim, x, y, z, st);
             } else {
@@ -12446,6 +12475,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         .entry(mob.eid)
                         .or_default();
                     summon_apply_mob_nbt(&mob, tag);
+                }
+                if entity_spec_by_id(etype)
+                    .is_some_and(|spec| spec.name == "minecraft:lightning_bolt")
+                {
+                    apply_lightning_bolt_strike(dim, x, y, z);
                 }
             }
             format!("Summoned {}", raw_name)

@@ -246,6 +246,9 @@ def _load_entity_random_keys() -> dict[str, set[str]]:
                 )
     except (OSError, json.JSONDecodeError):
         mapping = {}
+    # Vanilla Llama.setRandomStrength rolls Strength in 1..=5 on spawn.
+    mapping.setdefault("minecraft:llama", set()).add("Strength")
+    mapping.setdefault("minecraft:trader_llama", set()).add("Strength")
     _ENTITY_RANDOM_KEYS_CACHE = mapping
     return mapping
 

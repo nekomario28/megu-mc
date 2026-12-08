@@ -6656,7 +6656,6 @@ impl CopperOxidationStage {
     }
 
     /// Previous stage toward raw copper; None at Unaffected.
-    #[cfg(test)]
     fn prev(self) -> Option<Self> {
         match self {
             Self::Unaffected => None,
@@ -6839,6 +6838,92 @@ fn copper_block_name(family: CopperFamily, stage: CopperOxidationStage, waxed: b
         CopperFamily::Stem(stem) => stem,
     };
     format!("{}{}{}", if waxed { "waxed_" } else { "" }, prefix, stem)
+}
+
+/// Vanilla `LightningBolt.clearCopperOnLightningStrike`: when lightning strikes
+/// an unwaxed weathering-copper block (or a `lightning_rod` attached to one),
+/// reset that block to `Unaffected` and perform `3 + rng.nextInt(3)` random
+/// walks of `1..=8` steps, stepping nearby unwaxed oxidized copper back one
+/// oxidation stage while preserving all blockstate properties.
+pub(crate) fn clear_copper_on_lightning_strike(
+    dim: DimId,
+    strike_x: i32,
+    strike_y: i32,
+    strike_z: i32,
+) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let struck = block_at_dim(dim, strike_x, strike_y, strike_z);
+    let (ox, oy, oz) = if reg.name_of(struck) == "minecraft:lightning_rod" {
+        match reg.get_prop(struck, "facing").as_deref() {
+            Some("up") => (strike_x, strike_y - 1, strike_z),
+            Some("down") => (strike_x, strike_y + 1, strike_z),
+            Some("north") => (strike_x, strike_y, strike_z + 1),
+            Some("south") => (strike_x, strike_y, strike_z - 1),
+            Some("west") => (strike_x + 1, strike_y, strike_z),
+            Some("east") => (strike_x - 1, strike_y, strike_z),
+            _ => (strike_x, strike_y - 1, strike_z),
+        }
+    } else {
+        (strike_x, strike_y, strike_z)
+    };
+    let origin_st = block_at_dim(dim, ox, oy, oz);
+    let Some((family, stage, waxed)) = copper_parse(reg.name_of(origin_st)) else {
+        return;
+    };
+    if waxed {
+        return;
+    }
+    if stage != CopperOxidationStage::Unaffected {
+        let clean_name = copper_block_name(family, CopperOxidationStage::Unaffected, false);
+        let props = reg.properties_of(origin_st).unwrap_or_default();
+        if let Some(clean_st) = reg.checked_state(&clean_name, &props) {
+            set_block_dim(dim, ox, oy, oz, clean_st);
+            note_block_update_dim(dim, ox, oy, oz, clean_st);
+        }
+    }
+    let tries = 3 + world_rng::next_below(3);
+    for _ in 0..tries {
+        let mut cx = ox;
+        let mut cy = oy;
+        let mut cz = oz;
+        let steps = 1 + world_rng::next_below(8);
+        for _ in 0..steps {
+            let mut found = None;
+            let mut count = 0u32;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let (nx, ny, nz) = (cx + dx, cy + dy, cz + dz);
+                        let nst = block_at_dim(dim, nx, ny, nz);
+                        if let Some((nfam, nstage, nwaxed)) = copper_parse(reg.name_of(nst)) {
+                            if !nwaxed && nstage.prev().is_some() {
+                                count += 1;
+                                if world_rng::next_below(count) == 0 {
+                                    found = Some((nx, ny, nz, nst, nfam, nstage));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((nx, ny, nz, nst, nfam, nstage)) = found else {
+                break;
+            };
+            if let Some(prev_stage) = nstage.prev() {
+                let prev_name = copper_block_name(nfam, prev_stage, false);
+                let props = reg.properties_of(nst).unwrap_or_default();
+                if let Some(prev_st) = reg.checked_state(&prev_name, &props) {
+                    set_block_dim(dim, nx, ny, nz, prev_st);
+                    note_block_update_dim(dim, nx, ny, nz, prev_st);
+                }
+            }
+            cx = nx;
+            cy = ny;
+            cz = nz;
+        }
+    }
 }
 
 /// The 20 living coral block names — five `tube`/`brain`/`bubble`/`fire`/

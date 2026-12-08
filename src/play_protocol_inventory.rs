@@ -764,6 +764,10 @@ fn play_c2s_window_click_mode0(
                     }
                 }
                 f.dirty = true;
+                if slot == 0 {
+                    f.progress = 0;
+                    f.cook_total = furnace_total_ticks(fp, f.input.0);
+                }
             } else {
                 let islot = slot + 6;
                 click_slot(&mut inv, &mut cur, islot, btn as i8);
@@ -2018,7 +2022,8 @@ fn play_c2s_window_click_mode14(
                         recipe_cache: CachedLookup::default(),
                         fuel_cache: CachedLookup::default(),
                     });
-                    let dst: i16 = if smelt_out(st.0).is_some() {
+                    let kind = furnace_kind_at(fp.0, fp.1, fp.2, fp.3);
+                    let dst: i16 = if cooking_result(kind.recipe_kind(), st.0).is_some() {
                         0
                     } else if fuel_ticks(st.0) > 0 {
                         1
@@ -2049,6 +2054,10 @@ fn play_c2s_window_click_mode14(
                                 m.1 += t;
                             }
                             f.dirty = true;
+                            if dst == 0 {
+                                f.progress = 0;
+                                f.cook_total = furnace_total_ticks(fp, f.input.0);
+                            }
                             if t < st.1 {
                                 inv.insert(key, (st.0, st.1 - t, st.2));
                             }
