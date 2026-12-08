@@ -15641,9 +15641,10 @@ fn use_live_block_entity(
                 drop_live_stack_dim(dim, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5), stack);
             }
         }
+        let mut consumed_slot = false;
         if consumed != 0 && !creative {
             map_take(&mut inv, selected, consumed);
-            inventory_changed = true;
+            consumed_slot = true;
         }
         if inventory_changed {
             let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
@@ -15651,7 +15652,7 @@ fn use_live_block_entity(
             send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inv, 0..46, &cursor);
         }
         drop(inv);
-        if consumed != 0 && !creative {
+        if consumed_slot && !inventory_changed {
             inventory_slot_resync(c, selected);
         }
         if brush_breaks {

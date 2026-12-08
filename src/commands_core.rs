@@ -12427,6 +12427,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if preserve_self_redstone_state {
                 set_block_flight_dim(dim, x, y, z, st, None, false);
                 note_block_update_dim(dim, x, y, z, st);
+                if crate::block_registry::breg()
+                    .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector")
+                {
+                    schedule_daylight_detector_tick(dim, RsPos(x, y, z), st);
+                }
             } else {
                 place_block_dim(dim, x, y, z, st);
             }
@@ -12840,6 +12845,27 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     };
                                 }
                             }
+                            wake_comparator_output_signal(dim, (bx, by, bz));
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
+                        }) && (0..5).contains(&slot)
+                        {
+                            {
+                                let mut stands = live_brewing_stands()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let entry = stands.entry((dim, bx, by, bz)).or_default();
+                                entry.menu.slots[slot as usize] = if item == 0 || cnt == 0 {
+                                    (0, 0, Vec::new())
+                                } else {
+                                    (item, cnt, comps)
+                                };
+                            }
+                            brewing_sleep()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&(dim, bx, by, bz));
+                            update_brewing_bottles((dim, bx, by, bz));
                             wake_comparator_output_signal(dim, (bx, by, bz));
                         } else {
                             unpack_block_loot_if_needed((dim, bx, by, bz));

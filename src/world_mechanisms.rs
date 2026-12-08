@@ -15533,9 +15533,6 @@ pub(crate) fn composter_comparator(level: u8) -> u8 {
 pub(crate) enum AnchorOutcome {
     /// Glowstone accepted: `charges -> charges + 1`.
     Charged { charges: u8 },
-    /// Glowstone on a full anchor: vanilla consumes it but the state is
-    /// unchanged (already at max charge).
-    Full,
     /// Charged anchor clicked where anchors work (`respawnAnchorWorks`, i.e.
     /// the Nether): the player respawn point is set; the charge is only
     /// consumed on the actual respawn.
@@ -15558,12 +15555,12 @@ pub(crate) fn respawn_anchor_use(
     let is_glowstone = held_item
         .map(|i| vanilla_id_path(i) == "glowstone")
         .unwrap_or(false);
-    if is_glowstone {
-        return if charges < 4 {
-            AnchorOutcome::Charged { charges: charges + 1 }
-        } else {
-            AnchorOutcome::Full
-        };
+    // `RespawnAnchorBlock.useItemOn`: only `isRespawnFuel && canBeCharged`
+    // (`charges < 4`) charges and consumes glowstone; at `charges >= 4` it
+    // returns `PASS_TO_DEFAULT_BLOCK_INTERACTION`, falling through to
+    // `useWithoutItem` (`RespawnSet` in Nether, `Explode` in Overworld/End).
+    if is_glowstone && charges < 4 {
+        return AnchorOutcome::Charged { charges: charges + 1 };
     }
     if charges == 0 {
         return AnchorOutcome::Pass;
@@ -16283,7 +16280,8 @@ mod vanilla_blocks_tests {
         use AnchorOutcome::*;
         assert_eq!(respawn_anchor_use(0, Some("minecraft:glowstone"), true), Charged { charges: 1 });
         assert_eq!(respawn_anchor_use(3, Some("minecraft:glowstone"), true), Charged { charges: 4 });
-        assert_eq!(respawn_anchor_use(4, Some("minecraft:glowstone"), true), Full);
+        assert_eq!(respawn_anchor_use(4, Some("minecraft:glowstone"), true), RespawnSet);
+        assert_eq!(respawn_anchor_use(4, Some("minecraft:glowstone"), false), Explode { power: 5.0 });
         // Nether: charged anchor sets the respawn point; charge is kept until
         // the player actually respawns.
         assert_eq!(respawn_anchor_use(0, None, true), Pass);

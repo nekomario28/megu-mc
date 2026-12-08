@@ -5591,6 +5591,16 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     };
     execute_note_last_attacker(m.eid, a.owner);
     broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
+    let dmg_type = if a.kind == 1 { "trident" } else { "arrow" };
+    let mut source = DamageSource::new(dmg_type).with_direct(a.eid);
+    if a.owner >= 0 {
+        source = source.with_cause(a.owner);
+    }
+    if let Some(body) = damage_event_packet(m.eid, &source) {
+        broadcast_seen_packet(m.eid, 0x1a, &body);
+    }
+    let health_meta = mob_health_metadata(m.eid, dh.max(0.0));
+    broadcast_seen_packet(m.eid, 0x58, &health_meta);
     mob_hurt_sound_eid(m.eid);
     // `bsx.H` is `EntityType.ENDERMAN` (registry 33): `onHitEntity` returns
     // right after `hurt`, skipping knockback, the ignite guard, punch, post-hit
@@ -5645,6 +5655,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     if a.fire > 0 && !mob_fire_immune(m.etype) {
         *lk(&m.fire_ticks) = a.fire;
         ignite_mob(m.eid, a.fire.max(0) as u32);
+        broadcast_mob_meta(m.eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(0x01));
     }
     if a.punch > 0 && a.kind == 0 {
         apply_arrow_punch(m, a.dx, a.dz, a.punch);

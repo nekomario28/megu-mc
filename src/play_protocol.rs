@@ -23674,9 +23674,6 @@ fn play_c2s_world_interaction(
                                 consume_one_held_item(&me, held_slot);
                             }
                         }
-                        AnchorOutcome::Full => {
-                            consume_one_held_item(&me, held_slot);
-                        }
                         AnchorOutcome::RespawnSet => {
                             let angle = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
                             let position = (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);

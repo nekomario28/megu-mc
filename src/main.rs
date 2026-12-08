@@ -20190,6 +20190,34 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
     }
 }
 
+/// Schedule a `DaylightDetectorBlockEntity` refresh tick for a
+/// `minecraft:daylight_detector` placed via `/setblock` (which preserves any
+/// explicit `power` property on the placement tick itself, matching Vanilla's
+/// `SetBlockCommand` flag 2, while still arming Vanilla's 20-game-tick
+/// `DaylightDetectorBlockEntity.tickEntity` cadence).
+fn schedule_daylight_detector_tick(dim: DimId, pos: RsPos, state: u32) {
+    let Some(block_id) = breg().and_then(|reg| reg.block_id_of(state)) else {
+        return;
+    };
+    let delay = 20 - (WORLD_TIME.load(Ordering::Relaxed) % 20);
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let rs = dimensions.entry(dim).or_default();
+    let key = (pos, block_id as u32);
+    if let std::collections::btree_map::Entry::Vacant(entry) = rs.pending.entry(key) {
+        let sequence = rs.sequence;
+        rs.sequence += 1;
+        entry.insert(sequence);
+        rs.ticks.push(Reverse((
+            now + server_ticks(delay.max(1)),
+            RsTickPriority::Normal,
+            sequence,
+            pos,
+            block_id as u32,
+        )));
+    }
+}
+
 fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
     let Some(reg) = breg() else { return };
     let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
@@ -21083,13 +21111,11 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
             let anchors_work = matches!(dim, DimId::Nether);
             match respawn_anchor_use(charges, held_name.as_deref(), anchors_work) {
                 AnchorOutcome::Pass => return false,
-                outcome @ (AnchorOutcome::Charged { .. } | AnchorOutcome::Full) => {
+                AnchorOutcome::Charged { charges: next } => {
                     if !c.is_spectator() {
-                        if let AnchorOutcome::Charged { charges: next } = outcome {
-                            let updated = reg.with_prop(state, "charges", &next.to_string());
-                            if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
-                                note_block_update_dim(dim, x, y, z, updated);
-                            }
+                        let updated = reg.with_prop(state, "charges", &next.to_string());
+                        if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
+                            note_block_update_dim(dim, x, y, z, updated);
                         }
                         if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
                             let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -22767,7 +22793,7 @@ fn falling_tick() {
     // Items for entities that fell out of the world: spawned under the same save guard that
     // retires the entity, so a snapshot cannot see both and duplicate the drop.
     let mut below: Vec<(DimId, f64, f64, f64, i64)> = Vec::new();
-    let mut anvil_hits: Vec<(DimId, i32, i32, i32, f32)> = Vec::new();
+    let mut anvil_hits: Vec<(DimId, i32, i32, i32, f32, &'static str)> = Vec::new();
     {
         let region = region_guard();
         // Column-batched landing: falling entities sharing a `(dim, bx, bz)` column
@@ -22856,13 +22882,33 @@ fn falling_tick() {
                     let fall_dist = (start_y - top as f64).max(0.0);
                     let steps = (fall_dist - 1.0).ceil() as i32;
                     if steps > 0 {
-                        anvil_hits.push((dim, bx, top, bz, ((steps as f32) * 2.0).min(40.0)));
+                        anvil_hits.push((
+                            dim,
+                            bx,
+                            top,
+                            bz,
+                            ((steps as f32) * 2.0).min(40.0),
+                            "falling_anvil",
+                        ));
                         if world_rng::next_f64() < 0.05 + (steps as f64) * 0.05 {
                             match chipped_opt {
                                 Some(next) => place_state = next,
                                 None => anvil_shattered = true,
                             }
                         }
+                    }
+                } else if reg.name_of(fa.state) == "minecraft:pointed_dripstone" {
+                    let fall_dist = (start_y - top as f64).max(0.0);
+                    let steps = (fall_dist - 1.0).ceil() as i32;
+                    if steps > 0 {
+                        anvil_hits.push((
+                            dim,
+                            bx,
+                            top,
+                            bz,
+                            ((steps as f32) * 2.0).min(40.0),
+                            "falling_stalactite",
+                        ));
                     }
                 }
             }
@@ -22917,7 +22963,7 @@ fn falling_tick() {
             }
         }
     });
-    for (dim, bx, top, bz, dmg) in anvil_hits {
+    for (dim, bx, top, bz, dmg, dmg_type) in anvil_hits {
         let (x0, x1) = (bx as f64, (bx + 1) as f64);
         let (y0, y1) = (top as f64, (top + 1) as f64);
         let (z0, z1) = (bz as f64, (bz + 1) as f64);
@@ -22931,10 +22977,10 @@ fn falling_tick() {
             }
             let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
             if px + 0.3 > x0 && px - 0.3 < x1 && py + 1.8 > y0 && py < y1 && pz + 0.3 > z0 && pz - 0.3 < z1 {
-                if let Some(health) = live_env_damage(&c, dmg, "falling_anvil") {
+                if let Some(health) = live_env_damage(&c, dmg, dmg_type) {
                     if health <= 0.0 {
                         drop_player_items_on_death(&c);
-                        player_death_broadcast(c.name.as_str(), "falling_anvil");
+                        player_death_broadcast(c.name.as_str(), dmg_type);
                     }
                     let packet = health_pkt_c(health, &c);
                     if let Ok(mut w) = c.sock.lock() {
@@ -22959,6 +23005,12 @@ fn falling_tick() {
                 };
                 *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
+                let source = DamageSource::new(dmg_type);
+                if let Some(body) = damage_event_packet(m.eid, &source) {
+                    broadcast_seen_packet(m.eid, 0x1a, &body);
+                }
+                let health_meta = mob_health_metadata(m.eid, hp.max(0.0));
+                broadcast_seen_packet(m.eid, 0x58, &health_meta);
                 mob_hurt_sound_pos(&m, mx, my, mz);
                 if hp <= 0.0 {
                     let burning = *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
