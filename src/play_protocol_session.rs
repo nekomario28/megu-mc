@@ -10,7 +10,6 @@ struct PreplaySession {
     rx: RxBuf,
     link: ConfigLink,
     client_view: i32,
-    cfg: Vec<(i64, Vec<u8>)>,
     cipher_guard: Option<SocketCipherGuard>,
     compression_registration: Option<LoginCompression>,
 }
@@ -1137,7 +1136,6 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
         rx,
         link,
         client_view,
-        cfg,
         cipher_guard,
         compression_registration,
     })
@@ -1156,7 +1154,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         rx,
         mut link,
         client_view,
-        cfg,
         cipher_guard,
         compression_registration,
     } = preplay;
@@ -1570,7 +1567,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         eid: player_eid,
         uuid: player_uuid,
         name: name.clone(),
-        player_attack_damage_id: player_attack_damage_wire_id(&cfg),
         pos: Mutex::new((sx, sy, sz, syaw, spitch, true)),
         teleport: Mutex::new(teleport),
         hp: Mutex::new(saved_player.as_ref().map_or(20.0, |save| save.health)),

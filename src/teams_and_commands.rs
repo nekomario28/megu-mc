@@ -6195,16 +6195,7 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                             }
                         }
                         6 => {
-                            let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-                            *h = (*h - 6.0 * (amp + 1) as f32).max(0.0);
-                            if *h <= 0.0 {
-                                drop(h);
-                                totem_check(c);
-                                h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-                            }
-                            if let Ok(mut w) = c.sock.lock() {
-                                let _ = send_packet(&mut w, 0x5d, health_pkt_c(*h, c));
-                            }
+                            apply_signed_health_delta(c, -6.0 * (amp + 1) as f32);
                         }
                         22 => {
                             let mut f = c.food.lock().unwrap_or_else(|e| e.into_inner());
@@ -7085,7 +7076,6 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         .as_deref()
         .is_some_and(|eid| eid.starts_with("m:"));
     let scaled = damage_after_difficulty(amt, scaling, cause_is_living_non_player);
-    let hurt_sound = damage_effects_sound(profile.as_ref().and_then(|p| p.effects.as_deref()));
     let death_key = profile
         .as_ref()
         .map(|p| p.message_id.as_str())
@@ -7141,30 +7131,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // the protection-family EPF, each stage skippable by its
             // `damage_type` tag. One chain means `/damage` cannot drift from
             // the live combat path.
-            let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-            *h = (*h - hurt_absorb(c, damage_source_mitigated(c, scaled, &source))).max(0.0);
-            if *h <= 0.0 {
-                drop(h);
-                // `checkTotemDeathProtection` never fires for sources that
-                // bypass invulnerability.
-                if !flags.bypasses_invulnerability {
-                    totem_check(c);
-                }
-                h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-            }
-            let hh = *h;
-            drop(h);
-            // `Player.actuallyHurt` → `causeFoodExhaustion(getFoodExhaustion())`:
-            // the registry entry's `exhaustion` lands in the same accumulator
-            // movement and block breaking feed. An entry the packs do not load
-            // adds nothing rather than guessing a value.
-            if let Some(profile) = &profile {
-                *c.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += profile.exhaustion;
-            }
-            // Armor durability is only spent on hits armor actually absorbed.
-            if !flags.bypasses_armor {
-                damage_armor(c, scaled);
-            }
+            let hh = player_hurt_apply(c, scaled, &source, Some(scaled));
             // Vanilla `showDeathMessages`: a typed player death reports the
             // registry message for the declared source, filtered by the
             // victim's team `deathMessageVisibility`.
@@ -7177,39 +7144,10 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                 ));
                 broadcast_death_message(&c.name, &line);
             }
-            // `LivingEntity.handleEntityEvent(2)` → `playHurtSound(source)`,
-            // whose family the entry's `effects` selects, plus `S2C_DAMAGE_EVENT` (0x1A).
-            broadcast_entity_sound(c.eid, hurt_sound, 5);
-            broadcast_damage_event(c, &source);
-            if let Ok(mut w) = c.sock.lock() {
-                let _ = send_packet(&mut w, 0x24, hurt_anim(c.eid));
-                let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, c));
-            }
             n += 1;
         }
     }
     for (eid, amt) in mob_hits {
-        let dead = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-            ms.iter()
-                .find(|m| m.eid == eid)
-                .map(|m| {
-                    // Vanilla `Witch.hurt`: an 85% resistance to the
-                    // `witch_resistant_to` magic sources.
-                    let hit = if flags.is_magic
-                        && entity_spec_by_id(m.etype)
-                            .is_some_and(|spec| spec.name == "minecraft:witch")
-                    {
-                        amt * 0.15
-                    } else {
-                        amt
-                    };
-                    let mut h = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-                    *h -= hit;
-                    *h <= 0.0
-                })
-                .unwrap_or(false)
-        };
         let mob = mobs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -7244,20 +7182,23 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
-            *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            if let Some(body) = damage_event_packet(eid, &source) {
-                broadcast_seen_packet(eid, 0x1a, &body);
-            }
-            broadcast_seen(eid, |_c| (0x24, hurt_anim(eid)));
-            mob_hurt_sound_eid(eid);
-            if dead {
-                let (mx, my, mz) = {
-                    let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    (p.0, p.1, p.2)
-                };
-                let et = m.etype;
-                kill_mob_memory_credit(eid, et, mx, my, mz);
-            }
+            // Vanilla `Witch.hurt`: an 85% resistance to the
+            // `witch_resistant_to` magic sources.
+            let hit = if flags.is_magic
+                && entity_spec_by_id(m.etype)
+                    .is_some_and(|spec| spec.name == "minecraft:witch")
+            {
+                amt * 0.15
+            } else {
+                amt
+            };
+            let _ = apply_mob_damage(
+                &m,
+                hit,
+                &source,
+                None,
+                MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+            );
             n += 1;
         }
     }

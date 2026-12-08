@@ -14116,7 +14116,6 @@ mod wire_mods_tests {
             eid,
             uuid: [0x77u8; 16],
             name: name.to_string(),
-            player_attack_damage_id: None,
             pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),

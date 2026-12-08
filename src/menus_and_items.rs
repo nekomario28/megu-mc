@@ -22880,37 +22880,17 @@ fn potion_apply_effect_to_mob(
         if dmg <= 0.0 {
             return;
         }
-        let (next_hp, dead) = {
-            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-            if *hp <= 0.0 {
-                return;
-            }
-            *hp -= dmg;
-            (*hp, *hp <= 0.0)
-        };
-        broadcast_seen(mob.eid, |_c| (0x24, hurt_anim(mob.eid)));
         let source = match owner {
             Some(eid) => DamageSource::new("indirect_magic").with_cause(eid),
             None => DamageSource::new("magic"),
         };
-        if let Some(body) = damage_event_packet(mob.eid, &source) {
-            broadcast_seen_packet(mob.eid, 0x1a, &body);
-        }
-        broadcast_mob_meta(mob.eid, 9, MetaValue::Float(next_hp.max(0.0)));
-        mob_hurt_sound_eid(mob.eid);
-        if dead {
-            let (mx, my, mz) = {
-                let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                (p.0, p.1, p.2)
-            };
-            let burning = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
-            mob_env_die(mob.eid, mob.etype, mx, my, mz, burning);
-            if remove_live_mob(mob.eid).is_some() {
-                live_mount_forget(mob.eid);
-                lk(mob_equipment()).remove(&mob.eid);
-                broadcast_seen_destroy(mob.eid);
-            }
-        }
+        let _ = apply_mob_damage(
+            mob,
+            dmg,
+            &source,
+            None,
+            MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+        );
     }
 }
 

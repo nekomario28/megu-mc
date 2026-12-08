@@ -1280,6 +1280,7 @@ pub(super) fn tick_effects(c: &Client) {
     // trigger run once it is released, below.
     let mut raid_omen_grants: Vec<i32> = Vec::new();
     let mut raid_omen_expiries: Vec<i32> = Vec::new();
+    let mut pending_damage: Vec<(f32, &'static str)> = Vec::new();
     let bad_omen_internal = live_effect_id("bad_omen");
     let raid_omen_internal = live_effect_id("raid_omen");
     // `LivingEntity#tickEffects` has no gamemode gate: a creative player's
@@ -1287,16 +1288,6 @@ pub(super) fn tick_effects(c: &Client) {
     // creative player cannot take is damage (`Player#isInvulnerableTo`), so
     // only the harmful arms below stand down.
     let damage_blocked = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-    // Precompute Resistance mitigation from the already-locked `ef` slice so
-    // Poison/Wither never re-acquire `c.effs` while the guard is held.
-    let resistance_factor = ef
-        .iter()
-        .filter(|e| e.left > 0 && e.id == 10)
-        .map(|e| i64::from(e.amp))
-        .max()
-        .map_or(1.0, |amp| {
-            ((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)
-        });
     for e in ef.iter_mut() {
         // `MobEffectInstance#tick` samples `shouldApplyEffectTickThisTick`
         // with the *remaining* duration and only then calls
@@ -1327,21 +1318,7 @@ pub(super) fn tick_effects(c: &Client) {
                     dirty2 |= next != *h;
                     *h = next;
                 } else if delta < 0.0 && !damage_blocked {
-                    // `HealOrHarmMobEffect.applyEffectTick` (`bru.a`):
-                    // `hurt(magic(), (float)(6 << amplifier))`. `magic`
-                    // bypasses armor but is reduced by Resistance and
-                    // Protection EPF and drains Absorption before real health.
-                    let taken = (f64::from(-delta)
-                        * resistance_factor
-                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
-                        as f32;
-                    let hp_damage = hurt_absorb(c, taken);
-                    if hp_damage > 0.0 {
-                        *h = (*h - hp_damage).max(0.0);
-                    }
-                    if taken > 0.0 {
-                        dirty2 = true;
-                    }
+                    pending_damage.push((-delta, "magic"));
                 }
                 e.left = 0;
             }
@@ -1355,43 +1332,15 @@ pub(super) fn tick_effects(c: &Client) {
                 }
             }
             18 => {
-                // `PoisonMobEffect.applyEffectTick` (`bsd.a` offsets 0..22):
-                // `if (getHealth() > 1.0F) hurt(magic(), 1.0F)`. `magic`
-                // bypasses armor but is reduced by Resistance and Protection
-                // EPF and drains Absorption before real health.
                 let iv = server_ticks(periodic_effect_interval(25, e.amp) as u64) as i32;
                 if duration % iv == 0 && *h > 1.0 && !damage_blocked {
-                    let taken = (f64::from(poison_damage(e.amp))
-                        * resistance_factor
-                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
-                        as f32;
-                    let hp_damage = hurt_absorb(c, taken);
-                    if hp_damage > 0.0 {
-                        *h = (*h - hp_damage).max(0.0);
-                    }
-                    if taken > 0.0 {
-                        dirty2 = true;
-                    }
+                    pending_damage.push((poison_damage(e.amp), "magic"));
                 }
             }
             19 => {
-                // `WitherMobEffect.applyEffectTick` (`bsj.a` offsets 0..13):
-                // `hurt(wither(), 1.0F)`. `wither` bypasses armor but is
-                // reduced by Resistance and Protection EPF and drains
-                // Absorption before real health.
                 let iv = server_ticks(periodic_effect_interval(40, e.amp) as u64) as i32;
                 if duration % iv == 0 && !damage_blocked {
-                    let taken = (f64::from(wither_damage(e.amp))
-                        * resistance_factor
-                        * (1.0 - 0.04 * enchant_epf(c, 0) as f64))
-                        as f32;
-                    let hp_damage = hurt_absorb(c, taken);
-                    if hp_damage > 0.0 {
-                        *h = (*h - hp_damage).max(0.0);
-                    }
-                    if taken > 0.0 {
-                        dirty2 = true;
-                    }
+                    pending_damage.push((wither_damage(e.amp), "wither"));
                 }
                 // A creative player is not knocked down by wither damage, so the
                 // death-protection arm below cannot fire for one either. The
@@ -1499,6 +1448,14 @@ pub(super) fn tick_effects(c: &Client) {
         if let Ok(mut w) = c.sock.lock() {
             let _ = send_packet(&mut w, 0x5d, health_pkt_c(*c.hp.lock().unwrap_or_else(|e| e.into_inner()), c));
         }
+    }
+    if !pending_damage.is_empty() {
+        drop(ef);
+        for (raw, damage_type) in pending_damage {
+            let source = crate::DamageSource::new(damage_type);
+            let _ = crate::player_hurt_apply(c, raw, &source, None);
+        }
+        ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
     }
     for id in &expired {
         ef.retain(|e| e.id != *id);

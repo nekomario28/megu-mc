@@ -363,13 +363,6 @@ pub(crate) fn mob_hurt_sound(mob: &Mob) {
     emit_entity_sound(mob, "hurt");
 }
 
-/// `mob_hurt_sound` for a caller already holding the mob's `pos` guard: the
-/// coordinates come out of that guard, so the emit path never re-locks the
-/// mutex this thread is holding.
-pub(crate) fn mob_hurt_sound_pos(mob: &Mob, x: f64, y: f64, z: f64) {
-    emit_entity_sound_at_pos(mob, "hurt", x, y, z);
-}
-
 /// `mob_death_sound` for a caller already holding the mob's `pos` guard.
 pub(crate) fn mob_death_sound_pos(mob: &Mob, x: f64, y: f64, z: f64) {
     emit_entity_sound_at_pos(mob, "death", x, y, z);

@@ -3477,7 +3477,6 @@ mod aeronautics_and_dim_bridge_tests {
             eid,
             uuid: [7u8; 16],
             name: name.to_string(),
-            player_attack_damage_id: None,
             pos: Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),

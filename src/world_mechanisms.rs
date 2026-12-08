@@ -5644,17 +5644,13 @@ fn apply_conduit_magic_damage(eid: i32, amount: f32) {
     let Some(accepted) = mob_melee_hurt_gate(&mob, amount) else {
         return;
     };
-    let hp = {
-        let mut current = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-        *current -= accepted;
-        *current
-    };
-    broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
-    mob_hurt_sound_eid(eid);
-    if hp <= 0.0 {
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-        kill_mob_memory_credit(eid, mob.etype, mx, my, mz);
-    }
+    let _ = apply_mob_damage(
+        &mob,
+        accepted,
+        &DamageSource::new("magic"),
+        None,
+        MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+    );
 }
 
 /// `CampfireBlock.SMOKE_DISTANCE` (1.21.1 `dgm.h`): how many blocks below a
@@ -12922,7 +12918,6 @@ fn world_mechanism_test_client(name: &str, eid: i32, uuid: [u8; 16], game_mode: 
         eid,
         uuid,
         name: name.to_string(),
-        player_attack_damage_id: None,
         pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
         teleport: Mutex::new(Default::default()),
         hp: Mutex::new(20.0),

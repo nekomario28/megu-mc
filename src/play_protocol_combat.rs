@@ -1486,23 +1486,17 @@ fn sweep_mobs_for_melee(
         };
         let accepted = live_wolf_armor_absorb(other, "player_attack", accepted);
         let damage = mob_melee_mitigate(other, accepted, 0);
-        let mut health = other.hp.lock().unwrap_or_else(|e| e.into_inner());
-        if *health <= 0.0 {
+        let source = DamageSource::new("player_attack")
+            .with_cause(me.eid)
+            .with_direct(me.eid);
+        let Some(next_hp) =
+            apply_mob_damage(other, damage, &source, None, MobDeathMode::Defer)
+        else {
             continue;
-        }
-        *health -= damage;
-        let hp_after = *health;
-        if hp_after <= 0.0 {
+        };
+        if next_hp <= 0.0 {
             dead.push((other.eid, other.etype, ox, oy, oz));
         }
-        drop(health);
-        let health_meta = mob_health_metadata(other.eid, hp_after.max(0.0));
-        broadcast_seen_packet(other.eid, 0x58, &health_meta);
-        let sweep_source = DamageSource::new("player_attack").with_cause(me.eid);
-        if let Some(body) = damage_event_packet(other.eid, &sweep_source) {
-            broadcast_seen_packet(other.eid, 0x1a, &body);
-        }
-        mob_hurt_sound(other);
         swept.push(other.eid);
     }
 }
@@ -1739,7 +1733,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     }
                     let vb = shield.blocked;
                     let landed = if vb { 0.0 } else { raw };
-                    let Some((dmg, starts_hurt_window)) = damage_after_invulnerability(v, landed)
+                    let Some((dmg, _starts_hurt_window)) = damage_after_invulnerability(v, landed)
                     else {
                         return PlayPacketControl::Skip;
                     };
@@ -1752,39 +1746,39 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         combat_note_damage(v);
                     }
                     *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.1;
-                    let mut h = v.hp.lock().unwrap_or_else(|e| e.into_inner());
-                    if *h <= 0.0 {
+                    if *lk(&v.hp) <= 0.0 {
                         return PlayPacketControl::Skip;
                     }
-                    *h = (*h
-                        - if vb {
-                            0.0
-                        } else {
-                            hurt_absorb(v, dmg_after_breach(v, dmg, 0, enchant_level(&held.2, 4)))
-                        })
-                    .max(0.0);
-                    if *h <= 0.0 {
-                        drop(h);
-                        totem_check(v);
-                        h = v.hp.lock().unwrap_or_else(|e| e.into_inner());
-                    }
-                    let hh = *h;
-                    drop(h);
+                    let hh = if vb {
+                        *lk(&v.hp)
+                    } else {
+                        let taken = dmg_after_breach(v, dmg, 0, enchant_level(&held.2, 4));
+                        let source = DamageSource::new("player_attack")
+                            .with_cause(me.eid)
+                            .with_direct(me.eid);
+                        player_hurt_apply_mitigated(v, taken, &source, Some(dmg))
+                    };
                     if !vb {
-                        damage_armor(v, dmg);
                         // Fire Aspect adds four seconds of independent burn
                         // time per level; `Entity.igniteForTicks` (`bsr.g`)
                         // never shortens a longer existing burn.
                         let fa = enchant_level(&held.2, 10);
                         if fa > 0 {
-                            let mut timers = player_fire_ticks()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            note_player_fire_ticks(
-                                &mut timers,
-                                v.eid,
-                                fire_aspect_duration_ticks(fa),
-                            );
+                            let became_on_fire = {
+                                let mut timers = player_fire_ticks()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let was_off = timers.get(&v.eid).copied().unwrap_or(0) <= 0;
+                                note_player_fire_ticks(
+                                    &mut timers,
+                                    v.eid,
+                                    fire_aspect_duration_ticks(fa),
+                                );
+                                was_off
+                            };
+                            if became_on_fire {
+                                sync_entity_fire_flag(v.eid, true);
+                            }
                         }
                         if dmg > 0.0 {
                             let (x, y, z, ..) = *v.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -1839,9 +1833,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         );
                     }
                     held_slot_resync(me);
-                    if starts_hurt_window && !vb && dmg > 0.0 {
-                        broadcast_player_attack_damage(v.eid, me.eid, victim_dim);
-                    }
                     let (pp, vp) = (
                         {
                             let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -1859,12 +1850,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         let dz = pp.2 - vp.2;
                         (dz.atan2(dx) * 57.2957763671875 - f64::from(vp.3)) as f32
                     };
-                    if let Ok(mut w) = v.sock.lock() {
-                        if !vb {
+                    if !vb {
+                        if let Ok(mut w) = v.sock.lock() {
                             let hurt_pkt = hurt_anim_yaw(v.eid, hurt_yaw);
                             let _ = send_packet(&mut w, 0x24, hurt_pkt);
                         }
-                        let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, v));
                     }
                     // vanilla `LivingEntity.knockback(0.4, dx, dz)` (`btn.p`
                     // offsets 0..18) scales by `(1 - knockback_resistance)`,
@@ -2012,7 +2002,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 } else {
                     1.0
                 };
-                let mut h = m.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let h = m.hp.lock().unwrap_or_else(|e| e.into_inner());
                 let raw_damage = if calc.smash_bonus == 0.0 {
                     melee_hit_damage(calc.base, calc.enchant_bonus, calc.charge, calc.critical)
                 } else {
@@ -2046,13 +2036,26 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     after_armor,
                     enchant_level(&held.2, 4),
                 );
-                if *h <= 0.0 || (damage <= 0.0 && !armor_absorbed) {
+                drop(h);
+                if damage <= 0.0 && !armor_absorbed {
                     return PlayPacketControl::Skip;
                 }
-                *h -= damage;
-                drop(h);
-                execute_note_last_attacker(m.eid, me.eid);
-                mob_hurt_sound(m);
+                let source = DamageSource::new("player_attack")
+                    .with_cause(me.eid)
+                    .with_direct(me.eid);
+                if damage > 0.0 {
+                    let Some(_) =
+                        apply_mob_damage(m, damage, &source, None, MobDeathMode::Defer)
+                    else {
+                        return PlayPacketControl::Skip;
+                    };
+                } else {
+                    if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                        return PlayPacketControl::Skip;
+                    }
+                    execute_note_last_attacker(m.eid, me.eid);
+                    mob_hurt_sound(m);
+                }
                 queue_mace_smash(me, &held, calc.mace_fall, m.eid, [mx2, my2, mz2]);
                 // Vanilla swords sweep even without Sweeping Edge.
                 if kind == 0 {
@@ -2083,10 +2086,15 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 // shortens a longer existing burn.
                 let fa = enchant_level(&held.2, 10);
                 if fa > 0 && !mob_fire_immune(m.etype) {
-                    let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
-                    *ft = (*ft).max(fire_aspect_duration_ticks(fa));
-                    drop(ft);
-                    broadcast_mob_meta(m.eid, 0, MetaValue::Byte(0x01));
+                    let became_on_fire = {
+                        let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_off = *ft <= 0;
+                        *ft = (*ft).max(fire_aspect_duration_ticks(fa));
+                        was_off
+                    };
+                    if became_on_fire {
+                        sync_entity_fire_flag(m.eid, true);
+                    }
                 }
                 if damage_held(me) {
                     let (pxx, pyy, pzz, ..) = {
@@ -2284,6 +2292,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
 }
 
 fn play_c2s_use_entity(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
+    let me = Arc::clone(cx.me);
+    with_inventory_resync(&me, || play_c2s_use_entity_inner(cx, b))
+}
+
+fn play_c2s_use_entity_inner(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
     let held_slot = *cx.held_slot;
     // `ServerboundInteractPacket` (`0x16`): `V entityId`, `V action`, that

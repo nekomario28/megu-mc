@@ -484,17 +484,13 @@ fn mob_apply_fall_landing(
     if damage <= 0.0 {
         return;
     }
-    let fatal = {
-        let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-        *hp -= damage;
-        *hp <= 0.0
-    };
-    if fatal {
-        mob_env_die(m.eid, m.etype, x, y, z, *lk(&m.fire_ticks) > 0);
-    } else {
-        broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
-        mob_hurt_sound_eid(m.eid);
-    }
+    let _ = apply_mob_damage(
+        m,
+        damage,
+        &DamageSource::new("fall"),
+        None,
+        MobDeathMode::Env { in_lava: false },
+    );
 }
 
 fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
@@ -1874,7 +1870,7 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
         {
             continue;
         }
-        *c.hp.lock().unwrap_or_else(|e| e.into_inner()) -= 5.0;
+        live_typed_damage(&c, 5.0, "lightning_bolt");
     }
     // `ServerLevel.tickChunk` skeleton trap: `doMobSpawning && nextDouble() <
     // effectiveDifficulty * 0.01 && !blockBelow.is(LIGHTNING_ROD)`.
@@ -1943,32 +1939,24 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
 /// mob for 8 s, and a lethal hit dies through the normal environmental lane
 /// (`mob_env_die`: drops but no XP unless a player recently hurt it).
 fn lightning_strike_damage(mob: &Mob, amount: f32, ignite: bool) {
-    record_mob_loot_damage_source(mob.eid, &DamageSource::new("lightning_bolt"));
-    let hp = {
-        let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-        *hp = (*hp - amount).max(0.0);
-        *hp
-    };
-    *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-    *mob.last_hurt_tick
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(TICK_IDX.load(Ordering::Relaxed));
-    broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
-    mob_hurt_sound_eid(mob.eid);
     if ignite {
-        *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(160) as i32;
+        let became_on_fire = {
+            let mut ft = mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+            let was_off = *ft <= 0;
+            *ft = server_ticks(160) as i32;
+            was_off
+        };
+        if became_on_fire {
+            sync_entity_fire_flag(mob.eid, true);
+        }
     }
-    if hp <= 0.0 {
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-        mob_env_die(
-            mob.eid,
-            mob.etype,
-            x,
-            y,
-            z,
-            *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0,
-        );
-    }
+    let _ = apply_mob_damage(
+        mob,
+        amount,
+        &DamageSource::new("lightning_bolt"),
+        None,
+        MobDeathMode::Env { in_lava: false },
+    );
 }
 
 /// The `/data`-visible entity fields a `thunderHit` conversion copies onto the
@@ -2621,10 +2609,14 @@ fn tick_environment_players(
                 let health = *h;
                 drop(h);
                 if health <= 0.0 {
-                    player_fire_ticks()
+                    let was_on_fire = player_fire_ticks()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .remove(&c.eid);
+                        .remove(&c.eid)
+                        .is_some_and(|t| t > 0);
+                    if was_on_fire {
+                        sync_entity_fire_flag(c.eid, false);
+                    }
                     w1_frozen_ticks()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -9141,21 +9133,13 @@ fn mob_fire_and_persistence_tick(window: &EntityTickingWindow) {
     for eid in outcome.fire_damaged {
         let mob = live.iter().find(|mob| mob.eid == eid);
         let Some(mob) = mob else { continue };
-        let hp = {
-            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-            *hp = (*hp - 1.0).max(0.0);
-            *hp
-        };
-        *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(TICK_IDX.load(Ordering::Relaxed));
-        broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
-        mob_hurt_sound_eid(eid);
-        if hp <= 0.0 && remove_live_mob(eid).is_some() {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-            mob_env_die(eid, mob.etype, x, y, z, true);
-            broadcast_seen_destroy(eid);
-        }
+        let _ = apply_mob_damage(
+            mob,
+            1.0,
+            &DamageSource::new("on_fire"),
+            None,
+            MobDeathMode::Env { in_lava: false },
+        );
     }
     if !outcome.pickups.is_empty() {
         let removed: HashSet<_> = outcome.pickups.iter().map(|pickup| pickup.item_eid).collect();
@@ -9433,26 +9417,18 @@ fn apply_entity_push_step_dim(
             } else {
                 false
             };
-            if accepted {
-                let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-                *hp -= dmg;
-                let dead = *hp <= 0.0;
-                drop(hp);
-                broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
-                mob_hurt_sound_eid(m.eid);
-                if dead {
-                    let (mx, my, mz, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    mob_env_die(
-                        m.eid,
-                        m.etype,
-                        mx,
-                        my,
-                        mz,
-                        *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0,
-                    );
-                    dead_by_cramming[idx] = true;
-                    continue;
-                }
+            if accepted
+                && apply_mob_damage(
+                    m,
+                    dmg,
+                    &DamageSource::new("cramming"),
+                    None,
+                    MobDeathMode::Env { in_lava: false },
+                )
+                .is_some_and(|hp| hp <= 0.0)
+            {
+                dead_by_cramming[idx] = true;
+                continue;
             }
             let [dx, dz] = mob_deltas[idx];
             if dx != 0.0 || dz != 0.0 {
@@ -9809,7 +9785,15 @@ fn commit_live_mob_dimension(
         let feet_state = mob_env.feet_state;
         let (in_water, in_lava) = (mob_env.in_water, mob_env.in_lava);
         if in_water {
-            *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            let extinguished = {
+                let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                let was_on = *ft > 0;
+                *ft = 0;
+                was_on
+            };
+            if extinguished {
+                sync_entity_fire_flag(m.eid, false);
+            }
         }
         // GP-1 hands vertical travel in fluids to LivingEntity.travel.
         if in_water || in_lava {
@@ -9893,15 +9877,29 @@ fn commit_live_mob_dimension(
             }
             if sun_burn && dim == DimId::Overworld {
                 let sunlight_burn = server_ticks(160) as i32;
-                let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
-                *fire_ticks = (*fire_ticks).max(sunlight_burn);
+                let became_on_fire = {
+                    let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                    let was_off = *fire_ticks <= 0;
+                    *fire_ticks = (*fire_ticks).max(sunlight_burn);
+                    was_off
+                };
+                if became_on_fire {
+                    sync_entity_fire_flag(m.eid, true);
+                }
             }
         }
         {
-            let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
-            let (remaining, fire_damage) =
-                fire_tick_update(*fire_ticks, tick, mob_fire_immune(m.etype));
-            *fire_ticks = remaining;
+            let (fire_damage, extinguished) = {
+                let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                let was_on = *fire_ticks > 0;
+                let (remaining, fire_damage) =
+                    fire_tick_update(*fire_ticks, tick, mob_fire_immune(m.etype));
+                *fire_ticks = remaining;
+                (fire_damage, was_on && remaining <= 0)
+            };
+            if extinguished {
+                sync_entity_fire_flag(m.eid, false);
+            }
             if fire_damage && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
                 damage += 1.0;
             }
@@ -9920,33 +9918,28 @@ fn commit_live_mob_dimension(
             damage += 1.0;
         }
         if damage > 0.0 {
-            let hp = {
-                let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-                *hp -= damage;
-                *hp
+            let env_src = if in_lava {
+                "lava"
+            } else if submerged {
+                "drown"
+            } else if reg.name_of(feet_state) == "minecraft:powder_snow" {
+                "freeze"
+            } else {
+                "in_wall"
             };
-            *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
-            let health_meta = mob_health_metadata(m.eid, hp.max(0.0));
-            broadcast_seen_packet(m.eid, 0x58, &health_meta);
-            // `mp` is this mob's `pos` guard, held across the whole iteration:
-            // the sound must fire with the coordinates already in hand, since
-            // the emit path cannot re-lock `pos` on the same thread.
-            let (sx, sy, sz, ..) = *mp;
-            mob_hurt_sound_pos(m, sx, sy, sz);
-            if hp <= 0.0 {
-                let (x, y, z, ..) = *mp;
-                drop(mp);
-                mob_env_die(
-                    m.eid,
-                    m.etype,
-                    x,
-                    y,
-                    z,
-                    in_lava || *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0,
-                );
+            drop(mp);
+            if apply_mob_damage(
+                m,
+                damage,
+                &DamageSource::new(env_src),
+                None,
+                MobDeathMode::Env { in_lava },
+            )
+            .is_some_and(|hp| hp <= 0.0)
+            {
                 continue;
             }
+            mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         }
 
         let position = (mp.0, mp.1, mp.2);
@@ -16359,17 +16352,7 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
     let Some(target) = target else { return false };
     let kind = entity_spec_by_id(target.etype).map_or("", |spec| spec.name);
     let (damage, knockback) = snowball_hit_effect(kind);
-    let hp = {
-        let mut hp = target.hp.lock().unwrap_or_else(|e| e.into_inner());
-        *hp = (*hp - damage).max(0.0);
-        *hp
-    };
-    *target.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-    *target.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(TICK_IDX.load(Ordering::Relaxed));
-    broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
-    mob_hurt_sound_eid(eid);
-    if knockback {
+    let kb_vec = if knockback {
         let length = (dx * dx + dz * dz).sqrt().max(0.01);
         let (kx, kz) = (dx / length * 0.5, dz / length * 0.5);
         let (x, y, z, yaw, pitch) = {
@@ -16378,15 +16361,33 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
             pos.2 += kz;
             *pos
         };
-        broadcast_seen(eid, |_| {
-            (0x5a, velocity_pkt(eid, (kx * 6400.0) as i16, 1600, (kz * 6400.0) as i16))
-        });
         broadcast_seen(eid, |_| (0x70, entity_teleport(eid, x, y, z, yaw, pitch, true)));
-    }
-    if hp <= 0.0 && remove_live_mob(eid).is_some() {
-        let (x, y, z, ..) = *target.pos.lock().unwrap_or_else(|e| e.into_inner());
-        mob_env_die(eid, target.etype, x, y, z, false);
-        broadcast_seen_destroy(eid);
+        Some([kx * 0.8, 0.2, kz * 0.8])
+    } else {
+        None
+    };
+    if damage > 0.0 {
+        let _ = apply_mob_damage(
+            &target,
+            damage,
+            &DamageSource::new("thrown"),
+            kb_vec,
+            MobDeathMode::Env { in_lava: false },
+        );
+    } else {
+        *target.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *target.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(TICK_IDX.load(Ordering::Relaxed));
+        broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
+        if let Some(body) = damage_event_packet(eid, &DamageSource::new("thrown")) {
+            broadcast_seen_packet(eid, 0x1a, &body);
+        }
+        if let Some([vx, vy, vz]) = kb_vec {
+            broadcast_seen(eid, |_| {
+                (0x5a, velocity_pkt(eid, (vx * 8000.0) as i16, (vy * 8000.0) as i16, (vz * 8000.0) as i16))
+            });
+        }
+        mob_hurt_sound_eid(eid);
     }
     true
 }
@@ -19437,7 +19438,10 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                 let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
                 register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
             } else {
-                register_dim_scheduled(dim, x, y, z, st);
+                let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
+                if !native_fluid_controlled {
+                    register_dim_scheduled(dim, x, y, z, st);
+                }
             }
             note_world_persist_dirty();
             dwal_note_block_set(dim, x, y, z, st);
@@ -19460,6 +19464,15 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                     boundary.insert(n);
                 }
             }
+        }
+        for &(x, y, z, old, st) in &changed {
+            block_updated_dim(dim, x, y, z);
+            if old != st {
+                update_neighbour_for_output_signal(dim, (x, y, z));
+            }
+        }
+        for &(nx, ny, nz) in &boundary {
+            block_updated_dim(dim, nx, ny, nz);
         }
         for (nx, ny, nz) in boundary {
             let ns = block_at_dim(dim, nx, ny, nz);
@@ -22807,7 +22820,7 @@ fn anvil_damage_state(reg: &crate::block_registry::BReg, state: u32) -> Option<O
 /// Use the same scheduled-block queue as leaf ticks, with the same persistent
 /// due/priority/suborder and (position, block identity) de-duplication.
 /// Booking the changed cell is essential for unsupported gravity placements.
-fn note_falling(x: i32, y: i32, z: i32) {
+fn note_falling_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
@@ -22816,25 +22829,29 @@ fn note_falling(x: i32, y: i32, z: i32) {
         if py <= MIN_Y || py >= MIN_Y + 384 {
             continue;
         }
-        let st = block_at(px, py, pz);
+        let st = block_at_dim(dim, px, py, pz);
         if reg.behaviour_of(st) != crate::block_registry::B_FALLING {
             continue;
         }
-        // Reserve first; no world write or falling entity is created until
-        // the native-style delayed callback is actually collected.
-        let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
-        block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .schedule(scheduled_ticks::ScheduledTick {
-                pos: (px, py, pz),
-                // Native ScheduledTick de-duplicates per block identity, independent
-                // of facing/waterlogged properties of the current state.
-                block: reg.state_of(reg.name_of(st), None),
-                due,
-                priority: 0,
-                sub_order,
-            });
+        if dim == DimId::Overworld {
+            // Reserve first; no world write or falling entity is created until
+            // the native-style delayed callback is actually collected.
+            let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+            block_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .schedule(scheduled_ticks::ScheduledTick {
+                    pos: (px, py, pz),
+                    // Native ScheduledTick de-duplicates per block identity, independent
+                    // of facing/waterlogged properties of the current state.
+                    block: reg.state_of(reg.name_of(st), None),
+                    due,
+                    priority: 0,
+                    sub_order,
+                });
+        } else if fallable_state(block_at_dim(dim, px, py - 1, pz)) {
+            spawn_fall_dim(dim, px, py, pz, st);
+        }
     }
 }
 
@@ -23232,24 +23249,13 @@ fn falling_tick() {
             let (mw, mh) = mob_dimensions(m.etype);
             let hw = f64::from(mw) * 0.5;
             if mx + hw > x0 && mx - hw < x1 && my + f64::from(mh) > y0 && my < y1 && mz + hw > z0 && mz - hw < z1 {
-                let hp = {
-                    let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-                    *hp -= dmg;
-                    *hp
-                };
-                *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                broadcast_seen(m.eid, |_| (0x24, hurt_anim(m.eid)));
-                let source = DamageSource::new(dmg_type);
-                if let Some(body) = damage_event_packet(m.eid, &source) {
-                    broadcast_seen_packet(m.eid, 0x1a, &body);
-                }
-                let health_meta = mob_health_metadata(m.eid, hp.max(0.0));
-                broadcast_seen_packet(m.eid, 0x58, &health_meta);
-                mob_hurt_sound_pos(&m, mx, my, mz);
-                if hp <= 0.0 {
-                    let burning = *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
-                    mob_env_die(m.eid, m.etype, mx, my, mz, burning);
-                }
+                let _ = apply_mob_damage(
+                    &m,
+                    dmg,
+                    &DamageSource::new(dmg_type),
+                    None,
+                    MobDeathMode::Env { in_lava: false },
+                );
             }
         }
     }
@@ -23427,17 +23433,17 @@ fn scaffolding_distance(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> u8 {
 /// Support loss is a neighbor update, not a periodic scan. Use the same
 /// compare-and-set that protects falling-block creation: repeated notifications
 /// and concurrent mutations may not duplicate drops.
-fn note_fragile_supports(x: i32, y: i32, z: i32) {
+fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let support = block_at(x, y, z);
+    let support = block_at_dim(dim, x, y, z);
     for (dir, (dx, dy, dz)) in LEAF_NEIGHBORS.iter().copied().enumerate() {
         let q = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
         if q.1 < MIN_Y || q.1 >= MIN_Y + 384 {
             continue;
         }
-        let state = block_at(q.0, q.1, q.2);
+        let state = block_at_dim(dim, q.0, q.1, q.2);
         let qname = reg.name_of(state);
         let toward = (dir as u8) ^ 1;
         if qname == "minecraft:pointed_dripstone"
@@ -23453,13 +23459,13 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
             if !above_supports {
                 let mut cy = q.1;
                 while cy >= MIN_Y {
-                    let cur = block_at(q.0, cy, q.2);
+                    let cur = block_at_dim(dim, q.0, cy, q.2);
                     if reg.name_of(cur) != "minecraft:pointed_dripstone"
                         || reg.get_prop(cur, "vertical_direction").as_deref() != Some("down")
                     {
                         break;
                     }
-                    spawn_fall(q.0, cy, q.2, cur);
+                    spawn_fall_dim(dim, q.0, cy, q.2, cur);
                     cy -= 1;
                 }
             }
@@ -23474,11 +23480,11 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                     break;
                 }
                 visited += 1;
-                let cur_state = block_at(cur_pos.0, cur_pos.1, cur_pos.2);
+                let cur_state = block_at_dim(dim, cur_pos.0, cur_pos.1, cur_pos.2);
                 if reg.name_of(cur_state) != "minecraft:scaffolding" {
                     continue;
                 }
-                let new_dist = scaffolding_distance(reg, DimId::Overworld, cur_pos.0, cur_pos.1, cur_pos.2);
+                let new_dist = scaffolding_distance(reg, dim, cur_pos.0, cur_pos.1, cur_pos.2);
                 let changed = if new_dist >= 7 {
                     let waterlogged =
                         reg.get_prop(cur_state, "waterlogged").as_deref() == Some("true");
@@ -23487,19 +23493,20 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                     } else {
                         0
                     };
-                    if set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, repl, Some(cur_state)) {
-                        note_block_update(
+                    if set_block_if_dim(dim, cur_pos.0, cur_pos.1, cur_pos.2, repl, Some(cur_state)) {
+                        note_block_update_dim(
+                            dim,
                             cur_pos.0,
                             cur_pos.1,
                             cur_pos.2,
-                            block_at(cur_pos.0, cur_pos.1, cur_pos.2),
+                            block_at_dim(dim, cur_pos.0, cur_pos.1, cur_pos.2),
                         );
                         if let Some(item) = reg
                             .block_drop(cur_state)
                             .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
                         {
                             drop_spawn_scattered(
-                                DimId::Overworld,
+                                dim,
                                 cur_pos.0 as f64 + 0.5,
                                 cur_pos.1 as f64 + 0.5,
                                 cur_pos.2 as f64 + 0.5,
@@ -23516,18 +23523,19 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                         false
                     }
                 } else {
-                    let below = block_at(cur_pos.0, cur_pos.1 - 1, cur_pos.2);
+                    let below = block_at_dim(dim, cur_pos.0, cur_pos.1 - 1, cur_pos.2);
                     let bottom = new_dist > 0 && reg.name_of(below) != "minecraft:scaffolding";
                     let mut next = reg.with_prop(cur_state, "distance", &new_dist.to_string());
                     next = reg.with_prop(next, "bottom", if bottom { "true" } else { "false" });
                     if next != cur_state
-                        && set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, next, Some(cur_state))
+                        && set_block_if_dim(dim, cur_pos.0, cur_pos.1, cur_pos.2, next, Some(cur_state))
                     {
-                        note_block_update(
+                        note_block_update_dim(
+                            dim,
                             cur_pos.0,
                             cur_pos.1,
                             cur_pos.2,
-                            block_at(cur_pos.0, cur_pos.1, cur_pos.2),
+                            block_at_dim(dim, cur_pos.0, cur_pos.1, cur_pos.2),
                         );
                         true
                     } else {
@@ -23543,7 +23551,7 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                         );
                         if np.1 >= MIN_Y
                             && np.1 < MIN_Y + 384
-                            && reg.name_of(block_at(np.0, np.1, np.2)) == "minecraft:scaffolding"
+                            && reg.name_of(block_at_dim(dim, np.0, np.1, np.2)) == "minecraft:scaffolding"
                         {
                             queue.push_back(np);
                         }
@@ -23556,18 +23564,18 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
         let loses = neighbor_loses_support(reg, state, toward, support)
             || (qname == "minecraft:sugar_cane"
                 && toward == 0
-                && !sugar_cane_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+                && !sugar_cane_can_survive(reg, dim, q.0, q.1, q.2))
             || (qname == "minecraft:cactus"
-                && !cactus_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+                && !cactus_can_survive(reg, dim, q.0, q.1, q.2))
             || (matches!(qname, "minecraft:bamboo" | "minecraft:bamboo_sapling")
                 && toward == 0
-                && !bamboo_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+                && !bamboo_can_survive(reg, dim, q.0, q.1, q.2))
             || (is_kelp
                 && toward == 0
-                && !kelp_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+                && !kelp_can_survive(reg, dim, q.0, q.1, q.2))
             || (reg.in_tag(state, "minecraft:crops")
                 && {
-                    let below = block_at(q.0, q.1 - 1, q.2);
+                    let below = block_at_dim(dim, q.0, q.1 - 1, q.2);
                     let below_name = reg.name_of(below);
                     let upper_pitcher = qname == "minecraft:pitcher_crop"
                         && reg.get_prop(state, "half").as_deref() == Some("upper")
@@ -23582,14 +23590,14 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
         } else {
             0
         };
-        if set_block_if(q.0, q.1, q.2, repl, Some(state)) {
-            note_block_update(q.0, q.1, q.2, repl);
+        if set_block_if_dim(dim, q.0, q.1, q.2, repl, Some(state)) {
+            note_block_update_dim(dim, q.0, q.1, q.2, repl);
             if let Some(item) = reg
                 .block_drop(state)
                 .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
             {
                 drop_spawn_scattered(
-                    DimId::Overworld,
+                    dim,
                     q.0 as f64 + 0.5,
                     q.1 as f64 + 0.5,
                     q.2 as f64 + 0.5,
@@ -23609,11 +23617,11 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
 /// Each actual state change re-enters `block_updated`, which already bounds
 /// recursion and drains deep update chains. Never hold a world lock across
 /// set_block_if, which itself sends block and packet updates.
-fn note_connected_shapes(x: i32, y: i32, z: i32) {
+fn note_connected_shapes_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let changed = block_at(x, y, z);
+    let changed = block_at_dim(dim, x, y, z);
     let mut wet = Vec::new();
     if waterlogged_source(changed) {
         wet.push((x, y, z));
@@ -23631,13 +23639,13 @@ fn note_connected_shapes(x: i32, y: i32, z: i32) {
         if q.1 < MIN_Y || q.1 >= MIN_Y + 384 {
             continue;
         }
-        let old = block_at(q.0, q.1, q.2);
+        let old = block_at_dim(dim, q.0, q.1, q.2);
         if waterlogged_source(old) {
             wet.push(q);
         }
         let name = reg.name_of(old);
         let above = if name.ends_with("_wall") {
-            block_at(q.0, q.1.wrapping_add(1), q.2)
+            block_at_dim(dim, q.0, q.1.wrapping_add(1), q.2)
         } else {
             0
         };
@@ -23647,33 +23655,33 @@ fn note_connected_shapes(x: i32, y: i32, z: i32) {
                 if direction <= 1 || !name.ends_with("_stairs") {
                     return None;
                 }
-                reg.stair_after_neighbors(old, q, |p| block_at(p.0, p.1, p.2))
+                reg.stair_after_neighbors(old, q, |p| block_at_dim(dim, p.0, p.1, p.2))
             });
         if let Some(new_state) = updated {
             // Avoid stale read/modified/written races: another update may have
             // touched this neighbor after `old` was read.
-            if set_block_if(q.0, q.1, q.2, new_state, Some(old)) {
-                note_block_update(q.0, q.1, q.2, new_state);
+            if set_block_if_dim(dim, q.0, q.1, q.2, new_state, Some(old)) {
+                note_block_update_dim(dim, q.0, q.1, q.2, new_state);
             }
         }
     }
-    schedule_waterlogged_positions(DimId::Overworld, wet);
+    schedule_waterlogged_positions(dim, wet);
 }
 
 /// Door halves are a paired shape: when the cell on a half's pairing side
 /// stops being the same door's other half it pops off, and while the pair is
 /// intact the interactive props mirror it (vanilla `DoorBlock.updateShape`).
-fn note_doors(x: i32, y: i32, z: i32) {
+fn note_doors_dim(dim: DimId, x: i32, y: i32, z: i32) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let changed = block_at(x, y, z);
+    let changed = block_at_dim(dim, x, y, z);
     for (dx, dy, dz, toward) in [(0i32, 1, 0, 0u8), (0, -1, 0, 1)] {
         let (qx, qy, qz) = (x + dx, y + dy, z + dz);
         if !(MIN_Y..MIN_Y + 384).contains(&qy) {
             continue;
         }
-        let st = block_at(qx, qy, qz);
+        let st = block_at_dim(dim, qx, qy, qz);
         let name = reg.name_of(st);
         if !name.ends_with("door") || name.ends_with("trapdoor") {
             continue;
@@ -23694,17 +23702,17 @@ fn note_doors(x: i32, y: i32, z: i32) {
                     next = reg.with_prop(next, p, &v);
                 }
             }
-            if next != st && set_block_if(qx, qy, qz, next, Some(st)) {
-                note_block_update(qx, qy, qz, next);
+            if next != st && set_block_if_dim(dim, qx, qy, qz, next, Some(st)) {
+                note_block_update_dim(dim, qx, qy, qz, next);
             }
-        } else if set_block_if(qx, qy, qz, 0, Some(st)) {
-            note_block_update(qx, qy, qz, 0);
+        } else if set_block_if_dim(dim, qx, qy, qz, 0, Some(st)) {
+            note_block_update_dim(dim, qx, qy, qz, 0);
             if let Some(item) = reg
                 .block_drop(st)
                 .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
             {
                 drop_spawn_scattered(
-                    DimId::Overworld,
+                    dim,
                     qx as f64 + 0.5,
                     qy as f64 + 0.5,
                     qz as f64 + 0.5,
@@ -23751,17 +23759,11 @@ fn note_coral_dry_out(dim: DimId, x: i32, y: i32, z: i32) {
 }
 
 fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    // A block losing its support falls. Checked here rather than by scanning, because this is
-    // called exactly when something under it changed. The support/door/shape cascades schedule
-    // into Overworld-keyed stores (block ticks, plugin cells, drop scatter), so they stay on the
-    // Overworld path; the neighbour scan below follows the written dimension.
-    if dim == DimId::Overworld {
-        note_falling(x, y, z);
-        note_fragile_supports(x, y, z);
-        note_connected_shapes(x, y, z);
-        note_doors(x, y, z);
-        note_coral_dry_out(dim, x, y, z);
-    }
+    note_falling_dim(dim, x, y, z);
+    note_fragile_supports_dim(dim, x, y, z);
+    note_connected_shapes_dim(dim, x, y, z);
+    note_doors_dim(dim, x, y, z);
+    note_coral_dry_out(dim, x, y, z);
     if let Some(reg) = breg() {
         // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
         // immediately resets and locks `tilt=none`.
@@ -45785,7 +45787,7 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 14, by + 1, bz, sc0);
         set_block_dim(dim, bx + 15, by + 1, bz, sc1);
         set_block_dim(dim, bx + 14, by, bz, air);
-        note_fragile_supports(bx + 14, by, bz);
+        note_fragile_supports_dim(DimId::Overworld, bx + 14, by, bz);
         assert_eq!(block_at_dim(dim, bx + 14, by + 1, bz), air);
         assert_eq!(block_at_dim(dim, bx + 15, by + 1, bz), air);
         // Wall button attaches to the wall behind `facing` (north -> south = 3).

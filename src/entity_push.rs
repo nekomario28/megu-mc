@@ -333,19 +333,18 @@ fn apply_entity_push_step(
         } else {
             false
         };
-        if accepted {
-            let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
-            *hp -= dmg;
-            let dead = *hp <= 0.0;
-            drop(hp);
-            broadcast_seen(m.eid, |_c| (0x24, hurt_anim(m.eid)));
-            mob_hurt_sound_eid(m.eid);
-            if dead {
-                let (mx, my, mz, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                mob_env_die(m.eid, m.etype, mx, my, mz, *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0);
-                dead_by_cramming[idx] = true;
-                continue;
-            }
+        if accepted
+            && apply_mob_damage(
+                m,
+                dmg,
+                &DamageSource::new("cramming"),
+                None,
+                MobDeathMode::Env { in_lava: false },
+            )
+            .is_some_and(|hp| hp <= 0.0)
+        {
+            dead_by_cramming[idx] = true;
+            continue;
         }
         let [dx, dz] = mob_deltas[idx];
         if dx != 0.0 || dz != 0.0 {
@@ -504,7 +503,6 @@ mod entity_push_tests {
             eid,
             uuid: [9u8; 16],
             name: format!("push_tester_{eid}"),
-            player_attack_damage_id: None,
             pos: Mutex::new((x, y, z, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),

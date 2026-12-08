@@ -2396,7 +2396,6 @@ struct Client {
     eid: i32,
     uuid: [u8; 16],
     name: String,
-    player_attack_damage_id: Option<i32>,
     pos: Mutex<(f64, f64, f64, f32, f32, bool)>,
     teleport: Mutex<connection_limits::TeleportSync>,
     hp: Mutex<f32>,
@@ -8330,22 +8329,6 @@ fn append_custom_dimension_types(config: &mut [(i64, Vec<u8>)]) {
 fn dim_type_entry_ids() -> &'static Mutex<HashMap<&'static str, i32>> {
     static IDS: OnceLock<Mutex<HashMap<&'static str, i32>>> = OnceLock::new();
     IDS.get_or_init(Mutex::default)
-}
-
-fn player_attack_damage_wire_id(config: &[(i64, Vec<u8>)]) -> Option<i32> {
-    let mut registry = None;
-    for (_, packet) in config.iter().filter(|(id, _)| *id == 0x07) {
-        let (name, body) = config_registry_header(packet)?;
-        if name == "minecraft:damage_type" && registry.replace(body).is_some() {
-            return None;
-        }
-    }
-    let mut matches = registry_wire_entries(registry?)?
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (name, _))| *name == "minecraft:player_attack");
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index as i32)
 }
 
 /// `minecraft:damage_type` registry name -> wire index for the merged config
@@ -20885,6 +20868,16 @@ fn sync_inventory_changes(me: &Client, before: &HashMap<i16, Stack>, after: &Has
     }
 }
 
+/// Snapshot `me.inv` around an interaction handler and echo every changed slot
+/// via `S2C_CONTAINER_SET_SLOT (0x15)` so no exit branch can leave ghost items.
+fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
+    let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let out = f();
+    let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sync_inventory_changes(me, &before, &after);
+    out
+}
+
 /// Vanilla `Inventory.add` followed by the dimension-correct overflow drop at
 /// the player's feet. Returns the inventory snapshot after the attempt.
 fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
@@ -21202,6 +21195,14 @@ fn use_air_item_from_hand(me: &Arc<Client>, hotbar: i16, hand: i64, seq: i64) {
 }
 
 fn play_c2s_use_item_for_hand(cx: &mut PlayPacketContext<'_>, body: &[u8]) -> PlayPacketControl {
+    let me = Arc::clone(cx.me);
+    with_inventory_resync(&me, || play_c2s_use_item_for_hand_inner(cx, body))
+}
+
+fn play_c2s_use_item_for_hand_inner(
+    cx: &mut PlayPacketContext<'_>,
+    body: &[u8],
+) -> PlayPacketControl {
     let mut rest = body;
     let Some(hand @ (0 | 1)) = read_varint(&mut rest) else {
         return PlayPacketControl::Skip;
@@ -22554,6 +22555,15 @@ fn play_c2s_world_interaction(
     b: &[u8],
 ) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
+    with_inventory_resync(&me, || play_c2s_world_interaction_inner(cx, pid, b))
+}
+
+fn play_c2s_world_interaction_inner(
+    cx: &mut PlayPacketContext<'_>,
+    pid: i64,
+    b: &[u8],
+) -> PlayPacketControl {
+    let me = Arc::clone(cx.me);
     let held_slot = *cx.held_slot;
     match pid {
         0x24 => {
@@ -23628,7 +23638,7 @@ fn play_c2s_world_interaction(
                 && crate::block_registry::breg().is_some_and(|reg| reg.is_air(block_at_dim(dim, tx, ty, tz)))
             {
                 let occupied = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-                    if mob.dim != dim || mob.etype != 30 {
+                    if mob.dim != dim || !etype_is(mob.etype, "end_crystal") {
                         return false;
                     }
                     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -28427,7 +28437,7 @@ mod connection_limits_wire_tests {
         let _guard = crate::world_guard();
 
         let mut config = captured_config_packets().unwrap();
-        let damage_id = player_attack_damage_wire_id(&config).unwrap();
+        let damage_id = effect_tests::player_attack_damage_wire_id(&config).unwrap();
         let files = [
             (
                 "data/minecraft/damage_type/player_attack.json",
@@ -28444,7 +28454,7 @@ mod connection_limits_wire_tests {
             registry_tests::build_registry_data_payloads([files]).unwrap()
         );
         merge_registry_overlays(&mut config, &overlays).unwrap();
-        assert_eq!(player_attack_damage_wire_id(&config), Some(damage_id));
+        assert_eq!(effect_tests::player_attack_damage_wire_id(&config), Some(damage_id));
         let (_, packet) = config
             .iter()
             .find(|(pid, packet)| {
@@ -31305,7 +31315,6 @@ mod p5c_live_tests {
             eid,
             uuid,
             name: name.to_string(),
-            player_attack_damage_id: None,
             pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
@@ -35518,7 +35527,6 @@ mod p8a_parity_protocol_tests {
             eid,
             uuid: [0x8au8; 16],
             name: name.to_string(),
-            player_attack_damage_id: None,
             pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
@@ -36182,7 +36190,6 @@ mod parity_58_c2s_tests {
             eid,
             uuid: [0x58u8; 16],
             name: name.to_string(),
-            player_attack_damage_id: None,
             pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),

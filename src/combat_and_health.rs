@@ -1719,10 +1719,17 @@ fn ignite_mob(eid: i32, ticks: u32) {
     if ticks == 0 {
         return;
     }
-    let mut map = lk(mob_fire_ticks());
-    let entry = map.entry(eid).or_insert(0);
-    if *entry < ticks {
-        *entry = ticks;
+    let became_on_fire = {
+        let mut map = lk(mob_fire_ticks());
+        let entry = map.entry(eid).or_insert(0);
+        let was_off = *entry == 0;
+        if *entry < ticks {
+            *entry = ticks;
+        }
+        was_off
+    };
+    if became_on_fire {
+        sync_entity_fire_flag(eid, true);
     }
 }
 /// The mob's remaining weapon/environmental burn, in server ticks.
@@ -1735,26 +1742,37 @@ fn mob_fire_ticks_of(eid: i32) -> u32 {
 }
 /// Vanilla water/rain extinguish (`Entity.isInWaterOrRain`): clears the burn.
 fn extinguish_mob_fire(eid: i32) {
-    lk(mob_fire_ticks()).remove(&eid);
+    let was_on_fire = lk(mob_fire_ticks()).remove(&eid).is_some_and(|t| t > 0);
+    if was_on_fire {
+        sync_entity_fire_flag(eid, false);
+    }
 }
 /// One server tick of burning on the map store: decrements cleanly, pays
 /// `1.0` HP every `MOB_BURN_TICK_GT` game ticks, never damages a fire-immune
 /// mob, and goes out in water or rain. Returns the fire damage for the tick.
 /// The per-tick driver is `mob_fire_and_persistence_tick_step`.
 pub(crate) fn tick_mob_fire(eid: i32, tick: u64, fire_immune: bool, wet: bool) -> bool {
-    let mut map = lk(mob_fire_ticks());
-    if wet {
-        map.remove(&eid);
-        return false;
-    }
-    let Some(entry) = map.get_mut(&eid) else {
-        return false;
+    let (damage, extinguished) = {
+        let mut map = lk(mob_fire_ticks());
+        if wet {
+            let was_on = map.remove(&eid).is_some_and(|t| t > 0);
+            (false, was_on)
+        } else {
+            let Some(entry) = map.get_mut(&eid) else {
+                return false;
+            };
+            let (remaining, damage) = fire_tick_update(*entry as i32, tick, fire_immune);
+            if remaining > 0 {
+                *entry = remaining as u32;
+                (damage, false)
+            } else {
+                map.remove(&eid);
+                (damage, true)
+            }
+        }
     };
-    let (remaining, damage) = fire_tick_update(*entry as i32, tick, fire_immune);
-    if remaining > 0 {
-        *entry = remaining as u32;
-    } else {
-        map.remove(&eid);
+    if extinguished {
+        sync_entity_fire_flag(eid, false);
     }
     damage
 }
@@ -8376,12 +8394,15 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
             .sum::<i64>()
     };
     if thorns > 0 && world_rng::next_u64() % 100 < (thorns * 15) as u64 {
-        *lk(&mob.hp) -= (1 + world_rng::next_u64() % 4) as f32;
-        *lk(&mob.hurt_at) = Instant::now();
-        *lk(&mob.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
-        execute_note_last_attacker(mob.eid, player.eid);
-        broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
-        mob_hurt_sound_eid(mob.eid);
+        let _ = apply_mob_damage(
+            mob,
+            (1 + world_rng::next_u64() % 4) as f32,
+            &DamageSource::new("thorns")
+                .with_cause(player.eid)
+                .with_direct(player.eid),
+            None,
+            MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+        );
     }
     if *lk(&player.hp) <= 0.0
         && GR_SHOW_DEATH_MESSAGES.load(Ordering::Relaxed) != 0
@@ -8557,30 +8578,6 @@ fn hurt_anim(eid: i32) -> Vec<u8> {
     write_varint(&mut p, eid as i64);
     p.extend_from_slice(&0f32.to_be_bytes());
     p
-}
-fn broadcast_player_attack_damage(victim: i32, attacker: i32, dim: DimId) {
-    // Fail closed: a client whose registry never yielded a damage-type wire id
-    // cannot decode this packet, so it is skipped rather than sent a 0.
-    let mut shared = None;
-    for client in client_snapshot().iter() {
-        let Some(damage_id) = client.player_attack_damage_id else {
-            continue;
-        };
-        if *lk(&client.dim) != dim || !(client.eid == victim || lk(&client.seen).contains(&victim))
-        {
-            continue;
-        }
-        let mut body = Vec::new();
-        write_varint(&mut body, i64::from(victim));
-        write_varint(&mut body, i64::from(damage_id));
-        // Minecraft's optional entity IDs encode the ID plus one, reserving zero for None.
-        write_varint(&mut body, i64::from(attacker) + 1);
-        write_varint(&mut body, i64::from(attacker) + 1);
-        body.push(0); // No explicit source position for an entity attack.
-        if let Ok(mut w) = client.sock.lock() {
-            let _ = send_broadcast_frame(&mut w, &mut shared, 0x1a, &body);
-        }
-    }
 }
 fn health_pkt(hp: f32, food: i32, sat: f32) -> Vec<u8> {
     let mut p = Vec::new();
@@ -9126,18 +9123,109 @@ fn player_hurt_hp_write(
     (*h, exhaustion)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MobDeathMode {
+    Kill(MobLootCredit),
+    Env { in_lava: bool },
+    Defer,
+}
+
+/// Broadcast `S2C_SET_ENTITY_DATA (0x58)` index 0 bit `0x01` (`on_fire`) to
+/// all viewers and, if `eid` is a player, to the player's own socket.
+pub(crate) fn sync_entity_fire_flag(eid: i32, on_fire: bool) {
+    let flags = if on_fire { 0x01 } else { 0x00 };
+    let pkt = encode_set_entity_data(eid, &[MetaEntry::new(0, MetaValue::Byte(flags))]);
+    broadcast_seen_packet(eid, 0x58, &pkt);
+    for c in client_snapshot() {
+        if c.eid == eid {
+            if let Ok(mut sock) = c.sock.lock() {
+                let _ = send_packet(&mut sock, 0x58, pkt);
+            }
+            break;
+        }
+    }
+}
+
+/// Canonical mob damage pipeline: updates `mob.hp` (clamped at 0), records
+/// hurt timestamps and loot damage source, broadcasts `S2C_DAMAGE_EVENT (0x1A)`,
+/// `0x24` hurt animation, `idx 9` health metadata, optional `0x5A` knockback,
+/// hurt sound, and routes lethal hits through `kill_mob_with_credit` / `mob_env_die`.
+pub(crate) fn apply_mob_damage(
+    mob: &Mob,
+    damage: f32,
+    source: &DamageSource<'_>,
+    kb: Option<[f64; 3]>,
+    death_mode: MobDeathMode,
+) -> Option<f32> {
+    if damage <= 0.0 {
+        return None;
+    }
+    let next_hp = {
+        let mut h = lk(&mob.hp);
+        if *h <= 0.0 {
+            return None;
+        }
+        *h = (*h - damage).max(0.0);
+        *h
+    };
+    *lk(&mob.hurt_at) = Instant::now();
+    *lk(&mob.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
+    record_mob_loot_damage_source(mob.eid, source);
+    if let Some(attacker) = source.cause.or(source.direct) {
+        execute_note_last_attacker(mob.eid, attacker);
+    }
+    broadcast_seen(mob.eid, |_| (0x24, hurt_anim(mob.eid)));
+    if let Some(body) = damage_event_packet(mob.eid, source) {
+        broadcast_seen_packet(mob.eid, 0x1a, &body);
+    }
+    let health_meta = mob_health_metadata(mob.eid, next_hp.max(0.0));
+    broadcast_seen_packet(mob.eid, 0x58, &health_meta);
+    if let Some([vx, vy, vz]) = kb {
+        let to_i16 = |v: f64| (v * 8000.0).clamp(-32768.0, 32767.0) as i16;
+        let pkt = velocity_pkt(mob.eid, to_i16(vx), to_i16(vy), to_i16(vz));
+        broadcast_seen(mob.eid, |_| (0x5a, pkt.clone()));
+    }
+    mob_hurt_sound(mob);
+    if next_hp <= 0.0 {
+        match death_mode {
+            MobDeathMode::Kill(credit) => {
+                let (mx, my, mz, ..) = *lk(&mob.pos);
+                kill_mob_with_credit(mob.eid, mob.etype, mx, my, mz, credit);
+            }
+            MobDeathMode::Env { in_lava } => {
+                let (mx, my, mz, ..) = *lk(&mob.pos);
+                let burning = in_lava || *lk(&mob.fire_ticks) > 0;
+                mob_env_die(mob.eid, mob.etype, mx, my, mz, burning);
+            }
+            MobDeathMode::Defer => {}
+        }
+    }
+    Some(next_hp)
+}
+
 /// The shared tail of a player hurt: the typed source's armor/enchantment
 /// mitigation, absorption, the hp write, the source-gated totem check, armor
 /// wear, the hurt/health packets to the victim's own socket and the protocol
 /// Damage Event to the victim and its trackers. `armor_basis` is the
 /// `hurtArmor` amount (`None` skips wear). Returns the post-totem hp.
-fn player_hurt_apply(
+pub(crate) fn player_hurt_apply(
     c: &Client,
     accepted: f32,
     source: &DamageSource<'_>,
     armor_basis: Option<f32>,
 ) -> f32 {
     let taken = damage_source_mitigated(c, accepted, source);
+    player_hurt_apply_mitigated(c, taken, source, armor_basis)
+}
+
+/// `player_hurt_apply` for callers that already computed post-mitigation
+/// `taken` damage (e.g. Breach mace hits).
+pub(crate) fn player_hurt_apply_mitigated(
+    c: &Client,
+    taken: f32,
+    source: &DamageSource<'_>,
+    armor_basis: Option<f32>,
+) -> f32 {
     let flags = damage_source_flags(source);
     let mut h = lk(&c.hp);
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
@@ -9164,6 +9252,12 @@ fn player_hurt_apply(
         let _ = send_packet(&mut w, 0x5d, health_pkt_c(hh, c));
     }
     broadcast_damage_event(c, source);
+    let hurt_sound = damage_effects_sound(
+        damage_type_profile(source.damage_type)
+            .as_ref()
+            .and_then(|p| p.effects.as_deref()),
+    );
+    broadcast_entity_sound(c.eid, hurt_sound, 7);
     hh
 }
 
@@ -9203,6 +9297,12 @@ fn player_hurt_apply_locked(
         );
     }
     broadcast_damage_event(c, source);
+    let hurt_sound = damage_effects_sound(
+        damage_type_profile(source.damage_type)
+            .as_ref()
+            .and_then(|p| p.effects.as_deref()),
+    );
+    broadcast_entity_sound(c.eid, hurt_sound, 7);
     hh
 }
 

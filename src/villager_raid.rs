@@ -4648,11 +4648,24 @@ fn live_utility_mob_tick(tick: u64) {
                 fluid_from_block(block).is_some_and(|fluid| fluid.kind == flowing_fluid::Kind::Water)
                     || waterlogged_source(block)
             });
-            let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
-            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-            let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Axolotl(AxolotlState::new(*hp)));
-            if let NativeUtilityState::Axolotl(axolotl) = state {
-                axolotl.tick(hydrated, &mut hp, 14.0);
+            let dmg = {
+                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tmp_hp = cur_hp;
+                let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Axolotl(AxolotlState::new(cur_hp)));
+                if let NativeUtilityState::Axolotl(axolotl) = state {
+                    axolotl.tick(hydrated, &mut tmp_hp, 14.0);
+                }
+                (cur_hp - tmp_hp).max(0.0)
+            };
+            if dmg > 0.0 {
+                let _ = apply_mob_damage(
+                    &mob,
+                    dmg,
+                    &DamageSource::new("dry_out"),
+                    None,
+                    MobDeathMode::Env { in_lava: false },
+                );
             }
         } else if Some(mob.etype) == snow_type {
             // `SnowGolem.aiStep`: `level().getBiome(blockPosition()).is(
@@ -4670,18 +4683,29 @@ fn live_utility_mob_tick(tick: u64) {
                 && reg.is_air(block_at_dim(mob.dim, bx, by, bz))
                 && reg.is_solid(block_at_dim(mob.dim, bx, by - 1, bz))
                 && world_griefing_enabled();
-            let place = if tick.is_multiple_of(20) {
+            let (place, dmg) = if tick.is_multiple_of(20) {
                 let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
                 let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
                 if let NativeUtilityState::Snow(_) = state {
-                    let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                    SnowGolemState::environment_tick(&mut hp, hot, snow_here)
+                    let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut tmp_hp = cur_hp;
+                    let place = SnowGolemState::environment_tick(&mut tmp_hp, hot, snow_here);
+                    (place, (cur_hp - tmp_hp).max(0.0))
                 } else {
-                    false
+                    (false, 0.0)
                 }
             } else {
-                snow_here
+                (snow_here, 0.0)
             };
+            if dmg > 0.0 {
+                let _ = apply_mob_damage(
+                    &mob,
+                    dmg,
+                    &DamageSource::new("on_fire"),
+                    None,
+                    MobDeathMode::Env { in_lava: false },
+                );
+            }
             if place {
                 let current = block_at_dim(mob.dim, bx, by, bz);
                 set_block_if_dim(mob.dim, bx, by, bz, reg.state_of("minecraft:snow", None), Some(current));

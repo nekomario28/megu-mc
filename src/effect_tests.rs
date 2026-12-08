@@ -50,6 +50,22 @@ fn armor_damage_honors_custom_maximum_and_breaks() {
     assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&5));
 }
 
+pub(crate) fn player_attack_damage_wire_id(config: &[(i64, Vec<u8>)]) -> Option<i32> {
+    let mut registry = None;
+    for (_, packet) in config.iter().filter(|(id, _)| *id == 0x07) {
+        let (name, body) = config_registry_header(packet)?;
+        if name == "minecraft:damage_type" && registry.replace(body).is_some() {
+            return None;
+        }
+    }
+    let mut matches = registry_wire_entries(registry?)?
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (name, _))| *name == "minecraft:player_attack");
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index as i32)
+}
+
 #[test]
 fn player_attack_damage_id_uses_the_replayed_registry_order() {
     fn registry(entries: &[&str]) -> (i64, Vec<u8>) {
@@ -117,7 +133,6 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         } else {
             format!("totem-test-{eid}")
         },
-        player_attack_damage_id: None,
         pos: Mutex::new((0.0, 70.0, 0.0, 0.0, 0.0, true)),
         teleport: Mutex::new(Default::default()),
         hp: Mutex::new(20.0),

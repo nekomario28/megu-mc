@@ -2739,22 +2739,13 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                     * (1.0 - 0.04 * mob_melee_epf(&mob) as f64))
                                     as f32;
                                 if dmg > 0.0 {
-                                    let dead = {
-                                        let mut hp =
-                                            mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                                        *hp -= dmg;
-                                        *hp <= 0.0
-                                    };
-                                    broadcast_seen(*eid, |_c| (0x24, hurt_anim(*eid)));
-                                    mob_hurt_sound_eid(*eid);
-                                    if dead {
-                                        let (x, y, z) = {
-                                            let p =
-                                                mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                                            (p.0, p.1, p.2)
-                                        };
-                                        kill_mob_memory_credit(*eid, mob.etype, x, y, z);
-                                    }
+                                    let _ = apply_mob_damage(
+                                        &mob,
+                                        dmg,
+                                        &DamageSource::new("magic"),
+                                        None,
+                                        MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+                                    );
                                 }
                             }
                         }
@@ -12243,8 +12234,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let cls: Vec<Arc<Client>> = client_snapshot();
                     if let Some(c) = cls.iter().find(|c| c.eid == eid) {
                         c.generic_kill_pending.store(true, Ordering::SeqCst);
-                        *c.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-                        if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x5d, health_pkt_c(0.0, c)); }
+                        let _ = live_typed_damage(c, f32::MAX, "generic_kill");
                         killed += 1;
                     } else if remove_non_mob_entity_by_eid(eid) {
                         killed += 1;
