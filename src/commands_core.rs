@@ -6233,43 +6233,45 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             ]
             .into_iter()
             .any(|(dx, dy, dz)| written_set.contains(&(x + dx, y + dy, z + dz)));
-            if has_written_neighbor {
-                if let Some(reg) = crate::block_registry::breg() {
-                    // `BaseRailBlock.neighborChanged`: unsupported rails over air
-                    // pop off during `/fill`'s second-pass neighbor notifications.
-                    if reg.in_tag(live_state, "minecraft:rails") {
-                    let below = block_at_dim(dim, x, y - 1, z);
-                    if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
-                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
-                        live_state = COMMAND_AIR_STATE;
-                    }
-                } else if reg.name_of(live_state) == "minecraft:soul_fire" {
-                    // `SoulFireBlock.canSurvive`: requires `#minecraft:soul_fire_base_blocks` below.
+            if let Some(reg) = crate::block_registry::breg() {
+                if reg.name_of(live_state) == "minecraft:soul_fire" {
+                    // `BaseFireBlock.onPlace` runs unconditionally during `setBlock`
+                    // (even on a 1x1x1 `/fill` or `/clone`), removing soul fire unless
+                    // `SoulFireBlock.canSurvive` sees `#minecraft:soul_fire_base_blocks` below.
                     let below = block_at_dim(dim, x, y - 1, z);
                     if !reg.in_tag(below, "minecraft:soul_fire_base_blocks") {
                         set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                         live_state = COMMAND_AIR_STATE;
                     }
-                } else if reg.in_tag(live_state, "minecraft:small_flowers") {
-                    // `FlowerBlock`/`BushBlock.mayPlaceOn`: requires `#minecraft:dirt` or
-                    // `minecraft:farmland` below (with `wither_rose` also accepting nether
-                    // soul/netherrack substrates).
-                    let below = block_at_dim(dim, x, y - 1, z);
-                    let bname = reg.name_of(below);
-                    let ok = reg.in_tag(below, "minecraft:dirt")
-                        || bname == "minecraft:farmland"
-                        || (reg.name_of(live_state) == "minecraft:wither_rose"
-                            && matches!(
-                                bname,
-                                "minecraft:netherrack"
-                                    | "minecraft:soul_sand"
-                                    | "minecraft:soul_soil"
-                            ));
-                    if !ok {
-                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
-                        live_state = COMMAND_AIR_STATE;
+                } else if has_written_neighbor {
+                    // `BaseRailBlock.neighborChanged`: unsupported rails over air
+                    // pop off during `/fill`'s second-pass neighbor notifications.
+                    if reg.in_tag(live_state, "minecraft:rails") {
+                        let below = block_at_dim(dim, x, y - 1, z);
+                        if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
+                            set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                            live_state = COMMAND_AIR_STATE;
+                        }
+                    } else if reg.in_tag(live_state, "minecraft:small_flowers") {
+                        // `FlowerBlock`/`BushBlock.mayPlaceOn`: requires `#minecraft:dirt` or
+                        // `minecraft:farmland` below (with `wither_rose` also accepting nether
+                        // soul/netherrack substrates).
+                        let below = block_at_dim(dim, x, y - 1, z);
+                        let bname = reg.name_of(below);
+                        let ok = reg.in_tag(below, "minecraft:dirt")
+                            || bname == "minecraft:farmland"
+                            || (reg.name_of(live_state) == "minecraft:wither_rose"
+                                && matches!(
+                                    bname,
+                                    "minecraft:netherrack"
+                                        | "minecraft:soul_sand"
+                                        | "minecraft:soul_soil"
+                                ));
+                        if !ok {
+                            set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                            live_state = COMMAND_AIR_STATE;
+                        }
                     }
-                }
                 }
             }
             note_block_update_dim(dim, x, y, z, live_state);

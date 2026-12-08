@@ -1308,6 +1308,253 @@ pub const BER_MAT_END_GATEWAY_CUBE: i32 = 211;
 /// Material id of the end-gateway beam column.
 pub const BER_MAT_END_GATEWAY_BEAM: i32 = 212;
 
+/// Logical per-part material role for a BER quad's `tint_index` slot.
+///
+/// The renderer resolves each role to its sheet and/or tint in the active
+/// appearance atlas without duplicating the catalogue's numeric material ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BerMaterialRole {
+    /// Primary family sheet (chest body/lid, bell body, enchanting/lectern
+    /// book cover, conduit base shell, decorated pot base/neck, brushable
+    /// block base, skull head, piston normal head, sign board, item-frame
+    /// backing, brewing bottle body).
+    Primary,
+    /// Dyed primary sheet/tint (bed wool, shulker box shell, banner flag).
+    DyedPrimary(BerDyeColor),
+    /// Structural frame, mount, pole, bracket, cage, or housing (bed frame,
+    /// sign post/chains/plank, banner pole/bar, bell mount, trial spawner
+    /// cage, vault housing, piston base, skull mount, item-frame border,
+    /// brewing stand base/arms).
+    Frame,
+    /// Secondary structural part (bed legs, shulker inner rim, brushable dust,
+    /// vault front grate, piston arm/head plate).
+    Secondary,
+    /// Accent or highlight detail (chest latch, bed pillow, shulker clasp,
+    /// bell clapper, enchanting book pages, lectern spine, pot lip, piston
+    /// sticky head, skull eyes/mouth, brewing bottle neck).
+    Accent,
+    /// Emissive or glowing part (glowing sign board, normal trial spawner /
+    /// vault active core, glow item frame backing, brewing stand blaze rod).
+    Emissive,
+    /// Ominous emissive core (ominous trial spawner / vault active core).
+    OminousEmissive,
+    /// Plain sign text glyph quads (`minecraft:font/ascii.png`, dyed).
+    SignText(BerDyeColor),
+    /// Glowing sign text glyph quads (`minecraft:font/ascii.png`, dyed).
+    SignTextGlow(BerDyeColor),
+    /// Conduit eye (`entity/conduit/open_eye.png` when active,
+    /// `entity/conduit/closed_eye.png` when inactive).
+    ConduitEye { active: bool },
+    /// Conduit rotating outer cage (`entity/conduit/cage.png`).
+    ConduitCage,
+    /// Decorated pot side/body (`entity/decorated_pot/decorated_pot_side.png`).
+    PotSide,
+    /// Decorated pot sherd face (`side` 0..4, `sherd` 0..16).
+    PotSherd { side: u8, sherd: u8 },
+    /// Cooking or displayed item slot (campfire item, brushable protruding
+    /// item, item-frame needle).
+    ItemSlot,
+    /// End portal / end gateway deep-space star surface (`entity/end_portal.png`).
+    EndPortal,
+    /// End gateway teleport beam (`entity/end_gateway_beam.png`).
+    EndGatewayBeam,
+}
+
+/// One per-quad material slot emitted by [`build_extended_ber_mesh`] or
+/// [`build_sign_ber_mesh_with_glyphs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BerMaterialSlotSpec {
+    pub material: u16,
+    pub role: BerMaterialRole,
+}
+
+impl BerMaterialSlotSpec {
+    pub const fn new(material: u16, role: BerMaterialRole) -> Self {
+        Self { material, role }
+    }
+}
+
+/// Return the per-quad material slot specifications for `kind` and `state`.
+///
+/// Covers 21/22 Vanilla 1.21.1 extended BER families (`Beacon` intentionally
+/// returns empty because its beam sections encode per-quad colour directly in
+/// the [`BER_PACKED_RGB_FLAG`] lane).
+pub fn ber_material_slot_specs(
+    kind: VanillaBerExtendedKind,
+    state: VanillaBerExtendedState,
+) -> Vec<BerMaterialSlotSpec> {
+    use BerMaterialRole as R;
+    use BerMaterialSlotSpec as S;
+    if state.kind() != kind {
+        return Vec::new();
+    }
+    match state {
+        VanillaBerExtendedState::Chest { chest, .. } => {
+            let (body, latch) = match chest {
+                BerChestKind::Normal => (10, 1),
+                BerChestKind::Trapped => (11, 13),
+                BerChestKind::Ender => (12, 14),
+            };
+            vec![S::new(body, R::Primary), S::new(latch, R::Accent)]
+        }
+        VanillaBerExtendedState::ShulkerBox { dye, .. } => {
+            let base = u16::try_from(dye.tint_index()).unwrap_or(100);
+            vec![
+                S::new(base, R::DyedPrimary(dye)),
+                S::new(base + 32, R::Secondary),
+                S::new(base + 48, R::Accent),
+            ]
+        }
+        VanillaBerExtendedState::Bed { dye, .. } => {
+            let wool = u16::try_from(dye.tint_index()).unwrap_or(114);
+            vec![
+                S::new(20, R::Frame),
+                S::new(21, R::Secondary),
+                S::new(22, R::Accent),
+                S::new(wool, R::DyedPrimary(dye)),
+            ]
+        }
+        VanillaBerExtendedState::Sign { .. } => vec![
+            S::new(30, R::Primary),
+            S::new(31, R::Emissive),
+            S::new(32, R::Frame),
+        ],
+        VanillaBerExtendedState::SignText { dye, .. }
+        | VanillaBerExtendedState::HangingSign { dye, .. } => {
+            let plain = u16::try_from(dye.tint_index()).unwrap_or(115);
+            let glow = 213 + dye as u16;
+            vec![
+                S::new(30, R::Primary),
+                S::new(31, R::Emissive),
+                S::new(32, R::Frame),
+                S::new(plain, R::SignText(dye)),
+                S::new(glow, R::SignTextGlow(dye)),
+            ]
+        }
+        VanillaBerExtendedState::Banner { dye, .. } => {
+            let flag = u16::try_from(dye.tint_index()).unwrap_or(100);
+            vec![S::new(33, R::Frame), S::new(flag, R::DyedPrimary(dye))]
+        }
+        VanillaBerExtendedState::Bell { .. } => vec![
+            S::new(34, R::Frame),
+            S::new(35, R::Primary),
+            S::new(36, R::Accent),
+        ],
+        VanillaBerExtendedState::EnchantingTable { .. } => {
+            vec![S::new(42, R::Primary), S::new(43, R::Accent)]
+        }
+        VanillaBerExtendedState::Beacon { .. } | VanillaBerExtendedState::BeaconSections { .. } => {
+            Vec::new()
+        }
+        VanillaBerExtendedState::Conduit { eye_open, .. } => vec![
+            S::new(47, R::Primary),
+            S::new(
+                48,
+                R::ConduitEye {
+                    active: ber_unit(eye_open) > 0.5,
+                },
+            ),
+            S::new(49, R::ConduitCage),
+        ],
+        VanillaBerExtendedState::Campfire { .. }
+        | VanillaBerExtendedState::CampfireFacing { .. } => vec![
+            S::new(55, R::ItemSlot),
+            S::new(56, R::ItemSlot),
+            S::new(57, R::ItemSlot),
+            S::new(58, R::ItemSlot),
+        ],
+        VanillaBerExtendedState::Lectern { .. } => {
+            vec![S::new(62, R::Primary), S::new(63, R::Accent)]
+        }
+        VanillaBerExtendedState::DecoratedPot { sherds, .. } => {
+            let mut slots = Vec::with_capacity(7);
+            slots.push(S::new(64, R::Primary));
+            slots.push(S::new(65, R::PotSide));
+            slots.push(S::new(66, R::Accent));
+            for (side, sherd) in sherds.iter().copied().enumerate() {
+                let clamped = sherd.min(15);
+                let mat = 140 + (side as u16) * 16 + u16::from(clamped);
+                slots.push(S::new(
+                    mat,
+                    R::PotSherd {
+                        side: side as u8,
+                        sherd: clamped,
+                    },
+                ));
+            }
+            slots
+        }
+        VanillaBerExtendedState::BrushableSand { item_id, .. }
+        | VanillaBerExtendedState::BrushableGravel { item_id, .. } => {
+            let base: u16 = if matches!(state, VanillaBerExtendedState::BrushableGravel { .. }) {
+                70
+            } else {
+                71
+            };
+            let dust = base + 2;
+            let item = 72 + item_id.min(15);
+            let mut slots = vec![S::new(base, R::Primary), S::new(item, R::ItemSlot)];
+            if dust != item {
+                slots.push(S::new(dust, R::Secondary));
+            }
+            slots
+        }
+        VanillaBerExtendedState::TrialSpawner { .. } => vec![
+            S::new(80, R::Frame),
+            S::new(81, R::Emissive),
+            S::new(82, R::OminousEmissive),
+        ],
+        VanillaBerExtendedState::Vault { .. } => vec![
+            S::new(84, R::Frame),
+            S::new(85, R::Secondary),
+            S::new(86, R::Emissive),
+            S::new(87, R::OminousEmissive),
+        ],
+        VanillaBerExtendedState::MovingPiston { .. }
+        | VanillaBerExtendedState::MovingPistonHead { .. } => vec![
+            S::new(90, R::Frame),
+            S::new(91, R::Secondary),
+            S::new(92, R::Primary),
+            S::new(93, R::Accent),
+        ],
+        VanillaBerExtendedState::Skull { skull, .. } => {
+            let head = match skull {
+                BerSkullKind::Player => 94,
+                BerSkullKind::Skeleton => 95,
+                BerSkullKind::WitherSkeleton => 96,
+                BerSkullKind::Zombie => 97,
+                BerSkullKind::Creeper => 98,
+                BerSkullKind::Piglin => 99,
+                BerSkullKind::EnderDragon => 100,
+            };
+            vec![
+                S::new(head, R::Primary),
+                S::new(101, R::Accent),
+                S::new(102, R::Frame),
+            ]
+        }
+        VanillaBerExtendedState::ItemFrame { .. } => vec![
+            S::new(110, R::Primary),
+            S::new(111, R::Emissive),
+            S::new(112, R::Frame),
+            S::new(113, R::ItemSlot),
+        ],
+        VanillaBerExtendedState::BrewingStand { .. } => vec![
+            S::new(120, R::Frame),
+            S::new(121, R::Emissive),
+            S::new(122, R::Primary),
+            S::new(123, R::Accent),
+        ],
+        VanillaBerExtendedState::EndPortal => {
+            vec![S::new(BER_MAT_END_PORTAL as u16, R::EndPortal)]
+        }
+        VanillaBerExtendedState::EndGateway { .. } => vec![
+            S::new(BER_MAT_END_GATEWAY_CUBE as u16, R::EndPortal),
+            S::new(BER_MAT_END_GATEWAY_BEAM as u16, R::EndGatewayBeam),
+        ],
+    }
+}
+
 /// Pack `0..=1` rgb into the [`BER_PACKED_RGB_FLAG`] lane so a per-quad
 /// colour survives a material resolving pass unchanged.
 pub fn ber_packed_rgb(rgb: [f32; 3]) -> i32 {
@@ -2541,6 +2788,33 @@ pub fn ber_sign_text_glyph_quads(
         }
     }
     emitted
+}
+
+/// Build a standing, wall, or hanging sign BER mesh with per-character glyph
+/// quads emitted by [`ber_sign_text_glyph_quads`] in place of solid text
+/// carrier strips, then rotated by `facing_yaw`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_sign_ber_mesh_with_glyphs(
+    wall: bool,
+    hanging: bool,
+    attached: bool,
+    glowing: bool,
+    facing_yaw: f32,
+    dye: BerDyeColor,
+    front_lines: &[&str],
+    back_lines: &[&str],
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    if hanging {
+        ber_hanging_sign_geometry(&mut mesh, wall, attached, glowing);
+    } else {
+        ber_sign_body(&mut mesh, wall, false);
+        let board = if glowing { 31 } else { 30 };
+        ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], board);
+    }
+    let _ = ber_sign_text_glyph_quads(&mut mesh, hanging, dye, front_lines, back_lines, glowing);
+    ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
+    mesh
 }
 
 
@@ -5741,5 +6015,232 @@ mod hanging_sign_tests {
         let back_count = mesh.quads.iter().filter(|q| q.normal[2] < -0.9).count();
         assert_eq!(front_count, 4);
         assert_eq!(back_count, 2);
+    }
+}
+
+#[cfg(test)]
+mod multi_material_ber_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn slot_set(kind: VanillaBerExtendedKind, state: VanillaBerExtendedState) -> HashSet<i32> {
+        ber_material_slot_specs(kind, state)
+            .into_iter()
+            .map(|spec| i32::from(spec.material))
+            .collect()
+    }
+
+    #[test]
+    fn multi_material_ber_slots_cover_21_of_22_kinds_and_every_emitted_quad() {
+        let mut covered = 0usize;
+        for kind in VANILLA_EXTENDED_BER_KINDS {
+            let state = default_extended_ber_state(kind);
+            let specs = ber_material_slot_specs(kind, state);
+            if kind == VanillaBerExtendedKind::Beacon {
+                assert!(specs.is_empty(), "beacon uses packed-RGB beam lane");
+                continue;
+            }
+            assert!(
+                !specs.is_empty(),
+                "expected multi-material slot specs for {kind:?}"
+            );
+            covered += 1;
+
+            let ids: HashSet<i32> = specs.iter().map(|s| i32::from(s.material)).collect();
+            assert_eq!(
+                ids.len(),
+                specs.len(),
+                "duplicate material ids in slot specs for {kind:?}"
+            );
+
+            let mesh = build_extended_ber_mesh(kind, state);
+            for quad in &mesh.quads {
+                assert!(
+                    ids.contains(&quad.tint_index),
+                    "{kind:?} emitted quad tint_index {} missing from slot specs {specs:?}",
+                    quad.tint_index
+                );
+            }
+        }
+        assert_eq!(covered, 21);
+    }
+
+    #[test]
+    fn upgraded_ber_families_assign_distinct_per_part_slots_and_roles() {
+        // Banner: pole/bar (Frame) vs dyed flag (DyedPrimary)
+        let banner_state = VanillaBerExtendedState::Banner {
+            wall: false,
+            sway_rad: 0.1,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Blue,
+        };
+        let banner_specs = ber_material_slot_specs(VanillaBerExtendedKind::Banner, banner_state);
+        assert!(banner_specs
+            .iter()
+            .any(|s| s.material == 33 && s.role == BerMaterialRole::Frame));
+        assert!(banner_specs.iter().any(|s| {
+            s.material == BerDyeColor::Blue.tint_index() as u16
+                && s.role == BerMaterialRole::DyedPrimary(BerDyeColor::Blue)
+        }));
+
+        // EnchantingTable: book covers (Primary) vs open pages (Accent)
+        let enc_state = VanillaBerExtendedState::EnchantingTable {
+            facing_yaw: 0.0,
+            book_yaw_rad: 0.5,
+            page_open: 0.8,
+        };
+        let enc_specs = ber_material_slot_specs(VanillaBerExtendedKind::EnchantingTable, enc_state);
+        assert_eq!(
+            enc_specs,
+            vec![
+                BerMaterialSlotSpec::new(42, BerMaterialRole::Primary),
+                BerMaterialSlotSpec::new(43, BerMaterialRole::Accent),
+            ]
+        );
+
+        // Bell: mount frame (Frame) vs bell body (Primary) vs clapper (Accent)
+        let bell_specs = ber_material_slot_specs(
+            VanillaBerExtendedKind::Bell,
+            default_extended_ber_state(VanillaBerExtendedKind::Bell),
+        );
+        assert_eq!(bell_specs.len(), 3);
+        assert_eq!(bell_specs[0].role, BerMaterialRole::Frame);
+        assert_eq!(bell_specs[1].role, BerMaterialRole::Primary);
+        assert_eq!(bell_specs[2].role, BerMaterialRole::Accent);
+
+        // Conduit: base shell vs active eye vs rotating cage
+        let conduit_state = VanillaBerExtendedState::Conduit {
+            cage_yaw_rad: 1.0,
+            eye_open: 1.0,
+        };
+        let conduit_specs = ber_material_slot_specs(VanillaBerExtendedKind::Conduit, conduit_state);
+        assert_eq!(
+            conduit_specs,
+            vec![
+                BerMaterialSlotSpec::new(47, BerMaterialRole::Primary),
+                BerMaterialSlotSpec::new(48, BerMaterialRole::ConduitEye { active: true }),
+                BerMaterialSlotSpec::new(49, BerMaterialRole::ConduitCage),
+            ]
+        );
+
+        // DecoratedPot: base/neck, body side, lip, plus 4 sherd faces
+        let pot_state = VanillaBerExtendedState::DecoratedPot {
+            facing: VanillaBerFacing::North,
+            wobble: 0.0,
+            sherds: [1, 2, 3, 4],
+        };
+        let pot_specs = ber_material_slot_specs(VanillaBerExtendedKind::DecoratedPot, pot_state);
+        assert_eq!(pot_specs.len(), 7);
+        let pot_mesh = build_extended_ber_mesh(VanillaBerExtendedKind::DecoratedPot, pot_state);
+        let pot_ids = slot_set(VanillaBerExtendedKind::DecoratedPot, pot_state);
+        assert!(pot_mesh.quads.iter().all(|q| pot_ids.contains(&q.tint_index)));
+
+        // TrialSpawner & Vault: frame vs normal/ominous cores
+        let ts_state = VanillaBerExtendedState::TrialSpawner {
+            spin_rad: 0.4,
+            active: true,
+            ominous: true,
+            mob_scale: 0.8,
+        };
+        let ts_mesh = build_extended_ber_mesh(VanillaBerExtendedKind::TrialSpawner, ts_state);
+        let ts_ids = slot_set(VanillaBerExtendedKind::TrialSpawner, ts_state);
+        assert!(ts_mesh.quads.iter().all(|q| ts_ids.contains(&q.tint_index)));
+
+        let vault_state = VanillaBerExtendedState::Vault {
+            spin_rad: 0.4,
+            active: true,
+            ominous: true,
+        };
+        let vault_mesh = build_extended_ber_mesh(VanillaBerExtendedKind::Vault, vault_state);
+        let vault_ids = slot_set(VanillaBerExtendedKind::Vault, vault_state);
+        assert!(vault_mesh.quads.iter().all(|q| vault_ids.contains(&q.tint_index)));
+
+        // ShulkerBox, Lectern, Campfire, Brushable, MovingPiston, Skull, EndGateway
+        for state in [
+            VanillaBerExtendedState::ShulkerBox {
+                open_progress: 0.5,
+                facing: VanillaBerFacing::Up,
+                dye: BerDyeColor::Cyan,
+            },
+            VanillaBerExtendedState::Lectern {
+                has_book: true,
+                facing: VanillaBerFacing::South,
+            },
+            VanillaBerExtendedState::CampfireFacing {
+                lit: true,
+                item_count: 4,
+                soul: false,
+                facing: VanillaBerFacing::East,
+            },
+            VanillaBerExtendedState::BrushableSand {
+                dusted: 3,
+                item_id: 5,
+                facing: VanillaBerFacing::Up,
+            },
+            VanillaBerExtendedState::BrushableGravel {
+                dusted: 2,
+                item_id: 0,
+                facing: VanillaBerFacing::Up,
+            },
+            VanillaBerExtendedState::MovingPistonHead {
+                facing: VanillaBerFacing::North,
+                progress: 0.5,
+                extending: true,
+                short_arm: false,
+                sticky: true,
+            },
+            VanillaBerExtendedState::Skull {
+                skull: BerSkullKind::EnderDragon,
+                wall: false,
+                yaw_deg: 45.0,
+                jaw_open: 0.4,
+            },
+            VanillaBerExtendedState::EndGateway {
+                spin_rad: 0.2,
+                active: true,
+            },
+        ] {
+            let kind = state.kind();
+            let mesh = build_extended_ber_mesh(kind, state);
+            let ids = slot_set(kind, state);
+            assert!(!mesh.quads.is_empty(), "{kind:?} should emit quads");
+            assert!(
+                mesh.quads.iter().all(|q| ids.contains(&q.tint_index)),
+                "{kind:?} emitted quad tint_index outside slot specs"
+            );
+        }
+    }
+
+    #[test]
+    fn build_sign_ber_mesh_with_glyphs_covers_standing_and_hanging_slots() {
+        let state = VanillaBerExtendedState::SignText {
+            wall: false,
+            hanging: true,
+            glowing: true,
+            facing_yaw: 0.0,
+            dye: BerDyeColor::Yellow,
+            front_lines: 2,
+            back_lines: 1,
+        };
+        let mesh = build_sign_ber_mesh_with_glyphs(
+            false,
+            true,
+            false,
+            true,
+            0.0,
+            BerDyeColor::Yellow,
+            &["Hello", "World"],
+            &["Back"],
+        );
+        let ids = slot_set(VanillaBerExtendedKind::Sign, state);
+        let glow_text_mat = 213 + BerDyeColor::Yellow as i32;
+        // "Hello"(5) + "World"(5) + "Back"(4) = 14 glyph quads.
+        let glyph_quads = mesh
+            .quads
+            .iter()
+            .filter(|q| q.tint_index == glow_text_mat)
+            .count();
+        assert_eq!(glyph_quads, 14);
+        assert!(mesh.quads.iter().all(|q| ids.contains(&q.tint_index)));
     }
 }

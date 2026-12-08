@@ -55,6 +55,7 @@ pub mod vfx_engine;
 pub mod visibility;
 pub mod voxel_dda_shadows;
 pub mod wgsl_common;
+pub mod world_lines;
 
 #[cfg(test)]
 mod tests;

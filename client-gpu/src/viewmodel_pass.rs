@@ -3092,6 +3092,252 @@ fn unit_interval(value: f32) -> f32 {
     finite_or(value, 0.0).clamp(0.0, 1.0)
 }
 
+
+// ---------------------------------------------------------------------------
+// First-person filled map rendering (Vanilla `ItemInHandRenderer` + `MapRenderer`)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `MapRenderer` canvas width and height in map texels (`128 × 128`).
+pub const FILLED_MAP_CANVAS_SIZE: f32 = 128.0;
+
+/// Vanilla `ItemInHandRenderer.renderMap` parchment border minimum (`-7.0`).
+pub const FILLED_MAP_PARCHMENT_MIN: f32 = -7.0;
+
+/// Vanilla `ItemInHandRenderer.renderMap` parchment border maximum (`135.0`).
+pub const FILLED_MAP_PARCHMENT_MAX: f32 = 135.0;
+
+/// Vanilla `MapRenderer.MapInstance.draw` Z offset (`-0.01`) placing the
+/// 128×128 map canvas slightly in front of the parchment background.
+pub const FILLED_MAP_CANVAS_Z_OFFSET: f32 = -0.01;
+
+/// Vanilla `ItemInHandRenderer.renderMap` uniform map scale (`0.38F`).
+pub const FILLED_MAP_SCALE: f32 = 0.38;
+
+/// Vanilla `ItemInHandRenderer.renderMap` texel-to-unit scale (`1.0 / 128.0`).
+pub const FILLED_MAP_PIXEL_SCALE: f32 = 0.007_812_5;
+
+/// Total vertices written by [`build_filled_map_geometry`] (4 parchment + 4 canvas).
+pub const FILLED_MAP_VERTEX_COUNT: usize = 8;
+
+/// Total indices written by [`build_filled_map_geometry`] (6 parchment + 6 canvas).
+pub const FILLED_MAP_INDEX_COUNT: usize = 12;
+
+/// First-person pose branch for a held `minecraft:filled_map`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FilledMapPoseKind {
+    /// Vanilla `ItemInHandRenderer.renderTwoHandedMap` (main-hand map with empty offhand).
+    TwoHanded {
+        /// Player camera pitch in degrees (`-90.0` looking up .. `+90.0` looking down).
+        pitch_degrees: f32,
+    },
+    /// Vanilla `ItemInHandRenderer.renderOneHandedMap` (map held in one hand alongside another item).
+    OneHanded {
+        /// Which arm holds the map (`HandArm::Right` or `HandArm::Left`).
+        arm: HandArm,
+    },
+}
+
+/// Geometry summary returned by [`build_filled_map_geometry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilledMapGeometryInfo {
+    /// Total vertices emitted (`FILLED_MAP_VERTEX_COUNT`).
+    pub vertex_count: usize,
+    /// Total indices emitted (`FILLED_MAP_INDEX_COUNT`).
+    pub index_count: usize,
+    /// Start index of the parchment background quad in the index buffer.
+    pub parchment_first_index: usize,
+    /// Index count for the parchment background quad (`6`).
+    pub parchment_index_count: usize,
+    /// Start index of the 128×128 map canvas quad in the index buffer.
+    pub canvas_first_index: usize,
+    /// Index count for the 128×128 map canvas quad (`6`).
+    pub canvas_index_count: usize,
+    /// Flattened summary pose of the map transform chain.
+    pub pose: ViewmodelPose,
+}
+
+/// Returns `true` when `item_name` identifies a Vanilla filled map item.
+pub fn is_filled_map_item(item_name: Option<&str>) -> bool {
+    matches!(item_name, Some("minecraft:filled_map" | "filled_map"))
+}
+
+/// Vanilla `ItemInHandRenderer.calculateMapTilt(float pitch)`:
+///
+/// ```text
+/// float g = clamp(1.0 - pitch / 45.0 + 0.1, 0.0, 1.0);
+/// return -cos(g * PI) * 0.5 + 0.5;
+/// ```
+///
+/// Returns `1.0` when looking horizontally or upward (`pitch <= 4.5°`) and
+/// smoothly eases to `0.0` as the player looks downward (`pitch >= 49.5°`).
+pub fn calculate_map_tilt(pitch_degrees: f32) -> f32 {
+    let pitch = finite_or(pitch_degrees, 0.0);
+    let g = (1.0 - pitch / 45.0 + 0.1).clamp(0.0, 1.0);
+    -(g * PI).cos() * 0.5 + 0.5
+}
+
+/// Build the Vanilla `ItemInHandRenderer` `PoseStack` chain for a first-person
+/// filled map in either two-handed or one-handed pose, including the final
+/// `renderMap` canvas orientation and `1/128` pixel scale.
+pub fn filled_map_transform_chain(
+    pose_kind: FilledMapPoseKind,
+    equip_progress: f32,
+    swing_progress: f32,
+) -> HandTransformChain {
+    let equip = unit_interval(equip_progress);
+    let swing = unit_interval(swing_progress);
+    let mut chain = HandTransformChain::new();
+
+    match pose_kind {
+        FilledMapPoseKind::TwoHanded { pitch_degrees } => {
+            let f = swing.sqrt();
+            let g = -0.2 * (swing * PI).sin();
+            let h = -0.4 * (f * PI).sin();
+            chain.push(HandTransformOp::Translate([0.0, -g * 0.5, h]));
+            let tilt = calculate_map_tilt(pitch_degrees);
+            chain.push(HandTransformOp::Translate([
+                0.0,
+                0.04 + equip * -1.2 + tilt * -0.5,
+                -0.72,
+            ]));
+            chain.push(HandTransformOp::RotateX(radians(tilt * -85.0)));
+            let j = (f * PI).sin();
+            chain.push(HandTransformOp::RotateX(radians(j * 20.0)));
+            chain.push(HandTransformOp::Scale([2.0, 2.0, 2.0]));
+        }
+        FilledMapPoseKind::OneHanded { arm } => {
+            let sign = arm.sign();
+            chain.push(HandTransformOp::Translate([sign * 0.125, -0.125, 0.0]));
+            chain.push(HandTransformOp::Translate([
+                sign * 0.51,
+                -0.08 + equip * -1.2,
+                -0.75,
+            ]));
+            let g = swing.sqrt();
+            let h = (g * PI).sin();
+            let i = -0.5 * h;
+            let j = 0.4 * (g * TAU).sin();
+            let k = -0.3 * (swing * PI).sin();
+            chain.push(HandTransformOp::Translate([sign * i, j - 0.3 * h, k]));
+            chain.push(HandTransformOp::RotateX(radians(h * -45.0)));
+            chain.push(HandTransformOp::RotateY(radians(sign * h * -30.0)));
+        }
+    }
+
+    // Vanilla `ItemInHandRenderer.renderMap` canvas orientation & scale.
+    chain.push(HandTransformOp::RotateY(PI));
+    chain.push(HandTransformOp::RotateZ(PI));
+    chain.push(HandTransformOp::Scale([FILLED_MAP_SCALE; 3]));
+    chain.push(HandTransformOp::Translate([-0.5, -0.5, 0.0]));
+    chain.push(HandTransformOp::Scale([FILLED_MAP_PIXEL_SCALE; 3]));
+    chain
+}
+
+/// Convert a `[u0, v0, u1, v1]` rect into the 4 per-corner UVs matching
+/// Vanilla `ItemInHandRenderer.renderMap` and `MapRenderer.MapInstance.draw`
+/// vertex order: bottom-left, bottom-right, top-right, top-left.
+pub fn filled_map_uv_corners(rect: [f32; 4]) -> [[f32; 2]; 4] {
+    let valid = rect.iter().all(|v| v.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3];
+    let [u0, v0, u1, v1] = if valid { rect } else { [0.0, 0.0, 1.0, 1.0] };
+    [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]
+}
+
+/// Build the first-person filled map geometry (parchment background quad +
+/// 128×128 map canvas quad) transformed into camera space via
+/// [`filled_map_transform_chain`].
+///
+/// Emits 8 vertices and 12 indices:
+/// - Indices `0..6`: parchment background spanning `[-7, 135] × [-7, 135]` at `z = 0.0`.
+/// - Indices `6..12`: 128×128 map canvas spanning `[0, 128] × [0, 128]` at `z = -0.01`.
+///
+/// Returns `None` if `vertices`/`indices` lack capacity or if any transformed
+/// vertex position is non-finite.
+#[allow(clippy::too_many_arguments)]
+pub fn build_filled_map_geometry(
+    pose_kind: FilledMapPoseKind,
+    equip_progress: f32,
+    swing_progress: f32,
+    parchment_uv_rect: [f32; 4],
+    canvas_uv_rect: [f32; 4],
+    vertices: &mut [ViewmodelVertex],
+    indices: &mut [u16],
+) -> Option<FilledMapGeometryInfo> {
+    if vertices.len() < FILLED_MAP_VERTEX_COUNT || indices.len() < FILLED_MAP_INDEX_COUNT {
+        return None;
+    }
+
+    let chain = filled_map_transform_chain(pose_kind, equip_progress, swing_progress);
+    let transform = chain.compose();
+
+    let mut writer = GeometryWriter {
+        vertices,
+        indices,
+        vertex_count: 0,
+        index_count: 0,
+    };
+
+    let p_min = FILLED_MAP_PARCHMENT_MIN;
+    let p_max = FILLED_MAP_PARCHMENT_MAX;
+    let parchment_corners = [
+        [p_min, p_max, 0.0],
+        [p_max, p_max, 0.0],
+        [p_max, p_min, 0.0],
+        [p_min, p_min, 0.0],
+    ];
+    let parchment_first_index = writer.index_count;
+    writer.append_uv_quad(
+        parchment_corners,
+        filled_map_uv_corners(parchment_uv_rect),
+        [1.0; 4],
+    );
+    let parchment_index_count = writer.index_count - parchment_first_index;
+
+    let size = FILLED_MAP_CANVAS_SIZE;
+    let z = FILLED_MAP_CANVAS_Z_OFFSET;
+    let canvas_corners = [
+        [0.0, size, z],
+        [size, size, z],
+        [size, 0.0, z],
+        [0.0, 0.0, z],
+    ];
+    let canvas_first_index = writer.index_count;
+    writer.append_uv_quad(
+        canvas_corners,
+        filled_map_uv_corners(canvas_uv_rect),
+        [1.0; 4],
+    );
+    let canvas_index_count = writer.index_count - canvas_first_index;
+
+    for vertex in &mut writer.vertices[..writer.vertex_count] {
+        vertex.position = transform.transform_point(vertex.position);
+        if !vertex.position.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+    }
+
+    let mut pose = transform.summary_pose();
+    for value in pose
+        .translation
+        .iter_mut()
+        .chain(pose.rotation.iter_mut())
+        .chain(pose.scale.iter_mut())
+    {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
+    }
+
+    Some(FilledMapGeometryInfo {
+        vertex_count: writer.vertex_count,
+        index_count: writer.index_count,
+        parchment_first_index,
+        parchment_index_count,
+        canvas_first_index,
+        canvas_index_count,
+        pose,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4775,5 +5021,110 @@ mod tests {
         vm.use_duration_ticks = 28.0;
         vm.use_ticks = 12.5;
         assert_eq!(item_predicate_value(&vm, "pull"), Some(0.5));
+    }
+
+    #[test]
+    fn filled_map_tilt_matches_vanilla_curve() {
+        // Horizontal or looking up clamps g to 1.0 -> tilt = 1.0.
+        assert!((calculate_map_tilt(0.0) - 1.0).abs() < 1e-6);
+        assert!((calculate_map_tilt(-45.0) - 1.0).abs() < 1e-6);
+        // Looking down >= 49.5° clamps g to 0.0 -> tilt = 0.0.
+        assert!((calculate_map_tilt(49.5) - 0.0).abs() < 1e-6);
+        assert!((calculate_map_tilt(90.0) - 0.0).abs() < 1e-6);
+        // Mid-slope pitch = 27.0° -> g = 1.0 - 0.6 + 0.1 = 0.5 -> tilt = 0.5.
+        assert!((calculate_map_tilt(27.0) - 0.5).abs() < 1e-6);
+        // Non-finite pitch falls back to 0.0° -> tilt = 1.0.
+        assert!((calculate_map_tilt(f32::NAN) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn filled_map_two_handed_and_one_handed_geometry_and_uvs() {
+        let mut vertices = [ViewmodelVertex::ZERO; VIEWMODEL_MAX_VERTICES];
+        let mut indices = [0u16; VIEWMODEL_MAX_INDICES];
+
+        let parchment_uv = [0.0, 0.0, 0.5, 0.5];
+        let canvas_uv = [0.5, 0.5, 1.0, 1.0];
+
+        let Some(two_hand) = build_filled_map_geometry(
+            FilledMapPoseKind::TwoHanded {
+                pitch_degrees: 27.0,
+            },
+            0.0,
+            0.0,
+            parchment_uv,
+            canvas_uv,
+            &mut vertices,
+            &mut indices,
+        ) else {
+            panic!("two-handed filled map geometry must build");
+        };
+        assert_eq!(two_hand.vertex_count, FILLED_MAP_VERTEX_COUNT);
+        assert_eq!(two_hand.index_count, FILLED_MAP_INDEX_COUNT);
+        assert_eq!(two_hand.parchment_first_index, 0);
+        assert_eq!(two_hand.parchment_index_count, 6);
+        assert_eq!(two_hand.canvas_first_index, 6);
+        assert_eq!(two_hand.canvas_index_count, 6);
+        // Parchment UVs on vertices 0..4, canvas UVs on vertices 4..8.
+        assert_eq!(vertices[0].uv, [0.0, 0.5]);
+        assert_eq!(vertices[2].uv, [0.5, 0.0]);
+        assert_eq!(vertices[4].uv, [0.5, 1.0]);
+        assert_eq!(vertices[6].uv, [1.0, 0.5]);
+        // Two-handed map is centered on X = 0 when not swinging.
+        let parchment_center_x: f32 = vertices[..4].iter().map(|v| v.position[0]).sum::<f32>() / 4.0;
+        assert!(parchment_center_x.abs() < 1e-4);
+
+        // One-handed right vs left arms mirror X offset.
+        let mut right_verts = [ViewmodelVertex::ZERO; FILLED_MAP_VERTEX_COUNT];
+        let mut right_idx = [0u16; FILLED_MAP_INDEX_COUNT];
+        let mut left_verts = [ViewmodelVertex::ZERO; FILLED_MAP_VERTEX_COUNT];
+        let mut left_idx = [0u16; FILLED_MAP_INDEX_COUNT];
+
+        let Some(right_info) = build_filled_map_geometry(
+            FilledMapPoseKind::OneHanded {
+                arm: HandArm::Right,
+            },
+            0.0,
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            &mut right_verts,
+            &mut right_idx,
+        ) else {
+            panic!("right one-handed filled map must build");
+        };
+        let Some(left_info) = build_filled_map_geometry(
+            FilledMapPoseKind::OneHanded { arm: HandArm::Left },
+            0.0,
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            &mut left_verts,
+            &mut left_idx,
+        ) else {
+            panic!("left one-handed filled map must build");
+        };
+        let right_cx: f32 = right_verts[..4].iter().map(|v| v.position[0]).sum::<f32>() / 4.0;
+        let left_cx: f32 = left_verts[..4].iter().map(|v| v.position[0]).sum::<f32>() / 4.0;
+        assert!(right_cx > 0.2, "right-hand map must sit on +X side");
+        assert!((right_cx + left_cx).abs() < 1e-4, "left-hand map mirrors right-hand X");
+        assert_eq!(right_info.vertex_count, left_info.vertex_count);
+
+        // Undersized buffers fail closed with None.
+        let mut tiny_verts = [ViewmodelVertex::ZERO; 4];
+        assert!(build_filled_map_geometry(
+            FilledMapPoseKind::TwoHanded { pitch_degrees: 0.0 },
+            0.0,
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            &mut tiny_verts,
+            &mut indices,
+        )
+        .is_none());
+
+        assert!(is_filled_map_item(Some("minecraft:filled_map")));
+        assert!(is_filled_map_item(Some("filled_map")));
+        assert!(!is_filled_map_item(Some("minecraft:map")));
+        assert!(!is_filled_map_item(None));
     }
 }

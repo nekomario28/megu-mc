@@ -389,9 +389,11 @@ fn golden_fingerprints_cover_all_eight_templates() {
             // Slime (93) moved when the rig grew vanilla's `SlimeOuterLayer`
             // translucent shell quads — the pin now covers them.
             6103862331236024879,
-            6875287801684049146,
-            41524942627765577,
-            14271231537484498720,
+            // Aquatic (20), ProjectileOrItem (4), and VehicleOrHanging (10)
+            // moved when Wave 71 upgraded all 130/130 rigs to Vanilla UV atlas layouts.
+            5673176279704591674,
+            4468029731603237717,
+            8629806591224614200,
         ]
     );
 }

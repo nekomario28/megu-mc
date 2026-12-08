@@ -48,10 +48,11 @@ use megu_client::world::{
 };
 use megu_client::zsh_command_bar::{is_allowed_chat_character, ZshCommandBar};
 use megu_client_mesh::ber_instancing::{
-    beacon_beam_yaw, build_extended_ber_mesh, classify_vanilla_ber_extended,
-    default_extended_ber_state, BeamSection, BerBellMount, BerChestKind, BerDyeColor,
-    VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad,
-    VanillaParticleWorld, MAX_BEACON_BEAM_SECTIONS, VANILLA_EXTENDED_BER_KINDS,
+    beacon_beam_yaw, ber_material_slot_specs, build_extended_ber_mesh,
+    build_sign_ber_mesh_with_glyphs, classify_vanilla_ber_extended, default_extended_ber_state,
+    BeamSection, BerBellMount, BerChestKind, BerDyeColor, BerMaterialRole, VanillaBerExtendedKind,
+    VanillaBerExtendedState, VanillaBerFacing, VanillaParticleQuad, VanillaParticleWorld,
+    MAX_BEACON_BEAM_SECTIONS, VANILLA_EXTENDED_BER_KINDS,
 };
 use megu_client_mesh::builtin_shadow_wgsl::{BuiltinShadowQuality, RenderScalePreset};
 use megu_client_mesh::entity_aux_visuals::{
@@ -1728,6 +1729,7 @@ fn build_debug_world_lines(
         append_night_sky_drama_lines(drama, camera, out);
     }
     if let Some(live) = live {
+        append_leash_and_fishing_world_lines(live, camera, out);
         if show_chunk_borders {
             if let Some(pose) = live.render_frame_pose() {
                 let chunk_x = (pose.feet[0].floor() as i32) >> 4;
@@ -1777,6 +1779,100 @@ fn build_debug_world_lines(
     }
     if let Some((pos, boxes)) = block_outline {
         out.extend(crate::renderer::block_selection_outline_lines(pos, boxes));
+    }
+}
+
+/// Emit Vanilla world-space leash ropes (`SetEntityLink`) and fishing-rod
+/// cast lines (`minecraft:fishing_bobber`, protocol 767 type 129) using
+/// `megu_client_mesh::world_lines`. Zero heap allocation per frame.
+fn append_leash_and_fishing_world_lines(
+    live: &LiveSession,
+    camera: &Camera,
+    out: &mut Vec<DebugLine>,
+) {
+    use megu_client_mesh::world_lines::{
+        FISHING_HOOK_ATTACH_Y_OFFSET, FISHING_LINE_COLOR, FISHING_LINE_SEGMENTS, LEASH_SEGMENTS,
+        fishing_line_point, leash_band_color, leash_center_point,
+    };
+
+    let entity_attach_point = |eid: i32| -> Option<[f32; 3]> {
+        if Some(eid) == live.world.camera_entity_id {
+            return live.render_frame_pose().map(|pose| {
+                [
+                    pose.feet[0] as f32,
+                    pose.feet[1] as f32 + 1.0,
+                    pose.feet[2] as f32,
+                ]
+            });
+        }
+        let tracked = live.world.entities.get(&eid)?;
+        let height = live.entity_rig(eid).map_or(0.9, |spec| spec.height * 0.5);
+        Some([
+            tracked.pos[0] as f32,
+            tracked.pos[1] as f32 + height,
+            tracked.pos[2] as f32,
+        ])
+    };
+
+    let to_rgba = |c: [f32; 4]| -> [u8; 4] {
+        [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    };
+
+    for (&attached_eid, &holder_eid) in &live.world.entity_links {
+        if holder_eid < 0 {
+            continue;
+        }
+        let (Some(start), Some(end)) = (
+            entity_attach_point(attached_eid),
+            entity_attach_point(holder_eid),
+        ) else {
+            continue;
+        };
+        let segs_f = LEASH_SEGMENTS as f32;
+        let mut prev = leash_center_point(start, end, 0.0);
+        for seg in 0..LEASH_SEGMENTS {
+            let next = leash_center_point(start, end, (seg + 1) as f32 / segs_f);
+            out.push(DebugLine {
+                start: prev,
+                end: next,
+                rgba: to_rgba(leash_band_color(seg, 0)),
+            });
+            prev = next;
+        }
+    }
+
+    const FISHING_BOBBER_ENTITY_TYPE: i32 = 129;
+    let fishing_rgba = to_rgba(FISHING_LINE_COLOR);
+    for tracked in live.world.entities.values() {
+        if tracked.entity_type != FISHING_BOBBER_ENTITY_TYPE {
+            continue;
+        }
+        let bobber = [
+            tracked.pos[0] as f32,
+            tracked.pos[1] as f32 + FISHING_HOOK_ATTACH_Y_OFFSET,
+            tracked.pos[2] as f32,
+        ];
+        let rod_tip = [
+            camera.position[0],
+            camera.position[1] - 0.25,
+            camera.position[2],
+        ];
+        let segs_f = FISHING_LINE_SEGMENTS as f32;
+        let mut prev = fishing_line_point(bobber, rod_tip, 0.0);
+        for seg in 0..FISHING_LINE_SEGMENTS {
+            let next = fishing_line_point(bobber, rod_tip, (seg + 1) as f32 / segs_f);
+            out.push(DebugLine {
+                start: prev,
+                end: next,
+                rgba: fishing_rgba,
+            });
+            prev = next;
+        }
     }
 }
 
@@ -3614,7 +3710,7 @@ struct LiveEntityRenderCache {
         std::collections::HashMap<i32, (u64, crate::entity_appearance::EntityVisualLayers)>,
     entity_interpolation: std::collections::HashMap<i32, EntityInterpolation>,
     dynamic_ber_meshes:
-        std::collections::HashMap<[i32; 3], (VanillaBerExtendedState, ExtrudedMesh)>,
+        std::collections::HashMap<[i32; 3], (VanillaBerExtendedState, u64, ExtrudedMesh)>,
     ber_animation_easing: std::collections::HashMap<[i32; 3], f32>,
     /// Canonical template per [`VanillaBerExtendedKind`] — the default states
     /// are per-kind constants, so every placed block entity of a family
@@ -6127,38 +6223,114 @@ impl GpuApp {
             let Some(kind) = classify_tracked_block_entity(be) else {
                 continue;
             };
-            let be_uv = vanilla_ber_appearance_uv(appearance, kind, be_visual.as_ref());
-            let materials =
-                vanilla_ber_material_slots(appearance, kind, be_visual.as_ref()).map(|slots| {
-                    material_arena.push(slots);
-                    material_arena.len() - 1
-                });
+            let sign_hanging = kind == VanillaBerExtendedKind::Sign
+                && tracked_be_id_tail(be).is_some_and(|id| id.contains("hanging_sign"));
+            let be_uv =
+                vanilla_ber_appearance_uv(appearance, kind, be_visual.as_ref(), sign_hanging);
             if let Some(visual) = be_visual {
                 if let Some(state) = live_animated_ber_state(
                     live,
                     cache,
                     *block_pos,
                     be,
-                    visual,
+                    visual.clone(),
                     be_snapshot.as_ref(),
                 ) {
+                    let materials = vanilla_ber_material_slots(
+                        appearance,
+                        kind,
+                        state,
+                        Some(&visual),
+                        sign_hanging,
+                    )
+                    .map(|slots| {
+                        material_arena.push(slots);
+                        material_arena.len() - 1
+                    });
+                    let sign_lines = match &visual {
+                        megu_client::world::BlockEntityVisualState::Sign {
+                            front_lines,
+                            back_lines,
+                            ..
+                        } => Some((front_lines, back_lines)),
+                        _ => None,
+                    };
+                    let text_hash = sign_lines
+                        .map_or(0, |(front, back)| sign_text_content_hash(front, back));
+                    let build_mesh = || {
+                        if let (
+                            Some((front, back)),
+                            VanillaBerExtendedState::SignText {
+                                wall,
+                                hanging,
+                                glowing,
+                                facing_yaw,
+                                dye,
+                                ..
+                            },
+                        ) = (sign_lines, state)
+                        {
+                            let front_refs: [&str; 4] = std::array::from_fn(|i| front[i].as_str());
+                            let back_refs: [&str; 4] = std::array::from_fn(|i| back[i].as_str());
+                            build_sign_ber_mesh_with_glyphs(
+                                wall,
+                                hanging,
+                                false,
+                                glowing,
+                                facing_yaw,
+                                dye,
+                                &front_refs,
+                                &back_refs,
+                            )
+                        } else if let (
+                            Some((front, back)),
+                            VanillaBerExtendedState::HangingSign {
+                                wall,
+                                attached,
+                                glowing,
+                                facing_yaw,
+                                dye,
+                                ..
+                            },
+                        ) = (sign_lines, state)
+                        {
+                            let front_refs: [&str; 4] = std::array::from_fn(|i| front[i].as_str());
+                            let back_refs: [&str; 4] = std::array::from_fn(|i| back[i].as_str());
+                            build_sign_ber_mesh_with_glyphs(
+                                wall,
+                                true,
+                                attached,
+                                glowing,
+                                facing_yaw,
+                                dye,
+                                &front_refs,
+                                &back_refs,
+                            )
+                        } else {
+                            build_extended_ber_mesh(state.kind(), state)
+                        }
+                    };
                     let mesh = cache
                         .dynamic_ber_meshes
                         .entry(*block_pos)
-                        .or_insert_with(|| (state, build_extended_ber_mesh(state.kind(), state)));
-                    if mesh.0 != state {
-                        *mesh = (state, build_extended_ber_mesh(state.kind(), state));
+                        .or_insert_with(|| (state, text_hash, build_mesh()));
+                    if mesh.0 != state || mesh.1 != text_hash {
+                        *mesh = (state, text_hash, build_mesh());
                     }
                     animated_ber_refs.push((*block_pos, [1.0; 3], be_uv, materials));
                     continue;
                 }
             }
+            let default_state = default_extended_ber_state(kind);
+            let materials =
+                vanilla_ber_material_slots(appearance, kind, default_state, None, sign_hanging)
+                    .map(|slots| {
+                        material_arena.push(slots);
+                        material_arena.len() - 1
+                    });
             let slot = ber_kind_slot(kind);
             if cache.ber_meshes[slot].is_none() {
-                cache.ber_meshes[slot] = Some(build_extended_ber_mesh(
-                    kind,
-                    default_extended_ber_state(kind),
-                ));
+                cache.ber_meshes[slot] = Some(build_extended_ber_mesh(kind, default_state));
             }
             ber_refs.push((
                 slot,
@@ -6299,7 +6471,7 @@ impl GpuApp {
             }
         }
         for (pos, tint, uv, materials) in animated_ber_refs {
-            if let Some((_, mesh)) = cache.dynamic_ber_meshes.get(&pos) {
+            if let Some((_, _, mesh)) = cache.dynamic_ber_meshes.get(&pos) {
                 let materials = materials.map(|index| material_arena[index].as_slice());
                 meshes.push((
                     mesh,
@@ -20696,6 +20868,7 @@ fn vanilla_ber_appearance_uv(
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
     kind: VanillaBerExtendedKind,
     visual: Option<&megu_client::world::BlockEntityVisualState>,
+    sign_hanging: bool,
 ) -> Option<[f32; 4]> {
     use megu_client::world::BlockEntityVisualState as V;
     let appearance = appearance?;
@@ -20729,16 +20902,24 @@ fn vanilla_ber_appearance_uv(
                 _ => "",
             },
         ),
-        VanillaBerExtendedKind::Sign => ("sign", ""),
+        VanillaBerExtendedKind::Sign => {
+            if sign_hanging {
+                return appearance
+                    .resolve_ber("hanging_sign", "")
+                    .or_else(|| appearance.resolve_ber("sign", ""));
+            }
+            ("sign", "")
+        }
         VanillaBerExtendedKind::Bell => ("bell", ""),
-        VanillaBerExtendedKind::EnchantingTable => ("enchanting_table", ""),
+        VanillaBerExtendedKind::EnchantingTable | VanillaBerExtendedKind::Lectern => {
+            ("enchanting_table", "")
+        }
         VanillaBerExtendedKind::Beacon => ("beacon", ""),
         VanillaBerExtendedKind::Conduit => ("conduit", ""),
         VanillaBerExtendedKind::DecoratedPot => ("decorated_pot", ""),
         VanillaBerExtendedKind::EndPortal => ("end_portal", ""),
         VanillaBerExtendedKind::EndGateway => ("end_gateway", ""),
         VanillaBerExtendedKind::Campfire
-        | VanillaBerExtendedKind::Lectern
         | VanillaBerExtendedKind::BrushableSand
         | VanillaBerExtendedKind::BrushableGravel
         | VanillaBerExtendedKind::TrialSpawner
@@ -20751,53 +20932,177 @@ fn vanilla_ber_appearance_uv(
     appearance.resolve_ber(kind_name, variant)
 }
 
-/// Per-quad material slots for the families whose mesh carries more than one
-/// sheet. Vanilla resolves these per *part*: `ChestRenderer` draws the whole
-/// chest model with one `Material` chosen by chest type, and `BedRenderer`
-/// draws the whole bed with `Sheets.BED_TEXTURES[color]`, so every material id
-/// the family mesh emits resolves to that one window. Families whose mesh is
-/// one sheet ride the family-level window and return `None`.
+/// Deterministic content hash of sign front/back text lines so glyph meshes
+/// rebuild when text changes even if the non-empty line count stays constant.
+fn sign_text_content_hash(front: &[String; 4], back: &[String; 4]) -> u64 {
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    for line in front.iter().chain(back.iter()) {
+        for &byte in line.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV1A64_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
+/// `DyeColor.getTextureDiffuseColors()` from active `visual_facts`, in `0..=1`
+/// RGB form. Returns `None` when the facts artifact is unavailable.
+fn ber_dye_rgb(color: u8) -> Option<[f32; 3]> {
+    let dye = visual_facts::active()?
+        .dyes()
+        .get(usize::from(color.min(15)))?;
+    Some([
+        f32::from((dye.srgb >> 16) as u8) / 255.0,
+        f32::from((dye.srgb >> 8) as u8) / 255.0,
+        f32::from(dye.srgb as u8) / 255.0,
+    ])
+}
+
+/// Per-quad material slots for all 21/22 non-Beacon extended BER families.
+///
+/// Material ids and logical part roles come from [`ber_material_slot_specs`]
+/// in `client-port/src/ber_instancing.rs`; this function resolves each role to
+/// its atlas window and/or albedo tint in the active appearance atlas.
 fn vanilla_ber_material_slots(
     appearance: Option<&RuntimeEntityAppearanceAtlas>,
     kind: VanillaBerExtendedKind,
+    state: VanillaBerExtendedState,
     visual: Option<&megu_client::world::BlockEntityVisualState>,
+    sign_hanging: bool,
 ) -> Option<Vec<crate::renderer::BerMaterialSlot>> {
     use crate::renderer::BerMaterialSlot;
-    use megu_client::world::BlockEntityVisualState as V;
-    let appearance = appearance?;
-    let (rect, materials): ([f32; 4], [u16; 4]) = match kind {
-        // Chest: the body and latch ids the extended catalogue emits
-        // (`10` body / `1` latch normal, `11`/`13` trapped, `12`/`14` ender).
-        VanillaBerExtendedKind::Chest => {
-            let (name, ids) = match visual {
-                Some(V::Chest { ender: true, .. }) => ("ender_chest", [12, 14, 0, 0]),
-                Some(V::Chest { trapped: true, .. }) => ("trapped_chest", [11, 13, 0, 0]),
-                _ => ("chest", [10, 1, 0, 0]),
-            };
-            (appearance.resolve_ber(name, "")?, ids)
+    let specs = ber_material_slot_specs(kind, state);
+    if specs.is_empty() {
+        return None;
+    }
+    let base_rect = vanilla_ber_appearance_uv(appearance, kind, visual, sign_hanging);
+    let mut slots = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (uv_rect, tint) = match spec.role {
+            BerMaterialRole::Primary => (base_rect, None),
+            BerMaterialRole::DyedPrimary(dye) => match kind {
+                VanillaBerExtendedKind::Banner => (base_rect, ber_dye_rgb(dye as u8)),
+                _ => (base_rect, None),
+            },
+            BerMaterialRole::Frame => {
+                let tint = match kind {
+                    VanillaBerExtendedKind::Bell => Some([0.58, 0.48, 0.38]),
+                    VanillaBerExtendedKind::Sign => Some([0.78, 0.75, 0.72]),
+                    VanillaBerExtendedKind::TrialSpawner | VanillaBerExtendedKind::Vault => {
+                        Some([0.46, 0.52, 0.56])
+                    }
+                    VanillaBerExtendedKind::MovingPiston => Some([0.55, 0.55, 0.56]),
+                    VanillaBerExtendedKind::Skull => Some([0.52, 0.50, 0.48]),
+                    VanillaBerExtendedKind::ItemFrame => Some([0.62, 0.44, 0.26]),
+                    VanillaBerExtendedKind::BrewingStand => Some([0.48, 0.48, 0.50]),
+                    _ => None,
+                };
+                (base_rect, tint)
+            }
+            BerMaterialRole::Secondary => {
+                let tint = match kind {
+                    VanillaBerExtendedKind::ShulkerBox => Some([0.78, 0.78, 0.80]),
+                    VanillaBerExtendedKind::Vault => Some([0.34, 0.40, 0.44]),
+                    VanillaBerExtendedKind::MovingPiston => Some([0.76, 0.64, 0.46]),
+                    VanillaBerExtendedKind::BrushableSand
+                    | VanillaBerExtendedKind::BrushableGravel => Some([0.82, 0.78, 0.70]),
+                    _ => None,
+                };
+                (base_rect, tint)
+            }
+            BerMaterialRole::Accent => {
+                let tint = match kind {
+                    VanillaBerExtendedKind::ShulkerBox => Some([0.92, 0.88, 0.78]),
+                    VanillaBerExtendedKind::Bell => Some([0.45, 0.42, 0.36]),
+                    VanillaBerExtendedKind::EnchantingTable => Some([0.96, 0.93, 0.84]),
+                    VanillaBerExtendedKind::Lectern => Some([0.68, 0.46, 0.30]),
+                    VanillaBerExtendedKind::DecoratedPot => Some([0.88, 0.72, 0.62]),
+                    VanillaBerExtendedKind::MovingPiston => Some([0.48, 0.78, 0.36]),
+                    VanillaBerExtendedKind::Skull => Some([0.20, 0.20, 0.22]),
+                    VanillaBerExtendedKind::BrewingStand => Some([0.82, 0.88, 0.95]),
+                    _ => None,
+                };
+                (base_rect, tint)
+            }
+            BerMaterialRole::Emissive => {
+                let tint = match kind {
+                    VanillaBerExtendedKind::TrialSpawner | VanillaBerExtendedKind::Vault => {
+                        Some([1.0, 0.62, 0.18])
+                    }
+                    VanillaBerExtendedKind::ItemFrame => Some([0.55, 0.92, 0.84]),
+                    VanillaBerExtendedKind::BrewingStand => Some([1.0, 0.78, 0.22]),
+                    _ => None,
+                };
+                (base_rect, tint)
+            }
+            BerMaterialRole::OminousEmissive => (base_rect, Some([0.24, 0.88, 0.95])),
+            BerMaterialRole::SignText(dye) => (
+                appearance.and_then(|atlas| atlas.texture_uv("font/ascii.png")),
+                ber_dye_rgb(dye as u8).or(Some([0.12, 0.12, 0.12])),
+            ),
+            BerMaterialRole::SignTextGlow(dye) => (
+                appearance.and_then(|atlas| atlas.texture_uv("font/ascii.png")),
+                ber_dye_rgb(dye as u8).or(Some([0.95, 0.95, 0.95])),
+            ),
+            BerMaterialRole::ConduitEye { active } => {
+                let eye_key = if active {
+                    "entity/conduit/open_eye.png"
+                } else {
+                    "entity/conduit/closed_eye.png"
+                };
+                let rect = appearance
+                    .and_then(|atlas| atlas.texture_uv(eye_key))
+                    .or(base_rect);
+                let tint = if active {
+                    Some([0.75, 0.98, 1.0])
+                } else {
+                    Some([0.65, 0.72, 0.76])
+                };
+                (rect, tint)
+            }
+            BerMaterialRole::ConduitCage => {
+                let rect = appearance
+                    .and_then(|atlas| atlas.texture_uv("entity/conduit/cage.png"))
+                    .or(base_rect);
+                (rect, None)
+            }
+            BerMaterialRole::PotSide => {
+                let rect = appearance
+                    .and_then(|atlas| atlas.texture_uv("entity/decorated_pot/decorated_pot_side.png"))
+                    .or(base_rect);
+                (rect, None)
+            }
+            BerMaterialRole::PotSherd { .. } => {
+                let rect = appearance
+                    .and_then(|atlas| atlas.texture_uv("entity/decorated_pot/decorated_pot_side.png"))
+                    .or(base_rect);
+                (rect, Some([0.92, 0.82, 0.74]))
+            }
+            BerMaterialRole::ItemSlot => (base_rect, Some([0.92, 0.78, 0.56])),
+            BerMaterialRole::EndPortal => {
+                let rect = appearance
+                    .and_then(|atlas| atlas.resolve_ber("end_portal", ""))
+                    .or(base_rect);
+                (rect, None)
+            }
+            BerMaterialRole::EndGatewayBeam => {
+                let rect = appearance
+                    .and_then(|atlas| atlas.resolve_ber("end_gateway", ""))
+                    .or(base_rect);
+                (rect, Some([0.72, 0.36, 0.88]))
+            }
+        };
+        if uv_rect.is_some() || tint.is_some() {
+            slots.push(BerMaterialSlot {
+                material: spec.material,
+                uv_rect,
+                tint,
+            });
         }
-        // Bed: frame, legs, pillow and wool all sample the one dyed sheet
-        // (`20`, `21`, `22`, `100 + dye`).
-        VanillaBerExtendedKind::Bed => {
-            let color = match visual {
-                Some(V::Bed { color }) => *color,
-                _ => 14,
-            };
-            let dye = BerDyeColor::ALL[usize::from(color.min(15))].tint_index();
-            (
-                appearance.resolve_ber("bed", vanilla_dye_color_name(color))?,
-                [20, 21, 22, u16::try_from(dye).unwrap_or(0)],
-            )
-        }
-        _ => return None,
-    };
-    Some(
-        materials
-            .into_iter()
-            .filter(|material| *material != 0)
-            .map(|material| BerMaterialSlot::sheet(material, rect))
-            .collect(),
-    )
+    }
+    (!slots.is_empty()).then_some(slots)
 }
 
 /// The live contact shadows to stage this refresh — the session's
