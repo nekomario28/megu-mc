@@ -196,6 +196,10 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    armadillo_state_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     // `IS_PREGNANT`/`hasEgg`/`homePos` leave with the mob — eids are not
     // reused, so a leftover would just be an unreachable row.
     live_frog_pregnancies()
@@ -518,6 +522,11 @@ fn shulker_peek_sent() -> &'static Mutex<HashMap<i32, u8>> {
     SENT.get_or_init(Mutex::default)
 }
 
+fn armadillo_state_sent() -> &'static Mutex<HashMap<i32, u8>> {
+    static SENT: OnceLock<Mutex<HashMap<i32, u8>>> = OnceLock::new();
+    SENT.get_or_init(Mutex::default)
+}
+
 /// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
 fn guardian_meta_sent() -> &'static Mutex<HashMap<i32, (bool, i32)>> {
     static SENT: OnceLock<Mutex<HashMap<i32, (bool, i32)>>> = OnceLock::new();
@@ -747,6 +756,26 @@ pub(crate) fn sync_shulker_peek(eid: i32, peek: u8) {
     };
     if changed {
         broadcast_mob_meta(eid, 17, MetaValue::Byte(peek));
+    }
+}
+
+pub(crate) fn sync_armadillo_state_meta(eid: i32, state: u8) {
+    let changed = {
+        let mut sent = armadillo_state_sent()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sent.get(&eid) == Some(&state) {
+            false
+        } else {
+            if sent.len() >= 1024 && !sent.contains_key(&eid) {
+                sent.clear();
+            }
+            sent.insert(eid, state);
+            true
+        }
+    };
+    if changed {
+        broadcast_mob_meta(eid, 17, MetaValue::ArmadilloState(i32::from(state)));
     }
 }
 
@@ -2073,6 +2102,22 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             // ground, so the field keeps its define default. COLOUR (18)
             // default is 16 (uncoloured); dyeing is not modelled, so it is
             // never emitted.
+        }
+        "armadillo" => {
+            let state = live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .and_then(|s| match &s.behavior {
+                    Some(MobBehaviorState::Armadillo(behavior)) => Some(behavior.state),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            push_nondefault(&mut out, 17, MetaValue::ArmadilloState(i32::from(state)), state == 0);
+            armadillo_state_sent()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mob.eid, state);
         }
         "painting" => {
             // The variant is chosen in `place_painting` and recorded by

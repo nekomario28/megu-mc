@@ -175,7 +175,9 @@ use super::*;
         let _w = OwnerWorld::take();
         let reg = breg().unwrap();
         let stone = reg.state_of("minecraft:stone", None);
-        let zombie = etype_named("minecraft:zombie");
+        // Use skeleton (0 natural armor) so the test measures raw exposure math
+        // without Zombie's 2 natural armor points reducing the blast damage.
+        let skeleton = etype_named("minecraft:skeleton");
         let dim = DimId::Overworld;
         let at = (830_000, 100, -830_000);
         let half = 14;
@@ -189,8 +191,8 @@ use super::*;
         }
         let origin = [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5];
         let mob_pos = [f64::from(at.0) + 6.5, f64::from(at.1), f64::from(at.2) + 0.5];
-        let mob = live_mob_at(950_001, zombie, dim, mob_pos);
-        let spec = entity_spec_by_id(zombie).unwrap();
+        let mob = live_mob_at(950_001, skeleton, dim, mob_pos);
+        let spec = entity_spec_by_id(skeleton).unwrap();
         let exposure = seen_percent(origin, mob_explosion_aabb(spec, mob_pos[0], mob_pos[1], mob_pos[2]), dim);
         assert_eq!(exposure, 1.0, "the fixture must leave the mob fully exposed");
         // Vanilla `Explosion.explode` (`dco.c` offsets 790..806) passes the

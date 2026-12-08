@@ -12578,6 +12578,50 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         thrower: None,
                     },
                 );
+            } else if entity_spec_by_id(etype)
+                .is_some_and(|spec| spec.name == "minecraft:experience_orb")
+            {
+                let value = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Value"))
+                    .and_then(data_nbt_f64)
+                    .map_or(1i32, |v| (v as i32).max(1));
+                let count = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Count"))
+                    .and_then(data_nbt_f64)
+                    .map_or(1i32, |v| (v as i32).max(1));
+                let age = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Age"))
+                    .and_then(data_nbt_f64)
+                    .map_or(0i32, |v| v as i32);
+                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                let total_val = value.saturating_mul(count).clamp(1, i16::MAX as i32) as i16;
+                xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+                    eid,
+                    x,
+                    y,
+                    z,
+                    val: total_val,
+                    age,
+                });
+                xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    eid,
+                    xp_orbs::XpOrb::from_saved(
+                        eid,
+                        [x, y, z],
+                        value,
+                        count,
+                        age,
+                        xp_orbs::SPAWN_HEALTH,
+                    ),
+                );
+                set_entity_dim(eid, dim);
+                broadcast_xp_orb_spawns_to_dim(
+                    dim,
+                    &[(eid, x, y, z, value.clamp(1, i16::MAX as i32) as i16)],
+                );
             } else {
                 // A Health tag wins over the per-type default the way
                 // Entity#load does; the summon path keeps the mob Arc so the

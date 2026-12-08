@@ -78,6 +78,7 @@ const META_SERIALIZER_CAT_VARIANT: u8 = 22; // 22 — `cat_variant` holder
 const META_SERIALIZER_WOLF_VARIANT: u8 = 23; // 23 — `wolf_variant` holder
 const META_SERIALIZER_FROG_VARIANT: u8 = 24; // 24 — `frog_variant` holder
 const META_SERIALIZER_PAINTING_VARIANT: u8 = 26; // 26 — `painting_variant` holder
+const META_SERIALIZER_ARMADILLO_STATE: u8 = 28; // 28 — `armadillo_state` VarInt ordinal
 const META_SERIALIZER_VECTOR3: u8 = 29; // 29 — `vector3`, three big-endian floats
 const META_SERIALIZER_QUATERNION: u8 = 30; // 30 — `quaternion`, four big-endian floats
 
@@ -221,6 +222,7 @@ enum MetaValue {
     WolfVariant(u32),
     FrogVariant(u32),
     PaintingVariant(u32),
+    ArmadilloState(i32),
 }
 
 impl MetaValue {
@@ -249,6 +251,7 @@ impl MetaValue {
             Self::WolfVariant(_) => META_SERIALIZER_WOLF_VARIANT,
             Self::FrogVariant(_) => META_SERIALIZER_FROG_VARIANT,
             Self::PaintingVariant(_) => META_SERIALIZER_PAINTING_VARIANT,
+            Self::ArmadilloState(_) => META_SERIALIZER_ARMADILLO_STATE,
         }
     }
 
@@ -256,7 +259,9 @@ impl MetaValue {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::Byte(value) => out.push(*value),
-            Self::Int(value) | Self::Pose(value) => write_varint(out, i64::from(*value)),
+            Self::Int(value) | Self::Pose(value) | Self::ArmadilloState(value) => {
+                write_varint(out, i64::from(*value))
+            }
             Self::Float(value) => out.extend_from_slice(&value.to_be_bytes()),
             Self::OptionalBlockPos(position) => match position {
                 Some((x, y, z)) => {
@@ -22900,71 +22905,120 @@ fn play_c2s_world_interaction(
                         }
                     }
                     if hit == name_to_item("trident").unwrap_or(-9) && draw_t >= server_ticks(10) {
-                        // trident throw
+                        // trident throw / riptide launch
+                        let hs = held_player_menu_slot(held_slot);
                         let held_st = {
                             let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                            i2.get(&held_player_menu_slot(held_slot))
-                                .cloned()
-                                .unwrap_or((0, 0, Vec::new()))
+                            i2.get(&hs).cloned().unwrap_or((0, 0, Vec::new()))
                         };
-                        let loy = enchant_level(&held_st.2, 19);
-                        let imp = enchant_level(&held_st.2, 15) as f32 * 2.5;
-                        let chan = enchant_level(&held_st.2, 5);
-                        // survival consumes the thrown trident; it lands as a
-                        // pickupable drop (or returns at owner's feet w/ loyalty)
-                        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                            let hs = held_player_menu_slot(held_slot);
-                            if let Some(st) = inv.get_mut(&hs) {
-                                if st.1 <= 1 {
-                                    inv.remove(&hs);
-                                } else {
-                                    st.1 -= 1;
+                        let riptide = enchant_level(&held_st.2, 31);
+                        if (1..=3).contains(&riptide) {
+                            let (x, y, z, yaw, pitch, on_ground) =
+                                *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
+                            let eval = evaluate_trident_special(&TridentSpecialCtx {
+                                riptide,
+                                too_damaged: trident_too_damaged(&held_st.2),
+                                wet: trident_thrower_wet(&me),
+                                on_ground,
+                                look: [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()],
+                                ..Default::default()
+                            });
+                            if let RiptideOutcome::Launch(launch) = eval.riptide {
+                                let pkt = velocity_pkt(
+                                    me.eid,
+                                    (launch.velocity[0] * 8000.0) as i16,
+                                    (launch.velocity[1] * 8000.0) as i16,
+                                    (launch.velocity[2] * 8000.0) as i16,
+                                );
+                                if let Ok(mut w) = me.sock.lock() {
+                                    let _ = send_packet(&mut w, 0x5a, pkt.clone());
+                                }
+                                broadcast_seen_ex(me.eid, me.eid, |_c| (0x5a, pkt.clone()));
+                                riptide_spin().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                    me.eid,
+                                    TICK_IDX.load(Ordering::Relaxed)
+                                        + server_ticks(u64::from(launch.spin_ticks)),
+                                );
+                                broadcast_spin_flags(&me, true);
+                                if launch.ground_boost > 0.0 {
+                                    let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                    p.1 += launch.ground_boost;
+                                }
+                                let snd = sound_pkt_named_ex(
+                                    &format!("item.trident.riptide_{riptide}"),
+                                    SOUND_SOURCE_PLAYERS,
+                                    x,
+                                    y,
+                                    z,
+                                    1.0,
+                                    1.0,
+                                );
+                                broadcast_seen(me.eid, |_c| (0x68, snd.clone()));
+                                if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                                    damage_inv_slot(&me, hs);
+                                    inventory_slot_resync(&me, hs);
                                 }
                             }
-                        }
-                        let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        let yr = (yaw as f64).to_radians();
-                        let pr = (pitch as f64).to_radians();
-                        let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                        // `TridentItem.releaseUsing`: `shootFromRotation(…,
-                        // 2.5, 1.0)`; creative holders get
-                        // `Pickup.CREATIVE_ONLY` (`cnd$a.c`).
-                        let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
-                        let [dx, dy, dz] = projectile_launch_velocity(aim, 2.5, 1.0);
-                        let pickup: u8 = if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
-                            2
                         } else {
-                            1
-                        };
-                        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
-                            eid,
-                            owner: me.eid,
-                            x,
-                            y: y + 1.5,
-                            z,
-                            dx,
-                            dy,
-                            dz,
-                            ttl: server_ticks(ARROW_TTL_GT) as i32,
-                            dmg: 8.0 + imp,
-                            dmg_base: 0.0,
-                            fire: 0,
-                            punch: chan as i32,
-                            kind: 1,
-                            loy,
-                            ret_item: held_st.0,
-                            ret_comps: held_st.2.clone(),
-                            pierce: 0,
-                            last_hit: -1,
-                            stuck: false,
-                            crit: false,
-                            shake: 0,
-                            pickup,
-                        });
-                        set_entity_dim(eid, projectile_dim);
-                        inventory_slot_resync(&me, held_player_menu_slot(held_slot));
+                            let loy = enchant_level(&held_st.2, 19);
+                            let imp = enchant_level(&held_st.2, 15) as f32 * 2.5;
+                            let chan = enchant_level(&held_st.2, 5);
+                            // survival consumes the thrown trident; it lands as a
+                            // pickupable drop (or returns at owner's feet w/ loyalty)
+                            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(st) = inv.get_mut(&hs) {
+                                    if st.1 <= 1 {
+                                        inv.remove(&hs);
+                                    } else {
+                                        st.1 -= 1;
+                                    }
+                                }
+                            }
+                            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let yr = (yaw as f64).to_radians();
+                            let pr = (pitch as f64).to_radians();
+                            let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                            // `TridentItem.releaseUsing`: `shootFromRotation(…,
+                            // 2.5, 1.0)`; creative holders get
+                            // `Pickup.CREATIVE_ONLY` (`cnd$a.c`).
+                            let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+                            let [dx, dy, dz] = projectile_launch_velocity(aim, 2.5, 1.0);
+                            let pickup: u8 = if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+                                2
+                            } else {
+                                1
+                            };
+                            arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+                                eid,
+                                owner: me.eid,
+                                x,
+                                y: y + 1.5,
+                                z,
+                                dx,
+                                dy,
+                                dz,
+                                ttl: server_ticks(ARROW_TTL_GT) as i32,
+                                dmg: 8.0 + imp,
+                                dmg_base: 0.0,
+                                fire: 0,
+                                punch: chan as i32,
+                                kind: 1,
+                                loy,
+                                ret_item: held_st.0,
+                                ret_comps: held_st.2.clone(),
+                                pierce: 0,
+                                last_hit: -1,
+                                stuck: false,
+                                crit: false,
+                                shake: 0,
+                                pickup,
+                            });
+                            set_entity_dim(eid, projectile_dim);
+                            inventory_slot_resync(&me, hs);
+                        }
                     }
                 }
             }
@@ -26887,6 +26941,50 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                 .insert(target, (item, 1, Vec::new()));
             consume = true;
             effect = Some(PetInteract::WolfArmored);
+        }
+    } else if mob.etype == WOLF_ENTITY_TYPE && is_shear_tool(item) {
+        let owns = {
+            let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            states.get(&target).is_some_and(|state| {
+                matches!(
+                    &state.behavior,
+                    Some(MobBehaviorState::Wolf(pet)) if pet.owner == Some(client.uuid)
+                )
+            })
+        };
+        if owns {
+            let removed = wolf_body_armor()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&target);
+            if let Some(armor_stack) = removed {
+                let (mx, my, mz) = mob_xyz(&mob);
+                drop_spawn_scattered(
+                    mob.dim,
+                    mx,
+                    my + 0.5,
+                    mz,
+                    armor_stack.0,
+                    armor_stack.1.max(1),
+                    armor_stack.2,
+                    0,
+                    None,
+                    None,
+                );
+                broadcast_seen(target, move |_| {
+                    (0x5b, wolf_body_armor_packet(target, &(0, 0, Vec::new())))
+                });
+                broadcast_entity_sound(
+                    target,
+                    "minecraft:item.armor.unequip_wolf",
+                    SOUND_SOURCE_NEUTRAL,
+                );
+                if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                    damage_inv_slot(client, slot);
+                    inventory_slot_resync(client, slot);
+                }
+                return true;
+            }
         }
     } else if let Some(color) = pet_dye_color(item) {
         let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());

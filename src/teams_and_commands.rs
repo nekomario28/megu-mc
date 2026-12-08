@@ -3644,13 +3644,15 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                         put_default("LastGossipDecay", ExecTag::Long(0));
                         put_default("LastRestock", ExecTag::Long(0));
                         put_default("RestocksToday", ExecTag::Int(0));
+                        let (live_prof, live_lvl) = live_villager_nbt_data(mob.eid)
+                            .unwrap_or_else(|| ("minecraft:none".to_string(), 1));
                         put_default(
                             "VillagerData",
                             execute_nbt_compound([
-                                ("level", ExecTag::Int(1)),
+                                ("level", ExecTag::Int(live_lvl)),
                                 (
                                     "profession",
-                                    ExecTag::String(NbtString::text("minecraft:none")),
+                                    ExecTag::String(NbtString::text(&live_prof)),
                                 ),
                                 (
                                     "type",

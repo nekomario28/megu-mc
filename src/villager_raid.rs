@@ -6319,6 +6319,7 @@ fn live_villager_tick(tick: u64) {
     // (POI claims, trades, cures) sync after the `live_villagers` lock drops.
     let mut meta_dirty: Vec<(i32, i32, i32, DimId, BlockPos)> = Vec::new();
     for &(eid, uuid, dim, position) in &live {
+        let is_new = !villagers.contains_key(&eid);
         let villager = villagers
             .entry(eid)
             .or_insert_with(|| Villager::new(uuid, VillagerProfession::None));
@@ -6334,7 +6335,7 @@ fn live_villager_tick(tick: u64) {
             && villager.profession == VillagerProfession::None
             && villager.job_site.is_none()
             && tick.is_multiple_of(server_ticks(20));
-        if rescan || jobless_scan {
+        if is_new || rescan || jobless_scan {
             live_villager_bind_pois(dim, position, villager);
         }
         let hostile_seen = match (sensor_reg, sensor_positions.get(&eid)) {
@@ -8939,45 +8940,60 @@ pub(crate) fn on_sculk_shrieker_vibration(
                 }
             }
         }
-        // Vanilla `SculkShriekerBlockEntity.shriek`: apply Darkness (effect id 32,
-        // 260 game ticks = 13s) to survival/adventure players within 40 blocks.
-        let dur = server_ticks(260) as i32;
-        let (sx, sy, sz) = (
-            f64::from(shrieker_pos.0) + 0.5,
-            f64::from(shrieker_pos.1) + 0.5,
-            f64::from(shrieker_pos.2) + 0.5,
-        );
-        let snap = clients().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for c in snap {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
-                continue;
-            }
-            let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
-            if gm == 1 || gm == 3 {
-                continue;
-            }
-            let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let d2 = (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2);
-            if d2 <= 40.0 * 40.0 {
-                {
-                    let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
-                    ef.retain(|e| e.id != 32);
-                    ef.push(Eff {
-                        id: 32,
-                        amp: 0,
-                        left: dur,
-                    });
-                }
-                let pk = entity_effect_pkt(c.eid, 32, 0, dur);
-                let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, pk.clone());
-                broadcast_seen(c.eid, |_other| (0x76, pk.clone()));
-            }
-        }
     }
     if let Some(pos) = result.spawn_pos {
         live_spawn_warden_at(dim, pos);
     }
     result.warning_accepted
+}
+
+pub(crate) fn live_villager_nbt_data(eid: i32) -> Option<(String, i32)> {
+    let villagers = village_lock(live_villagers());
+    let villager = villagers.get(&eid)?;
+    let prof = format!("minecraft:{}", villager.profession.id());
+    Some((prof, villager.level() as i32))
+}
+
+pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) {
+    // Vanilla `SculkShriekerBlockEntity.tryRespond`: apply Darkness (effect id 32,
+    // 260 game ticks = 13s) to survival/adventure players within 40 blocks at the
+    // end of the 90-tick shriek.
+    let dur = server_ticks(260) as i32;
+    let (sx, sy, sz) = (
+        f64::from(shrieker_pos.0) + 0.5,
+        f64::from(shrieker_pos.1) + 0.5,
+        f64::from(shrieker_pos.2) + 0.5,
+    );
+    let snap = clients().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for c in snap {
+        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            continue;
+        }
+        let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        if gm == 1 || gm == 3 {
+            continue;
+        }
+        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let d2 = (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2);
+        if d2 <= 40.0 * 40.0 {
+            {
+                let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                ef.retain(|e| e.id != 32);
+                ef.push(Eff {
+                    id: 32,
+                    amp: 0,
+                    left: dur,
+                });
+            }
+            let pk = entity_effect_pkt(c.eid, 32, 0, dur);
+            let _ = send_packet(
+                &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                0x76,
+                pk.clone(),
+            );
+            broadcast_seen(c.eid, |_other| (0x76, pk.clone()));
+        }
+    }
 }
 
 /// Whether a `sculk_shrieker` with `can_summon=true` sits within 8 blocks of
@@ -11858,6 +11874,17 @@ mod villager_raid_tests {
         let village = (60_000, 70, 60_000);
         // A claimed bed and bell make the POI set a village for raid logic.
         let (bed, bell) = (village, (village.0 + 4, village.1, village.2));
+        if let Some(reg) = breg() {
+            let bed_head = reg.with_prop(reg.state_of("minecraft:red_bed", None), "part", "head");
+            set_block_dim(DimId::Overworld, bed.0, bed.1, bed.2, bed_head);
+            set_block_dim(
+                DimId::Overworld,
+                bell.0,
+                bell.1,
+                bell.2,
+                reg.state_of("minecraft:bell", None),
+            );
+        }
         let villager_etype = name_to_etype("villager").unwrap();
         let villager_spec = entity_spec_by_name("villager").unwrap();
         assert_eq!(villager_spec.id, villager_etype);

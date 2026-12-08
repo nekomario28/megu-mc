@@ -1853,6 +1853,17 @@ impl Template {
             || tag.get("front_text").is_some()
             || name.ends_with("_sign")
             || name.ends_with("_hanging_sign")
+            || name.ends_with("_banner")
+            || matches!(
+                bare,
+                "spawner"
+                    | "trial_spawner"
+                    | "vault"
+                    | "decorated_pot"
+                    | "brewing_stand"
+                    | "comparator"
+                    | "jukebox"
+            )
         {
             return false;
         }

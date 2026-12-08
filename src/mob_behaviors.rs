@@ -2021,6 +2021,54 @@ enum MobBehaviorEffect {
     DragonPerchAttack,
 }
 
+/// `Armadillo.ArmadilloState` (`0 = IDLE`, `1 = ROLLING`, `2 = SCARED`, `3 = UNROLLING`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArmadilloBehavior {
+    pub(crate) state: u8,
+    pub(crate) ticks_in_state: u16,
+}
+
+impl ArmadilloBehavior {
+    pub(crate) fn tick(&mut self, threatened: bool) -> u8 {
+        if threatened {
+            match self.state {
+                0 | 3 => {
+                    self.state = 1;
+                    self.ticks_in_state = 0;
+                }
+                1 => {
+                    self.ticks_in_state = self.ticks_in_state.saturating_add(1);
+                    if self.ticks_in_state >= 10 {
+                        self.state = 2;
+                        self.ticks_in_state = 0;
+                    }
+                }
+                _ => {
+                    self.ticks_in_state = 0;
+                }
+            }
+        } else {
+            match self.state {
+                1 | 2 => {
+                    self.state = 3;
+                    self.ticks_in_state = 0;
+                }
+                3 => {
+                    self.ticks_in_state = self.ticks_in_state.saturating_add(1);
+                    if self.ticks_in_state >= 30 {
+                        self.state = 0;
+                        self.ticks_in_state = 0;
+                    }
+                }
+                _ => {
+                    self.ticks_in_state = 0;
+                }
+            }
+        }
+        self.state
+    }
+}
+
 enum MobBehaviorState {
     Blaze(BlazeBehavior),
     Ghast(GhastBehavior),
@@ -2040,11 +2088,13 @@ enum MobBehaviorState {
     Breeze(BreezeBehavior),
     Wither(WitherBehavior),
     Warden(WardenBehavior),
+    Armadillo(ArmadilloBehavior),
 }
 
 impl MobBehaviorState {
     fn for_etype(etype: i64) -> Option<Self> {
         Some(match etype {
+            2 => Self::Armadillo(ArmadilloBehavior::default()),
             8 => Self::Blaze(BlazeBehavior::new()),
             // The effect consumer supplies projectile ownership from the ticking entity.
             45 => Self::Ghast(GhastBehavior::new(0, 0.0)),
@@ -2447,6 +2497,7 @@ impl MobBehaviorState {
                     None => None,
                 }
             }
+            Self::Armadillo(_) => None,
         };
         effects.extend(effect);
         effects
@@ -5629,6 +5680,7 @@ mod mob_behaviors_tests {
                 MobBehaviorState::Parrot(pet) if pet.kind == PetKind::Parrot => "minecraft:parrot",
                 MobBehaviorState::Wither(_) => "minecraft:wither",
                 MobBehaviorState::Warden(_) => "minecraft:warden",
+                MobBehaviorState::Armadillo(_) => "minecraft:armadillo",
                 _ => panic!("incorrect pet behavior for entity type {etype}"),
             };
             assert_eq!(entity_spec_by_id(etype).unwrap().name, name);

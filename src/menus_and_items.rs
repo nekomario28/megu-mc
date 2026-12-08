@@ -5003,12 +5003,16 @@ fn xp_orb_take_points(eid: i32) -> Option<i32> {
 /// store has no equipment split, so the candidate set stays every carried stack
 /// and only the draw itself is pinned to the vanilla one.
 fn xp_mending_candidates(c: &Client) -> Vec<(i16, i32)> {
+    let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+    let equip_slots = [36 + held, 45, 5, 6, 7, 8];
     let mut cands: Vec<(i16, i32)> = c
         .inv
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|(_, (it, _, cc))| *it > 0 && enchant_level(cc, 22) > 0)
+        .filter(|(&slot, (it, _, cc))| {
+            equip_slots.contains(&slot) && *it > 0 && enchant_level(cc, 22) > 0
+        })
         .filter_map(|(&slot, (_, _, cc))| {
             let damage = comp_varint(cc, COMP_DAMAGE).unwrap_or(0);
             (damage > 0).then_some((slot, damage as i32))
@@ -5050,12 +5054,17 @@ fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
     if repairs.is_empty() {
         return;
     }
-    let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-    for &(slot, damage) in repairs {
-        if let Some((it, cnt, mut cc)) = inv.remove(&slot) {
-            comp_set_varint(&mut cc, COMP_DAMAGE, i64::from(damage));
-            inv.insert(slot, (it, cnt, cc));
+    {
+        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        for &(slot, damage) in repairs {
+            if let Some((it, cnt, mut cc)) = inv.remove(&slot) {
+                comp_set_varint(&mut cc, COMP_DAMAGE, i64::from(damage));
+                inv.insert(slot, (it, cnt, cc));
+            }
         }
+    }
+    for &(slot, _) in repairs {
+        inventory_slot_resync(c, slot);
     }
 }
 
@@ -24094,6 +24103,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 0.5,
                 snd_pitch,
             );
+            let mut cp = Vec::new();
+            write_varint(&mut cp, used_item);
+            write_varint(&mut cp, 10);
+            if let Ok(mut w) = me.sock.lock() {
+                let _ = send_packet(&mut w, 0x17, cp);
+            }
             consume_exact_hand_stack(me, use_slot, used_item);
             inventory_slot_resync(me, use_slot);
             return;

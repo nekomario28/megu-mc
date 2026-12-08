@@ -2260,7 +2260,13 @@ fn tick_environment_players(
         let cls: &[Arc<Client>] = env_clients;
         for c in cls.iter() {
             let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(gm, 1 | 3) || *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                continue;
+            }
+            refresh_equip_attrs(c);
+            sync_equip_attribute_rows(c);
+            frost_walker_freeze(c);
+            if matches!(gm, 1 | 3) {
                 continue;
             }
             let (px, py, pz, ..) = {
@@ -7005,6 +7011,80 @@ fn live_mob_behavior_step(
     effects
 }
 
+fn tick_armadillo_roll_up(
+    mob: &Arc<Mob>,
+    pos: [f64; 3],
+    water_or_fire: bool,
+    tick: u64,
+    players: &[LiveMobPlayer<'_>],
+    mobs_snap: &[Arc<Mob>],
+) {
+    let dim = mob.dim;
+    let recently_hurt = mob
+        .last_hurt_tick
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| tick.saturating_sub(t) <= 80);
+    let on_fire = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+    let movement_suppressed = water_or_fire || on_fire;
+    let undead_horizontal_distance_sq = mobs_snap
+        .iter()
+        .filter(|other| {
+            other.dim == dim
+                && other.eid != mob.eid
+                && enchantment_targets_undead(other.etype)
+                && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+        })
+        .filter_map(|other| {
+            let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+            ((oy - pos[1]).abs() <= 4.0)
+                .then_some((ox - pos[0]).powi(2) + (oz - pos[2]).powi(2))
+        })
+        .min_by(f64::total_cmp);
+    let mut player_horizontal_distance_sq: Option<f64> = None;
+    let mut player_sprinting_or_mounted = false;
+    for player in players {
+        if player.dim != dim {
+            continue;
+        }
+        let sprinting = *player
+            .client
+            .sprinting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mounted = vehicle_of(player.client.eid).is_some();
+        if !(sprinting || mounted) {
+            continue;
+        }
+        if (player.pos.1 - pos[1]).abs() > 4.0 {
+            continue;
+        }
+        let d2 = (player.pos.0 - pos[0]).powi(2) + (player.pos.2 - pos[2]).powi(2);
+        if player_horizontal_distance_sq.is_none_or(|best| d2 < best) {
+            player_horizontal_distance_sq = Some(d2);
+            player_sprinting_or_mounted = true;
+        }
+    }
+    let threatened = ai_armadillo_should_roll_up(
+        recently_hurt,
+        undead_horizontal_distance_sq,
+        player_horizontal_distance_sq,
+        player_sprinting_or_mounted,
+        movement_suppressed,
+    );
+    let new_state = {
+        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = states
+            .entry(mob.eid)
+            .or_insert_with(|| LiveMobState::new(mob.etype));
+        let Some(MobBehaviorState::Armadillo(armadillo)) = &mut entry.behavior else {
+            return;
+        };
+        armadillo.tick(threatened)
+    };
+    sync_armadillo_state_meta(mob.eid, new_state);
+}
+
 fn live_dragon_portal_y(dim: DimId) -> i32 {
     // The centre post of an active podium rises four blocks from the portal.
     let surface = height_at_dim(dim, 0, 0);
@@ -9975,6 +10055,12 @@ fn commit_live_mob_dimension(
             if etype_is(m.etype, "phantom") {
                 continue;
             }
+        }
+
+        if etype_is(m.etype, "armadillo") {
+            let water_or_fire = in_water
+                || matches!(reg.name_of(feet_state), "minecraft:fire" | "minecraft:soul_fire");
+            tick_armadillo_roll_up(m, pos, water_or_fire, tick, players, mobs_snap);
         }
 
         if etype_is(m.etype, "sheep")
@@ -14919,6 +15005,7 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
                 let reset = reg.with_prop(st, "shrieking", "false");
                 if reset != st && set_block_if(x, y, z, reset, Some(st)) {
                     note_block_update(x, y, z, reset);
+                    apply_sculk_shrieker_darkness(DimId::Overworld, (x, y, z));
                 }
             }
             continue;
@@ -35549,6 +35636,7 @@ mod sky_tower_parity_tests {
             "shape",
             "north_south",
         );
+        set_block(30, 63, 30, reg.state_of("minecraft:redstone_block", None));
         set_block(30, 64, 30, rail);
         let uuid2 = [78u8; 16];
         let deid2 = 122002;
@@ -37770,6 +37858,7 @@ mod mineshaft_runtime_tests {
             .checked_state("minecraft:rail", &[("shape".into(), "east_west".into())])
             .unwrap();
         set_block(-1, 70, 0, stone); // conductor behind powered rail
+        set_block(0, 69, 0, reg.state_of("minecraft:redstone_block", None));
         set_block(0, 70, 0, powered_east);
         for x in 1..=6 {
             set_block(x, 70, 0, rail_east);

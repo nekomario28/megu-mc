@@ -15279,7 +15279,9 @@ mod fix_p0_trident_tests {
         let me = Arc::new(me);
         *lk(&me.lastp) = (0.5, 64.0, 0.5);
         lk(clients()).push(me.clone());
-        let mob = Arc::new(spin_mob(910_031, name_to_etype("zombie").unwrap()));
+        // Use skeleton (0 natural armor) so the test measures raw 8.0 spin damage
+        // without Zombie's 2 natural armor points reducing it to 7.872.
+        let mob = Arc::new(spin_mob(910_031, name_to_etype("skeleton").unwrap()));
         lk(mobs()).push(mob.clone());
         lk(riptide_spin()).insert(me.eid, TICK_IDX.load(Ordering::Relaxed) + server_ticks(20));
         spin_attack_step();

@@ -5896,12 +5896,16 @@ pub(crate) fn tick_world_block_entities(
 ) -> Vec<WorldBlockEntityEvent> {
     let mut store = lock_world_block_entities();
     if store.is_empty() {
+        drop(store);
+        tick_sculk_catalyst_block_entities(breg(), dim);
         return Vec::new();
     }
     let (fingerprint, needs_mobs) = be_dim_tick_state(&store, dim, nearby_players);
     let counts = be_counts_for(dim);
     let mut positions = cached_be_tick_positions(&store, dim, fingerprint, &counts);
     if positions.is_empty() {
+        drop(store);
+        tick_sculk_catalyst_block_entities(breg(), dim);
         return Vec::new();
     }
 
