@@ -3730,8 +3730,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     }
                     "net.minecraft.world.entity.decoration.ItemFrame"
                     | "net.minecraft.world.entity.decoration.GlowItemFrame"
-                    | "net.minecraft.world.entity.decoration.Painting"
-                    | "net.minecraft.world.entity.decoration.LeashFenceKnotEntity" => {
+                    | "net.minecraft.world.entity.decoration.Painting" => {
                         let (pos, _) = entity.location();
                         put_default("TileX", ExecTag::Int(pos[0].floor() as i32));
                         put_default("TileY", ExecTag::Int(pos[1].floor() as i32));

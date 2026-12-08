@@ -596,7 +596,20 @@ impl RuntimeEntityAppearanceAtlas {
         // preserve inside a composite bin — a selected slot's direct PNG is
         // dropped from the zip below, so only paths whose canonical key is
         // packed into a composite may carry one.
-        let slots = dynamic_carrier_slots(&self.composite_sources);
+        let mut slots = dynamic_carrier_slots(&self.composite_sources);
+        if slots.is_empty() && !self.composite_sources.is_empty() {
+            // Clean-checkout fallback when vanilla_world_facts_1211.json is absent:
+            // reuse entity carrier slots that hold no direct PNG entry.
+            slots = (0..130u16)
+                .filter_map(|entity_type_id| {
+                    let path = entity_texture_path_for_id(entity_type_id)?;
+                    (!self.direct_png_entries.contains_key(path)).then_some(CarrierSlot {
+                        entity_type_id,
+                        path,
+                    })
+                })
+                .collect();
+        }
         let packed = pack_composite_entries(&self.composite_sources, slots.len());
         let used = packed.len().min(slots.len());
         let selected_paths: BTreeSet<&str> =
