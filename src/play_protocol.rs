@@ -11730,6 +11730,7 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         (session.id, session.anchor)
     };
     let Some(key @ (dim, x, y, z)) = anchor else { return };
+    let disabled = !new_state;
     let applied = with_save_guard(|| {
         let Some(reg) = crate::block_registry::breg() else {
             return false;
@@ -11742,12 +11743,12 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         let Some(LiveBlockEntity::Crafter(crafter, _)) = store.at(reg, key, state) else {
             return false;
         };
-        crafter.set_slot_disabled(slot_id as usize, new_state)
+        crafter.set_slot_disabled(slot_id as usize, disabled)
     });
     if applied {
         let mut p = vec![session_id];
         p.extend_from_slice(&(slot_id as i16).to_be_bytes());
-        p.extend_from_slice(&(new_state as i16).to_be_bytes());
+        p.extend_from_slice(&(disabled as i16).to_be_bytes());
         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x14, p);
     }
 }

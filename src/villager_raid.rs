@@ -4654,31 +4654,34 @@ fn live_utility_mob_tick(tick: u64) {
             if let NativeUtilityState::Axolotl(axolotl) = state {
                 axolotl.tick(hydrated, &mut hp, 14.0);
             }
-        } else if Some(mob.etype) == snow_type && tick.is_multiple_of(20) {
+        } else if Some(mob.etype) == snow_type {
             // `SnowGolem.aiStep`: `level().getBiome(blockPosition()).is(
             // BiomeTags.SNOW_GOLEM_MELTS)` → `hurt(damageSources().onFire(),
             // 1.0F)`. Membership is read from the loaded datapacks (pinned
             // `tags/worldgen/biome` fallback) via `biome_tag_contains` — the
             // tag carries the nether biomes, so no dimension shortcut is
-            // needed. Rain/water damage is the `LivingEntity` water-
-            // sensitivity tail (`isSensitiveToWater` →
-            // `living_water_sensitivity_tick`), not this arm.
+            // needed. Snow trail placement runs every tick in non-melting
+            // biomes when `mobGriefing` is enabled and the block below is solid.
             let hot = worldgen::with_gen_dim(mob.dim, |g| {
                 g.biome_name_at(bx, by, bz)
                     .is_some_and(|name| biome_tag_contains("snow_golem_melts", &name))
             }).unwrap_or(false);
-            let snow_here = mob.dim == DimId::Overworld
+            let snow_here = !hot
                 && reg.is_air(block_at_dim(mob.dim, bx, by, bz))
                 && reg.is_solid(block_at_dim(mob.dim, bx, by - 1, bz))
-                && cold_biome_at(mob.dim, bx, by, bz)
                 && world_griefing_enabled();
-            let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
-            let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
-            let place = if let NativeUtilityState::Snow(_) = state {
-                let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-                SnowGolemState::environment_tick(&mut hp, hot, snow_here)
-            } else { false };
-            drop(states);
+            let place = if tick.is_multiple_of(20) {
+                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
+                if let NativeUtilityState::Snow(_) = state {
+                    let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    SnowGolemState::environment_tick(&mut hp, hot, snow_here)
+                } else {
+                    false
+                }
+            } else {
+                snow_here
+            };
             if place {
                 let current = block_at_dim(mob.dim, bx, by, bz);
                 set_block_if_dim(mob.dim, bx, by, bz, reg.state_of("minecraft:snow", None), Some(current));
@@ -6312,9 +6315,6 @@ fn live_villager_tick(tick: u64) {
         let villager = villagers
             .entry(eid)
             .or_insert_with(|| Villager::new(uuid, VillagerProfession::None));
-        if rescan {
-            live_villager_bind_pois(dim, position, villager);
-        }
         let state = family.entry(eid).or_default();
         // Babies grow up from -24000 and breeding cooldowns tick down from
         // +6000; only an exact zero is a ready adult.
@@ -6323,6 +6323,13 @@ fn live_villager_tick(tick: u64) {
             state.age_ticks = age;
             baby
         } else { false };
+        let jobless_scan = !baby
+            && villager.profession == VillagerProfession::None
+            && villager.job_site.is_none()
+            && tick.is_multiple_of(server_ticks(20));
+        if rescan || jobless_scan {
+            live_villager_bind_pois(dim, position, villager);
+        }
         let hostile_seen = match (sensor_reg, sensor_positions.get(&eid)) {
             (Some(reg), Some(&(sdim, villager_pos, villager_eye))) if sdim == dim => {
                 sensor_hostiles.iter().any(|&(hdim, hostile_pos, hostile_eye, hostile_name)| {

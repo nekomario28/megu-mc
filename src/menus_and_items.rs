@@ -15651,6 +15651,9 @@ fn use_live_block_entity(
             send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inv, 0..46, &cursor);
         }
         drop(inv);
+        if consumed != 0 && !creative {
+            inventory_slot_resync(c, selected);
+        }
         if brush_breaks {
             damage_inv_slot(c, selected);
             inventory_slot_resync(c, selected);

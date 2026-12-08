@@ -4829,13 +4829,41 @@ fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
     })
 }
 
-/// Mob armor is tracked in the equipment side table rather than `Mob` itself.
+/// Vanilla 1.21.1 mob natural `generic.armor` base attribute derived from the
+/// extracted `assets/vanilla_world_facts_1211.json` class hierarchy (no
+/// hardcoded entity-name table):
+/// - `Zombie` family (`Zombie`, `ZombieVillager`, `Husk`, `Drowned`,
+///   `ZombifiedPiglin`) inherits `Zombie.createAttributes()` `ARMOR = 2.0`
+/// - `WitherBoss.createAttributes()` sets `ARMOR = 4.0`
+/// - `MagmaCube` base armor is `3.0`
+fn mob_natural_armor(etype: i64) -> f64 {
+    let Some(spec) = entity_spec_by_id(etype) else {
+        return 0.0;
+    };
+    let Some(row) = entity_type_fact_row(spec.name) else {
+        return 0.0;
+    };
+    if row.get("can_pick_up_loot_owner").map(J::str)
+        == Some("net.minecraft.world.entity.monster.Zombie")
+    {
+        return 2.0;
+    }
+    match row.get("entity_class").map(J::str) {
+        Some("net.minecraft.world.entity.boss.wither.WitherBoss") => 4.0,
+        Some("net.minecraft.world.entity.monster.MagmaCube") => 3.0,
+        _ => 0.0,
+    }
+}
+
+/// Mob armor is tracked in the equipment side table rather than `Mob` itself,
+/// layered on top of the mob's natural base armor (`mob_natural_armor`).
 /// Resolve the four armor slots through the same item rows and explicit
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
+    let base_armor = mob_natural_armor(mob.etype);
     let equipment = lk(mob_equipment());
     let Some(eq) = equipment.get(&mob.eid) else {
-        return (0.0, 0.0);
+        return (base_armor, 0.0);
     };
     let slot_rows = [
         (EquipmentSlot::Feet, ItemAttrSlotGroup::Feet),
@@ -4854,7 +4882,7 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         owned.iter().map(|(group, stack)| (*group, stack)).collect();
     (
-        apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR),
+        apply_item_attribute_modifiers(base_armor, &pairs, ATTR_ARMOR),
         apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR_TOUGHNESS),
     )
 }
@@ -9893,7 +9921,7 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _cleanup = CombatGuard::new();
         let (client, mut receiver) = client_pair();
-        let mob = test_mob(4243);
+        let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
         *lk(&mob.pos) = (9.0, 65.0, 8.5, 90.0, 15.0);
         lk(&client.seen).insert(mob.eid);
         lk(clients()).push(Arc::new(client));
@@ -9932,10 +9960,6 @@ mod p1_combat_tests {
             operation: op,
             slot,
         }
-    }
-
-    fn test_mob(eid: i32) -> Arc<Mob> {
-        test_mob_etype(eid, 124)
     }
 
     pub(crate) fn test_mob_etype(eid: i32, etype: i64) -> Arc<Mob> {
@@ -10264,7 +10288,7 @@ mod p1_combat_tests {
     fn p1_combat_mob_hurt_window_runs_on_ticks() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        let mob = test_mob(4242);
+        let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
         lk(mobs()).push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         // The melee gate writes only the wall stamp; the tick pass adopts it.
@@ -10290,7 +10314,7 @@ mod p1_combat_tests {
     fn p1_combat_mob_hurt_window_uses_vanilla_damage_differential() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        let mob = test_mob(4242);
+        let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
         lk(mobs()).push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 7.0), Some(7.0));
@@ -10309,7 +10333,7 @@ mod p1_combat_tests {
     fn p1_combat_mob_armor_epf_breach_and_resistance_pipeline() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        let mob = test_mob(4242);
+        let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
         lk(mobs()).push(mob.clone());
         let mut equipment = EntityEquipment::default();
         equipment.set(
@@ -10346,7 +10370,7 @@ mod p1_combat_tests {
     fn v1211_mob_explosion_mitigation_evaluates_blast_protection_epf() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        let mob = test_mob(4243);
+        let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
         lk(mobs()).push(mob.clone());
         let mut equipment = EntityEquipment::default();
         // Blast Protection IV (id 3, level 4) -> EPF 8 (32% off) on explosions only.
@@ -10410,7 +10434,7 @@ mod p1_combat_tests {
     fn p1_combat_mob_hurt_window_stamped_paths_hold() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        let mob = test_mob(4242);
+        let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
         lk(mobs()).push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         *lk(&mob.last_hurt_tick) = Some(100);
@@ -10754,7 +10778,7 @@ mod p1_combat_tests {
         let client = Arc::new(client);
         lk(clients())
             .push(client.clone());
-        let mob = test_mob(4243);
+        let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
         *lk(&mob.pos) = (0.4, 66.4, 0.0, 0.0, 0.0);
         lk(mobs()).push(mob.clone());
 

@@ -623,6 +623,140 @@ fn play_c2s_use_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCont
     PlayPacketControl::Handled
 }
 
+/// Vanilla 1.21.1 `AbstractHorse.handleEating` / `Llama.handleEating`
+/// `(heal, temper, love_food)` parameters for an equine food item. Tag
+/// membership (`#minecraft:horse_food` / `#minecraft:llama_food`) is checked
+/// first by the caller.
+fn equine_food_params(kind: EquineKind, item_name: &str) -> Option<(f32, i32, bool)> {
+    let bare = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    if kind == EquineKind::Llama {
+        return match bare {
+            "wheat" => Some((2.0, 3, false)),
+            "hay_block" => Some((10.0, 6, true)),
+            _ => None,
+        };
+    }
+    match bare {
+        "wheat" => Some((2.0, 3, false)),
+        "sugar" => Some((1.0, 3, false)),
+        "hay_block" => Some((20.0, 0, false)),
+        "apple" => Some((3.0, 3, false)),
+        "golden_carrot" => Some((4.0, 5, true)),
+        "golden_apple" | "enchanted_golden_apple" => Some((10.0, 10, true)),
+        _ => None,
+    }
+}
+
+/// Vanilla `AbstractHorse.mobInteract` (`chi.b`) feeding branch: runs before
+/// mounting when the player holds a `#minecraft:horse_food` / `#minecraft:llama_food`
+/// stack, healing the equine, raising temper when untamed, consuming one item
+/// outside Creative, and syncing health metadata (`0x58`).
+fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
+    if me.is_spectator() {
+        return false;
+    }
+    let dim = *lk(&me.dim);
+    let Some(mob) = ({
+        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        ms.iter().find(|m| m.eid == target && m.dim == dim).cloned()
+    }) else {
+        return false;
+    };
+    let Some(kind) = equine_kind_of(mob.etype) else {
+        return false;
+    };
+    let held_item = {
+        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        inv.get(&hand_slot).map_or(0, |st| st.0)
+    };
+    if held_item <= 0 {
+        return false;
+    }
+    let tag = if kind == EquineKind::Llama {
+        "llama_food"
+    } else {
+        "horse_food"
+    };
+    if !item_in_tag(held_item, tag) {
+        return false;
+    }
+    let Some(item_name) = item_to_name(held_item) else {
+        return false;
+    };
+    let Some((heal, temper_delta, love_food)) = equine_food_params(kind, item_name) else {
+        return false;
+    };
+    let max_hp = {
+        let states = live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match states.get(&target) {
+            Some(NativeUtilityState::Equine(eq)) => eq.max_health,
+            _ => entity_spec_by_id(mob.etype).map_or(30.0, |spec| spec.max_health),
+        }
+    };
+    let mut used = false;
+    let mut healed_hp: Option<f32> = None;
+    {
+        let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        if *hp > 0.0 && *hp < max_hp && heal > 0.0 {
+            *hp = (*hp + heal).min(max_hp);
+            healed_hp = Some(*hp);
+            used = true;
+        }
+    }
+    let tamed = {
+        let mut states = live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = states
+            .entry(target)
+            .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
+        if let NativeUtilityState::Equine(eq) = state {
+            if let Some(hp) = healed_hp {
+                eq.health = hp;
+            }
+            if temper_delta > 0 && (used || !eq.tamed) && eq.temper < eq.kind.max_temper() {
+                eq.modify_temper(temper_delta);
+                used = true;
+            }
+            eq.tamed
+        } else {
+            false
+        }
+    };
+    if love_food && tamed {
+        let mut love = mob.love.lock().unwrap_or_else(|e| e.into_inner());
+        if *love == 0 {
+            *love = ANIMAL_LOVE_TICKS;
+            used = true;
+            drop(love);
+            broadcast_seen(target, |_| (0x1f, entity_event_pkt(target, 18)));
+        }
+    }
+    if !used {
+        return false;
+    }
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+        {
+            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((item, count, comps)) = inv.get(&hand_slot).cloned() {
+                if count > 1 {
+                    inv.insert(hand_slot, (item, count - 1, comps));
+                } else {
+                    inv.remove(&hand_slot);
+                }
+            }
+        }
+        inventory_slot_resync(me, hand_slot);
+    }
+    if let Some(hp_after) = healed_hp {
+        let meta = mob_health_metadata(target, hp_after);
+        broadcast_seen_packet(target, 0x58, &meta);
+    }
+    true
+}
+
 fn play_c2s_use_entity_interact(
     me: &Arc<Client>,
     target: i32,
@@ -727,6 +861,11 @@ fn play_c2s_use_entity_interact(
     }
     // `SaddleItem.interactLivingEntity` equips a saddle on an unsaddled pig or strider.
     if saddle_mob_interact(me, target, hand_slot) {
+        return PlayPacketControl::Skip;
+    }
+    // `AbstractHorse.mobInteract`: feeding an equine food item heals/tempers
+    // before the rideable-mount branch so wheat does not mount a damaged horse.
+    if try_feed_equine(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
     // Boats, minecarts and the rideable mobs: `interact` on a
@@ -1348,10 +1487,17 @@ fn sweep_mobs_for_melee(
             continue;
         }
         *health -= damage;
-        if *health <= 0.0 {
+        let hp_after = *health;
+        if hp_after <= 0.0 {
             dead.push((other.eid, other.etype, ox, oy, oz));
         }
         drop(health);
+        let health_meta = mob_health_metadata(other.eid, hp_after.max(0.0));
+        broadcast_seen_packet(other.eid, 0x58, &health_meta);
+        let sweep_source = DamageSource::new("player_attack").with_cause(me.eid);
+        if let Some(body) = damage_event_packet(other.eid, &sweep_source) {
+            broadcast_seen_packet(other.eid, 0x1a, &body);
+        }
         mob_hurt_sound(other);
         swept.push(other.eid);
     }
@@ -1935,6 +2081,8 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 if fa > 0 && !mob_fire_immune(m.etype) {
                     let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
                     *ft = (*ft).max(fire_aspect_duration_ticks(fa));
+                    drop(ft);
+                    broadcast_mob_meta(m.eid, 0, MetaValue::Byte(0x01));
                 }
                 if damage_held(me) {
                     let (pxx, pyy, pzz, ..) = {
@@ -1976,6 +2124,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 }
                 let health_meta = mob_health_metadata(m.eid, hp_now.max(0.0));
                 broadcast_seen_packet(m.eid, 0x58, &health_meta);
+                let dmg_source = DamageSource::new("player_attack").with_cause(me.eid);
+                if let Some(body) = damage_event_packet(m.eid, &dmg_source) {
+                    broadcast_seen_packet(m.eid, 0x1a, &body);
+                }
                 let ha = hurt_anim(m.eid);
                 let _ = send_packet(
                     &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
@@ -2009,15 +2161,19 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     .clamp(0.0, 1.0);
                 let kb_scale = (1.0 - kb_res).max(0.0);
                 if kb_scale > 0.0 {
+                    let kb_level = enchant_level(&held.2, 17) as f64;
+                    let kb_extra = 0.5 * kb_level + if sprint_hit { 0.5 } else { 0.0 };
+                    let kb_horiz = (0.4 + kb_extra) * 8000.0 * kb_scale;
+                    let kb_vert = (2800.0 + if kb_extra > 0.0 { 800.0 } else { 0.0 }) * kb_scale;
                     let vp = velocity_pkt(
                         m.eid,
-                        (kx * 3200.0 * kb_scale) as i16,
-                        (2800.0 * kb_scale) as i16,
-                        (kz * 3200.0 * kb_scale) as i16,
+                        (kx * kb_horiz).clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+                        kb_vert.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+                        (kz * kb_horiz).clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
                     );
                     broadcast_seen_packet(m.eid, 0x5a, &vp);
                     let kbs = (0.6
-                        + 0.6 * enchant_level(&held.2, 17) as f64
+                        + 0.6 * kb_level
                         + if sprint_hit { 0.5 } else { 0.0 })
                         * kb_scale;
                     let foot_y = mp.1.floor() as i32;

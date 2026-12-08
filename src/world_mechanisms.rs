@@ -5352,7 +5352,11 @@ fn tick_trial_chambers(
                 .iter()
                 .map(|player| squared_distance(*player, center))
                 .fold(f64::INFINITY, f64::min);
-            let active = reg.get_prop(state, "vault_state").as_deref() != Some("inactive");
+            let vault_state = reg.get_prop(state, "vault_state");
+            if matches!(vault_state.as_deref(), Some("unlocking" | "ejecting")) {
+                continue;
+            }
+            let active = vault_state.as_deref() != Some("inactive");
             if !active && nearest <= VAULT_ACTIVATION_RANGE.powi(2) {
                 set_trial_chamber_state_prop(dim, pos, reg, state, "vault_state", "active");
             } else if active && nearest > VAULT_DEACTIVATION_RANGE.powi(2) {

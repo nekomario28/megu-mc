@@ -9521,20 +9521,22 @@ fn commit_live_mob_dimension(
             continue;
         }
         // Check `NoAI`/`Invulnerable` before acquiring `m.pos` so lock order stays flat.
-        let skip_sun_burn = {
+        let (is_no_ai, is_invulnerable) = {
             let key = format!("e:{}", m.eid);
             data_entity_extras()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
-                .is_some_and(|tag| {
-                    tag.get("NoAI").and_then(data_nbt_f64).is_some_and(|v| v != 0.0)
-                        || tag
-                            .get("Invulnerable")
+                .map_or((false, false), |tag| {
+                    (
+                        tag.get("NoAI").and_then(data_nbt_f64).is_some_and(|v| v != 0.0),
+                        tag.get("Invulnerable")
                             .and_then(data_nbt_f64)
-                            .is_some_and(|v| v != 0.0)
+                            .is_some_and(|v| v != 0.0),
+                    )
                 })
         };
+        let skip_sun_burn = is_no_ai || is_invulnerable;
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -9981,6 +9983,11 @@ fn commit_live_mob_dimension(
                 live_mob_breed(m, mate, dim, position, p.position);
                 continue;
             }
+        }
+        // Vanilla `Mob.aiStep`/`serverAiStep`: `NoAI:1b` suppresses all goal
+        // execution, movement, and melee/ranged attacks.
+        if is_no_ai {
+            continue;
         }
         let on_ground = mob_has_support_dim(dim, m.etype, pos[0], pos[1], pos[2]);
         // `IS_PREGNANT`/`hasEgg` lay-goal ticks — `TryLaySpawnOnWaterNearLand`
