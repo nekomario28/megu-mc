@@ -235,7 +235,7 @@ pub fn leash_center_point(start: [f32; 3], end: [f32; 3], t: f32) -> [f32; 3] {
 /// `step` and crossed-ribbon pass `pass` (`0` = first ribbon, `1` = second
 /// perpendicular ribbon).
 pub fn leash_band_color(step: usize, pass: usize) -> [f32; 4] {
-    let is_dark = (step + pass) % 2 == 0;
+    let is_dark = (step + pass).is_multiple_of(2);
     let rgb = if is_dark {
         LEASH_DARK_RGB
     } else {
@@ -323,6 +323,7 @@ pub fn build_leash_mesh(
 /// - `x(t) = x0 + (x1 - x0) * t`
 /// - `y(t) = y0 + (y1 - y0) * (t * t + t) * 0.5`
 /// - `z(t) = z0 + (z1 - z0) * t`
+///
 /// where `y0 = bobber_pos[1] + FISHING_HOOK_ATTACH_Y_OFFSET`.
 pub fn fishing_line_point(bobber_pos: [f32; 3], rod_tip_pos: [f32; 3], t: f32) -> [f32; 3] {
     let t = if t.is_finite() {

@@ -213,30 +213,11 @@ struct ConfigNeoHandshake {
     setup: megu_proto::neoforge_negotiation::ModdedNetworkPayload,
 }
 
-/// Whether a live NeoForge JVM runtime is active in this process.
-fn config_neo_has_active_jvm() -> bool {
-    #[cfg(feature = "neoforge-events")]
-    {
-        java_compat::NEOFORGE.get().is_some()
-    }
-    #[cfg(not(feature = "neoforge-events"))]
-    {
-        false
-    }
-}
-
 /// The local payload table: every channel a `mod-suite` JVM registered, plus
-/// the `neoforge:frozen_registry*` trio when at least one mod channel or live
-/// NeoForge JVM is active. When 0 mods are loaded, returns an empty table so
-/// vanilla logins skip the NeoForge prologue and its 250 ms wait.
+/// the `neoforge:frozen_registry*` trio this server always implements. A
+/// default build registers no mod channels at all, so the trio is the table.
 fn config_neo_local_table() -> Vec<megu_proto::neoforge_negotiation::LocalPayloadRegistration> {
     let mut local = live_mod_loader_payload_registrations();
-    let has_mod_channels = local.iter().any(|registration| {
-        !megu_proto::neoforge_negotiation::is_builtin_pre_negotiation_channel(&registration.id)
-    });
-    if !has_mod_channels && !config_neo_has_active_jvm() {
-        return Vec::new();
-    }
     local.extend(megu_proto::neoforge_negotiation::frozen_registry_sync_registrations());
     local
 }
@@ -3245,14 +3226,16 @@ mod config_neo_handshake_tests {
         assert!(frames[3].1.is_empty());
     }
 
-    /// With 0 mods loaded (no mod channels and no active NeoForge JVM), the
-    /// local table is empty and `config_neo_begin()` returns `None` so vanilla
-    /// logins skip the 250 ms NeoForge prologue.
-    #[cfg(all(not(feature = "mod-suite"), not(feature = "neoforge-events")))]
+    /// A build with no JVM declares exactly the trio, so the handshake runs on a
+    /// plain server too.
+    #[cfg(not(feature = "mod-suite"))]
     #[test]
-    fn local_table_is_empty_without_mods() {
-        assert!(config_neo_local_table().is_empty());
-        assert!(config_neo_begin().is_none());
+    fn local_table_is_the_frozen_registry_trio_without_a_jvm() {
+        let mut table = config_neo_local_table();
+        assert_eq!(table.len(), 3);
+        let expected = megu_proto::neoforge_negotiation::frozen_registry_sync_registrations();
+        assert_eq!(std::mem::take(&mut table), expected);
+        assert!(config_neo_begin().is_some());
     }
 }
 
