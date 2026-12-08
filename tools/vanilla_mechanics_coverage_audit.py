@@ -626,6 +626,7 @@ ENCHANT_CONTEXT = re.compile(r"(?i)\benchant")
 DAMAGE_CONTEXT = re.compile(
     r"\b(?:damage_type|damage_source|damage_types|DamageSource|DamageType|"
     r"apply_damage|deal_damage|damage_player|damage_entity|damage_mob|"
+    r"live_env_damage|apply_hook_damage|"
     r"take_damage|hurt|death_cause|killed_by)\b"
 )
 

@@ -4522,15 +4522,20 @@ fn interest_tick() {
         }
     }
     for a in arrows().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let etype = match a.kind {
+            1 => name_to_etype("trident").unwrap_or(112),
+            2 => name_to_etype("spectral_arrow").unwrap_or(99),
+            _ => name_to_etype("arrow").unwrap_or(4),
+        };
         queue(
             entity_dim_of(a.eid),
-            4,
+            etype,
             a.eid,
             a.x,
             a.z,
             SpawnDescriptor::Typed {
                 eid: a.eid,
-                etype: 4,
+                etype,
                 x: a.x,
                 y: a.y,
                 z: a.z,
@@ -20152,6 +20157,73 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     let Some(reg) = crate::block_registry::breg() else { return false };
     let state = block_at_dim(dim, x, y, z);
     let name = reg.name_of(state);
+    // `BambooSaplingBlock.performBonemeal`: convert shoot into a 2-tall bamboo
+    // stalk when air is above.
+    if name == "minecraft:bamboo_sapling" {
+        if !reg.is_air(block_at_dim(dim, x, y + 1, z)) {
+            return false;
+        }
+        let base_bamboo = reg.state_of("minecraft:bamboo", None);
+        if base_bamboo == 0 {
+            return false;
+        }
+        let top_bamboo = reg.with_prop(base_bamboo, "leaves", "small");
+        if !set_block_if_dim(dim, x, y, z, base_bamboo, Some(state)) {
+            return false;
+        }
+        note_block_update_dim(dim, x, y, z, base_bamboo);
+        set_block_dim(dim, x, y + 1, z, top_bamboo);
+        note_block_update_dim(dim, x, y + 1, z, top_bamboo);
+        return true;
+    }
+    // `BambooStalkBlock.performBonemeal`: walk to the top of the stalk and
+    // grow 1..=2 blocks upward up to Vanilla's 16-block cap.
+    if name == "minecraft:bamboo" {
+        let mut above = 0i32;
+        while above < 16 && reg.name_of(block_at_dim(dim, x, y + above + 1, z)) == "minecraft:bamboo"
+        {
+            above += 1;
+        }
+        let mut below = 0i32;
+        while below < 16 && reg.name_of(block_at_dim(dim, x, y - below - 1, z)) == "minecraft:bamboo"
+        {
+            below += 1;
+        }
+        let total = above + below + 1;
+        if total >= 16 {
+            return false;
+        }
+        let top_y = y + above;
+        if !reg.is_air(block_at_dim(dim, x, top_y + 1, z)) {
+            return false;
+        }
+        let base_bamboo = reg.state_of("minecraft:bamboo", None);
+        if base_bamboo == 0 {
+            return false;
+        }
+        let steps = (1 + (world_rng::next_u64() % 2) as i32).min(16 - total);
+        let mut grew = false;
+        for step in 0..steps {
+            let next_y = top_y + 1 + step;
+            if !reg.is_air(block_at_dim(dim, x, next_y, z)) {
+                break;
+            }
+            let next_height = total + 1 + step;
+            let leaves = if next_height >= 3 {
+                "large"
+            } else {
+                "small"
+            };
+            let mut new_top = reg.with_prop(base_bamboo, "leaves", leaves);
+            if next_height >= 3 {
+                new_top = reg.with_prop(new_top, "age", "1");
+            }
+            set_block_dim(dim, x, next_y, z, new_top);
+            note_block_update_dim(dim, x, next_y, z, new_top);
+            grew = true;
+        }
+        return grew;
+    }
     if let Some(age) = reg.get_prop(state, "age").and_then(|value| value.parse::<u8>().ok()) {
         let max_age = match name.strip_prefix("minecraft:").unwrap_or(name) {
             "beetroots" | "sweet_berry_bush" => 3,
@@ -22633,13 +22705,21 @@ fn play_c2s_world_interaction_inner(
                     0
                 };
                 if draw_t > 0 {
-                    let arrow_slot = me
-                        .inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .find(|(_, (i, c, _))| *i == 802 && *c > 0)
-                        .map(|(&sl, _)| sl);
+                    let arrow_slot = {
+                        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let is_arrow = |i: i64| {
+                            matches!(
+                                item_to_name(i),
+                                Some("arrow" | "tipped_arrow" | "spectral_arrow")
+                            )
+                        };
+                        // Vanilla `Player.getProjectile`: check offhand (45),
+                        // hotbar (36..=44), then main inventory (9..=35).
+                        std::iter::once(45i16)
+                            .chain(36i16..=44)
+                            .chain(9i16..=35)
+                            .find(|sl| inv.get(sl).is_some_and(|(i, c, _)| *c > 0 && is_arrow(*i)))
+                    };
                     let (hit, _) = {
                         let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                         (inv.get(&held_player_menu_slot(held_slot)).map(|v| v.0).unwrap_or(0), 0)
@@ -22723,6 +22803,20 @@ fn play_c2s_world_interaction_inner(
                     if let (true, true, Some(asl)) =
                         ((hit == 801 || hit == 1192), can_fire, arrow_slot)
                     {
+                        let ammo_stack = me
+                            .inv
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&asl)
+                            .cloned()
+                            .unwrap_or((802, 1, Vec::new()));
+                        let ammo_name = item_to_name(ammo_stack.0).unwrap_or("arrow");
+                        let arrow_kind: u8 = if ammo_name == "spectral_arrow" { 2 } else { 0 };
+                        let arrow_comps: Comps = if ammo_name == "tipped_arrow" {
+                            ammo_stack.2
+                        } else {
+                            Vec::new()
+                        };
                         let inf = {
                             let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                             enchant_level(
@@ -22732,7 +22826,9 @@ fn play_c2s_world_interaction_inner(
                                 16,
                             ) > 0
                         };
-                        if !inf {
+                        // Vanilla: Infinity only spares plain `minecraft:arrow`,
+                        // never tipped or spectral arrows.
+                        if !(inf && ammo_name == "arrow") {
                             let consumed = {
                                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                                 // `asl` was found under a previous guard; RCON
@@ -22788,7 +22884,7 @@ fn play_c2s_world_interaction_inner(
                             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                             owner: me.eid,
                             x,
-                            y: y + 1.5,
+                            y: y + 1.52,
                             z,
                             dx,
                             dy,
@@ -22800,10 +22896,10 @@ fn play_c2s_world_interaction_inner(
                             dmg_base: 2.0 + 0.5 * pw as f32,
                             fire: if fl > 0 { server_ticks(100) as i32 } else { 0 },
                             punch: pu as i32,
-                            kind: 0,
+                            kind: arrow_kind,
                             loy: 0,
                             ret_item: 0,
-                            ret_comps: Vec::new(),
+                            ret_comps: arrow_comps.clone(),
                             pierce: pi as i32,
                             last_hit: -1,
                             stuck: false,
@@ -22840,7 +22936,7 @@ fn play_c2s_world_interaction_inner(
                                     eid,
                                     owner: me.eid,
                                     x,
-                                    y: y + 1.5,
+                                    y: y + 1.52,
                                     z,
                                     dx: dx2,
                                     dy: dy2,
@@ -22850,10 +22946,10 @@ fn play_c2s_world_interaction_inner(
                                     dmg_base: adbase,
                                     fire: afire,
                                     punch: apunch,
-                                    kind: 0,
+                                    kind: arrow_kind,
                                     loy: 0,
                                     ret_item: 0,
-                                    ret_comps: Vec::new(),
+                                    ret_comps: arrow_comps.clone(),
                                     pierce: apierce,
                                     last_hit: -1,
                                     stuck: false,

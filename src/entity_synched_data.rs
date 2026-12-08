@@ -188,6 +188,10 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    creeper_fuse_limits()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     mooshroom_last_bolt()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -503,6 +507,37 @@ pub(crate) fn ignite_creeper(eid: i32) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
     broadcast_mob_meta(eid, 18, MetaValue::Boolean(true));
+}
+
+/// Per-creeper `Fuse` NBT override in game ticks (`Creeper.maxSwell`, default
+/// `CREEPER_IGNITE_GT = 30`). Bounded to `MAX_CREEPER_IGNITED_ROWS`.
+fn creeper_fuse_limits() -> &'static Mutex<HashMap<i32, u64>> {
+    static FUSE_LIMITS: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
+    FUSE_LIMITS.get_or_init(Mutex::default)
+}
+
+pub(crate) fn set_creeper_fuse_limit(eid: i32, fuse_gt: u64) {
+    let mut limits = creeper_fuse_limits()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if limits.len() >= MAX_CREEPER_IGNITED_ROWS && !limits.contains_key(&eid) {
+        limits.clear();
+    }
+    limits.insert(eid, fuse_gt);
+}
+
+pub(crate) fn creeper_fuse_limit_ticks(eid: i32) -> i32 {
+    let gt = creeper_fuse_limits()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .copied()
+        .unwrap_or(CREEPER_IGNITE_GT);
+    if gt == 0 {
+        0
+    } else {
+        server_ticks(gt) as i32
+    }
 }
 
 /// `(kind, profession, level)` — the three ints `VillagerData` syncs.

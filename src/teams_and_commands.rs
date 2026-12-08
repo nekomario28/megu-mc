@@ -3224,6 +3224,20 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         ExecuteEntity::Player(player) => {
             let air = *player.air.lock().unwrap_or_else(|e| e.into_inner());
             put("Air", ExecTag::Short(air.clamp(-300, 30_000) as i16));
+            let frozen_ticks = w1_frozen_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&player.eid)
+                .copied()
+                .unwrap_or(0);
+            if frozen_ticks > 0 {
+                let gt = frozen_ticks
+                    .saturating_mul(u64::from(GAME_TICKS_PER_TICK))
+                    .min(i32::MAX as u64) as i32;
+                put("TicksFrozen", ExecTag::Int(gt));
+            } else if let Some(saved) = extra("TicksFrozen") {
+                put("TicksFrozen", saved.clone());
+            }
             put(
                 "Fire",
                 extra("Fire").cloned().unwrap_or(ExecTag::Short(-20)),

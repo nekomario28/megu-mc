@@ -1354,6 +1354,9 @@ impl<W: RedstoneBlockWorld> RedstoneUpdates for RedstoneWorldAdapter<'_, W> {
         if updated != state || matches!(block, RsBlock::Comparator(_)) {
             self.world.apply_redstone_change(pos, updated, output);
         }
+        if updated != state {
+            rs_notify_block_update(self, pos);
+        }
     }
 
     fn schedule(&mut self, pos: RsPos, delay: u64, priority: RsTickPriority) {

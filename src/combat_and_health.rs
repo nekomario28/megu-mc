@@ -5596,7 +5596,7 @@ enum ArrowStrike {
 fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, f64)>) -> ArrowStrike {
     let (mx, my, mz, ..) = *lk(&m.pos);
     let kind = match a.kind {
-        0 => BossHit::Arrow,
+        0 | 2 => BossHit::Arrow,
         1 => BossHit::Trident,
         _ => BossHit::Other,
     };
@@ -5691,7 +5691,101 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         ignite_mob(m.eid, a.fire.max(0) as u32);
         broadcast_mob_meta(m.eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(0x01));
     }
-    if a.punch > 0 && a.kind == 0 {
+    if a.kind == 2 {
+        // `SpectralArrow.doPostHurtEffects`: apply Glowing (200 ticks = 10s)
+        // and sync entity shared-flags bit 0x40 (glowing).
+        let glow_ticks = server_ticks(200) as i32;
+        if let Some(glow_id) = name_to_effect("minecraft:glowing") {
+            let mut ce = mob_command_effects()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let list = ce.entry(m.eid).or_default();
+            list.retain(|e| e.id != glow_id);
+            list.push(Eff {
+                id: glow_id,
+                amp: 0,
+                left: glow_ticks,
+            });
+        }
+        let fire_bit = u8::from(*lk(&m.fire_ticks) > 0);
+        broadcast_mob_meta(
+            m.eid,
+            META_INDEX_SHARED_FLAGS,
+            MetaValue::Byte(fire_bit | 0x40),
+        );
+    }
+    if a.kind == 0 && !a.ret_comps.is_empty() && dh > 0.0 {
+        // `Arrow.doPostHurtEffects`: apply tipped-arrow `potion_contents`
+        // effects (full scale for instantaneous heal/harm, 1/8 duration for
+        // timed effects).
+        let synth_potion = (name_to_item("potion").unwrap_or(0), 1, a.ret_comps.clone());
+        if let Some(contents) = live_potion_contents(&synth_potion) {
+            let mut all_effects: Vec<CustomPotionEffect> = Vec::new();
+            if let Some(pkind) = contents.kind {
+                all_effects.extend_from_slice(potion_effect_specs(pkind));
+            }
+            all_effects.extend(contents.custom_effects.iter().cloned());
+            let facts = potion_facts();
+            for effect in &all_effects {
+                let Some(row) = usize::try_from(effect.effect)
+                    .ok()
+                    .and_then(|id| facts.mob_effects.get(id))
+                else {
+                    continue;
+                };
+                if row.is_instantenous {
+                    let is_harm = match row.name {
+                        "instant_damage" => true,
+                        "instant_health" => false,
+                        _ => continue,
+                    };
+                    let delta = effects::instant_effect_health_delta(
+                        is_harm,
+                        effect.amplifier,
+                        enchantment_targets_undead(m.etype),
+                        1.0,
+                    )
+                    .round();
+                    if delta > 0.0 {
+                        let max_hp = entity_spec_by_id(m.etype)
+                            .map(|spec| spec.max_health)
+                            .unwrap_or(20.0);
+                        let next_hp = {
+                            let mut hp = lk(&m.hp);
+                            *hp = (*hp + delta).min(max_hp);
+                            *hp
+                        };
+                        broadcast_mob_meta(m.eid, 9, MetaValue::Float(next_hp));
+                    } else if delta < 0.0 {
+                        let next_hp = {
+                            let mut hp = lk(&m.hp);
+                            *hp = (*hp + delta).max(0.0);
+                            *hp
+                        };
+                        broadcast_mob_meta(m.eid, 9, MetaValue::Float(next_hp));
+                        if next_hp <= 0.0 && !mob_dead.iter().any(|(id, ..)| *id == m.eid) {
+                            mob_dead.push((m.eid, m.etype, mx, my, mz));
+                        }
+                    }
+                } else {
+                    let dur_gt = (effect.duration / 8).max(1) as u64;
+                    if let Some(eff_id) = live_effect_id(row.name) {
+                        let mut ce = mob_command_effects()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let list = ce.entry(m.eid).or_default();
+                        list.retain(|e| e.id != eff_id);
+                        list.push(Eff {
+                            id: eff_id,
+                            amp: effect.amplifier,
+                            left: server_ticks(dur_gt) as i32,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if a.punch > 0 && (a.kind == 0 || a.kind == 2) {
         apply_arrow_punch(m, a.dx, a.dz, a.punch);
     }
     if arrow_channeling_hit(a, mx, my, mz, m.dim) {
@@ -8377,11 +8471,17 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
             return;
         }
     }
+    let attack_type = match entity_spec_by_id(mob.etype).map(|spec| spec.name) {
+        Some("minecraft:bee") => "sting",
+        Some("minecraft:llama" | "minecraft:trader_llama") => "spit",
+        Some("minecraft:goat") => "mob_attack_no_aggro",
+        _ => "mob_attack",
+    };
     if !live_mob_damage_player_typed(
         player,
         pos,
         diff_mob_dmg(amount),
-        &DamageSource::new("mob_attack").with_cause(mob.eid),
+        &DamageSource::new(attack_type).with_cause(mob.eid),
         Some(up),
     ) {
         return;

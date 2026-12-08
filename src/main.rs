@@ -10153,9 +10153,22 @@ fn commit_live_mob_dimension(
                 continue;
             }
         }
-        // Vanilla `Mob.aiStep`/`serverAiStep`: `NoAI:1b` suppresses all goal
-        // execution, movement, and melee/ranged attacks.
+        // Vanilla `Creeper.tick` runs before `Mob.aiStep`: an already-ignited
+        // creeper (`flint_and_steel` or `{ignited:1b}` NBT) still counts down
+        // its fuse and explodes even when `NoAI:1b` suppresses AI goals.
         if is_no_ai {
+            if etype_is(m.etype, "creeper") && is_creeper_ignited(m.eid) {
+                sync_creeper_swell(m.eid, true);
+                let mut fuse = m.fuse.lock().unwrap_or_else(|e| e.into_inner());
+                *fuse += 1;
+                if *fuse >= creeper_fuse_limit_ticks(m.eid) {
+                    drop(fuse);
+                    if remove_live_mob(m.eid).is_some() {
+                        explode_creeper(dim, pos, m.eid);
+                        broadcast_seen_destroy(m.eid);
+                    }
+                }
+            }
             continue;
         }
         let on_ground = mob_has_support_dim(dim, m.etype, pos[0], pos[1], pos[2]);
@@ -10247,7 +10260,7 @@ fn commit_live_mob_dimension(
             sync_creeper_swell(m.eid, swell);
             let mut fuse = m.fuse.lock().unwrap_or_else(|e| e.into_inner());
             *fuse = if swell { *fuse + 1 } else { (*fuse - 1).max(0) };
-            if *fuse >= server_ticks(CREEPER_IGNITE_GT) as i32 {
+            if *fuse >= creeper_fuse_limit_ticks(m.eid) {
                 drop(fuse);
                 if remove_live_mob(m.eid).is_some() {
                     // `Creeper.explodeCreeper`: power 6.0 when charged, 3.0
@@ -23159,6 +23172,26 @@ fn falling_tick() {
                             bz,
                             ((steps as f32) * 2.0).min(40.0),
                             "falling_stalactite",
+                        ));
+                    }
+                } else if matches!(
+                    data_entity_extras()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&format!("e:{}", fa.eid))
+                        .and_then(|root| root.get("HurtEntities")),
+                    Some(ExecTag::Byte(v)) if *v != 0
+                ) {
+                    let fall_dist = (start_y - top as f64).max(0.0);
+                    let steps = (fall_dist - 1.0).ceil() as i32;
+                    if steps > 0 {
+                        anvil_hits.push((
+                            dim,
+                            bx,
+                            top,
+                            bz,
+                            ((steps as f32) * 2.0).min(40.0),
+                            "falling_block",
                         ));
                     }
                 }

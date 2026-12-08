@@ -301,7 +301,7 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|m| m.eid == target && m.etype == 23);
+        .any(|m| m.eid == target && etype_is(m.etype, "creeper"));
     if !is_creeper {
         return false;
     }
@@ -2259,7 +2259,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 [mx, my, mz],
                 6.0,
                 ExplosionInteraction::Block,
-                DamageSource::new("explosion"),
+                DamageSource::new("player_explosion").with_cause(me.eid),
             ));
         }
         live_mob_death(&mob, state, [mx, my, mz]);

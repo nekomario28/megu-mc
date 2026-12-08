@@ -221,13 +221,18 @@ fn parse_item_comps(arg: &str) -> Comps {
                     }
                 }
             }
-            "bundle_contents" => {
+            "bundle_contents" | "charged_projectiles" => {
                 let raw = v.trim();
                 let mut reader = brigadier::StringReader::new(raw);
                 if let Some(tag) = execute_read_snbt(&mut reader, 0) {
                     if !reader.can_read() {
                         if let Some(data) = encode_bundle_contents_nbt(&tag, 0) {
-                            comp_set(&mut out, COMP_BUNDLE_CONTENTS, data);
+                            let comp_id = if kn == "charged_projectiles" {
+                                COMP_CHARGED_PROJECTILES
+                            } else {
+                                COMP_BUNDLE_CONTENTS
+                            };
+                            comp_set(&mut out, comp_id, data);
                         }
                     }
                 }
@@ -2919,6 +2924,22 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(mob.eid, (color as i32 & 0x0f) as u8);
+                }
+            }
+            "ignited" if etype_is(mob.etype, "creeper") => {
+                if data_nbt_f64(value).is_some_and(|v| v != 0.0) {
+                    ignite_creeper(mob.eid);
+                }
+            }
+            "powered" if etype_is(mob.etype, "creeper") => {
+                if data_nbt_f64(value).is_some_and(|v| v != 0.0) {
+                    creeper_set_powered(mob.eid);
+                    broadcast_mob_meta(mob.eid, 17, MetaValue::Boolean(true));
+                }
+            }
+            "Fuse" if etype_is(mob.etype, "creeper") => {
+                if let Some(fuse) = data_nbt_f64(value) {
+                    set_creeper_fuse_limit(mob.eid, (fuse.round() as i64).clamp(0, 32_767) as u64);
                 }
             }
             "Owner" => {
@@ -12612,6 +12633,74 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     dim,
                     &[(eid, x, y, z, value.clamp(1, i16::MAX as i32) as i16)],
                 );
+            } else if let Some(proj_kind) = entity_spec_by_id(etype).and_then(|spec| match spec.name {
+                "minecraft:fireball" => Some(MobProjectileKind::GhastFireball),
+                "minecraft:small_fireball" => Some(MobProjectileKind::SmallFireball),
+                "minecraft:dragon_fireball" => Some(MobProjectileKind::DragonFireball),
+                "minecraft:wither_skull" => Some(MobProjectileKind::WitherSkull {
+                    blue: nbt
+                        .as_ref()
+                        .and_then(|tag| tag.get("dangerous"))
+                        .and_then(data_nbt_f64)
+                        .is_some_and(|v| v != 0.0),
+                }),
+                _ => None,
+            }) {
+                let mut vel = [0.0f64; 3];
+                if let Some(motion) = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Motion"))
+                    .and_then(ExecTag::list)
+                {
+                    for (slot, item) in vel.iter_mut().zip(motion.iter()) {
+                        if let Some(v) = data_nbt_f64(item) {
+                            *slot = v;
+                        }
+                    }
+                }
+                if vel == [0.0; 3] {
+                    if let Some(accel) = nbt
+                        .as_ref()
+                        .and_then(|tag| tag.get("acceleration_power"))
+                        .and_then(ExecTag::list)
+                    {
+                        for (slot, item) in vel.iter_mut().zip(accel.iter()) {
+                            if let Some(v) = data_nbt_f64(item) {
+                                *slot = v;
+                            }
+                        }
+                    }
+                }
+                let power = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("ExplosionPower"))
+                    .and_then(data_nbt_f64)
+                    .map(|v| (v as f32).clamp(0.0, 127.0))
+                    .unwrap_or(1.0);
+                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                set_entity_dim(eid, dim);
+                let projectile = LiveMobProjectile {
+                    eid,
+                    owner: -1,
+                    dim,
+                    snowball: false,
+                    kind: proj_kind,
+                    pos: [x, y, z],
+                    velocity: vel,
+                    power,
+                    age: 0,
+                };
+                live_mob_projectiles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(projectile);
+                for (pid, packet) in live_mob_projectile_packets(projectile) {
+                    if pid == 0x01 {
+                        broadcast_entity_spawn_to_dim(dim, eid, &packet);
+                    } else {
+                        broadcast_seen_packet(eid, pid, &packet);
+                    }
+                }
             } else {
                 // A Health tag wins over the per-type default the way
                 // Entity#load does; the summon path keeps the mob Arc so the

@@ -24009,24 +24009,26 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
-        if used_item == 912 || used_item == 927 {
+        if matches!(item_to_name(used_item), Some("snowball" | "egg")) {
             // snowball/egg: throw (egg may hatch a chicken)
             drop(inv);
+            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             let yr = (yaw as f64).to_radians();
             let pr = (pitch as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+            set_entity_dim(eid, dim);
             let sb = Snowball {
                 eid,
                 owner: me.eid,
                 x,
-                y: y + 1.5,
+                y: y + 1.52,
                 z,
                 dx: -yr.sin() * pr.cos() * 1.5,
                 dy: -pr.sin() * 1.5 + 0.25,
                 dz: yr.cos() * pr.cos() * 1.5,
                 ttl: server_ticks(SNOWBALL_TTL_GT) as i32,
-                kind: if used_item == 927 {
+                kind: if item_to_name(used_item) == Some("egg") {
                     ThrownKind::Egg
                 } else {
                     ThrownKind::Snowball
@@ -24484,7 +24486,9 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
-        if used_item == 1192 && comp_get(&used_stack.2, COMP_CHARGED_PROJECTILES).is_some() {
+        if item_to_name(used_item) == Some("crossbow")
+            && comp_get(&used_stack.2, COMP_CHARGED_PROJECTILES).is_some()
+        {
             // A loaded crossbow fires its stored `charged_projectiles` on use
             // instead of starting another draw.
             drop(inv);
@@ -24509,7 +24513,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             firework_rocket_use(me, use_slot);
             return;
         }
-        if used_item == 801 || used_item == 1192 || used_item == name_to_item("trident").unwrap_or(-9) {
+        if matches!(item_to_name(used_item), Some("bow" | "crossbow" | "trident")) {
             remember_use_item_hand(me, use_hand);
             *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             ac_v2_note_use_item(me);
@@ -30555,7 +30559,7 @@ fn cauldron_item_interact(
 /// Fire a loaded crossbow: each `charged_projectiles` entry becomes a real
 /// projectile (arrows and firework rockets), then the component clears.
 fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
-    let selected = 36 + held_slot;
+    let selected = held_player_menu_slot(held_slot);
     let held = me
         .inv
         .lock()
@@ -30575,6 +30579,8 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
             st.2.retain(|(ty, _)| *ty != COMP_CHARGED_PROJECTILES);
         }
     }
+    inventory_slot_resync(me, selected);
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
@@ -30610,7 +30616,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 eid,
                 owner: me.eid,
                 x,
-                y: y + 1.5,
+                y: y + 1.52,
                 z,
                 dx,
                 dy,
@@ -30618,15 +30624,39 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 ttl: server_ticks((flight.max(0) * 10 + 11) as u64) as i32,
                 explosions,
             });
-            set_entity_dim(eid, *me.dim.lock().unwrap_or_else(|e| e.into_inner()));
+            set_entity_dim(eid, dim);
+            broadcast_simple_entity_spawn(
+                dim,
+                eid,
+                "firework_rocket",
+                [x, y + 1.52, z],
+                [dx, dy, dz],
+                i64::from(me.eid),
+            );
+            play_world_sound(
+                dim,
+                "entity.firework_rocket.launch",
+                SOUND_SOURCE_AMBIENT,
+                x,
+                y + 1.52,
+                z,
+                3.0,
+                1.0,
+            );
         } else {
             // Projectile-charged crossbow shots travel at 3.15.
             let [dx, dy, dz] = projectile_launch_velocity(aim, 3.15, 1.0);
+            let arrow_kind = if item_to_name(proj.0) == Some("spectral_arrow") {
+                2
+            } else {
+                0
+            };
+            let arrow_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
             arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
-                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
+                eid: arrow_eid,
                 owner: me.eid,
                 x,
-                y: y + 1.5,
+                y: y + 1.52,
                 z,
                 dx,
                 dy,
@@ -30636,7 +30666,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 dmg_base: 2.0 + 0.5 * pw as f32,
                 fire: 0,
                 punch: 0,
-                kind: 0,
+                kind: arrow_kind,
                 loy: 0,
                 ret_item: proj.0,
                 ret_comps: proj.2.clone(),
@@ -30647,6 +30677,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 shake: 0,
                 pickup: 1,
             });
+            set_entity_dim(arrow_eid, dim);
         }
     };
     for (i, proj) in projectiles.iter().enumerate() {
