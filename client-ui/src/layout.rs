@@ -308,7 +308,7 @@ impl VitalRow {
         let i = index as i32;
         match self.align {
             VitalRowAlign::Left => self.x + i * Self::ICON_PITCH,
-            VitalRowAlign::Right => self.x - Self::CELL_SIZE - i * Self::ICON_PITCH,
+            VitalRowAlign::Right => self.x - Self::SPRITE_SIZE - i * Self::ICON_PITCH,
         }
     }
 
@@ -7217,7 +7217,7 @@ fn hud(ctx: &mut Ctx) {
     let show_vitals = hud.game_mode != 1 && hud.game_mode != 3;
     let show_hotbar = hud.game_mode != 3;
 
-    hud_crosshair(ctx, hud, cx, h);
+    hud_crosshair(ctx, hud, cx, w, h);
 
     // Hotbar: offhand + 9 slots, all positioned from the shared logical
     // geometry consumed by hit/overlay reservations and downstream renderers.
@@ -7797,11 +7797,11 @@ fn hud_bossbars(ctx: &mut Ctx, hud: &HudState, cx: i32, w: i32, h: i32) -> i32 {
 /// ([`hud_hotbar`]). The full indicator needs `crosshairPickEntity` and the
 /// item attack-speed delay, which the HUD snapshot does not carry, so this
 /// pass never invents one.
-fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, h: i32) {
+fn hud_crosshair(ctx: &mut Ctx, hud: &HudState, cx: i32, w: i32, h: i32) {
     if hud.game_mode == 3 {
         return;
     }
-    if !ctx.hud_sprite(hud_sprite_ids::CROSSHAIR, cx - 7, h / 2 - 7, 15, 15) {
+    if !ctx.hud_sprite(hud_sprite_ids::CROSSHAIR, (w - 15) / 2, (h - 15) / 2, 15, 15) {
         let cc = UiColor::rgba(230, 230, 230, 190);
         ctx.fill(cx - 5, h / 2, 11, 1, cc);
         ctx.fill(cx, h / 2 - 5, 1, 11, cc);
@@ -10763,9 +10763,9 @@ mod tests {
         assert_eq!(left.sprite_rect(1), UiRect::new(48, 90, 9, 9));
 
         let right = VitalRow::right(160, 90);
-        assert_eq!(right.cell_rect(0), UiRect::new(152, 90, 8, 8));
-        assert_eq!(right.cell_rect(9), UiRect::new(80, 90, 8, 8));
-        assert_eq!(right.sprite_rect(1), UiRect::new(144, 90, 9, 9));
+        assert_eq!(right.cell_rect(0), UiRect::new(151, 90, 8, 8));
+        assert_eq!(right.cell_rect(9), UiRect::new(79, 90, 8, 8));
+        assert_eq!(right.sprite_rect(1), UiRect::new(143, 90, 9, 9));
     }
 
     #[test]

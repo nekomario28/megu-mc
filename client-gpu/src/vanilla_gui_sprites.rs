@@ -1038,7 +1038,7 @@ pub fn load_vanilla_gui_from_path(
     load_gui_stack(Some(jar_path), resource_pack_paths)
 }
 
-pub(crate) fn load_gui_stack(jar: Option<&Path>, packs: &[PathBuf]) -> VanillaGuiAssets {
+pub fn load_gui_stack(jar: Option<&Path>, packs: &[PathBuf]) -> VanillaGuiAssets {
     let wanted = VanillaGuiSpriteId::is_catalog_entry;
     let mut out = VanillaGuiAssets::fallback();
     let mut remaining = MAX_DECODED_RGBA_BYTES;
@@ -1179,6 +1179,53 @@ impl VanillaGuiTextureAtlas {
             entries,
             container_panels,
         )
+    }
+
+    /// Build the UI sprite atlas with widget chrome, container panels, AND
+    /// Vanilla's logical HUD / named sprite bindings (`hud/*`, `container/*`,
+    /// `widget/*`, etc.) — the same bindings the live window installs.
+    #[must_use]
+    pub fn to_gui_sprite_atlas_with_hud(&self) -> megu_ui::draw::GuiSpriteAtlas {
+        use megu_ui::draw::hud_sprite_ids as hud;
+        let to_entry = |entry: SpriteAtlasEntry| {
+            let border = entry.nine_slice_border.unwrap_or_default();
+            megu_ui::draw::GuiSpriteEntry {
+                uv_min: entry.uv_min,
+                uv_max: entry.uv_max,
+                width: entry.width,
+                height: entry.height,
+                nine_slice_border: [border.left, border.top, border.right, border.bottom],
+            }
+        };
+        let mut atlas = self.to_gui_sprite_atlas();
+        const TYPED_HUD: &[(&str, VanillaGuiSpriteId)] = &[
+            (hud::HOTBAR, VanillaGuiSpriteId::Hotbar),
+            (hud::HOTBAR_SELECTION, VanillaGuiSpriteId::HotbarSelection),
+            (hud::CROSSHAIR, VanillaGuiSpriteId::Crosshair),
+            (hud::EXPERIENCE_BAR_BACKGROUND, VanillaGuiSpriteId::XpBarBg),
+            (hud::EXPERIENCE_BAR_PROGRESS, VanillaGuiSpriteId::XpBarFill),
+            (hud::HEART_CONTAINER, VanillaGuiSpriteId::HeartContainer),
+            (hud::HEART_FULL, VanillaGuiSpriteId::HeartFull),
+            (hud::HEART_HALF, VanillaGuiSpriteId::HeartHalf),
+            (hud::FOOD_EMPTY, VanillaGuiSpriteId::FoodEmpty),
+            (hud::FOOD_FULL, VanillaGuiSpriteId::FoodFull),
+            (hud::ARMOR_EMPTY, VanillaGuiSpriteId::ArmorEmpty),
+            (hud::ARMOR_FULL, VanillaGuiSpriteId::ArmorFull),
+        ];
+        for (key, id) in TYPED_HUD {
+            if let Some(entry) = self.entry(*id) {
+                atlas.insert_named_sprite(*key, to_entry(*entry));
+            }
+        }
+        for (name, entry) in &self.named_entries {
+            let relative = name.strip_suffix(".png").unwrap_or(name);
+            let key = relative.strip_prefix("sprites/").unwrap_or(relative);
+            if key.is_empty() {
+                continue;
+            }
+            atlas.insert_named_sprite(key, to_entry(*entry));
+        }
+        atlas
     }
 }
 

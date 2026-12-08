@@ -432,12 +432,12 @@ fn hud_vitals_straddle_the_vanilla_half_span() {
         hearts.contains(&UiRect::new(229, 321, 8, 8)),
         "first heart cell must be at (w/2 - 91, h - 39): {hearts:?}"
     );
-    // Hunger on the same row, right-anchored at `w/2 + 91`.
+    // Hunger on the same row, 9×9 sprite right-anchored at `w/2 + 91` (`FillRect` 8×8 ends at `w/2 + 90`).
     assert!(
         hearts
             .iter()
-            .any(|r| r.y == 321 && r.x + r.w as i32 == 411),
-        "hunger must end at w/2 + 91: {hearts:?}"
+            .any(|r| r.y == 321 && r.x + r.w as i32 == 410),
+        "hunger must end at w/2 + 90 (9x9 sprite at w/2 + 91): {hearts:?}"
     );
     // Armor and air share the row one line above.
     assert!(
@@ -447,8 +447,8 @@ fn hud_vitals_straddle_the_vanilla_half_span() {
     assert!(
         hearts
             .iter()
-            .any(|r| r.y == 311 && r.x + r.w as i32 == 411),
-        "air must end at w/2 + 91 on the h - 49 row: {hearts:?}"
+            .any(|r| r.y == 311 && r.x + r.w as i32 == 410),
+        "air must end at w/2 + 90 (9x9 sprite at w/2 + 91) on the h - 49 row: {hearts:?}"
     );
 }
 
@@ -1199,7 +1199,7 @@ fn crosshair_attack_indicator_uses_the_vanilla_plate_and_crop() {
     assert!(
         quads.contains(&(
             "hud/crosshair",
-            UiRect::new(LW as i32 / 2 - 7, LH as i32 / 2 - 7, 15, 15)
+            UiRect::new((LW as i32 - 15) / 2, (LH as i32 - 15) / 2, 15, 15)
         )),
         "the 15×15 crosshair sprite missing: {quads:?}"
     );

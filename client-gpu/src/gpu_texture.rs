@@ -120,14 +120,17 @@ pub fn block_atlas_sampler() -> SamplerDescriptor<'static> {
     }
 }
 
-/// Vanilla `LightTexture`: a `DynamicTexture(16, 16, blur = false)`, i.e.
-/// `AbstractTexture.setFilter(false, ..)` = `GL_NEAREST` on the min and mag
-/// filters. The terrain vertex stages look a texel up by its corner's UV2
-/// and interpolate the resulting colour, so linear filtering here would
-/// blend two light levels per lookup instead of one.
+/// Vanilla `LightTexture.turnOnLightLayer()` (`fxx.b()`): binds the 16×16
+/// lightmap with `GL_TEXTURE_MIN_FILTER = GL_LINEAR` (9729),
+/// `GL_TEXTURE_MAG_FILTER = GL_LINEAR` (9729), and `GL_CLAMP_TO_EDGE`.
+/// Because `minecraft_sample_lightmap` samples `clamp(uv / 256.0, 0.5/16,
+/// 15.5/16)`, sky level 15 (`240/256 = 15.0/16`) lands midway between texels
+/// 14 and 15 and relies on hardware bilinear interpolation.
 pub fn vanilla_lightmap_sampler() -> SamplerDescriptor<'static> {
     SamplerDescriptor {
         label: Some("vanilla-lightmap-sampler"),
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
         ..pixel_art_sampler(AddressMode::ClampToEdge)
     }
 }
@@ -156,15 +159,14 @@ pub fn shadow_compare_sampler() -> SamplerDescriptor<'static> {
 mod tests {
     use super::*;
 
-    /// Audit LGHT-6: Vanilla's light map is a `DynamicTexture(16, 16, blur =
-    /// false)` — `AbstractTexture.setFilter(false, ..)` leaves `GL_NEAREST`
-    /// on both filters — with clamped addressing, so a corner lookup
-    /// resolves exactly one texel.
+    /// Audit LGHT-6: Vanilla `LightTexture.turnOnLightLayer()` sets
+    /// `GL_LINEAR` (9729) on min/mag filters with `GL_CLAMP_TO_EDGE` so
+    /// `minecraft_sample_lightmap`'s `uv / 256.0` interpolates smoothly.
     #[test]
-    fn the_lightmap_sampler_is_nearest_and_clamped() {
+    fn the_lightmap_sampler_is_linear_and_clamped() {
         let sampler = vanilla_lightmap_sampler();
-        assert_eq!(sampler.mag_filter, FilterMode::Nearest);
-        assert_eq!(sampler.min_filter, FilterMode::Nearest);
+        assert_eq!(sampler.mag_filter, FilterMode::Linear);
+        assert_eq!(sampler.min_filter, FilterMode::Linear);
         assert_eq!(sampler.mipmap_filter, MipmapFilterMode::Nearest);
         for address in [
             sampler.address_mode_u,

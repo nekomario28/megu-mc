@@ -2639,6 +2639,19 @@ const AO_SHADE = array<f32, 4>(0.4, 0.6, 0.8, 1.0);
 // its own normal so it never shares a plane with the block face it touches.
 const FLUID_FACE_INSET = 0.001;
 
+// The encode half of the IEC 61966-2-1 sRGB transfer pair, matching
+// `viewmodel_pass.rs` / `entity_fx_pass.rs`. Vanilla tier 0 (`env.tone.x < 1`)
+// multiplies texel, vertex tint/shade, lightmap, and fog in sRGB (`GL_RGBA8`)
+// before display output.
+fn linear_to_srgb_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    let power_base = max(rgb, vec3<f32>(0.0));
+    return select(
+        1.055 * pow(power_base, vec3<f32>(1.0 / 2.4)) - 0.055,
+        rgb * 12.92,
+        rgb <= vec3<f32>(0.0031308),
+    );
+}
+
 // `level.effects().constantAmbientLight()` for this frame — true only in
 // the Nether (`NetherEffects`). `env.atmo.w` carries the bit.
 fn constant_ambient_light() -> bool {
@@ -2704,10 +2717,18 @@ fn palette_color(state_id: u32) -> vec3<f32> {
     return hsv_to_rgb(fract(f32(state_id) * 0.618033988749895), 0.5, 0.85);
 }
 
+// Vanilla `FaceBakery` unit-cube UV projection: texture `v` runs downward
+// (`0` at block top, `1` at block bottom), and each face orients `u` left-to-right
+// when viewed from outside the block.
 fn tiled_uv(p: vec3<f32>, direction: u32) -> vec2<f32> {
-    if direction < 2u { return p.xz; }
-    if direction < 4u { return p.xy; }
-    return p.zy;
+    switch direction {
+        case 0u: { return vec2<f32>(p.x, -p.z); }
+        case 1u: { return vec2<f32>(p.x, p.z); }
+        case 2u: { return vec2<f32>(-p.x, -p.y); }
+        case 3u: { return vec2<f32>(p.x, -p.y); }
+        case 4u: { return vec2<f32>(p.z, -p.y); }
+        default: { return vec2<f32>(-p.z, -p.y); }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3088,7 +3109,14 @@ fn terrain_vs(in: TerrainVertex) -> TerrainFragment {
     out.clip = frame.view_proj_rel * vec4<f32>(world_rel, 1.0);
     out.world = world_rel;
     out.normal = face_normal(direction);
-    out.albedo = albedo * shade;
+    // Vanilla `rendertype_solid` multiplies tint and directional/AO shade in
+    // sRGB (`GL_RGBA8`) and interpolates that vertex color across the quad;
+    // enhanced tiers (`env.tone.x >= 1.0`) shade in linear light.
+    if (env.tone.x < 1.0) {
+        out.albedo = linear_to_srgb_rgb(albedo) * shade;
+    } else {
+        out.albedo = albedo * srgb_to_linear_rgb(vec3<f32>(shade));
+    }
     out.light = sample_lightmap(light_uv);
     out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
@@ -3160,10 +3188,11 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     let albedo = terrain_albedo(in.state_id, tint, sprite.rect);
 
     // Vanilla `rendertype_translucent`: the out alpha is the sprite's own texel
-    // alpha (`water_still`/`water_flow` are 180/255 everywhere and lava's are
-    // 0xFF), so a fluid contributes no constant. Glass keeps its own value.
+    // alpha (`water_still`/`water_flow` are 180/255, `glass.png` frame pixels
+    // are 0xFF and pane interiors 0x00). Only untextured synthetic demo quads
+    // (where no atlas rect is bound) keep the 0.55 fallback alpha.
     var alpha = 0.55;
-    if fluid {
+    if fluid || (sprite.rect.z > 0.0 && sprite.rect.w > 0.0) {
         alpha = 1.0;
     }
     var light_uv = world_light_uv(block_light, sky_light);
@@ -3177,7 +3206,11 @@ fn terrain_translucent_vs(in: TranslucentVertex) -> TranslucentFragment {
     out.clip = frame.view_proj_rel * vec4<f32>(world_rel, 1.0);
     out.world = world_rel;
     out.normal = face_normal(direction);
-    out.albedo = albedo * shade;
+    if (env.tone.x < 1.0) {
+        out.albedo = linear_to_srgb_rgb(albedo) * shade;
+    } else {
+        out.albedo = albedo * srgb_to_linear_rgb(vec3<f32>(shade));
+    }
     out.alpha = alpha;
     out.uv = fluid_uv_stage(vec3<f32>(lx, ly, lz), direction, corner, fluid);
     out.atlas_rect = sprite.rect;
@@ -3329,6 +3362,21 @@ fn terrain_fs(in: TerrainFragment) -> @location(0) vec4<f32> {
     }
     var color = in.albedo;
     let lightmap = in.light;
+    if (env.tone.x < 1.0) {
+        // Vanilla `rendertype_solid` / `rendertype_cutout_mipped` (`GL_RGBA8`):
+        // multiply texel, vertex color (tint * shade), and lightmap in sRGB
+        // and mix fog in sRGB before the `_SRGB` render-target encode.
+        let tex_srgb = linear_to_srgb_rgb(texel.rgb);
+        let lm_srgb = linear_to_srgb_rgb(lightmap);
+        let color_srgb = clamp(in.albedo * tex_srgb * lm_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let surface_lin = srgb_to_linear_rgb(color_srgb);
+        var lit_lin = surface_lin + accumulate_dyn_lights(in.world, n, surface_lin);
+        lit_lin = mix(lit_lin, lit_lin * env.depth_tint.rgb, env.depth_tint.w);
+        let fog_srgb = linear_to_srgb_rgb(frame.fog_color);
+        let out_srgb = mix(linear_to_srgb_rgb(lit_lin), fog_srgb, in.fog);
+        let fade = clamp(draw.params.x, 0.0, 1.0);
+        return vec4<f32>(srgb_to_linear_rgb(mix(fog_srgb, out_srgb, fade)), 1.0);
+    }
     let surface = in.albedo * texel.rgb * lightmap;
     color *= texel.rgb * lightmap;
     color += accumulate_dyn_lights(in.world, n, surface);
@@ -3401,6 +3449,22 @@ fn sky_light_curve(sky_light: f32) -> f32 {
 fn terrain_translucent_fs(in: TranslucentFragment) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
     let texel = terrain_atlas_sample(in.atlas_rect, in.atlas_anim, in.uv, in.fluid, in.fluid_flow);
+    if (env.tone.x < 1.0) {
+        let tex_srgb = linear_to_srgb_rgb(texel.rgb);
+        let lm_srgb = linear_to_srgb_rgb(in.light);
+        let color_srgb = clamp(in.albedo * tex_srgb * lm_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let surface_lin = srgb_to_linear_rgb(color_srgb);
+        var lit_lin = surface_lin + accumulate_dyn_lights(in.world, n, surface_lin);
+        lit_lin = mix(lit_lin, lit_lin * env.depth_tint.rgb, env.depth_tint.w);
+        let fog_srgb = linear_to_srgb_rgb(frame.fog_color);
+        let fog_smooth = in.fog * in.fog * (3.0 - 2.0 * in.fog);
+        let out_srgb = mix(linear_to_srgb_rgb(lit_lin), fog_srgb, fog_smooth);
+        let fade = clamp(draw.params.x, 0.0, 1.0);
+        return vec4<f32>(
+            srgb_to_linear_rgb(mix(fog_srgb, out_srgb, fade)),
+            in.alpha * texel.a * (1.0 - 0.35 * fog_smooth) * fade,
+        );
+    }
     let surface = in.albedo * texel.rgb * in.light;
     var color = surface;
     // Enhanced water optics — the same sky-tier gate as the opaque lane;
@@ -5178,8 +5242,11 @@ mod fluid_parity_tests {
         assert!(terrain.contains("select(0.0, 0.5, corner >= 2u),"));
         assert!(terrain.contains("select(0.5, 0.0, corner == 1u || corner == 2u),"));
         assert!(terrain.contains("v = 0.5 * (1.0 - select(f, 1.0, f <= 0.0));"));
-        // Alpha is the sprite's own texel alpha for fluids: no constant.
-        assert!(terrain.contains("if fluid {\n        alpha = 1.0;\n    }"));
+        // Alpha is the sprite's own texel alpha for fluids and textured
+        // translucent blocks (`glass.png`): no synthetic 0.55 constant.
+        assert!(terrain.contains(
+            "if fluid || (sprite.rect.z > 0.0 && sprite.rect.w > 0.0) {\n        alpha = 1.0;\n    }"
+        ));
         assert!(!terrain.contains("select(0.75, 0.95, fluid_kind == 2u)"));
         // Lava short-circuits to the emissive light map texel.
         assert!(terrain.contains("light_uv = world_light_uv(15.0, 15.0);"));

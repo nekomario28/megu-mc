@@ -245,7 +245,7 @@ pub const SUNRISE_FAN_CENTRE_HEIGHT: f32 = 100.0;
 /// WGSL for the textured celestial/weather pass. Every environment texture is
 /// sampled unconditionally and the per-primitive texture index selects the
 /// result, keeping derivative-using texture lookups in uniform control flow.
-pub const CELESTIAL_WEATHER_WGSL: &str = r#"
+pub const CELESTIAL_WEATHER_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(r#"
 struct EnvironmentUniform {
     view_proj: mat4x4<f32>,
     // `xyz` = camera position, `w` = cloud fade range.
@@ -253,6 +253,10 @@ struct EnvironmentUniform {
     // `x` = star brightness, `y` = sunrise/sunset glow, `z` = End sky tint,
     // `w` = star-field spin: vanilla's `getTimeOfDay · τ` (radians).
     sky_params: vec4<f32>,
+    // `xyz` = current Vanilla sRGB sky color (`ClientLevel.getSkyColor`),
+    // used to compute the exact linear-space additive delta for sun/moon/stars
+    // that reproduces Vanilla's `GL_RGBA8` sRGB additive blend.
+    sky_rgb: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> environment: EnvironmentUniform;
@@ -355,9 +359,28 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // Vanilla tints the tiled End sky by `0x282828` (40/255 per channel).
         color = vec4<f32>(end_sky.rgb * environment.sky_params.z, end_sky.a);
     }
+    // Sun (0) and Moon (1) are uploaded as `Rgba8Unorm` (raw sRGB bytes) and
+    // blended additively over the sky. Vanilla's `GL_RGBA8` additive blend
+    // (`SRC_ALPHA, ONE`) computes `min(1, sky_srgb + src_srgb * a)` in sRGB;
+    // on a linear sRGB target we emit the exact linear increment
+    // `srgb_to_linear(min(1, base + add)) - srgb_to_linear(base)` with alpha 1
+    // so soft glow halos (like `sun.png`'s outer skirt) are never gamma-crushed.
+    if (input.texture_index == 0u || input.texture_index == 1u) {
+        let base_srgb = clamp(environment.sky_rgb.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let add_srgb = color.rgb * clamp(color.a * opacity, 0.0, 1.0);
+        let delta_lin = srgb_to_linear_rgb(min(base_srgb + add_srgb, vec3<f32>(1.0)))
+            - srgb_to_linear_rgb(base_srgb);
+        return vec4<f32>(max(delta_lin, vec3<f32>(0.0)), 1.0);
+    }
     if (input.texture_index == 6u) {
-        // A Vanilla star: white, brightness from the sky uniform.
-        color = vec4<f32>(1.0, 1.0, 1.0, environment.sky_params.x);
+        // Vanilla `LevelRenderer.renderSky`: `setShaderColor(f, f, f, f)` with
+        // `SRC_ALPHA, ONE` adds `f * f` in sRGB (`0.25` = 64/255 at midnight).
+        let f = clamp(environment.sky_params.x, 0.0, 1.0);
+        let base_srgb = clamp(environment.sky_rgb.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let add_srgb = vec3<f32>(f * f);
+        let delta_lin = srgb_to_linear_rgb(min(base_srgb + add_srgb, vec3<f32>(1.0)))
+            - srgb_to_linear_rgb(base_srgb);
+        return vec4<f32>(max(delta_lin, vec3<f32>(0.0)), 1.0);
     }
     if (input.texture_index == 7u) {
         // The sunrise/sunset horizon fan: `input.tint` carries
@@ -373,7 +396,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // tint (vanilla samples the lightmap with `.light(pos)` on every vertex).
     return vec4<f32>(color.rgb * input.tint, clamp(color.a * opacity, 0.0, 1.0));
 }
-"#;
+"#);
 
 /// WGSL for the textured full-screen gameplay overlay pass.
 ///
@@ -565,6 +588,7 @@ struct EnvironmentUniform {
     view_proj: [[f32; 4]; 4],
     camera_cloud_range: [f32; 4],
     sky_params: [f32; 4],
+    sky_rgb: [f32; 4],
 }
 
 /// Uniform payload for [`TEXTURED_OVERLAY_WGSL`]: `effects_a` is hurt, fire,
@@ -644,6 +668,10 @@ pub struct CelestialWeatherFrame {
     /// [`vanilla_horizon_height`]. `None` means the caller supplied no horizon
     /// fact, so the dark void plane's gate stays shut.
     pub horizon_height: Option<f32>,
+    /// Current Vanilla sRGB sky color (`ClientLevel.getSkyColor`), used by the
+    /// additive sun/moon/star pass to reproduce Vanilla's `GL_RGBA8` sRGB
+    /// additive blend on a linear sRGB render target.
+    pub sky_rgb: [f32; 3],
 }
 
 impl Default for CelestialWeatherFrame {
@@ -661,6 +689,7 @@ impl Default for CelestialWeatherFrame {
             cloud_height: VANILLA_CLOUD_HEIGHT,
             time_secs: 0.0,
             horizon_height: None,
+            sky_rgb: megu_kernel::VANILLA_PLAINS_SKY_RGB,
         }
     }
 }
@@ -2143,13 +2172,22 @@ impl TexturedCelestialWeatherPass {
             ),
         ]
         .map(|(key, label, fallback)| {
+            let format = match key {
+                // Sun and moon carry sRGB glow skirts blended additively in
+                // sRGB by Vanilla's `GL_RGBA8` framebuffer; `CELESTIAL_WEATHER_WGSL`
+                // decodes the exact sRGB additive delta against `sky_rgb`.
+                VanillaEnvTexture::Sun | VanillaEnvTexture::MoonPhases => {
+                    wgpu::TextureFormat::Rgba8Unorm
+                }
+                _ => wgpu::TextureFormat::Rgba8UnormSrgb,
+            };
             upload_texture_or_fallback(
                 device,
                 queue,
                 label,
                 assets.env_textures.get(&key),
                 fallback,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
+                format,
             )
         });
         let texture_views = create_texture_views(&environment_textures);
@@ -2276,7 +2314,9 @@ impl TexturedCelestialWeatherPass {
             sky_params: [
                 // `renderSky` offsets 929-957: `getStarBrightness(partial) *
                 // (1 - rainLevel)`, one shader colour for the whole buffer.
-                if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
+                if frame.dimension_kind != DIMENSION_KIND_NETHER
+                    && frame.dimension_kind != DIMENSION_KIND_END
+                {
                     vanilla_star_alpha(frame.world_time_ticks, frame.rain_level)
                 } else {
                     0.0
@@ -2284,6 +2324,12 @@ impl TexturedCelestialWeatherPass {
                 sunrise_sunset_alpha(frame.world_time_ticks, frame.rain_level),
                 END_SKY_TINT,
                 vanilla_star_spin_angle(frame.world_time_ticks),
+            ],
+            sky_rgb: [
+                finite_or_zero(frame.sky_rgb[0]).clamp(0.0, 1.0),
+                finite_or_zero(frame.sky_rgb[1]).clamp(0.0, 1.0),
+                finite_or_zero(frame.sky_rgb[2]).clamp(0.0, 1.0),
+                0.0,
             ],
         }
     }

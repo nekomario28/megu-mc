@@ -13222,13 +13222,55 @@ struct SkyGpu {
     bind_group: wgpu::BindGroup,
 }
 
+/// Runtime sky shader for [`SkyGpu`]: patches `MEGU_SKY_ATMOSPHERE_WGSL`
+/// (which lives in `client-port`) with two exact Vanilla 1.21.1 `buildSkyDisc`
+/// and `position.vsh`/`fog.glsl` rules while leaving `sky_wgsl()`'s raw
+/// contract intact:
+///
+/// 1. `buildSkyDisc(y=16)` is an 8-sided octagon triangle fan (`for (int i = -180; i <= 180; i += 45)`)
+///    from `(0, 16, 0)` (`vertexDistance = 16`) to rim radius `512` (`vertexDistance = 512`),
+///    so `position.vsh` interpolates `vertexDistance` linearly along each 45° wedge where
+///    the rim sits at `512 * cos(π/8) / cos(sector)`.
+/// 2. `position.fsh` blends `sky_color` and `fog_color` in sRGB (`GL_RGBA8`)
+///    before display output.
+fn sky_gpu_wgsl(shader_f16: bool) -> String {
+    sky_wgsl(shader_f16)
+        .replace(
+            "fn sky_disc_fog_distance(disc_distance: f32) -> f32 {
+    let radius_xz = sqrt(max(disc_distance * disc_distance
+                             - SKY_DISC_HEIGHT * SKY_DISC_HEIGHT, 0.0));
+    return max(radius_xz, SKY_DISC_HEIGHT);
+}",
+            "fn sky_disc_fog_distance(view: vec3<f32>) -> f32 {
+    let hit_xz = view.xz * (SKY_DISC_HEIGHT / view.y);
+    let radius_xz = length(hit_xz);
+    let ang = atan2(hit_xz.y, hit_xz.x);
+    let sector = ang - floor(ang / 0.785398163) * 0.785398163 - 0.392699082;
+    let r_oct = radius_xz * (cos(sector) / 0.923879533);
+    return SKY_DISC_HEIGHT + (r_oct / SKY_DISC_RADIUS) * (SKY_DISC_RADIUS - SKY_DISC_HEIGHT);
+}",
+        )
+        .replace(
+            "sky_disc_fog_distance(SKY_DISC_HEIGHT / view.y)",
+            "sky_disc_fog_distance(view)",
+        )
+        .replace(
+            "var color = SkyColor(mix(srgb_to_linear_rgb(sky_frame.color.rgb),
+                             srgb_to_linear_rgb(sky_frame.fog.rgb),
+                             sky_fog));",
+            "var color = SkyColor(srgb_to_linear_rgb(mix(sky_frame.color.rgb,
+                                                 sky_frame.fog.rgb,
+                                                 sky_fog)));",
+        )
+}
+
 impl SkyGpu {
     fn new(ctx: &GpuDevice, format: wgpu::TextureFormat) -> Self {
         let module = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("sky-atmosphere"),
-                source: wgpu::ShaderSource::Wgsl(sky_wgsl(ctx.report.shader_f16)),
+                source: wgpu::ShaderSource::Wgsl(sky_gpu_wgsl(ctx.report.shader_f16).into()),
             });
         let layout = ctx
             .device
@@ -14681,12 +14723,12 @@ impl GpuRenderer {
                                     operation: wgpu::BlendOperation::Add,
                                 },
                                 alpha: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::Zero,
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::One,
                                     operation: wgpu::BlendOperation::Add,
                                 },
                             }),
-                            write_mask: wgpu::ColorWrites::ALL,
+                            write_mask: wgpu::ColorWrites::COLOR,
                         })],
                     }),
                     multiview_mask: None,
@@ -21051,12 +21093,20 @@ impl GpuRenderer {
             },
             cloud_height: crate::world_env_pass::VANILLA_CLOUD_HEIGHT,
             time_secs: self.world_env_time_secs,
-            // `ClientLevel.getHorizonHeight(level)`: the dark void plane's gate
-            // (`camera.y - horizon < 0`) needs the dimension's horizon, which
-            // only this producer knows.
-            horizon_height: Some(crate::world_env_pass::vanilla_horizon_height(u32::from(
-                self.world_env_dimension_kind,
-            ))),
+            // `ClientLevelData.getHorizonHeight(level)`: superflat worlds pin
+            // the horizon to `minBuildHeight` (`-64`), while normal Overworld
+            // worlds use sea level (`63`).
+            horizon_height: Some(if self.world_is_flat {
+                VANILLA_MIN_BUILD_Y as f32
+            } else {
+                crate::world_env_pass::vanilla_horizon_height(u32::from(
+                    self.world_env_dimension_kind,
+                ))
+            }),
+            sky_rgb: self
+                .frame_sky
+                .map(|sky| sky.sky_rgb)
+                .unwrap_or(megu_kernel::VANILLA_PLAINS_SKY_RGB),
         }
     }
 

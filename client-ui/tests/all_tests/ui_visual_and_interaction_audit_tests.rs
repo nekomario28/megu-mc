@@ -700,7 +700,7 @@ fn hud_vitals_hotbar_xp_and_overlays_stay_in_bounds_and_non_overlapping() {
                 assert!(
                     heart_cells
                         .iter()
-                        .any(|r| approx(r.x + r.w as i32, right_anchor, s)),
+                        .any(|r| approx(r.x + r.w as i32 + s, right_anchor, s)),
                     "{context}: hunger not right-anchored at the hotbar: {heart_cells:?}"
                 );
                 let upper_row = h as i32 - 49 * s;

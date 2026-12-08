@@ -67,8 +67,10 @@ use megu_client_gpu::renderer::{
 use megu_client::world::BlockTable;
 use megu_client_gpu::vanilla_bootstrap::{is_valid_jar_candidate, VanillaAssetResolver};
 use megu_client_gpu::vanilla_jar::vanilla_jar_texture_layer;
+use megu_client_gpu::vanilla_gui_sprites::load_gui_stack;
 use megu_client_gpu::vanilla_world_assets::{
-    VanillaColormap, VanillaEnvTexture, VanillaMiscOverlay, VanillaWorldAssets,
+    sample_colormap_tint, VanillaColormap, VanillaEnvTexture, VanillaMiscOverlay,
+    VanillaWorldAssets,
 };
 use megu_client_gpu::{
     aligned_copy_bytes_per_row, build_demo_scene, build_vanilla_demo_scene, Camera, DemoBlockTable,
@@ -876,7 +878,7 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     // the world clock and the shadow cascade all read 6000.
     renderer.set_visual_style(VisualStylePreset::Vanilla);
     renderer.set_world_env_frame(
-        FLAT_WORLD_DIMENSION_KIND,
+        0,
         0.0,
         0.0,
         0,
@@ -905,8 +907,18 @@ fn gallery_01_vanilla_title_and_hud_gui() {
     // item-icon atlas `UiCommand::ItemIcon` samples. Both are session state in
     // the window — uploaded once, not per screen — so they come from the HUD
     // state whose item ids the session carries.
-    let sprite_atlas = gallery_sprite_atlas();
+    let (sprite_atlas, jar_gui_loaded) = if let Some(jar) = gallery_client_jar() {
+        let gui_assets = load_gui_stack(Some(&jar), &[]);
+        (gui_assets.build_full_atlas().to_gui_sprite_atlas_with_hud(), true)
+    } else {
+        (gallery_sprite_atlas(), false)
+    };
     let demo_hud = HudState::demo();
+    let hud_state = if jar_gui_loaded {
+        HudState::default()
+    } else {
+        demo_hud.clone()
+    };
     let icon_atlas = gallery_item_icon_atlas(&demo_hud);
 
     // Title screen (Screen::Title is the UiState default).
@@ -1002,11 +1014,18 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         differ > 200,
         "binding the sprite atlas changed only {differ} pixels — the UI did not sample it"
     );
-    assert!(
-        signature > 20,
-        "the textured frame carries only {signature} atlas texels — sprite quads sampled \
-         something else"
-    );
+    if jar_gui_loaded {
+        assert_eq!(
+            signature, 0,
+            "JAR-backed GUI frame leaked {signature} synthetic magenta atlas texels"
+        );
+    } else {
+        assert!(
+            signature > 20,
+            "the textured frame carries only {signature} atlas texels — sprite quads sampled \
+             something else"
+        );
+    }
     assert_meta_sidecar_complete(&title, "01_vanilla_gui.png");
     dump_gallery("01_vanilla_gui.png", w, h, &title.rgba);
     dump_gallery_meta("01_vanilla_gui.png", &title);
@@ -1033,10 +1052,10 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         "title GUI has no crisp widget/text edges: {edges}"
     );
 
-    // Populated in-game HUD over the demo world at noon.
+    // In-game survival HUD over the demo world at noon.
     let mut ui = UiState::new();
     ui.screen = Screen::InGameHud;
-    ui.hud = demo_hud.clone();
+    ui.hud = hud_state;
     let mut list = UiDrawList::new();
     ui.render_into_with_gui_atlas(w, h, &mut list, Some(&sprite_atlas));
     let hud_quads = upload_retained_ui(
@@ -1082,11 +1101,18 @@ fn gallery_01_vanilla_title_and_hud_gui() {
         "HUD drew no atlas-sampled quad at all"
     );
     let hud_signature = count_matching(&hud.rgba, |px| px == ATLAS_SIGNATURE);
-    assert!(
-        hud_signature > 20,
-        "HUD frame carries only {hud_signature} atlas texels — hotbar/vitals sampled \
-         something else"
-    );
+    if jar_gui_loaded {
+        assert_eq!(
+            hud_signature, 0,
+            "JAR-backed HUD frame leaked {hud_signature} synthetic magenta atlas texels"
+        );
+    } else {
+        assert!(
+            hud_signature > 20,
+            "HUD frame carries only {hud_signature} atlas texels — hotbar/vitals sampled \
+             something else"
+        );
+    }
     assert_meta_sidecar_complete(&hud, "01_vanilla_hud.png");
     assert_eq!(hud.rgba.len(), (w * h * 4) as usize);
     dump_gallery("01_vanilla_hud.png", w, h, &hud.rgba);
@@ -1123,15 +1149,10 @@ fn gallery_01_vanilla_title_and_hud_gui() {
 // Jar-backed gallery terrain
 // ---------------------------------------------------------------------------
 //
-// Frames 01/02 are superflat-world captures (`tools/cf5_vanilla_capture.py`),
-// not Overworld noise-terrain captures. `set_world_is_flat` owns vanilla's
-// flat-world clear-color scale. The renderer has no public horizon override,
-// so the fixture uses a custom dimension id here: unknown ids resolve as
-// Overworld for the atmosphere/light-map producers, while the dimension-effect
-// horizon helper uses the base-class `0.0` rather than the Overworld's sea
-// level. Nether (`1`) or End (`2`) would zero the horizon too, but they would
-// also replace the sky/fog/lighting semantics this scene must keep.
-const FLAT_WORLD_DIMENSION_KIND: u8 = u8::MAX;
+// Frames 01/02 are superflat Overworld captures (`tools/cf5_vanilla_capture.py`):
+// `set_world_is_flat(true)` owns both the flat-world clear-color scale and
+// `ClientLevelData.getHorizonHeight` (`minBuildHeight`), so the fixture passes
+// real Overworld dimension `0` and keeps full Overworld stars and atmosphere.
 
 /// One face of the gallery's direction-split material id, derived from the
 /// client JAR's baked block model. `tinted` is the model face's own
@@ -1308,6 +1329,19 @@ fn upload_jar_vanilla_demo_scene(
     let mut scene = build_vanilla_demo_scene(camera, &block_table)
         .expect("registry-backed demo scene");
 
+    let world_assets = VanillaWorldAssets::load_from_jar_and_packs(Some(&jar), &[]);
+    let pack_rgb = |rgb: [u8; 3]| {
+        (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+    };
+    // Vanilla Plains biome (temperature 0.8, downfall 0.4) sampled directly
+    // from the client JAR's `grass.png` and `foliage.png` colormaps.
+    let plains_grass_tint = pack_rgb(world_assets.sample_biome_tint(0.8, 0.4));
+    let plains_foliage_tint = pack_rgb(sample_colormap_tint(
+        world_assets.colormap(VanillaColormap::Foliage),
+        0.8,
+        0.4,
+    ));
+
     let (layer, report) = vanilla_jar_texture_layer(&jar)
         .unwrap_or_else(|error| panic!("read client JAR {}: {error}", jar.display()));
     assert!(
@@ -1374,6 +1408,10 @@ fn upload_jar_vanilla_demo_scene(
                 .tinted
             {
                 quad.tint = 0;
+            } else if role == megu_client_gpu::DemoBlockRole::Grass {
+                quad.tint = plains_grass_tint;
+            } else if role == megu_client_gpu::DemoBlockRole::Leaves {
+                quad.tint = plains_foliage_tint;
             }
             retargeted = true;
             break;
@@ -1424,7 +1462,7 @@ fn gallery_02_vanilla_day_vs_night_world() {
     let fades = ChunkFadeTracker::new();
     let render = |renderer: &mut GpuRenderer, ticks: u64, sun_dir: [f32; 3]| {
         renderer.set_world_env_frame(
-            FLAT_WORLD_DIMENSION_KIND,
+            0,
             0.0,
             0.0,
             0,
