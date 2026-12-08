@@ -1259,12 +1259,21 @@ def _registry_evidence(root, packets, registries, module, consts):
         # `_component_wire_vectors`); a half-generated pair still fails closed.
         errors.append("missing block assets/blocks_1211.json or assets/block_states_1211.json")
     try:
-        names = _entries(server_items, "ITEM_NAMES", STRING, lambda m: _literal(m.group()))
-        for item in items:
-            if item["id"] < len(names) and item["name"] == "minecraft:" + names[item["id"]]:
-                evidence["item"]["server"].add(item["id"])
-            else:
-                errors.append(f"item table mismatch at {item['id']}: {item['name']}")
+        if re.search(r'\buse\s+(?:[\w:]+::)?V767_ITEMS\s+as\s+ITEM_NAMES\s*;', rust_code(server_items)):
+            proto_data = _read(root, "proto/src/data_v767.rs")
+            names = _entries(proto_data, "V767_ITEMS", STRING, lambda m: _literal(m.group()))
+            for item in items:
+                if item["id"] < len(names) and item["name"] == names[item["id"]]:
+                    evidence["item"]["server"].add(item["id"])
+                else:
+                    errors.append(f"item table mismatch at {item['id']}: {item['name']}")
+        else:
+            names = _entries(server_items, "ITEM_NAMES", STRING, lambda m: _literal(m.group()))
+            for item in items:
+                if item["id"] < len(names) and item["name"] == "minecraft:" + names[item["id"]]:
+                    evidence["item"]["server"].add(item["id"])
+                else:
+                    errors.append(f"item table mismatch at {item['id']}: {item['name']}")
     except AuditError as exc:
         errors.append(str(exc))
 

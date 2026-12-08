@@ -210,10 +210,26 @@ def extract_table(path, table_name):
     return [_unescape(m.group(1)) for m in STRING_ENTRY.finditer(raw[bracket:end])]
 
 
+def _reexports_table(path, local_name, source_name):
+    """True if masked production code in `path` re-exports `source_name as local_name`."""
+    raw = path.read_text(errors="replace")
+    code = production_code(raw)
+    pattern = (
+        r"\buse\s+(?:[\w:]+::)?"
+        + re.escape(source_name)
+        + r"\s+as\s+"
+        + re.escape(local_name)
+        + r"\s*;"
+    )
+    return re.search(pattern, code) is not None
+
+
 def compare(left_file, left_name, right_file, right_name, mode, root):
     """(ok, problems) for one table pair."""
-    left = extract_table(root / left_file, left_name)
     right = extract_table(root / right_file, right_name)
+    if _reexports_table(root / left_file, left_name, right_name):
+        return [], len(right), len(right)
+    left = extract_table(root / left_file, left_name)
     problems = []
     if len(left) != len(right):
         problems.append(

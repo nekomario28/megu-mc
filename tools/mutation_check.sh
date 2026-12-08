@@ -3790,10 +3790,14 @@ check "chest_contract_3d_block_loot_lazy_defers_materialization" \
 
 check "chest_contract_3d_block_loot_spectator_gate_unpacks_for_viewers" \
   src/menus_and_items.rs '    if !me.is_spectator() {
-        unpack_window_loot_if_needed(window);
+        if unpack_window_loot_if_needed(window) {
+            adv_event(&me.name, TRIGGER_GENERATE_LOOT, None);
+        }
         let locked = [window.0, window.1.unwrap_or(window.0)].iter().any(|key| {' \
   '    if me.is_spectator() {
-        unpack_window_loot_if_needed(window);
+        if unpack_window_loot_if_needed(window) {
+            adv_event(&me.name, TRIGGER_GENERATE_LOOT, None);
+        }
         let locked = [window.0, window.1.unwrap_or(window.0)].iter().any(|key| {' \
   tick_tests::chest_contract_3d_block_loot_stays_lazy_until_first_open
 

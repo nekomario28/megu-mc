@@ -599,7 +599,9 @@ impl RuntimeEntityAppearanceAtlas {
         let mut slots = dynamic_carrier_slots(&self.composite_sources);
         if slots.is_empty() && !self.composite_sources.is_empty() {
             // Clean-checkout fallback when vanilla_world_facts_1211.json is absent:
-            // reuse entity carrier slots that hold no direct PNG entry.
+            // provisional `entity/<name>/<name>.png` paths do not overlap the
+            // official composite catalog, so prefer carrier slots without a
+            // direct PNG entry and fall back to any entity carrier slot.
             slots = (0..130u16)
                 .filter_map(|entity_type_id| {
                     let path = entity_texture_path_for_id(entity_type_id)?;
@@ -609,6 +611,17 @@ impl RuntimeEntityAppearanceAtlas {
                     })
                 })
                 .collect();
+            if slots.is_empty() {
+                slots = (0..130u16)
+                    .filter_map(|entity_type_id| {
+                        let path = entity_texture_path_for_id(entity_type_id)?;
+                        Some(CarrierSlot {
+                            entity_type_id,
+                            path,
+                        })
+                    })
+                    .collect();
+            }
         }
         let packed = pack_composite_entries(&self.composite_sources, slots.len());
         let used = packed.len().min(slots.len());

@@ -49,7 +49,7 @@ def fixture(root, *, duplicate_packet=False, commented_handler=False):
         ["minecraft:air", 0, 1], ["minecraft:stone", 1, 1],
     ]}))
     write(root, "src/menus_and_items.rs", '''
-        static ITEM_NAMES: [&str; 2] = ["air", "stone"];
+        use megu_proto::V767_ITEMS as ITEM_NAMES;
     ''')
     write(root, "src/entity_registry.rs", '''
         static ENTITY_REGISTRY_1211: [EntitySpec; 1] = [
@@ -610,7 +610,21 @@ class ServerScannerTests(unittest.TestCase):
         self.assertEqual(missing["Configuration/Serverbound"], [])
         self.assertEqual(missing["Configuration/Clientbound"], [])
         self.assertEqual(missing["Play/Clientbound"], [])
+        self.assertEqual(missing["minecraft:item"], [])
         self.assertEqual(missing["minecraft:menu"], [])
+
+    def test_missing_item_names_reexport_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture(root)
+            write(root, "src/menus_and_items.rs", '''
+                // use megu_proto::V767_ITEMS as ITEM_NAMES;
+            ''')
+            report = AUDIT.audit(root)
+            self.assertEqual(report["tables"]["minecraft:item"]["server_covered"], 0)
+            self.assertTrue(any("ITEM_NAMES" in error for error in report["asset_errors"]))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(AUDIT.main(["--root", str(root), "--verify-registry-integrity"]), 1)
 
     def test_absent_block_assets_skip_clean_room_while_half_pair_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
