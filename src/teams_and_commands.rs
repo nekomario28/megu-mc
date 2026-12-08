@@ -3104,6 +3104,77 @@ fn data_parse_target<'a>(
     }
 }
 
+/// Loads an optional pinned JSON asset, honoring `MEGU_ASSETS_DIR` when set
+/// (so clean-checkout CI can point at an empty directory and verify graceful
+/// empty-map degradation) before falling back to `pinned_data_bytes`.
+fn load_vanilla_defaults_bytes(filename: &str) -> Option<Vec<u8>> {
+    if let Some(dir) = std::env::var_os("MEGU_ASSETS_DIR") {
+        if !dir.is_empty() {
+            return std::fs::read(std::path::PathBuf::from(dir).join(filename)).ok();
+        }
+    }
+    crate::structure_transform::pinned_data_bytes(&format!("assets/{filename}"))
+}
+
+struct VanillaEntityDefaults {
+    by_id: HashMap<String, BTreeMap<NbtString, ExecTag>>,
+    default_health: HashMap<String, f32>,
+}
+
+fn vanilla_entity_defaults() -> &'static VanillaEntityDefaults {
+    static DEFAULTS: OnceLock<VanillaEntityDefaults> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        let mut by_id = HashMap::new();
+        let mut default_health = HashMap::new();
+        let Some(bytes) = load_vanilla_defaults_bytes("vanilla_entity_defaults_1211.json") else {
+            return VanillaEntityDefaults {
+                by_id,
+                default_health,
+            };
+        };
+        let Some(root) = jparse(&bytes) else {
+            return VanillaEntityDefaults {
+                by_id,
+                default_health,
+            };
+        };
+        if let Some(J::Obj(entries)) = root.get("default_health") {
+            for (id, val) in entries {
+                let hp = val.num() as f32;
+                if hp > 0.0 {
+                    default_health.insert(id.clone(), hp);
+                }
+            }
+        }
+        if let Some(J::Obj(entities)) = root.get("entities") {
+            for (id, entry) in entities {
+                if let Some(snbt) = entry.get("snbt").map(J::str) {
+                    let mut reader = brigadier::StringReader::new(snbt);
+                    if let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) {
+                        if !reader.can_read() {
+                            by_id.insert(id.clone(), fields);
+                        }
+                    }
+                }
+            }
+        }
+        VanillaEntityDefaults {
+            by_id,
+            default_health,
+        }
+    })
+}
+
+fn vanilla_entity_default_health(raw_name: &str) -> Option<f32> {
+    let trimmed = raw_name.trim();
+    let full = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("minecraft:{trimmed}")
+    };
+    vanilla_entity_defaults().default_health.get(&full).copied()
+}
+
 /// One entity's NBT root: the `execute` read model plus the fields `/data`
 /// needs (`Motion`, `Air`, `Fire`, `Tags`, `SelectedItem`, `ArmorItems`,
 /// `HandItems`) and any extras earlier writes recorded in `data_entity_extras`.
@@ -3115,6 +3186,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     // Vanilla `EntityDataAccessor.getData` calls `Entity.saveWithoutId`, which
     // never writes `id` on entity NBT.
     fields.remove(&NbtString::text("id"));
+    let entity_defaults = vanilla_entity_defaults().by_id.get(entity.kind());
+    if let Some(defaults) = entity_defaults {
+        for (k, v) in defaults {
+            fields.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
     let existing_armor = fields.get(&NbtString::text("ArmorItems")).cloned();
     let existing_hand = fields.get(&NbtString::text("HandItems")).cloned();
     let mut put = |name: &str, value: ExecTag| {
@@ -3173,10 +3250,19 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 "Air",
                 ExecTag::Short((*mob.air.lock().unwrap_or_else(|e| e.into_inner())).clamp(-300, 30_000) as i16),
             );
-            put(
-                "Fire",
-                ExecTag::Short((*mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())).clamp(-20, 30_000) as i16),
-            );
+            let fire_ticks = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+            if fire_ticks != 0 {
+                put(
+                    "Fire",
+                    ExecTag::Short(fire_ticks.clamp(-20, 30_000) as i16),
+                );
+            } else {
+                let default_fire = entity_defaults
+                    .and_then(|d| d.get(&NbtString::text("Fire")))
+                    .cloned()
+                    .unwrap_or(ExecTag::Short(0));
+                put("Fire", extra("Fire").cloned().unwrap_or(default_fire));
+            }
             put(
                 "Invulnerable",
                 extra("Invulnerable").cloned().unwrap_or(ExecTag::Byte(0)),
@@ -3400,7 +3486,13 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 .and_then(|row| row.get("entity_class").map(J::str))
             {
                 let mut put_default = |name: &str, default: ExecTag| {
-                    put(name, extra(name).cloned().unwrap_or(default));
+                    if let Some(ov) = extra(name) {
+                        put(name, ov.clone());
+                    } else if entity_defaults
+                        .is_none_or(|d| !d.contains_key(&NbtString::text(name)))
+                    {
+                        put(name, default);
+                    }
                 };
                 let floats = |values: &[f32]| -> ExecTag {
                     ExecTag::List(

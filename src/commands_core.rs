@@ -174,6 +174,14 @@ fn parse_item_comps(arg: &str) -> Comps {
             "hide_additional_tooltip" => {
                 comp_set(&mut out, COMP_HIDE_ADDITIONAL_TOOLTIP, Vec::new());
             }
+            "fire_resistant" => {
+                comp_set(&mut out, COMP_FIRE_RESISTANT, Vec::new());
+            }
+            "map_color" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    comp_set(&mut out, COMP_MAP_COLOR, n.to_be_bytes().to_vec());
+                }
+            }
             "rarity" => {
                 let name = v.trim().trim_matches(['\'', '"']);
                 if let Some(id) = encode_rarity_name(name) {
@@ -409,6 +417,72 @@ fn parse_item_comps(arg: &str) -> Comps {
                     }
                 }
             }
+            "entity_data" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
+                            comp_set(&mut out, COMP_ENTITY_DATA, bytes);
+                        }
+                    }
+                }
+            }
+            "bucket_entity_data" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
+                            comp_set(&mut out, COMP_BUCKET_ENTITY_DATA, bytes);
+                        }
+                    }
+                }
+            }
+            "container_loot" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_container_loot_nbt(&tag) {
+                            comp_set(&mut out, COMP_CONTAINER_LOOT, data);
+                        }
+                    }
+                }
+            }
+            "profile" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = encode_profile_nbt(&tag) {
+                            comp_set(&mut out, COMP_PROFILE, data);
+                        }
+                    }
+                }
+            }
+            "writable_book_content" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = book_content_data(COMP_WRITABLE_BOOK_CONTENT, &tag) {
+                            comp_set(&mut out, COMP_WRITABLE_BOOK_CONTENT, data);
+                        }
+                    }
+                }
+            }
+            "written_book_content" => {
+                let raw = v.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
+                    if !reader.can_read() {
+                        if let Some(data) = book_content_data(COMP_WRITTEN_BOOK_CONTENT, &tag) {
+                            comp_set(&mut out, COMP_WRITTEN_BOOK_CONTENT, data);
+                        }
+                    }
+                }
+            }
             "lodestone_tracker" => {
                 let raw = v.trim();
                 let mut reader = brigadier::StringReader::new(raw);
@@ -497,7 +571,22 @@ fn parse_item_comps(arg: &str) -> Comps {
                 }
                 comp_set(&mut out, COMP_LORE, d);
             }
-            _ => {}
+            _ => {
+                let raw_key = k.trim();
+                let raw_val = v.trim();
+                if kv.contains('=')
+                    && !raw_key.is_empty()
+                    && !raw_key.starts_with('!')
+                    && !raw_val.is_empty()
+                {
+                    let mut reader = brigadier::StringReader::new(raw_val);
+                    if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                        if !reader.can_read() {
+                            comp_set_passthrough(&mut out, raw_key, tag);
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -6019,8 +6108,10 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
     })
 }
 
-/// Vanilla `Block.updateFromNeighbourShapes` for `/setblock`: updates
-/// neighbor-dependent connection, snowy, signal-fire, and survival states
+/// Vanilla `Block.updateFromNeighbourShapes` for `/setblock`: unified
+/// property-driven neighbor-shape update inspecting the placed block's actual
+/// properties from `block_states_1211.json` (`north`/`south`/`east`/`west`,
+/// `up`, `snowy`, `signal_fire`, `in_wall`, `attached`, and support checks)
 /// against the live surrounding blocks.
 fn setblock_update_from_neighbour_shapes(
     dim: DimId,
@@ -6029,124 +6120,33 @@ fn setblock_update_from_neighbour_shapes(
     z: i32,
     st: u32,
 ) -> u32 {
+    use crate::block_registry::Support;
+
     let Some(reg) = crate::block_registry::breg() else {
         return st;
     };
     let name = reg.name_of(st);
-    if (name.ends_with("_pane") || name == "minecraft:iron_bars")
-        && reg.has_prop(name, "north")
+
+    // Survival / support checks first — unsupported blocks collapse to air.
+    if reg.in_tag(st, "minecraft:rails")
+        || matches!(
+            name,
+            "minecraft:rail"
+                | "minecraft:powered_rail"
+                | "minecraft:detector_rail"
+                | "minecraft:activator_rail"
+        )
     {
-        let mut adjusted = st;
-        for (dir, prop, (dx, dz)) in [
-            (2u8, "north", (0, -1)),
-            (3u8, "south", (0, 1)),
-            (4u8, "west", (-1, 0)),
-            (5u8, "east", (1, 0)),
-        ] {
-            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
-            let nname = reg.name_of(neighbor);
-            let connect = reg.is_face_sturdy(
-                neighbor,
-                dir ^ 1,
-                crate::block_registry::Support::Full,
-            ) || nname.ends_with("_pane")
-                || nname == "minecraft:iron_bars"
-                || nname.ends_with("_wall");
-            adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
-        }
-        return adjusted;
-    }
-    if name.ends_with("_wall") && reg.has_prop(name, "up") {
-        let above = block_at_dim(dim, x, y + 1, z);
-        let above_name = reg.name_of(above);
-        let above_tall = reg.is_face_sturdy(
-            above,
-            0,
-            crate::block_registry::Support::Full,
-        ) || above_name.ends_with("_wall");
-        let mut adjusted = st;
-        let mut sides = [false; 4];
-        for (idx, (dir, prop, (dx, dz))) in [
-            (2u8, "north", (0, -1)),
-            (3u8, "south", (0, 1)),
-            (4u8, "west", (-1, 0)),
-            (5u8, "east", (1, 0)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
-            let nname = reg.name_of(neighbor);
-            let connect = reg.is_face_sturdy(
-                neighbor,
-                dir ^ 1,
-                crate::block_registry::Support::Full,
-            ) || nname.ends_with("_wall")
-                || nname.ends_with("_pane")
-                || nname == "minecraft:iron_bars"
-                || nname.ends_with("_fence_gate");
-            sides[idx] = connect;
-            let side_val = if !connect {
-                "none"
-            } else if above_tall {
-                "tall"
-            } else {
-                "low"
-            };
-            adjusted = reg.with_prop(adjusted, prop, side_val);
-        }
-        let straight = (sides[0] && sides[1] && !sides[2] && !sides[3])
-            || (sides[2] && sides[3] && !sides[0] && !sides[1]);
-        let raise_post = !straight || !reg.is_air(above);
-        return reg.with_prop(adjusted, "up", if raise_post { "true" } else { "false" });
-    }
-    if name.ends_with("_fence") && reg.has_prop(name, "north") {
-        let mut adjusted = st;
-        let is_nether = name == "minecraft:nether_brick_fence";
-        for (dir, prop, (dx, dz)) in [
-            (2u8, "north", (0, -1)),
-            (3u8, "south", (0, 1)),
-            (4u8, "west", (-1, 0)),
-            (5u8, "east", (1, 0)),
-        ] {
-            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
-            let nname = reg.name_of(neighbor);
-            let same_fence =
-                nname.ends_with("_fence") && ((nname == "minecraft:nether_brick_fence") == is_nether);
-            let connect = reg.is_face_sturdy(
-                neighbor,
-                dir ^ 1,
-                crate::block_registry::Support::Full,
-            ) || same_fence
-                || nname.ends_with("_fence_gate");
-            adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
-        }
-        return adjusted;
-    }
-    if reg.has_prop(name, "snowy") {
-        let above = block_at_dim(dim, x, y + 1, z);
-        let snowy = reg.in_tag(above, "minecraft:snow");
-        return reg.with_prop(st, "snowy", if snowy { "true" } else { "false" });
-    }
-    if matches!(name, "minecraft:campfire" | "minecraft:soul_campfire") {
         let below = block_at_dim(dim, x, y - 1, z);
-        let signal = reg.name_of(below) == "minecraft:hay_block";
-        return reg.with_prop(st, "signal_fire", if signal { "true" } else { "false" });
-    }
-    if matches!(
-        name,
-        "minecraft:rail"
-            | "minecraft:powered_rail"
-            | "minecraft:detector_rail"
-            | "minecraft:activator_rail"
-    ) {
-        let below = block_at_dim(dim, x, y - 1, z);
-        if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
+        if !reg.is_face_sturdy(below, 1, Support::Rigid) {
             return COMMAND_AIR_STATE;
         }
-        return st;
     }
-    if name.ends_with("_wall_fan") {
+    if (reg.in_tag(st, "minecraft:wall_corals")
+        || name.ends_with("_wall_fan")
+        || name == "minecraft:tripwire_hook")
+        && reg.has_prop(name, "facing")
+    {
         if let Some(facing) = reg.get_prop(st, "facing") {
             let (dir, dx, dz) = match facing.as_str() {
                 "north" => (2u8, 0, 1),
@@ -6156,12 +6156,133 @@ fn setblock_update_from_neighbour_shapes(
                 _ => return st,
             };
             let behind = block_at_dim(dim, x + dx, y, z + dz);
-            if !reg.is_face_sturdy(behind, dir, crate::block_registry::Support::Full) {
+            if !reg.is_face_sturdy(behind, dir, Support::Full) {
                 return COMMAND_AIR_STATE;
             }
         }
     }
-    st
+
+    let mut adjusted = st;
+    let horiz_dirs = [
+        (2u8, "north", (0, -1)),
+        (3u8, "south", (0, 1)),
+        (4u8, "west", (-1, 0)),
+        (5u8, "east", (1, 0)),
+    ];
+    let has_horiz = reg.has_prop(name, "north")
+        && reg.has_prop(name, "south")
+        && reg.has_prop(name, "west")
+        && reg.has_prop(name, "east");
+
+    // Horizontal connection properties driven by block properties and tags.
+    if has_horiz {
+        let is_wall = reg.in_tag(st, "minecraft:walls") || name.ends_with("_wall");
+        let is_fence = reg.in_tag(st, "minecraft:fences") || name.ends_with("_fence");
+        let is_pane = name.ends_with("_pane") || name == "minecraft:iron_bars";
+        let is_tripwire = name == "minecraft:tripwire";
+
+        if is_wall && reg.has_prop(name, "up") {
+            let above = block_at_dim(dim, x, y + 1, z);
+            let above_name = reg.name_of(above);
+            let above_tall = reg.is_face_sturdy(above, 0, Support::Full)
+                || reg.in_tag(above, "minecraft:walls")
+                || above_name.ends_with("_wall");
+            let mut sides = [false; 4];
+            for (idx, (dir, prop, (dx, dz))) in horiz_dirs.into_iter().enumerate() {
+                let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                let nname = reg.name_of(neighbor);
+                let connect = reg.is_face_sturdy(neighbor, dir ^ 1, Support::Full)
+                    || reg.in_tag(neighbor, "minecraft:walls")
+                    || nname.ends_with("_wall")
+                    || nname.ends_with("_pane")
+                    || nname == "minecraft:iron_bars"
+                    || reg.in_tag(neighbor, "minecraft:fence_gates")
+                    || nname.ends_with("_fence_gate");
+                sides[idx] = connect;
+                let side_val = if !connect {
+                    "none"
+                } else if above_tall {
+                    "tall"
+                } else {
+                    "low"
+                };
+                adjusted = reg.with_prop(adjusted, prop, side_val);
+            }
+            let straight = (sides[0] && sides[1] && !sides[2] && !sides[3])
+                || (sides[2] && sides[3] && !sides[0] && !sides[1]);
+            let raise_post = !straight || !reg.is_air(above);
+            adjusted = reg.with_prop(adjusted, "up", if raise_post { "true" } else { "false" });
+        } else if is_fence {
+            let is_wooden = reg.in_tag(st, "minecraft:wooden_fences")
+                || (name.ends_with("_fence") && name != "minecraft:nether_brick_fence");
+            for (dir, prop, (dx, dz)) in horiz_dirs {
+                let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                let nname = reg.name_of(neighbor);
+                let n_is_fence = reg.in_tag(neighbor, "minecraft:fences") || nname.ends_with("_fence");
+                let n_is_wooden = reg.in_tag(neighbor, "minecraft:wooden_fences")
+                    || (nname.ends_with("_fence") && nname != "minecraft:nether_brick_fence");
+                let same_fence = n_is_fence && (n_is_wooden == is_wooden);
+                let connect = reg.is_face_sturdy(neighbor, dir ^ 1, Support::Full)
+                    || same_fence
+                    || reg.in_tag(neighbor, "minecraft:fence_gates")
+                    || nname.ends_with("_fence_gate");
+                adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+            }
+        } else if is_pane {
+            for (dir, prop, (dx, dz)) in horiz_dirs {
+                let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                let nname = reg.name_of(neighbor);
+                let connect = reg.is_face_sturdy(neighbor, dir ^ 1, Support::Full)
+                    || nname.ends_with("_pane")
+                    || nname == "minecraft:iron_bars"
+                    || reg.in_tag(neighbor, "minecraft:walls")
+                    || nname.ends_with("_wall");
+                adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+            }
+        } else if is_tripwire {
+            for (_, prop, (dx, dz)) in horiz_dirs {
+                let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                let nname = reg.name_of(neighbor);
+                let connect = nname == "minecraft:tripwire" || nname == "minecraft:tripwire_hook";
+                adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+            }
+        }
+    }
+
+    // Orthogonal property-driven updates.
+    if reg.has_prop(name, "snowy") {
+        let above = block_at_dim(dim, x, y + 1, z);
+        let snowy = reg.in_tag(above, "minecraft:snow");
+        adjusted = reg.with_prop(adjusted, "snowy", if snowy { "true" } else { "false" });
+    }
+    if reg.has_prop(name, "signal_fire") {
+        let below = block_at_dim(dim, x, y - 1, z);
+        let signal = reg.name_of(below) == "minecraft:hay_block";
+        adjusted = reg.with_prop(
+            adjusted,
+            "signal_fire",
+            if signal { "true" } else { "false" },
+        );
+    }
+    if reg.has_prop(name, "in_wall") && reg.has_prop(name, "facing") {
+        if let Some(facing) = reg.get_prop(adjusted, "facing") {
+            let perp = match facing.as_str() {
+                "north" | "south" => [(-1, 0), (1, 0)],
+                "east" | "west" => [(0, -1), (0, 1)],
+                _ => [(0, 0), (0, 0)],
+            };
+            let in_wall = perp.into_iter().any(|(dx, dz)| {
+                if dx == 0 && dz == 0 {
+                    return false;
+                }
+                let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+                reg.in_tag(neighbor, "minecraft:walls")
+                    || reg.name_of(neighbor).ends_with("_wall")
+            });
+            adjusted = reg.with_prop(adjusted, "in_wall", if in_wall { "true" } else { "false" });
+        }
+    }
+    adjusted
 }
 
 /// #97/#167 — attach the `{snbt}` payload `/setblock` parsed to the block
@@ -12169,6 +12290,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         entity_spec_by_id(etype)
                             .filter(|spec| spec.max_health > 0.0)
                             .map(|spec| spec.max_health)
+                            .or_else(|| vanilla_entity_default_health(raw_name))
                             .unwrap_or_else(|| default_mob_hp(raw_name))
                     });
                 let mob = {
@@ -18975,5 +19097,176 @@ mod w26_player_commands_tests {
             r#"minecraft:enchanted_book[minecraft:stored_enchantments={levels:{"minecraft:sharpness":2}}]"#,
         );
         assert_eq!(wm_stored_enchantments_get(&stored), vec![(sharpness, 2)]);
+    }
+
+    #[test]
+    fn give_item_comps_roundtrip_eight_vanilla_components() {
+        let stick = name_to_item("stick").expect("stick item");
+        let cases = [
+            (
+                r#"minecraft:stick[minecraft:fire_resistant={}]"#,
+                "minecraft:fire_resistant",
+            ),
+            (
+                r#"minecraft:stick[minecraft:map_color=4603950]"#,
+                "minecraft:map_color",
+            ),
+            (
+                r#"minecraft:stick[minecraft:entity_data={id:"minecraft:zombie",CustomName:"Bucket"}]"#,
+                "minecraft:entity_data",
+            ),
+            (
+                r#"minecraft:stick[minecraft:bucket_entity_data={Health:4.0f,BucketVariant:"minecraft:cod"}]"#,
+                "minecraft:bucket_entity_data",
+            ),
+            (
+                r#"minecraft:stick[minecraft:container_loot={loot_table:"minecraft:chests/simple_dungeon",seed:7L}]"#,
+                "minecraft:container_loot",
+            ),
+            (
+                r#"minecraft:stick[minecraft:profile={name:"Megu",id:[I;1,2,3,4],properties:[{name:"textures",value:"wire"}]}]"#,
+                "minecraft:profile",
+            ),
+            (
+                r#"minecraft:stick[minecraft:writable_book_content={pages:[{raw:"page one"},{raw:"page two"}]}]"#,
+                "minecraft:writable_book_content",
+            ),
+            (
+                r#"minecraft:stick[minecraft:written_book_content={title:{raw:"Wire"},author:"Megu",pages:[{raw:"one"}],generation:1,resolved:1b}]"#,
+                "minecraft:written_book_content",
+            ),
+        ];
+        for (spec, comp_key) in cases {
+            let comps = parse_item_comps(spec);
+            assert_eq!(comps.len(), 1, "expected 1 component for {spec}");
+            let nbt = stack_to_nbt(0, &(stick, 1, comps.clone())).expect("stack_to_nbt");
+            let comp_tag = nbt
+                .get("components")
+                .and_then(|c| c.get(comp_key))
+                .unwrap_or_else(|| panic!("missing {comp_key} in {nbt:?}"));
+            let reloaded = comps_from_nbt_entry(&nbt, 0);
+            assert_eq!(reloaded, comps, "wire round-trip mismatch for {comp_key}");
+            let nbt2 = stack_to_nbt(0, &(stick, 1, reloaded)).expect("second stack_to_nbt");
+            assert_eq!(
+                nbt2.get("components").and_then(|c| c.get(comp_key)),
+                Some(comp_tag),
+                "nbt round-trip mismatch for {comp_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn w65_unmodeled_item_component_snbt_passthrough_roundtrips() {
+        let stick = name_to_item("stick").expect("stick item");
+        let spec = r#"minecraft:stick[minecraft:lock="secret",minecraft:pot_decorations=["minecraft:angler_pottery_sherd"]]"#;
+        let comps = parse_item_comps(spec);
+        let nbt = stack_to_nbt(0, &(stick, 1, comps.clone())).expect("stack_to_nbt");
+        let lock = nbt
+            .get("components")
+            .and_then(|c| c.get("minecraft:lock"))
+            .expect("minecraft:lock passthrough");
+        assert_eq!(lock, &ExecTag::String(NbtString::text("secret")));
+        let pots = nbt
+            .get("components")
+            .and_then(|c| c.get("minecraft:pot_decorations"))
+            .expect("minecraft:pot_decorations passthrough");
+        assert_eq!(pots.list().map(<[ExecTag]>::len), Some(1));
+        let reloaded = comps_from_nbt_entry(&nbt, 0);
+        let nbt2 = stack_to_nbt(0, &(stick, 1, reloaded)).expect("second stack_to_nbt");
+        assert_eq!(
+            nbt2.get("components").and_then(|c| c.get("minecraft:lock")),
+            Some(lock)
+        );
+        // Wire slot encoding must skip negative synthetic passthrough IDs (0 added comps).
+        let wire = slot_wire_parts(stick, 1, &comps);
+        let mut p = 0;
+        assert_eq!(slot_read_varint(&wire, &mut p), Some(1));
+        assert_eq!(slot_read_varint(&wire, &mut p), Some(stick));
+        assert_eq!(slot_read_varint(&wire, &mut p), Some(0));
+        assert_eq!(slot_read_varint(&wire, &mut p), Some(0));
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w65_entity_defaults_merge_and_clean_checkout_fallback() {
+        let defaults = vanilla_entity_defaults();
+        if std::env::var_os("MEGU_ASSETS_DIR").is_some() {
+            assert!(defaults.by_id.is_empty());
+            assert!(defaults.default_health.is_empty());
+        } else {
+            assert!(
+                defaults.by_id.len() >= 100,
+                "expected >= 100 entity defaults, got {}",
+                defaults.by_id.len()
+            );
+            assert_eq!(vanilla_entity_default_health("allay"), Some(20.0));
+            assert!(defaults.by_id.contains_key("minecraft:allay"));
+        }
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w65_block_entity_defaults_fallback_covers_chain_command_block() {
+        let _guard = crate::world_guard();
+        let defaults = vanilla_block_entity_defaults();
+        if std::env::var_os("MEGU_ASSETS_DIR").is_some() {
+            assert!(defaults.is_empty());
+            return;
+        }
+        assert!(
+            defaults.len() >= 150,
+            "expected >= 150 block entity default entries, got {}",
+            defaults.len()
+        );
+        let reg = crate::block_registry::breg().expect("breg");
+        let chain = reg.state_of("minecraft:chain_command_block", None);
+        set_block_dim(DimId::Overworld, 120, 80, 120, chain);
+        let data = execute_block_data(DimId::Overworld, (120, 80, 120))
+            .expect("chain_command_block should return block entity defaults");
+        assert_eq!(
+            data.get("id"),
+            Some(&ExecTag::String(NbtString::text("minecraft:command_block")))
+        );
+        assert_eq!(data.get("auto"), Some(&ExecTag::Byte(1)));
+        set_block_dim(DimId::Overworld, 120, 80, 120, COMMAND_AIR_STATE);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w65_property_driven_update_block_shape_handles_in_wall_and_tripwire() {
+        let _guard = crate::world_guard();
+        let reg = crate::block_registry::breg().expect("breg");
+        let wall = reg.state_of("minecraft:cobblestone_wall", None);
+        let gate = reg.state_of("minecraft:oak_fence_gate", None);
+        let tripwire = reg.state_of("minecraft:tripwire", None);
+        let hook = reg.state_of("minecraft:tripwire_hook", None);
+
+        set_block_dim(DimId::Overworld, 125, 80, 120, wall);
+        set_block_dim(DimId::Overworld, 126, 80, 120, COMMAND_AIR_STATE);
+        let gate_facing_north = reg.with_prop(gate, "facing", "north");
+        let updated_gate =
+            setblock_update_from_neighbour_shapes(DimId::Overworld, 126, 80, 120, gate_facing_north);
+        assert_eq!(reg.get_prop(updated_gate, "in_wall").as_deref(), Some("true"));
+
+        // Unsupported tripwire_hook in midair collapses to air.
+        set_block_dim(DimId::Overworld, 128, 80, 121, COMMAND_AIR_STATE);
+        let updated_hook = setblock_update_from_neighbour_shapes(
+            DimId::Overworld,
+            128,
+            80,
+            120,
+            reg.with_prop(hook, "facing", "north"),
+        );
+        assert_eq!(updated_hook, COMMAND_AIR_STATE);
+
+        // Tripwire connects to adjacent tripwire.
+        set_block_dim(DimId::Overworld, 130, 80, 119, tripwire);
+        let updated_wire =
+            setblock_update_from_neighbour_shapes(DimId::Overworld, 130, 80, 120, tripwire);
+        assert_eq!(reg.get_prop(updated_wire, "north").as_deref(), Some("true"));
+
+        for (x, z) in [(125, 120), (126, 120), (128, 120), (130, 119), (130, 120)] {
+            set_block_dim(DimId::Overworld, x, 80, z, COMMAND_AIR_STATE);
+        }
     }
 }

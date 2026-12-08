@@ -2130,6 +2130,72 @@ fn execute_storage() -> &'static LockedMap<String, ExecTag> {
     STORAGE.get_or_init(Mutex::default)
 }
 
+const MAX_VANILLA_BLOCK_ENTITY_DEFAULTS: usize = 1024;
+
+struct VanillaBlockEntityDefaults {
+    by_block: HashMap<String, BTreeMap<NbtString, ExecTag>>,
+}
+
+fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtString, ExecTag>> {
+    static DEFAULTS: OnceLock<VanillaBlockEntityDefaults> = OnceLock::new();
+    &DEFAULTS
+        .get_or_init(|| {
+            let mut by_block = HashMap::new();
+            let Some(bytes) =
+                load_vanilla_defaults_bytes("vanilla_block_entity_defaults_1211.json")
+            else {
+                return VanillaBlockEntityDefaults { by_block };
+            };
+            let Some(root) = jparse(&bytes) else {
+                return VanillaBlockEntityDefaults { by_block };
+            };
+            let Some(J::Obj(be_entries)) = root.get("block_entities") else {
+                return VanillaBlockEntityDefaults { by_block };
+            };
+            let parse_compound = |snbt: &str| -> Option<BTreeMap<NbtString, ExecTag>> {
+                let mut reader = brigadier::StringReader::new(snbt);
+                match execute_read_snbt(&mut reader, 0) {
+                    Some(ExecTag::Compound(fields)) if !reader.can_read() => Some(fields),
+                    _ => None,
+                }
+            };
+            for (_be_id, entry) in be_entries {
+                let Some(base_fields) = entry.get("snbt").map(J::str).and_then(parse_compound)
+                else {
+                    continue;
+                };
+                let mut overrides: HashMap<String, BTreeMap<NbtString, ExecTag>> = HashMap::new();
+                if let Some(J::Obj(ov_entries)) = entry.get("per_block_overrides") {
+                    for (blk, ov_entry) in ov_entries {
+                        if let Some(ov_fields) =
+                            ov_entry.get("snbt").map(J::str).and_then(parse_compound)
+                        {
+                            overrides.insert(blk.clone(), ov_fields);
+                        }
+                    }
+                }
+                if let Some(blocks) = entry.get("blocks").and_then(J::as_arr) {
+                    for blk in blocks {
+                        if by_block.len() >= MAX_VANILLA_BLOCK_ENTITY_DEFAULTS {
+                            break;
+                        }
+                        let blk_name = blk.str();
+                        if blk_name.is_empty() {
+                            continue;
+                        }
+                        let fields = overrides
+                            .get(blk_name)
+                            .cloned()
+                            .unwrap_or_else(|| base_fields.clone());
+                        by_block.insert(blk_name.to_string(), fields);
+                    }
+                }
+            }
+            VanillaBlockEntityDefaults { by_block }
+        })
+        .by_block
+}
+
 fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tag) = generated.spawners.get(&(dim, (x, y, z))) {
@@ -2141,6 +2207,9 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         }
         return Some(tag);
     }
+    drop(generated);
+    let state = block_at_dim(dim, x, y, z);
+    let block_full_name = breg().map(|reg| reg.name_of(state).to_string());
     let key = (dim, x, y, z);
     if let Some(furnace) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         let slots = HashMap::from([
@@ -2148,25 +2217,31 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             (1, furnace.fuel.clone()),
             (2, furnace.output.clone()),
         ]);
-        return Some(execute_nbt_compound([
-            ("Items", stacks_to_items_nbt(&slots)),
-            (
-                "BurnTime",
-                ExecTag::Short((furnace.burn_left * GAME_TICKS_PER_TICK as i32) as i16),
-            ),
-            (
-                "CookTime",
-                ExecTag::Short((furnace.progress * GAME_TICKS_PER_TICK as i32) as i16),
-            ),
-        ]));
+        let mut fields = block_full_name
+            .as_deref()
+            .and_then(|full| vanilla_block_entity_defaults().get(full))
+            .cloned()
+            .unwrap_or_default();
+        fields.insert(NbtString::text("Items"), stacks_to_items_nbt(&slots));
+        fields.insert(
+            NbtString::text("BurnTime"),
+            ExecTag::Short((furnace.burn_left * GAME_TICKS_PER_TICK as i32) as i16),
+        );
+        fields.insert(
+            NbtString::text("CookTime"),
+            ExecTag::Short((furnace.progress * GAME_TICKS_PER_TICK as i32) as i16),
+        );
+        return Some(ExecTag::Compound(fields));
     }
     if let Some(slots) = chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::Block(key)) {
-        return Some(execute_nbt_compound([(
-            "Items",
-            stacks_to_items_nbt(slots),
-        )]));
+        let mut fields = block_full_name
+            .as_deref()
+            .and_then(|full| vanilla_block_entity_defaults().get(full))
+            .cloned()
+            .unwrap_or_default();
+        fields.insert(NbtString::text("Items"), stacks_to_items_nbt(slots));
+        return Some(ExecTag::Compound(fields));
     }
-    let state = block_at_dim(dim, x, y, z);
     // Live block entities (beacon, lectern, banner, ...) snapshot through the same
     // store chunk packets and saves use; it is keyed by dimension already.
     if let Some((_, mut tag)) = live_block_entity_snapshot(key) {
@@ -2186,6 +2261,11 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     }
     if is_sign_block_state(state) {
         return Some(execute_sign_block_data(dim, (x, y, z), state));
+    }
+    if let Some(full_name) = block_full_name.as_deref() {
+        if let Some(defaults) = vanilla_block_entity_defaults().get(full_name) {
+            return Some(ExecTag::Compound(defaults.clone()));
+        }
     }
     let state_name = breg()?.canonical_state(state);
     let name = state_name

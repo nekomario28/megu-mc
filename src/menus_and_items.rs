@@ -11352,6 +11352,20 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         Tag::Compound(std::collections::BTreeMap::new()),
                     );
                 }
+                COMP_FIRE_RESISTANT => {
+                    comp_map.insert(
+                        NbtString::text("minecraft:fire_resistant"),
+                        Tag::Compound(std::collections::BTreeMap::new()),
+                    );
+                }
+                COMP_MAP_COLOR => {
+                    if let Some(bytes) = data.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
+                        comp_map.insert(
+                            NbtString::text("minecraft:map_color"),
+                            Tag::Int(i32::from_be_bytes(bytes)),
+                        );
+                    }
+                }
                 COMP_ENCHANTMENT_GLINT_OVERRIDE => {
                     let flag = data.first().copied().unwrap_or(0) != 0;
                     comp_map.insert(
@@ -11375,6 +11389,29 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                     let mut rest = data.as_slice();
                     if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
                         comp_map.insert(NbtString::text("minecraft:block_entity_data"), tag);
+                    }
+                }
+                COMP_ENTITY_DATA => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:entity_data"), tag);
+                    }
+                }
+                COMP_BUCKET_ENTITY_DATA => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:bucket_entity_data"), tag);
+                    }
+                }
+                COMP_CONTAINER_LOOT => {
+                    let mut rest = data.as_slice();
+                    if let Ok(tag @ Tag::Compound(_)) = crate::nbt::read_network_nbt(&mut rest) {
+                        comp_map.insert(NbtString::text("minecraft:container_loot"), tag);
+                    }
+                }
+                COMP_PROFILE => {
+                    if let Some(tag) = profile_component_nbt(data) {
+                        comp_map.insert(NbtString::text("minecraft:profile"), tag);
                     }
                 }
                 COMP_CUSTOM_DATA => {
@@ -11626,6 +11663,15 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         comp_map.insert(NbtString::text("minecraft:tool"), tag);
                     }
                 }
+                SLOT_PASSTHROUGH_COMPONENTS => {
+                    let mut rest = data.as_slice();
+                    if let Ok(Tag::Compound(extra_fields)) = crate::nbt::read_network_nbt(&mut rest)
+                    {
+                        for (k, v) in extra_fields {
+                            comp_map.insert(k, v);
+                        }
+                    }
+                }
                 _ => {
                     // Preserve components this codec does not model
                     // structurally as their exact wire payload, so a
@@ -11731,6 +11777,14 @@ fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
             }
             "hide_additional_tooltip" => {
                 comp_set(&mut comps, COMP_HIDE_ADDITIONAL_TOOLTIP, Vec::new());
+            }
+            "fire_resistant" => {
+                comp_set(&mut comps, COMP_FIRE_RESISTANT, Vec::new());
+            }
+            "map_color" => {
+                if let Some(n) = nbt_int_val(v).and_then(|n| i32::try_from(n).ok()) {
+                    comp_set(&mut comps, COMP_MAP_COLOR, n.to_be_bytes().to_vec());
+                }
             }
             "rarity" => {
                 if let Some(id) = v
@@ -11863,6 +11917,30 @@ fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
                     }
                 }
             }
+            "entity_data" => {
+                if matches!(v, Tag::Compound(_)) {
+                    if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                        comp_set(&mut comps, COMP_ENTITY_DATA, bytes);
+                    }
+                }
+            }
+            "bucket_entity_data" => {
+                if matches!(v, Tag::Compound(_)) {
+                    if let Ok(bytes) = crate::nbt::write_network_nbt(v) {
+                        comp_set(&mut comps, COMP_BUCKET_ENTITY_DATA, bytes);
+                    }
+                }
+            }
+            "container_loot" => {
+                if let Some(data) = encode_container_loot_nbt(v) {
+                    comp_set(&mut comps, COMP_CONTAINER_LOOT, data);
+                }
+            }
+            "profile" => {
+                if let Some(data) = encode_profile_nbt(v) {
+                    comp_set(&mut comps, COMP_PROFILE, data);
+                }
+            }
             "potion_contents" => {
                 let potion_id = v
                     .get("potion")
@@ -11969,6 +12047,8 @@ fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
             _ => {
                 if let (Some(id), Tag::ByteArray(bytes)) = (comp_id_for_name(&key_str), v) {
                     comp_set(&mut comps, id, bytes.clone());
+                } else {
+                    comp_set_passthrough(&mut comps, &key_str, v.clone());
                 }
             }
         }
@@ -16259,7 +16339,34 @@ fn slot_wire_parts(item: i64, count: u8, comps: &Comps) -> Vec<u8> {
 // The on-wire removed-component list is stored as raw VarInts under this
 // private marker. Component type ids in protocol 767 are all non-negative.
 const SLOT_REMOVED_COMPONENTS: i64 = -1;
+// Unmodeled vanilla 1.21.1 data components parsed from SNBT or NBT are stored
+// as a network-NBT compound (`minecraft:<comp>` -> `Tag`) under this private
+// negative id, skipped by `slot_wire_parts` (`*ty >= 0`) and re-emitted into
+// `components` by `stack_to_nbt` for lossless `/item replace` <-> `/data get`
+// round-tripping.
+const SLOT_PASSTHROUGH_COMPONENTS: i64 = -2;
 const SLOT_COMPONENT_TYPE_COUNT: i64 = 57;
+
+fn comp_set_passthrough(comps: &mut Comps, key: &str, value: crate::nbt::Tag) {
+    let mut map = comp_get(comps, SLOT_PASSTHROUGH_COMPONENTS)
+        .and_then(|data| {
+            let mut rest = data;
+            match crate::nbt::read_network_nbt(&mut rest) {
+                Ok(crate::nbt::Tag::Compound(fields)) => Some(fields),
+                _ => None,
+            }
+        })
+        .unwrap_or_default();
+    let full_key = if key.contains(':') {
+        key.to_string()
+    } else {
+        format!("minecraft:{key}")
+    };
+    map.insert(NbtString::text(&full_key), value);
+    if let Ok(bytes) = crate::nbt::write_network_nbt(&crate::nbt::Tag::Compound(map)) {
+        comp_set(comps, SLOT_PASSTHROUGH_COMPONENTS, bytes);
+    }
+}
 
 // Protocol 767 data-component boundaries. Keep each payload's original bytes
 // (including non-canonical VarInts and NBT) instead of decoding and rebuilding
@@ -29093,45 +29200,36 @@ fn pot_item_sherds(st: &Stack) -> Vec<i64> {
     out
 }
 
-/// `minecraft:profile` on a player head → the `Skull` block entity's profile
-/// fields (`name`, `id`, `properties`).
-fn skull_item_profile(st: &Stack) -> Option<crate::nbt::Tag> {
-    if item_to_name(st.0) != Some("player_head") {
-        return None;
-    }
-    let data = comp_get(&st.2, COMP_PROFILE)?;
+/// `minecraft:profile`: decodes a `ResolvableProfile` wire payload into its
+/// vanilla NBT compound (`name`, `id`, `properties`).
+fn profile_component_nbt(data: &[u8]) -> Option<crate::nbt::Tag> {
     let mut p = 0;
     let mut fields = std::collections::BTreeMap::new();
     if slot_read_bool(data, &mut p)? {
-        if let Some(name) = comp_read_string(data, &mut p) {
-            fields.insert(
-                crate::nbt::NbtString::text("name"),
-                crate::nbt::Tag::String(crate::nbt::NbtString::text(&name)),
-            );
-        }
+        let name = comp_read_string(data, &mut p)?;
+        fields.insert(
+            crate::nbt::NbtString::text("name"),
+            crate::nbt::Tag::String(crate::nbt::NbtString::text(&name)),
+        );
     }
     if slot_read_bool(data, &mut p)? {
-        if let Some(uuid) = data.get(p..p + 16) {
-            p += 16;
-            fields.insert(
-                crate::nbt::NbtString::text("id"),
-                crate::nbt::Tag::IntArray(
-                    uuid.chunks(4)
-                        .map(|c| i32::from_be_bytes(c.try_into().unwrap_or_default()))
-                        .collect(),
-                ),
-            );
-        }
+        let uuid: [u8; 16] = data.get(p..p + 16)?.try_into().ok()?;
+        p += 16;
+        fields.insert(
+            crate::nbt::NbtString::text("id"),
+            crate::nbt::Tag::IntArray(
+                [0, 4, 8, 12]
+                    .into_iter()
+                    .map(|i| i32::from_be_bytes([uuid[i], uuid[i + 1], uuid[i + 2], uuid[i + 3]]))
+                    .collect(),
+            ),
+        );
     }
     let n = slot_read_count(data, &mut p, 256)?;
-    let mut props = Vec::new();
+    let mut props = Vec::with_capacity(n);
     for _ in 0..n {
-        let (Some(pname), Some(pval)) = (
-            comp_read_string(data, &mut p),
-            comp_read_string(data, &mut p),
-        ) else {
-            break;
-        };
+        let pname = comp_read_string(data, &mut p)?;
+        let pval = comp_read_string(data, &mut p)?;
         let mut entry = std::collections::BTreeMap::new();
         entry.insert(
             crate::nbt::NbtString::text("name"),
@@ -29142,14 +29240,16 @@ fn skull_item_profile(st: &Stack) -> Option<crate::nbt::Tag> {
             crate::nbt::Tag::String(crate::nbt::NbtString::text(&pval)),
         );
         if slot_read_bool(data, &mut p)? {
-            if let Some(sig) = comp_read_string(data, &mut p) {
-                entry.insert(
-                    crate::nbt::NbtString::text("signature"),
-                    crate::nbt::Tag::String(crate::nbt::NbtString::text(&sig)),
-                );
-            }
+            let sig = comp_read_string(data, &mut p)?;
+            entry.insert(
+                crate::nbt::NbtString::text("signature"),
+                crate::nbt::Tag::String(crate::nbt::NbtString::text(&sig)),
+            );
         }
         props.push(crate::nbt::Tag::Compound(entry));
+    }
+    if p != data.len() {
+        return None;
     }
     if !props.is_empty() {
         fields.insert(
@@ -29158,6 +29258,147 @@ fn skull_item_profile(st: &Stack) -> Option<crate::nbt::Tag> {
         );
     }
     Some(crate::nbt::Tag::Compound(fields))
+}
+
+/// `minecraft:profile`: encodes vanilla `ResolvableProfile` NBT (either the
+/// compound `{name?, id?, properties?}` or the bare player-name string form).
+fn encode_profile_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    let mut out = Vec::new();
+    match tag {
+        Tag::String(s) => {
+            let name = s.to_utf8().ok()?;
+            out.push(1);
+            comp_write_string(&mut out, &name);
+            out.push(0);
+            write_varint(&mut out, 0);
+            Some(out)
+        }
+        Tag::Compound(_) => {
+            match tag
+                .get("name")
+                .and_then(Tag::string)
+                .and_then(|s| s.to_utf8().ok())
+            {
+                Some(name) => {
+                    out.push(1);
+                    comp_write_string(&mut out, &name);
+                }
+                None => out.push(0),
+            }
+            let uuid_bytes: Option<[u8; 16]> = match tag.get("id") {
+                Some(Tag::IntArray(arr)) if arr.len() == 4 => {
+                    let mut bytes = [0u8; 16];
+                    for (i, &w) in arr.iter().enumerate() {
+                        bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+                    }
+                    Some(bytes)
+                }
+                Some(Tag::List(_, list)) if list.len() == 4 => {
+                    let mut bytes = [0u8; 16];
+                    for (i, elem) in list.iter().enumerate() {
+                        let w = i32::try_from(nbt_int_val(elem)?).ok()?;
+                        bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+                    }
+                    Some(bytes)
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            match uuid_bytes {
+                Some(bytes) => {
+                    out.push(1);
+                    out.extend_from_slice(&bytes);
+                }
+                None => out.push(0),
+            }
+            let mut props: Vec<(String, String, Option<String>)> = Vec::new();
+            match tag.get("properties") {
+                Some(Tag::List(_, list)) => {
+                    if list.len() > 256 {
+                        return None;
+                    }
+                    for entry in list {
+                        let pname = entry
+                            .get("name")
+                            .and_then(Tag::string)
+                            .and_then(|s| s.to_utf8().ok())?;
+                        let pval = entry
+                            .get("value")
+                            .and_then(Tag::string)
+                            .and_then(|s| s.to_utf8().ok())?;
+                        let psig = entry
+                            .get("signature")
+                            .and_then(Tag::string)
+                            .and_then(|s| s.to_utf8().ok());
+                        props.push((pname, pval, psig));
+                    }
+                }
+                Some(Tag::Compound(map)) => {
+                    for (k, v) in map {
+                        let pname = k.to_utf8().ok()?;
+                        let vals = v.list()?;
+                        for elem in vals {
+                            let pval = elem.string().and_then(|s| s.to_utf8().ok())?;
+                            props.push((pname.clone(), pval, None));
+                        }
+                    }
+                }
+                Some(_) => return None,
+                None => {}
+            }
+            write_varint(&mut out, props.len() as i64);
+            for (pname, pval, psig) in props {
+                comp_write_string(&mut out, &pname);
+                comp_write_string(&mut out, &pval);
+                match psig {
+                    Some(sig) => {
+                        out.push(1);
+                        comp_write_string(&mut out, &sig);
+                    }
+                    None => out.push(0),
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// `minecraft:container_loot`: encodes vanilla `SeededContainerLoot` NBT
+/// (`{loot_table, seed?}`) into its network-NBT payload.
+fn encode_container_loot_nbt(tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::{NbtString, Tag};
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let raw_table = tag
+        .get("loot_table")
+        .and_then(Tag::string)
+        .and_then(|s| s.to_utf8().ok())
+        .filter(|s| !s.is_empty())?;
+    let table = ResourceLocation::parse(&raw_table).ok()?.to_string();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        NbtString::text("loot_table"),
+        Tag::String(NbtString::text(&table)),
+    );
+    if let Some(seed) = tag.get("seed").and_then(nbt_int_val) {
+        if seed != 0 {
+            fields.insert(NbtString::text("seed"), Tag::Long(seed));
+        }
+    }
+    crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()
+}
+
+/// `minecraft:profile` on a player head → the `Skull` block entity's profile
+/// fields (`name`, `id`, `properties`).
+fn skull_item_profile(st: &Stack) -> Option<crate::nbt::Tag> {
+    if item_to_name(st.0) != Some("player_head") {
+        return None;
+    }
+    let data = comp_get(&st.2, COMP_PROFILE)?;
+    profile_component_nbt(data)
 }
 
 /// `minecraft:base_color` on a banner item → the `Banner` block entity's
@@ -30552,13 +30793,56 @@ fn dyed_craft_any<'a>(stacks: impl Iterator<Item = &'a Stack>) -> Option<Stack> 
     dyed_craft_result(armor, &dyes)
 }
 
-/// The saved-NBT form for book-content components. Written books keep their
-/// fields; pages are stored as raw wire bytes so `to_stack` round-trips every
-/// entry byte-for-byte (a `pages` list still feeds `Lectern::page_count`).
-fn book_content_nbt(
-    ty: i64,
-    data: &[u8],
-) -> Option<BlockEntityNbtFields> {
+fn read_book_page_text_nbt(data: &[u8], p: &mut usize) -> Option<String> {
+    let tag_id = *data.get(*p)?;
+    if tag_id == 8 {
+        let text = read_nbt_string_bytes(data, p)?;
+        return Some(canonical_json_text_component(&text));
+    }
+    if tag_id == 10 {
+        let mut rest = data.get(*p..)?;
+        let before = rest.len();
+        let tag = crate::nbt::read_network_nbt(&mut rest).ok()?;
+        *p += before - rest.len();
+        let text = tag
+            .get("text")
+            .and_then(crate::nbt::Tag::string)
+            .and_then(|s| s.to_utf8().ok())
+            .unwrap_or_default();
+        return Some(canonical_json_text_component(&text));
+    }
+    None
+}
+
+fn filterable_string_nbt(raw: &str, filtered: Option<&str>) -> crate::nbt::Tag {
+    use crate::nbt::{NbtString, Tag};
+    let mut entry = BlockEntityNbtFields::new();
+    entry.insert(NbtString::text("raw"), Tag::String(NbtString::text(raw)));
+    if let Some(f) = filtered {
+        entry.insert(NbtString::text("filtered"), Tag::String(NbtString::text(f)));
+    }
+    Tag::Compound(entry)
+}
+
+fn read_filterable_string_tag(tag: &crate::nbt::Tag) -> Option<(String, Option<String>)> {
+    use crate::nbt::Tag;
+    match tag {
+        Tag::String(s) => Some((s.to_utf8().ok()?, None)),
+        Tag::Compound(_) => {
+            let raw = tag.get("raw").and_then(Tag::string)?.to_utf8().ok()?;
+            let filtered = tag
+                .get("filtered")
+                .and_then(Tag::string)
+                .and_then(|s| s.to_utf8().ok());
+            Some((raw, filtered))
+        }
+        _ => None,
+    }
+}
+
+/// Vanilla 1.21.1 saved-NBT form for `writable_book_content` and
+/// `written_book_content` (`Filterable<String>` / `Filterable<Component>`).
+fn book_content_nbt(ty: i64, data: &[u8]) -> Option<BlockEntityNbtFields> {
     use crate::nbt::{NbtString, Tag};
     let mut p = 0;
     let mut fields = BlockEntityNbtFields::new();
@@ -30566,81 +30850,103 @@ fn book_content_nbt(
         let n = slot_read_count(data, &mut p, 100)?;
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
-            let start = p;
-            slot_read_string(data, &mut p)?;
-            slot_read_optional_string(data, &mut p)?;
-            pages.push(Tag::ByteArray(data.get(start..p)?.to_vec()));
+            let raw = comp_read_string(data, &mut p)?;
+            let filtered = if slot_read_bool(data, &mut p)? {
+                Some(comp_read_string(data, &mut p)?)
+            } else {
+                None
+            };
+            pages.push(filterable_string_nbt(&raw, filtered.as_deref()));
         }
-        fields.insert(
-            NbtString::text("pages"),
-            Tag::List(if pages.is_empty() { 0 } else { 7 }, pages),
-        );
+        if !pages.is_empty() {
+            fields.insert(NbtString::text("pages"), Tag::List(10, pages));
+        }
         return (p == data.len()).then_some(fields);
     }
-    // written_book_content: raw_title, optional filtered_title, author,
-    // generation, pages (text + optional filtered), resolved.
+    // written_book_content: Filterable<String> title, author, optional
+    // generation (default 0), optional pages (Filterable<Component>),
+    // optional resolved (default false).
     let title = comp_read_string(data, &mut p)?;
+    let filtered_title = if slot_read_bool(data, &mut p)? {
+        Some(comp_read_string(data, &mut p)?)
+    } else {
+        None
+    };
     fields.insert(
         NbtString::text("title"),
-        Tag::String(NbtString::text(&title)),
+        filterable_string_nbt(&title, filtered_title.as_deref()),
     );
-    if slot_read_bool(data, &mut p)? {
-        let filtered = comp_read_string(data, &mut p)?;
-        fields.insert(
-            NbtString::text("filtered_title"),
-            Tag::String(NbtString::text(&filtered)),
-        );
-    }
     let author = comp_read_string(data, &mut p)?;
     fields.insert(
         NbtString::text("author"),
         Tag::String(NbtString::text(&author)),
     );
     let generation = slot_read_varint(data, &mut p)?;
-    fields.insert(NbtString::text("generation"), Tag::Int(generation as i32));
+    if generation != 0 {
+        fields.insert(NbtString::text("generation"), Tag::Int(generation as i32));
+    }
     let n = slot_read_count(data, &mut p, 100)?;
     let mut pages = Vec::with_capacity(n);
     for _ in 0..n {
-        let start = p;
-        slot_read_text(data, &mut p)?;
-        slot_read_optional_nbt(data, &mut p)?;
-        pages.push(Tag::ByteArray(data.get(start..p)?.to_vec()));
+        let raw = read_book_page_text_nbt(data, &mut p)?;
+        let filtered = if slot_read_bool(data, &mut p)? {
+            Some(read_book_page_text_nbt(data, &mut p)?)
+        } else {
+            None
+        };
+        pages.push(filterable_string_nbt(&raw, filtered.as_deref()));
     }
-    fields.insert(
-        NbtString::text("pages"),
-        Tag::List(if pages.is_empty() { 0 } else { 7 }, pages),
-    );
+    if !pages.is_empty() {
+        fields.insert(NbtString::text("pages"), Tag::List(10, pages));
+    }
     let resolved = slot_read_bool(data, &mut p)?;
-    fields.insert(NbtString::text("resolved"), Tag::Byte(i8::from(resolved)));
+    if resolved {
+        fields.insert(NbtString::text("resolved"), Tag::Byte(1));
+    }
     (p == data.len()).then_some(fields)
 }
 
 fn book_content_data(ty: i64, tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
+    use crate::nbt::Tag;
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
     let mut data = Vec::new();
-    let pages = tag.get("pages").and_then(|t| t.list())?;
+    let pages = match tag.get("pages") {
+        Some(t) => t.list()?,
+        None => &[],
+    };
+    if pages.len() > 100 {
+        return None;
+    }
     if ty == COMP_WRITABLE_BOOK_CONTENT {
-        if pages.len() > 100 {
-            return None;
-        }
         write_varint(&mut data, pages.len() as i64);
         for page in pages {
-            let crate::nbt::Tag::ByteArray(entry) = page else {
-                return None;
-            };
-            data.extend_from_slice(entry);
+            if let Tag::ByteArray(entry) = page {
+                data.extend_from_slice(entry);
+                continue;
+            }
+            let (raw, filtered) = read_filterable_string_tag(page)?;
+            comp_write_string(&mut data, &raw);
+            match filtered {
+                Some(f) => {
+                    data.push(1);
+                    comp_write_string(&mut data, &f);
+                }
+                None => data.push(0),
+            }
         }
         return Some(data);
     }
-    let title = tag
-        .get("title")
-        .and_then(|t| t.string())
-        .and_then(|s| s.to_utf8().ok())?;
+    let (title, mut filtered_title) = read_filterable_string_tag(tag.get("title")?)?;
+    if filtered_title.is_none() {
+        filtered_title = tag
+            .get("filtered_title")
+            .and_then(Tag::string)
+            .and_then(|s| s.to_utf8().ok());
+    }
     comp_write_string(&mut data, &title);
-    match tag
-        .get("filtered_title")
-        .and_then(|t| t.string())
-        .and_then(|s| s.to_utf8().ok())
-    {
+    match filtered_title {
         Some(filtered) => {
             data.push(1);
             comp_write_string(&mut data, &filtered);
@@ -30649,25 +30955,35 @@ fn book_content_data(ty: i64, tag: &crate::nbt::Tag) -> Option<Vec<u8>> {
     }
     let author = tag
         .get("author")
-        .and_then(|t| t.string())
+        .and_then(Tag::string)
         .and_then(|s| s.to_utf8().ok())?;
     comp_write_string(&mut data, &author);
     let generation = tag.get("generation").and_then(nbt_int_val).unwrap_or(0);
-    write_varint(&mut data, generation);
-    if pages.len() > 100 {
+    if !(0..=3).contains(&generation) {
         return None;
     }
+    write_varint(&mut data, generation);
     write_varint(&mut data, pages.len() as i64);
     for page in pages {
-        let crate::nbt::Tag::ByteArray(entry) = page else {
-            return None;
-        };
-        data.extend_from_slice(entry);
+        if let Tag::ByteArray(entry) = page {
+            data.extend_from_slice(entry);
+            continue;
+        }
+        let (raw, filtered) = read_filterable_string_tag(page)?;
+        data.extend_from_slice(&nbt_string(&canonical_json_text_component(&raw)));
+        match filtered {
+            Some(f) => {
+                data.push(1);
+                data.extend_from_slice(&nbt_string(&canonical_json_text_component(&f)));
+            }
+            None => data.push(0),
+        }
     }
-    let resolved = match tag.get("resolved") {
-        Some(crate::nbt::Tag::Byte(b)) => *b != 0,
-        _ => true,
-    };
+    let resolved = tag
+        .get("resolved")
+        .and_then(nbt_int_val)
+        .map(|n| n != 0)
+        .unwrap_or(false);
     data.push(u8::from(resolved));
     Some(data)
 }
