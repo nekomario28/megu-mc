@@ -3683,12 +3683,13 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
         .passengers_of(mob.eid)
         .first()
         .copied();
-    let rider_uuid = rider.and_then(|eid| {
+    let rider_info = rider.and_then(|eid| {
         client_snapshot()
             .iter()
             .find(|client| client.eid == eid)
-            .map(|client| client.uuid)
+            .map(|client| (client.uuid, client.name.clone()))
     });
+    let rider_uuid = rider_info.as_ref().map(|(uuid, _)| *uuid);
     let (buck, jump_strength) = {
         let mut states = live_native_utility_states()
             .lock()
@@ -3729,6 +3730,15 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
         };
         (buck, equine.tamed.then_some(equine.jump_strength))
     };
+    if matches!(buck, Some(EquineTameOutcome::Tamed)) {
+        if let Some((_, ref rider_name)) = rider_info {
+            adv_event(
+                rider_name,
+                equine_tame_advancement_trigger(),
+                Some(mob.etype),
+            );
+        }
+    }
     live_equine_breed_roll(mob, at, tick);
     // `AbstractHorse` player-jump input: while a tamed equine carries a rider,
     // the steering jump bit charges `jumpStrength` and release applies the

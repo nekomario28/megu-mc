@@ -372,6 +372,9 @@ fn mob_fall_distances() -> &'static Mutex<HashMap<i32, f32>> {
 /// a type override or by flight/controlled descent semantics. Numeric ids are
 /// the protocol ids in `ENTITY_REGISTRY_1211`.
 fn mob_fall_damage_immune(etype: i64) -> bool {
+    if mod_entity_in_tag(etype, "minecraft:fall_damage_immune") {
+        return true;
+    }
     matches!(
         etype,
         0 | 6 | 7 | 8 | 12 | 15 | 19 | 31 | 45 | 57 | 67 | 72 | 75 | 76 | 88 | 96 | 119
@@ -417,7 +420,10 @@ fn mob_is_bed_block(name: &str) -> bool {
 /// `LivingEntity.calculateFallDamage` including the landing block's `fallOn`
 /// damage overrides relevant to farm drop shafts. Mobs never sneak, so slime
 /// landings use the unsuppressed zero-damage branch.
-fn mob_calculate_fall_damage(distance: f32, support: u32) -> f32 {
+fn mob_calculate_fall_damage(etype: i64, distance: f32, support: u32) -> f32 {
+    if mob_fall_damage_immune(etype) {
+        return 0.0;
+    }
     let Some(reg) = breg() else {
         return ((distance - 3.0).ceil()).max(0.0);
     };
@@ -474,7 +480,7 @@ fn mob_apply_fall_landing(
     if distance <= 3.0 {
         return;
     }
-    let damage = mob_calculate_fall_damage(distance, support);
+    let damage = mob_calculate_fall_damage(m.etype, distance, support);
     if damage <= 0.0 {
         return;
     }

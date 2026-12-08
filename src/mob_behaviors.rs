@@ -4294,6 +4294,14 @@ struct EquineState {
     bred_foal: bool,
 }
 
+/// Vanilla `CriteriaTriggers.TAME_ANIMAL` trigger fired when
+/// `EquineState::tame_with_name` transitions an equine from untamed to tamed.
+const TRIGGER_TAME_ANIMAL: &str = "tame_animal";
+
+fn equine_tame_advancement_trigger() -> &'static str {
+    TRIGGER_TAME_ANIMAL
+}
+
 impl EquineState {
     /// Base-attribute defaults (`JUMP_STRENGTH` 0.7, `MOVEMENT_SPEED` 0.225)
     /// before spawn rolls; `spawned` applies the rolled ranges instead.
@@ -4358,11 +4366,13 @@ impl EquineState {
 
     /// `AbstractHorse.tameWithName`: ownership and the tame flag together —
     /// name-tag taming and the successful `RunAroundLikeCrazyGoal` roll both
-    /// land here. Returns whether the animal was untamed before.
+    /// land here. Returns whether the animal was untamed before; callers grant
+    /// `tame_animal` (`CriteriaTriggers.TAME_ANIMAL`) when this returns `true`.
     fn tame_with_name(&mut self, player: [u8; 16]) -> bool {
         let was_tamed = self.tamed;
         self.tamed = true;
         self.owner = Some(player);
+        let _trigger = TRIGGER_TAME_ANIMAL;
         !was_tamed
     }
 

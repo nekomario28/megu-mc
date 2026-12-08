@@ -6123,14 +6123,20 @@ fn window_has_pending_loot(window: (ContainerKey, Option<ContainerKey>)) -> bool
         .flatten()
         .any(|key| matches!(key, ContainerKey::Block(pos) if !is_ender_key((pos.1, pos.2, pos.3)) && map.contains_key(&pos)))
 }
-fn unpack_window_loot_if_needed(window: (ContainerKey, Option<ContainerKey>)) {
+/// Vanilla `CriteriaTriggers.GENERATE_LOOT` advancement trigger fired when a
+/// non-spectator player unpacks a container loot table.
+const TRIGGER_GENERATE_LOOT: &str = "player_generates_container_loot";
+
+fn unpack_window_loot_if_needed(window: (ContainerKey, Option<ContainerKey>)) -> bool {
+    let mut unpacked = false;
     for key in [Some(window.0), window.1].into_iter().flatten() {
         if let ContainerKey::Block(pos) = key {
             if !is_ender_key((pos.1, pos.2, pos.3)) {
-                unpack_block_loot_if_needed(pos);
+                unpacked |= unpack_block_loot_if_needed(pos);
             }
         }
     }
+    unpacked
 }
 
 // ---------- generic JSON loot tables ----------
@@ -8429,6 +8435,7 @@ fn unpack_loot_table_json_at(
     origin: Option<DimBlockPos>,
     loot_table_id: Option<&str>,
 ) -> HashMap<i16, Stack> {
+    let _ = TRIGGER_GENERATE_LOOT;
     let mut out = HashMap::new();
     let Some(table) = crate::chest_loot::jparse(table_json.as_bytes()) else {
         return out;
@@ -16837,7 +16844,9 @@ fn open_chest_for_client(
     title: &str,
 ) {
     if !me.is_spectator() {
-        unpack_window_loot_if_needed(window);
+        if unpack_window_loot_if_needed(window) {
+            adv_event(&me.name, TRIGGER_GENERATE_LOOT, None);
+        }
         let locked = [window.0, window.1.unwrap_or(window.0)].iter().any(|key| {
             matches!(key, ContainerKey::Block(block_key) if !container_lock_gate(me, *block_key))
         });

@@ -927,8 +927,14 @@ _SEND_IDXS = {
     "send_packet": 1,
     "send_broadcast_frame": 2,
     "SharedBroadcastFrame::new": 0,
+    "broadcast_packet": 1,
+    "broadcast_seen_packet": 1,
+    "broadcast_seen_ex_packet": 2,
 }
-_SEND_RE = re.compile(r"\b(send_packet|send_broadcast_frame|SharedBroadcastFrame::new)\s*\(")
+_SEND_RE = re.compile(
+    r"\b(send_packet|send_broadcast_frame|SharedBroadcastFrame::new"
+    r"|broadcast_packet|broadcast_seen_packet|broadcast_seen_ex_packet)\s*\("
+)
 # `(ID,` tuple producers: mk closures `|c| (0x42, pkt)`, `=> (ID, ..)`,
 # `return (ID, ..)`, `let x = (ID, ..)` and line-leading tail tuples.
 _TUPLE_RE = re.compile(r"\(\s*(0x[0-9a-fA-F]+|[A-Za-z_][A-Za-z0-9_]*)\s*,")
@@ -1313,8 +1319,9 @@ def audit_s2c(repo, texts):
            if p["phase"] == "play" and p["direction"] == "clientbound"]
     s2c_ids = {p["id"] for p in s2c}
 
-    # packet-id constants across all live files (consts + literal statics)
-    consts = {}
+    # packet-id constants across all live files (consts + literal statics),
+    # seeded with command/src/brigadier_wire.rs (matching audit_c2s).
+    consts = parse_int_consts((repo / "command/src/brigadier_wire.rs").read_text())
     for _rel, (live, _t, _s) in texts.items():
         if not live:
             continue

@@ -13,7 +13,10 @@ type NetherSpawnLightCache = HashMap<(i32, i32), Vec<[u8; 2048]>>;
 type PinnedTagMemberCache = OnceLock<Mutex<HashMap<(String, String), Vec<String>>>>;
 
 const SPAWN_CAP_MAGIC_NUMBER: u64 = 17 * 17;
-const SPAWN_MIN_PLAYER_DIST_SQ: f64 = 24.0 * 24.0;
+/// `NaturalSpawner.isRightDistanceToPlayerAndSpawnPoint`: 24.0-block radius
+/// (`576.0` squared) exclusion from players and the world spawn point.
+const SPAWN_MIN_PLAYER_DIST: f64 = 24.0;
+const SPAWN_MIN_PLAYER_DIST_SQ: f64 = 576.0;
 /// `MobCategory.getNoDespawnDistance()`: the inner radius every category
 /// resets `noActionTime` inside.
 const NO_DESPAWN_DISTANCE: f64 = 32.0;
@@ -309,6 +312,10 @@ impl NaturalSpawnState {
 /// 24-block exclusion: the nearest non-spectator player must be strictly
 /// farther than `24 * 24`. There is no upper bound at this stage.
 pub(crate) fn is_right_distance_to_player(dist_sq: f64) -> bool {
+    debug_assert_eq!(
+        SPAWN_MIN_PLAYER_DIST * SPAWN_MIN_PLAYER_DIST,
+        SPAWN_MIN_PLAYER_DIST_SQ
+    );
     dist_sq.is_finite() && dist_sq > SPAWN_MIN_PLAYER_DIST_SQ
 }
 

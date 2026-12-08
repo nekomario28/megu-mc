@@ -3636,6 +3636,17 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
                     target: Some(client.uuid),
                     thrower: None,
                 });
+                // Vanilla `AdvancementRewards.grant`: `SoundEvents.ITEM_PICKUP`
+                // with volume 0.2 and `((nextFloat - nextFloat) * 0.7 + 1.0) * 2.0`.
+                let pitch = ((rng.next_f32() - rng.next_f32()) * 0.7 + 1.0) * 2.0;
+                const ITEM_PICKUP_SOUND: &str = "minecraft:entity.item.pickup";
+                broadcast_entity_sound_at(
+                    client.eid,
+                    ITEM_PICKUP_SOUND,
+                    SOUND_SOURCE_PLAYERS,
+                    0.2,
+                    pitch,
+                );
             }
         }
     }
