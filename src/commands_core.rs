@@ -5995,7 +5995,12 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     );
                 }
             }
-            place_block_dim(dim, x, y, z, state);
+            if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column") {
+                set_block_dim(dim, x, y, z, state);
+                note_block_update_dim(dim, x, y, z, state);
+            } else {
+                place_block_dim(dim, x, y, z, state);
+            }
             record_live_block_audit(
                 dim,
                 (x, y, z),
@@ -6012,6 +6017,151 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         record_command_result(count as i32);
         Ok(format!("Successfully {action} {count} block(s)"))
     })
+}
+
+/// Vanilla `Block.updateFromNeighbourShapes` for `/setblock`: updates
+/// neighbor-dependent connection, snowy, signal-fire, and survival states
+/// against the live surrounding blocks.
+fn setblock_update_from_neighbour_shapes(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) -> u32 {
+    let Some(reg) = crate::block_registry::breg() else {
+        return st;
+    };
+    let name = reg.name_of(st);
+    if (name.ends_with("_pane") || name == "minecraft:iron_bars")
+        && reg.has_prop(name, "north")
+    {
+        let mut adjusted = st;
+        for (dir, prop, (dx, dz)) in [
+            (2u8, "north", (0, -1)),
+            (3u8, "south", (0, 1)),
+            (4u8, "west", (-1, 0)),
+            (5u8, "east", (1, 0)),
+        ] {
+            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+            let nname = reg.name_of(neighbor);
+            let connect = reg.is_face_sturdy(
+                neighbor,
+                dir ^ 1,
+                crate::block_registry::Support::Full,
+            ) || nname.ends_with("_pane")
+                || nname == "minecraft:iron_bars"
+                || nname.ends_with("_wall");
+            adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+        }
+        return adjusted;
+    }
+    if name.ends_with("_wall") && reg.has_prop(name, "up") {
+        let above = block_at_dim(dim, x, y + 1, z);
+        let above_name = reg.name_of(above);
+        let above_tall = reg.is_face_sturdy(
+            above,
+            0,
+            crate::block_registry::Support::Full,
+        ) || above_name.ends_with("_wall");
+        let mut adjusted = st;
+        let mut sides = [false; 4];
+        for (idx, (dir, prop, (dx, dz))) in [
+            (2u8, "north", (0, -1)),
+            (3u8, "south", (0, 1)),
+            (4u8, "west", (-1, 0)),
+            (5u8, "east", (1, 0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+            let nname = reg.name_of(neighbor);
+            let connect = reg.is_face_sturdy(
+                neighbor,
+                dir ^ 1,
+                crate::block_registry::Support::Full,
+            ) || nname.ends_with("_wall")
+                || nname.ends_with("_pane")
+                || nname == "minecraft:iron_bars"
+                || nname.ends_with("_fence_gate");
+            sides[idx] = connect;
+            let side_val = if !connect {
+                "none"
+            } else if above_tall {
+                "tall"
+            } else {
+                "low"
+            };
+            adjusted = reg.with_prop(adjusted, prop, side_val);
+        }
+        let straight = (sides[0] && sides[1] && !sides[2] && !sides[3])
+            || (sides[2] && sides[3] && !sides[0] && !sides[1]);
+        let raise_post = !straight || !reg.is_air(above);
+        return reg.with_prop(adjusted, "up", if raise_post { "true" } else { "false" });
+    }
+    if name.ends_with("_fence") && reg.has_prop(name, "north") {
+        let mut adjusted = st;
+        let is_nether = name == "minecraft:nether_brick_fence";
+        for (dir, prop, (dx, dz)) in [
+            (2u8, "north", (0, -1)),
+            (3u8, "south", (0, 1)),
+            (4u8, "west", (-1, 0)),
+            (5u8, "east", (1, 0)),
+        ] {
+            let neighbor = block_at_dim(dim, x + dx, y, z + dz);
+            let nname = reg.name_of(neighbor);
+            let same_fence =
+                nname.ends_with("_fence") && ((nname == "minecraft:nether_brick_fence") == is_nether);
+            let connect = reg.is_face_sturdy(
+                neighbor,
+                dir ^ 1,
+                crate::block_registry::Support::Full,
+            ) || same_fence
+                || nname.ends_with("_fence_gate");
+            adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
+        }
+        return adjusted;
+    }
+    if reg.has_prop(name, "snowy") {
+        let above = block_at_dim(dim, x, y + 1, z);
+        let snowy = reg.in_tag(above, "minecraft:snow");
+        return reg.with_prop(st, "snowy", if snowy { "true" } else { "false" });
+    }
+    if matches!(name, "minecraft:campfire" | "minecraft:soul_campfire") {
+        let below = block_at_dim(dim, x, y - 1, z);
+        let signal = reg.name_of(below) == "minecraft:hay_block";
+        return reg.with_prop(st, "signal_fire", if signal { "true" } else { "false" });
+    }
+    if matches!(
+        name,
+        "minecraft:rail"
+            | "minecraft:powered_rail"
+            | "minecraft:detector_rail"
+            | "minecraft:activator_rail"
+    ) {
+        let below = block_at_dim(dim, x, y - 1, z);
+        if !reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid) {
+            return COMMAND_AIR_STATE;
+        }
+        return st;
+    }
+    if name.ends_with("_wall_fan") {
+        if let Some(facing) = reg.get_prop(st, "facing") {
+            let (dir, dx, dz) = match facing.as_str() {
+                "north" => (2u8, 0, 1),
+                "south" => (3u8, 0, -1),
+                "west" => (4u8, 1, 0),
+                "east" => (5u8, -1, 0),
+                _ => return st,
+            };
+            let behind = block_at_dim(dim, x + dx, y, z + dz);
+            if !reg.is_face_sturdy(behind, dir, crate::block_registry::Support::Full) {
+                return COMMAND_AIR_STATE;
+            }
+        }
+    }
+    st
 }
 
 /// #97/#167 — attach the `{snbt}` payload `/setblock` parsed to the block
@@ -11878,36 +12028,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     );
                 }
             }
-            let st = if let Some(reg) = crate::block_registry::breg() {
-                let name = reg.name_of(st);
-                if (name.ends_with("_pane") || name == "minecraft:iron_bars")
-                    && reg.has_prop(name, "north")
-                {
-                    let mut adjusted = st;
-                    for (dir, prop, (dx, dz)) in [
-                        (2u8, "north", (0, -1)),
-                        (3u8, "south", (0, 1)),
-                        (4u8, "west", (-1, 0)),
-                        (5u8, "east", (1, 0)),
-                    ] {
-                        let neighbor = block_at_dim(dim, x + dx, y, z + dz);
-                        let nname = reg.name_of(neighbor);
-                        let connect = reg.is_face_sturdy(
-                            neighbor,
-                            dir ^ 1,
-                            crate::block_registry::Support::Full,
-                        ) || nname.ends_with("_pane")
-                            || nname == "minecraft:iron_bars"
-                            || nname.ends_with("_wall");
-                        adjusted = reg.with_prop(adjusted, prop, if connect { "true" } else { "false" });
-                    }
-                    adjusted
-                } else {
-                    st
-                }
-            } else {
-                st
-            };
+            let st = setblock_update_from_neighbour_shapes(dim, x, y, z, st);
             let is_daylight_detector = crate::block_registry::breg()
                 .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector");
             if is_daylight_detector {

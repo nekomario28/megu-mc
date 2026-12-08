@@ -3260,20 +3260,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             ),
                         ],
                     )
-                } else if matches!(
-                    entity_class,
-                    Some(
-                        "net.minecraft.world.entity.monster.warden.Warden"
-                            | "net.minecraft.world.entity.monster.EnderMan"
-                    )
-                ) {
-                    ExecTag::List(
-                        10,
-                        vec![attr_entry(
-                            "minecraft:generic.movement_speed",
-                            f64::from(0.3f32),
-                        )],
-                    )
                 } else {
                     ExecTag::List(10, Vec::new())
                 };
@@ -3325,9 +3311,13 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 );
                 if let Some(spec) = spec {
                     if entity_persists_from_bucket(spec.name) == Some(true) {
+                        let default_from_bucket =
+                            if spec.name == "minecraft:tadpole" { 1 } else { 0 };
                         put(
                             "FromBucket",
-                            extra("FromBucket").cloned().unwrap_or(ExecTag::Byte(0)),
+                            extra("FromBucket")
+                                .cloned()
+                                .unwrap_or(ExecTag::Byte(default_from_bucket)),
                         );
                     }
                     if let Some(row) = entity_type_fact_row(spec.name) {
@@ -3570,6 +3560,86 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                         put_default("ForcedAge", ExecTag::Int(0));
                         put_default("Tame", ExecTag::Byte(0));
                         put_default("Temper", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.Interaction" => {
+                        put_default("height", ExecTag::Float(1.0f32.to_bits()));
+                        put_default("response", ExecTag::Byte(0));
+                        put_default("width", ExecTag::Float(1.0f32.to_bits()));
+                    }
+                    "net.minecraft.world.entity.Marker" => {
+                        put_default("data", ExecTag::Compound(BTreeMap::new()));
+                    }
+                    "net.minecraft.world.entity.animal.Chicken" => {
+                        put_default("EggLayTime", ExecTag::Int(6000));
+                        put_default("ForcedAge", ExecTag::Int(0));
+                        put_default("IsChickenJockey", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.animal.Dolphin" => {
+                        put_default("GotFish", ExecTag::Byte(0));
+                        put_default("Moistness", ExecTag::Int(0));
+                        put_default("TreasurePosX", ExecTag::Int(0));
+                        put_default("TreasurePosY", ExecTag::Int(0));
+                        put_default("TreasurePosZ", ExecTag::Int(0));
+                    }
+                    "net.minecraft.world.entity.projectile.ThrownEnderpearl" => {
+                        put_default("HasBeenShot", ExecTag::Byte(0));
+                        put_default(
+                            "Item",
+                            execute_nbt_compound([
+                                ("count", ExecTag::Int(1)),
+                                (
+                                    "id",
+                                    ExecTag::String(NbtString::text("minecraft:ender_pearl")),
+                                ),
+                            ]),
+                        );
+                    }
+                    "net.minecraft.world.entity.projectile.FireworkRocketEntity" => {
+                        put_default(
+                            "FireworksItem",
+                            execute_nbt_compound([
+                                ("count", ExecTag::Int(1)),
+                                (
+                                    "id",
+                                    ExecTag::String(NbtString::text("minecraft:firework_rocket")),
+                                ),
+                            ]),
+                        );
+                        put_default("HasBeenShot", ExecTag::Byte(0));
+                        put_default("Life", ExecTag::Int(0));
+                        put_default("LifeTime", ExecTag::Int(0));
+                        put_default("ShotAtAngle", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.monster.Pillager" => {
+                        put_default("Inventory", ExecTag::List(0, Vec::new()));
+                    }
+                    "net.minecraft.world.entity.projectile.ShulkerBullet" => {
+                        put_default("HasBeenShot", ExecTag::Byte(0));
+                        put_default("Steps", ExecTag::Int(0));
+                        put_default("TXD", ExecTag::Double(0.0f64.to_bits()));
+                        put_default("TYD", ExecTag::Double(0.0f64.to_bits()));
+                        put_default("TZD", ExecTag::Double(0.0f64.to_bits()));
+                    }
+                    "net.minecraft.world.entity.monster.Shulker" => {
+                        put_default("AttachFace", ExecTag::Byte(0));
+                        put_default("Color", ExecTag::Byte(16));
+                        put_default("Peek", ExecTag::Byte(0));
+                    }
+                    "net.minecraft.world.entity.projectile.ThrownTrident" => {
+                        put_default("DealtDamage", ExecTag::Byte(0));
+                        put_default("HasBeenShot", ExecTag::Byte(0));
+                        put_default("PierceLevel", ExecTag::Byte(0));
+                        put_default(
+                            "SoundEvent",
+                            ExecTag::String(NbtString::text("minecraft:item.trident.hit_ground")),
+                        );
+                        put_default("crit", ExecTag::Byte(0));
+                        put_default("damage", ExecTag::Double(2.0f64.to_bits()));
+                    }
+                    "net.minecraft.world.entity.vehicle.Minecart"
+                        if *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) == 0 =>
+                    {
+                        put_default("Fire", ExecTag::Short(-1));
                     }
                     _ => {}
                 }
@@ -3954,9 +4024,9 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             };
             extra(entity, name, &normalized);
         }
-        "NoAI" => {
+        "NoAI" | "PersistenceRequired" => {
             // Vanilla `ArmorStand` extends `LivingEntity` (not `Mob`), so it
-            // ignores and never serializes `NoAI`.
+            // ignores and never serializes `NoAI` or `PersistenceRequired`.
             if entity.kind() != "minecraft:armor_stand" {
                 extra(entity, name, value);
             }
@@ -14899,18 +14969,18 @@ mod gcmd2a_teams_tests {
         let _ = run_command_ctx(&ctx, "/kill @e[tag=w63_mc]", &mut None);
 
         // 3. villager LastRestock and warden listener.selector.tick use uppercase L;
-        // warden and enderman emit default movement_speed attribute.
+        // warden and enderman start with empty attributes before AI ticks.
         for (entity, tag, needles) in [
             ("minecraft:villager", "w63_vil", &["LastRestock: 0L"][..]),
             (
                 "minecraft:warden",
                 "w63_war",
-                &["tick: -1L", "minecraft:generic.movement_speed"][..],
+                &["tick: -1L", "attributes: []"][..],
             ),
             (
                 "minecraft:enderman",
                 "w63_end",
-                &["minecraft:generic.movement_speed"][..],
+                &["AngerTime: 0", "attributes: []"][..],
             ),
         ] {
             let _ = run_command_ctx(
@@ -14972,5 +15042,116 @@ mod gcmd2a_teams_tests {
             assert!(items_out.contains(needle), "missing {needle:?} in: {items_out}");
         }
         let _ = run_command_ctx(&ctx, &format!("/setblock {cx} {cy} {cz} minecraft:air replace"), &mut None);
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave64a_fuzz200_blockstate_commands_and_entity_defaults() {
+        let _world = world_guard();
+        let ctx = gcmd2a_ctx(None);
+
+        // 1. armor_stand ignores PersistenceRequired (not a Mob).
+        let _ = run_command_ctx(
+            &ctx,
+            "/summon minecraft:armor_stand 41412.5 100.0 41412.5 {PersistenceRequired:1b,Tags:[\"w64a_as\"]}",
+            &mut None,
+        );
+        let as_out = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:armor_stand,tag=w64a_as,limit=1]",
+            &mut None,
+        );
+        assert!(
+            !as_out.contains("PersistenceRequired"),
+            "armor_stand emitted PersistenceRequired: {as_out}"
+        );
+        let _ = run_command_ctx(&ctx, "/kill @e[tag=w64a_as]", &mut None);
+
+        // 2. beehive & bee_nest expose {id: "minecraft:beehive", bees: []}.
+        let (bx, by, bz) = (41414, 100, 41414);
+        for hive in ["minecraft:beehive", "minecraft:bee_nest"] {
+            let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} {hive} replace"), &mut None);
+            let out = run_command_ctx(&ctx, &format!("/data get block {bx} {by} {bz}"), &mut None);
+            assert!(out.contains("id: \"minecraft:beehive\""), "{hive}: {out}");
+            assert!(out.contains("bees: []"), "{hive}: {out}");
+            let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} minecraft:air replace"), &mut None);
+        }
+
+        // 3. /setblock neighbor-shape updates (walls, fences, snowy, campfire, rails, wall_fan).
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/fill {} {} {} {} {} {} minecraft:air", bx - 2, by - 2, bz - 2, bx + 2, by + 2, bz + 2),
+            &mut None,
+        );
+        for (spec, check) in [
+            ("minecraft:blackstone_wall[east=tall]", "minecraft:blackstone_wall[east=tall]"),
+            ("minecraft:mud_brick_wall[up=false]", "minecraft:mud_brick_wall[up=false]"),
+            ("minecraft:warped_fence[east=true]", "minecraft:warped_fence[east=true]"),
+            ("minecraft:mycelium[snowy=true]", "minecraft:mycelium[snowy=true]"),
+            ("minecraft:soul_campfire[signal_fire=true]", "minecraft:soul_campfire[signal_fire=true]"),
+            ("minecraft:detector_rail", "minecraft:detector_rail"),
+            ("minecraft:dead_brain_coral_wall_fan[facing=east]", "minecraft:dead_brain_coral_wall_fan"),
+        ] {
+            let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} {spec} replace"), &mut None);
+            let res = run_command_ctx(
+                &ctx,
+                &format!("/execute if block {bx} {by} {bz} {check}"),
+                &mut None,
+            );
+            assert!(
+                res.contains("failed"),
+                "expected neighbor-shape update to reject {check} after placing {spec}, got: {res}"
+            );
+            let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} minecraft:air replace"), &mut None);
+        }
+
+        // 4. /fill minecraft:bubble_column preserves bubble_column immediately.
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/fill {} {by} {} {} {by} {} minecraft:bubble_column", bx - 1, bz - 1, bx + 1, bz + 1),
+            &mut None,
+        );
+        let bc_res = run_command_ctx(
+            &ctx,
+            &format!("/execute if block {bx} {by} {bz} minecraft:bubble_column"),
+            &mut None,
+        );
+        assert!(bc_res.contains("passed"), "fill bubble_column failed: {bc_res}");
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/fill {} {by} {} {} {by} {} minecraft:air", bx - 1, bz - 1, bx + 1, bz + 1),
+            &mut None,
+        );
+
+        // 5. 12 summon_entity subclass defaults.
+        for (entity, tag, needles) in [
+            ("minecraft:interaction", "w64a_int", &["height: 1.0f", "response: 0b", "width: 1.0f"][..]),
+            ("minecraft:marker", "w64a_mrk", &["data: {}"][..]),
+            ("minecraft:chicken", "w64a_chk", &["EggLayTime: 6000", "ForcedAge: 0", "IsChickenJockey: 0b"][..]),
+            ("minecraft:dolphin", "w64a_dlp", &["GotFish: 0b", "Moistness: 0", "TreasurePosX: 0"][..]),
+            ("minecraft:ender_pearl", "w64a_epr", &["HasBeenShot: 0b", "id: \"minecraft:ender_pearl\""][..]),
+            ("minecraft:firework_rocket", "w64a_fwr", &["id: \"minecraft:firework_rocket\"", "Life: 0", "LifeTime: 0", "ShotAtAngle: 0b"][..]),
+            ("minecraft:pillager", "w64a_pil", &["Inventory: []"][..]),
+            ("minecraft:shulker_bullet", "w64a_shb", &["HasBeenShot: 0b", "Steps: 0", "TXD: 0.0d"][..]),
+            ("minecraft:shulker", "w64a_shk", &["AttachFace: 0b", "Color: 16b", "Peek: 0b"][..]),
+            ("minecraft:trident", "w64a_tri", &["DealtDamage: 0b", "PierceLevel: 0b", "minecraft:item.trident.hit_ground", "damage: 2.0d"][..]),
+            ("minecraft:minecart", "w64a_mct", &["Fire: -1s"][..]),
+            ("minecraft:tadpole", "w64a_tad", &["FromBucket: 1b"][..]),
+        ] {
+            let _ = run_command_ctx(
+                &ctx,
+                &format!("/summon {entity} 41412.5 100.0 41412.5 {{Tags:[\"{tag}\"]}}"),
+                &mut None,
+            );
+            let out = run_command_ctx(
+                &ctx,
+                &format!("/data get entity @e[type={entity},tag={tag},limit=1]"),
+                &mut None,
+            );
+            for needle in needles {
+                assert!(out.contains(needle), "{entity} missing {needle:?} in: {out}");
+            }
+            let _ = run_command_ctx(&ctx, &format!("/kill @e[tag={tag}]"), &mut None);
+        }
     }
 }

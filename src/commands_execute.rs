@@ -2204,6 +2204,12 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             ExecTag::String(NbtString::text("minecraft:daylight_detector")),
         )]));
     }
+    if matches!(name, "beehive" | "bee_nest") {
+        return Some(execute_nbt_compound([
+            ("id", ExecTag::String(NbtString::text("minecraft:beehive"))),
+            ("bees", ExecTag::List(10, Vec::new())),
+        ]));
+    }
     // DEBT (AGENTS.md exception): the vanilla half of this is "the block's block
     // entity serializes its contents under `Items`", which is
     // `ContainerHelper.saveAllItems` in the block entity's `saveAdditional`.

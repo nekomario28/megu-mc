@@ -5,9 +5,6 @@
       "main"
     ],
     [
-      "brigadier_wire"
-    ],
-    [
       "block_overlay",
       "chest_loot",
       "java_compat",
@@ -65,7 +62,6 @@
     ],
     [
       "async_chunk_delivery",
-      "brigadier",
       "chunk_ack",
       "connection_limits",
       "ingress_guard",
@@ -121,10 +117,6 @@
     [
       "block_registry",
       "registry_cell"
-    ],
-    [
-      "brigadier_wire",
-      "brigadier"
     ],
     [
       "chest_loot",
@@ -269,14 +261,6 @@
     [
       "main",
       "block_registry"
-    ],
-    [
-      "main",
-      "brigadier"
-    ],
-    [
-      "main",
-      "brigadier_wire"
     ],
     [
       "main",

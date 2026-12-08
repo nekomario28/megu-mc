@@ -9,9 +9,6 @@ import depsgx as d
 
 layers = [
     ["main"],
-    # The wire format is the tree's first consumer: it reads brigadier and nothing else, and
-    # nothing below it may read it back.
-    ["brigadier_wire"],
     ["block_overlay", "chest_loot", "java_compat", "landing", "effects", "minecart", "spawner", "tick_persistence", "stream_gen", "tick_workers", "wasm_host_bridge", "xp_orbs"],
     ["cached_lookup", "world_rng", "tick_queue", "landing_types", "flowing_fluid", "scheduled_ticks"],
     ["feature", "structure_template"],
@@ -22,18 +19,15 @@ layers = [
     ["pack_source"],
     ["json", "generation_math", "generation_leaf_queue", "nbt", "generation_payload", "structure_transform", "structure_placement", "mineshaft_layout", "voxel_faces"],
     # Leaf utilities and profiling counters. Profilers read trace_env flags but
-    # do not depend on generation or runtime owners. brigadier is a leaf library too: the
-    # Brigadier port owns its own reader/tree/dispatcher and references no other crate module.
+    # do not depend on generation or runtime owners.
     ["ingress_guard", "tick_stats", "chunk_ack", "connection_limits", "trace_env",
      "async_chunk_delivery", "chunkprof", "lockprof", "log_filter", "loopprof", "net_reactor",
-     "registry_cell", "tickprof",
-     "brigadier"],
+     "registry_cell", "tickprof"],
 ]
 modules = [name for layer in layers for name in layer]
 graph = d.ModuleGraph(
     modules=modules,
     depends=[("main", name) for name in modules if name != "main"] + [
-        ("brigadier_wire", "brigadier"),
         ("chest_loot", "generation_math"),
         ("spawner", "generation_math"), ("spawner", "nbt"),
         ("landing", "block_registry"), ("landing", "effects"), ("landing", "java_compat"), ("landing", "landing_types"),
