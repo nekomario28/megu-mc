@@ -240,6 +240,29 @@ pub fn scaled_vignette_darken_amount(
     vignette_darken_amount(texel_luma, brightness) * level(darkness_effect_scale)
 }
 
+/// Resolve the live Darkness-effect pulse alpha directly from
+/// [`crate::vanilla_options::VanillaOptions::darkness_effect_scale`].
+pub fn darkness_pulse_alpha_for_options(
+    darken_world_amount: f32,
+    opts: &crate::vanilla_options::VanillaOptions,
+) -> f32 {
+    darkness_pulse_alpha(darken_world_amount, opts.darkness_effect_scale as f32)
+}
+
+/// Resolve the sky/screen lightning flash intensity with
+/// [`crate::vanilla_options::VanillaOptions::hide_lightning_flashes`] applied:
+/// returns `0.0` when flashes are suppressed for accessibility.
+pub fn lightning_flash_alpha(
+    flash_intensity: f32,
+    opts: &crate::vanilla_options::VanillaOptions,
+) -> f32 {
+    if opts.hide_lightning_flashes {
+        0.0
+    } else {
+        level(flash_intensity)
+    }
+}
+
 /// `Gui.renderCameraOverlays`' pumpkin gate: first person, not scoping, and
 /// the helmet slot holds `minecraft:carved_pumpkin` (`getArmor(3)` compared
 /// against `Blocks.CARVED_PUMPKIN.asItem()` — a jack o'lantern does **not**

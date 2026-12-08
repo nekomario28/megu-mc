@@ -364,6 +364,15 @@ pub enum Screen {
     Pause,
     /// NotEnoughCrashes-style recovery screen after a caught crash.
     CrashRecovery,
+    /// Vanilla 1.21.1 `CommandBlockEditScreen` — driven by
+    /// [`UiState::command_block`].
+    CommandBlock,
+    /// Vanilla 1.21.1 `StructureBlockEditScreen` — driven by
+    /// [`UiState::structure_block`].
+    StructureBlock,
+    /// Vanilla 1.21.1 `JigsawBlockEditScreen` — driven by
+    /// [`UiState::jigsaw_block`].
+    JigsawBlock,
 }
 
 // ---------------------------------------------------------------------------
@@ -3456,11 +3465,36 @@ pub enum UiAction {
         /// Server port (`1..=65535`).
         port: u16,
     },
+    /// Rename an existing singleplayer world folder (`Edit World` -> `Save`).
+    RenameWorld {
+        /// Existing world folder name under `<gameDir>/saves/`.
+        old_name: String,
+        /// New requested world folder name.
+        new_name: String,
+    },
+    /// Permanently delete a singleplayer world after explicit user confirmation.
+    DeleteWorld {
+        /// World folder name under `<gameDir>/saves/`.
+        name: String,
+    },
+    /// Update saved-server row `index` in the host's server-list store.
+    EditServer {
+        /// Index into `multiplayer.servers` (store order).
+        index: usize,
+        /// Updated display name.
+        name: String,
+        /// Updated host.
+        address: String,
+        /// Updated server port (`1..=65535`).
+        port: u16,
+    },
     /// Remove saved-server row `index` from the host's server-list store.
     DeleteServer {
         /// Index into `multiplayer.servers` (store order).
         index: usize,
     },
+    /// Show the advancements overlay (owned by the app layer).
+    ShowAdvancements,
     /// Show the statistics screen (owned by the app layer).
     ShowStatistics,
     /// Open a configured URL in the system browser.
@@ -3577,6 +3611,26 @@ pub enum UiAction {
     /// Server-driven sign editor `[Done]`: the host sends the edited sign
     /// text update and closes the edit surface.
     CloseSignEditor,
+    /// Command block editor `[Done]`: host sends `set_command_block` packet.
+    SaveCommandBlock(CommandBlockState),
+    /// Structure block editor commit/action: host sends `set_structure_block`.
+    SaveStructureBlock {
+        /// Updated structure block configuration.
+        state: StructureBlockState,
+        /// Triggered Vanilla `UpdateType` (`Update`, `Save`, `Load`, `DetectSize`).
+        action: StructureBlockAction,
+    },
+    /// Jigsaw block editor `[Done]`: host sends `set_jigsaw_block`.
+    SaveJigsawBlock(JigsawBlockState),
+    /// Jigsaw block editor `[Generate]`: host sends `jigsaw_generate`.
+    GenerateJigsaw {
+        /// Block coordinates of the edited jigsaw block.
+        block_pos: [i32; 3],
+        /// Generation depth (`0..=20`).
+        levels: u8,
+        /// Whether to retain jigsaw blocks in generated structures.
+        keep_jigsaws: bool,
+    },
     /// One or more settings changed; app should persist.
     SettingsChanged,
 }
@@ -3612,6 +3666,13 @@ pub enum WidgetId {
     /// "Allow Commands" toggle on Create New World — disabled (locked
     /// off, no hit region) while `game_mode` is `Hardcore`.
     SingleplayerAllowCommands,
+    SingleplayerEdit,
+    SingleplayerDelete,
+    SingleplayerEditNameField,
+    SingleplayerEditSave,
+    SingleplayerEditCancel,
+    SingleplayerDeleteConfirm,
+    SingleplayerDeleteCancel,
     SingleplayerBack,
     SingleplayerListUp,
     SingleplayerListDown,
@@ -3622,8 +3683,18 @@ pub enum WidgetId {
     /// Direct-connect / quick-add `host[:port]` text field.
     MultiplayerAddressField,
     MultiplayerJoin,
+    MultiplayerDirectConnect,
+    MultiplayerDirectJoin,
+    MultiplayerDirectCancel,
     MultiplayerAdd,
+    MultiplayerEdit,
+    MultiplayerEditNameField,
+    MultiplayerEditAddressField,
+    MultiplayerEditSave,
+    MultiplayerEditCancel,
     MultiplayerDelete,
+    MultiplayerDeleteConfirm,
+    MultiplayerDeleteCancel,
     MultiplayerListUp,
     MultiplayerListDown,
     MultiplayerBack,
@@ -3637,6 +3708,36 @@ pub enum WidgetId {
     MultiplayerFriendLanDown,
     /// Shortcut into `Screen::Friends` from the section header.
     MultiplayerManageFriends,
+    // Technical block screens
+    CommandBlockInput,
+    CommandBlockMode,
+    CommandBlockConditional,
+    CommandBlockAlwaysActive,
+    CommandBlockTrackOutput,
+    CommandBlockDone,
+    CommandBlockCancel,
+    StructureBlockNameField,
+    StructureBlockSeedField,
+    StructureBlockMode,
+    StructureBlockMirror,
+    StructureBlockRotation,
+    StructureBlockIgnoreEntities,
+    StructureBlockShowAir,
+    StructureBlockShowBoundingBox,
+    StructureBlockDetect,
+    StructureBlockSaveOrLoad,
+    StructureBlockDone,
+    StructureBlockCancel,
+    JigsawPoolField,
+    JigsawNameField,
+    JigsawTargetField,
+    JigsawFinalStateField,
+    JigsawJoint,
+    JigsawLevels,
+    JigsawKeepJigsaws,
+    JigsawGenerate,
+    JigsawDone,
+    JigsawCancel,
     // Disconnected screen
     DisconnectedBack,
     // Settings chrome
@@ -4024,6 +4125,7 @@ impl WidgetId {
                 | Self::VanillaOpt(_)
                 | Self::SkinModel
                 | Self::CustomSkin
+                | Self::JigsawLevels
         )
     }
 
@@ -4038,7 +4140,17 @@ impl WidgetId {
                 | Self::FriendsRelayField
                 | Self::SingleplayerNameField
                 | Self::SingleplayerSeedField
+                | Self::SingleplayerEditNameField
                 | Self::MultiplayerAddressField
+                | Self::MultiplayerEditNameField
+                | Self::MultiplayerEditAddressField
+                | Self::CommandBlockInput
+                | Self::StructureBlockNameField
+                | Self::StructureBlockSeedField
+                | Self::JigsawPoolField
+                | Self::JigsawNameField
+                | Self::JigsawTargetField
+                | Self::JigsawFinalStateField
         )
     }
 }
@@ -4117,6 +4229,12 @@ pub const CRASH_PREVIEW_MAX_BYTES: usize = 4096;
 pub struct SingleplayerState {
     /// Discovered world folder names, sorted deterministically.
     pub worlds: Vec<String>,
+    /// Currently highlighted world row for Play / Edit / Delete flows.
+    pub selected: Option<usize>,
+    /// Active sub-view (`List`, `EditWorld`, or `ConfirmDeleteWorld`).
+    pub sub_view: SingleplayerSubView,
+    /// Editable target name while [`SingleplayerSubView::EditWorld`] is open.
+    pub edit_name_text: String,
     /// Editable "World Name" text for a new world (default `"New World"`).
     pub new_name: String,
     /// Editable "Seed" text: blank = server default, a signed integer is
@@ -4140,6 +4258,19 @@ pub struct SingleplayerState {
     pub allow_commands_overridden: bool,
     name_focused: bool,
     seed_focused: bool,
+    edit_name_focused: bool,
+}
+
+/// Active sub-surface on [`Screen::Singleplayer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SingleplayerSubView {
+    /// Main world list + Create New World form.
+    #[default]
+    List,
+    /// Vanilla `EditWorldScreen` rename dialog for `worlds[index]`.
+    EditWorld(usize),
+    /// Vanilla `ConfirmScreen` delete confirmation for `worlds[index]`.
+    ConfirmDeleteWorld(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4210,6 +4341,11 @@ impl SingleplayerState {
     pub fn effective_allow_commands(&self) -> bool {
         self.allow_commands && self.game_mode != SingleplayerGameMode::Hardcore
     }
+
+    /// `true` while the Edit World name field owns typing.
+    pub fn edit_name_field_active(&self) -> bool {
+        self.edit_name_focused
+    }
 }
 
 /// Vertical scroll offsets (logical px) for menu screens whose content
@@ -4236,6 +4372,9 @@ impl Default for SingleplayerState {
     fn default() -> Self {
         Self {
             worlds: Vec::new(),
+            selected: None,
+            sub_view: SingleplayerSubView::List,
+            edit_name_text: String::new(),
             new_name: "New World".to_string(),
             seed_text: String::new(),
             scroll: 0,
@@ -4245,6 +4384,7 @@ impl Default for SingleplayerState {
             allow_commands_overridden: false,
             name_focused: false,
             seed_focused: false,
+            edit_name_focused: false,
         }
     }
 }
@@ -4309,16 +4449,284 @@ pub struct MultiplayerScreenState {
     /// First visible row across `friend_worlds` + `lan_worlds` in the
     /// "Friends & LAN" section when it overflows its panel.
     pub friend_lan_scroll: usize,
+    /// Active sub-view (`List`, `DirectConnect`, `EditServer`, or `ConfirmDeleteServer`).
+    pub sub_view: MultiplayerSubView,
+    /// Editable server display name while [`MultiplayerSubView::EditServer`] is open.
+    pub edit_name_text: String,
+    /// Editable `host[:port]` while [`MultiplayerSubView::EditServer`] is open.
+    pub edit_address_text: String,
     /// Last inline status/error line (invalid input, store failure) —
     /// rendered as a banner so joins never fail silently.
     pub status: Option<String>,
     address_focused: bool,
+    edit_name_focused: bool,
+    edit_address_focused: bool,
+}
+
+/// Active sub-surface on [`Screen::Multiplayer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiplayerSubView {
+    /// Main server list + quick direct-connect bar.
+    #[default]
+    List,
+    /// Vanilla `DirectJoinServerScreen` modal.
+    DirectConnect,
+    /// Vanilla `EditServerScreen` modal for `servers[index]`.
+    EditServer(usize),
+    /// Vanilla `ConfirmScreen` delete confirmation for `servers[index]`.
+    ConfirmDeleteServer(usize),
 }
 
 impl MultiplayerScreenState {
     /// `true` while the direct-connect field owns typing.
     pub fn address_field_active(&self) -> bool {
         self.address_focused
+    }
+
+    /// `true` while the Edit Server name field owns typing.
+    pub fn edit_name_field_active(&self) -> bool {
+        self.edit_name_focused
+    }
+
+    /// `true` while the Edit Server address field owns typing.
+    pub fn edit_address_field_active(&self) -> bool {
+        self.edit_address_focused
+    }
+}
+
+/// Vanilla 1.21.1 `CommandBlockEntity.Mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandBlockMode {
+    #[default]
+    Impulse,
+    Chain,
+    Repeat,
+}
+
+impl CommandBlockMode {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Impulse => Self::Chain,
+            Self::Chain => Self::Repeat,
+            Self::Repeat => Self::Impulse,
+        }
+    }
+}
+
+/// State backing [`Screen::CommandBlock`] (`CommandBlockEditScreen`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlockState {
+    pub block_pos: [i32; 3],
+    pub command: String,
+    pub previous_output: String,
+    pub mode: CommandBlockMode,
+    pub conditional: bool,
+    pub always_active: bool,
+    pub track_output: bool,
+    command_focused: bool,
+}
+
+impl Default for CommandBlockState {
+    fn default() -> Self {
+        Self {
+            block_pos: [0, 0, 0],
+            command: String::new(),
+            previous_output: String::new(),
+            mode: CommandBlockMode::Impulse,
+            conditional: false,
+            always_active: false,
+            track_output: true,
+            command_focused: true,
+        }
+    }
+}
+
+impl CommandBlockState {
+    pub fn command_field_active(&self) -> bool {
+        self.command_focused
+    }
+}
+
+/// Vanilla 1.21.1 `StructureMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureBlockMode {
+    #[default]
+    Save,
+    Load,
+    Corner,
+    Data,
+}
+
+impl StructureBlockMode {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Save => Self::Load,
+            Self::Load => Self::Corner,
+            Self::Corner => Self::Data,
+            Self::Data => Self::Save,
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `Mirror`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureMirror {
+    #[default]
+    None,
+    LeftRight,
+    FrontBack,
+}
+
+impl StructureMirror {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::LeftRight,
+            Self::LeftRight => Self::FrontBack,
+            Self::FrontBack => Self::None,
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `Rotation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureRotation {
+    #[default]
+    None,
+    Clockwise90,
+    Clockwise180,
+    Counterclockwise90,
+}
+
+impl StructureRotation {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::Clockwise90,
+            Self::Clockwise90 => Self::Clockwise180,
+            Self::Clockwise180 => Self::Counterclockwise90,
+            Self::Counterclockwise90 => Self::None,
+        }
+    }
+}
+
+/// Action kind carried by [`UiAction::SaveStructureBlock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureBlockAction {
+    #[default]
+    Update,
+    Save,
+    Load,
+    DetectSize,
+}
+
+/// State backing [`Screen::StructureBlock`] (`StructureBlockEditScreen`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructureBlockState {
+    pub block_pos: [i32; 3],
+    pub name: String,
+    pub offset: [i32; 3],
+    pub size: [i32; 3],
+    pub mode: StructureBlockMode,
+    pub mirror: StructureMirror,
+    pub rotation: StructureRotation,
+    pub integrity: f32,
+    pub seed: String,
+    pub ignore_entities: bool,
+    pub show_air: bool,
+    pub show_bounding_box: bool,
+    name_focused: bool,
+    seed_focused: bool,
+}
+
+impl Default for StructureBlockState {
+    fn default() -> Self {
+        Self {
+            block_pos: [0, 0, 0],
+            name: String::new(),
+            offset: [0, 1, 0],
+            size: [0, 0, 0],
+            mode: StructureBlockMode::Save,
+            mirror: StructureMirror::None,
+            rotation: StructureRotation::None,
+            integrity: 1.0,
+            seed: String::new(),
+            ignore_entities: true,
+            show_air: false,
+            show_bounding_box: true,
+            name_focused: true,
+            seed_focused: false,
+        }
+    }
+}
+
+impl StructureBlockState {
+    pub fn name_field_active(&self) -> bool {
+        self.name_focused
+    }
+
+    pub fn seed_field_active(&self) -> bool {
+        self.seed_focused
+    }
+}
+
+/// Vanilla 1.21.1 `JigsawBlockEntity.JointType`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JigsawJointType {
+    #[default]
+    Rollable,
+    Aligned,
+}
+
+impl JigsawJointType {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Rollable => Self::Aligned,
+            Self::Aligned => Self::Rollable,
+        }
+    }
+}
+
+/// Focused text field inside [`Screen::JigsawBlock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JigsawField {
+    TargetPool,
+    Name,
+    Target,
+    FinalState,
+}
+
+/// State backing [`Screen::JigsawBlock`] (`JigsawBlockEditScreen`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JigsawBlockState {
+    pub block_pos: [i32; 3],
+    pub target_pool: String,
+    pub name: String,
+    pub target: String,
+    pub final_state: String,
+    pub joint: JigsawJointType,
+    pub levels: u8,
+    pub keep_jigsaws: bool,
+    focused_field: Option<JigsawField>,
+}
+
+impl Default for JigsawBlockState {
+    fn default() -> Self {
+        Self {
+            block_pos: [0, 0, 0],
+            target_pool: "minecraft:empty".to_string(),
+            name: "minecraft:empty".to_string(),
+            target: "minecraft:empty".to_string(),
+            final_state: "minecraft:air".to_string(),
+            joint: JigsawJointType::Rollable,
+            levels: 0,
+            keep_jigsaws: true,
+            focused_field: Some(JigsawField::TargetPool),
+        }
+    }
+}
+
+impl JigsawBlockState {
+    pub fn focused_field(&self) -> Option<JigsawField> {
+        self.focused_field
     }
 }
 
@@ -4610,6 +5018,12 @@ pub struct UiState {
     pub friends: FriendsScreenState,
     /// The [`Screen::Disconnected`] kick/drop reason data.
     pub disconnected: DisconnectedScreenState,
+    /// The [`Screen::CommandBlock`] editor state.
+    pub command_block: CommandBlockState,
+    /// The [`Screen::StructureBlock`] editor state.
+    pub structure_block: StructureBlockState,
+    /// The [`Screen::JigsawBlock`] editor state.
+    pub jigsaw_block: JigsawBlockState,
 
     /// The crash being shown on [`Screen::CrashRecovery`].
     pub crash: Option<CrashContext>,
@@ -4733,6 +5147,9 @@ impl Default for UiState {
             multiplayer: MultiplayerScreenState::default(),
             friends: FriendsScreenState::default(),
             disconnected: DisconnectedScreenState::default(),
+            command_block: CommandBlockState::default(),
+            structure_block: StructureBlockState::default(),
+            jigsaw_block: JigsawBlockState::default(),
             crash: None,
             crash_sent: false,
             support_url: String::new(),
@@ -5307,6 +5724,31 @@ impl UiState {
         self.screen = Screen::Disconnected;
         self.modal = None;
         self.focus_index = None;
+    }
+
+    /// Open [`Screen::CommandBlock`] prefilled with `state`.
+    pub fn open_command_block(&mut self, mut state: CommandBlockState) {
+        self.unfocus_fields();
+        state.command_focused = true;
+        self.command_block = state;
+        self.navigate(Screen::CommandBlock);
+    }
+
+    /// Open [`Screen::StructureBlock`] prefilled with `state`.
+    pub fn open_structure_block(&mut self, mut state: StructureBlockState) {
+        self.unfocus_fields();
+        state.name_focused = true;
+        state.seed_focused = false;
+        self.structure_block = state;
+        self.navigate(Screen::StructureBlock);
+    }
+
+    /// Open [`Screen::JigsawBlock`] prefilled with `state`.
+    pub fn open_jigsaw_block(&mut self, mut state: JigsawBlockState) {
+        self.unfocus_fields();
+        state.focused_field = Some(JigsawField::TargetPool);
+        self.jigsaw_block = state;
+        self.navigate(Screen::JigsawBlock);
     }
 
     /// Open the explicit mod mismatch recovery screen and discard stale navigation.
@@ -5895,10 +6337,17 @@ impl UiState {
             || self.join_field_focused
             || self.singleplayer.name_focused
             || self.singleplayer.seed_focused
+            || self.singleplayer.edit_name_focused
             || self.multiplayer.address_focused
+            || self.multiplayer.edit_name_focused
+            || self.multiplayer.edit_address_focused
             || self.friends.name_focused
             || self.friends.id_focused
             || self.friends.relay_focused
+            || (self.screen == Screen::CommandBlock && self.command_block.command_focused)
+            || (self.screen == Screen::StructureBlock
+                && (self.structure_block.name_focused || self.structure_block.seed_focused))
+            || (self.screen == Screen::JigsawBlock && self.jigsaw_block.focused_field.is_some())
     }
 
     /// Scroll a menu when keyboard focus reaches the edge of the visible
@@ -6010,9 +6459,39 @@ impl UiState {
                     self.singleplayer.new_name.pop();
                 } else if self.singleplayer.seed_focused {
                     self.singleplayer.seed_text.pop();
+                } else if self.singleplayer.edit_name_focused {
+                    self.singleplayer.edit_name_text.pop();
                 } else if self.multiplayer.address_focused {
                     self.multiplayer.address_text.pop();
                     self.multiplayer.status = None;
+                } else if self.multiplayer.edit_name_focused {
+                    self.multiplayer.edit_name_text.pop();
+                    self.multiplayer.status = None;
+                } else if self.multiplayer.edit_address_focused {
+                    self.multiplayer.edit_address_text.pop();
+                    self.multiplayer.status = None;
+                } else if self.screen == Screen::CommandBlock && self.command_block.command_focused {
+                    self.command_block.command.pop();
+                } else if self.screen == Screen::StructureBlock && self.structure_block.name_focused {
+                    self.structure_block.name.pop();
+                } else if self.screen == Screen::StructureBlock && self.structure_block.seed_focused {
+                    self.structure_block.seed.pop();
+                } else if self.screen == Screen::JigsawBlock {
+                    match self.jigsaw_block.focused_field {
+                        Some(JigsawField::TargetPool) => {
+                            self.jigsaw_block.target_pool.pop();
+                        }
+                        Some(JigsawField::Name) => {
+                            self.jigsaw_block.name.pop();
+                        }
+                        Some(JigsawField::Target) => {
+                            self.jigsaw_block.target.pop();
+                        }
+                        Some(JigsawField::FinalState) => {
+                            self.jigsaw_block.final_state.pop();
+                        }
+                        None => {}
+                    }
                 } else if self.friends.name_focused {
                     self.friends.add_name_text.pop();
                     self.friends.add_error = None;
@@ -6089,12 +6568,64 @@ impl UiState {
             && self.singleplayer.seed_text.chars().count() < WORLD_SEED_FIELD_MAX_LEN
         {
             self.singleplayer.seed_text.push(c);
+        } else if self.singleplayer.edit_name_focused {
+            if !c.is_control()
+                && self.singleplayer.edit_name_text.chars().count() < WORLD_NAME_FIELD_MAX_LEN
+            {
+                self.singleplayer.edit_name_text.push(c);
+            }
         } else if self.multiplayer.address_focused
             && (c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
             && self.multiplayer.address_text.chars().count() < SERVER_ADDRESS_FIELD_MAX_LEN
         {
             self.multiplayer.address_text.push(c);
             self.multiplayer.status = None;
+        } else if self.multiplayer.edit_name_focused {
+            if !c.is_control()
+                && self.multiplayer.edit_name_text.chars().count() < WORLD_NAME_FIELD_MAX_LEN
+            {
+                self.multiplayer.edit_name_text.push(c);
+                self.multiplayer.status = None;
+            }
+        } else if self.multiplayer.edit_address_focused
+            && (c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+            && self.multiplayer.edit_address_text.chars().count() < SERVER_ADDRESS_FIELD_MAX_LEN
+        {
+            self.multiplayer.edit_address_text.push(c);
+            self.multiplayer.status = None;
+        } else if self.screen == Screen::CommandBlock && self.command_block.command_focused {
+            if !c.is_control() && self.command_block.command.chars().count() < 32_500 {
+                self.command_block.command.push(c);
+            }
+        } else if self.screen == Screen::StructureBlock && self.structure_block.name_focused {
+            if !c.is_control() && self.structure_block.name.chars().count() < 128 {
+                self.structure_block.name.push(c);
+            }
+        } else if self.screen == Screen::StructureBlock && self.structure_block.seed_focused {
+            if !c.is_control() && self.structure_block.seed.chars().count() < WORLD_SEED_FIELD_MAX_LEN
+            {
+                self.structure_block.seed.push(c);
+            }
+        } else if self.screen == Screen::JigsawBlock && !c.is_control() {
+            match self.jigsaw_block.focused_field {
+                Some(JigsawField::TargetPool)
+                    if self.jigsaw_block.target_pool.chars().count() < 128 =>
+                {
+                    self.jigsaw_block.target_pool.push(c);
+                }
+                Some(JigsawField::Name) if self.jigsaw_block.name.chars().count() < 128 => {
+                    self.jigsaw_block.name.push(c);
+                }
+                Some(JigsawField::Target) if self.jigsaw_block.target.chars().count() < 128 => {
+                    self.jigsaw_block.target.push(c);
+                }
+                Some(JigsawField::FinalState)
+                    if self.jigsaw_block.final_state.chars().count() < 128 =>
+                {
+                    self.jigsaw_block.final_state.push(c);
+                }
+                _ => {}
+            }
         }
         Vec::new()
     }
@@ -6129,9 +6660,34 @@ impl UiState {
         } else if self.singleplayer.seed_focused {
             self.unfocus_fields();
             self.try_create_world()
+        } else if self.singleplayer.edit_name_focused {
+            self.unfocus_fields();
+            self.try_save_edit_world()
         } else if self.multiplayer.address_focused {
             self.unfocus_fields();
-            self.try_join_server()
+            if self.multiplayer.sub_view == MultiplayerSubView::DirectConnect {
+                self.try_direct_connect_server()
+            } else {
+                self.try_join_server()
+            }
+        } else if self.multiplayer.edit_name_focused {
+            self.multiplayer.edit_name_focused = false;
+            self.multiplayer.edit_address_focused = true;
+            Vec::new()
+        } else if self.multiplayer.edit_address_focused {
+            self.unfocus_fields();
+            self.try_save_edit_server()
+        } else if self.screen == Screen::CommandBlock && self.command_block.command_focused {
+            self.unfocus_fields();
+            self.commit_command_block()
+        } else if self.screen == Screen::StructureBlock
+            && (self.structure_block.name_focused || self.structure_block.seed_focused)
+        {
+            self.unfocus_fields();
+            self.commit_structure_block(StructureBlockAction::Update)
+        } else if self.screen == Screen::JigsawBlock && self.jigsaw_block.focused_field.is_some() {
+            self.unfocus_fields();
+            self.commit_jigsaw_block()
         } else if self.friends.name_focused {
             // Form flow: Enter in the name field steps down to the
             // `megu-id:` field instead of adding half-typed input.
@@ -6306,10 +6862,126 @@ impl UiState {
         self.join_field_focused = false;
         self.singleplayer.name_focused = false;
         self.singleplayer.seed_focused = false;
+        self.singleplayer.edit_name_focused = false;
         self.multiplayer.address_focused = false;
+        self.multiplayer.edit_name_focused = false;
+        self.multiplayer.edit_address_focused = false;
         self.friends.name_focused = false;
         self.friends.id_focused = false;
         self.friends.relay_focused = false;
+        self.command_block.command_focused = false;
+        self.structure_block.name_focused = false;
+        self.structure_block.seed_focused = false;
+        self.jigsaw_block.focused_field = None;
+    }
+
+    fn try_save_edit_world(&mut self) -> Vec<UiAction> {
+        let SingleplayerSubView::EditWorld(index) = self.singleplayer.sub_view else {
+            return Vec::new();
+        };
+        let Some(old_name) = self.singleplayer.worlds.get(index).cloned() else {
+            self.singleplayer.sub_view = SingleplayerSubView::List;
+            return Vec::new();
+        };
+        let new_name = self.singleplayer.edit_name_text.trim().to_string();
+        if new_name.is_empty() {
+            self.title_status = Some(self.status_line(
+                "World name cannot be empty",
+                "ワールド名を入力してください",
+            ));
+            return Vec::new();
+        }
+        self.title_status = None;
+        self.singleplayer.sub_view = SingleplayerSubView::List;
+        self.singleplayer.edit_name_focused = false;
+        if old_name == new_name {
+            return Vec::new();
+        }
+        if let Some(slot) = self.singleplayer.worlds.get_mut(index) {
+            *slot = new_name.clone();
+        }
+        vec![UiAction::RenameWorld { old_name, new_name }]
+    }
+
+    fn try_direct_connect_server(&mut self) -> Vec<UiAction> {
+        let direct = self.multiplayer.address_text.trim();
+        match parse_server_address(direct) {
+            Some((address, port)) => {
+                self.multiplayer.status = None;
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                vec![UiAction::JoinServer { address, port }]
+            }
+            None => {
+                self.multiplayer.status = Some(
+                    self.status_line("Invalid server address", "サーバーアドレスが無効です"),
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn try_save_edit_server(&mut self) -> Vec<UiAction> {
+        let MultiplayerSubView::EditServer(index) = self.multiplayer.sub_view else {
+            return Vec::new();
+        };
+        if index >= self.multiplayer.servers.len() {
+            self.multiplayer.sub_view = MultiplayerSubView::List;
+            return Vec::new();
+        }
+        let raw_addr = self.multiplayer.edit_address_text.trim();
+        match parse_server_address(raw_addr) {
+            Some((address, port)) => {
+                let trimmed_name = self.multiplayer.edit_name_text.trim();
+                let name = if trimmed_name.is_empty() {
+                    address.clone()
+                } else {
+                    trimmed_name.to_string()
+                };
+                if let Some(entry) = self.multiplayer.servers.get_mut(index) {
+                    entry.name = name.clone();
+                    entry.address = address.clone();
+                    entry.port = port;
+                }
+                self.multiplayer.status = None;
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                vec![UiAction::EditServer {
+                    index,
+                    name,
+                    address,
+                    port,
+                }]
+            }
+            None => {
+                self.multiplayer.status = Some(
+                    self.status_line("Invalid server address", "サーバーアドレスが無効です"),
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn commit_command_block(&mut self) -> Vec<UiAction> {
+        let snapshot = self.command_block.clone();
+        let mut actions = vec![UiAction::SaveCommandBlock(snapshot)];
+        actions.extend(self.back_action());
+        actions
+    }
+
+    fn commit_structure_block(&mut self, action: StructureBlockAction) -> Vec<UiAction> {
+        let snapshot = self.structure_block.clone();
+        let mut actions = vec![UiAction::SaveStructureBlock {
+            state: snapshot,
+            action,
+        }];
+        actions.extend(self.back_action());
+        actions
+    }
+
+    fn commit_jigsaw_block(&mut self) -> Vec<UiAction> {
+        let snapshot = self.jigsaw_block.clone();
+        let mut actions = vec![UiAction::SaveJigsawBlock(snapshot)];
+        actions.extend(self.back_action());
+        actions
     }
 
     fn escape(&mut self) -> Vec<UiAction> {
@@ -6328,6 +7000,23 @@ impl UiState {
         // screen) closes to the vanilla options grid, exactly like
         // vanilla's `OptionsSubScreen.onClose` returning to
         // `OptionsScreen` — it must not pop Settings itself.
+        if self.screen == Screen::Singleplayer
+            && self.singleplayer.sub_view != SingleplayerSubView::List
+        {
+            self.singleplayer.sub_view = SingleplayerSubView::List;
+            self.unfocus_fields();
+            self.focus_index = None;
+            return Vec::new();
+        }
+        if self.screen == Screen::Multiplayer
+            && self.multiplayer.sub_view != MultiplayerSubView::List
+        {
+            self.multiplayer.sub_view = MultiplayerSubView::List;
+            self.multiplayer.status = None;
+            self.unfocus_fields();
+            self.focus_index = None;
+            return Vec::new();
+        }
         if matches!(self.screen, Screen::Settings(_))
             && self.settings_layout != SettingsLayoutMode::VanillaOptionsGrid
         {
@@ -6461,6 +7150,9 @@ impl UiState {
         if let Some(actions) = self.activate_settings(id, x, rect) {
             return actions;
         }
+        if let Some(actions) = self.activate_technical_blocks(id, x, rect) {
+            return actions;
+        }
         if let Some(actions) = self.activate_overlays(id) {
             return actions;
         }
@@ -6472,10 +7164,12 @@ impl UiState {
         Some(match id {
             WidgetId::TitleSingleplayer => {
                 self.singleplayer.scroll = 0;
+                self.singleplayer.sub_view = SingleplayerSubView::List;
                 self.open_screen(Screen::Singleplayer)
             }
             WidgetId::TitleMultiplayer => {
                 self.multiplayer.scroll = 0;
+                self.multiplayer.sub_view = MultiplayerSubView::List;
                 self.multiplayer.status = None;
                 self.open_screen(Screen::Multiplayer)
             }
@@ -6516,12 +7210,72 @@ impl UiState {
     fn activate_singleplayer(&mut self, id: WidgetId) -> Option<Vec<UiAction>> {
         Some(match id {
             WidgetId::SingleplayerWorld(i) => match self.singleplayer.worlds.get(i) {
-                Some(name) => vec![UiAction::PlayWorld {
+                Some(name) if self.singleplayer.selected == Some(i) => vec![UiAction::PlayWorld {
                     name: name.clone(),
                     seed: None,
                 }],
+                Some(_) => {
+                    self.singleplayer.selected = Some(i);
+                    self.title_status = None;
+                    Vec::new()
+                }
                 None => Vec::new(),
             },
+            WidgetId::SingleplayerEdit => match self.singleplayer.selected {
+                Some(i) if i < self.singleplayer.worlds.len() => {
+                    self.singleplayer.edit_name_text = self.singleplayer.worlds[i].clone();
+                    self.singleplayer.sub_view = SingleplayerSubView::EditWorld(i);
+                    self.title_status = None;
+                    self.focus_field(|s| s.singleplayer.edit_name_focused = true)
+                }
+                _ => {
+                    self.title_status = Some(self.status_line(
+                        "Select a world to edit",
+                        "編集するワールドを選択してください",
+                    ));
+                    Vec::new()
+                }
+            },
+            WidgetId::SingleplayerDelete => match self.singleplayer.selected {
+                Some(i) if i < self.singleplayer.worlds.len() => {
+                    self.singleplayer.sub_view = SingleplayerSubView::ConfirmDeleteWorld(i);
+                    self.title_status = None;
+                    self.unfocus_fields();
+                    Vec::new()
+                }
+                _ => {
+                    self.title_status = Some(self.status_line(
+                        "Select a world to delete",
+                        "削除するワールドを選択してください",
+                    ));
+                    Vec::new()
+                }
+            },
+            WidgetId::SingleplayerEditNameField => {
+                self.focus_field(|s| s.singleplayer.edit_name_focused = true)
+            }
+            WidgetId::SingleplayerEditSave => self.try_save_edit_world(),
+            WidgetId::SingleplayerEditCancel => {
+                self.singleplayer.sub_view = SingleplayerSubView::List;
+                self.unfocus_fields();
+                Vec::new()
+            }
+            WidgetId::SingleplayerDeleteConfirm => {
+                let SingleplayerSubView::ConfirmDeleteWorld(index) = self.singleplayer.sub_view
+                else {
+                    return Some(Vec::new());
+                };
+                self.singleplayer.sub_view = SingleplayerSubView::List;
+                self.singleplayer.selected = None;
+                match self.singleplayer.worlds.get(index).cloned() {
+                    Some(name) => vec![UiAction::DeleteWorld { name }],
+                    None => Vec::new(),
+                }
+            }
+            WidgetId::SingleplayerDeleteCancel => {
+                self.singleplayer.sub_view = SingleplayerSubView::List;
+                Vec::new()
+            }
             WidgetId::SingleplayerNameField => {
                 self.focus_field(|s| s.singleplayer.name_focused = true)
             }
@@ -6586,10 +7340,61 @@ impl UiState {
                 self.focus_field(|s| s.multiplayer.address_focused = true)
             }
             WidgetId::MultiplayerJoin => self.try_join_server(),
+            WidgetId::MultiplayerDirectConnect => {
+                self.multiplayer.sub_view = MultiplayerSubView::DirectConnect;
+                self.multiplayer.status = None;
+                self.focus_field(|s| s.multiplayer.address_focused = true)
+            }
+            WidgetId::MultiplayerDirectJoin => self.try_direct_connect_server(),
+            WidgetId::MultiplayerDirectCancel => {
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                self.multiplayer.status = None;
+                self.unfocus_fields();
+                Vec::new()
+            }
             WidgetId::MultiplayerAdd => self.try_add_server(),
+            WidgetId::MultiplayerEdit => match self.multiplayer.selected {
+                Some(index) => match self.multiplayer.servers.get(index) {
+                    Some(entry) => {
+                        self.multiplayer.edit_name_text = entry.name.clone();
+                        self.multiplayer.edit_address_text = if entry.port == 25565 {
+                            entry.address.clone()
+                        } else {
+                            format!("{}:{}", entry.address, entry.port)
+                        };
+                        self.multiplayer.sub_view = MultiplayerSubView::EditServer(index);
+                        self.multiplayer.status = None;
+                        self.focus_field(|s| s.multiplayer.edit_name_focused = true)
+                    }
+                    None => Vec::new(),
+                },
+                None => {
+                    self.multiplayer.status = Some(self.status_line(
+                        "Select a server to edit",
+                        "編集するサーバーを選択してください",
+                    ));
+                    Vec::new()
+                }
+            },
+            WidgetId::MultiplayerEditNameField => {
+                self.focus_field(|s| s.multiplayer.edit_name_focused = true)
+            }
+            WidgetId::MultiplayerEditAddressField => {
+                self.focus_field(|s| s.multiplayer.edit_address_focused = true)
+            }
+            WidgetId::MultiplayerEditSave => self.try_save_edit_server(),
+            WidgetId::MultiplayerEditCancel => {
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                self.multiplayer.status = None;
+                self.unfocus_fields();
+                Vec::new()
+            }
             WidgetId::MultiplayerDelete => match self.multiplayer.selected {
                 Some(index) if index < self.multiplayer.servers.len() => {
-                    vec![UiAction::DeleteServer { index }]
+                    self.multiplayer.sub_view = MultiplayerSubView::ConfirmDeleteServer(index);
+                    self.multiplayer.status = None;
+                    self.unfocus_fields();
+                    Vec::new()
                 }
                 _ => {
                     self.multiplayer.status = Some(self.status_line(
@@ -6599,6 +7404,24 @@ impl UiState {
                     Vec::new()
                 }
             },
+            WidgetId::MultiplayerDeleteConfirm => {
+                let MultiplayerSubView::ConfirmDeleteServer(index) = self.multiplayer.sub_view
+                else {
+                    return Some(Vec::new());
+                };
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                self.multiplayer.selected = None;
+                if index < self.multiplayer.servers.len() {
+                    vec![UiAction::DeleteServer { index }]
+                } else {
+                    Vec::new()
+                }
+            }
+            WidgetId::MultiplayerDeleteCancel => {
+                self.multiplayer.sub_view = MultiplayerSubView::List;
+                self.multiplayer.status = None;
+                Vec::new()
+            }
             WidgetId::MultiplayerListUp => Self::scroll_up(&mut self.multiplayer.scroll),
             WidgetId::MultiplayerListDown => {
                 Self::scroll_down(&mut self.multiplayer.scroll, self.multiplayer.servers.len())
@@ -6627,6 +7450,118 @@ impl UiState {
             }
             WidgetId::MultiplayerManageFriends => self.open_screen(Screen::Friends),
             WidgetId::MultiplayerBack => self.back_action(),
+            _ => return None,
+        })
+    }
+
+    fn activate_technical_blocks(
+        &mut self,
+        id: WidgetId,
+        x: i32,
+        rect: UiRect,
+    ) -> Option<Vec<UiAction>> {
+        Some(match id {
+            WidgetId::CommandBlockInput => {
+                self.focus_field(|s| s.command_block.command_focused = true)
+            }
+            WidgetId::CommandBlockMode => {
+                self.command_block.mode = self.command_block.mode.next();
+                Vec::new()
+            }
+            WidgetId::CommandBlockConditional => {
+                self.command_block.conditional = !self.command_block.conditional;
+                Vec::new()
+            }
+            WidgetId::CommandBlockAlwaysActive => {
+                self.command_block.always_active = !self.command_block.always_active;
+                Vec::new()
+            }
+            WidgetId::CommandBlockTrackOutput => {
+                self.command_block.track_output = !self.command_block.track_output;
+                Vec::new()
+            }
+            WidgetId::CommandBlockDone => self.commit_command_block(),
+            WidgetId::CommandBlockCancel => self.back_action(),
+            WidgetId::StructureBlockNameField => {
+                self.focus_field(|s| s.structure_block.name_focused = true)
+            }
+            WidgetId::StructureBlockSeedField => {
+                self.focus_field(|s| s.structure_block.seed_focused = true)
+            }
+            WidgetId::StructureBlockMode => {
+                self.structure_block.mode = self.structure_block.mode.next();
+                Vec::new()
+            }
+            WidgetId::StructureBlockMirror => {
+                self.structure_block.mirror = self.structure_block.mirror.next();
+                Vec::new()
+            }
+            WidgetId::StructureBlockRotation => {
+                self.structure_block.rotation = self.structure_block.rotation.next();
+                Vec::new()
+            }
+            WidgetId::StructureBlockIgnoreEntities => {
+                self.structure_block.ignore_entities = !self.structure_block.ignore_entities;
+                Vec::new()
+            }
+            WidgetId::StructureBlockShowAir => {
+                self.structure_block.show_air = !self.structure_block.show_air;
+                Vec::new()
+            }
+            WidgetId::StructureBlockShowBoundingBox => {
+                self.structure_block.show_bounding_box = !self.structure_block.show_bounding_box;
+                Vec::new()
+            }
+            WidgetId::StructureBlockDetect => {
+                self.commit_structure_block(StructureBlockAction::DetectSize)
+            }
+            WidgetId::StructureBlockSaveOrLoad => {
+                let action = match self.structure_block.mode {
+                    StructureBlockMode::Load => StructureBlockAction::Load,
+                    _ => StructureBlockAction::Save,
+                };
+                self.commit_structure_block(action)
+            }
+            WidgetId::StructureBlockDone => {
+                self.commit_structure_block(StructureBlockAction::Update)
+            }
+            WidgetId::StructureBlockCancel => self.back_action(),
+            WidgetId::JigsawPoolField => {
+                self.focus_field(|s| s.jigsaw_block.focused_field = Some(JigsawField::TargetPool))
+            }
+            WidgetId::JigsawNameField => {
+                self.focus_field(|s| s.jigsaw_block.focused_field = Some(JigsawField::Name))
+            }
+            WidgetId::JigsawTargetField => {
+                self.focus_field(|s| s.jigsaw_block.focused_field = Some(JigsawField::Target))
+            }
+            WidgetId::JigsawFinalStateField => {
+                self.focus_field(|s| s.jigsaw_block.focused_field = Some(JigsawField::FinalState))
+            }
+            WidgetId::JigsawJoint => {
+                self.jigsaw_block.joint = self.jigsaw_block.joint.next();
+                Vec::new()
+            }
+            WidgetId::JigsawLevels => {
+                let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                self.jigsaw_block.levels = (frac * 20.0).round().clamp(0.0, 20.0) as u8;
+                Vec::new()
+            }
+            WidgetId::JigsawKeepJigsaws => {
+                self.jigsaw_block.keep_jigsaws = !self.jigsaw_block.keep_jigsaws;
+                Vec::new()
+            }
+            WidgetId::JigsawGenerate => {
+                let mut actions = vec![UiAction::GenerateJigsaw {
+                    block_pos: self.jigsaw_block.block_pos,
+                    levels: self.jigsaw_block.levels,
+                    keep_jigsaws: self.jigsaw_block.keep_jigsaws,
+                }];
+                actions.extend(self.back_action());
+                actions
+            }
+            WidgetId::JigsawDone => self.commit_jigsaw_block(),
+            WidgetId::JigsawCancel => self.back_action(),
             _ => return None,
         })
     }
@@ -7015,6 +7950,7 @@ impl UiState {
             WidgetId::ModSyncPromptCancel => self.title_action(UiAction::CancelModSync),
             WidgetId::PauseBackToGame | WidgetId::RecipeBrowserDone => self.back_action(),
             WidgetId::PauseSettings => self.open_screen(Screen::Settings(SettingsTab::Video)),
+            WidgetId::PauseAdvancements => vec![UiAction::ShowAdvancements],
             WidgetId::PauseStatistics => vec![UiAction::ShowStatistics],
             WidgetId::PauseRecipeBrowser => self.open_recipe_browser(),
             WidgetId::PauseSaveReplay => vec![UiAction::SaveInstantReplay],
@@ -7128,6 +8064,11 @@ impl UiState {
         }
         if let Some(actions) = self.adjust_mod_manager(id) {
             return actions;
+        }
+        if id == WidgetId::JigsawLevels {
+            self.jigsaw_block.levels =
+                (i32::from(self.jigsaw_block.levels) + dir).clamp(0, 20) as u8;
+            return Vec::new();
         }
         let prior = self.settings.clone();
         let changed = self.adjust_video(id, dir)
@@ -9909,5 +10850,289 @@ mod vanilla_option_settings_tests {
         assert!(restored.apply_options_txt(&merged));
         assert_eq!(restored.locale, BuiltinLocale::JaJp);
         assert_eq!(restored.language, LanguageSetting::Japanese);
+    }
+
+    #[test]
+    fn singleplayer_edit_and_delete_require_selection_and_confirmation() {
+        let mut ui = UiState {
+            screen: Screen::Singleplayer,
+            ..UiState::default()
+        };
+        ui.singleplayer.worlds = vec!["Alpha".into(), "Beta".into()];
+        ui.render(1280, 720);
+
+        // First click selects Alpha; second click launches it.
+        let r0 = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::SingleplayerWorld(0))
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: r0.x + 2,
+            y: r0.y + 2,
+        });
+        assert!(acts.is_empty());
+        assert_eq!(ui.singleplayer.selected, Some(0));
+
+        // Edit World flow -> RenameWorld action.
+        let edit_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::SingleplayerEdit)
+            .unwrap()
+            .rect;
+        ui.handle_input(UiInputEvent::Click {
+            x: edit_r.x + 2,
+            y: edit_r.y + 2,
+        });
+        assert_eq!(
+            ui.singleplayer.sub_view,
+            SingleplayerSubView::EditWorld(0)
+        );
+        ui.singleplayer.edit_name_text = "Alpha Renamed".into();
+        ui.render(1280, 720);
+        let save_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::SingleplayerEditSave)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: save_r.x + 2,
+            y: save_r.y + 2,
+        });
+        assert_eq!(
+            acts,
+            vec![UiAction::RenameWorld {
+                old_name: "Alpha".into(),
+                new_name: "Alpha Renamed".into(),
+            }]
+        );
+        assert_eq!(ui.singleplayer.sub_view, SingleplayerSubView::List);
+
+        // Delete World flow requires confirmation before emitting DeleteWorld.
+        ui.render(1280, 720);
+        let del_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::SingleplayerDelete)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: del_r.x + 2,
+            y: del_r.y + 2,
+        });
+        assert!(acts.is_empty());
+        assert_eq!(
+            ui.singleplayer.sub_view,
+            SingleplayerSubView::ConfirmDeleteWorld(0)
+        );
+        ui.render(1280, 720);
+        let confirm_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::SingleplayerDeleteConfirm)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: confirm_r.x + 2,
+            y: confirm_r.y + 2,
+        });
+        assert_eq!(
+            acts,
+            vec![UiAction::DeleteWorld {
+                name: "Alpha Renamed".into()
+            }]
+        );
+        assert_eq!(ui.singleplayer.sub_view, SingleplayerSubView::List);
+    }
+
+    #[test]
+    fn multiplayer_direct_connect_edit_and_delete_flows() {
+        let mut ui = UiState {
+            screen: Screen::Multiplayer,
+            ..UiState::default()
+        };
+        ui.multiplayer.servers = vec![MultiplayerServerEntry {
+            name: "Local".into(),
+            address: "127.0.0.1".into(),
+            port: 25565,
+        }];
+        ui.multiplayer.selected = Some(0);
+        ui.render(1280, 720);
+
+        // Direct Connect dialog -> JoinServer.
+        let dc_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerDirectConnect)
+            .unwrap()
+            .rect;
+        ui.handle_input(UiInputEvent::Click {
+            x: dc_r.x + 2,
+            y: dc_r.y + 2,
+        });
+        assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::DirectConnect);
+        ui.multiplayer.address_text = "play.example.org:25570".into();
+        ui.render(1280, 720);
+        let join_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerDirectJoin)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: join_r.x + 2,
+            y: join_r.y + 2,
+        });
+        assert_eq!(
+            acts,
+            vec![UiAction::JoinServer {
+                address: "play.example.org".into(),
+                port: 25570,
+            }]
+        );
+        assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::List);
+
+        // Edit Server dialog -> EditServer.
+        ui.render(1280, 720);
+        let edit_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerEdit)
+            .unwrap()
+            .rect;
+        ui.handle_input(UiInputEvent::Click {
+            x: edit_r.x + 2,
+            y: edit_r.y + 2,
+        });
+        assert_eq!(ui.multiplayer.sub_view, MultiplayerSubView::EditServer(0));
+        ui.multiplayer.edit_name_text = "SMP".into();
+        ui.multiplayer.edit_address_text = "smp.example.org:25566".into();
+        ui.render(1280, 720);
+        let save_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerEditSave)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: save_r.x + 2,
+            y: save_r.y + 2,
+        });
+        assert_eq!(
+            acts,
+            vec![UiAction::EditServer {
+                index: 0,
+                name: "SMP".into(),
+                address: "smp.example.org".into(),
+                port: 25566,
+            }]
+        );
+
+        // Delete Server confirmation -> DeleteServer.
+        ui.render(1280, 720);
+        let del_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerDelete)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: del_r.x + 2,
+            y: del_r.y + 2,
+        });
+        assert!(acts.is_empty());
+        assert_eq!(
+            ui.multiplayer.sub_view,
+            MultiplayerSubView::ConfirmDeleteServer(0)
+        );
+        ui.render(1280, 720);
+        let confirm_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::MultiplayerDeleteConfirm)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: confirm_r.x + 2,
+            y: confirm_r.y + 2,
+        });
+        assert_eq!(acts, vec![UiAction::DeleteServer { index: 0 }]);
+    }
+
+    #[test]
+    fn technical_block_screens_open_edit_and_commit() {
+        let mut ui = UiState::default();
+        ui.open_command_block(CommandBlockState {
+            block_pos: [1, 64, -2],
+            command: "/say hi".into(),
+            ..CommandBlockState::default()
+        });
+        assert_eq!(ui.screen, Screen::CommandBlock);
+        ui.render(1280, 720);
+        let done_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::CommandBlockDone)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: done_r.x + 2,
+            y: done_r.y + 2,
+        });
+        assert!(matches!(acts.first(), Some(UiAction::SaveCommandBlock(_))));
+
+        ui.open_structure_block(StructureBlockState {
+            block_pos: [4, 70, 8],
+            name: "minecraft:house".into(),
+            ..StructureBlockState::default()
+        });
+        assert_eq!(ui.screen, Screen::StructureBlock);
+        ui.render(1280, 720);
+        let detect_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::StructureBlockDetect)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: detect_r.x + 2,
+            y: detect_r.y + 2,
+        });
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::SaveStructureBlock {
+                action: StructureBlockAction::DetectSize,
+                ..
+            })
+        ));
+
+        ui.open_jigsaw_block(JigsawBlockState {
+            block_pos: [10, 80, 12],
+            levels: 3,
+            ..JigsawBlockState::default()
+        });
+        assert_eq!(ui.screen, Screen::JigsawBlock);
+        ui.render(1280, 720);
+        let gen_r = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.id == WidgetId::JigsawGenerate)
+            .unwrap()
+            .rect;
+        let acts = ui.handle_input(UiInputEvent::Click {
+            x: gen_r.x + 2,
+            y: gen_r.y + 2,
+        });
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::GenerateJigsaw {
+                block_pos: [10, 80, 12],
+                levels: 3,
+                keep_jigsaws: true,
+            })
+        ));
     }
 }

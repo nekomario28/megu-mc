@@ -4724,11 +4724,13 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
     };
     let mut hit_water = false;
     let mut hit_blue_ice = false;
+    // Vanilla `LiquidBlock.POSSIBLE_FLOW_DIRECTIONS`: UP + the 4 horizontal
+    // faces — DOWN is excluded (`LavaFluid.spreadTo(Direction.DOWN)` handles
+    // downward lava-onto-water solidification into `minecraft:stone`).
     for (dx, dy, dz) in [
         (1, 0, 0),
         (-1, 0, 0),
         (0, 1, 0),
-        (0, -1, 0),
         (0, 0, 1),
         (0, 0, -1),
     ] {
@@ -4737,7 +4739,7 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
             hit_water = true;
             break;
         }
-        if dy != -1 && reg.name_of(nb) == "minecraft:blue_ice" {
+        if reg.name_of(nb) == "minecraft:blue_ice" {
             hit_blue_ice = true;
         }
     }
@@ -4805,6 +4807,18 @@ fn lava_tick() {
             continue;
         }
         let below = block_at(x, y - 1, z);
+        if fluid_cell_level(reg, below, "minecraft:water").is_some() {
+            // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
+            // onto a water `LiquidBlock` converts the water block into
+            // `minecraft:stone`.
+            if let Some(stone) = block_state_named(reg, "minecraft:stone") {
+                set_block(x, y - 1, z, stone);
+                note_block_update(x, y - 1, z, stone);
+            }
+            sched_result(x, y, z, true);
+            requeue_lava(x, y, z);
+            continue;
+        }
         if water_intoable(below) {
             if !solidify_on_contact(x, y - 1, z, 8) {
                 // `LiquidBlock` pours downward as the falling sheet, level 8.
@@ -18697,7 +18711,6 @@ fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32)
         (1, 0, 0),
         (-1, 0, 0),
         (0, 1, 0),
-        (0, -1, 0),
         (0, 0, 1),
         (0, 0, -1),
     ] {
@@ -18872,6 +18885,23 @@ fn dim_lava_tick(dim: DimId) {
             continue;
         }
         let below = block_at_dim(dim, x, y - 1, z);
+        if fluid_cell_level(reg, below, "minecraft:water").is_some() {
+            // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
+            // onto a water `LiquidBlock` converts the water block into
+            // `minecraft:stone`.
+            if let Some(stone) = block_state_named(reg, "minecraft:stone") {
+                set_block_dim(dim, x, y - 1, z, stone);
+                note_block_update_dim(dim, x, y - 1, z, stone);
+            }
+            sched_result_dim(dim, x, y, z, true);
+            requeue_fluid_dim(
+                dim_lava_queues(),
+                dim,
+                (x, y, z),
+                server_ticks(FLUID_TICK_GT),
+            );
+            continue;
+        }
         if water_intoable(below) {
             if !solidify_on_contact_dim(dim, x, y - 1, z, 8) {
                 wash_away_dim(dim, x, y - 1, z);

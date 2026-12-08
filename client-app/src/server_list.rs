@@ -135,6 +135,16 @@ impl ServerListStore {
         Ok(removed)
     }
 
+    pub fn update(&mut self, index: usize, entry: ServerEntry) -> Result<(), String> {
+        entry.validate()?;
+        if index >= self.entries.len() {
+            return Err("server list index is out of range".into());
+        }
+        let mut next = self.entries.clone();
+        next[index] = entry;
+        self.commit(next)
+    }
+
     pub fn move_up(&mut self, index: usize) -> Result<bool, String> {
         if index >= self.entries.len() {
             return Err("server list index is out of range".into());

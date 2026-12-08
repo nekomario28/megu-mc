@@ -965,6 +965,45 @@ pub(crate) enum WorkerCommand {
         is_front: bool,
         lines: [String; 4],
     },
+    /// `set_command_block` — command block editor Done packet.
+    SetCommandBlock {
+        pos: [i32; 3],
+        command: String,
+        mode: i32,
+        flags: u8,
+    },
+    /// `set_structure_block` — structure block editor commit/action packet.
+    SetStructureBlock {
+        pos: [i32; 3],
+        action: i32,
+        mode: i32,
+        name: String,
+        offset: [i8; 3],
+        size: [i8; 3],
+        mirror: i32,
+        rotation: i32,
+        metadata: String,
+        integrity: f32,
+        seed: i64,
+        flags: u8,
+    },
+    /// `set_jigsaw_block` — jigsaw block editor Done packet.
+    SetJigsawBlock {
+        pos: [i32; 3],
+        name: String,
+        target: String,
+        pool: String,
+        final_state: String,
+        joint: String,
+        selection_priority: i32,
+        placement_priority: i32,
+    },
+    /// `jigsaw_generate` — jigsaw block editor Generate packet.
+    JigsawGenerate {
+        pos: [i32; 3],
+        levels: i32,
+        keep_jigsaws: bool,
+    },
     /// `resource_pack` — status answer for a `resource_pack_push`/`pop`:
     /// the pack UUID plus the vanilla action code (accepted, loaded,
     /// discarded, ...).
@@ -10297,6 +10336,97 @@ impl LiveSession {
             .is_ok()
     }
 
+    /// Queue `set_command_block` for the command block editor screen.
+    pub fn send_set_command_block(
+        &self,
+        pos: [i32; 3],
+        command: String,
+        mode: i32,
+        flags: u8,
+    ) -> bool {
+        self.outgoing
+            .try_send(WorkerCommand::SetCommandBlock {
+                pos,
+                command,
+                mode,
+                flags,
+            })
+            .is_ok()
+    }
+
+    /// Queue `set_structure_block` for the structure block editor screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_set_structure_block(
+        &self,
+        pos: [i32; 3],
+        action: i32,
+        mode: i32,
+        name: String,
+        offset: [i8; 3],
+        size: [i8; 3],
+        mirror: i32,
+        rotation: i32,
+        metadata: String,
+        integrity: f32,
+        seed: i64,
+        flags: u8,
+    ) -> bool {
+        self.outgoing
+            .try_send(WorkerCommand::SetStructureBlock {
+                pos,
+                action,
+                mode,
+                name,
+                offset,
+                size,
+                mirror,
+                rotation,
+                metadata,
+                integrity,
+                seed,
+                flags,
+            })
+            .is_ok()
+    }
+
+    /// Queue `set_jigsaw_block` for the jigsaw block editor screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_set_jigsaw_block(
+        &self,
+        pos: [i32; 3],
+        name: String,
+        target: String,
+        pool: String,
+        final_state: String,
+        joint: String,
+        selection_priority: i32,
+        placement_priority: i32,
+    ) -> bool {
+        self.outgoing
+            .try_send(WorkerCommand::SetJigsawBlock {
+                pos,
+                name,
+                target,
+                pool,
+                final_state,
+                joint,
+                selection_priority,
+                placement_priority,
+            })
+            .is_ok()
+    }
+
+    /// Queue `jigsaw_generate` for the jigsaw block editor screen.
+    pub fn send_jigsaw_generate(&self, pos: [i32; 3], levels: i32, keep_jigsaws: bool) -> bool {
+        self.outgoing
+            .try_send(WorkerCommand::JigsawGenerate {
+                pos,
+                levels,
+                keep_jigsaws,
+            })
+            .is_ok()
+    }
+
     /// The classified rig for a tracked entity (set on `add_entity`).
     pub fn entity_rig(&self, entity_id: i32) -> Option<&EntityRigSpec> {
         self.entity_rigs.get(&entity_id)
@@ -17148,6 +17278,77 @@ fn run_connection(
                     let payload = encode_sign_update_payload(pos, is_front, &lines);
                     client.send_raw(sign_update_packet_id(client.protocol_version), &payload)?;
                 }
+                Ok(WorkerCommand::SetCommandBlock {
+                    pos,
+                    command,
+                    mode,
+                    flags,
+                }) => {
+                    let payload = encode_set_command_block_payload(pos, &command, mode, flags);
+                    client.send_raw(
+                        set_command_block_packet_id(client.protocol_version),
+                        &payload,
+                    )?;
+                }
+                Ok(WorkerCommand::SetStructureBlock {
+                    pos,
+                    action,
+                    mode,
+                    name,
+                    offset,
+                    size,
+                    mirror,
+                    rotation,
+                    metadata,
+                    integrity,
+                    seed,
+                    flags,
+                }) => {
+                    let payload = encode_set_structure_block_payload(
+                        pos, action, mode, &name, offset, size, mirror, rotation, &metadata,
+                        integrity, seed, flags,
+                    );
+                    client.send_raw(
+                        set_structure_block_packet_id(client.protocol_version),
+                        &payload,
+                    )?;
+                }
+                Ok(WorkerCommand::SetJigsawBlock {
+                    pos,
+                    name,
+                    target,
+                    pool,
+                    final_state,
+                    joint,
+                    selection_priority,
+                    placement_priority,
+                }) => {
+                    let payload = encode_set_jigsaw_block_payload(
+                        pos,
+                        &name,
+                        &target,
+                        &pool,
+                        &final_state,
+                        &joint,
+                        selection_priority,
+                        placement_priority,
+                    );
+                    client.send_raw(
+                        set_jigsaw_block_packet_id(client.protocol_version),
+                        &payload,
+                    )?;
+                }
+                Ok(WorkerCommand::JigsawGenerate {
+                    pos,
+                    levels,
+                    keep_jigsaws,
+                }) => {
+                    let payload = encode_jigsaw_generate_payload(pos, levels, keep_jigsaws);
+                    client.send_raw(
+                        jigsaw_generate_packet_id(client.protocol_version),
+                        &payload,
+                    )?;
+                }
                 Ok(WorkerCommand::ResourcePackResponse { uuid, status }) => {
                     client.send_resource_pack(uuid, status)?;
                 }
@@ -17848,6 +18049,130 @@ pub(crate) fn encode_sign_update_payload(
         write_string(&mut payload, line);
     }
     payload
+}
+
+fn write_varlong(out: &mut Vec<u8>, value: i64) {
+    let mut v = value as u64;
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn set_command_block_packet_id(version: megu_proto::ProtocolVersion) -> i32 {
+    match version {
+        megu_proto::ProtocolVersion::V26_3 => 0x37,
+        _ => 0x30,
+    }
+}
+
+fn set_structure_block_packet_id(version: megu_proto::ProtocolVersion) -> i32 {
+    match version {
+        megu_proto::ProtocolVersion::V26_3 => 0x3c,
+        _ => 0x34,
+    }
+}
+
+fn set_jigsaw_block_packet_id(version: megu_proto::ProtocolVersion) -> i32 {
+    match version {
+        megu_proto::ProtocolVersion::V26_3 => 0x3b,
+        _ => 0x33,
+    }
+}
+
+fn jigsaw_generate_packet_id(version: megu_proto::ProtocolVersion) -> i32 {
+    match version {
+        megu_proto::ProtocolVersion::V26_3 => 0x1b,
+        _ => 0x17,
+    }
+}
+
+fn encode_set_command_block_payload(
+    pos: [i32; 3],
+    command: &str,
+    mode: i32,
+    flags: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + command.len());
+    out.extend_from_slice(&pack_position(pos).to_be_bytes());
+    write_string(&mut out, command);
+    write_varint(&mut out, mode);
+    out.push(flags);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_set_structure_block_payload(
+    pos: [i32; 3],
+    action: i32,
+    mode: i32,
+    name: &str,
+    offset: [i8; 3],
+    size: [i8; 3],
+    mirror: i32,
+    rotation: i32,
+    metadata: &str,
+    integrity: f32,
+    seed: i64,
+    flags: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48 + name.len() + metadata.len());
+    out.extend_from_slice(&pack_position(pos).to_be_bytes());
+    write_varint(&mut out, action);
+    write_varint(&mut out, mode);
+    write_string(&mut out, name);
+    out.push(offset[0].clamp(-48, 48) as u8);
+    out.push(offset[1].clamp(-48, 48) as u8);
+    out.push(offset[2].clamp(-48, 48) as u8);
+    out.push(size[0].clamp(0, 48) as u8);
+    out.push(size[1].clamp(0, 48) as u8);
+    out.push(size[2].clamp(0, 48) as u8);
+    write_varint(&mut out, mirror);
+    write_varint(&mut out, rotation);
+    write_string(&mut out, metadata);
+    out.extend_from_slice(&integrity.clamp(0.0, 1.0).to_be_bytes());
+    write_varlong(&mut out, seed);
+    out.push(flags);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_set_jigsaw_block_payload(
+    pos: [i32; 3],
+    name: &str,
+    target: &str,
+    pool: &str,
+    final_state: &str,
+    joint: &str,
+    selection_priority: i32,
+    placement_priority: i32,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(32 + name.len() + target.len() + pool.len() + final_state.len() + joint.len());
+    out.extend_from_slice(&pack_position(pos).to_be_bytes());
+    write_string(&mut out, name);
+    write_string(&mut out, target);
+    write_string(&mut out, pool);
+    write_string(&mut out, final_state);
+    write_string(&mut out, joint);
+    write_varint(&mut out, selection_priority);
+    write_varint(&mut out, placement_priority);
+    out
+}
+
+fn encode_jigsaw_generate_payload(pos: [i32; 3], levels: i32, keep_jigsaws: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
+    out.extend_from_slice(&pack_position(pos).to_be_bytes());
+    write_varint(&mut out, levels.clamp(0, 20));
+    out.push(u8::from(keep_jigsaws));
+    out
 }
 
 /// Priority order for off-thread `SectionMesh` submissions — mirrors

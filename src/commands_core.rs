@@ -12778,11 +12778,35 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                             drop(fs);
                             wake_furnace_at(dim, bx, by, bz);
+                            wake_comparator_output_signal(dim, (bx, by, bz));
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:crafter"
+                        }) && (0..9).contains(&slot)
+                        {
+                            if let Some(reg) = breg() {
+                                let st = block_at_dim(dim, bx, by, bz);
+                                let mut store = live_block_entities()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                    store.at(reg, (dim, bx, by, bz), st)
+                                {
+                                    crafter.slots[slot as usize] = if item == 0 || cnt == 0 {
+                                        None
+                                    } else {
+                                        BlockEntityItem::from_stack(&(item, cnt, comps))
+                                    };
+                                }
+                            }
+                            wake_comparator_output_signal(dim, (bx, by, bz));
                         } else {
                             unpack_block_loot_if_needed((dim, bx, by, bz));
-                            let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-                            let m = ch.entry(ContainerKey::at(dim, key)).or_default();
-                            if item == 0 { m.remove(&slot); } else { m.insert(slot, (item, cnt, comps)); }
+                            {
+                                let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
+                                let m = ch.entry(ContainerKey::at(dim, key)).or_default();
+                                if item == 0 { m.remove(&slot); } else { m.insert(slot, (item, cnt, comps)); }
+                            }
+                            wake_comparator_output_signal(dim, (bx, by, bz));
                         }
                         format!("Replaced slot {} in block", slot)
                     } else { "usage: /item replace entity|block ... with <item>[comps] [count]".into() }

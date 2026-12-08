@@ -6520,9 +6520,29 @@ impl GpuApp {
                     self.multiplayer_error(&err);
                 }
             }
+            UiAction::EditServer {
+                index,
+                name,
+                address,
+                port,
+            } => {
+                if let Err(err) = self.edit_server_entry(*index, name, address, *port) {
+                    self.multiplayer_error(&err);
+                }
+            }
             UiAction::DeleteServer { index } => {
                 if let Err(err) = self.delete_server_entry(*index) {
                     self.multiplayer_error(&err);
+                }
+            }
+            UiAction::RenameWorld { old_name, new_name } => {
+                if let Err(err) = self.rename_singleplayer_world(old_name, new_name) {
+                    self.status_line(format!("Rename world: {err}"));
+                }
+            }
+            UiAction::DeleteWorld { name } => {
+                if let Err(err) = self.delete_singleplayer_world(name) {
+                    self.status_line(format!("Delete world: {err}"));
                 }
             }
             UiAction::JoinWithCode(code) => {
@@ -6558,6 +6578,15 @@ impl GpuApp {
                     Some(Err(err)) => self.status_line(format!("Revoke invite: {err}")),
                 }
                 self.friend_host = None;
+            }
+            UiAction::ShowAdvancements => {
+                if self.ui.screen == Screen::Pause {
+                    self.ui.navigate(Screen::InGameHud);
+                    self.paused = false;
+                }
+                if !self.advancements_open {
+                    self.toggle_advancements();
+                }
             }
             UiAction::ShowStatistics => {
                 let stats = self.live.as_ref().map_or_else(
@@ -6637,6 +6666,128 @@ impl GpuApp {
                 self.status_line(format!("Claims: {action:?} (no claims-capable session)"));
             }
             UiAction::CloseSignEditor => self.finish_sign_editor(true),
+            UiAction::SaveCommandBlock(state) => {
+                if let Some(live) = &self.live {
+                    let mode = match state.mode {
+                        megu_ui::state::CommandBlockMode::Chain => 0,
+                        megu_ui::state::CommandBlockMode::Repeat => 1,
+                        megu_ui::state::CommandBlockMode::Impulse => 2,
+                    };
+                    let mut flags = 0u8;
+                    if state.track_output {
+                        flags |= 0x01;
+                    }
+                    if state.conditional {
+                        flags |= 0x02;
+                    }
+                    if state.always_active {
+                        flags |= 0x04;
+                    }
+                    live.send_set_command_block(
+                        state.block_pos,
+                        state.command.clone(),
+                        mode,
+                        flags,
+                    );
+                } else {
+                    self.status_line("Command block: no live session");
+                }
+            }
+            UiAction::SaveStructureBlock { state, action } => {
+                if let Some(live) = &self.live {
+                    let action_ord = match action {
+                        megu_ui::state::StructureBlockAction::Update => 0,
+                        megu_ui::state::StructureBlockAction::Save => 1,
+                        megu_ui::state::StructureBlockAction::Load => 2,
+                        megu_ui::state::StructureBlockAction::DetectSize => 3,
+                    };
+                    let mode_ord = match state.mode {
+                        megu_ui::state::StructureBlockMode::Save => 0,
+                        megu_ui::state::StructureBlockMode::Load => 1,
+                        megu_ui::state::StructureBlockMode::Corner => 2,
+                        megu_ui::state::StructureBlockMode::Data => 3,
+                    };
+                    let mirror_ord = match state.mirror {
+                        megu_ui::state::StructureMirror::None => 0,
+                        megu_ui::state::StructureMirror::LeftRight => 1,
+                        megu_ui::state::StructureMirror::FrontBack => 2,
+                    };
+                    let rotation_ord = match state.rotation {
+                        megu_ui::state::StructureRotation::None => 0,
+                        megu_ui::state::StructureRotation::Clockwise90 => 1,
+                        megu_ui::state::StructureRotation::Clockwise180 => 2,
+                        megu_ui::state::StructureRotation::Counterclockwise90 => 3,
+                    };
+                    let offset = [
+                        state.offset[0].clamp(-48, 48) as i8,
+                        state.offset[1].clamp(-48, 48) as i8,
+                        state.offset[2].clamp(-48, 48) as i8,
+                    ];
+                    let size = [
+                        state.size[0].clamp(0, 48) as i8,
+                        state.size[1].clamp(0, 48) as i8,
+                        state.size[2].clamp(0, 48) as i8,
+                    ];
+                    let seed = state.seed.trim().parse::<i64>().unwrap_or(0);
+                    let mut flags = 0u8;
+                    if state.ignore_entities {
+                        flags |= 0x01;
+                    }
+                    if state.show_air {
+                        flags |= 0x02;
+                    }
+                    if state.show_bounding_box {
+                        flags |= 0x04;
+                    }
+                    live.send_set_structure_block(
+                        state.block_pos,
+                        action_ord,
+                        mode_ord,
+                        state.name.clone(),
+                        offset,
+                        size,
+                        mirror_ord,
+                        rotation_ord,
+                        String::new(),
+                        state.integrity,
+                        seed,
+                        flags,
+                    );
+                } else {
+                    self.status_line("Structure block: no live session");
+                }
+            }
+            UiAction::SaveJigsawBlock(state) => {
+                if let Some(live) = &self.live {
+                    let joint = match state.joint {
+                        megu_ui::state::JigsawJointType::Rollable => "rollable",
+                        megu_ui::state::JigsawJointType::Aligned => "aligned",
+                    };
+                    live.send_set_jigsaw_block(
+                        state.block_pos,
+                        state.name.clone(),
+                        state.target.clone(),
+                        state.target_pool.clone(),
+                        state.final_state.clone(),
+                        joint.to_owned(),
+                        0,
+                        0,
+                    );
+                } else {
+                    self.status_line("Jigsaw block: no live session");
+                }
+            }
+            UiAction::GenerateJigsaw {
+                block_pos,
+                levels,
+                keep_jigsaws,
+            } => {
+                if let Some(live) = &self.live {
+                    live.send_jigsaw_generate(*block_pos, i32::from(*levels), *keep_jigsaws);
+                } else {
+                    self.status_line("Jigsaw generate: no live session");
+                }
+            }
             _ => {}
         }
         // Screen navigations change whether IME is allowed — settle the
@@ -9527,6 +9678,81 @@ impl GpuApp {
     /// deterministically.
     fn refresh_singleplayer_worlds(&mut self) {
         self.ui.singleplayer.worlds = list_saved_worlds(self.config.game_dir.as_deref());
+        if self
+            .ui
+            .singleplayer
+            .selected
+            .is_some_and(|i| i >= self.ui.singleplayer.worlds.len())
+        {
+            self.ui.singleplayer.selected = None;
+        }
+    }
+
+    fn saves_dir(&self) -> std::path::PathBuf {
+        self.config
+            .game_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("saves")
+    }
+
+    fn validate_safe_world_name(name: &str) -> Result<&str, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(format!("invalid world folder name: {name:?}"));
+        }
+        Ok(trimmed)
+    }
+
+    fn rename_singleplayer_world(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let old_clean = Self::validate_safe_world_name(old_name)?;
+        let new_clean = Self::validate_safe_world_name(new_name)?;
+        if old_clean == new_clean {
+            return Ok(());
+        }
+        let saves = self.saves_dir();
+        let old_path = saves.join(old_clean);
+        let new_path = saves.join(new_clean);
+        let meta = std::fs::symlink_metadata(&old_path)
+            .map_err(|e| format!("world {old_clean:?} not found: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("world {old_clean:?} is not a regular directory"));
+        }
+        if new_path.exists() {
+            return Err(format!("world {new_clean:?} already exists"));
+        }
+        std::fs::rename(&old_path, &new_path)
+            .map_err(|e| format!("failed to rename {old_clean:?} to {new_clean:?}: {e}"))?;
+        self.refresh_singleplayer_worlds();
+        self.status_line(format!("Renamed world {old_clean} to {new_clean}"));
+        Ok(())
+    }
+
+    fn delete_singleplayer_world(&mut self, name: &str) -> Result<(), String> {
+        let clean = Self::validate_safe_world_name(name)?;
+        let target = self.saves_dir().join(clean);
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|e| format!("world {clean:?} not found: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("world {clean:?} is not a regular directory"));
+        }
+        std::fs::remove_dir_all(&target)
+            .map_err(|e| format!("failed to delete world {clean:?}: {e}"))?;
+        self.refresh_singleplayer_worlds();
+        self.status_line(format!("Deleted world {clean}"));
+        Ok(())
     }
 
     /// The Multiplayer screen's server-list store under `<gameDir>`
@@ -9585,6 +9811,29 @@ impl GpuApp {
         })?;
         self.refresh_multiplayer_servers();
         self.ui.multiplayer.status = Some(format!("Saved {name}"));
+        Ok(())
+    }
+
+    /// `UiAction::EditServer`: update row `index` through the store, then
+    /// refresh the visible rows so the UI mirrors what was committed.
+    fn edit_server_entry(
+        &mut self,
+        index: usize,
+        name: &str,
+        address: &str,
+        port: u16,
+    ) -> Result<(), String> {
+        let mut store = self.server_list_store()?;
+        store.update(
+            index,
+            ServerEntry {
+                name: name.to_owned(),
+                address: address.to_owned(),
+                port,
+            },
+        )?;
+        self.refresh_multiplayer_servers();
+        self.ui.multiplayer.status = Some(format!("Updated {name}"));
         Ok(())
     }
 

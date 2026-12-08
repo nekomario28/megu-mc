@@ -913,6 +913,17 @@ fn draw_manifest_widget(
     }
 }
 
+/// Focus/outline border color respecting
+/// [`crate::vanilla_options::VanillaOptions::high_contrast`]: uses the
+/// high-visibility vanilla accent border when enabled.
+pub fn high_contrast_focus_border(opts: &crate::vanilla_options::VanillaOptions) -> UiColor {
+    if opts.high_contrast {
+        palette::ACCENT
+    } else {
+        palette::BUTTON_BORDER
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

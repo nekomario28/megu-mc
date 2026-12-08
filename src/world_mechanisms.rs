@@ -4817,6 +4817,10 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
                 .get_prop(st, "charges")
                 .and_then(|value| value.parse().ok())
                 .map(respawn_anchor_comparator),
+            "minecraft:beehive" | "minecraft:bee_nest" => reg
+                .get_prop(st, "honey_level")
+                .and_then(|value| value.parse::<u8>().ok())
+                .map(|level| level.min(BEEHIVE_MAX_HONEY_LEVEL)),
             // `CommandBlock` reads its `successCount` (clamped 0..15) through
             // the live command-block records, like vanilla's
             // `getAnalogOutputSignal`.
@@ -4857,7 +4861,28 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
         }
         VanillaBlockEntity::Beacon(_) => 0,
         VanillaBlockEntity::Conduit(_) => 0,
-        VanillaBlockEntity::Beehive(be) => be.comparator_signal(),
+        VanillaBlockEntity::Beehive(be) => {
+            // Vanilla `BeehiveBlock.getAnalogOutputSignal` reads `HONEY_LEVEL`
+            // from the block state rather than the block entity. Drop `store`
+            // before reading the world state to keep lock order clean, and fall
+            // back to the BE's own `honey_level` when no hive block sits at
+            // `pos` (isolated W-BE tests).
+            let fallback = be.comparator_signal();
+            drop(store);
+            let signal = breg()
+                .and_then(|reg| {
+                    let st = block_at_dim(dim, pos.0, pos.1, pos.2);
+                    matches!(reg.name_of(st), "minecraft:beehive" | "minecraft:bee_nest")
+                        .then(|| {
+                            reg.get_prop(st, "honey_level")
+                                .and_then(|value| value.parse::<u8>().ok())
+                                .map(|level| level.min(BEEHIVE_MAX_HONEY_LEVEL))
+                        })
+                        .flatten()
+                })
+                .unwrap_or(fallback);
+            return Some(signal);
+        }
     })
 }
 

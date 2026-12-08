@@ -2692,6 +2692,19 @@ impl ContainerScreenState {
         self.has_infinite_materials && operator_items_tab_visible(is_op, opts)
     }
 
+    /// 7-bit `PlayerModelPart` layer visibility mask for the inventory paper
+    /// doll, derived from
+    /// [`crate::vanilla_options::VanillaOptions::model_parts`].
+    pub fn paper_doll_skin_parts_mask(opts: &crate::vanilla_options::VanillaOptions) -> u8 {
+        let mut mask = 0u8;
+        for (i, enabled) in opts.model_parts.iter().enumerate() {
+            if *enabled {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
+
     /// Fill ratio (`0.0..=1.0`) of one runtime [`DynamicBarDef`], read from
     /// this screen's `DataSlot` map by the same reader the painter uses — the
     /// single `DataSlot → fill` mapping for vanilla and modded bars alike.

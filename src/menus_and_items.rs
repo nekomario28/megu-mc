@@ -18538,39 +18538,43 @@ fn live_smithing_take(
     Some(result)
 }
 
-/// The analog signal a live comparator reads at `pos`: the W-BE block-entity
-/// store first (lectern, chiseled bookshelf, jukebox, decorated pot, crafter,
-/// brewing stand, spawner), then the live block entities menus materialize,
-/// then the classic container fullness for chests, barrels, dispensers,
-/// droppers, hoppers and furnaces.
+/// The analog signal a live comparator reads at `pos`: the live block-entity
+/// store first (lectern, chiseled bookshelf, jukebox, decorated pot, crafter
+/// mutated by live interactions), then the W-BE block-entity store (and
+/// block-state analog sources like composter, respawn anchor, cauldron,
+/// beehive), then the classic container fullness for chests, barrels,
+/// dispensers, droppers, hoppers and furnaces.
 pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> Option<u8> {
-    if let Some(signal) = comparator_signal_at_be(dim, (x, y, z)) {
-        return Some(signal);
-    }
+    let live_block_id = breg().and_then(|reg| reg.block_id_of(block_at_dim(dim, x, y, z)));
     {
         let store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, entity)) = store.entries.get(&(dim, x, y, z)) {
-            return Some(match entity {
-                LiveBlockEntity::Lectern(lectern, _) => {
-                    lectern.comparator_signal().clamp(0, 15) as u8
-                }
-                LiveBlockEntity::ChiseledBookshelf(shelf) => shelf.comparator_signal(),
-                LiveBlockEntity::DecoratedPot(pot) => {
-                    let stack_limit = pot
-                        .item
-                        .as_ref()
-                        .and_then(BlockEntityItem::to_stack)
-                        .map(|stack| stack_max_of(&stack) as u8)
-                        .unwrap_or(64);
-                    pot.comparator_signal(stack_limit)
-                }
-                LiveBlockEntity::Crafter(crafter, _) => crafter.comparator_signal(),
-                LiveBlockEntity::Jukebox(box_) => box_.comparator_signal(jukebox_song_for),
-                // Stored block entities with no analog output report 0, just
-                // like their W-BE counterparts (spawner, beacon, campfire...).
-                _ => 0,
-            });
+        if let Some((stored_block_id, entity)) = store.entries.get(&(dim, x, y, z)) {
+            if *stored_block_id == 0 || Some(*stored_block_id) == live_block_id {
+                return Some(match entity {
+                    LiveBlockEntity::Lectern(lectern, _) => {
+                        lectern.comparator_signal().clamp(0, 15) as u8
+                    }
+                    LiveBlockEntity::ChiseledBookshelf(shelf) => shelf.comparator_signal(),
+                    LiveBlockEntity::DecoratedPot(pot) => {
+                        let stack_limit = pot
+                            .item
+                            .as_ref()
+                            .and_then(BlockEntityItem::to_stack)
+                            .map(|stack| stack_max_of(&stack) as u8)
+                            .unwrap_or(64);
+                        pot.comparator_signal(stack_limit)
+                    }
+                    LiveBlockEntity::Crafter(crafter, _) => crafter.comparator_signal(),
+                    LiveBlockEntity::Jukebox(box_) => box_.comparator_signal(jukebox_song_for),
+                    // Stored block entities with no analog output report 0, just
+                    // like their W-BE counterparts (spawner, beacon, campfire...).
+                    _ => 0,
+                });
+            }
         }
+    }
+    if let Some(signal) = comparator_signal_at_be(dim, (x, y, z)) {
+        return Some(signal);
     }
     let fullness = |stack: &Stack| (u32::from(stack.1), stack_max_of(stack) as u32);
     let name = breg()?.name_of(block_at_dim(dim, x, y, z));

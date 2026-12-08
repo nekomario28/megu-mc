@@ -193,8 +193,13 @@ fn delete_requires_selection_then_emits_index() {
     assert!(ui.multiplayer.status.is_some());
 
     click(&mut ui, WidgetId::MultiplayerServer(0), 1280, 720);
+    // Delete opens the Vanilla confirmation modal first, then confirms.
     assert_eq!(
         click(&mut ui, WidgetId::MultiplayerDelete, 1280, 720),
+        Vec::<UiAction>::new()
+    );
+    assert_eq!(
+        click(&mut ui, WidgetId::MultiplayerDeleteConfirm, 1280, 720),
         vec![UiAction::DeleteServer { index: 0 }]
     );
 }

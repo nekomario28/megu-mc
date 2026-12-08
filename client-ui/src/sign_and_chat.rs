@@ -1080,6 +1080,7 @@ pub struct ChatRenderOptions {
     pub chat_delay_secs: f64,
     pub auto_suggest_commands: bool,
     pub hide_matched_names: bool,
+    pub chat_links: bool,
     pub non_chat_bg_alpha: f32,
 }
 
@@ -1117,8 +1118,15 @@ impl ChatRenderOptions {
             },
             auto_suggest_commands: opts.auto_suggest_commands,
             hide_matched_names: opts.hide_matched_names,
+            chat_links: opts.chat_links,
             non_chat_bg_alpha: non_chat_background_alpha(opts),
         }
+    }
+
+    /// `true` when `line` contains an `http://` or `https://` URL and
+    /// `Options.chatLinks` is enabled.
+    pub fn contains_clickable_url(&self, line: &str) -> bool {
+        self.chat_links && (line.contains("https://") || line.contains("http://"))
     }
 
     /// `true` when chat rows must not be painted (`Hidden` or `chat_scale == 0`).

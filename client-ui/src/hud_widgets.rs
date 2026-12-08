@@ -1221,7 +1221,7 @@ impl HudWidgetsRenderer {
         // top-center stack, bottom chrome, and finally the widgets that
         // flow around everything already claimed.
         ctx.effects(&snapshot.status_effects);
-        ctx.debug(&snapshot.debug);
+        ctx.debug_with_options(&snapshot.debug, options);
         ctx.bossbars(&snapshot.bossbars);
         ctx.actionbar_with_options(snapshot.title.actionbar.as_ref(), options);
         ctx.vitals(&snapshot.vitals);
@@ -1697,11 +1697,23 @@ impl Ctx<'_> {
         }
     }
 
-    fn debug(&mut self, dbg: &F3DebugOverlay) {
+    fn debug_with_options(
+        &mut self,
+        dbg: &F3DebugOverlay,
+        options: Option<&crate::vanilla_options::VanillaOptions>,
+    ) {
         if !dbg.enabled {
             return;
         }
-        let left = debug_left_lines(dbg);
+        let reduced = options.is_some_and(|o| o.reduced_debug_info);
+        let left: Vec<String> = if reduced {
+            debug_left_lines(dbg)
+                .into_iter()
+                .filter(|line| !is_reduced_debug_hidden_line(line))
+                .collect()
+        } else {
+            debug_left_lines(dbg)
+        };
         let right = debug_right_lines(dbg);
         if left.is_empty() && right.is_empty() {
             return;
@@ -1762,6 +1774,21 @@ impl Ctx<'_> {
 /// Custom Megu branding is opt-in, matching the title-screen contract
 /// (`MEGU_CUSTOM_BRANDING=1` in `client-gpu::title_branding`): by default the
 /// debug overlay shows the player's own edition, never Megu's.
+/// Vanilla 1.21.1 `DebugScreenOverlay.showReducedDebugInfo()`: hides
+/// world-coordinate, chunk, facing, biome, light, and targeted-block lines
+/// while keeping version, FPS, memory, and hardware diagnostics visible.
+pub fn is_reduced_debug_hidden_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("XYZ:")
+        || trimmed.starts_with("Block:")
+        || trimmed.starts_with("Chunk:")
+        || trimmed.starts_with("Facing:")
+        || trimmed.starts_with("Biome:")
+        || trimmed.starts_with("Light:")
+        || trimmed.starts_with("Client Light:")
+        || trimmed.starts_with("Looking at")
+}
+
 fn custom_branding_enabled() -> bool {
     std::env::var("MEGU_CUSTOM_BRANDING").is_ok_and(|value| value == "1")
 }

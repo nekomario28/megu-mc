@@ -5554,7 +5554,52 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
                 .world_scatter(dim);
                 spawn_drop_in_dim(d, dim);
             }
+            // Vanilla `DropExperienceBlock`/`RedStoneOreBlock`/`SpawnerBlock`/
+            // `Sculk*Block.spawnAfterBreak`: spawn XP orbs on non-Silk-Touch
+            // survival breaks when `doTileDrops` is enabled.
+            if !silk_touch {
+                if let Some(reg) = crate::block_registry::breg() {
+                    let xp = block_break_experience(reg.name_of(old));
+                    if xp > 0 {
+                        xp_award_dim(dim, x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5, xp, None);
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Vanilla 1.21.1 survival block-break XP roll (`DropExperienceBlock`,
+/// `RedStoneOreBlock`, `SpawnerBlock`, `Sculk*Block`). Returns `0` for blocks
+/// that yield no XP.
+fn block_break_experience(block_name: &str) -> i32 {
+    let sample_inclusive = |min: i32, max: i32| -> i32 {
+        if max <= min {
+            min
+        } else {
+            min + world_rng::next_below((max - min + 1) as u32) as i32
+        }
+    };
+    match block_name {
+        "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => sample_inclusive(0, 2),
+        "minecraft:diamond_ore"
+        | "minecraft:deepslate_diamond_ore"
+        | "minecraft:emerald_ore"
+        | "minecraft:deepslate_emerald_ore" => sample_inclusive(3, 7),
+        "minecraft:lapis_ore" | "minecraft:deepslate_lapis_ore" | "minecraft:nether_quartz_ore" => {
+            sample_inclusive(2, 5)
+        }
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => sample_inclusive(1, 5),
+        "minecraft:nether_gold_ore" => sample_inclusive(0, 1),
+        "minecraft:spawner" => {
+            15 + world_rng::next_below(15) as i32 + world_rng::next_below(15) as i32
+        }
+        "minecraft:sculk" => 1,
+        "minecraft:sculk_catalyst"
+        | "minecraft:sculk_sensor"
+        | "minecraft:calibrated_sculk_sensor"
+        | "minecraft:sculk_shrieker" => 5,
+        _ => 0,
     }
 }
 
@@ -20188,6 +20233,178 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
             if set_block_if_dim(dim, bx, by, bz, plant, Some(cur)) {
                 note_block_update_dim(dim, bx, by, bz, plant);
             }
+        }
+        return true;
+    }
+    // `MossBlock.isValidBonemealTarget` / `performBonemeal`
+    // (`minecraft:moss_patch_bonemeal`): requires air directly above, spreads
+    // `minecraft:moss_block` onto nearby `#minecraft:moss_replaceable` surface
+    // blocks, and sprinkles moss vegetation (`short_grass`, `moss_carpet`,
+    // `tall_grass`, `azalea`, `flowering_azalea`).
+    if name == "minecraft:moss_block" && reg.is_air(block_at_dim(dim, x, y + 1, z)) {
+        let moss = reg.state_of("minecraft:moss_block", None);
+        if moss == 0 {
+            return false;
+        }
+        let short_grass = reg.state_of("minecraft:short_grass", None);
+        let moss_carpet = reg.state_of("minecraft:moss_carpet", None);
+        let tall_grass_lo = reg.state_of("minecraft:tall_grass", None);
+        let tall_grass_hi = if tall_grass_lo != 0 {
+            reg.with_prop(tall_grass_lo, "half", "upper")
+        } else {
+            0
+        };
+        let azalea = reg.state_of("minecraft:azalea", None);
+        let flowering_azalea = reg.state_of("minecraft:flowering_azalea", None);
+        let rx = 1 + world_rng::next_below(3) as i32;
+        let rz = 1 + world_rng::next_below(3) as i32;
+        for dx in -rx..=rx {
+            for dz in -rz..=rz {
+                let is_x_edge = dx.abs() == rx;
+                let is_z_edge = dz.abs() == rz;
+                if is_x_edge && is_z_edge {
+                    continue;
+                }
+                if (is_x_edge || is_z_edge) && world_rng::next_below(100) >= 75 {
+                    continue;
+                }
+                let bx = x + dx;
+                let bz = z + dz;
+                // Search vertically for the surface cell with air directly above.
+                let mut surface_y = None;
+                for dy in (-5..=1).rev() {
+                    let cy = y + dy;
+                    let cur = block_at_dim(dim, bx, cy, bz);
+                    if !reg.is_air(cur) && reg.is_air(block_at_dim(dim, bx, cy + 1, bz)) {
+                        surface_y = Some((cy, cur));
+                        break;
+                    }
+                }
+                let Some((sy, cur)) = surface_y else {
+                    continue;
+                };
+                let is_moss = if reg.name_of(cur) == "minecraft:moss_block" {
+                    true
+                } else if reg.in_tag(cur, "minecraft:moss_replaceable") {
+                    if set_block_if_dim(dim, bx, sy, bz, moss, Some(cur)) {
+                        note_block_update_dim(dim, bx, sy, bz, moss);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !is_moss || world_rng::next_below(100) >= 60 {
+                    continue;
+                }
+                let above_y = sy + 1;
+                let above = block_at_dim(dim, bx, above_y, bz);
+                if !reg.is_air(above) {
+                    continue;
+                }
+                // Weighted `minecraft:moss_vegetation` (total weight 96):
+                // short_grass 50, moss_carpet 25, tall_grass 10, azalea 7, flowering_azalea 4.
+                let roll = world_rng::next_below(96);
+                if roll < 50 && short_grass != 0 {
+                    if set_block_if_dim(dim, bx, above_y, bz, short_grass, Some(above)) {
+                        note_block_update_dim(dim, bx, above_y, bz, short_grass);
+                    }
+                } else if roll < 75 && moss_carpet != 0 {
+                    if set_block_if_dim(dim, bx, above_y, bz, moss_carpet, Some(above)) {
+                        note_block_update_dim(dim, bx, above_y, bz, moss_carpet);
+                    }
+                } else if roll < 85
+                    && tall_grass_lo != 0
+                    && tall_grass_hi != 0
+                    && reg.is_air(block_at_dim(dim, bx, above_y + 1, bz))
+                {
+                    let above2 = block_at_dim(dim, bx, above_y + 1, bz);
+                    if set_block_if_dim(dim, bx, above_y, bz, tall_grass_lo, Some(above)) {
+                        note_block_update_dim(dim, bx, above_y, bz, tall_grass_lo);
+                        if set_block_if_dim(dim, bx, above_y + 1, bz, tall_grass_hi, Some(above2)) {
+                            note_block_update_dim(dim, bx, above_y + 1, bz, tall_grass_hi);
+                        }
+                    }
+                } else if roll < 92 && azalea != 0 {
+                    if set_block_if_dim(dim, bx, above_y, bz, azalea, Some(above)) {
+                        note_block_update_dim(dim, bx, above_y, bz, azalea);
+                    }
+                } else if flowering_azalea != 0
+                    && set_block_if_dim(dim, bx, above_y, bz, flowering_azalea, Some(above))
+                {
+                    note_block_update_dim(dim, bx, above_y, bz, flowering_azalea);
+                }
+            }
+        }
+        return true;
+    }
+    // `AzaleaBlock.isValidBonemealTarget` / `isBonemealSuccess` (45%) /
+    // `performBonemeal` (`minecraft:azalea_tree`): rooted dirt below, bending
+    // oak-log trunk, and random-spread azalea/flowering-azalea leaves canopy.
+    if matches!(name, "minecraft:azalea" | "minecraft:flowering_azalea")
+        && reg.is_air(block_at_dim(dim, x, y + 1, z))
+    {
+        if world_rng::next_below(100) >= 45 {
+            return true;
+        }
+        let headroom = (1..=4).all(|dy| reg.is_air(block_at_dim(dim, x, y + dy, z)));
+        if !headroom {
+            return true;
+        }
+        let log = reg.state_of("minecraft:oak_log", None);
+        let mut azalea_leaves = reg.state_of("minecraft:azalea_leaves", None);
+        let mut flowering_leaves = reg.state_of("minecraft:flowering_azalea_leaves", None);
+        for leaves in [&mut azalea_leaves, &mut flowering_leaves] {
+            if *leaves != 0 {
+                if reg.get_prop(*leaves, "persistent").is_some() {
+                    *leaves = reg.with_prop(*leaves, "persistent", "false");
+                }
+                if reg.get_prop(*leaves, "distance").is_some() {
+                    *leaves = reg.with_prop(*leaves, "distance", "1");
+                }
+            }
+        }
+        if log == 0 || azalea_leaves == 0 {
+            return false;
+        }
+        let rooted_dirt = reg.state_of("minecraft:rooted_dirt", None);
+        let below = block_at_dim(dim, x, y - 1, z);
+        if rooted_dirt != 0
+            && (reg.in_tag(below, "minecraft:dirt") || reg.in_tag(below, "minecraft:moss_replaceable"))
+            && set_block_if_dim(dim, x, y - 1, z, rooted_dirt, Some(below))
+        {
+            note_block_update_dim(dim, x, y - 1, z, rooted_dirt);
+        }
+        let set_tree_block = |bx: i32, by: i32, bz: i32, st: u32| {
+            let cur = block_at_dim(dim, bx, by, bz);
+            if reg.is_air(cur) || (bx == x && by == y && bz == z) {
+                set_block_dim(dim, bx, by, bz, st);
+                note_block_update_dim(dim, bx, by, bz, st);
+            }
+        };
+        let height = 4 + world_rng::next_below(3) as i32;
+        for dy in 0..height {
+            set_tree_block(x, y + dy, z, log);
+        }
+        let (bdx, bdz) = [(1, 0), (-1, 0), (0, 1), (0, -1)][world_rng::next_below(4) as usize];
+        let bend_len = 1 + world_rng::next_below(2) as i32;
+        for step in 1..=bend_len {
+            set_tree_block(x + bdx * step, y + height - 1, z + bdz * step, log);
+        }
+        let anchor_x = x + bdx * bend_len;
+        let anchor_y = y + height - 1;
+        let anchor_z = z + bdz * bend_len;
+        for _ in 0..50 {
+            let lx = anchor_x + world_rng::next_below(4) as i32 - world_rng::next_below(4) as i32;
+            let ly = anchor_y + world_rng::next_below(2) as i32 - world_rng::next_below(2) as i32;
+            let lz = anchor_z + world_rng::next_below(4) as i32 - world_rng::next_below(4) as i32;
+            let leaf = if flowering_leaves != 0 && world_rng::next_below(4) == 0 {
+                flowering_leaves
+            } else {
+                azalea_leaves
+            };
+            set_tree_block(lx, ly, lz, leaf);
         }
         return true;
     }

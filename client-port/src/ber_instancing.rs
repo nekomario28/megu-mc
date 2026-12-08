@@ -1438,6 +1438,19 @@ pub enum VanillaBerExtendedState {
         front_lines: u8,
         back_lines: u8,
     },
+    /// Dedicated `HangingSignRenderer` (`ghj`) state: `14×10×2` wooden board
+    /// suspended by parallel ceiling chains (`wall == false, attached == false`),
+    /// converging V-chains (`wall == false, attached == true`), or a horizontal
+    /// wall crossbar plank + short chains (`wall == true`).
+    HangingSign {
+        wall: bool,
+        attached: bool,
+        glowing: bool,
+        facing_yaw: f32,
+        dye: BerDyeColor,
+        front_lines: u8,
+        back_lines: u8,
+    },
     Banner { wall: bool, sway_rad: f32, facing_yaw: f32, dye: BerDyeColor },
     Bell { mount: BerBellMount, facing: VanillaBerFacing, swing_rad: f32 },
     EnchantingTable { facing_yaw: f32, book_yaw_rad: f32, page_open: f32 },
@@ -1503,7 +1516,9 @@ impl VanillaBerExtendedState {
             Self::Chest { .. } => VanillaBerExtendedKind::Chest,
             Self::ShulkerBox { .. } => VanillaBerExtendedKind::ShulkerBox,
             Self::Bed { .. } => VanillaBerExtendedKind::Bed,
-            Self::Sign { .. } | Self::SignText { .. } => VanillaBerExtendedKind::Sign,
+            Self::Sign { .. } | Self::SignText { .. } | Self::HangingSign { .. } => {
+                VanillaBerExtendedKind::Sign
+            }
             Self::Banner { .. } => VanillaBerExtendedKind::Banner,
             Self::Bell { .. } => VanillaBerExtendedKind::Bell,
             Self::EnchantingTable { .. } => VanillaBerExtendedKind::EnchantingTable,
@@ -1935,16 +1950,37 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::Sign { wall, hanging, glowing, facing_yaw } => {
-            ber_sign_body(&mut mesh, wall, hanging);
-            let text = if glowing { 31 } else { 30 };
-            ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+            if hanging {
+                ber_hanging_sign_geometry(&mut mesh, wall, false, glowing);
+            } else {
+                ber_sign_body(&mut mesh, wall, false);
+                let text = if glowing { 31 } else { 30 };
+                ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+            }
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::SignText { wall, hanging, glowing, facing_yaw, dye, front_lines, back_lines } => {
-            ber_sign_body(&mut mesh, wall, hanging);
-            let text = if glowing { 31 } else { 30 };
-            ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+            if hanging {
+                ber_hanging_sign_geometry(&mut mesh, wall, false, glowing);
+            } else {
+                ber_sign_body(&mut mesh, wall, false);
+                let text = if glowing { 31 } else { 30 };
+                ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+            }
             ber_sign_text_boards(&mut mesh, hanging, dye, front_lines, back_lines, glowing);
+            ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
+        }
+        VanillaBerExtendedState::HangingSign {
+            wall,
+            attached,
+            glowing,
+            facing_yaw,
+            dye,
+            front_lines,
+            back_lines,
+        } => {
+            ber_hanging_sign_geometry(&mut mesh, wall, attached, glowing);
+            ber_sign_text_boards(&mut mesh, true, dye, front_lines, back_lines, glowing);
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::Banner { wall, sway_rad, facing_yaw, dye } => {
@@ -2272,13 +2308,50 @@ fn ber_part_z_chain(mesh: &mut ExtrudedMesh, x: f32, y0: f32, y1: f32) {
     ber_box(mesh, [x + 0.025 - 0.012, (y0 + y1) * 0.5, 0.47], [x + 0.025 + 0.012, y1, 0.53], 32);
 }
 
-/// The wooden sign body shared by [`VanillaBerExtendedState::Sign`] and
-/// [`VanillaBerExtendedState::SignText`]: post/base for standing signs, wall
-/// bracket for wall signs, and the hanging chains.
+/// Dedicated `HangingSignRenderer` (`ghj`) geometry: the `14×10×2` model-pixel
+/// wooden board (`x = 1/16..15/16`, `y = 0..10/16`, `z = 7/16..9/16`) plus
+/// either the wall crossbar plank (`16×2×4` at `y = 14/16..1`) with two short
+/// vertical chains, ceiling parallel chains (`y = 10/16..1`), or converging
+/// ceiling V-chains (`attached == true`).
+fn ber_hanging_sign_geometry(mesh: &mut ExtrudedMesh, wall: bool, attached: bool, glowing: bool) {
+    let board_tint = if glowing { 31 } else { 30 };
+    // `HangingSignModel.board`: 14×10×2 model pixels centered in X and Z.
+    ber_box(mesh, [0.0625, 0.0, 0.4375], [0.9375, 0.625, 0.5625], board_tint);
+    if wall {
+        // `HangingSignModel.plank`: 16×2×4 crossbar across the top of the block.
+        ber_box(mesh, [0.0, 0.875, 0.375], [1.0, 1.0, 0.625], 32);
+        // Short vertical suspension chains from board top (`y = 0.625`) to plank (`y = 0.875`).
+        for x in [0.1875_f32, 0.8125_f32] {
+            ber_part_z_chain(mesh, x, 0.625, 0.875);
+        }
+    } else if attached {
+        // `HangingSignModel.vChains`: two angled chains converging from the board
+        // anchors (`x = 0.1875 / 0.8125, y = 0.625`) up to the ceiling center (`0.5, 1.0`).
+        let mut left_chain = ExtrudedMesh::new();
+        ber_part_z_chain(&mut left_chain, 0.1875, 0.625, 1.08);
+        ber_rotate_z(&mut left_chain, -0.68, [0.1875, 0.625, 0.5]);
+        mesh.append(&left_chain);
+
+        let mut right_chain = ExtrudedMesh::new();
+        ber_part_z_chain(&mut right_chain, 0.8125, 0.625, 1.08);
+        ber_rotate_z(&mut right_chain, 0.68, [0.8125, 0.625, 0.5]);
+        mesh.append(&right_chain);
+    } else {
+        // `HangingSignModel.normalChains`: parallel vertical chains from board top
+        // (`y = 0.625`) up to the ceiling (`y = 1.0`).
+        for x in [0.1875_f32, 0.8125_f32] {
+            ber_part_z_chain(mesh, x, 0.625, 1.0);
+        }
+    }
+}
+
+/// The wooden sign body shared by standing and wall [`VanillaBerExtendedState::Sign`]
+/// and [`VanillaBerExtendedState::SignText`]: post/base for standing signs and
+/// wall bracket for wall signs.
 fn ber_sign_body(mesh: &mut ExtrudedMesh, wall: bool, hanging: bool) {
     if hanging {
-        for x in [0.32, 0.66] {
-            ber_part_z_chain(mesh, x, 0.71, 0.92);
+        for x in [0.1875_f32, 0.8125_f32] {
+            ber_part_z_chain(mesh, x, 0.625, 1.0);
         }
     } else if wall {
         ber_box(mesh, [0.44, 0.49, 0.34], [0.56, 0.58, 0.455], 32);
@@ -2288,7 +2361,19 @@ fn ber_sign_body(mesh: &mut ExtrudedMesh, wall: bool, hanging: bool) {
     }
 }
 
-/// Front and back text carrier quads for [`VanillaBerExtendedState::SignText`].
+/// Board face geometry parameters `(front_z, back_z, y_center, max_board_width)`
+/// for standing/wall signs (`hanging == false`) vs dedicated hanging signs
+/// (`hanging == true`).
+fn sign_text_plane_bounds(hanging: bool) -> (f32, f32, f32, f32) {
+    if hanging {
+        (0.5645, 0.4355, 0.3125, 0.84)
+    } else {
+        (0.547, 0.453, 0.57, 0.56)
+    }
+}
+
+/// Front and back text carrier quads for [`VanillaBerExtendedState::SignText`]
+/// and [`VanillaBerExtendedState::HangingSign`].
 ///
 /// `SignRenderer.renderSignText` (`ghn`/`ghj`) draws each side's lines on a
 /// plane just proud of the board face: the pose chain is
@@ -2296,10 +2381,11 @@ fn ber_sign_body(mesh: &mut ExtrudedMesh, wall: bool, hanging: bool) {
 /// offset)` (`exc(0, -0.32, 0.073)` then `scale(0.015625*c, -0.015625*c,
 /// 0.015625*c)`). The rig's board is already authored in the 0..1 block frame
 /// facing +z, so the carrier is emitted directly on the board faces: front at
-/// `z = 0.547`, back at `z = 0.453`, each spanning the vanilla width budget
-/// clamped to the board and `lines * lineHeight` of vertical room centred on
-/// the board. `glowing` selects the fullbright dye lane (`213 + dye`, clear of
-/// the `BER_MAT_END_*` 210-212 block); plain text uses `dye.tint_index()`.
+/// `z = 0.547` (`0.5645` for hanging), back at `z = 0.453` (`0.4355` for
+/// hanging), each spanning the vanilla width budget clamped to the board and
+/// `lines * lineHeight` of vertical room centred on the board. `glowing`
+/// selects the fullbright dye lane (`213 + dye`, clear of the `BER_MAT_END_*`
+/// 210-212 block); plain text uses `dye.tint_index()`.
 fn ber_sign_text_boards(
     mesh: &mut ExtrudedMesh,
     hanging: bool,
@@ -2314,18 +2400,19 @@ fn ber_sign_text_boards(
     } else {
         dye.tint_index()
     };
-    let width = (metrics.max_width_px * metrics.px_to_block).min(0.56);
+    let (front_z, back_z, y_center, max_board_width) = sign_text_plane_bounds(hanging);
+    let width = (metrics.max_width_px * metrics.px_to_block).min(max_board_width);
     let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     for (lines, z, front) in [
-        (front_lines.min(4), 0.547, true),
-        (back_lines.min(4), 0.453, false),
+        (front_lines.min(4), front_z, true),
+        (back_lines.min(4), back_z, false),
     ] {
         if lines == 0 {
             continue;
         }
         let height = f32::from(lines) * metrics.line_height_px * metrics.px_to_block;
-        let y0 = 0.57 - height * 0.5;
-        let y1 = 0.57 + height * 0.5;
+        let y0 = y_center - height * 0.5;
+        let y1 = y_center + height * 0.5;
         let x0 = 0.5 - width * 0.5;
         let x1 = 0.5 + width * 0.5;
         let points = if front {
@@ -2335,6 +2422,125 @@ fn ber_sign_text_boards(
         };
         ber_face(mesh, points, uv, tint);
     }
+}
+
+/// Vanilla 16×16 bitmap font atlas UV quad (`minecraft:font/ascii.png`) for a
+/// single character. Non-Latin-1 codepoints map to the '?' fallback glyph
+/// (`0x3F`) so callers always receive valid `0.0..=1.0` atlas coordinates.
+pub fn sign_font_glyph_uv(ch: char) -> [[f32; 2]; 4] {
+    let code = u32::from(ch);
+    let idx = if (0x20..=0xFF).contains(&code) {
+        code
+    } else {
+        u32::from(b'?')
+    };
+    let col = (idx % 16) as f32;
+    let row = (idx / 16) as f32;
+    let step = 1.0 / 16.0;
+    let u0 = col * step;
+    let u1 = (col + 1.0) * step;
+    let v0 = row * step;
+    let v1 = (row + 1.0) * step;
+    [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]
+}
+
+/// Proportional advance width in font pixels matching Vanilla's default bitmap
+/// font (`ascii.png`), including the 1 px inter-glyph gap.
+pub fn sign_glyph_advance_px(ch: char) -> f32 {
+    match ch {
+        ' ' => 4.0,
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | '|' => 2.0,
+        '`' | 'l' => 3.0,
+        '"' | '(' | ')' | '*' | 'I' | '[' | ']' | 't' | '{' | '}' => 4.0,
+        '<' | '>' | 'f' | 'k' => 5.0,
+        '@' | '~' => 7.0,
+        _ => 6.0,
+    }
+}
+
+/// Emit per-character textured glyph quads for sign text lines on the front
+/// (`+z`) and back (`-z`) planes of a regular or hanging sign, ready for
+/// `minecraft:font/ascii.png` atlas binding.
+///
+/// Replaces solid blank text strips with character-spaced glyph quads:
+/// whitespace advances the pen without emitting a quad, each line is
+/// horizontally centered within [`SignTextMetrics::max_width_px`] and clipped
+/// to the vanilla width budget, and glowing text rides the fullbright dye lane
+/// (`213 + dye`). Returns the number of glyph quads emitted.
+pub fn ber_sign_text_glyph_quads(
+    mesh: &mut ExtrudedMesh,
+    hanging: bool,
+    dye: BerDyeColor,
+    front_lines: &[&str],
+    back_lines: &[&str],
+    glowing: bool,
+) -> usize {
+    let metrics = sign_text_metrics(hanging);
+    let tint = if glowing {
+        213 + dye as i32
+    } else {
+        dye.tint_index()
+    };
+    let (front_z, back_z, y_center, max_board_width) = sign_text_plane_bounds(hanging);
+    let max_width_px = metrics.max_width_px.min(max_board_width / metrics.px_to_block);
+    let glyph_height = 8.0 * metrics.px_to_block;
+    let line_step = metrics.line_height_px * metrics.px_to_block;
+    let mut emitted = 0_usize;
+
+    for (lines, z, front) in [(front_lines, front_z, true), (back_lines, back_z, false)] {
+        let clamped_len = lines.len().min(4);
+        if clamped_len == 0 {
+            continue;
+        }
+        let block_height = clamped_len as f32 * line_step;
+        let top_y = y_center + block_height * 0.5;
+        for (row_idx, line) in lines.iter().take(4).enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut line_width_px = 0.0_f32;
+            let mut visible_chars = 0_usize;
+            for ch in line.chars() {
+                let adv = sign_glyph_advance_px(ch);
+                if line_width_px + adv > max_width_px {
+                    break;
+                }
+                line_width_px += adv;
+                visible_chars += 1;
+            }
+            if visible_chars == 0 || line_width_px <= 0.0 {
+                continue;
+            }
+            let y1 = top_y - row_idx as f32 * line_step;
+            let y0 = y1 - glyph_height;
+            let mut pen_px = -line_width_px * 0.5;
+            for ch in line.chars().take(visible_chars) {
+                let adv = sign_glyph_advance_px(ch);
+                if !ch.is_whitespace() {
+                    let glyph_w_px = (adv - 1.0).max(1.0);
+                    let uvs = sign_font_glyph_uv(ch);
+                    let (points, quad_uvs) = if front {
+                        let x0 = 0.5 + pen_px * metrics.px_to_block;
+                        let x1 = 0.5 + (pen_px + glyph_w_px) * metrics.px_to_block;
+                        ([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]], uvs)
+                    } else {
+                        // Back face reads left-to-right when viewed from `-z`,
+                        // so pen advances toward `-x`.
+                        let x1 = 0.5 - pen_px * metrics.px_to_block;
+                        let x0 = 0.5 - (pen_px + glyph_w_px) * metrics.px_to_block;
+                        (
+                            [[x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z]],
+                            uvs,
+                        )
+                    };
+                    ber_face(mesh, points, quad_uvs, tint);
+                    emitted += 1;
+                }
+                pen_px += adv;
+            }
+        }
+    }
+    emitted
 }
 
 
@@ -5421,4 +5627,119 @@ fn particle_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
         return None;
     }
     Some(v.map(|c| c / length))
+}
+
+#[cfg(test)]
+mod hanging_sign_tests {
+    use super::*;
+
+    fn mesh_y_bounds(mesh: &ExtrudedMesh) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for quad in &mesh.quads {
+            for p in &quad.positions {
+                lo = lo.min(p[1]);
+                hi = hi.max(p[1]);
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn hanging_sign_variants_emit_dedicated_board_chains_and_wall_plank() {
+        let ceiling_parallel = build_extended_ber_mesh(
+            VanillaBerExtendedKind::Sign,
+            VanillaBerExtendedState::HangingSign {
+                wall: false,
+                attached: false,
+                glowing: false,
+                facing_yaw: 0.0,
+                dye: BerDyeColor::Black,
+                front_lines: 2,
+                back_lines: 0,
+            },
+        );
+        let ceiling_v = build_extended_ber_mesh(
+            VanillaBerExtendedKind::Sign,
+            VanillaBerExtendedState::HangingSign {
+                wall: false,
+                attached: true,
+                glowing: false,
+                facing_yaw: 0.0,
+                dye: BerDyeColor::Black,
+                front_lines: 2,
+                back_lines: 0,
+            },
+        );
+        let wall_hanging = build_extended_ber_mesh(
+            VanillaBerExtendedKind::Sign,
+            VanillaBerExtendedState::HangingSign {
+                wall: true,
+                attached: false,
+                glowing: false,
+                facing_yaw: 0.0,
+                dye: BerDyeColor::Black,
+                front_lines: 2,
+                back_lines: 0,
+            },
+        );
+        // Wall hanging sign adds the top crossbar plank (6 extra quads over parallel ceiling chains).
+        assert_eq!(wall_hanging.quads.len(), ceiling_parallel.quads.len() + 6);
+        assert_eq!(ceiling_v.quads.len(), ceiling_parallel.quads.len());
+
+        // Dedicated hanging board sits at y = 0.0..0.625, spanning x = 0.0625..0.9375.
+        let (lo_y, hi_y) = mesh_y_bounds(&wall_hanging);
+        assert!(lo_y.abs() < 1e-5, "hanging board bottom at y=0, got {lo_y}");
+        assert!((hi_y - 1.0).abs() < 1e-5, "wall plank top at y=1, got {hi_y}");
+
+        // Legacy `Sign { hanging: true, .. }` routes through the same dedicated geometry.
+        let legacy_hanging = build_extended_ber_mesh(
+            VanillaBerExtendedKind::Sign,
+            VanillaBerExtendedState::Sign {
+                wall: true,
+                hanging: true,
+                glowing: false,
+                facing_yaw: 0.0,
+            },
+        );
+        let standing = build_extended_ber_mesh(
+            VanillaBerExtendedKind::Sign,
+            VanillaBerExtendedState::Sign {
+                wall: false,
+                hanging: false,
+                glowing: false,
+                facing_yaw: 0.0,
+            },
+        );
+        assert_ne!(legacy_hanging.quads.len(), standing.quads.len());
+    }
+
+    #[test]
+    fn sign_glyph_quads_generate_atlas_uvs_and_skip_whitespace() {
+        let uv_a = sign_font_glyph_uv('A');
+        // 'A' is 0x41 -> col 1, row 4 in the 16×16 ascii.png grid.
+        assert!((uv_a[0][0] - 1.0 / 16.0).abs() < 1e-6);
+        assert!((uv_a[1][0] - 2.0 / 16.0).abs() < 1e-6);
+        assert!((uv_a[2][1] - 4.0 / 16.0).abs() < 1e-6);
+        assert!((uv_a[0][1] - 5.0 / 16.0).abs() < 1e-6);
+
+        let mut mesh = ExtrudedMesh::new();
+        let emitted = ber_sign_text_glyph_quads(
+            &mut mesh,
+            true,
+            BerDyeColor::Cyan,
+            &["Hi A", "   ", "B"],
+            &["OK"],
+            true,
+        );
+        // "Hi A" (3 non-space) + "B" (1) + "OK" (2) = 6 glyph quads.
+        assert_eq!(emitted, 6);
+        assert_eq!(mesh.quads.len(), 6);
+        let glow_tint = 213 + BerDyeColor::Cyan as i32;
+        assert!(mesh.quads.iter().all(|q| q.tint_index == glow_tint));
+        let front_count = mesh.quads.iter().filter(|q| q.normal[2] > 0.9).count();
+        let back_count = mesh.quads.iter().filter(|q| q.normal[2] < -0.9).count();
+        assert_eq!(front_count, 4);
+        assert_eq!(back_count, 2);
+    }
 }

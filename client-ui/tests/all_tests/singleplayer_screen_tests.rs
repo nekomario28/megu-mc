@@ -52,6 +52,12 @@ fn world_row_click_plays_that_world() {
     ui.singleplayer.worlds = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
     ui.navigate(Screen::Singleplayer);
 
+    // Vanilla singleplayer list: first click selects the world, second click plays it.
+    assert_eq!(
+        click(&mut ui, WidgetId::SingleplayerWorld(0), w, h),
+        Vec::<UiAction>::new()
+    );
+    assert_eq!(ui.singleplayer.selected, Some(0));
     assert_eq!(
         click(&mut ui, WidgetId::SingleplayerWorld(0), w, h),
         vec![UiAction::PlayWorld {
@@ -59,6 +65,11 @@ fn world_row_click_plays_that_world() {
             seed: None
         }]
     );
+    assert_eq!(
+        click(&mut ui, WidgetId::SingleplayerWorld(2), w, h),
+        Vec::<UiAction>::new()
+    );
+    assert_eq!(ui.singleplayer.selected, Some(2));
     assert_eq!(
         click(&mut ui, WidgetId::SingleplayerWorld(2), w, h),
         vec![UiAction::PlayWorld {

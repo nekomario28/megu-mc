@@ -599,6 +599,9 @@ fn build_ctx<'a>(
         Screen::Disconnected => disconnected(&mut ctx),
         Screen::Pause => pause(&mut ctx),
         Screen::CrashRecovery => crash(&mut ctx),
+        Screen::CommandBlock => command_block(&mut ctx),
+        Screen::StructureBlock => structure_block(&mut ctx),
+        Screen::JigsawBlock => jigsaw_block(&mut ctx),
     }
     if state.modal.is_some() {
         ctx.regions.clear();
@@ -1539,6 +1542,17 @@ const CREATE_ROW_H: i32 = 20;
 const CREATE_BLOCK_H: i32 = 96;
 
 fn singleplayer(ctx: &mut Ctx) {
+    match ctx.state.singleplayer.sub_view {
+        crate::state::SingleplayerSubView::EditWorld(index) => {
+            singleplayer_edit_world(ctx, index);
+            return;
+        }
+        crate::state::SingleplayerSubView::ConfirmDeleteWorld(index) => {
+            singleplayer_confirm_delete(ctx, index);
+            return;
+        }
+        crate::state::SingleplayerSubView::List => {}
+    }
     ctx.menu_background();
     let lang = ctx.lang;
     let cx = ctx.w / 2;
@@ -1610,7 +1624,26 @@ fn singleplayer(ctx: &mut Ctx) {
         // Vanilla rows carry no button chrome: a 32×32 world-icon tile
         // and the name sit straight on the backdrop, with a wash on the
         // pointed row.
-        if ctx.hovered(id) {
+        let is_selected = ctx.state.singleplayer.selected == Some(scroll + row);
+        if is_selected {
+            let border = crate::vanilla_widgets::high_contrast_focus_border(
+                &ctx.state.settings.vanilla,
+            );
+            ctx.fill(
+                rect.x - 2,
+                rect.y,
+                (rect.w + 4) as i32,
+                rect.h as i32,
+                UiColor::rgba(255, 255, 255, 36),
+            );
+            ctx.border(
+                rect.x - 2,
+                rect.y,
+                (rect.w + 4) as i32,
+                rect.h as i32,
+                border,
+            );
+        } else if ctx.hovered(id) {
             ctx.fill(
                 rect.x - 2,
                 rect.y,
@@ -1756,6 +1789,18 @@ fn singleplayer(ctx: &mut Ctx) {
         "新しいワールド",
     );
     ctx.tr_button_unchecked(
+        WidgetId::SingleplayerEdit,
+        lr(cx - 2, ctx.h - 28, 38, CREATE_ROW_H),
+        "Edit",
+        "編集",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerDelete,
+        lr(cx + 38, ctx.h - 28, 42, CREATE_ROW_H),
+        "Delete",
+        "削除",
+    );
+    ctx.tr_button_unchecked(
         WidgetId::SingleplayerBack,
         lr(cx + 82, ctx.h - 28, 72, CREATE_ROW_H),
         "Cancel",
@@ -1763,7 +1808,117 @@ fn singleplayer(ctx: &mut Ctx) {
     );
 }
 
+fn singleplayer_edit_world(ctx: &mut Ctx, index: usize) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let cy = (ctx.h / 2).max(60);
+    let world_name = ctx
+        .state
+        .singleplayer
+        .worlds
+        .get(index)
+        .map(String::as_str)
+        .unwrap_or("");
+    ctx.ctext(cx, 20, 1, pal::TEXT, tr(lang, "Edit World", "ワールドを編集"));
+    ctx.ctext(cx, 36, 1, pal::TEXT_DIM, world_name);
+    let fw = 200.min(ctx.w - 16).max(80);
+    ctx.text(
+        cx - fw / 2,
+        cy - 28,
+        1,
+        pal::TEXT_DIM,
+        tr(lang, "World Name", "ワールド名"),
+    );
+    ctx.textfield(
+        WidgetId::SingleplayerEditNameField,
+        lr(cx - fw / 2, cy - 16, fw, 20),
+        &ctx.state.singleplayer.edit_name_text,
+        ctx.state.singleplayer.edit_name_field_active(),
+        "",
+    );
+    if let Some(status) = &ctx.state.title_status {
+        ctx.hud_ctext(cx, cy + 10, 1, pal::WARNING, status, 56);
+    }
+    let bw = ((fw - 8) / 2).max(40);
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerEditSave,
+        lr(cx - fw / 2, cy + 26, bw, 20),
+        "Save",
+        "保存",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerEditCancel,
+        lr(cx - fw / 2 + bw + 8, cy + 26, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn singleplayer_confirm_delete(ctx: &mut Ctx, index: usize) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let cy = (ctx.h / 2).max(60);
+    let world_name = ctx
+        .state
+        .singleplayer
+        .worlds
+        .get(index)
+        .map(String::as_str)
+        .unwrap_or("");
+    ctx.ctext(
+        cx,
+        cy - 34,
+        1,
+        pal::TEXT,
+        tr(
+            lang,
+            "Are you sure you want to delete this world?",
+            "このワールドを削除してもよろしいですか？",
+        ),
+    );
+    let warn = format!(
+        "'{}' {}",
+        world_name,
+        tr(
+            lang,
+            "will be lost forever! (A long time!)",
+            "は永遠に失われます！（本当に長い間！）"
+        )
+    );
+    ctx.hud_ctext(cx, cy - 16, 1, pal::WARNING, &warn, 64);
+    let bw = 96.min((ctx.w - 24) / 2).max(40);
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerDeleteConfirm,
+        lr(cx - bw - 4, cy + 12, bw, 20),
+        "Delete",
+        "削除",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::SingleplayerDeleteCancel,
+        lr(cx + 4, cy + 12, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
 fn multiplayer(ctx: &mut Ctx) {
+    match ctx.state.multiplayer.sub_view {
+        crate::state::MultiplayerSubView::DirectConnect => {
+            multiplayer_direct_connect(ctx);
+            return;
+        }
+        crate::state::MultiplayerSubView::EditServer(index) => {
+            multiplayer_edit_server(ctx, index);
+            return;
+        }
+        crate::state::MultiplayerSubView::ConfirmDeleteServer(index) => {
+            multiplayer_confirm_delete(ctx, index);
+            return;
+        }
+        crate::state::MultiplayerSubView::List => {}
+    }
     ctx.menu_background();
     let lang = ctx.lang;
     let cx = ctx.w / 2;
@@ -1949,15 +2104,18 @@ fn multiplayer(ctx: &mut Ctx) {
         ctx.state.multiplayer.address_field_active(),
         tr(lang, "host:port", "ホスト:ポート"),
     );
-    let bw = ((pw - 8) / 3).max(24);
+    let gap = 3;
+    let bw = ((pw - gap * 4) / 5).max(20);
     let by = direct_top + 34;
     let actions = [
         (WidgetId::MultiplayerJoin, tr(lang, "Join", "参加")),
+        (WidgetId::MultiplayerDirectConnect, tr(lang, "Direct", "直接接続")),
         (WidgetId::MultiplayerAdd, tr(lang, "Add", "追加")),
+        (WidgetId::MultiplayerEdit, tr(lang, "Edit", "編集")),
         (WidgetId::MultiplayerDelete, tr(lang, "Delete", "削除")),
     ];
     for (i, (id, label)) in actions.into_iter().enumerate() {
-        ctx.btn(id, lr(px + i as i32 * (bw + 4), by, bw, 18), label);
+        ctx.btn(id, lr(px + i as i32 * (bw + gap), by, bw, 18), label);
     }
     ctx.band_top = i32::MAX;
 
@@ -1977,6 +2135,505 @@ fn multiplayer(ctx: &mut Ctx) {
         lr(cx - 50, ctx.h - 30, 100, 20),
         "Back",
         "戻る",
+    );
+}
+
+fn multiplayer_direct_connect(ctx: &mut Ctx) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let cy = (ctx.h / 2).max(60);
+    ctx.ctext(
+        cx,
+        20,
+        1,
+        pal::TEXT,
+        tr(lang, "Direct Connection", "直接接続"),
+    );
+    let fw = 200.min(ctx.w - 16).max(80);
+    ctx.text(
+        cx - fw / 2,
+        cy - 28,
+        1,
+        pal::TEXT_DIM,
+        tr(lang, "Server Address", "サーバーアドレス"),
+    );
+    ctx.textfield(
+        WidgetId::MultiplayerAddressField,
+        lr(cx - fw / 2, cy - 16, fw, 20),
+        &ctx.state.multiplayer.address_text,
+        ctx.state.multiplayer.address_field_active(),
+        tr(lang, "host:port", "ホスト:ポート"),
+    );
+    if let Some(status) = &ctx.state.multiplayer.status {
+        ctx.hud_ctext(cx, cy + 10, 1, pal::WARNING, status, 56);
+    }
+    let bw = ((fw - 8) / 2).max(40);
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerDirectJoin,
+        lr(cx - fw / 2, cy + 26, bw, 20),
+        "Join Server",
+        "サーバーに接続",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerDirectCancel,
+        lr(cx - fw / 2 + bw + 8, cy + 26, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn multiplayer_edit_server(ctx: &mut Ctx, index: usize) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let cy = (ctx.h / 2).max(70);
+    ctx.ctext(
+        cx,
+        20,
+        1,
+        pal::TEXT,
+        tr(lang, "Edit Server Info", "サーバー情報の編集"),
+    );
+    let fw = 200.min(ctx.w - 16).max(80);
+    let x0 = cx - fw / 2;
+    ctx.text(
+        x0,
+        cy - 44,
+        1,
+        pal::TEXT_DIM,
+        tr(lang, "Server Name", "サーバー名"),
+    );
+    ctx.textfield(
+        WidgetId::MultiplayerEditNameField,
+        lr(x0, cy - 32, fw, 20),
+        &ctx.state.multiplayer.edit_name_text,
+        ctx.state.multiplayer.edit_name_field_active(),
+        ctx.state
+            .multiplayer
+            .servers
+            .get(index)
+            .map(|e| e.name.as_str())
+            .unwrap_or(""),
+    );
+    ctx.text(
+        x0,
+        cy - 6,
+        1,
+        pal::TEXT_DIM,
+        tr(lang, "Server Address", "サーバーアドレス"),
+    );
+    ctx.textfield(
+        WidgetId::MultiplayerEditAddressField,
+        lr(x0, cy + 6, fw, 20),
+        &ctx.state.multiplayer.edit_address_text,
+        ctx.state.multiplayer.edit_address_field_active(),
+        tr(lang, "host:port", "ホスト:ポート"),
+    );
+    if let Some(status) = &ctx.state.multiplayer.status {
+        ctx.hud_ctext(cx, cy + 30, 1, pal::WARNING, status, 56);
+    }
+    let bw = ((fw - 8) / 2).max(40);
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerEditSave,
+        lr(x0, cy + 44, bw, 20),
+        "Done",
+        "完了",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerEditCancel,
+        lr(x0 + bw + 8, cy + 44, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn multiplayer_confirm_delete(ctx: &mut Ctx, index: usize) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let cy = (ctx.h / 2).max(60);
+    let server_name = ctx
+        .state
+        .multiplayer
+        .servers
+        .get(index)
+        .map(|e| e.name.as_str())
+        .unwrap_or("");
+    ctx.ctext(
+        cx,
+        cy - 34,
+        1,
+        pal::TEXT,
+        tr(
+            lang,
+            "Are you sure you want to remove this server?",
+            "このサーバーを削除してもよろしいですか？",
+        ),
+    );
+    let warn = format!(
+        "'{}' {}",
+        server_name,
+        tr(
+            lang,
+            "will be lost forever! (A long time!)",
+            "は永遠に失われます！（本当に長い間！）"
+        )
+    );
+    ctx.hud_ctext(cx, cy - 16, 1, pal::WARNING, &warn, 64);
+    let bw = 96.min((ctx.w - 24) / 2).max(40);
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerDeleteConfirm,
+        lr(cx - bw - 4, cy + 12, bw, 20),
+        "Delete",
+        "削除",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::MultiplayerDeleteCancel,
+        lr(cx + 4, cy + 12, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn command_block(ctx: &mut Ctx) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let state = &ctx.state.command_block;
+
+    ctx.ctext(
+        cx,
+        16,
+        1,
+        pal::TEXT,
+        tr(lang, "Set Console Command for Block", "コマンドブロックの設定"),
+    );
+    let fw = 300.min(ctx.w - 16).max(120);
+    let x0 = cx - fw / 2;
+    ctx.text(x0, 38, 1, pal::TEXT_DIM, tr(lang, "Console Command", "コンソールコマンド"));
+    ctx.textfield(
+        WidgetId::CommandBlockInput,
+        lr(x0, 50, fw, 20),
+        &state.command,
+        state.command_field_active(),
+        "/say hello",
+    );
+
+    if state.track_output {
+        ctx.text(
+            x0,
+            78,
+            1,
+            pal::TEXT_DIM,
+            tr(lang, "Previous Output", "前回の出力"),
+        );
+        let out_w = (fw - 24).max(60);
+        ctx.panel(x0, 90, out_w, 20);
+        let out_text = if state.previous_output.is_empty() {
+            "-"
+        } else {
+            state.previous_output.as_str()
+        };
+        ctx.text(
+            x0 + 4,
+            96,
+            1,
+            pal::TEXT_DIM,
+            crate::draw::first_px(out_text, (out_w - 8).max(8) as usize),
+        );
+        ctx.btn(
+            WidgetId::CommandBlockTrackOutput,
+            lr(x0 + fw - 20, 90, 20, 20),
+            "O",
+        );
+    } else {
+        ctx.btn(
+            WidgetId::CommandBlockTrackOutput,
+            lr(x0 + fw - 20, 90, 20, 20),
+            "X",
+        );
+    }
+
+    let col_w = ((fw - 8) / 3).max(40);
+    let row_y = 122.min(ctx.h - 56).max(114);
+    let mode_label = match state.mode {
+        crate::state::CommandBlockMode::Impulse => tr(lang, "Impulse", "インパルス"),
+        crate::state::CommandBlockMode::Chain => tr(lang, "Chain", "チェーン"),
+        crate::state::CommandBlockMode::Repeat => tr(lang, "Repeat", "リピート"),
+    };
+    ctx.btn(WidgetId::CommandBlockMode, lr(x0, row_y, col_w, 20), mode_label);
+    let cond_label = if state.conditional {
+        tr(lang, "Conditional", "じょうけんあり")
+    } else {
+        tr(lang, "Unconditional", "じょうけんなし")
+    };
+    ctx.btn(
+        WidgetId::CommandBlockConditional,
+        lr(x0 + col_w + 4, row_y, col_w, 20),
+        cond_label,
+    );
+    let active_label = if state.always_active {
+        tr(lang, "Always Active", "常時実行")
+    } else {
+        tr(lang, "Needs Redstone", "レッドストーンが必要")
+    };
+    ctx.btn(
+        WidgetId::CommandBlockAlwaysActive,
+        lr(x0 + (col_w + 4) * 2, row_y, col_w, 20),
+        active_label,
+    );
+
+    let footer_y = (ctx.h - 32).max(row_y + 24);
+    let bw = ((fw - 8) / 2).max(50);
+    ctx.tr_button_unchecked(
+        WidgetId::CommandBlockDone,
+        lr(x0, footer_y, bw, 20),
+        "Done",
+        "完了",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::CommandBlockCancel,
+        lr(x0 + bw + 8, footer_y, bw, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn structure_block(ctx: &mut Ctx) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let state = &ctx.state.structure_block;
+
+    ctx.ctext(
+        cx,
+        12,
+        1,
+        pal::TEXT,
+        tr(lang, "Structure Block", "ストラクチャーブロック"),
+    );
+    let fw = 300.min(ctx.w - 16).max(120);
+    let x0 = cx - fw / 2;
+    ctx.text(x0, 28, 1, pal::TEXT_DIM, tr(lang, "Structure Name", "ストラクチャー名"));
+    ctx.textfield(
+        WidgetId::StructureBlockNameField,
+        lr(x0, 38, fw, 20),
+        &state.name,
+        state.name_field_active(),
+        "minecraft:structure",
+    );
+
+    let coords = format!(
+        "Pos: {}, {}, {}   Size: {}, {}, {}",
+        state.offset[0],
+        state.offset[1],
+        state.offset[2],
+        state.size[0],
+        state.size[1],
+        state.size[2],
+    );
+    ctx.text(x0, 64, 1, pal::TEXT_DIM, &coords);
+
+    let half = ((fw - 8) / 2).max(50);
+    ctx.text(x0, 78, 1, pal::TEXT_DIM, tr(lang, "Seed", "シード"));
+    ctx.textfield(
+        WidgetId::StructureBlockSeedField,
+        lr(x0, 88, half, 20),
+        &state.seed,
+        state.seed_field_active(),
+        "",
+    );
+    let mirror_label = format!(
+        "{}: {}",
+        tr(lang, "Mirror", "反転"),
+        match state.mirror {
+            crate::state::StructureMirror::None => "NONE",
+            crate::state::StructureMirror::LeftRight => "LEFT_RIGHT",
+            crate::state::StructureMirror::FrontBack => "FRONT_BACK",
+        }
+    );
+    ctx.btn(
+        WidgetId::StructureBlockMirror,
+        lr(x0 + half + 8, 88, half, 20),
+        &mirror_label,
+    );
+
+    let rot_label = format!(
+        "{}: {}",
+        tr(lang, "Rotation", "回転"),
+        match state.rotation {
+            crate::state::StructureRotation::None => "0",
+            crate::state::StructureRotation::Clockwise90 => "90",
+            crate::state::StructureRotation::Clockwise180 => "180",
+            crate::state::StructureRotation::Counterclockwise90 => "270",
+        }
+    );
+    ctx.btn(WidgetId::StructureBlockRotation, lr(x0, 114, half, 20), &rot_label);
+    let ent_label = format!(
+        "{}: {}",
+        tr(lang, "Entities", "エンティティ"),
+        onoff(!state.ignore_entities)
+    );
+    ctx.btn(
+        WidgetId::StructureBlockIgnoreEntities,
+        lr(x0 + half + 8, 114, half, 20),
+        &ent_label,
+    );
+
+    let air_label = format!(
+        "{}: {}",
+        tr(lang, "Show Invisible", "不可視ブロック表示"),
+        onoff(state.show_air)
+    );
+    ctx.btn(WidgetId::StructureBlockShowAir, lr(x0, 140, half, 20), &air_label);
+    let bb_label = format!(
+        "{}: {}",
+        tr(lang, "Bounding Box", "ボックス表示"),
+        onoff(state.show_bounding_box)
+    );
+    ctx.btn(
+        WidgetId::StructureBlockShowBoundingBox,
+        lr(x0 + half + 8, 140, half, 20),
+        &bb_label,
+    );
+
+    let third = ((fw - 8) / 3).max(40);
+    let mode_label = match state.mode {
+        crate::state::StructureBlockMode::Save => tr(lang, "SAVE", "保存"),
+        crate::state::StructureBlockMode::Load => tr(lang, "LOAD", "読み込み"),
+        crate::state::StructureBlockMode::Corner => tr(lang, "CORNER", "コーナー"),
+        crate::state::StructureBlockMode::Data => tr(lang, "DATA", "データ"),
+    };
+    ctx.btn(WidgetId::StructureBlockMode, lr(x0, 166, third, 20), mode_label);
+    ctx.tr_btn(
+        WidgetId::StructureBlockDetect,
+        lr(x0 + third + 4, 166, third, 20),
+        "DETECT",
+        "検出",
+    );
+    let action_label = match state.mode {
+        crate::state::StructureBlockMode::Load => tr(lang, "LOAD", "読み込み"),
+        _ => tr(lang, "SAVE", "保存"),
+    };
+    ctx.btn(
+        WidgetId::StructureBlockSaveOrLoad,
+        lr(x0 + (third + 4) * 2, 166, third, 20),
+        action_label,
+    );
+
+    let footer_y = (ctx.h - 28).max(192);
+    ctx.tr_button_unchecked(
+        WidgetId::StructureBlockDone,
+        lr(x0, footer_y, half, 20),
+        "Done",
+        "完了",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::StructureBlockCancel,
+        lr(x0 + half + 8, footer_y, half, 20),
+        "Cancel",
+        "キャンセル",
+    );
+}
+
+fn jigsaw_block(ctx: &mut Ctx) {
+    ctx.menu_background();
+    let lang = ctx.lang;
+    let cx = ctx.w / 2;
+    let state = &ctx.state.jigsaw_block;
+    let focused = state.focused_field();
+
+    ctx.ctext(
+        cx,
+        10,
+        1,
+        pal::TEXT,
+        tr(lang, "Jigsaw Block", "ジグソーブロック"),
+    );
+    let fw = 300.min(ctx.w - 16).max(120);
+    let x0 = cx - fw / 2;
+    let half = ((fw - 8) / 2).max(50);
+
+    ctx.text(x0, 24, 1, pal::TEXT_DIM, tr(lang, "Target Pool", "ターゲットプール"));
+    ctx.textfield(
+        WidgetId::JigsawPoolField,
+        lr(x0, 34, fw, 18),
+        &state.target_pool,
+        focused == Some(crate::state::JigsawField::TargetPool),
+        "minecraft:empty",
+    );
+    ctx.text(x0, 56, 1, pal::TEXT_DIM, tr(lang, "Name", "名前"));
+    ctx.text(x0 + half + 8, 56, 1, pal::TEXT_DIM, tr(lang, "Target Name", "ターゲット名"));
+    ctx.textfield(
+        WidgetId::JigsawNameField,
+        lr(x0, 66, half, 18),
+        &state.name,
+        focused == Some(crate::state::JigsawField::Name),
+        "minecraft:empty",
+    );
+    ctx.textfield(
+        WidgetId::JigsawTargetField,
+        lr(x0 + half + 8, 66, half, 18),
+        &state.target,
+        focused == Some(crate::state::JigsawField::Target),
+        "minecraft:empty",
+    );
+    ctx.text(x0, 88, 1, pal::TEXT_DIM, tr(lang, "Turns Into", "変換先"));
+    ctx.textfield(
+        WidgetId::JigsawFinalStateField,
+        lr(x0, 98, half, 18),
+        &state.final_state,
+        focused == Some(crate::state::JigsawField::FinalState),
+        "minecraft:air",
+    );
+    let joint_label = format!(
+        "{}: {}",
+        tr(lang, "Joint", "接続"),
+        match state.joint {
+            crate::state::JigsawJointType::Rollable => tr(lang, "Rollable", "回転可"),
+            crate::state::JigsawJointType::Aligned => tr(lang, "Aligned", "固定"),
+        }
+    );
+    ctx.btn(WidgetId::JigsawJoint, lr(x0 + half + 8, 98, half, 18), &joint_label);
+
+    let third = ((fw - 8) / 3).max(40);
+    let levels_caption = format!("{}: {}", tr(lang, "Levels", "レベル"), state.levels);
+    ctx.slider(
+        WidgetId::JigsawLevels,
+        lr(x0, 124, third, 20),
+        f32::from(state.levels) / 20.0,
+        &levels_caption,
+    );
+    let keep_label = format!(
+        "{}: {}",
+        tr(lang, "Keep Jigsaws", "ジグソー保持"),
+        onoff(state.keep_jigsaws)
+    );
+    ctx.btn(
+        WidgetId::JigsawKeepJigsaws,
+        lr(x0 + third + 4, 124, third, 20),
+        &keep_label,
+    );
+    ctx.tr_btn(
+        WidgetId::JigsawGenerate,
+        lr(x0 + (third + 4) * 2, 124, third, 20),
+        "Generate",
+        "生成",
+    );
+
+    let footer_y = (ctx.h - 28).max(152);
+    ctx.tr_button_unchecked(
+        WidgetId::JigsawDone,
+        lr(x0, footer_y, half, 20),
+        "Done",
+        "完了",
+    );
+    ctx.tr_button_unchecked(
+        WidgetId::JigsawCancel,
+        lr(x0 + half + 8, footer_y, half, 20),
+        "Cancel",
+        "キャンセル",
     );
 }
 
@@ -2396,7 +3053,8 @@ fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
         // The locale list paints its own rows; the count only matters to
         // Megu's extras, which this screen does not show.
         VanillaPage::Language => {
-            language_locale_rows(ctx, y0);
+            let locales = language_locale_rows(ctx, y0);
+            language_vanilla_font_rows(ctx, y0, locales);
         }
         page => vanilla_opt_page_rows(ctx, page, y0),
     }
@@ -2641,19 +3299,26 @@ fn skin_customization_extra_rows(ctx: &mut Ctx, y0: i32) {
         &skin_caption,
     );
 
+    let active_parts = ctx
+        .state
+        .settings
+        .vanilla
+        .model_parts
+        .iter()
+        .filter(|&&on| on)
+        .count();
     let note = opt_rect(ctx.w, y0, 5, 0);
     if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
-        ctx.ctext(
-            ctx.w / 2,
-            note.y + 6,
-            1,
-            pal::TEXT_DIM,
+        let summary = format!(
+            "{}: {active_parts}/7 · {}",
+            tr(ctx.lang, "Active Layers", "有効レイヤー"),
             tr(
                 ctx.lang,
-                "Drop 64x64 or 64x32 .png files in <game_dir>/skins/ and click Custom Skin to cycle",
-                "<game_dir>/skins/ に 64x64 / 64x32 の .png を置いてカスタムスキンで切替",
-            ),
+                "Drop .png skins in <game_dir>/skins/",
+                "<game_dir>/skins/ に .png を配置",
+            )
         );
+        ctx.ctext(ctx.w / 2, note.y + 6, 1, pal::TEXT_DIM, &summary);
     }
 }
 
@@ -2685,8 +3350,42 @@ fn vanilla_opt_page_rows(ctx: &mut Ctx, page: VanillaPage, y0: i32) {
                 );
             }
         }
-        VanillaPage::ChatSettings => vanilla_opt_rows(ctx, y0, &CHAT_OPTS),
-        VanillaPage::AccessibilitySettings => vanilla_opt_rows(ctx, y0, &ACCESSIBILITY_OPTS),
+        VanillaPage::ChatSettings => {
+            vanilla_opt_rows(ctx, y0, &CHAT_OPTS);
+            let v = &ctx.state.settings.vanilla;
+            let note = opt_rect(ctx.w, y0, (CHAT_OPTS.len().div_ceil(2)) as i32, 0);
+            if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
+                let summary = format!(
+                    "{}: {} · {}: {} · {}: {}",
+                    tr(ctx.lang, "Colors", "カラー"),
+                    onoff(v.chat_colors),
+                    tr(ctx.lang, "Links", "リンク"),
+                    onoff(v.chat_links),
+                    tr(ctx.lang, "Reduced F3", "簡略F3"),
+                    onoff(v.reduced_debug_info),
+                );
+                ctx.ctext(ctx.w / 2, note.y + 6, 1, pal::TEXT_DIM, &summary);
+            }
+        }
+        VanillaPage::AccessibilitySettings => {
+            vanilla_opt_rows(ctx, y0, &ACCESSIBILITY_OPTS);
+            let v = &ctx.state.settings.vanilla;
+            let note = opt_rect(ctx.w, y0, (ACCESSIBILITY_OPTS.len().div_ceil(2)) as i32, 0);
+            if note.y >= ctx.clip_top && note.y + 8 <= ctx.band_top {
+                let summary = format!(
+                    "{}: {}% · {}: {}% · {}: {} · {}: {}",
+                    tr(ctx.lang, "Damage Tilt", "被弾傾き"),
+                    (v.damage_tilt_strength * 100.0) as i32,
+                    tr(ctx.lang, "Darkness", "暗闇"),
+                    (v.darkness_effect_scale * 100.0) as i32,
+                    tr(ctx.lang, "No Flash", "雷光オフ"),
+                    onoff(v.hide_lightning_flashes),
+                    tr(ctx.lang, "Contrast", "高コントラスト"),
+                    onoff(v.high_contrast),
+                );
+                ctx.ctext(ctx.w / 2, note.y + 6, 1, pal::TEXT_DIM, &summary);
+            }
+        }
         VanillaPage::Telemetry => telemetry_rows(ctx, y0),
         VanillaPage::Video
         | VanillaPage::Audio
@@ -4806,6 +5505,23 @@ fn language_locale_rows(ctx: &mut Ctx, y0: i32) -> usize {
         ctx.region(WidgetId::LanguageLocale(index), r);
     }
     locales
+}
+
+/// Vanilla `LanguageSelectScreen` font toggles (`forceUnicodeFont` and
+/// `japaneseGlyphVariants`) anchored directly below the locale rows.
+fn language_vanilla_font_rows(ctx: &mut Ctx, y0: i32, locales: usize) {
+    let font_y = y0 + locales as i32 * OPT_LANG_ROW_H + OPT_ROW_INSET;
+    vanilla_opt_rows(
+        ctx,
+        font_y,
+        &[VanillaOpt::ForceUnicodeFont, VanillaOpt::JapaneseGlyphVariants],
+    );
+    if ctx.state.settings.vanilla.force_unicode_font {
+        let r = opt_rect(ctx.w, font_y, 0, 0);
+        if r.y >= ctx.clip_top && r.bottom() <= ctx.band_top {
+            ctx.border(r.x, r.y, r.w as i32, r.h as i32, pal::ACCENT);
+        }
+    }
 }
 
 /// Megu's language extras below the vanilla list: the locale cycler, the
@@ -9869,6 +10585,9 @@ mod tests {
             Screen::Pause,
             Screen::Death,
             Screen::CrashRecovery,
+            Screen::CommandBlock,
+            Screen::StructureBlock,
+            Screen::JigsawBlock,
         ]
         .into_iter()
         .map(|s| (format!("{s:?}"), s))
