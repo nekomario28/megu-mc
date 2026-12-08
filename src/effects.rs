@@ -87,6 +87,21 @@ fn vanilla_effect_rows() -> &'static [(&'static str, bool)] {
     })
 }
 
+pub(super) fn effect_internal_id_by_name(n: &str) -> Option<i32> {
+    let bare = n.trim_start_matches("minecraft:");
+    if let Some(idx) = vanilla_effect_rows()
+        .iter()
+        .position(|&(name, _)| name == bare)
+    {
+        return Some(if bare == "hunger" {
+            HUNGER_EFFECT
+        } else {
+            idx as i32
+        });
+    }
+    dynamic_effect_internal_id(bare)
+}
+
 /// The rows the pinned artifact answers, or `None` when this checkout has not generated it
 /// (the reason is logged once here, naming the generator).
 fn artifact_effect_rows() -> Option<&'static [(&'static str, bool)]> {

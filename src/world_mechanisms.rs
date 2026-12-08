@@ -14,60 +14,7 @@ fn fluid_solidification_state(reaction: flowing_fluid::Solidification) -> Option
 /// Empty-collision hosts that water replaces instead of waterlogging. Rails and other
 /// SimpleWaterloggedBlocks retain their host and therefore stay out of this set.
 fn fluid_washes_away(reg: &crate::block_registry::BReg, state: u32) -> bool {
-    if reg.is_air(state) || reg.get_prop(state, "waterlogged").is_some() {
-        return false;
-    }
-    let name = reg.name_of(state);
-    if matches!(
-        name,
-        "minecraft:ladder"
-            | "minecraft:sugar_cane"
-            | "minecraft:bubble_column"
-            | "minecraft:nether_portal"
-            | "minecraft:end_portal"
-            | "minecraft:end_gateway"
-            | "minecraft:structure_void"
-    ) || reg.in_tag(state, "minecraft:signs")
-    {
-        return false;
-    }
-    // The non-waterloggable 1.21.1 blocks a fluid spread destroys outright —
-    // cave plants, vines, carpets, webs and redstone parts. Named explicitly
-    // so a state whose collision metadata does not report an empty shape
-    // still classifies `Passable` instead of stalling the spring tick.
-    //
-    // DEBT (AGENTS.md exception): the vanilla owner is `FlowingFluid`'s
-    // spread/replace path (`canSpreadTo` + `BlockState.canBeReplaced(Fluid)`), and
-    // the list itself is only half of it — the other half is this file's `Passable`
-    // classification, which is Megu's own vocabulary. The missing extractor is a fluid
-    // sprite/spread oracle that exports "water replaces this state" per state id; no
-    // current artifact carries it and the reachability half cannot be read from one.
-    if matches!(
-        name,
-        "minecraft:vine"
-            | "minecraft:cave_vines"
-            | "minecraft:cave_vines_plant"
-            | "minecraft:weeping_vines"
-            | "minecraft:weeping_vines_plant"
-            | "minecraft:twisting_vines"
-            | "minecraft:twisting_vines_plant"
-            | "minecraft:spore_blossom"
-            | "minecraft:moss_carpet"
-            | "minecraft:pink_petals"
-            | "minecraft:cobweb"
-            | "minecraft:redstone_wire"
-            | "minecraft:lever"
-            | "minecraft:tripwire"
-            | "minecraft:tripwire_hook"
-            | "minecraft:dead_bush"
-            | "minecraft:fern"
-            | "minecraft:large_fern"
-            | "minecraft:short_grass"
-            | "minecraft:tall_grass"
-    ) {
-        return true;
-    }
-    reg.is_collision_empty(state) && !reg.blocks_motion(state)
+    !reg.is_air(state) && crate::structure_template::holds_fluid(reg, state)
 }
 
 /// One live mob as the tick's block-entity passes see it. The conduit's hunt

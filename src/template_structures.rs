@@ -429,9 +429,17 @@ pub(crate) fn stage_payloads(
 
 /// Registry id of the block entity a written state creates, when it creates one.
 pub(crate) fn block_entity_id(name: &str) -> Option<&'static str> {
+    if let (Some(reg), Some(be)) = (
+        crate::block_registry::breg(),
+        crate::block_registry::block_entity_facts(),
+    ) {
+        let st = reg.state_of(name, None);
+        return be.type_name_for_state(st);
+    }
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     Some(match bare {
-        "chest" | "trapped_chest" => "minecraft:chest",
+        "chest" => "minecraft:chest",
+        "trapped_chest" => "minecraft:trapped_chest",
         "barrel" => "minecraft:barrel",
         "furnace" => "minecraft:furnace",
         "blast_furnace" => "minecraft:blast_furnace",
@@ -448,37 +456,41 @@ pub(crate) fn block_entity_id(name: &str) -> Option<&'static str> {
         "conduit" => "minecraft:conduit",
         "ender_chest" => "minecraft:ender_chest",
         "lectern" => "minecraft:lectern",
-        "campfire" => "minecraft:campfire",
-        "soul_campfire" => "minecraft:soul_campfire",
+        "campfire" | "soul_campfire" => "minecraft:campfire",
         "decorated_pot" => "minecraft:decorated_pot",
-        "flower_pot" => "minecraft:flower_pot",
         "enchanting_table" => "minecraft:enchanting_table",
-        "shulker_box" => "minecraft:shulker_box",
         "spawner" => "minecraft:mob_spawner",
         _ if bare.ends_with("_bed") => "minecraft:bed",
         _ if bare.ends_with("_hanging_sign") => "minecraft:hanging_sign",
         _ if bare.ends_with("_sign") => "minecraft:sign",
         _ if bare.ends_with("_banner") => "minecraft:banner",
         _ if bare.ends_with("_shulker_box") => "minecraft:shulker_box",
-        _ if bare.ends_with("_skull") || bare.ends_with("_head") => "minecraft:skull",
+        _ if bare.ends_with("_skull")
+            || bare.ends_with("_wall_skull")
+            || bare.ends_with("_head")
+            || bare.ends_with("_wall_head") =>
+        {
+            "minecraft:skull"
+        }
         _ => return None,
     })
 }
 
 /// `RandomizableContainer` implementors among the placed states.
 fn is_randomizable_container(name: &str) -> bool {
-    matches!(
-        block_entity_id(name),
-        Some(
-            "minecraft:chest"
-                | "minecraft:barrel"
+    let Some(id) = block_entity_id(name) else {
+        return false;
+    };
+    (id.ends_with("chest") && id != "minecraft:ender_chest")
+        || matches!(
+            id,
+            "minecraft:barrel"
                 | "minecraft:shulker_box"
                 | "minecraft:hopper"
                 | "minecraft:dispenser"
                 | "minecraft:dropper"
                 | "minecraft:crafter"
         )
-    )
 }
 
 /// `LiquidBlockContainer`: a block that can be waterlogged in place.
@@ -2480,7 +2492,7 @@ pub(crate) fn fluid_level(reg: &BReg, state: u32) -> u8 {
 /// `structure_void` outright, and otherwise answers `!state.blocksMotion()`. `canPassThrough`
 /// intersects the two collision shapes; against an empty shape it cannot fail. A cell with a
 /// non-empty partial shape keeps its refusal: its answer depends on the two shapes' geometry.
-fn holds_fluid(reg: &BReg, state: u32) -> bool {
+pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
     // `SimpleWaterloggedBlock.canPlaceLiquid` is the first branch of `canHoldFluid` and enters a
     // state through `placeLiquid`; every `DoorBlock` and sign state carries `waterlogged`, so this
     // guard answers both families as well as the arm this machine cannot write.

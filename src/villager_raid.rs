@@ -5160,13 +5160,20 @@ fn trade_dyed_color_data(roll: u32) -> Vec<u8> {
 fn trade_potion_contents_data(roll: u32) -> Option<Vec<u8>> {
     // Fletcher master arrows use any brewable non-empty potion. Prefer the
     // combat-useful vanilla potions over water/mundane/thick/awkward bases.
-    const NAMES: &[&str] = &[
-        "night_vision", "invisibility", "leaping", "fire_resistance", "swiftness", "slowness",
-        "turtle_master", "water_breathing", "healing", "harming", "poison", "regeneration",
-        "strength", "weakness", "slow_falling", "wind_charged", "weaving", "oozing", "infested",
-    ];
-    let name = NAMES[(roll as usize / 11) % NAMES.len()];
-    let id = LIVE_POTIONS.iter().position(|&(candidate, _)| candidate == name)? as i64;
+    let candidates: Vec<i64> = LIVE_POTIONS
+        .iter()
+        .enumerate()
+        .filter(|(_, &(name, kind))| {
+            !potion_effect_specs(kind).is_empty()
+                && !name.starts_with("long_")
+                && !name.starts_with("strong_")
+        })
+        .map(|(idx, _)| idx as i64)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let id = candidates[(roll as usize / 11) % candidates.len()];
     let mut data = vec![1];
     write_varint(&mut data, id);
     data.extend_from_slice(&[0, 0, 0]);

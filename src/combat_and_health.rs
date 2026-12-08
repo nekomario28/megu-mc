@@ -8528,51 +8528,7 @@ fn default_mob_hp(id: &str) -> f32 {
 }
 
 fn name_to_effect(n: &str) -> Option<i32> {
-    let n = n.trim_start_matches("minecraft:");
-    Some(match n {
-        "speed" => 0,
-        "slowness" => 1,
-        "haste" => 2,
-        "mining_fatigue" => 3,
-        "strength" => 4,
-        "instant_health" => 5,
-        "instant_damage" => 6,
-        "jump_boost" => 7,
-        "nausea" => 8,
-        "regeneration" => 9,
-        "resistance" => 10,
-        "fire_resistance" => 11,
-        "water_breathing" => 12,
-        "invisibility" => 13,
-        "blindness" => 14,
-        "night_vision" => 15,
-        "hunger" => HUNGER_EFFECT,
-        "weakness" => 17,
-        "poison" => 18,
-        "wither" => 19,
-        "health_boost" => 20,
-        "absorption" => 21,
-        "saturation" => 22,
-        "glowing" => 23,
-        "levitation" => 24,
-        "luck" => 25,
-        "unluck" => 26,
-        "slow_falling" => 27,
-        "conduit_power" => 28,
-        "dolphins_grace" => 29,
-        "bad_omen" => 30,
-        "hero_of_the_village" => 31,
-        "darkness" => 32,
-        "trial_omen" => 33,
-        "raid_omen" => 34,
-        "wind_charged" => 35,
-        "weaving" => 36,
-        "oozing" => 37,
-        "infested" => 38,
-        // Anything the dense table does not list is an extension effect: one relaxed
-        // gate load answers "no" on an unmodded server.
-        _ => return effects::dynamic_effect_internal_id(n),
-    })
+    effects::effect_internal_id_by_name(n)
 }
 // The live Hunger effect is consumed by FoodData. The legacy effect tick's
 // direct food decrement is keyed to 16, which remains the protocol registry ID.

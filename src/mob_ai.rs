@@ -3368,6 +3368,13 @@ pub fn ai_wolf_armor_absorbs(damage_bypasses_wolf_armor: bool, armor_present: bo
 /// `thorns` and `wither` (verified against `1.21.1.jar`
 /// `data/minecraft/tags/damage_type/bypasses_wolf_armor.json`).
 pub fn ai_damage_type_bypasses_wolf_armor(damage_type: &str) -> bool {
+    if vanilla_datapack_loaded() {
+        return datapack_tag_contains(
+            "damage_type",
+            "minecraft:bypasses_wolf_armor",
+            &dp_norm_id(damage_type),
+        );
+    }
     matches!(
         damage_type.strip_prefix("minecraft:").unwrap_or(damage_type),
         "out_of_world"

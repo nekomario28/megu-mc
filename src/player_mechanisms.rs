@@ -248,13 +248,13 @@ const PLAYER_ENCHANTMENT_RULES: &[EnchantmentRule] = {
         enchantment_rule("piercing", Crossbow, Crossbow, (4, 1, 10), [1, 10, 50, 0]),
         enchantment_rule("density", Mace, Mace, (5, 2, 5), [5, 8, 25, 8]),
         enchantment_rule("breach", Mace, Mace, (4, 4, 2), [15, 9, 65, 9]),
-        enchantment_rule("binding_curse", Equippable, Equippable, (1, 8, 0), [0; 4]),
-        enchantment_rule("frost_walker", Feet, Feet, (2, 4, 0), [0; 4]),
-        enchantment_rule("mending", Durable, Durable, (1, 4, 0), [0; 4]),
-        enchantment_rule("soul_speed", Feet, Feet, (3, 8, 0), [0; 4]),
-        enchantment_rule("swift_sneak", Legs, Legs, (3, 8, 0), [0; 4]),
-        enchantment_rule("vanishing_curse", Vanishing, Vanishing, (1, 8, 0), [0; 4]),
-        enchantment_rule("wind_burst", Mace, Mace, (3, 4, 0), [0; 4]),
+        enchantment_rule("binding_curse", Equippable, Equippable, (1, 8, 0), [25, 0, 50, 0]),
+        enchantment_rule("frost_walker", Feet, Feet, (2, 4, 0), [10, 10, 25, 10]),
+        enchantment_rule("mending", Durable, Durable, (1, 4, 0), [25, 0, 75, 0]),
+        enchantment_rule("soul_speed", Feet, Feet, (3, 8, 0), [10, 10, 25, 10]),
+        enchantment_rule("swift_sneak", Legs, Legs, (3, 8, 0), [25, 25, 75, 25]),
+        enchantment_rule("vanishing_curse", Vanishing, Vanishing, (1, 8, 0), [25, 0, 50, 0]),
+        enchantment_rule("wind_burst", Mace, Mace, (3, 4, 0), [15, 9, 65, 9]),
     ]
 };
 
@@ -334,6 +334,29 @@ fn resolved_enchantment_rule(rule: &EnchantmentRule) -> ResolvedEnchantmentRule 
         }
     }
     resolved
+}
+
+fn resolved_enchantment_min_cost(id: i64, level: i64) -> i64 {
+    let lv = level.max(1);
+    if let Some(raw) = loaded_enchantment(id, |entry| entry.raw.clone()) {
+        if let Some(j) = jparse(raw.as_bytes()) {
+            if let Some(min_cost) = j.get("min_cost") {
+                let base = i64::from(dpj_i32(min_cost, "base"));
+                let per_level = i64::from(dpj_i32(min_cost, "per_level_above_first"));
+                return base + per_level * (lv - 1);
+            }
+        }
+    }
+    let (base, per_level) = enchant_name(id)
+        .and_then(|name| {
+            let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+            PLAYER_ENCHANTMENT_RULES
+                .iter()
+                .find(|rule| rule.name == bare)
+                .map(|rule| (i64::from(rule.min_cost[0]), i64::from(rule.min_cost[1])))
+        })
+        .unwrap_or((1, 10));
+    base + per_level * (lv - 1)
 }
 
 /// Membership test for a datapack `supported_items`/`primary_items` list:
@@ -857,15 +880,7 @@ fn parse_enchantment_attribute_effects(body: &str) -> Vec<EnchantmentAttributeEf
 }
 
 fn player_enchantments_conflict(a: i64, b: i64) -> bool {
-    // The 1.21.1 riptide exclusive set applies only to Riptide itself.
-    if matches!((a, b), (5, 19) | (19, 5)) {
-        return false;
-    }
-    // Impaling is also part of the damage exclusive set.
-    let impaling_conflict = |other| matches!(other, 1 | 4 | 6 | 32 | 34);
-    (a == 15 && impaling_conflict(b))
-        || (b == 15 && impaling_conflict(a))
-        || enchant_conflicts(a, b)
+    enchant_conflicts(a, b)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

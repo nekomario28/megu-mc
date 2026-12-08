@@ -16587,10 +16587,18 @@ fn crop_random_tick(
 /// tick. There is no flammable tag in the assets, so this names the common
 /// combustible materials directly.
 fn fire_flammable(reg: &crate::block_registry::BReg, st: u32) -> bool {
+    let name = reg.name_of(st);
+    let non_flammable_wood = if vanilla_datapack_loaded() {
+        datapack_tag_contains("item", "minecraft:non_flammable_wood", name)
+    } else {
+        name.contains("crimson_") || name.contains("warped_")
+    };
+    if non_flammable_wood {
+        return false;
+    }
     if reg.in_tag(st, "minecraft:logs_that_burn") || reg.in_tag(st, "minecraft:leaves") {
         return true;
     }
-    let name = reg.name_of(st);
     name.ends_with("_planks")
         || name.ends_with("_wool")
         || name.ends_with("_carpet")
@@ -16598,7 +16606,6 @@ fn fire_flammable(reg: &crate::block_registry::BReg, st: u32) -> bool {
         || name.ends_with("_wood")
         || (name.ends_with("_fence") || name.ends_with("_fence_gate"))
             && !name.contains("nether_brick")
-        || name.ends_with("_bookshelf")
         || is_target_name(name)
         || matches!(
             name,

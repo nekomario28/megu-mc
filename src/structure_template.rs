@@ -1869,6 +1869,9 @@ impl Template {
         {
             return false;
         }
+        if let Some(be) = crate::block_registry::block_entity_facts() {
+            return be.block_has_block_entity(bare);
+        }
         matches!(
             name,
             "minecraft:jigsaw"
@@ -1891,7 +1894,6 @@ impl Template {
                 | "minecraft:enchanting_table"
                 | "minecraft:end_gateway"
                 | "minecraft:end_portal"
-                | "minecraft:flower_pot"
                 | "minecraft:piston"
                 | "minecraft:moving_piston"
                 | "minecraft:command_block"

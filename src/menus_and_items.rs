@@ -550,7 +550,7 @@ const ENCHANT_SPECS: &[EnchantSpec] = &[
     EnchantSpec { id: 2, name: "minecraft:binding_curse", max_level: 1, exclusive_group: 0 },
     EnchantSpec { id: 3, name: "minecraft:blast_protection", max_level: 4, exclusive_group: 1 },
     EnchantSpec { id: 4, name: "minecraft:breach", max_level: 4, exclusive_group: 2 },
-    EnchantSpec { id: 5, name: "minecraft:channeling", max_level: 5, exclusive_group: 5 },
+    EnchantSpec { id: 5, name: "minecraft:channeling", max_level: 1, exclusive_group: 0 },
     EnchantSpec { id: 6, name: "minecraft:density", max_level: 5, exclusive_group: 2 },
     EnchantSpec { id: 7, name: "minecraft:depth_strider", max_level: 3, exclusive_group: 6 },
     EnchantSpec { id: 8, name: "minecraft:efficiency", max_level: 5, exclusive_group: 0 },
@@ -560,11 +560,11 @@ const ENCHANT_SPECS: &[EnchantSpec] = &[
     EnchantSpec { id: 12, name: "minecraft:flame", max_level: 1, exclusive_group: 0 },
     EnchantSpec { id: 13, name: "minecraft:fortune", max_level: 3, exclusive_group: 3 },
     EnchantSpec { id: 14, name: "minecraft:frost_walker", max_level: 2, exclusive_group: 6 },
-    EnchantSpec { id: 15, name: "minecraft:impaling", max_level: 5, exclusive_group: 0 },
+    EnchantSpec { id: 15, name: "minecraft:impaling", max_level: 5, exclusive_group: 2 },
     EnchantSpec { id: 16, name: "minecraft:infinity", max_level: 1, exclusive_group: 4 },
     EnchantSpec { id: 17, name: "minecraft:knockback", max_level: 2, exclusive_group: 0 },
     EnchantSpec { id: 18, name: "minecraft:looting", max_level: 3, exclusive_group: 0 },
-    EnchantSpec { id: 19, name: "minecraft:loyalty", max_level: 3, exclusive_group: 5 },
+    EnchantSpec { id: 19, name: "minecraft:loyalty", max_level: 3, exclusive_group: 0 },
     EnchantSpec { id: 20, name: "minecraft:luck_of_the_sea", max_level: 3, exclusive_group: 0 },
     EnchantSpec { id: 21, name: "minecraft:lure", max_level: 3, exclusive_group: 0 },
     EnchantSpec { id: 22, name: "minecraft:mending", max_level: 1, exclusive_group: 4 },
@@ -819,6 +819,9 @@ fn enchant_conflicts(a: i64, b: i64) -> bool {
             })
         };
         return excludes(a_exclusions, b) || excludes(b_exclusions, a);
+    }
+    if (a == 31 && matches!(b, 5 | 19)) || (b == 31 && matches!(a, 5 | 19)) {
+        return true;
     }
     let group = |id| {
         ENCHANT_SPECS

@@ -4145,6 +4145,13 @@ impl BlockEntityFacts {
             .position(|t| t == name)
             .map(|i| i as u32)
     }
+
+    /// The `BLOCK_ENTITY_TYPE` registry name (such as `minecraft:trapped_chest`)
+    /// for block state `st`, or `None` when `st` has no block entity.
+    pub(crate) fn type_name_for_state(&self, st: u32) -> Option<&str> {
+        let (type_id, _) = self.state_entry(st)?;
+        self.types.get(type_id as usize).map(String::as_str)
+    }
 }
 
 pub(crate) fn mkprops(pairs: &[(&str, &str)]) -> J {

@@ -6442,76 +6442,12 @@ const VANILLA_DAMAGE_TYPES: &[&str] = &[
 ];
 
 fn damage_type_known(name: &str) -> bool {
-    let name = name.trim_start_matches("minecraft:");
-    VANILLA_DAMAGE_TYPES.contains(&name)
-        || damage_source_token_a(name)
-        || damage_source_token_b(name)
-        || damage_source_token_c(name)
-}
-
-fn damage_source_token_a(damage_type: &str) -> bool {
-    matches!(
-        damage_type,
-        "arrow"
-            | "bad_respawn_point"
-            | "cactus"
-            | "campfire"
-            | "cramming"
-            | "dragon_breath"
-            | "drown"
-            | "dry_out"
-            | "explosion"
-            | "fall"
-            | "falling_anvil"
-            | "falling_block"
-            | "falling_stalactite"
-            | "fireball"
-            | "fireworks"
-    )
-}
-
-fn damage_source_token_b(damage_type: &str) -> bool {
-    matches!(
-        damage_type,
-        "fly_into_wall"
-            | "freeze"
-            | "generic"
-            | "generic_kill"
-            | "hot_floor"
-            | "in_fire"
-            | "in_wall"
-            | "indirect_magic"
-            | "lava"
-            | "lightning_bolt"
-            | "magic"
-            | "mob_attack"
-            | "mob_attack_no_aggro"
-            | "mob_projectile"
-            | "on_fire"
-            | "out_of_world"
-    )
-}
-
-fn damage_source_token_c(damage_type: &str) -> bool {
-    matches!(
-        damage_type,
-        "outside_border"
-            | "player_attack"
-            | "player_explosion"
-            | "sonic_boom"
-            | "spit"
-            | "stalagmite"
-            | "starve"
-            | "sting"
-            | "sweet_berry_bush"
-            | "thorns"
-            | "thrown"
-            | "trident"
-            | "unattributed_fireball"
-            | "wind_charge"
-            | "wither"
-            | "wither_skull"
-    )
+    let bare = name.trim_start_matches("minecraft:");
+    let facts = damage_type_facts();
+    if !facts.profiles.is_empty() {
+        return facts.profiles.contains_key(bare);
+    }
+    VANILLA_DAMAGE_TYPES.contains(&bare)
 }
 
 /// Vanilla `DamageType` classification for the 1.21.1 registry: which
@@ -6769,6 +6705,8 @@ fn dt_legacy_id(damage_type: &str) -> &str {
 pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
     let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
     let in_set = |set: &[&str]| set.contains(&ty);
+    let dp_loaded = vanilla_datapack_loaded();
+    let norm_ty = dp_norm_id(ty);
     let [armor, invulnerability, fire, explosion, projectile, fall, magic, shield] =
         loaded_damage_type_tag_flags(ty);
     let bypasses_armor = armor.unwrap_or_else(|| in_set(DT_BYPASSES_ARMOR));
@@ -6776,9 +6714,21 @@ pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
         bypasses_armor,
         bypasses_invulnerability: invulnerability
             .unwrap_or_else(|| in_set(DT_BYPASSES_INVULNERABILITY)),
-        bypasses_effects: in_set(DT_BYPASSES_EFFECTS),
-        bypasses_resistance: in_set(DT_BYPASSES_RESISTANCE),
-        bypasses_enchantments: in_set(DT_BYPASSES_ENCHANTMENTS),
+        bypasses_effects: if dp_loaded {
+            datapack_tag_contains("damage_type", "minecraft:bypasses_effects", &norm_ty)
+        } else {
+            in_set(DT_BYPASSES_EFFECTS)
+        },
+        bypasses_resistance: if dp_loaded {
+            datapack_tag_contains("damage_type", "minecraft:bypasses_resistance", &norm_ty)
+        } else {
+            in_set(DT_BYPASSES_RESISTANCE)
+        },
+        bypasses_enchantments: if dp_loaded {
+            datapack_tag_contains("damage_type", "minecraft:bypasses_enchantments", &norm_ty)
+        } else {
+            in_set(DT_BYPASSES_ENCHANTMENTS)
+        },
         is_fire: fire.unwrap_or_else(|| in_set(DT_IS_FIRE)),
         is_explosion: explosion.unwrap_or_else(|| in_set(DT_IS_EXPLOSION)),
         is_projectile: projectile.unwrap_or_else(|| in_set(DT_IS_PROJECTILE)),

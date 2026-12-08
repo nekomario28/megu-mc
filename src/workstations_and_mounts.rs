@@ -20,7 +20,11 @@ const WM_COMP_MAP_ID: i64 = 26;
 
 // ---------- shared enchant helpers ----------
 fn wm_is_curse(enchant: i64) -> bool {
-    // Vanilla EnchantmentTags.CURSE: binding_curse + vanishing_curse.
+    if vanilla_datapack_loaded() {
+        return enchant_name(enchant)
+            .is_some_and(|name| datapack_tag_contains("enchantment", "minecraft:curse", name));
+    }
+    // Clean-room fallback when no datapack is loaded: binding_curse (2), vanishing_curse (40).
     matches!(enchant, 2 | 40)
 }
 
@@ -45,53 +49,7 @@ fn wm_stored_enchantments_get(c: &Comps) -> Vec<(i64, i64)> {
 // min_cost half of each vanilla enchantment definition (1.21.1 Enchantments
 // bootstrap). Datapack enchants fall back to the 1 + 10*(level-1) default shape.
 fn wm_enchant_min_cost(enchant: i64, level: i64) -> i64 {
-    let lv = level.max(1);
-    let (base, per_level) = match enchant {
-        0 => (1, 0),    // aqua_affinity
-        1 => (5, 8),    // bane_of_arthropods
-        2 => (25, 0),   // binding_curse
-        3 => (5, 8),    // blast_protection
-        4 => (15, 9),   // breach
-        5 => (25, 0),   // channeling
-        6 => (5, 8),    // density
-        7 => (10, 10),  // depth_strider
-        8 => (1, 10),   // efficiency
-        9 => (5, 6),    // feather_falling
-        10 => (10, 20), // fire_aspect
-        11 => (10, 8),  // fire_protection
-        12 => (20, 0),  // flame
-        13 => (15, 9),  // fortune
-        14 => (10, 10), // frost_walker
-        15 => (1, 8),   // impaling
-        16 => (20, 0),  // infinity
-        17 => (5, 20),  // knockback
-        18 => (15, 9),  // looting
-        19 => (12, 7),  // loyalty
-        20 => (15, 9),  // luck_of_the_sea
-        21 => (15, 9),  // lure
-        22 => (25, 0),  // mending
-        23 => (20, 0),  // multishot
-        24 => (1, 10),  // piercing
-        25 => (1, 10),  // power
-        26 => (3, 6),   // projectile_protection
-        27 => (1, 11),  // protection
-        28 => (12, 20), // punch
-        29 => (12, 20), // quick_charge
-        30 => (10, 10), // respiration
-        31 => (17, 7),  // riptide
-        32 => (1, 11),  // sharpness
-        33 => (15, 0),  // silk_touch
-        34 => (5, 8),   // smite
-        35 => (10, 10), // soul_speed
-        36 => (5, 9),   // sweeping_edge
-        37 => (25, 25), // swift_sneak
-        38 => (10, 20), // thorns
-        39 => (5, 8),   // unbreaking
-        40 => (25, 0),  // vanishing_curse
-        41 => (15, 9),  // wind_burst
-        _ => (1, 10),
-    };
-    base + per_level * (lv - 1)
+    resolved_enchantment_min_cost(enchant, level)
 }
 
 fn wm_stack_max_damage(st: &Stack) -> Option<i64> {
