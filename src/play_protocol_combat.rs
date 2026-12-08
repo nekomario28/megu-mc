@@ -2114,7 +2114,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             facts,
             MobLootCredit::KillingHit,
         );
-        xp_spawn_dim(mob.dim, mx, my, mz, mob_xp(etype));
+        let xp = mob_xp(etype);
+        if !notify_sculk_catalyst_mob_death(mob.dim, [mx, my, mz], xp) {
+            xp_spawn_dim(mob.dim, mx, my, mz, xp);
+        }
         // spawn streams via interest_tick
     }
     PlayPacketControl::Handled

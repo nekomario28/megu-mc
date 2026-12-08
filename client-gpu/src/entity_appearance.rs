@@ -327,8 +327,19 @@ impl RuntimeEntityAppearanceAtlas {
                     .map(|png| (path.clone(), png))
             })
             .collect();
-        let (composite_sources, procedural_composites) =
+        let (mut composite_sources, procedural_composites) =
             official_composite_catalog(extras, atlas_extras);
+        if !composite_sources.is_empty() && dynamic_carrier_slots(&composite_sources).is_empty() {
+            // Clean-checkout fallback when vanilla_world_facts_1211.json is absent:
+            // provisional entity paths do not overlap the official composite catalog,
+            // so preserve base entity textures inside `composite_sources` so carrier
+            // slots keep every entity's original pixels intact.
+            for (path, image) in &direct_images {
+                composite_sources
+                    .entry(canonical_key(path))
+                    .or_insert_with(|| image.clone());
+            }
+        }
         if procedural_composites > 0 {
             eprintln!(
                 "megu-client: entity appearance: {procedural_composites} composite \

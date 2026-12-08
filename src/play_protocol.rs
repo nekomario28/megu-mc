@@ -5331,6 +5331,35 @@ fn try_toggle_trapdoor(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 /// chunk watcher, then run the survival bookkeeping (exhaustion, tool wear,
 /// drops). Shared by the dig packet's immediate path and the tick-driven
 /// destroy progress that runs after START_DESTROY_BLOCK.
+/// `IceBlock.playerDestroy` (`djw`): breaking `minecraft:ice` in survival or
+/// adventure without Silk Touch outside an ultrawarm dimension (Nether) melts
+/// into `minecraft:water` whenever the block directly below blocks motion or is
+/// a liquid. Other blocks fall back to [`break_replacement_state`].
+fn break_replacement_state_with_context(
+    dim: DimId,
+    pos: BlockPos,
+    old: u32,
+    creative: bool,
+    silk_touch: bool,
+) -> u32 {
+    let base = break_replacement_state(old);
+    if base != 0 || creative || silk_touch || dim == DimId::Nether {
+        return base;
+    }
+    let Some(reg) = block_registry::breg() else {
+        return 0;
+    };
+    if reg.name_of(old) != "minecraft:ice" || pos.1 <= dim.min_y() {
+        return 0;
+    }
+    let below = block_at_dim(dim, pos.0, pos.1 - 1, pos.2);
+    if reg.blocks_motion(below) || reg.is_liquid(below) {
+        reg.state_of("minecraft:water", None)
+    } else {
+        0
+    }
+}
+
 fn finish_block_break(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, old: u32) {
     // Lane WIRE-MINECUT-ORBITAL-SYNC (`mod-suite` only): the opt-in
     // MineAll/CutAll plan must run while the origin block is still in the
@@ -5380,7 +5409,14 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     if live_progression_denies_break(me, dim, x, y, z) {
         return;
     }
-    let replacement = break_replacement_state(old);
+    let silk_touch = enchant_level(&held.2, 33) > 0;
+    let replacement = break_replacement_state_with_context(
+        dim,
+        (x, y, z),
+        old,
+        game_mode == 1,
+        silk_touch,
+    );
     #[cfg(feature = "neoforge-events")]
     if java_compat::NEOFORGE.get().is_some() {
         let result = neoforge_event(me, java_compat::S1Event::BlockBreak {
@@ -26990,6 +27026,17 @@ fn sync_chest_openers_dim(audience: &[Arc<Client>], before: &[(DimBlockPos, u32)
             } else {
                 // vanilla writes the count with `writeByte`: the wire field is a byte.
                 broadcast_block_event_dim(audience, dim, pos, 1, now as u8);
+            }
+            if block_name == "minecraft:trapped_chest" {
+                set_trapped_chest_power_dim(dim, pos, now.min(15) as u8);
+                with_save_guard(|| {
+                    with_redstone_origins(|| {
+                        run_redstone_pass(dim, RsPos(x, y, z), None);
+                        if y > dim.min_y() {
+                            run_redstone_pass(dim, RsPos(x, y - 1, z), None);
+                        }
+                    });
+                });
             }
             if transition && !sound_emitted {
                 let opening = now > 0;

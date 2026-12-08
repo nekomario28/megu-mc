@@ -3702,7 +3702,10 @@ fn kill_mob_with_credit(
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
     mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, credit);
-    xp_spawn_dim(mob.dim, mx, my, mz, mob_xp(etype));
+    let xp = mob_xp(etype);
+    if !notify_sculk_catalyst_mob_death(mob.dim, [mx, my, mz], xp) {
+        xp_spawn_dim(mob.dim, mx, my, mz, xp);
+    }
     // spawn streams via interest_tick
 }
 

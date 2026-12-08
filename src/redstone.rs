@@ -650,6 +650,12 @@ enum RsBlock {
         facing: RsDir,
         powered: bool,
     },
+    /// `TrappedChestBlock`: emits weak signal `min(viewer_count, 15)` on all
+    /// six sides and strong signal below (`TrappedChestBlock.getSignal` /
+    /// `getDirectSignal`).
+    TrappedChest {
+        power: u8,
+    },
     /// `PoweredRailBlock` (`powered_rail` and `activator_rail`): `POWERED`
     /// tracks direct neighbor signal plus up-to-8-block collinear propagation
     /// along same-type rails (`PoweredRailBlock.findPoweredRailSignal`).
@@ -712,6 +718,7 @@ impl RsBlock {
                 // are all the constant `true`.
                 | Self::PressurePlate { .. } | Self::DetectorRail { .. }
                 | Self::LightningRod { .. } | Self::Jukebox { .. }
+                | Self::TrappedChest { .. }
         )
     }
 
@@ -719,6 +726,7 @@ impl RsBlock {
         match self {
             Self::RedstoneBlock => 15,
             Self::Jukebox { playing: true } => 15,
+            Self::TrappedChest { power } => power.min(15),
             Self::Lever { powered: true, .. } | Self::Button { powered: true, .. } => 15,
             #[cfg(test)]
             Self::Source { weak, strong } => weak.max(strong).min(15),
@@ -791,6 +799,7 @@ impl RsBlock {
             // powered (vanilla's `direction` points from the queried cell
             // towards the source, so `UP` there is `Down` here).
             Self::PressurePlate { power } if toward == RsDir::Down => power.min(15),
+            Self::TrappedChest { power } if toward == RsDir::Down => power.min(15),
             Self::DetectorRail { powered: true } if toward == RsDir::Down => 15,
             // `LightningRodBlock.getDirectSignal (:74-77)` answers on the rod's
             // `FACING` side: the block it is attached to.
@@ -2033,7 +2042,8 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
         | RsBlock::Dispenser { .. }
         | RsBlock::Dropper { .. }
         | RsBlock::DaylightDetector { .. }
-        | RsBlock::SculkSensor { .. } => RsPushBlock {
+        | RsBlock::SculkSensor { .. }
+        | RsBlock::TrappedChest { .. } => RsPushBlock {
             block_entity: true,
             ..Default::default()
         },
@@ -9505,5 +9515,29 @@ mod p6c_redstone_parity_tests {
             "12 blocks is exactly the vanilla push cap"
         );
         assert_eq!(grid.redstone_block(RsPos(13, 0, 0)), RsBlock::Solid);
+    }
+
+    #[test]
+    fn trapped_chest_emits_weak_all_sides_and_strong_below_signal() {
+        let closed = RsBlock::TrappedChest { power: 0 };
+        assert!(closed.is_signal_source());
+        for dir in RsDir::ALL {
+            assert_eq!(closed.weak_signal(dir), 0);
+            assert_eq!(closed.direct_signal(dir), 0);
+        }
+
+        let open_one = RsBlock::TrappedChest { power: 1 };
+        for dir in RsDir::ALL {
+            assert_eq!(open_one.weak_signal(dir), 1);
+            assert_eq!(
+                open_one.direct_signal(dir),
+                if dir == RsDir::Down { 1 } else { 0 }
+            );
+        }
+
+        let clamped = RsBlock::TrappedChest { power: 22 };
+        assert_eq!(clamped.weak_signal(RsDir::East), 15);
+        assert_eq!(clamped.direct_signal(RsDir::Down), 15);
+        assert_eq!(clamped.direct_signal(RsDir::East), 0);
     }
 }

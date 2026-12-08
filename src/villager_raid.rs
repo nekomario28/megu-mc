@@ -2616,10 +2616,6 @@ fn wither_pattern_skull(name: &str) -> bool {
     )
 }
 
-fn wither_pattern_air(name: &str) -> bool {
-    matches!(villager_raid_vanilla_name(name), "air" | "cave_air" | "void_air")
-}
-
 fn wither_vec_mul(v: [i32; 3], n: i32) -> [i32; 3] {
     v.map(|axis| axis * n)
 }
@@ -2674,11 +2670,13 @@ fn wither_pattern_translate(
 /// X or Z axis. `skull_pos` may be any of the three skull cells, matching the
 /// placement-triggered lookup. The exact seven non-air cells are returned for
 /// atomic consumption; the two `~` cells must already be air and stay untouched.
-fn detect_wither_pattern<'a>(
-    get_block: impl Fn(i32, i32, i32) -> &'a str,
+fn detect_wither_pattern_with(
+    is_skull: impl Fn(i32, i32, i32) -> bool,
+    is_base: impl Fn(i32, i32, i32) -> bool,
+    is_air: impl Fn(i32, i32, i32) -> bool,
     skull_pos: (i32, i32, i32),
 ) -> Option<WitherPatternMatch> {
-    if !wither_pattern_skull(get_block(skull_pos.0, skull_pos.1, skull_pos.2)) {
+    if !is_skull(skull_pos.0, skull_pos.1, skull_pos.2) {
         return None;
     }
     const DIRECTIONS: [[i32; 3]; 6] = [
@@ -2706,10 +2704,10 @@ fn detect_wither_pattern<'a>(
                 let soul_row = [at(0, 1), at(1, 1), at(2, 1)];
                 let stem = at(1, 2);
                 let air_cells = [at(0, 2), at(2, 2)];
-                if !skulls.iter().all(|&(x, y, z)| wither_pattern_skull(get_block(x, y, z)))
-                    || !soul_row.iter().all(|&(x, y, z)| wither_pattern_soul_base(get_block(x, y, z)))
-                    || !wither_pattern_soul_base(get_block(stem.0, stem.1, stem.2))
-                    || !air_cells.iter().all(|&(x, y, z)| wither_pattern_air(get_block(x, y, z)))
+                if !skulls.iter().all(|&(x, y, z)| is_skull(x, y, z))
+                    || !soul_row.iter().all(|&(x, y, z)| is_base(x, y, z))
+                    || !is_base(stem.0, stem.1, stem.2)
+                    || !air_cells.iter().all(|&(x, y, z)| is_air(x, y, z))
                 {
                     continue;
                 }
@@ -2740,9 +2738,22 @@ fn detect_wither_pattern<'a>(
 /// racing edit cannot delete a replacement block; placement updates are
 /// broadcast for every consumed cell.
 pub(crate) fn consume_wither_pattern_at(dim: DimId, skull_pos: BlockPos) -> bool {
+    if DIFFICULTY.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     let Some(reg) = crate::block_registry::breg() else { return false };
-    let lookup = |x: i32, y: i32, z: i32| reg.name_of(block_at_dim(dim, x, y, z));
-    let Some(pattern) = detect_wither_pattern(lookup, skull_pos) else { return false };
+    let Some(pattern) = detect_wither_pattern_with(
+        |x, y, z| wither_pattern_skull(reg.name_of(block_at_dim(dim, x, y, z))),
+        |x, y, z| {
+            let st = block_at_dim(dim, x, y, z);
+            reg.in_tag(st, "minecraft:wither_summon_base_blocks")
+                || wither_pattern_soul_base(reg.name_of(st))
+        },
+        |x, y, z| reg.is_air(block_at_dim(dim, x, y, z)),
+        skull_pos,
+    ) else {
+        return false;
+    };
     let expected: Vec<u32> = pattern
         .consumed
         .iter()
@@ -14493,6 +14504,22 @@ mod villager_raid_interact_dispatch_tests {
         assert_eq!(state.warden_warnings.get(&player), Some(&1));
         passive_sculk_shrieker_maintenance(&mut state, 1_000 + 2 * WARDEN_WARNING_DECAY_TICKS);
         assert_eq!(state.warden_warnings.get(&player), None);
+    }
+
+    fn wither_pattern_air(name: &str) -> bool {
+        matches!(villager_raid_vanilla_name(name), "air" | "cave_air" | "void_air")
+    }
+
+    fn detect_wither_pattern<'a>(
+        get_block: impl Fn(i32, i32, i32) -> &'a str,
+        skull_pos: (i32, i32, i32),
+    ) -> Option<WitherPatternMatch> {
+        detect_wither_pattern_with(
+            |x, y, z| wither_pattern_skull(get_block(x, y, z)),
+            |x, y, z| wither_pattern_soul_base(get_block(x, y, z)),
+            |x, y, z| wither_pattern_air(get_block(x, y, z)),
+            skull_pos,
+        )
     }
 
 

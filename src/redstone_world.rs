@@ -169,6 +169,7 @@ fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
             "minecraft:jukebox" => Some(RsBlock::Jukebox {
                 playing: read("has_record").as_deref() == Some("true"),
             }),
+            "minecraft:trapped_chest" => Some(RsBlock::TrappedChest { power: 0 }),
             "minecraft:dispenser" => Some(RsBlock::Dispenser {
                 facing: facing()?,
                 triggered: read("triggered")?.as_str() == "true",
@@ -498,7 +499,8 @@ fn state_from_rs_block(reg: &BReg, block: &RsBlock) -> Option<u32> {
         // host tick, and `RsBlock` is the read side of that state.
         RsBlock::PressurePlate { .. }
         | RsBlock::DetectorRail { .. }
-        | RsBlock::Jukebox { .. } => return None,
+        | RsBlock::Jukebox { .. }
+        | RsBlock::TrappedChest { .. } => return None,
         // `LightningRodBlock` is fully determined by `FACING`, `POWERED`,
         // and `WATERLOGGED`.
         RsBlock::LightningRod {
@@ -655,6 +657,12 @@ trait RedstoneBlockWorld: RsWorldDim {
     /// `None` falls back to the block state's `has_record` property.
     fn jukebox_is_playing(&self, _pos: RsPos) -> Option<bool> {
         None
+    }
+
+    /// Current viewer-driven redstone power (`min(viewer_count, 15)`) of a
+    /// `minecraft:trapped_chest` at `pos` (`TrappedChestBlock.getSignal`).
+    fn trapped_chest_power(&self, _pos: RsPos) -> u8 {
+        0
     }
 
     /// `(sky_light, day_time, raining, thundering)` observed above a daylight
@@ -1167,6 +1175,9 @@ impl<W: RedstoneBlockWorld> RedstoneWorld for RedstoneWorldAdapter<'_, W> {
             }),
             RsBlock::Jukebox { playing } => RsBlock::Jukebox {
                 playing: self.world.jukebox_is_playing(pos).unwrap_or(playing),
+            },
+            RsBlock::TrappedChest { .. } => RsBlock::TrappedChest {
+                power: self.world.trapped_chest_power(pos).min(15),
             },
             block => block,
         }

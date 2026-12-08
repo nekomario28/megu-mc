@@ -17459,6 +17459,48 @@ fn container_contents_component(slots: &HashMap<i16, Stack>, limit: i16) -> Vec<
 /// their block. Both the Overworld write path and `set_block_if_dim_edit` call
 /// this, so a Nether/End break cannot leave a live `chests()`/`furnaces()`
 /// entry behind (the place-break-replace item dupe).
+const MAX_TRAPPED_CHEST_POWER_ENTRIES: usize = 4096;
+static TRAPPED_CHEST_POWER: OnceLock<Mutex<HashMap<DimBlockPos, u8>>> = OnceLock::new();
+
+fn trapped_chest_power_map() -> &'static Mutex<HashMap<DimBlockPos, u8>> {
+    TRAPPED_CHEST_POWER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
+    let clamped = power.min(15);
+    let changed = {
+        let mut map = trapped_chest_power_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (dim, pos.0, pos.1, pos.2);
+        let prev = map.get(&key).copied().unwrap_or(0);
+        if clamped == 0 {
+            map.remove(&key);
+        } else if map.len() < MAX_TRAPPED_CHEST_POWER_ENTRIES || map.contains_key(&key) {
+            map.insert(key, clamped);
+        }
+        prev != clamped
+    };
+    if changed {
+        if let Some(state) = live_redstone()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&dim)
+        {
+            state.netlist = None;
+        }
+    }
+}
+
+fn trapped_chest_power_dim(dim: DimId, pos: BlockPos) -> u8 {
+    trapped_chest_power_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dim, pos.0, pos.1, pos.2))
+        .copied()
+        .unwrap_or(0)
+}
+
 fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32) {
     let pos = (x, y, z);
     let dbp: DimBlockPos = (dim, x, y, z);
@@ -17486,6 +17528,12 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
             upsert_command_block(rec);
         } else if command_block_name(reg.name_of(old)) {
             remove_command_block(dim, pos);
+        }
+        wbe_reconcile_change(reg, dim, pos, old, new);
+        if reg.name_of(old) == "minecraft:trapped_chest"
+            && reg.name_of(new) != "minecraft:trapped_chest"
+        {
+            set_trapped_chest_power_dim(dim, pos, 0);
         }
     }
     // per-position metadata cannot survive the block that owned it (a new
@@ -19354,6 +19402,11 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
                 LiveBlockEntity::Jukebox(box_) => Some(box_.playback.is_some()),
                 _ => None,
             })
+    }
+
+    fn trapped_chest_power(&self, pos @ RsPos(x, y, z): RsPos) -> u8 {
+        self.state_at(pos);
+        trapped_chest_power_dim(self.dim, (x, y, z))
     }
 
     fn entity_intersects(&self, RsPos(x, y, z): RsPos) -> bool {
@@ -22092,6 +22145,12 @@ fn try_live_block_placement(
             "minecraft:carved_pumpkin" | "minecraft:jack_o_lantern"
         ) {
             live_construct_golem(dim, (tx, ty, tz));
+        }
+        if matches!(
+            reg.name_of(state),
+            "minecraft:wither_skeleton_skull" | "minecraft:wither_skeleton_wall_skull"
+        ) {
+            consume_wither_pattern_at(dim, (tx, ty, tz));
         }
         dispatch_sculk_sensor_vibration(
             dim,
@@ -30056,10 +30115,13 @@ fn world_block_entity_tick() {
     // entities. Empty world (the payload-parity case) pays a single lock and
     // no RNG draw; a world with entities ticks only the dimensions present.
     let dims: Vec<DimId> = {
-        let store = world_block_entity_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut dims: Vec<DimId> = store.keys().map(|(dim, ..)| *dim).collect();
+        let mut dims: Vec<DimId> = {
+            let store = world_block_entity_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            store.keys().map(|(dim, ..)| *dim).collect()
+        };
+        dims.extend(extra_wbe_active_dims());
         dims.sort_unstable();
         dims.dedup();
         dims

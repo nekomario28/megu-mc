@@ -9096,6 +9096,94 @@ fn wbe_reconcile_at(
     }
 }
 
+/// Immediate registry maintenance on block identity change (`setblock`,
+/// `fill`, player placement/break): only locks the specific block-entity
+/// table when either `old` or `new` belongs to that family, so unrelated
+/// block writes pay zero lock overhead.
+pub(crate) fn wbe_reconcile_change(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    pos: BlockPos,
+    old: u32,
+    new: u32,
+) {
+    use std::collections::hash_map::Entry;
+    use std::mem::discriminant;
+
+    let old_name = reg.name_of(old);
+    let new_name = reg.name_of(new);
+    let key = (dim, pos.0, pos.1, pos.2);
+    let new_default = wbe_default_for(new_name);
+    if new_default.is_some() || wbe_default_for(old_name).is_some() {
+        let mut store = lock_world_block_entities();
+        match (store.entry(key), new_default) {
+            (Entry::Vacant(entry), Some(default)) => {
+                entry.insert(default);
+            }
+            (Entry::Occupied(entry), default)
+                if default
+                    .as_ref()
+                    .is_none_or(|entity| discriminant(entity) != discriminant(entry.get())) =>
+            {
+                if let Some(default) = default {
+                    *entry.into_mut() = default;
+                } else {
+                    entry.remove();
+                }
+            }
+            _ => {}
+        }
+    }
+    if old_name == "minecraft:bell" || new_name == "minecraft:bell" {
+        let mut bells = bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if new_name == "minecraft:bell" {
+            bells.entry(key).or_default();
+        } else {
+            bells.remove(&key);
+        }
+    }
+    if old_name == "minecraft:sculk_catalyst" || new_name == "minecraft:sculk_catalyst" {
+        let mut catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if new_name == "minecraft:sculk_catalyst" {
+            catalysts.entry(key).or_default();
+        } else {
+            catalysts.remove(&key);
+        }
+    }
+}
+
+/// Dimensions holding active sidecar block entities (`sculk_catalyst`, `bell`)
+/// so `world_block_entity_tick` ticks them even when the primary W-BE registry
+/// is empty.
+pub(crate) fn extra_wbe_active_dims() -> Vec<DimId> {
+    let mut dims = Vec::new();
+    {
+        let catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&(dim, ..), catalyst) in catalysts.iter() {
+            if catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty() {
+                dims.push(dim);
+            }
+        }
+    }
+    {
+        let bells = bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&(dim, ..), bell) in bells.iter() {
+            if bell.shaking || bell.resonating {
+                dims.push(dim);
+            }
+        }
+    }
+    dims
+}
+
 // ---- Vanilla 1.21.1 block_random_tick & block_entity_server_tick completions ----
 
 const AMETHYST_FACES: [(&str, (i32, i32, i32)); 6] = [
@@ -9731,6 +9819,85 @@ fn sculk_catalyst_block_entities() -> &'static Mutex<SculkCatalystMap> {
     CATALYSTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Vanilla 1.21.1 `SculkCatalystBlockEntity.CatalystListener`: when a mob with
+/// positive XP dies within 8 blocks of a `minecraft:sculk_catalyst`, the
+/// nearest catalyst blooms for 10 ticks (`bloom=true`) and queues a charge
+/// cursor at the death position to spread `minecraft:sculk` onto nearby
+/// `#minecraft:sculk_replaceable` blocks. Returns `true` when a catalyst
+/// absorbed the XP (suppressing XP orb drops).
+pub(crate) fn notify_sculk_catalyst_mob_death(dim: DimId, pos: [f64; 3], xp: i16) -> bool {
+    if xp <= 0 {
+        return false;
+    }
+    let Some(reg) = crate::block_registry::breg() else {
+        return false;
+    };
+    let mut best: Option<(BlockPos, f64)> = None;
+    let mut stale: Vec<(DimId, i32, i32, i32)> = Vec::new();
+    {
+        let catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &(cdim, cx, cy, cz) in catalysts.keys() {
+            if cdim != dim {
+                continue;
+            }
+            let dx = (f64::from(cx) + 0.5) - pos[0];
+            let dy = (f64::from(cy) + 0.5) - pos[1];
+            let dz = (f64::from(cz) + 0.5) - pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq > 64.0 {
+                continue;
+            }
+            if reg.name_of(block_at_dim(dim, cx, cy, cz)) != "minecraft:sculk_catalyst" {
+                stale.push((cdim, cx, cy, cz));
+                continue;
+            }
+            if best.is_none_or(|(_, d)| dist_sq < d) {
+                best = Some(((cx, cy, cz), dist_sq));
+            }
+        }
+    }
+    if !stale.is_empty() {
+        let mut catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in stale {
+            catalysts.remove(&key);
+        }
+    }
+    let Some((cat_pos, _)) = best else {
+        return false;
+    };
+    let death_block: BlockPos = (
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    );
+    {
+        let mut catalysts = sculk_catalyst_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = catalysts.entry((dim, cat_pos.0, cat_pos.1, cat_pos.2)).or_default();
+        entry.bloom_ticks = 10;
+        if entry.cursors.len() < SculkCatalystBlockEntity::MAX_CURSORS {
+            entry.cursors.push(SculkChargeCursor {
+                pos: death_block,
+                charge: xp as u32,
+                update_delay: 0,
+            });
+        }
+    }
+    let cur = block_at_dim(dim, cat_pos.0, cat_pos.1, cat_pos.2);
+    if reg.name_of(cur) == "minecraft:sculk_catalyst" {
+        let next = reg.with_prop(cur, "bloom", "true");
+        if next != cur {
+            set_and_note_world_block(dim, cat_pos, next);
+        }
+    }
+    true
+}
+
 fn tick_sculk_catalyst_block_entities(
     reg: Option<&crate::block_registry::BReg>,
     dim: DimId,
@@ -9763,7 +9930,10 @@ fn tick_sculk_catalyst_block_entities(
         }
     }
     let sculk = reg.state_of("minecraft:sculk", None);
+    let min_y = dim.min_y();
+    let max_y = min_y + dim.height();
     for (ox, oy, oz) in spread_origins {
+        let mut spread = false;
         for (dx, dy, dz) in [
             (0, -1, 0),
             (1, 0, 0),
@@ -9773,13 +9943,35 @@ fn tick_sculk_catalyst_block_entities(
             (0, 1, 0),
         ] {
             let (nx, ny, nz) = (ox + dx, oy + dy, oz + dz);
-            if ny < dim.min_y() || ny >= dim.min_y() + dim.height() {
+            if ny < min_y || ny >= max_y {
                 continue;
             }
             let neighbor = block_at_dim(dim, nx, ny, nz);
             if reg.in_tag(neighbor, "minecraft:sculk_replaceable") {
                 set_and_note_world_block(dim, (nx, ny, nz), sculk);
+                spread = true;
                 break;
+            }
+        }
+        if !spread {
+            'outer: for dy in [-1, 0, 1] {
+                let ny = oy + dy;
+                if ny < min_y || ny >= max_y {
+                    continue;
+                }
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let (nx, nz) = (ox + dx, oz + dz);
+                        let neighbor = block_at_dim(dim, nx, ny, nz);
+                        if reg.in_tag(neighbor, "minecraft:sculk_replaceable") {
+                            set_and_note_world_block(dim, (nx, ny, nz), sculk);
+                            break 'outer;
+                        }
+                    }
+                }
             }
         }
     }
@@ -18009,5 +18201,85 @@ mod w24_world_mechanisms_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(dim, x, y, z));
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn phase22_ice_wither_conduit_and_sculk_catalyst_contracts() {
+        let _guard = crate::world_guard();
+        crate::test_support::require_vanilla_data();
+        let reg = crate::block_registry::breg().expect("vanilla block registry");
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let ice = reg.state_of("minecraft:ice", None);
+        let water = reg.state_of("minecraft:water", None);
+
+        // 1) Ice break: melts over solid/liquid in survival without Silk Touch, stays air over air, Silk Touch, or Nether.
+        let (ix, iy, iz) = (4300, 180, 4300);
+        set_block_dim(dim, ix, iy - 1, iz, stone);
+        assert_eq!(break_replacement_state_with_context(dim, (ix, iy, iz), ice, false, false), water);
+        assert_eq!(break_replacement_state_with_context(dim, (ix, iy, iz), ice, false, true), 0);
+        assert_eq!(break_replacement_state_with_context(dim, (ix, iy, iz), ice, true, false), 0);
+        set_block_dim(dim, ix, iy - 1, iz, air);
+        assert_eq!(break_replacement_state_with_context(dim, (ix, iy, iz), ice, false, false), 0);
+        set_block_dim(DimId::Nether, ix, iy - 1, iz, stone);
+        assert_eq!(break_replacement_state_with_context(DimId::Nether, (ix, iy, iz), ice, false, false), 0);
+        set_block_dim(DimId::Nether, ix, iy - 1, iz, air);
+
+        // 2) Wither summon: refused in Peaceful, succeeds in Normal using #minecraft:wither_summon_base_blocks (soul_soil).
+        let prev_diff = DIFFICULTY.swap(0, Ordering::Relaxed);
+        let (wx, wy, wz) = (4320, 180, 4320);
+        let soul_soil = reg.state_of("minecraft:soul_soil", None);
+        let skull = reg.state_of("minecraft:wither_skeleton_skull", None);
+        for dx in 0..3 {
+            set_block_dim(dim, wx + dx, wy + 2, wz, skull);
+            set_block_dim(dim, wx + dx, wy + 1, wz, soul_soil);
+        }
+        set_block_dim(dim, wx + 1, wy, wz, soul_soil);
+        set_block_dim(dim, wx, wy, wz, air);
+        set_block_dim(dim, wx + 2, wy, wz, air);
+        assert!(!consume_wither_pattern_at(dim, (wx + 1, wy + 2, wz)));
+        DIFFICULTY.store(2, Ordering::Relaxed);
+        assert!(consume_wither_pattern_at(dim, (wx + 1, wy + 2, wz)));
+        assert_eq!(block_at_dim(dim, wx + 1, wy + 2, wz), air);
+        DIFFICULTY.store(prev_diff, Ordering::Relaxed);
+        let wither_eids: Vec<i32> = mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|m| m.etype == 119 && m.dim == dim)
+            .map(|m| m.eid)
+            .collect();
+        for eid in wither_eids {
+            if let Some((mob, _)) = remove_live_mob(eid) {
+                live_mount_forget(mob.eid);
+            }
+        }
+
+        // 3) Conduit: set_block_dim immediately registers VanillaBlockEntity::Conduit and removes on break.
+        let (cx, cy, cz) = (4340, 180, 4340);
+        let conduit = reg.with_prop(reg.state_of("minecraft:conduit", None), "waterlogged", "true");
+        set_block_dim(dim, cx, cy, cz, conduit);
+        assert!(matches!(
+            lock_world_block_entities().get(&(dim, cx, cy, cz)),
+            Some(VanillaBlockEntity::Conduit(_))
+        ));
+        set_block_dim(dim, cx, cy, cz, air);
+        assert!(!lock_world_block_entities().contains_key(&(dim, cx, cy, cz)));
+
+        // 4) Sculk catalyst: set_block_dim registers catalyst, mob death triggers bloom=true and sculk spread.
+        let (sx, sy, sz) = (4360, 180, 4360);
+        let catalyst = reg.with_prop(reg.state_of("minecraft:sculk_catalyst", None), "bloom", "false");
+        set_block_dim(dim, sx, sy - 1, sz, stone);
+        set_block_dim(dim, sx + 1, sy - 1, sz, stone);
+        set_block_dim(dim, sx, sy, sz, catalyst);
+        assert!(notify_sculk_catalyst_mob_death(dim, [f64::from(sx) + 1.5, f64::from(sy), f64::from(sz) + 0.5], 5));
+        assert_eq!(reg.get_prop(block_at_dim(dim, sx, sy, sz), "bloom").as_deref(), Some("true"));
+        tick_sculk_catalyst_block_entities(Some(reg), dim);
+        assert_eq!(reg.name_of(block_at_dim(dim, sx + 1, sy - 1, sz)), "minecraft:sculk");
+        set_block_dim(dim, sx, sy, sz, air);
+        set_block_dim(dim, sx, sy - 1, sz, air);
+        set_block_dim(dim, sx + 1, sy - 1, sz, air);
     }
 }
