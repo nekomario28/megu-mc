@@ -202,6 +202,7 @@ RUNTIME_DIFF_SOURCES = (
     "client-gpu/src/window.rs",
     "client-gpu/src/vanilla_jar.rs",
     "client-port/src/entity_rig.rs",
+    "assets/vanilla_world_facts_1211.json",
     "client-port/src/ber_instancing.rs",
     "src/feature.rs",
     "src/play_protocol.rs",

@@ -810,7 +810,7 @@ mod entity_push_tests {
         };
         assert_eq!(
             run_command_ctx(&console_ctx, "/gamerule maxEntityCramming", &mut None),
-            "maxEntityCramming = 24"
+            "Gamerule maxEntityCramming is currently set to: 24"
         );
         assert_eq!(
             run_command_ctx(&console_ctx, "/gamerule maxEntityCramming 2", &mut None),

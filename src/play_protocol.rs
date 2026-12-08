@@ -26114,10 +26114,10 @@ const PARROT_FED_EVENT: u8 = 6;
 /// `Float.MAX_VALUE` hit.
 const PARROT_POISON_TICKS: i32 = 900;
 
-/// Vanilla dye order matches the item ids: white_dye (944) .. black_dye (959)
-/// -> collar colors 0..=15.
+/// Vanilla dye order resolved from the item registry (`DyeColor::from_item`):
+/// `white_dye` (0) .. `black_dye` (15).
 fn pet_dye_color(item: i64) -> Option<u8> {
-    (944..=959).contains(&item).then_some((item - 944) as u8)
+    dye_color_value_for_item(item).map(|color| color.id())
 }
 
 /// The `ParrotState` view of a parrot's mirrored tame/sit record. `ParrotState`
@@ -27011,15 +27011,72 @@ fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool 
     true
 }
 
+/// `ServerLevel.addFreshEntity` immediate spawn broadcast for newly spawned
+/// mobs (e.g. `/summon`, dispensed boats) so nearby trackers receive
+/// `S2C_ADD_ENTITY` + initial metadata synchronously without waiting for the
+/// next `interest_tick` sweep.
+fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
+    let clients = client_snapshot();
+    if clients.is_empty() {
+        return;
+    }
+    let (mx, _, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let range = entity_tracking_range(mob.etype);
+    let chunk = (spatial_chunk_coord(mx), spatial_chunk_coord(mz));
+    let packets = if mob.etype == PAINTING_ENTITY_TYPE {
+        vec![
+            (0x01, spawn_live_painting(mob)),
+            (0x58, mob_spawn_meta_packet(mob)),
+        ]
+    } else {
+        let mut pkts = live_mob_spawn_packets(mob);
+        if let Some(equipment) = mob_equipment_packet(mob) {
+            pkts.push((0x5b, equipment));
+        }
+        pkts
+    };
+    for client in clients {
+        let (cdim, px, _, pz, _, _) = client_dim_pos(&client);
+        if cdim != mob.dim {
+            continue;
+        }
+        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let in_range = {
+            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            !chunks.is_empty()
+                && chunks.contains(&chunk)
+                && entity_in_tracking_range((px, pz), (mx, mz), range, view)
+        };
+        if !in_range {
+            continue;
+        }
+        let newly_seen = client
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid);
+        if !newly_seen {
+            continue;
+        }
+        if let Ok(mut sock) = client.sock.lock() {
+            for (pid, body) in &packets {
+                let _ = send_packet(&mut sock, *pid, body.clone());
+            }
+        }
+    }
+}
+
 /// `LeadItem`/`NameTagItem` `mobInteract`, plus the `Bucketable` capture arm
-/// that shares this first `mobInteract` seam. A lead toggles the tether to this
-/// player: attach (`0x59(mob, player)` + one lead consumed outside creative),
-/// or detach a mob that is already leashed (`0x59(mob, -1)` and the lead drops
-/// where it stood, exactly like vanilla `dropLeash(true, true)`). A renamed
-/// `name_tag` writes the mob's custom name (metadata slots 2 and 3) and
-/// consumes one tag outside creative.
+/// that shares this first `mobInteract` seam. Vanilla
+/// `Mob.checkAndHandleImportantInteractions` detaches a mob leashed to the
+/// clicking player on any right-click (including an empty hand, emitting
+/// `0x59(mob, -1)` and dropping the lead outside creative). Otherwise a lead
+/// attaches (`0x59(mob, player)` + one lead consumed outside creative) or
+/// detaches an existing tether, and a renamed `name_tag` writes the mob's
+/// custom name (metadata slots 2 and 3) and consumes one tag outside creative.
 fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
+    if gm == 3 {
         return false;
     }
     if mob_bucket_capture_interact(client, target, slot) {
@@ -27032,6 +27089,21 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         .find(|m| m.eid == target)
         .cloned();
     let Some(mob) = mob else { return false };
+    let held_by_player = entity_tethers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target)
+        .is_some_and(|tether| tether.anchor == TetherAnchor::Entity(client.eid));
+    if held_by_player {
+        let drop_pos = if gm == 1 {
+            None
+        } else {
+            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            Some((x, y, z))
+        };
+        detach_tether(target, drop_pos);
+        return true;
+    }
     let (item, comps) = client
         .inv
         .lock()

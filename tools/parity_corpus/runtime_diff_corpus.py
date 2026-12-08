@@ -360,14 +360,45 @@ def megu_music_tracks(root):
 
 
 def entity_ids(root):
-    """`(declared_count, [ids])` from `ENTITY_IDS` in entity_rig.rs."""
+    """`(declared_count, [ids])` from `ENTITY_IDS` or `canonical_entity_type_order` + world facts."""
     text = megusrc.source(ENTITY_RIG, root)
     match = re.search(
         r"const ENTITY_IDS: \[&(?:'static )?str; (\d+)\] = \[(.*?)\];", text, re.DOTALL
     )
-    if not match:
-        raise megusrc.ContractError(f"{ENTITY_RIG}: no `const ENTITY_IDS` array")
-    return int(match.group(1)), megusrc.quoted(match.group(2))
+    if match:
+        return int(match.group(1)), megusrc.quoted(match.group(2))
+    if (
+        re.search(r"\bfn\s+canonical_entity_type_order\b", text)
+        and "assets/vanilla_world_facts_1211.json" in text
+    ):
+        size_match = re.search(
+            r"const FALLBACK_ENTITY_SIZES: \[\(f32, f32\); (\d+)\]", text
+        )
+        if not size_match:
+            raise megusrc.ContractError(
+                f"{ENTITY_RIG}: no `const FALLBACK_ENTITY_SIZES` array"
+            )
+        facts_text = megusrc.source("assets/vanilla_world_facts_1211.json", root)
+        try:
+            doc = json.loads(facts_text)
+        except json.JSONDecodeError as error:
+            raise megusrc.ContractError(
+                f"assets/vanilla_world_facts_1211.json: invalid JSON: {error}"
+            ) from error
+        listed = doc.get("entity_types")
+        if not isinstance(listed, list):
+            raise megusrc.ContractError(
+                "assets/vanilla_world_facts_1211.json: missing `entity_types` array"
+            )
+        ids = [
+            row["id"]
+            for row in listed
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        ]
+        return int(size_match.group(1)), ids
+    raise megusrc.ContractError(
+        f"{ENTITY_RIG}: no `const ENTITY_IDS` array or `canonical_entity_type_order`"
+    )
 
 
 def _const_block(text, name):

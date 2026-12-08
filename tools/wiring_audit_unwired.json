@@ -91,6 +91,16 @@
       "module": "mod-adapter-core/src/engine_primitives.rs",
       "reason": "Declarative parallel engine primitives (storage, fluid, energy, pipe, recipe, kinetic, animated BER specs) are unit-tested in mod-adapter-core only; staged for the declarative mod-adapter runtime",
       "date": "2026-12-06"
+    },
+    {
+      "module": "core/src/jmath/fdlibm/strict_exp_pow.rs",
+      "reason": "Private FDLIBM exp/pow implementation re-exported via core/src/jmath/fdlibm.rs (`pub use strict_exp_pow::{exp, pow}`); consumers import through jmath::fdlibm rather than the private submodule name",
+      "date": "2026-12-08"
+    },
+    {
+      "module": "mod-adapter-core/src/selective_mixin.rs",
+      "reason": "Selective mixin classifier re-exported via mod-adapter-core/src/lib.rs; staged for selective mixin offload dispatch and currently exercised by mod-adapter-core tests",
+      "date": "2026-12-08"
     }
   ]
 }

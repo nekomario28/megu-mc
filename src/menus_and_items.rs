@@ -1246,9 +1246,50 @@ struct DropSpawn {
     thrower: Option<[u8; 16]>,
 }
 
+fn broadcast_drop_spawn_to_dim(dim: DimId, drop: &Drop) {
+    let clients = client_snapshot();
+    if clients.is_empty() {
+        return;
+    }
+    let range = name_to_etype("item")
+        .map(entity_tracking_range)
+        .unwrap_or(6);
+    let chunk = (spatial_chunk_coord(drop.x), spatial_chunk_coord(drop.z));
+    let spawn_pkt = spawn_drop_pkt(drop);
+    let meta_pkt = drop_meta_pkt(drop);
+    for client in clients {
+        let (cdim, px, _, pz, _, _) = client_dim_pos(&client);
+        if cdim != dim {
+            continue;
+        }
+        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let in_range = {
+            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            !chunks.is_empty()
+                && chunks.contains(&chunk)
+                && entity_in_tracking_range((px, pz), (drop.x, drop.z), range, view)
+        };
+        if !in_range {
+            continue;
+        }
+        let newly_seen = client
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(drop.eid);
+        if !newly_seen {
+            continue;
+        }
+        if let Ok(mut sock) = client.sock.lock() {
+            let _ = send_packet(&mut sock, 0x01, spawn_pkt.clone());
+            let _ = send_packet(&mut sock, 0x58, meta_pkt.clone());
+        }
+    }
+}
+
 fn drop_spawn_in_dim(dim: DimId, spawn: DropSpawn) -> i32 {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+    let drop = Drop {
         eid,
         x: spawn.x,
         y: spawn.y,
@@ -1259,13 +1300,18 @@ fn drop_spawn_in_dim(dim: DimId, spawn: DropSpawn) -> i32 {
         age: spawn.age,
         target: spawn.target,
         thrower: spawn.thrower,
-    });
+    };
+    drops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(drop.clone());
     note_drop_dim(eid, dim);
     mark_drops_merge_dirty();
     drop_pending()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
+    broadcast_drop_spawn_to_dim(dim, &drop);
     eid
 }
 
@@ -3924,6 +3970,17 @@ pub(crate) enum DispenseKind {
     /// Bucket place/scoop cycle: filled fluid buckets place a source and
     /// become empty; an empty bucket scoops a source and becomes filled.
     Bucket,
+    /// `BoatDispenseItemBehavior` (`kt`): launch `#minecraft:boats` as a
+    /// `boat`/`chest_boat` entity onto water in the front cell or air above
+    /// water, falling back to `DefaultDispenseItemBehavior`.
+    Boat,
+    /// `ArmorItem.dispenseArmor` (`csq.a`): equip an armor item onto a player
+    /// or armor stand in the front block AABB with an empty matching slot,
+    /// falling back to `DefaultDispenseItemBehavior`.
+    Armor,
+    /// `GlassBottle` dispense (`kx$19`): fill into a water `minecraft:potion`
+    /// when facing `#minecraft:water`, else eject.
+    GlassBottle,
 }
 
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
@@ -3939,12 +3996,20 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         "egg" => DispenseKind::Projectile("egg"),
         "fire_charge" => DispenseKind::Projectile("small_fireball"),
         "wind_charge" => DispenseKind::Projectile("wind_charge"),
+        "splash_potion" | "lingering_potion" => DispenseKind::Projectile("potion"),
         "flint_and_steel" => DispenseKind::Ignite,
         "shears" => DispenseKind::Shears,
         "water_bucket" | "lava_bucket" | "powder_snow_bucket" | "bucket" => {
             DispenseKind::Bucket
         }
+        "glass_bottle" => DispenseKind::GlassBottle,
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
+        name if name_to_item(name).is_some_and(|id| item_in_tag(id, "boats")) => {
+            DispenseKind::Boat
+        }
+        name if matches!(item_equipment_slot(name), Some("head" | "chest" | "legs" | "feet")) => {
+            DispenseKind::Armor
+        }
         _ => DispenseKind::Eject,
     }
 }
@@ -4543,6 +4608,166 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
     name_to_item(filled)
 }
 
+/// `BoatDispenseItemBehavior` (`kt`): spawn a `boat` or `chest_boat` entity
+/// over water in the front cell (`y + 1.0`) or air above water (`y + 0.0`),
+/// returning `false` when neither condition holds so the caller falls back to
+/// `DefaultDispenseItemBehavior`.
+fn dispense_boat(dim: DimId, front: BlockPos, facing: (i32, i32, i32), stack: &Stack) -> bool {
+    let Some(reg) = breg() else { return false };
+    let front_state = block_at_dim(dim, front.0, front.1, front.2);
+    let below_state = block_at_dim(dim, front.0, front.1 - 1, front.2);
+    let y_offset = if reg.has_water(front_state) {
+        1.0
+    } else if reg.is_air(front_state) && reg.has_water(below_state) {
+        0.0
+    } else {
+        return false;
+    };
+    let is_chest = item_in_tag(stack.0, "chest_boats");
+    let (entity, kind) = if is_chest {
+        ("chest_boat", VehicleKind::ChestBoat)
+    } else {
+        ("boat", VehicleKind::Boat)
+    };
+    let Some(etype) = name_to_etype(entity) else {
+        return false;
+    };
+    let yaw = match facing {
+        (0, 0, 1) => 0.0f32,
+        (-1, 0, 0) => 90.0f32,
+        (0, 0, -1) => 180.0f32,
+        (1, 0, 0) => -90.0f32,
+        _ => 0.0f32,
+    };
+    let pos = [
+        f64::from(front.0) + 0.5,
+        f64::from(front.1) + y_offset,
+        f64::from(front.2) + 0.5,
+    ];
+    let mob = {
+        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        if live.len() >= MOB_CAP {
+            return false;
+        }
+        let mob = new_live_mob(etype, dim, (pos[0], pos[1], pos[2], yaw, 0.0), 1.0, None);
+        live.push(mob.clone());
+        mob
+    };
+    set_entity_dim(mob.eid, dim);
+    mounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .registry
+        .register_vehicle(mob.eid, kind, pos);
+    broadcast_live_mob_spawn_to_dim(&mob);
+    true
+}
+
+/// `ArmorItem.dispenseArmor` (`csq.a`): equip one armor item onto the first
+/// eligible player or armor stand intersecting the front block AABB whose
+/// matching armor slot is empty.
+fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
+    let Some((eq_slot, player_slot)) =
+        item_to_name(stack.0).and_then(item_equipment_slot).and_then(|slot| match slot {
+            "head" => Some((EquipmentSlot::Head, 5i16)),
+            "chest" => Some((EquipmentSlot::Chest, 6i16)),
+            "legs" => Some((EquipmentSlot::Legs, 7i16)),
+            "feet" => Some((EquipmentSlot::Feet, 8i16)),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    let (bx0, by0, bz0) = (f64::from(front.0), f64::from(front.1), f64::from(front.2));
+    let (bx1, by1, bz1) = (bx0 + 1.0, by0 + 1.0, bz0 + 1.0);
+    let overlaps = |x: f64, y: f64, z: f64, half_w: f64, height: f64| {
+        x + half_w > bx0
+            && x - half_w < bx1
+            && y + height > by0
+            && y < by1
+            && z + half_w > bz0
+            && z - half_w < bz1
+    };
+    let equipped_stack = (stack.0, 1u8, stack.2.clone());
+
+    for client in client_snapshot() {
+        let (cdim, px, py, pz, ..) = client_dim_pos(&client);
+        if cdim != dim
+            || client.is_spectator()
+            || *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+            || !overlaps(px, py, pz, 0.3, 1.8)
+        {
+            continue;
+        }
+        let installed_pts = {
+            let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+            if inv.get(&player_slot).is_some_and(|st| st.1 > 0) {
+                None
+            } else {
+                inv.insert(player_slot, equipped_stack.clone());
+                Some(armor_pts_of(&inv))
+            }
+        };
+        if let Some(pts) = installed_pts {
+            *client.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = pts;
+            inventory_slot_resync(&client, player_slot);
+            if let Some(pkt) = player_equipment_packet(&client) {
+                broadcast_near(dim, px, py, pz, client.eid, move |_| (0x5b, pkt.clone()));
+            }
+            return true;
+        }
+    }
+
+    let stand_eids: Vec<i32> = mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|mob| {
+            mob.dim == dim
+                && etype_is(mob.etype, "armor_stand")
+                && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && {
+                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (w, h) = entity_dimensions_1211(mob.etype);
+                    overlaps(mx, my, mz, f64::from(w) * 0.5, f64::from(h))
+                }
+        })
+        .map(|mob| mob.eid)
+        .collect();
+    for eid in stand_eids {
+        let packet = {
+            let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+            let eq = equipment.entry(eid).or_default();
+            if eq.get(eq_slot).1 > 0 {
+                None
+            } else {
+                let before = eq.clone();
+                eq.set(eq_slot, equipped_stack.clone());
+                Some(encode_set_equipment_changes(eid, &before, eq))
+            }
+        };
+        if let Some(Some(pkt)) = packet {
+            broadcast_seen(eid, move |_| (0x5b, pkt.clone()));
+            return true;
+        } else if packet.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// `GlassBottle` dispense (`kx$19`): fill into a water `minecraft:potion`
+/// (`Potions.WATER`) when facing `#minecraft:water`.
+fn dispense_glass_bottle(dim: DimId, front: BlockPos) -> Option<Stack> {
+    let reg = breg()?;
+    let target = block_at_dim(dim, front.0, front.1, front.2);
+    if !reg.has_water(target) {
+        return None;
+    }
+    let potion = name_to_item("potion")?;
+    Some((potion, 1u8, vec![(COMP_POTION_CONTENTS, water_bottle_contents())]))
+}
+
 /// `DispenserBlock.dispense`/`DropperBlock.dispense` equivalent for any
 /// `DimId`: pick a random non-empty slot (`getRandomSlot`), resolve the
 /// registered `DispenseItemBehavior` for dispensers, or the dropper's
@@ -4681,6 +4906,37 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
                 changed.push((dx, dy, dz));
             }
+        }
+        DispenseKind::Boat => {
+            if !dispense_boat(dim, front, (fx, fy, fz), &stack) {
+                dispense_eject(dim, front, fy != 0, &stack);
+            }
+            dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::Armor => {
+            if !dispense_armor(dim, front, &stack) {
+                dispense_eject(dim, front, fy != 0, &stack);
+            }
+            dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::GlassBottle => {
+            if let Some(filled) = dispense_glass_bottle(dim, front) {
+                match dispense_consume_one(&stack) {
+                    None => dispense_slot_write(key, slot, Some(filled)),
+                    Some(shrunk) => {
+                        dispense_slot_write(key, slot, Some(shrunk));
+                        if !dispense_container_insert(dim, (dx, dy, dz), &filled) {
+                            dispense_eject(dim, front, fy != 0, &filled);
+                        }
+                    }
+                }
+            } else {
+                dispense_eject(dim, front, fy != 0, &stack);
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            }
+            changed.push((dx, dy, dz));
         }
         DispenseKind::Eject => {
             dispense_eject(dim, front, fy != 0, &stack);
@@ -19973,7 +20229,7 @@ fn sync_live_menu_mode(
     };
     match mode {
         LiveMenuSyncMode::Full => {
-            session.sent_container = slots.clone();
+            let prev_container = std::mem::replace(&mut session.sent_container, slots.clone());
             session.state_id = (session.state_id + 1) & 0x7fff;
             let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
             let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
@@ -19981,7 +20237,7 @@ fn sync_live_menu_mode(
             if let Some(payload) = offers {
                 let _ = send_packet(&mut sock, 0x2d, payload);
             }
-            let slots = if matches!(session.menu, LiveMenu::Crafter) {
+            let split = if matches!(session.menu, LiveMenu::Crafter) {
                 slots.split_at(CRAFTER_GRID_SLOTS as usize)
             } else {
                 (slots.as_slice(), &[][..])
@@ -19990,7 +20246,7 @@ fn sync_live_menu_mode(
                 &mut sock,
                 session.id,
                 session.state_id,
-                slots,
+                split,
                 &inventory,
                 if matches!(session.menu, LiveMenu::Lectern) {
                     0..0
@@ -19999,6 +20255,34 @@ fn sync_live_menu_mode(
                 },
                 &cursor,
             );
+            // Vanilla `AbstractContainerMenu.broadcastChanges()` emits
+            // `S2C_CONTAINER_SET_SLOT` (`0x15`) for computed workstation result
+            // slots whenever inputs update them (Smithing/Loom slot 3,
+            // Grindstone/Cartography/Anvil slot 2, Stonecutter slot 1).
+            let result_slot = match session.menu {
+                LiveMenu::Smithing(_) | LiveMenu::Loom(_) => Some(3usize),
+                LiveMenu::Grindstone(_) | LiveMenu::Cartography(_) | LiveMenu::Anvil(_) => {
+                    Some(2usize)
+                }
+                LiveMenu::Stonecutter(_) => Some(1usize),
+                _ => None,
+            };
+            if !prev_container.is_empty() {
+                if let Some(index) = result_slot {
+                    if let Some(stack) = slots.get(index) {
+                        if prev_container.get(index) != Some(stack) {
+                            session.state_id = (session.state_id + 1) & 0x7fff;
+                            let packet = container_set_slot_wire(
+                                session.id,
+                                session.state_id,
+                                index as i16,
+                                stack,
+                            );
+                            let _ = send_packet(&mut sock, 0x15, packet);
+                        }
+                    }
+                }
+            }
             for property in properties {
                 let _ = send_packet(&mut sock, 0x14, property.encode(session.id).to_vec());
             }

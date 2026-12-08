@@ -7,6 +7,30 @@
       "id": "PlayEvent::Other",
       "priority": "P2",
       "reason": "catch-all variant for undecoded packet ids — intentionally unhandled"
+    },
+    {
+      "check": "screen_state_reachability",
+      "id": "Screen::Advancements",
+      "priority": "P1",
+      "reason": "Added to client-ui in Wave 74A; pending client-gpu window.rs screen dispatch wiring"
+    },
+    {
+      "check": "screen_state_reachability",
+      "id": "Screen::CommandBlock",
+      "priority": "P1",
+      "reason": "Added to client-ui in Wave 74A; pending client-gpu window.rs screen dispatch wiring"
+    },
+    {
+      "check": "screen_state_reachability",
+      "id": "Screen::JigsawBlock",
+      "priority": "P1",
+      "reason": "Added to client-ui in Wave 74A; pending client-gpu window.rs screen dispatch wiring"
+    },
+    {
+      "check": "screen_state_reachability",
+      "id": "Screen::StructureBlock",
+      "priority": "P1",
+      "reason": "Added to client-ui in Wave 74A; pending client-gpu window.rs screen dispatch wiring"
     }
   ]
 }

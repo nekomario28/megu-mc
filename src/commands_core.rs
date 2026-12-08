@@ -2912,6 +2912,44 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 }
             }
             "active_effects" => summon_apply_mob_effects(mob.eid, value),
+            "Color" if etype_is(mob.etype, "sheep") => {
+                if let Some(color) = data_nbt_f64(value) {
+                    w1_wool_colors()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(mob.eid, (color as i32 & 0x0f) as u8);
+                }
+            }
+            "Owner" => {
+                if let ExecTag::IntArray(words) = value {
+                    if words.len() == 4 {
+                        let mut uuid = [0u8; 16];
+                        for (i, w) in words.iter().enumerate() {
+                            uuid[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+                        }
+                        if etype_any(mob.etype, &["wolf", "cat"]) {
+                            let mut states =
+                                live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+                            let state = states
+                                .entry(mob.eid)
+                                .or_insert_with(|| LiveMobState::new(mob.etype));
+                            if let Some(
+                                MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet),
+                            ) = &mut state.behavior
+                            {
+                                pet.owner = Some(uuid);
+                            }
+                        } else if etype_is(mob.etype, "parrot") {
+                            let mut pets =
+                                parrot_pets().lock().unwrap_or_else(|e| e.into_inner());
+                            let pet = pets
+                                .entry(mob.eid)
+                                .or_insert_with(|| PetBehavior::new(PetKind::Parrot));
+                            pet.owner = Some(uuid);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         data_apply_entity_field(&entity, &name, value);
@@ -12561,6 +12599,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         .or_default();
                     summon_apply_mob_nbt(&mob, tag);
                 }
+                broadcast_live_mob_spawn_to_dim(&mob);
                 if entity_spec_by_id(etype)
                     .is_some_and(|spec| spec.name == "minecraft:lightning_bolt")
                 {
