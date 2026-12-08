@@ -135,8 +135,16 @@ fn parse_item_comps(arg: &str) -> Comps {
                 }
             }
             "max_stack_size" => {
-                if let Ok(n) = v.parse() {
-                    comp_set_varint(&mut out, 1, n)
+                if let Ok(n) = v.parse::<i64>() {
+                    let item_name = arg[..lb].trim();
+                    let empty = Comps::new();
+                    let default_max = name_to_item(item_name)
+                        .map(|id| item_stack_max(id, &empty))
+                        .or_else(|| crate::item_max_stack_size(item_name).map(i64::from))
+                        .unwrap_or(64);
+                    if n != default_max {
+                        comp_set_varint(&mut out, 1, n);
+                    }
                 }
             }
             "repair_cost" => {
@@ -6220,6 +6228,32 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                         set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                         live_state = COMMAND_AIR_STATE;
                     }
+                } else if reg.name_of(live_state) == "minecraft:soul_fire" {
+                    // `SoulFireBlock.canSurvive`: requires `#minecraft:soul_fire_base_blocks` below.
+                    let below = block_at_dim(dim, x, y - 1, z);
+                    if !reg.in_tag(below, "minecraft:soul_fire_base_blocks") {
+                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                        live_state = COMMAND_AIR_STATE;
+                    }
+                } else if reg.in_tag(live_state, "minecraft:small_flowers") {
+                    // `FlowerBlock`/`BushBlock.mayPlaceOn`: requires `#minecraft:dirt` or
+                    // `minecraft:farmland` below (with `wither_rose` also accepting nether
+                    // soul/netherrack substrates).
+                    let below = block_at_dim(dim, x, y - 1, z);
+                    let bname = reg.name_of(below);
+                    let ok = reg.in_tag(below, "minecraft:dirt")
+                        || bname == "minecraft:farmland"
+                        || (reg.name_of(live_state) == "minecraft:wither_rose"
+                            && matches!(
+                                bname,
+                                "minecraft:netherrack"
+                                    | "minecraft:soul_sand"
+                                    | "minecraft:soul_soil"
+                            ));
+                    if !ok {
+                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                        live_state = COMMAND_AIR_STATE;
+                    }
                 }
             }
             note_block_update_dim(dim, x, y, z, live_state);
@@ -6416,6 +6450,53 @@ fn setblock_update_from_neighbour_shapes(
     ) && reg.get_prop(adjusted, "power").as_deref() != Some("0")
     {
         adjusted = reg.with_prop(adjusted, "power", "0");
+    }
+    // Vanilla `BrewingStandBlockEntity`: `has_bottle_0/1/2` reflects actual
+    // bottle slot occupancy (all `false` when the stand's inventory is empty).
+    if name == "minecraft:brewing_stand" {
+        let occupied = {
+            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let slots = all.get(&ContainerKey::Block((dim, x, y, z)));
+            [0i16, 1, 2].map(|idx| slots.is_some_and(|m| m.get(&idx).is_some_and(|s| s.1 > 0)))
+        };
+        for (prop, has) in ["has_bottle_0", "has_bottle_1", "has_bottle_2"]
+            .into_iter()
+            .zip(occupied)
+        {
+            adjusted = reg.with_prop(adjusted, prop, if has { "true" } else { "false" });
+        }
+    }
+    // Vanilla `PointedDripstoneBlock.calculateDripstoneThickness`: recompute
+    // `thickness` from vertical dripstone neighbors (`tip` when isolated).
+    if name == "minecraft:pointed_dripstone" {
+        if let Some(vdir) = reg.get_prop(adjusted, "vertical_direction") {
+            let tip_dy = if vdir == "up" { 1 } else { -1 };
+            let tip_nb = block_at_dim(dim, x, y + tip_dy, z);
+            let base_nb = block_at_dim(dim, x, y - tip_dy, z);
+            let is_same = |st: u32| {
+                reg.name_of(st) == "minecraft:pointed_dripstone"
+                    && reg.get_prop(st, "vertical_direction").as_deref() == Some(vdir.as_str())
+            };
+            let is_opposite = |st: u32| {
+                reg.name_of(st) == "minecraft:pointed_dripstone"
+                    && reg.get_prop(st, "vertical_direction").as_deref() != Some(vdir.as_str())
+            };
+            let thickness = if is_opposite(tip_nb) {
+                "tip_merge"
+            } else if !is_same(tip_nb) {
+                "tip"
+            } else {
+                let tip_thick = reg.get_prop(tip_nb, "thickness");
+                if matches!(tip_thick.as_deref(), Some("tip" | "tip_merge")) {
+                    "frustum"
+                } else if !is_same(base_nb) {
+                    "base"
+                } else {
+                    "middle"
+                }
+            };
+            adjusted = reg.with_prop(adjusted, "thickness", thickness);
+        }
     }
     if name.ends_with("_stairs") {
         if let Some(shaped) =
@@ -12298,6 +12379,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // are preserved rather than immediately overwritten by a redstone pass.
             let preserve_self_redstone_state = crate::block_registry::breg().is_some_and(|reg| {
                 reg.name_of(st) == "minecraft:daylight_detector"
+                    || reg.name_of(st) == "minecraft:bubble_column"
                     || reg.in_tag(st, "minecraft:doors")
                     || reg.in_tag(st, "minecraft:trapdoors")
             });

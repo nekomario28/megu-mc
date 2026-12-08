@@ -22147,6 +22147,46 @@ fn potion_apply_to_player_filtered(
     }
 }
 
+/// Vanilla `ItemUtils.createFilledResult`: consume one item from `use_slot` in
+/// survival/adventure and return `remainder` directly into `use_slot` when the
+/// stack reaches zero (or into the player's inventory / ground drop when
+/// stacked). Creative mode leaves the held stack unchanged.
+fn consume_with_remainder(
+    me: &Arc<Client>,
+    use_slot: i16,
+    expected_item: i64,
+    remainder: Option<Stack>,
+) {
+    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+        return;
+    }
+    let rem = remainder.filter(|r| r.0 > 0 && r.1 > 0);
+    let mut extra_remainder = None;
+    {
+        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = inv.get(&use_slot).cloned() else {
+            return;
+        };
+        if cur.0 != expected_item || cur.1 == 0 {
+            return;
+        }
+        let nc = cur.1.saturating_sub(1);
+        if nc == 0 {
+            if let Some(r) = rem {
+                inv.insert(use_slot, r);
+            } else {
+                inv.remove(&use_slot);
+            }
+        } else {
+            inv.insert(use_slot, (cur.0, nc, cur.2));
+            extra_remainder = rem;
+        }
+    }
+    if let Some(r) = extra_remainder {
+        give_stack_or_drop(me, r);
+    }
+}
+
 fn consume_exact_hand_stack(me: &Client, slot: i16, item: i64) {
     if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
         return;
@@ -23918,10 +23958,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     let item = used_item;
                     drop(inv);
                     potion_apply_to_player(me, &contents, 1.0, 1.0);
-                    consume_exact_hand_stack(me, use_slot, item);
-                    if let Some(bottle) = name_to_item("glass_bottle") {
-                        give_stack_or_drop(me, (bottle, 1, Vec::new()));
-                    }
+                    let bottle = name_to_item("glass_bottle").map(|id| (id, 1, Vec::new()));
+                    consume_with_remainder(me, use_slot, item, bottle);
                     inventory_slot_resync(me, use_slot);
                     return;
                 }
@@ -24014,10 +24052,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x43, pk.clone());
                 broadcast_seen(me.eid, |_c| (0x43, pk.clone()));
             }
-            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                let mut iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                iv.insert(use_slot, (name_to_item("bucket").unwrap_or(0), 1, Vec::new()));
-            }
+            let bucket = name_to_item("bucket").map(|id| (id, 1, Vec::new()));
+            consume_with_remainder(me, use_slot, used_item, bucket);
             inventory_slot_resync(me, use_slot);
             return;
         }
@@ -24101,32 +24137,9 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             );
             drop(st);
             drop(f);
-            let mut extra_convert = None;
-            {
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                let (nc, cc2) = inv
-                    .get(&slot)
-                    .map(|e| (e.1.saturating_sub(1), e.2.clone()))
-                    .unwrap_or((0, Vec::new()));
-                if nc == 0 {
-                    // `using_converts_to`: the consumed stack leaves its
-                    // conversion item (ominous bottle -> glass_bottle, stews
-                    // -> bowl).
-                    if fc.converts_to.0 > 0 && fc.converts_to.1 > 0 {
-                        inv.insert(slot, fc.converts_to.clone());
-                    } else {
-                        inv.remove(&slot);
-                    }
-                } else {
-                    inv.insert(slot, (it, nc, cc2));
-                    if fc.converts_to.0 > 0 && fc.converts_to.1 > 0 {
-                        extra_convert = Some(fc.converts_to.clone());
-                    }
-                }
-            }
-            if let Some(conv) = extra_convert {
-                give_stack_or_drop(me, conv);
-            }
+            let remainder = (fc.converts_to.0 > 0 && fc.converts_to.1 > 0)
+                .then(|| fc.converts_to.clone());
+            consume_with_remainder(me, slot, it, remainder);
             let st_now = me
                 .inv
                 .lock()
@@ -28232,22 +28245,31 @@ fn stack_food(st: &Stack) -> Option<FoodComponent> {
             always_edible(st.0),
         )
     };
+    let bottle_drink = matches!(
+        item_to_name(st.0),
+        Some("ominous_bottle" | "honey_bottle")
+    );
     let bowl_food = matches!(
         item_to_name(st.0),
         Some("mushroom_stew" | "beetroot_soup" | "rabbit_stew" | "suspicious_stew")
     );
-    let converts_to = if ominous {
+    let converts_to = if bottle_drink {
         (name_to_item("glass_bottle").unwrap_or(0), 1, Vec::new())
     } else if bowl_food {
         (name_to_item("bowl").unwrap_or(0), 1, Vec::new())
     } else {
         (0, 0, Vec::new())
     };
+    let eat_seconds = match item_to_name(st.0) {
+        Some("honey_bottle") => 2.0,
+        Some("dried_kelp") => 0.8,
+        _ => 1.6,
+    };
     Some(FoodComponent {
         nutrition,
         saturation,
         can_always_eat,
-        eat_seconds: 1.6,
+        eat_seconds,
         converts_to,
         effects: Vec::new(),
     })

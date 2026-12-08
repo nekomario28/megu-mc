@@ -1003,14 +1003,24 @@ pub fn dispatch_entity_inside_block(
         return false;
     }
     if name == "minecraft:big_dripleaf" {
+        let powered = placement_powered(&placement_world(reg, dim), (bx, by, bz));
         let tilt = reg.get_prop(st, "tilt");
-        if let Some((next_tilt, _delay)) =
-            big_dripleaf_next_tilt(tilt.as_deref().unwrap_or("none"), false)
-        {
-            if tilt.as_deref() == Some("none") {
+        if powered {
+            if tilt.as_deref() != Some("none") {
+                let reset = reg.with_prop(st, "tilt", "none");
+                if reset != st && set_block_if_dim(dim, bx, by, bz, reset, Some(st)) {
+                    note_block_update_dim(dim, bx, by, bz, reset);
+                    return true;
+                }
+            }
+        } else if tilt.as_deref() == Some("none") {
+            if let Some((next_tilt, delay)) = big_dripleaf_next_tilt("none", false) {
                 let next = reg.with_prop(st, "tilt", next_tilt);
                 if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
                     note_block_update_dim(dim, bx, by, bz, next);
+                    if delay > 0 {
+                        schedule_block_tick_gt(dim, bx, by, bz, next, delay);
+                    }
                     return true;
                 }
             }
@@ -1153,12 +1163,23 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             }
         }
         "minecraft:big_dripleaf" => {
+            let powered = placement_powered(&placement_world(reg, dim), (bx, by, bz));
             let tilt = reg.get_prop(feet, "tilt");
-            if tilt.as_deref() == Some("none") {
-                if let Some((next_tilt, _delay)) = big_dripleaf_next_tilt("none", false) {
+            if powered {
+                if tilt.as_deref() != Some("none") {
+                    let reset = reg.with_prop(feet, "tilt", "none");
+                    if reset != feet && set_block_if_dim(dim, bx, by, bz, reset, Some(feet)) {
+                        note_block_update_dim(dim, bx, by, bz, reset);
+                    }
+                }
+            } else if tilt.as_deref() == Some("none") {
+                if let Some((next_tilt, delay)) = big_dripleaf_next_tilt("none", false) {
                     let next = reg.with_prop(feet, "tilt", next_tilt);
                     if next != feet && set_block_if_dim(dim, bx, by, bz, next, Some(feet)) {
                         note_block_update_dim(dim, bx, by, bz, next);
+                        if delay > 0 {
+                            schedule_block_tick_gt(dim, bx, by, bz, next, delay);
+                        }
                         play_world_sound(
                             dim,
                             "block.big_dripleaf.tilt_down",
@@ -1170,6 +1191,22 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
                             1.0,
                         );
                     }
+                }
+            }
+        }
+        "minecraft:sculk_shrieker" => {
+            if step.game_mode != 1 && step.game_mode != 3 {
+                let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+                if !sneaking
+                    && reg.get_prop(feet, "can_summon").as_deref() == Some("true")
+                    && reg.get_prop(feet, "shrieking").as_deref() != Some("true")
+                {
+                    on_sculk_shrieker_vibration(
+                        me.uuid,
+                        (bx, by, bz),
+                        false,
+                        TICK.load(Ordering::Relaxed),
+                    );
                 }
             }
         }

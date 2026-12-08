@@ -1705,6 +1705,24 @@ fn schedule_button_release(dim: DimId, x: i32, y: i32, z: i32, block: u32, press
         });
 }
 
+fn schedule_block_tick_gt(dim: DimId, x: i32, y: i32, z: i32, block: u32, delay_gt: u64) {
+    if dim != DimId::Overworld {
+        return;
+    }
+    let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(delay_gt) as i64;
+    let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
+    block_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .schedule(scheduled_ticks::ScheduledTick {
+            pos: (x, y, z),
+            block,
+            due,
+            priority: 0,
+            sub_order,
+        });
+}
+
 /// `ComposterBlock.addItem` (`dhj`): reaching `level=7` schedules `tick` 20
 /// game ticks out so `scheduled_block_tick_inner`'s `minecraft:composter` arm
 /// matures it into `level=8` (ready to harvest).
@@ -7531,59 +7549,131 @@ fn w1_arrow_tick() {
     });
 }
 
+/// Vanilla burning-projectile block impact (`TntBlock.onProjectileHit`,
+/// `CampfireBlock.onProjectileHit`, `AbstractCandleBlock.onProjectileHit`):
+/// a burning projectile ignites TNT into a primed entity (`fuse=80`) and lights
+/// unlit non-waterlogged campfires, candles, and candle cakes.
+fn ignite_block_from_burning_projectile(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let st = block_at_dim(dim, x, y, z);
+    if reg.name_of(st) == "minecraft:tnt" {
+        if set_block_if_dim(dim, x, y, z, 0, Some(st)) {
+            note_block_update_dim(dim, x, y, z, 0);
+            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+            primed()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Primed {
+                    eid,
+                    x: f64::from(x) + 0.5,
+                    y: f64::from(y),
+                    z: f64::from(z) + 0.5,
+                    left: server_ticks(TNT_FUSE_GT) as i32,
+                });
+            set_entity_dim(eid, dim);
+            play_world_sound(
+                dim,
+                "entity.tnt.primed",
+                SOUND_SOURCE_BLOCKS,
+                f64::from(x) + 0.5,
+                f64::from(y),
+                f64::from(z) + 0.5,
+                1.0,
+                1.0,
+            );
+            return true;
+        }
+        return false;
+    }
+    if (reg.in_tag(st, "minecraft:campfires")
+        || reg.in_tag(st, "minecraft:candles")
+        || reg.in_tag(st, "minecraft:candle_cakes"))
+        && reg.get_prop(st, "lit").as_deref() == Some("false")
+        && reg.get_prop(st, "waterlogged").as_deref() != Some("true")
+    {
+        let lit = reg.with_prop(st, "lit", "true");
+        if lit != st && set_block_if_dim(dim, x, y, z, lit, Some(st)) {
+            note_block_update_dim(dim, x, y, z, lit);
+            return true;
+        }
+    }
+    false
+}
+
 fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     arrow_tick();
     let Some(reg) = breg() else { return };
-    let after = arrows().lock().unwrap_or_else(|e| e.into_inner());
-    for (eid, (prev, was_stuck)) in before.drain() {
-        // `landed` covers the plain-arrow stick and the trident path, which
-        // dies on block impact and leaves the list entirely.
-        let landed = after
-            .iter()
-            .find(|a| a.eid == eid)
-            .map(|a| a.stuck && !was_stuck)
-            .unwrap_or(!was_stuck);
-        if !landed {
-            continue;
-        }
-        let at = after
-            .iter()
-            .find(|a| a.eid == eid)
-            .map(|a| [a.x, a.y, a.z])
-            .unwrap_or([prev[0] + prev[3], prev[1] + prev[4], prev[2] + prev[5]]);
-        let cell = at.map(|coord| coord.floor() as i32);
-        let dim = entity_dim_of(eid);
-        if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
-            w1_live_target_projectile_hit(
-                dim,
-                RsPos(cell[0], cell[1], cell[2]),
-                at,
-                w1_dominant_axis([prev[3], prev[4], prev[5]]),
-                true,
-            );
-        }
-    }
-    // `projectilesCanBreakBlocks`: a still-flying arrow or trident shatters the
-    // fragile cells vanilla registers `onProjectileHit` for — chorus flower,
-    // pointed dripstone, decorated pot — and keeps flying. With the rule off
-    // the block survives (and a solid one still sticks the projectile). Vanilla
-    // gates a wind-charge burst's break of the same cells under this rule too;
-    // this lane has no live wind-charge thrower, so arrows and tridents carry
-    // the live gate.
-    if gamerule_live_value("projectilesCanBreakBlocks") != 0 {
-        for a in after.iter().filter(|a| !a.stuck) {
-            let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
-            let dim = entity_dim_of(a.eid);
-            if matches!(
-                reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2])),
-                "minecraft:chorus_flower"
-                    | "minecraft:pointed_dripstone"
-                    | "minecraft:decorated_pot"
-            ) {
-                set_block_dim(dim, cell[0], cell[1], cell[2], 0);
-                note_block_update_dim(dim, cell[0], cell[1], cell[2], 0);
+    let mut burning_cells: Vec<(DimId, [i32; 3])> = Vec::new();
+    {
+        let after = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        for (eid, (prev, was_stuck)) in before.drain() {
+            // `landed` covers the plain-arrow stick and the trident path, which
+            // dies on block impact and leaves the list entirely.
+            let live = after.iter().find(|a| a.eid == eid);
+            let landed = live
+                .map(|a| a.stuck && !was_stuck)
+                .unwrap_or(!was_stuck);
+            let at = live
+                .map(|a| [a.x, a.y, a.z])
+                .unwrap_or([prev[0] + prev[3], prev[1] + prev[4], prev[2] + prev[5]]);
+            let dim = entity_dim_of(eid);
+            if live.is_some_and(|a| a.fire > 0) && !was_stuck {
+                for step in 0..=4 {
+                    let t = f64::from(step) * 0.25;
+                    let sample = [
+                        (prev[0] + (at[0] - prev[0]) * t).floor() as i32,
+                        (prev[1] + (at[1] - prev[1]) * t).floor() as i32,
+                        (prev[2] + (at[2] - prev[2]) * t).floor() as i32,
+                    ];
+                    if !burning_cells.contains(&(dim, sample)) {
+                        burning_cells.push((dim, sample));
+                    }
+                }
+            }
+            if !landed {
+                continue;
+            }
+            let cell = at.map(|coord| coord.floor() as i32);
+            if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
+                w1_live_target_projectile_hit(
+                    dim,
+                    RsPos(cell[0], cell[1], cell[2]),
+                    at,
+                    w1_dominant_axis([prev[3], prev[4], prev[5]]),
+                    true,
+                );
             }
         }
+        // `projectilesCanBreakBlocks`: a still-flying arrow or trident shatters the
+        // fragile cells vanilla registers `onProjectileHit` for — chorus flower,
+        // pointed dripstone, decorated pot — and keeps flying. With the rule off
+        // the block survives (and a solid one still sticks the projectile). Vanilla
+        // gates a wind-charge burst's break of the same cells under this rule too;
+        // this lane has no live wind-charge thrower, so arrows and tridents carry
+        // the live gate.
+        if gamerule_live_value("projectilesCanBreakBlocks") != 0 {
+            for a in after.iter().filter(|a| !a.stuck) {
+                let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
+                let dim = entity_dim_of(a.eid);
+                if matches!(
+                    reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2])),
+                    "minecraft:chorus_flower"
+                        | "minecraft:pointed_dripstone"
+                        | "minecraft:decorated_pot"
+                ) {
+                    set_block_dim(dim, cell[0], cell[1], cell[2], 0);
+                    note_block_update_dim(dim, cell[0], cell[1], cell[2], 0);
+                }
+            }
+        }
+    }
+    for (dim, cell) in burning_cells {
+        ignite_block_from_burning_projectile(reg, dim, cell[0], cell[1], cell[2]);
     }
 }
 
@@ -12498,6 +12588,57 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
     if hopper_cart_disabled_by_rail(dim, pos) {
         return false;
     }
+    // Vanilla `MinecartHopper.suckInItems`: first pull up to 1 item/tick from
+    // any container directly above (`y + 1`) before scanning for item entities.
+    let above = (
+        pos[0].floor() as i32,
+        pos[1].floor() as i32 + 1,
+        pos[2].floor() as i32,
+    );
+    if let Some(src_slots) = hopper_container_slots(dim, above) {
+        unpack_block_loot_if_needed((dim, above.0, above.1, above.2));
+        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let src_key = ContainerKey::Block((dim, above.0, above.1, above.2));
+        let cart_key = ContainerKey::Cart(uuid);
+        let picked = all.get(&src_key).and_then(|src| {
+            let cart = all.get(&cart_key);
+            (0..src_slots).find_map(|s| {
+                let st = src.get(&s)?;
+                if st.1 == 0 {
+                    return None;
+                }
+                let smax = item_stack_max(st.0, &st.2) as u8;
+                let dst_slot = (0..HOPPER_SLOTS).find(|ds| {
+                    match cart.and_then(|c| c.get(ds)) {
+                        None => true,
+                        Some(existing) => {
+                            existing.0 == st.0 && existing.2 == st.2 && existing.1 < smax
+                        }
+                    }
+                })?;
+                Some((s, dst_slot, st.0, st.2.clone()))
+            })
+        });
+        if let Some((src_slot, dst_slot, item, comps)) = picked {
+            if let Some(src) = all.get_mut(&src_key) {
+                if let Some(entry) = src.get_mut(&src_slot) {
+                    if entry.1 <= 1 {
+                        src.remove(&src_slot);
+                    } else {
+                        entry.1 -= 1;
+                    }
+                }
+            }
+            let cart = all.entry(cart_key).or_default();
+            match cart.get_mut(&dst_slot) {
+                Some(existing) => existing.1 = existing.1.saturating_add(1),
+                None => {
+                    cart.insert(dst_slot, (item, 1, comps));
+                }
+            }
+            return true;
+        }
+    }
     // `Hopper.SUCK_AABB` is the one-block-wide column from 11/16 to 2 blocks
     // above the hopper reference point. `MinecartHopper.getLevelY` is the
     // cart's feet plus 0.5, and `getItemsAtAndAbove` recentres the column by
@@ -14626,6 +14767,47 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
                         1.0,
                         1.0,
                     );
+                }
+            }
+            continue;
+        }
+        // `BigDripleafBlock.tick`: progresses `unstable` (10t) -> `partial` (10t)
+        // -> `full` (100t) -> `none`, or immediately resets to `none` if redstone-powered.
+        if reg.name_of(tick.block) == "minecraft:big_dripleaf" {
+            if reg.name_of(st) == "minecraft:big_dripleaf" {
+                let powered = placement_powered(&placement_world(reg, DimId::Overworld), (x, y, z));
+                let cur_tilt = reg
+                    .get_prop(st, "tilt")
+                    .unwrap_or_else(|| "none".to_owned());
+                if powered {
+                    if cur_tilt != "none" {
+                        let reset = reg.with_prop(st, "tilt", "none");
+                        if reset != st && set_block_if(x, y, z, reset, Some(st)) {
+                            note_block_update(x, y, z, reset);
+                        }
+                    }
+                } else if let Some((next_tilt, delay)) =
+                    crate::landing::big_dripleaf_next_tilt(&cur_tilt, false)
+                {
+                    let next = reg.with_prop(st, "tilt", next_tilt);
+                    if next != st && set_block_if(x, y, z, next, Some(st)) {
+                        note_block_update(x, y, z, next);
+                        if delay > 0 {
+                            schedule_block_tick_gt(DimId::Overworld, x, y, z, next, delay);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // `SculkShriekerBlock.tick`: clears `shrieking=true` after 90 game ticks.
+        if reg.name_of(tick.block) == "minecraft:sculk_shrieker" {
+            if reg.name_of(st) == "minecraft:sculk_shrieker"
+                && reg.get_prop(st, "shrieking").as_deref() == Some("true")
+            {
+                let reset = reg.with_prop(st, "shrieking", "false");
+                if reset != st && set_block_if(x, y, z, reset, Some(st)) {
+                    note_block_update(x, y, z, reset);
                 }
             }
             continue;
@@ -22930,41 +23112,78 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
             continue;
         }
         if qname == "minecraft:scaffolding" {
-            let new_dist = scaffolding_distance(reg, DimId::Overworld, q.0, q.1, q.2);
-            if new_dist >= 7 {
-                let waterlogged = reg.get_prop(state, "waterlogged").as_deref() == Some("true");
-                let repl = if waterlogged {
-                    reg.state_of("minecraft:water", None)
-                } else {
-                    0
-                };
-                if set_block_if(q.0, q.1, q.2, repl, Some(state)) {
-                    note_block_update(q.0, q.1, q.2, repl);
-                    if let Some(item) = reg
-                        .block_drop(state)
-                        .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
-                    {
-                        drop_spawn_scattered(
-                            DimId::Overworld,
-                            q.0 as f64 + 0.5,
-                            q.1 as f64 + 0.5,
-                            q.2 as f64 + 0.5,
-                            item,
-                            1,
-                            Vec::new(),
-                            0,
-                            None,
-                            None,
-                        );
-                    }
+            let mut queue = std::collections::VecDeque::new();
+            let mut visited = 0usize;
+            queue.push_back(q);
+            while let Some(cur_pos) = queue.pop_front() {
+                if visited >= 512 {
+                    break;
                 }
-            } else {
-                let below = block_at(q.0, q.1 - 1, q.2);
-                let bottom = new_dist > 0 && reg.name_of(below) != "minecraft:scaffolding";
-                let mut next = reg.with_prop(state, "distance", &new_dist.to_string());
-                next = reg.with_prop(next, "bottom", if bottom { "true" } else { "false" });
-                if next != state && set_block_if(q.0, q.1, q.2, next, Some(state)) {
-                    note_block_update(q.0, q.1, q.2, next);
+                visited += 1;
+                let cur_state = block_at(cur_pos.0, cur_pos.1, cur_pos.2);
+                if reg.name_of(cur_state) != "minecraft:scaffolding" {
+                    continue;
+                }
+                let new_dist = scaffolding_distance(reg, DimId::Overworld, cur_pos.0, cur_pos.1, cur_pos.2);
+                let changed = if new_dist >= 7 {
+                    let waterlogged =
+                        reg.get_prop(cur_state, "waterlogged").as_deref() == Some("true");
+                    let repl = if waterlogged {
+                        reg.state_of("minecraft:water", None)
+                    } else {
+                        0
+                    };
+                    if set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, repl, Some(cur_state)) {
+                        note_block_update(cur_pos.0, cur_pos.1, cur_pos.2, repl);
+                        if let Some(item) = reg
+                            .block_drop(cur_state)
+                            .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
+                        {
+                            drop_spawn_scattered(
+                                DimId::Overworld,
+                                cur_pos.0 as f64 + 0.5,
+                                cur_pos.1 as f64 + 0.5,
+                                cur_pos.2 as f64 + 0.5,
+                                item,
+                                1,
+                                Vec::new(),
+                                0,
+                                None,
+                                None,
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let below = block_at(cur_pos.0, cur_pos.1 - 1, cur_pos.2);
+                    let bottom = new_dist > 0 && reg.name_of(below) != "minecraft:scaffolding";
+                    let mut next = reg.with_prop(cur_state, "distance", &new_dist.to_string());
+                    next = reg.with_prop(next, "bottom", if bottom { "true" } else { "false" });
+                    if next != cur_state
+                        && set_block_if(cur_pos.0, cur_pos.1, cur_pos.2, next, Some(cur_state))
+                    {
+                        note_block_update(cur_pos.0, cur_pos.1, cur_pos.2, next);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    for (ndx, ndy, ndz) in LEAF_NEIGHBORS {
+                        let np = (
+                            cur_pos.0.wrapping_add(ndx),
+                            cur_pos.1.wrapping_add(ndy),
+                            cur_pos.2.wrapping_add(ndz),
+                        );
+                        if np.1 >= MIN_Y
+                            && np.1 < MIN_Y + 384
+                            && reg.name_of(block_at(np.0, np.1, np.2)) == "minecraft:scaffolding"
+                        {
+                            queue.push_back(np);
+                        }
+                    }
                 }
             }
             continue;
@@ -23149,6 +23368,21 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         note_doors(x, y, z);
     }
     if let Some(reg) = breg() {
+        // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
+        // immediately resets and locks `tilt=none`.
+        for (dx, dy, dz) in LEAF_NEIGHBORS {
+            let (nx, ny, nz) = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
+            let nst = block_at_dim(dim, nx, ny, nz);
+            if reg.name_of(nst) == "minecraft:big_dripleaf"
+                && reg.get_prop(nst, "tilt").as_deref() != Some("none")
+                && placement_powered(&placement_world(reg, dim), (nx, ny, nz))
+            {
+                let reset = reg.with_prop(nst, "tilt", "none");
+                if reset != nst && set_block_if_dim(dim, nx, ny, nz, reset, Some(nst)) {
+                    note_block_update_dim(dim, nx, ny, nz, reset);
+                }
+            }
+        }
         // Rails recompute on direct and ±1-level diagonal neighbours: vanilla
         // RailState cascades shape updates to every cell a rail could
         // connect to, including the diagonal-above run of a slope.
@@ -45012,5 +45246,156 @@ mod wave49_phase7_parity_tests {
             q.schedule(pos, server_ticks(WATER_TICK_GT) as usize),
             "fresh schedule must succeed after cancel"
         );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave70_phase23_and_fuzz2000_engine_contracts() {
+        let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = breg().expect("block registry");
+        let dim = DimId::Overworld;
+        let air = reg.state_of("minecraft:air", None);
+        let stone = reg.state_of("minecraft:stone", None);
+
+        // 1) honey_bottle converts to glass_bottle on consume.
+        let honey = name_to_item("honey_bottle").expect("honey_bottle");
+        let glass = name_to_item("glass_bottle").expect("glass_bottle");
+        let fc = stack_food(&(honey, 1, Vec::new())).expect("honey food");
+        assert_eq!(fc.converts_to.0, glass);
+        assert_eq!(fc.converts_to.1, 1);
+
+        // 2) Burning projectile ignites unlit campfire and primes TNT.
+        let (bx, by, bz) = (9_700_000, 140, 9_700_000);
+        let unlit_camp = reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "false");
+        let tnt = reg.state_of("minecraft:tnt", None);
+        set_block_dim(dim, bx, by, bz, unlit_camp);
+        set_block_dim(dim, bx + 2, by, bz, tnt);
+        assert!(ignite_block_from_burning_projectile(reg, dim, bx, by, bz));
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, bx, by, bz), "lit").as_deref(),
+            Some("true")
+        );
+        let primed_before = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(ignite_block_from_burning_projectile(reg, dim, bx + 2, by, bz));
+        assert_eq!(block_at_dim(dim, bx + 2, by, bz), air);
+        let primed_after = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(primed_after, primed_before + 1);
+        primed().lock().unwrap_or_else(|e| e.into_inner()).pop();
+
+        // 3) Default max_stack_size stripped from item component patches.
+        assert!(parse_item_comps("minecraft:written_book[minecraft:max_stack_size=16]").is_empty());
+        assert!(parse_item_comps("minecraft:stone[minecraft:max_stack_size=64]").is_empty());
+        assert!(!parse_item_comps("minecraft:stone[minecraft:max_stack_size=16]").is_empty());
+
+        // 4) brewing_stand has_bottle_* sync + isolated pointed_dripstone thickness=tip.
+        let bs = reg.with_prop(
+            reg.state_of("minecraft:brewing_stand", None),
+            "has_bottle_2",
+            "true",
+        );
+        let bs_fixed = setblock_update_from_neighbour_shapes(dim, bx + 4, by, bz, bs);
+        assert_eq!(reg.get_prop(bs_fixed, "has_bottle_2").as_deref(), Some("false"));
+        let drip = reg.with_prop(
+            reg.state_of("minecraft:pointed_dripstone", None),
+            "thickness",
+            "base",
+        );
+        let drip_fixed = setblock_update_from_neighbour_shapes(dim, bx + 6, by, bz, drip);
+        assert_eq!(reg.get_prop(drip_fixed, "thickness").as_deref(), Some("tip"));
+
+        // 5) hopper_minecart pulls from chest above when unlocked, stays locked on powered activator_rail.
+        let unpowered_rail = reg.with_prop(
+            reg.state_of("minecraft:activator_rail", None),
+            "powered",
+            "false",
+        );
+        let powered_rail = reg.with_prop(
+            reg.state_of("minecraft:activator_rail", None),
+            "powered",
+            "true",
+        );
+        let chest = reg.state_of("minecraft:chest", None);
+        let diamond = name_to_item("diamond").expect("diamond");
+        let redstone_block = reg.state_of("minecraft:redstone_block", None);
+        set_block_dim(dim, bx + 8, by - 1, bz, stone);
+        set_block_dim(dim, bx + 10, by - 1, bz, redstone_block);
+        set_block_dim(dim, bx + 8, by + 1, bz, chest);
+        set_block_dim(dim, bx + 10, by + 1, bz, chest);
+        set_block_dim(dim, bx + 8, by, bz, unpowered_rail);
+        set_block_dim(dim, bx + 10, by, bz, powered_rail);
+        assert_eq!(
+            reg.get_prop(block_at_dim(dim, bx + 10, by, bz), "powered")
+                .as_deref(),
+            Some("true")
+        );
+        {
+            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert(
+                ContainerKey::Block((dim, bx + 8, by + 1, bz)),
+                HashMap::from([(0, (diamond, 3, Vec::new()))]),
+            );
+            all.insert(
+                ContainerKey::Block((dim, bx + 10, by + 1, bz)),
+                HashMap::from([(0, (diamond, 3, Vec::new()))]),
+            );
+        }
+        let u1 = [0x70; 16];
+        let u2 = [0x71; 16];
+        assert!(hopper_minecart_suck(
+            dim,
+            u1,
+            [f64::from(bx + 8) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5]
+        ));
+        assert!(!hopper_minecart_suck(
+            dim,
+            u2,
+            [f64::from(bx + 10) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5]
+        ));
+        {
+            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                all.get(&ContainerKey::Block((dim, bx + 8, by + 1, bz)))
+                    .and_then(|m| m.get(&0))
+                    .map(|s| s.1),
+                Some(2)
+            );
+            assert_eq!(
+                all.get(&ContainerKey::Block((dim, bx + 10, by + 1, bz)))
+                    .and_then(|m| m.get(&0))
+                    .map(|s| s.1),
+                Some(3)
+            );
+            all.remove(&ContainerKey::Block((dim, bx + 8, by + 1, bz)));
+            all.remove(&ContainerKey::Block((dim, bx + 10, by + 1, bz)));
+            all.remove(&ContainerKey::Cart(u1));
+            all.remove(&ContainerKey::Cart(u2));
+        }
+
+        // 6) Scaffolding BFS cascade collapses pillar + overhang when base breaks.
+        let sc0 = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:scaffolding", None), "distance", "0"),
+            "bottom",
+            "false",
+        );
+        let sc1 = reg.with_prop(
+            reg.with_prop(reg.state_of("minecraft:scaffolding", None), "distance", "1"),
+            "bottom",
+            "true",
+        );
+        set_block_dim(dim, bx + 14, by - 1, bz, stone);
+        set_block_dim(dim, bx + 14, by, bz, sc0);
+        set_block_dim(dim, bx + 14, by + 1, bz, sc0);
+        set_block_dim(dim, bx + 15, by + 1, bz, sc1);
+        set_block_dim(dim, bx + 14, by, bz, air);
+        note_fragile_supports(bx + 14, by, bz);
+        assert_eq!(block_at_dim(dim, bx + 14, by + 1, bz), air);
+        assert_eq!(block_at_dim(dim, bx + 15, by + 1, bz), air);
+
+        // Cleanup
+        for dx in 0..=15 {
+            set_block_dim(dim, bx + dx, by - 1, bz, air);
+            set_block_dim(dim, bx + dx, by, bz, air);
+            set_block_dim(dim, bx + dx, by + 1, bz, air);
+        }
     }
 }

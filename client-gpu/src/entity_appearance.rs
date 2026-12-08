@@ -613,20 +613,25 @@ impl RuntimeEntityAppearanceAtlas {
             // provisional `entity/<name>/<name>.png` paths do not overlap the
             // official composite catalog, so prefer carrier slots without a
             // direct PNG entry and fall back to any entity carrier slot.
+            // Deduplicate `path` so two composite bins never collide on the same
+            // archive entry name (e.g. when every entity maps to `unknown`).
+            let mut seen_paths = BTreeSet::new();
             slots = (0..130u16)
                 .filter_map(|entity_type_id| {
                     let path = entity_texture_path_for_id(entity_type_id)?;
-                    (!self.direct_png_entries.contains_key(path)).then_some(CarrierSlot {
-                        entity_type_id,
-                        path,
-                    })
+                    (!self.direct_png_entries.contains_key(path) && seen_paths.insert(path))
+                        .then_some(CarrierSlot {
+                            entity_type_id,
+                            path,
+                        })
                 })
                 .collect();
             if slots.is_empty() {
+                let mut seen_paths = BTreeSet::new();
                 slots = (0..130u16)
                     .filter_map(|entity_type_id| {
                         let path = entity_texture_path_for_id(entity_type_id)?;
-                        Some(CarrierSlot {
+                        seen_paths.insert(path).then_some(CarrierSlot {
                             entity_type_id,
                             path,
                         })
@@ -1740,11 +1745,11 @@ fn entity_catalog_keys() -> Vec<String> {
 /// outside the catalog keeps its own direct PNG in the stored zip instead,
 /// so its slot is never replaced by pixels that cannot show its texture.
 fn dynamic_carrier_slots(composite_sources: &BTreeMap<String, TexturePixels>) -> Vec<CarrierSlot> {
+    let mut seen_paths = BTreeSet::new();
     (0..130u16)
         .filter_map(|entity_type_id| {
             let path = entity_texture_path_for_id(entity_type_id)?;
-            composite_sources
-                .contains_key(&canonical_key(path))
+            (composite_sources.contains_key(&canonical_key(path)) && seen_paths.insert(path))
                 .then_some(CarrierSlot {
                     entity_type_id,
                     path,
@@ -1788,7 +1793,10 @@ fn pack_composite_entries(
     if entries.is_empty() {
         return Vec::new();
     }
-    for &target in COMPOSITE_TARGETS {
+    for &target in COMPOSITE_TARGETS
+        .iter()
+        .chain(std::iter::once(&usize::MAX))
+    {
         let bins = split_composite_entries(entries, target);
         if bins.len() > carrier_count {
             continue;

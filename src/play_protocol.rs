@@ -24146,6 +24146,92 @@ fn play_c2s_world_interaction(
                 } else {
                     false
                 };
+                if item_to_name(item) == Some("scaffolding") {
+                    if let Some(reg) = crate::block_registry::breg() {
+                        let yaw = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+                        let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+                        let face_u = face.clamp(0, 5) as usize;
+                        let target_pos = if reg.name_of(clicked) == "minecraft:scaffolding" {
+                            // Vanilla `ScaffoldingBlockItem.updatePlacementContext`:
+                            // clicking the top face (`face=1`) while not sneaking extends
+                            // horizontally in the player's facing direction up to 7 blocks;
+                            // clicking any other face while not sneaking stacks upward.
+                            let dir = if sneaking {
+                                FACE_OFF[face_u]
+                            } else if face_u == 1 {
+                                let q = ((yaw % 360.0) + 360.0) % 360.0;
+                                if !(45.0..315.0).contains(&q) {
+                                    (0, 0, 1) // south
+                                } else if q < 135.0 {
+                                    (-1, 0, 0) // west
+                                } else if q < 225.0 {
+                                    (0, 0, -1) // north
+                                } else {
+                                    (1, 0, 0) // east
+                                }
+                            } else {
+                                (0, 1, 0)
+                            };
+                            let horiz = dir.1 == 0;
+                            let mut cur = (x + dir.0, y + dir.1, z + dir.2);
+                            let mut steps = 0u8;
+                            let mut found = None;
+                            while steps < 7 && cur.1 >= dim.min_y() && cur.1 < dim.min_y() + dim.height() {
+                                let st_cur = block_at_dim(dim, cur.0, cur.1, cur.2);
+                                if reg.name_of(st_cur) != "minecraft:scaffolding" {
+                                    if st_cur == 0 || reg.is_replaceable(st_cur) {
+                                        found = Some(cur);
+                                    }
+                                    break;
+                                }
+                                cur = (cur.0 + dir.0, cur.1 + dir.1, cur.2 + dir.2);
+                                if horiz {
+                                    steps += 1;
+                                }
+                            }
+                            found
+                        } else if clicked == 0 || reg.is_replaceable(clicked) {
+                            Some((x, y, z))
+                        } else {
+                            Some((tx, ty, tz))
+                        };
+                        if let Some((px, py, pz)) = target_pos {
+                            let dist = scaffolding_distance(reg, dim, px, py, pz);
+                            if dist < 7 {
+                                let below = block_at_dim(dim, px, py - 1, pz);
+                                let bottom = dist > 0 && reg.name_of(below) != "minecraft:scaffolding";
+                                let cur_at = block_at_dim(dim, px, py, pz);
+                                let waterlogged = reg.name_of(cur_at) == "minecraft:water";
+                                let mut st = reg.state_of("minecraft:scaffolding", None);
+                                st = reg.with_prop(st, "distance", &dist.to_string());
+                                st = reg.with_prop(st, "bottom", if bottom { "true" } else { "false" });
+                                st = reg.with_prop(
+                                    st,
+                                    "waterlogged",
+                                    if waterlogged { "true" } else { "false" },
+                                );
+                                if place_inner((px, py, pz), st, !place_checked) {
+                                    ac_consume_placed_item(&me, held_slot);
+                                    dispatch_player_shrieker_vibration(
+                                        &me,
+                                        (px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5),
+                                    );
+                                    dispatch_sculk_sensor_vibration(
+                                        dim,
+                                        (px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5),
+                                        "block_place",
+                                    );
+                                }
+                            }
+                        }
+                        let _ = send_packet(
+                            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                            0x05,
+                            ack(seq),
+                        );
+                        return PlayPacketControl::Handled;
+                    }
+                }
                 if try_live_block_placement(
                     &me,
                     (dim, x, y, z),

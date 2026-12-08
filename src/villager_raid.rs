@@ -8881,6 +8881,12 @@ pub(crate) fn on_sculk_shrieker_vibration(
     if !can_summon_shrieker_at(dim, shrieker_pos) {
         return false;
     }
+    if let Some(reg) = crate::block_registry::breg() {
+        let cur = block_at_dim(dim, shrieker_pos.0, shrieker_pos.1, shrieker_pos.2);
+        if reg.get_prop(cur, "shrieking").as_deref() == Some("true") {
+            return false;
+        }
+    }
     let spawn_pos = find_warden_spawn_position(dim, shrieker_pos);
     let warden_nearby = living_warden_near(dim, shrieker_pos, WARDEN_DUPLICATE_CHECK_RADIUS);
     let result = {
@@ -8895,6 +8901,65 @@ pub(crate) fn on_sculk_shrieker_vibration(
             spawn_pos,
         )
     };
+    if result.warning_accepted {
+        if let Some(reg) = crate::block_registry::breg() {
+            let (sx, sy, sz) = shrieker_pos;
+            let cur = block_at_dim(dim, sx, sy, sz);
+            if reg.name_of(cur) == "minecraft:sculk_shrieker"
+                && reg.get_prop(cur, "shrieking").as_deref() != Some("true")
+            {
+                let next = reg.with_prop(cur, "shrieking", "true");
+                if next != cur && set_block_if_dim(dim, sx, sy, sz, next, Some(cur)) {
+                    note_block_update_dim(dim, sx, sy, sz, next);
+                    schedule_block_tick_gt(dim, sx, sy, sz, next, 90);
+                    play_world_sound(
+                        dim,
+                        "block.sculk_shrieker.shriek",
+                        SOUND_SOURCE_BLOCKS,
+                        f64::from(sx) + 0.5,
+                        f64::from(sy) + 0.5,
+                        f64::from(sz) + 0.5,
+                        2.0,
+                        1.0,
+                    );
+                }
+            }
+        }
+        // Vanilla `SculkShriekerBlockEntity.shriek`: apply Darkness (effect id 32,
+        // 260 game ticks = 13s) to survival/adventure players within 40 blocks.
+        let dur = server_ticks(260) as i32;
+        let (sx, sy, sz) = (
+            f64::from(shrieker_pos.0) + 0.5,
+            f64::from(shrieker_pos.1) + 0.5,
+            f64::from(shrieker_pos.2) + 0.5,
+        );
+        let snap = clients().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for c in snap {
+            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                continue;
+            }
+            let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+            if gm == 1 || gm == 3 {
+                continue;
+            }
+            let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let d2 = (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2);
+            if d2 <= 40.0 * 40.0 {
+                {
+                    let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                    ef.retain(|e| e.id != 32);
+                    ef.push(Eff {
+                        id: 32,
+                        amp: 0,
+                        left: dur,
+                    });
+                }
+                let pk = entity_effect_pkt(c.eid, 32, 0, dur);
+                let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, pk.clone());
+                broadcast_seen(c.eid, |_other| (0x76, pk.clone()));
+            }
+        }
+    }
     if let Some(pos) = result.spawn_pos {
         live_spawn_warden_at(dim, pos);
     }
