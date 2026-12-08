@@ -3728,10 +3728,14 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                         put_default("crit", ExecTag::Byte(0));
                         put_default("damage", ExecTag::Double(2.0f64.to_bits()));
                     }
-                    "net.minecraft.world.entity.vehicle.Minecart"
-                        if *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) == 0 =>
-                    {
-                        put_default("Fire", ExecTag::Short(-1));
+                    "net.minecraft.world.entity.decoration.ItemFrame"
+                    | "net.minecraft.world.entity.decoration.GlowItemFrame"
+                    | "net.minecraft.world.entity.decoration.Painting"
+                    | "net.minecraft.world.entity.decoration.LeashFenceKnotEntity" => {
+                        let (pos, _) = entity.location();
+                        put_default("TileX", ExecTag::Int(pos[0].floor() as i32));
+                        put_default("TileY", ExecTag::Int(pos[1].floor() as i32));
+                        put_default("TileZ", ExecTag::Int(pos[2].floor() as i32));
                     }
                     _ => {}
                 }
@@ -3739,9 +3743,44 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         }
         ExecuteEntity::Other { .. } => {
             put(
+                "Air",
+                extra("Air").cloned().unwrap_or(ExecTag::Short(300)),
+            );
+            put(
+                "FallDistance",
+                extra("FallDistance")
+                    .cloned()
+                    .unwrap_or_else(|| ExecTag::Float(0.0f32.to_bits())),
+            );
+            put(
+                "Fire",
+                extra("Fire").cloned().unwrap_or(ExecTag::Short(0)),
+            );
+            put(
                 "Invulnerable",
                 extra("Invulnerable").cloned().unwrap_or(ExecTag::Byte(0)),
             );
+            if entity.kind() == "minecraft:tnt" {
+                if entity_defaults.is_none_or(|d| !d.contains_key(&NbtString::text("fuse"))) {
+                    put("fuse", ExecTag::Short(0));
+                }
+                if entity_defaults.is_none_or(|d| !d.contains_key(&NbtString::text("block_state")))
+                {
+                    put(
+                        "block_state",
+                        execute_nbt_compound([
+                            ("Name", ExecTag::String(NbtString::text("minecraft:tnt"))),
+                            (
+                                "Properties",
+                                execute_nbt_compound([(
+                                    "unstable",
+                                    ExecTag::String(NbtString::text("false")),
+                                )]),
+                            ),
+                        ]),
+                    );
+                }
+            }
         }
     }
     let mut entity_tags: Vec<ExecTag> = tags()
@@ -3858,7 +3897,7 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
                 .cloned()
                 .or_else(|| execute_block_data(*dim, *pos));
             let Some(root) = root.as_mut() else {
-                return Err(format!("The block at {x}, {y}, {z} is not a block entity"));
+                return Err("The target block is not a block entity".to_owned());
             };
             if let ExecTag::Compound(fields) = root {
                 for (name, value) in [("x", x), ("y", y), ("z", z)] {
@@ -10642,7 +10681,7 @@ mod p6d_parity_tests {
         // A block position with no block entity fails closed.
         assert_eq!(
             p6d_run(&ctx, "/data get block 60 90 60"),
-            "The block at 60, 90, 60 is not a block entity"
+            "The target block is not a block entity"
         );
         chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         data_block_overrides()
@@ -15169,7 +15208,7 @@ mod gcmd2a_teams_tests {
             let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} minecraft:air replace"), &mut None);
         }
 
-        // 3. /setblock neighbor-shape updates (walls, fences, snowy, campfire, rails, wall_fan).
+        // 3. /setblock neighbor-shape updates (walls, fences, snowy, campfire, rails, stairs).
         let _ = run_command_ctx(
             &ctx,
             &format!("/fill {} {} {} {} {} {} minecraft:air", bx - 2, by - 2, bz - 2, bx + 2, by + 2, bz + 2),
@@ -15182,7 +15221,10 @@ mod gcmd2a_teams_tests {
             ("minecraft:mycelium[snowy=true]", "minecraft:mycelium[snowy=true]"),
             ("minecraft:soul_campfire[signal_fire=true]", "minecraft:soul_campfire[signal_fire=true]"),
             ("minecraft:detector_rail", "minecraft:detector_rail"),
-            ("minecraft:dead_brain_coral_wall_fan[facing=east]", "minecraft:dead_brain_coral_wall_fan"),
+            (
+                "minecraft:polished_blackstone_brick_stairs[shape=inner_left]",
+                "minecraft:polished_blackstone_brick_stairs[shape=inner_left]",
+            ),
         ] {
             let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} {spec} replace"), &mut None);
             let res = run_command_ctx(
@@ -15196,6 +15238,19 @@ mod gcmd2a_teams_tests {
             );
             let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} minecraft:air replace"), &mut None);
         }
+        // Wall coral fans survive isolated /setblock in Vanilla 1.21.1.
+        let _ = run_command_ctx(
+            &ctx,
+            &format!("/setblock {bx} {by} {bz} minecraft:dead_brain_coral_wall_fan[facing=east] replace"),
+            &mut None,
+        );
+        let coral_res = run_command_ctx(
+            &ctx,
+            &format!("/execute if block {bx} {by} {bz} minecraft:dead_brain_coral_wall_fan"),
+            &mut None,
+        );
+        assert!(coral_res.contains("passed"), "wall coral fan must survive /setblock: {coral_res}");
+        let _ = run_command_ctx(&ctx, &format!("/setblock {bx} {by} {bz} minecraft:air replace"), &mut None);
 
         // 4. /fill minecraft:bubble_column preserves bubble_column immediately.
         let _ = run_command_ctx(
@@ -15227,7 +15282,7 @@ mod gcmd2a_teams_tests {
             ("minecraft:shulker_bullet", "w64a_shb", &["HasBeenShot: 0b", "Steps: 0", "TXD: 0.0d"][..]),
             ("minecraft:shulker", "w64a_shk", &["AttachFace: 0b", "Color: 16b", "Peek: 0b"][..]),
             ("minecraft:trident", "w64a_tri", &["DealtDamage: 0b", "PierceLevel: 0b", "minecraft:item.trident.hit_ground", "damage: 2.0d"][..]),
-            ("minecraft:minecart", "w64a_mct", &["Fire: -1s"][..]),
+            ("minecraft:minecart", "w64a_mct", &["Fire: 0s"][..]),
             ("minecraft:tadpole", "w64a_tad", &["FromBucket: 1b"][..]),
         ] {
             let _ = run_command_ctx(

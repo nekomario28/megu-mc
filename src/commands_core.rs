@@ -582,7 +582,8 @@ fn parse_item_comps(arg: &str) -> Comps {
                     let mut reader = brigadier::StringReader::new(raw_val);
                     if let Some(tag) = execute_read_snbt(&mut reader, 0) {
                         if !reader.can_read() {
-                            comp_set_passthrough(&mut out, raw_key, tag);
+                            let canonical = canonicalize_passthrough_component(raw_key, tag);
+                            comp_set_passthrough(&mut out, raw_key, canonical);
                         }
                     }
                 }
@@ -590,6 +591,116 @@ fn parse_item_comps(arg: &str) -> Comps {
         }
     }
     out
+}
+
+fn compact_snbt_for_nbt_predicate(tag: &ExecTag) -> String {
+    match tag {
+        ExecTag::Compound(fields) => {
+            let mut entries: Vec<String> = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                let key = k.to_utf8().unwrap_or_default();
+                let rendered_key = if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+                {
+                    key
+                } else {
+                    execute_tag_snbt(&ExecTag::String(k.clone()))
+                };
+                entries.push(format!("{rendered_key}:{}", compact_snbt_for_nbt_predicate(v)));
+            }
+            format!("{{{}}}", entries.join(","))
+        }
+        ExecTag::List(_, items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(compact_snbt_for_nbt_predicate)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        _ => execute_tag_snbt(tag),
+    }
+}
+
+fn canonicalize_passthrough_component(raw_key: &str, mut tag: ExecTag) -> ExecTag {
+    let key = raw_key.strip_prefix("minecraft:").unwrap_or(raw_key);
+    match key {
+        "can_place_on" | "can_break" => {
+            if let ExecTag::Compound(fields) = &mut tag {
+                if let Some(ExecTag::List(_, preds)) =
+                    fields.get_mut(&NbtString::text("predicates"))
+                {
+                    for pred in preds.iter_mut() {
+                        if let ExecTag::Compound(pfields) = pred {
+                            if let Some(ExecTag::List(_, blocks)) =
+                                pfields.get(&NbtString::text("blocks"))
+                            {
+                                if blocks.len() == 1 {
+                                    let single = blocks[0].clone();
+                                    pfields.insert(NbtString::text("blocks"), single);
+                                }
+                            }
+                            if let Some(nbt_val @ ExecTag::Compound(_)) =
+                                pfields.get(&NbtString::text("nbt"))
+                            {
+                                let compact = compact_snbt_for_nbt_predicate(nbt_val);
+                                pfields.insert(
+                                    NbtString::text("nbt"),
+                                    ExecTag::String(NbtString::text(&compact)),
+                                );
+                            }
+                        }
+                    }
+                }
+                if matches!(
+                    fields.get(&NbtString::text("show_in_tooltip")),
+                    Some(ExecTag::Byte(1))
+                ) {
+                    fields.remove(&NbtString::text("show_in_tooltip"));
+                }
+            }
+        }
+        "pot_decorations" => {
+            if let ExecTag::List(elem_ty, items) = &mut tag {
+                if !items.is_empty() && items.len() < 4 {
+                    *elem_ty = 8;
+                    while items.len() < 4 {
+                        items.push(ExecTag::String(NbtString::text("minecraft:brick")));
+                    }
+                }
+            }
+        }
+        "map_decorations" => {
+            if let ExecTag::Compound(entries) = &mut tag {
+                for entry in entries.values_mut() {
+                    if let ExecTag::Compound(efields) = entry {
+                        for coord_key in ["x", "z"] {
+                            if let Some(val) =
+                                efields.get(&NbtString::text(coord_key)).and_then(data_nbt_f64)
+                            {
+                                efields.insert(
+                                    NbtString::text(coord_key),
+                                    ExecTag::Double(val.to_bits()),
+                                );
+                            }
+                        }
+                        if let Some(rot) =
+                            efields.get(&NbtString::text("rotation")).and_then(data_nbt_f64)
+                        {
+                            efields.insert(
+                                NbtString::text("rotation"),
+                                ExecTag::Float((rot as f32).to_bits()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    tag
 }
 
 // /schedule: pending (function, due server-tick) — vanilla keeps
@@ -6044,6 +6155,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         }
         .map_err(block_modification_error)?;
         let count = changes.len();
+        let mut written: Vec<((i32, i32, i32), u32)> = Vec::with_capacity(count);
         for BlockModification {
             pos: (x, y, z),
             state,
@@ -6084,12 +6196,8 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     );
                 }
             }
-            if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column") {
-                set_block_dim(dim, x, y, z, state);
-                note_block_update_dim(dim, x, y, z, state);
-            } else {
-                place_block_dim(dim, x, y, z, state);
-            }
+            set_block_dim(dim, x, y, z, state);
+            written.push(((x, y, z), state));
             record_live_block_audit(
                 dim,
                 (x, y, z),
@@ -6098,6 +6206,15 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 state,
                 TICK.load(Ordering::Relaxed),
             );
+        }
+        // Vanilla FillCommand/CloneCommand run blockUpdated in a second pass
+        // after all cells in the box have been written.
+        for ((x, y, z), state) in written {
+            let live_state = block_at_dim(dim, x, y, z);
+            note_block_update_dim(dim, x, y, z, live_state);
+            if !breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column") {
+                apply_placed_fluid_hooks(dim, x, y, z, state);
+            }
         }
         let action = if cmd == "fill" { "filled" } else { "cloned" };
         // Vanilla's `/fill` (`commands.fill.success`) and `/clone`
@@ -6142,11 +6259,7 @@ fn setblock_update_from_neighbour_shapes(
             return COMMAND_AIR_STATE;
         }
     }
-    if (reg.in_tag(st, "minecraft:wall_corals")
-        || name.ends_with("_wall_fan")
-        || name == "minecraft:tripwire_hook")
-        && reg.has_prop(name, "facing")
-    {
+    if name == "minecraft:tripwire_hook" && reg.has_prop(name, "facing") {
         if let Some(facing) = reg.get_prop(st, "facing") {
             let (dir, dx, dz) = match facing.as_str() {
                 "north" => (2u8, 0, 1),
@@ -6280,6 +6393,13 @@ fn setblock_update_from_neighbour_shapes(
                     || reg.name_of(neighbor).ends_with("_wall")
             });
             adjusted = reg.with_prop(adjusted, "in_wall", if in_wall { "true" } else { "false" });
+        }
+    }
+    if name.ends_with("_stairs") {
+        if let Some(shaped) =
+            reg.stair_after_neighbors(adjusted, (x, y, z), |p| block_at_dim(dim, p.0, p.1, p.2))
+        {
+            adjusted = shaped;
         }
     }
     adjusted
@@ -12245,6 +12365,20 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(data_nbt_f64)
                     .map_or(TNT_FUSE_GT, |v| v.max(0.0) as u64);
                 primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed { eid, x, y, z, left: server_ticks(fuse) as i32 });
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: "minecraft:tnt",
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            data_apply_entity_field(&entity, &name, value);
+                        }
+                    }
+                }
             } else if entity_spec_by_id(etype).is_some_and(|spec| spec.name == "minecraft:item") {
                 let item_tag = nbt.as_ref().and_then(|tag| tag.get("Item"));
                 let item_id = item_tag
@@ -19170,7 +19304,7 @@ mod w26_player_commands_tests {
             .get("components")
             .and_then(|c| c.get("minecraft:pot_decorations"))
             .expect("minecraft:pot_decorations passthrough");
-        assert_eq!(pots.list().map(<[ExecTag]>::len), Some(1));
+        assert_eq!(pots.list().map(<[ExecTag]>::len), Some(4));
         let reloaded = comps_from_nbt_entry(&nbt, 0);
         let nbt2 = stack_to_nbt(0, &(stick, 1, reloaded)).expect("second stack_to_nbt");
         assert_eq!(
@@ -19268,5 +19402,118 @@ mod w26_player_commands_tests {
         for (x, z) in [(125, 120), (126, 120), (128, 120), (130, 119), (130, 120)] {
             set_block_dim(DimId::Overworld, x, 80, z, COMMAND_AIR_STATE);
         }
+    }
+
+    #[test]
+    fn w66_item_component_codecs_canonicalize_like_vanilla() {
+        let stick = name_to_item("stick").expect("stick");
+        // 1) can_place_on: single-element blocks list -> string, nbt compound -> compact SNBT string, show_in_tooltip:1b omitted.
+        let spec_cpo = r#"minecraft:stick[minecraft:can_place_on={predicates:[{blocks:["minecraft:stone"]},{blocks:["minecraft:dirt"],nbt:{facing:"north"}}],show_in_tooltip:1b}]"#;
+        let nbt_cpo = stack_to_nbt(0, &(stick, 1, parse_item_comps(spec_cpo))).expect("cpo nbt");
+        let cpo = nbt_cpo
+            .get("components")
+            .and_then(|c| c.get("minecraft:can_place_on"))
+            .expect("can_place_on");
+        assert!(cpo.get("show_in_tooltip").is_none());
+        let preds = cpo.get("predicates").and_then(ExecTag::list).expect("predicates");
+        assert_eq!(preds[0].get("blocks"), Some(&ExecTag::String(NbtString::text("minecraft:stone"))));
+        assert_eq!(
+            preds[1].get("nbt"),
+            Some(&ExecTag::String(NbtString::text(r#"{facing:"north"}"#)))
+        );
+
+        // 2) map_decorations: x and z coerce to Double.
+        let spec_map = r#"minecraft:stick[minecraft:map_decorations={"megu:1":{type:"minecraft:mansion",x:96,z:-96,rotation:0.5f}}]"#;
+        let nbt_map = stack_to_nbt(0, &(stick, 1, parse_item_comps(spec_map))).expect("map nbt");
+        let entry = nbt_map
+            .get("components")
+            .and_then(|c| c.get("minecraft:map_decorations"))
+            .and_then(|m| m.get("megu:1"))
+            .expect("map decoration entry");
+        assert_eq!(entry.get("x"), Some(&ExecTag::Double(96.0f64.to_bits())));
+        assert_eq!(entry.get("z"), Some(&ExecTag::Double((-96.0f64).to_bits())));
+
+        // 3) empty enchantments with show_in_tooltip:1b omitted along with empty components.
+        let spec_ench = r#"minecraft:stick[minecraft:enchantments={levels:{},show_in_tooltip:1b}]"#;
+        let nbt_ench = stack_to_nbt(0, &(stick, 1, parse_item_comps(spec_ench))).expect("ench nbt");
+        assert!(nbt_ench.get("components").is_none());
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn w66_entity_and_block_entity_parity() {
+        let ctx = CmdCtx {
+            me: None,
+            x: 0.0,
+            y: 80.0,
+            z: 0.0,
+        };
+        // 1) /summon minecraft:tnt applies Tags and serializes fuse: 0s.
+        let _ = run_command_ctx(
+            &ctx,
+            r#"/summon minecraft:tnt 142.5 80.0 142.5 {Tags:["w66_tnt"]}"#,
+            &mut None,
+        );
+        let tnt_ex = run_command_ctx(
+            &ctx,
+            "/execute if entity @e[type=minecraft:tnt,tag=w66_tnt,limit=1]",
+            &mut None,
+        );
+        assert!(tnt_ex.contains("passed"), "tnt tag must match: {tnt_ex}");
+        let tnt_data = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:tnt,tag=w66_tnt,limit=1]",
+            &mut None,
+        );
+        assert!(tnt_data.contains("fuse: 0s"), "tnt fuse must be 0s: {tnt_data}");
+
+        // 2) /summon minecraft:creeper has Fuse: 30s; item_frame has TileX/TileY/TileZ.
+        let _ = run_command_ctx(
+            &ctx,
+            r#"/summon minecraft:creeper 144.5 80.0 142.5 {Tags:["w66_crp"]}"#,
+            &mut None,
+        );
+        let crp_data = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:creeper,tag=w66_crp,limit=1]",
+            &mut None,
+        );
+        assert!(crp_data.contains("Fuse: 30s"), "creeper Fuse must be 30s: {crp_data}");
+
+        let _ = run_command_ctx(
+            &ctx,
+            r#"/summon minecraft:item_frame 146.5 80.0 142.5 {Tags:["w66_if"]}"#,
+            &mut None,
+        );
+        let if_data = run_command_ctx(
+            &ctx,
+            "/data get entity @e[type=minecraft:item_frame,tag=w66_if,limit=1]",
+            &mut None,
+        );
+        assert!(
+            if_data.contains("TileX: 146") && if_data.contains("TileY: 80") && if_data.contains("TileZ: 142"),
+            "item_frame must have TileX/TileY/TileZ: {if_data}"
+        );
+
+        // 3) structure_block fresh defaults + fill torchflower_crop breaks without farmland.
+        let _ = run_command_ctx(&ctx, "/setblock 148 80 142 minecraft:structure_block replace", &mut None);
+        let sb_data = run_command_ctx(&ctx, "/data get block 148 80 142", &mut None);
+        assert!(
+            sb_data.contains("ignoreEntities: 1b")
+                && sb_data.contains(r#"mode: "LOAD""#)
+                && sb_data.contains("posY: 1")
+                && sb_data.contains("showboundingbox: 1b"),
+            "structure_block fresh defaults mismatch: {sb_data}"
+        );
+        let _ = run_command_ctx(&ctx, "/setblock 148 80 142 minecraft:air replace", &mut None);
+
+        let _ = run_command_ctx(&ctx, "/fill 150 79 140 152 79 142 minecraft:stone", &mut None);
+        let _ = run_command_ctx(&ctx, "/fill 150 80 140 152 80 142 minecraft:torchflower_crop", &mut None);
+        let crop_ex = run_command_ctx(
+            &ctx,
+            "/execute if block 151 80 141 minecraft:torchflower_crop",
+            &mut None,
+        );
+        assert!(crop_ex.contains("failed"), "torchflower_crop fill on stone must break: {crop_ex}");
     }
 }

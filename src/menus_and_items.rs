@@ -11571,6 +11571,11 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         }
                     }
                     let show = data.get(p).copied().unwrap_or(1) != 0;
+                    // Vanilla's DataComponentPatch omits `minecraft:enchantments`
+                    // when it equals the prototype default (`{levels:{}, show_in_tooltip:1b}`).
+                    if *ty == COMP_ENCHANTMENTS && levels.is_empty() && show {
+                        continue;
+                    }
                     let mut inner = std::collections::BTreeMap::new();
                     inner.insert(NbtString::text("levels"), Tag::Compound(levels));
                     // `show_in_tooltip` defaults to true and is only written when
@@ -14670,7 +14675,15 @@ impl LiveBlockEntity {
             LiveBlockEntityFamily::TrialSpawner => Self::TrialSpawner(TrialSpawner::from_nbt(tag)),
             LiveBlockEntityFamily::Jigsaw => Self::Jigsaw(JigsawBlock::from_nbt(tag)),
             LiveBlockEntityFamily::StructureBlock => {
-                Self::StructureBlock(StructureBlock::from_nbt(tag))
+                if matches!(tag, Tag::End) {
+                    let mut sb = StructureBlock::default();
+                    if let Some(mode) = reg.get_prop(state, "mode") {
+                        sb.mode = mode.to_ascii_uppercase();
+                    }
+                    Self::StructureBlock(sb)
+                } else {
+                    Self::StructureBlock(StructureBlock::from_nbt(tag))
+                }
             }
             LiveBlockEntityFamily::Vault => {
                 let phase = match reg.get_prop(state, "vault_state").as_deref() {

@@ -2502,9 +2502,15 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 ),
             );
             if matches!(kind, "minecraft:creeper" | "minecraft:tnt") {
+                let fuse = *mob.fuse.lock().unwrap_or_else(|e| e.into_inner());
+                let fuse_val = if kind == "minecraft:creeper" && fuse == 0 {
+                    30
+                } else {
+                    fuse
+                };
                 fields.insert(
                     NbtString::text("Fuse"),
-                    ExecTag::Short(*mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) as i16),
+                    ExecTag::Short(fuse_val as i16),
                 );
             }
             let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());

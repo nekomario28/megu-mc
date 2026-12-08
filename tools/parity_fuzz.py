@@ -215,23 +215,83 @@ ALLOWED_DIFF_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^scute_time$"),
     re.compile(r"^EggLayTime$"),
     re.compile(r"^Warmup$"),
+    re.compile(r"^A[XYZ]$"),
+    re.compile(r"^Has(Left|Right)Horn$"),
     re.compile(r"^attributes(\[#\])?$"),
     re.compile(r"^next_weather_age$"),
     re.compile(r"^server_data\.state_updating_resumes_at$"),
     re.compile(r"^WorldUUID(Least|Most)$"),
 ]
 
+_ENTITY_TYPE_SELECTOR_RE = re.compile(r"\btype=([a-z0-9_.:-]+)")
+_ENTITY_RANDOM_KEYS_CACHE: dict[str, set[str]] | None = None
+
+
+def _load_entity_random_keys() -> dict[str, set[str]]:
+    """Load per-entity random-on-spawn NBT keys from vanilla_entity_defaults_1211.json."""
+    global _ENTITY_RANDOM_KEYS_CACHE
+    if _ENTITY_RANDOM_KEYS_CACHE is not None:
+        return _ENTITY_RANDOM_KEYS_CACHE
+    mapping: dict[str, set[str]] = {}
+    defaults_path = Path(__file__).resolve().parent.parent / "assets" / "vanilla_entity_defaults_1211.json"
+    try:
+        data = json.loads(defaults_path.read_text(encoding="utf-8"))
+        for eid, keys_map in (data.get("random_on_spawn_keys") or {}).items():
+            if isinstance(keys_map, dict):
+                mapping.setdefault(eid, set()).update(keys_map.keys())
+        for eid, entry in (data.get("entities") or {}).items():
+            if isinstance(entry, dict) and isinstance(entry.get("random_keys"), list):
+                mapping.setdefault(eid, set()).update(
+                    k for k in entry["random_keys"] if isinstance(k, str)
+                )
+    except (OSError, json.JSONDecodeError):
+        mapping = {}
+    _ENTITY_RANDOM_KEYS_CACHE = mapping
+    return mapping
+
+
+def _entity_type_from_cmd(cmd: str) -> str | None:
+    m = _ENTITY_TYPE_SELECTOR_RE.search(cmd)
+    if not m:
+        return None
+    raw = m.group(1)
+    return raw if ":" in raw else f"minecraft:{raw}"
+
 
 def normalise_path(path: str) -> str:
     return re.sub(r"\[\d+\]", "[]", path)
 
 
-def is_allowed_diff(path: str) -> bool:
+def is_allowed_diff(path: str, extra_keys: set[str] | None = None) -> bool:
     norm = normalise_path(path)
-    return any(pat.fullmatch(norm) for pat in ALLOWED_DIFF_PATTERNS)
+    if any(pat.fullmatch(norm) for pat in ALLOWED_DIFF_PATTERNS):
+        return True
+    if extra_keys:
+        root_key = norm.split(".", 1)[0].split("[", 1)[0]
+        if root_key in extra_keys:
+            return True
+    return False
 
 
-def diff_snbt(a: Any, b: Any, path: str = "") -> list[tuple[str, Any, Any]]:
+def _is_tick_boundary_diff(path: str, a: Any, b: Any) -> bool:
+    """Allow single-tick RCON timing boundary transitions on freshly summoned entities."""
+    # Entity.baseTick() transitions remainingFireTicks 0s -> -1s on the first tick.
+    if path == "Fire" and {a, b} == {"0s", "-1s"}:
+        return True
+    # Projectile.tick() flips HasBeenShot 0b -> 1b and sets LeftOwner: 1b on tick 1.
+    if path == "HasBeenShot" and {a, b} == {"0b", "1b"}:
+        return True
+    if path == "LeftOwner" and {a, b} == {None, "1b"}:
+        return True
+    return False
+
+
+def diff_snbt(
+    a: Any,
+    b: Any,
+    path: str = "",
+    extra_keys: set[str] | None = None,
+) -> list[tuple[str, Any, Any]]:
     """Return list of `(field_path, vanilla_val, megu_val)` excluding allowlisted noise."""
     name = path.rsplit(".", 1)[-1]
     if name in UNORDERED_LISTS and isinstance(a, list) and isinstance(b, list):
@@ -242,23 +302,23 @@ def diff_snbt(a: Any, b: Any, path: str = "") -> list[tuple[str, Any, Any]]:
         diffs: list[tuple[str, Any, Any]] = []
         for k in sorted(set(a) | set(b)):
             child = f"{path}.{k}" if path else k
-            if is_allowed_diff(child):
+            if is_allowed_diff(child, extra_keys):
                 continue
-            diffs.extend(diff_snbt(a.get(k), b.get(k), child))
+            diffs.extend(diff_snbt(a.get(k), b.get(k), child, extra_keys))
         return diffs
     if isinstance(a, list) and isinstance(b, list):
         diffs = []
         for i, (x, y) in enumerate(zip(a, b)):
             child = f"{path}[{i}]"
-            if is_allowed_diff(child):
+            if is_allowed_diff(child, extra_keys):
                 continue
-            diffs.extend(diff_snbt(x, y, child))
+            diffs.extend(diff_snbt(x, y, child, extra_keys))
         if len(a) != len(b):
             child = f"{path}[#]"
-            if not is_allowed_diff(child):
+            if not is_allowed_diff(child, extra_keys):
                 diffs.append((child, len(a), len(b)))
         return diffs
-    if is_allowed_diff(path):
+    if is_allowed_diff(path, extra_keys) or _is_tick_boundary_diff(path, a, b):
         return []
     return [] if a == b else [(path or "<value>", a, b)]
 
@@ -323,7 +383,12 @@ def compare_rcon_step(cmd: str, vanilla_raw: str, megu_raw: str) -> list[tuple[s
             try:
                 v_obj = parse_snbt(vm.group(2))
                 m_obj = parse_snbt(mm.group(2))
-                return diff_snbt(v_obj, m_obj)
+                extra_keys: set[str] | None = None
+                if cmd.lstrip("/").lower().startswith("data get entity "):
+                    etype = _entity_type_from_cmd(cmd)
+                    if etype:
+                        extra_keys = _load_entity_random_keys().get(etype)
+                return diff_snbt(v_obj, m_obj, extra_keys=extra_keys)
             except (ValueError, IndexError):
                 return [] if vm.group(2) == mm.group(2) else [("<snbt_text>", vm.group(2)[:200], mm.group(2)[:200])]
         if bool(vm) != bool(mm):

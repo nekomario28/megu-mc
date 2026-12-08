@@ -22706,7 +22706,16 @@ fn note_fragile_supports(x: i32, y: i32, z: i32) {
                 && !bamboo_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
             || (is_kelp
                 && toward == 0
-                && !kelp_can_survive(reg, DimId::Overworld, q.0, q.1, q.2));
+                && !kelp_can_survive(reg, DimId::Overworld, q.0, q.1, q.2))
+            || (reg.in_tag(state, "minecraft:crops")
+                && {
+                    let below = block_at(q.0, q.1 - 1, q.2);
+                    let below_name = reg.name_of(below);
+                    let upper_pitcher = qname == "minecraft:pitcher_crop"
+                        && reg.get_prop(state, "half").as_deref() == Some("upper")
+                        && below_name == "minecraft:pitcher_crop";
+                    below_name != "minecraft:farmland" && !upper_pitcher
+                });
         if !loses {
             continue;
         }
