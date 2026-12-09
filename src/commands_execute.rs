@@ -335,6 +335,16 @@ impl ExecuteEntity {
                     "minecraft:ender_pearl" => 'p',
                     "minecraft:fishing_bobber" => 'b',
                     "minecraft:experience_orb" => 'x',
+                    "minecraft:snowball" | "minecraft:egg" | "minecraft:experience_bottle" => 's',
+                    "minecraft:eye_of_ender" => 'y',
+                    "minecraft:firework_rocket" => 'f',
+                    "minecraft:area_effect_cloud" => 'c',
+                    "minecraft:potion" => 'o',
+                    "minecraft:wind_charge"
+                    | "minecraft:fireball"
+                    | "minecraft:small_fireball"
+                    | "minecraft:dragon_fireball"
+                    | "minecraft:wither_skull" => 'l',
                     _ => 'e',
                 };
                 format!("{prefix}:{id}")
@@ -492,6 +502,89 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     add_entities!(pearls, "ender_pearl", |p: &Pearl| Some(p.owner));
     add_entities!(bobbers, "fishing_bobber", |b: &Bobber| Some(b.owner));
     add_entities!(xps, "experience_orb", |_: &Xp| None);
+    let sb_raw: Vec<_> = snowballs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|s| {
+            (
+                s.eid,
+                match s.kind {
+                    ThrownKind::Snowball => "minecraft:snowball",
+                    ThrownKind::Egg => "minecraft:egg",
+                    ThrownKind::ExperienceBottle => "minecraft:experience_bottle",
+                },
+                [s.x, s.y, s.z],
+                s.owner,
+            )
+        })
+        .collect();
+    let fw_raw: Vec<_> = fireworks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|f| (f.eid, [f.x, f.y, f.z], f.owner))
+        .collect();
+    if !sb_raw.is_empty() || !fw_raw.is_empty() {
+        let dims = entity_dims().read().unwrap_or_else(|e| e.into_inner());
+        for (id, kind, pos, owner) in sb_raw {
+            entities.push(ExecuteEntity::Other {
+                id,
+                kind,
+                pos,
+                owner: Some(owner),
+                dimension: dims.get(&id).copied().unwrap_or(DimId::Overworld),
+            });
+        }
+        for (id, pos, owner) in fw_raw {
+            entities.push(ExecuteEntity::Other {
+                id,
+                kind: "minecraft:firework_rocket",
+                pos,
+                owner: Some(owner),
+                dimension: dims.get(&id).copied().unwrap_or(DimId::Overworld),
+            });
+        }
+    }
+    entities.extend(
+        eyes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| ExecuteEntity::Other {
+                id: e.eid,
+                kind: "minecraft:eye_of_ender",
+                pos: [e.x, e.y, e.z],
+                owner: None,
+                dimension: DimId::Overworld,
+            }),
+    );
+    entities.extend(
+        live_potion_clouds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|c| ExecuteEntity::Other {
+                id: c.eid,
+                kind: "minecraft:area_effect_cloud",
+                pos: [c.x, c.y, c.z],
+                owner: Some(c.owner),
+                dimension: c.dim,
+            }),
+    );
+    entities.extend(
+        live_potion_projectiles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|p| ExecuteEntity::Other {
+                id: p.eid,
+                kind: "minecraft:potion",
+                pos: [p.x, p.y, p.z],
+                owner: Some(p.owner),
+                dimension: p.dim,
+            }),
+    );
     entities.extend(
         live_mob_projectiles()
             .lock()
@@ -1277,11 +1370,13 @@ fn execute_condition(
         }
         Biome { pos, biome } => {
             let (x, y, z) = source.block_position(*pos)?;
-            let actual = worldgen::with_gen_dim(source.dimension, |gen| {
-                let (_, leaf) = gen.biome_blended(x, y, z)?;
-                gen.biome_name_of_leaf(leaf)
-            })
-            .flatten();
+            let actual = worldgen::custom_biome_name_dim(source.dimension).or_else(|| {
+                worldgen::with_gen_dim(source.dimension, |gen| {
+                    let (_, leaf) = gen.biome_blended(x, y, z)?;
+                    gen.biome_name_of_leaf(leaf)
+                })
+                .flatten()
+            });
             execute_biome_condition(actual, biome)
         }
         Function { id } => execute_if_function(id, source, s).then_some(1),

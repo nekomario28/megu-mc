@@ -3102,6 +3102,82 @@ fn summon_apply_villager_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
         .insert(mob.eid, villager);
 }
 
+/// Recursively spawn and mount `Passengers` entries from a `/summon` NBT
+/// compound onto `vehicle_eid`, matching Vanilla `EntityType.loadEntityRecursive`.
+fn summon_spawn_passengers(
+    vehicle_eid: i32,
+    vehicle_etype: i64,
+    dim: DimId,
+    pos: (f64, f64, f64),
+    passengers: &[ExecTag],
+) {
+    let kind = match entity_spec_by_id(vehicle_etype).map(|s| s.name) {
+        Some("minecraft:pig") => VehicleKind::Pig,
+        Some("minecraft:strider") => VehicleKind::Strider,
+        Some("minecraft:camel") => VehicleKind::Camel,
+        Some("minecraft:donkey") => VehicleKind::Donkey,
+        Some("minecraft:mule") => VehicleKind::Mule,
+        Some("minecraft:llama" | "minecraft:trader_llama") => VehicleKind::Llama,
+        Some("minecraft:minecart") => VehicleKind::Minecart,
+        Some(n) if n.ends_with("_chest_boat") => VehicleKind::ChestBoat,
+        Some(n) if n.ends_with("_boat") => VehicleKind::Boat,
+        _ => VehicleKind::Horse,
+    };
+    let (vx, vy, vz) = pos;
+    for passenger in passengers {
+        let Some(id_str) = passenger
+            .get("id")
+            .and_then(ExecTag::string)
+            .and_then(|s| s.to_utf8().ok())
+        else {
+            continue;
+        };
+        let Some(p_etype) = name_to_etype(id_str.trim_start_matches("minecraft:")) else {
+            continue;
+        };
+        let Some(p_mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
+            etype: p_etype,
+            dim,
+            pos: (vx, vy, vz, 0.0, 0.0),
+            hp: None,
+            slime_size: None,
+            nbt: Some(passenger),
+            broadcast: true,
+            register_despawn: false,
+        }) else {
+            continue;
+        };
+        let seat_opt = {
+            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            live.registry.register_vehicle(vehicle_eid, kind, [vx, vy, vz]);
+            live.registry.register_rider(p_mob.eid, [vx, vy, vz]);
+            if live.registry.mount(vehicle_eid, p_mob.eid).is_ok() {
+                Some(live.registry.passengers_of(vehicle_eid).len().saturating_sub(1))
+            } else {
+                None
+            }
+        };
+        if let Some(seat) = seat_opt {
+            let off = kind.seat_offset(seat);
+            {
+                let mut mp = p_mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                mp.0 = vx + off[0];
+                mp.1 = vy + off[1];
+                mp.2 = vz + off[2];
+            }
+            let packet = mounts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .registry
+                .encode_set_passengers(vehicle_eid);
+            broadcast_seen(vehicle_eid, |_c| (0x5f, packet.clone()));
+        }
+        if let Some(ExecTag::List(_, sub)) = passenger.get("Passengers") {
+            summon_spawn_passengers(p_mob.eid, p_etype, dim, pos, sub);
+        }
+    }
+}
+
 /// The `active_effects` list of a summon compound — Vanilla writes
 /// `{id:"minecraft:x", amplifier:N, duration:N}` per entry; a negative or
 /// missing duration stores the never-expiring sentinel like `infinite`.
@@ -3731,7 +3807,11 @@ fn resolve_selector_in(ctx: &CmdCtx, sel: &str) -> Vec<String> {
             ExecuteEntity::Mob(mob) => Some(format!("m:{}", mob.eid)),
             other @ ExecuteEntity::Other { .. } => {
                 let key = other.tag_key();
-                matches!(key.as_bytes().first(), Some(b'd' | b't' | b'a' | b'p' | b'b' | b'x')).then_some(key)
+                matches!(
+                    key.as_bytes().first(),
+                    Some(b'd' | b't' | b'a' | b'p' | b'b' | b'x' | b's' | b'y' | b'f' | b'c' | b'o' | b'l')
+                )
+                .then_some(key)
             }
         }
     }).collect()
@@ -12328,6 +12408,31 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 } else if let Some(eid) = t.strip_prefix("f:").and_then(|e| e.parse::<i32>().ok()) {
                     fireworks().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
+                    clear_entity_dim(eid);
+                    killed += 1;
+                } else if let Some(eid) = t.strip_prefix("s:").and_then(|e| e.parse::<i32>().ok()) {
+                    snowballs().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    clear_entity_dim(eid);
+                    killed += 1;
+                } else if let Some(eid) = t.strip_prefix("y:").and_then(|e| e.parse::<i32>().ok()) {
+                    eyes().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    killed += 1;
+                } else if let Some(eid) = t.strip_prefix("c:").and_then(|e| e.parse::<i32>().ok()) {
+                    live_potion_clouds().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    clear_entity_dim(eid);
+                    killed += 1;
+                } else if let Some(eid) = t.strip_prefix("o:").and_then(|e| e.parse::<i32>().ok()) {
+                    live_potion_projectiles().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    clear_entity_dim(eid);
+                    killed += 1;
+                } else if let Some(eid) = t.strip_prefix("l:").and_then(|e| e.parse::<i32>().ok()) {
+                    live_mob_projectiles().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    broadcast_seen_destroy(eid);
+                    clear_entity_dim(eid);
                     killed += 1;
                 } else if let Ok(eid) = t.parse::<i32>() {
                     let cls: Vec<Arc<Client>> = client_snapshot();
@@ -12874,8 +12979,22 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         broadcast_seen_packet(eid, pid, &packet);
                     }
                 }
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: entity_spec_by_id(etype).map_or("minecraft:unknown", |spec| spec.name),
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            data_apply_entity_field(&entity, &name, value);
+                        }
+                    }
+                }
             } else {
-                let Some(_mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
+                let Some(mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
                     etype,
                     dim,
                     pos: (x, y, z, 0.0, 0.0),
@@ -12891,6 +13010,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .is_some_and(|spec| spec.name == "minecraft:lightning_bolt")
                 {
                     apply_lightning_bolt_strike(dim, x, y, z);
+                }
+                if let Some(ExecTag::List(_, passengers)) =
+                    nbt.as_ref().and_then(|tag| tag.get("Passengers"))
+                {
+                    summon_spawn_passengers(mob.eid, etype, dim, (x, y, z), passengers);
                 }
             }
             format!("Summoned {}", raw_name)

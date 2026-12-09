@@ -24494,6 +24494,10 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         let here_st = block_at_dim(dim, x, y, z);
         if reg.name_of(here_st) == "minecraft:fire" {
             schedule_block_tick_gt(dim, x, y, z, here_st, u64::from(30 + world_rng::next_below(10)));
+        } else if reg.name_of(here_st) == "minecraft:composter"
+            && reg.get_prop(here_st, "level").as_deref() == Some("7")
+        {
+            schedule_composter_ready(dim, x, y, z, reg.state_of("minecraft:composter", None));
         }
         // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
         // immediately resets and locks `tilt=none`.

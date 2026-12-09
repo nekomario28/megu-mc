@@ -1451,6 +1451,12 @@ fn custom_biome_id(dimension: DimId) -> Option<i64> {
     None
 }
 
+/// The uniform biome name a `Flat`/`Void` custom dimension — or a flat/debug
+/// overworld preset — reports, or `None`.
+pub fn custom_biome_name_dim(dimension: DimId) -> Option<String> {
+    custom_biome_id(dimension).and_then(|id| usize::try_from(id).ok().and_then(biome_name_any))
+}
+
 /// One 16³ section of a `Flat`/`Void` custom dimension — or of the flat/debug
 /// overworld preset — or `None` when the dimension has a real generator (vanilla
 /// or custom `Noise`) that must answer instead.

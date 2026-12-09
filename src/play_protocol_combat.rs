@@ -2337,8 +2337,8 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     );
                     broadcast_seen_packet(m.eid, 0x5a, &vp);
                     let kbs = (0.6
-                        + 0.6 * kb_level
-                        + if sprint_hit { 0.5 } else { 0.0 })
+                        + 1.5 * kb_level
+                        + if sprint_hit { 1.0 } else { 0.0 })
                         * kb_scale;
                     let foot_y = mp.1.floor() as i32;
                     let steps = ((kbs / 0.25).ceil() as usize).max(1);

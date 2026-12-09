@@ -2373,6 +2373,9 @@ fn random_command(ctx: &CmdCtx, args: &[&str]) -> String {
         fanout_in(&client_snapshot(), |_| true, |_| {
             (0x6c, system_chat(&text))
         });
+        if ctx.me.is_none() {
+            return String::new();
+        }
     }
     reply
 }
@@ -3251,6 +3254,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 extra("Invulnerable")
                     .cloned()
                     .unwrap_or(ExecTag::Byte(0)),
+            );
+            put(
+                "FallFlying",
+                ExecTag::Byte(i8::from(
+                    *player.fall_fly.lock().unwrap_or_else(|e| e.into_inner()),
+                )),
             );
             let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
             let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());

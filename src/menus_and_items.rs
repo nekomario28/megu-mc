@@ -4213,6 +4213,9 @@ pub(crate) enum DispenseKind {
     /// or armor stand in the front block AABB with an empty matching slot,
     /// falling back to `DefaultDispenseItemBehavior`.
     Armor,
+    /// `CarvedPumpkin` dispenser (`kx$15`): build a snow golem or iron golem
+    /// in the front block if the pattern matches, else fall back to `Armor`.
+    CarvedPumpkin,
     /// `GlassBottle` dispense (`kx$19`): fill into a water `minecraft:potion`
     /// when facing `#minecraft:water`, else eject.
     GlassBottle,
@@ -4238,6 +4241,7 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
             DispenseKind::Bucket
         }
         "glass_bottle" => DispenseKind::GlassBottle,
+        "carved_pumpkin" => DispenseKind::CarvedPumpkin,
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
         name if name_to_item(name).is_some_and(|id| item_in_tag(id, "boats")) => {
             DispenseKind::Boat
@@ -4855,6 +4859,77 @@ fn dispense_boat(dim: DimId, front: BlockPos, facing: (i32, i32, i32), stack: &S
     true
 }
 
+/// `CarvedPumpkin` dispense (`kx$15`): build a snow golem or iron golem
+/// when the front block is replaceable and sits above the matching body blocks.
+fn dispense_carved_pumpkin(dim: DimId, front: BlockPos) -> bool {
+    let Some(reg) = breg() else {
+        return false;
+    };
+    let (fx, fy, fz) = front;
+    let front_st = block_at_dim(dim, fx, fy, fz);
+    if front_st != 0 && !reg.is_replaceable(front_st) {
+        return false;
+    }
+    let name_at = |x: i32, y: i32, z: i32| reg.name_of(block_at_dim(dim, x, y, z));
+    // Snow golem: 2 vertical `snow_block` cells below `front`.
+    if name_at(fx, fy - 1, fz) == "minecraft:snow_block"
+        && name_at(fx, fy - 2, fz) == "minecraft:snow_block"
+    {
+        if let Some(etype) = name_to_etype("snow_golem") {
+            let _ = set_block_if_dim(dim, fx, fy - 1, fz, 0, None);
+            let _ = set_block_if_dim(dim, fx, fy - 2, fz, 0, None);
+            note_block_update_dim(dim, fx, fy - 1, fz, 0);
+            note_block_update_dim(dim, fx, fy - 2, fz, 0);
+            return spawn_live_mob_canonical(CanonicalMobSpawn {
+                etype,
+                dim,
+                pos: (f64::from(fx) + 0.5, f64::from(fy - 2), f64::from(fz) + 0.5, 0.0, 0.0),
+                hp: None,
+                slime_size: None,
+                nbt: None,
+                broadcast: true,
+                register_despawn: false,
+            })
+            .is_some();
+        }
+    }
+    // Iron golem: 2 vertical `iron_block` cells + arms along X or Z at `fy - 1`.
+    if name_at(fx, fy - 1, fz) == "minecraft:iron_block"
+        && name_at(fx, fy - 2, fz) == "minecraft:iron_block"
+    {
+        let arms_x = name_at(fx - 1, fy - 1, fz) == "minecraft:iron_block"
+            && name_at(fx + 1, fy - 1, fz) == "minecraft:iron_block";
+        let arms_z = name_at(fx, fy - 1, fz - 1) == "minecraft:iron_block"
+            && name_at(fx, fy - 1, fz + 1) == "minecraft:iron_block";
+        if (arms_x || arms_z)
+            && name_to_etype("iron_golem").is_some()
+        {
+            let clear_cells = if arms_x {
+                [(fx, fy - 1, fz), (fx, fy - 2, fz), (fx - 1, fy - 1, fz), (fx + 1, fy - 1, fz)]
+            } else {
+                [(fx, fy - 1, fz), (fx, fy - 2, fz), (fx, fy - 1, fz - 1), (fx, fy - 1, fz + 1)]
+            };
+            for (cx, cy, cz) in clear_cells {
+                let _ = set_block_if_dim(dim, cx, cy, cz, 0, None);
+                note_block_update_dim(dim, cx, cy, cz, 0);
+            }
+            let etype = name_to_etype("iron_golem").unwrap_or(0);
+            return spawn_live_mob_canonical(CanonicalMobSpawn {
+                etype,
+                dim,
+                pos: (f64::from(fx) + 0.5, f64::from(fy - 2), f64::from(fz) + 0.5, 0.0, 0.0),
+                hp: None,
+                slime_size: None,
+                nbt: None,
+                broadcast: true,
+                register_despawn: false,
+            })
+            .is_some();
+        }
+    }
+    false
+}
+
 /// `ArmorItem.dispenseArmor` (`csq.a`): equip one armor item onto the first
 /// eligible player or armor stand intersecting the front block AABB whose
 /// matching armor slot is empty.
@@ -5108,6 +5183,13 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         }
         DispenseKind::Armor => {
             if !dispense_armor(dim, front, &stack) {
+                dispense_eject(dim, front, fy != 0, &stack);
+            }
+            dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::CarvedPumpkin => {
+            if !dispense_carved_pumpkin(dim, front) && !dispense_armor(dim, front, &stack) {
                 dispense_eject(dim, front, fy != 0, &stack);
             }
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
@@ -23227,6 +23309,7 @@ fn potion_apply_effect_to_mob(
     mob: &Arc<Mob>,
     owner: Option<i32>,
     effect: &CustomPotionEffect,
+    duration_scale: f32,
     instant_scale: f32,
 ) {
     let facts = potion_facts();
@@ -23237,6 +23320,28 @@ fn potion_apply_effect_to_mob(
         return;
     };
     if !row.is_instantenous {
+        let Some(eff_id) = name_to_effect(row.name) else {
+            return;
+        };
+        let ticks = ((effect.duration as f32) * duration_scale).round().max(1.0) as i32;
+        {
+            let mut store = mob_effects().lock().unwrap_or_else(|e| e.into_inner());
+            let list = store.entry(mob.eid).or_default();
+            list.retain(|e| e.id != eff_id);
+            list.push(Eff {
+                id: eff_id,
+                amp: effect.amplifier,
+                left: ticks,
+            });
+        }
+        let pkt = entity_effect_pkt_flags(
+            mob.eid,
+            eff_id,
+            effect.amplifier,
+            ticks,
+            !effect.visible,
+        );
+        broadcast_seen_packet(mob.eid, 0x76, &pkt);
         return;
     }
     let is_harm = match row.name {
@@ -23349,13 +23454,14 @@ fn potion_effect_area_apply(
         } else {
             (1.0 - distance / 4.0).max(0.0)
         };
+        let duration_scale = scale * if lingering { 0.25 } else { 1.0 };
         if let Some(kind) = contents.kind {
             for effect in potion_effect_specs(kind) {
-                potion_apply_effect_to_mob(&mob, owner, effect, scale as f32);
+                potion_apply_effect_to_mob(&mob, owner, effect, duration_scale as f32, scale as f32);
             }
         }
         for effect in &contents.custom_effects {
-            potion_apply_effect_to_mob(&mob, owner, effect, scale as f32);
+            potion_apply_effect_to_mob(&mob, owner, effect, duration_scale as f32, scale as f32);
         }
     }
 }
