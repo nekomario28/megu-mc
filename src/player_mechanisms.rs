@@ -6856,11 +6856,17 @@ fn copper_parse(block_name: &str) -> Option<(CopperFamily, CopperOxidationStage,
         "copper" if stage != CopperOxidationStage::Unaffected => CopperFamily::Block,
         "copper_block" if stage == CopperOxidationStage::Unaffected => CopperFamily::Block,
         _ => {
-            const STEMS: [&str; 8] = [
-                "chiseled_copper", "cut_copper", "cut_copper_slab", "cut_copper_stairs",
-                "copper_bulb", "copper_door", "copper_grate", "copper_trapdoor",
-            ];
-            CopperFamily::Stem(STEMS.iter().find(|s| **s == stem).copied()?)
+            if stem == "copper_block"
+                || stem.starts_with("exposed_")
+                || stem.starts_with("weathered_")
+                || stem.starts_with("oxidized_")
+            {
+                return None;
+            }
+            let static_stem = megu_core::dye_and_items::tool_block_transform("honeycomb", stem)?
+                .result_block?
+                .strip_prefix("waxed_")?;
+            CopperFamily::Stem(static_stem)
         }
     };
     Some((family, stage, waxed))

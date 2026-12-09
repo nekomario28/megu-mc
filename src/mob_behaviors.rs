@@ -3039,16 +3039,25 @@ pub fn wither_head_cadence(head: WitherHead) -> u16 {
 }
 
 /// Vanilla blue wither skulls ignore ordinary explosion resistance when they
-/// erase blocks, but still cannot remove bedrock or end-portal framework.
+/// erase blocks, but still cannot remove blocks in `#minecraft:wither_immune`.
 pub fn wither_skull_breaks_block(blue: bool, block: &str) -> bool {
     if !blue {
         return false;
     }
+    if let Some(reg) = crate::block_registry::breg() {
+        if !reg.tag_members("minecraft:wither_immune").is_empty() {
+            let state = reg.state_of(block, None);
+            if state != 0 {
+                return !reg.in_tag(state, "minecraft:wither_immune");
+            }
+        }
+    }
+    // Clean-checkout fallback when `breg()` has not loaded `#minecraft:wither_immune`.
+    let bare = mob_behavior_id(block);
     !matches!(
-        mob_behavior_id(block),
-        "bedrock" | "end_portal" | "end_portal_frame" | "barrier" | "command_block"
-            | "chain_command_block" | "repeating_command_block" | "structure_block" | "jigsaw"
-    )
+        bare,
+        "bedrock" | "end_portal" | "end_portal_frame" | "barrier" | "structure_block" | "jigsaw"
+    ) && !bare.ends_with("command_block")
 }
 
 /// The wither's damage-triggered cage clear is a 3x4x3 box centred on its XZ
@@ -4645,24 +4654,9 @@ impl EquineState {
 /// `<color>_carpet`.
 #[cfg(test)]
 fn wool_carpet_color_name(color: u8) -> &'static str {
-    match color {
-        0 => "white",
-        1 => "orange",
-        2 => "magenta",
-        3 => "light_blue",
-        4 => "yellow",
-        5 => "lime",
-        6 => "pink",
-        7 => "gray",
-        8 => "light_gray",
-        9 => "cyan",
-        10 => "purple",
-        11 => "blue",
-        12 => "brown",
-        13 => "green",
-        14 => "red",
-        _ => "black",
-    }
+    megu_core::dye_and_items::DyeColor::by_id(color)
+        .unwrap_or(megu_core::dye_and_items::DyeColor::Black)
+        .name()
 }
 
 /// `AbstractHorse.onPlayerJump` charge → `playerJumpPendingScale`: negatives

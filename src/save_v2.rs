@@ -8401,11 +8401,6 @@ fn read_brewing_footer(
 const SIGN_META_MAGIC: &[u8; 4] = b"SGN1";
 const SIGN_META_SCHEMA: u8 = 1;
 const SIGN_META_FOOTER_LEN: usize = 12;
-/// The dye names vanilla 1.21.1 lets a sign side carry.
-const SIGN_DYE_COLORS: [&str; 16] = [
-    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
-    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
-];
 /// `(dim key, x, y, z, meta)` — one sign's non-default display state. The
 /// dimension rides as its canonical key, like DXT1, so a datapack reorder
 /// between restarts cannot move the record.
@@ -8476,7 +8471,10 @@ fn read_sign_side_meta(body: &[u8], p: &mut usize) -> Result<SignSideMeta, &'sta
     let color = std::str::from_utf8(bytes)
         .map_err(|_| "invalid sign colour")?
         .to_string();
-    if !SIGN_DYE_COLORS.contains(&color.as_str()) {
+    if !megu_core::dye_and_items::DyeColor::ALL
+        .iter()
+        .any(|c| c.name() == color.as_str())
+    {
         return Err("invalid sign colour");
     }
     let has_glowing_text = match body.get(*p) {

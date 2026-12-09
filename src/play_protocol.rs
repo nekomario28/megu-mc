@@ -8122,9 +8122,9 @@ fn synthesize_vanilla_config_packets() -> Result<Vec<(i64, Vec<u8>)>, String> {
         let mut body = payload.as_slice();
         let name = registry_wire_name(&mut body)
             .ok_or_else(|| "synthetic registry payload lacks its registry name".to_string())?;
-        if !SYNCED_REGISTRIES
-            .iter()
-            .any(|kind| name == format!("minecraft:{kind}"))
+        if !name
+            .strip_prefix("minecraft:")
+            .is_some_and(|bare| SYNCED_REGISTRIES.contains(&bare))
         {
             return Err(format!("unexpected synced registry {name}"));
         }
@@ -20211,11 +20211,14 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         return grew;
     }
     if let Some(age) = reg.get_prop(state, "age").and_then(|value| value.parse::<u8>().ok()) {
-        let max_age = match name.strip_prefix("minecraft:").unwrap_or(name) {
-            "beetroots" | "sweet_berry_bush" => 3,
-            "cocoa" | "torchflower_crop" | "pitcher_crop" => 2,
-            "wheat" | "carrots" | "potatoes" => 7,
-            _ => return false,
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        if !(reg.in_tag(state, "minecraft:crops")
+            || matches!(bare, "pitcher_crop" | "sweet_berry_bush" | "cocoa"))
+        {
+            return false;
+        }
+        let Some(max_age) = reg.prop_max_u8(state, "age") else {
+            return false;
         };
         if age >= max_age {
             return false;

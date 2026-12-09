@@ -1989,18 +1989,25 @@ fn ac_resync_block(me: &Client, dim: DimId, (x, y, z): BlockPos) {
 // ---------- ground and movement ----------
 
 fn ac_is_fluid_or_climbable_name(name: &str) -> bool {
-    matches!(
-        name,
-        "water"
-            | "lava"
-            | "bubble_column"
-            | "cobweb"
-            | "powder_snow"
-            | "scaffolding"
-            | "ladder"
-            | "vine"
-    ) || name.ends_with("_vines")
-        || name.ends_with("_vines_plant")
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    if matches!(
+        bare,
+        "water" | "lava" | "bubble_column" | "cobweb" | "powder_snow"
+    ) {
+        return true;
+    }
+    if let Some(reg) = crate::block_registry::breg() {
+        if !reg.tag_members("minecraft:climbable").is_empty() {
+            let st = reg.state_of(name, None);
+            if st != 0 {
+                return reg.in_tag(st, "minecraft:climbable");
+            }
+        }
+    }
+    // Clean-checkout fallback when `breg()` has not loaded `#minecraft:climbable`.
+    matches!(bare, "scaffolding" | "ladder" | "vine")
+        || bare.ends_with("_vines")
+        || bare.ends_with("_vines_plant")
 }
 
 /// Only boats, chest boats, and shulkers have solid top collision surfaces a
@@ -2046,7 +2053,7 @@ fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
                     continue;
                 }
                 let name = reg.name_of(st).trim_start_matches("minecraft:");
-                if ac_is_fluid_or_climbable_name(name) {
+                if reg.in_tag(st, "minecraft:climbable") || ac_is_fluid_or_climbable_name(name) {
                     return true;
                 }
                 for (bmin, bmax) in reg.collision_boxes(st) {
@@ -2125,7 +2132,7 @@ fn ac_solid_ground_underfoot(dim: DimId, pos: (f64, f64, f64)) -> bool {
             return None;
         }
         let name = reg.name_of(st).trim_start_matches("minecraft:");
-        if ac_is_fluid_or_climbable_name(name) {
+        if reg.in_tag(st, "minecraft:climbable") || ac_is_fluid_or_climbable_name(name) {
             return None;
         }
         Some(reg.collision_boxes(st))

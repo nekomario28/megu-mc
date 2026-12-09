@@ -6133,74 +6133,6 @@ mod stage12_live_wiring_tests {
     }
 }
 
-#[cfg(test)]
-fn eval_random_ticks(
-    sections: &[RandomTickSection],
-    random_tick_speed: u32,
-    seed: u64,
-    mut block_name: impl FnMut(BlockPos) -> String,
-) -> Vec<RandomTickSample> {
-    let mut rng = WorldMechanismLcg::new(seed);
-    let mut samples = Vec::new();
-    for section in sections {
-        for _ in 0..random_tick_speed {
-            let pos = (
-                section.chunk_x * 16 + rng.next_int(16) as i32,
-                section.section_y * 16 + rng.next_int(16) as i32,
-                section.chunk_z * 16 + rng.next_int(16) as i32,
-            );
-            let name = block_name(pos);
-            // DEBT (AGENTS.md exception): the membership is vanilla's
-            // `BlockStateBase.isRandomlyTicking()` (a cached state predicate) narrowed to
-            // the families this evaluator models, and the arm bodies are Megu's own
-            // `RandomTickDispatch` vocabulary rather than a vanilla enum. The missing
-            // extractor is an `isRandomlyTicking` + block-class export of the kind
-            // `tools/block_state_facts_from_jar.py` already runs over `BlockStateBase`;
-            // the name list cannot become data until the dispatch families have a
-            // data-side identity.
-            let dispatch = if matches!(
-                name.as_str(),
-                "minecraft:wheat"
-                    | "minecraft:carrots"
-                    | "minecraft:potatoes"
-                    | "minecraft:beetroots"
-                    | "minecraft:nether_wart"
-                    | "minecraft:melon_stem"
-                    | "minecraft:pumpkin_stem"
-                    | "minecraft:sweet_berry_bush"
-                    | "minecraft:cocoa"
-            ) {
-                RandomTickDispatch::Crop
-            } else if name == "minecraft:fire" || name == "minecraft:soul_fire" {
-                RandomTickDispatch::Fire
-            } else if name.ends_with("_leaves") {
-                RandomTickDispatch::Leaves
-            } else if name == "minecraft:snow" {
-                RandomTickDispatch::Snow
-            } else if name == "minecraft:ice" {
-                RandomTickDispatch::Ice
-            } else if name == "minecraft:cactus" {
-                RandomTickDispatch::Cactus
-            } else if matches!(name.as_str(), "minecraft:bamboo" | "minecraft:bamboo_sapling") {
-                RandomTickDispatch::Bamboo
-            } else if name == "minecraft:kelp" {
-                RandomTickDispatch::Kelp
-            } else if name == "minecraft:vine" {
-                RandomTickDispatch::Vine
-            } else if name == "minecraft:farmland" {
-                RandomTickDispatch::Farmland
-            } else {
-                RandomTickDispatch::Other
-            };
-            samples.push(RandomTickSample { pos, dispatch });
-        }
-    }
-    samples
-}
-
-#[cfg(test)]
-const DEFAULT_RANDOM_TICK_SPEED: u32 = 3;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FireTickInput {
     age: u8,
@@ -8500,6 +8432,65 @@ fn advancement_reward_spec(id: &str) -> Option<AdvancementRewardSpec> {
 #[cfg(test)]
 mod world_mechanisms_tests {
     use super::*;
+
+    const DEFAULT_RANDOM_TICK_SPEED: u32 = 3;
+
+    pub(super) fn eval_random_ticks(
+        sections: &[RandomTickSection],
+        random_tick_speed: u32,
+        seed: u64,
+        mut block_name: impl FnMut(BlockPos) -> String,
+    ) -> Vec<RandomTickSample> {
+        let mut rng = WorldMechanismLcg::new(seed);
+        let mut samples = Vec::new();
+        for section in sections {
+            for _ in 0..random_tick_speed {
+                let pos = (
+                    section.chunk_x * 16 + rng.next_int(16) as i32,
+                    section.section_y * 16 + rng.next_int(16) as i32,
+                    section.chunk_z * 16 + rng.next_int(16) as i32,
+                );
+                let name = block_name(pos);
+                let dispatch = if matches!(
+                    name.as_str(),
+                    "minecraft:wheat"
+                        | "minecraft:carrots"
+                        | "minecraft:potatoes"
+                        | "minecraft:beetroots"
+                        | "minecraft:nether_wart"
+                        | "minecraft:melon_stem"
+                        | "minecraft:pumpkin_stem"
+                        | "minecraft:sweet_berry_bush"
+                        | "minecraft:cocoa"
+                ) {
+                    RandomTickDispatch::Crop
+                } else if name == "minecraft:fire" || name == "minecraft:soul_fire" {
+                    RandomTickDispatch::Fire
+                } else if name.ends_with("_leaves") {
+                    RandomTickDispatch::Leaves
+                } else if name == "minecraft:snow" {
+                    RandomTickDispatch::Snow
+                } else if name == "minecraft:ice" {
+                    RandomTickDispatch::Ice
+                } else if name == "minecraft:cactus" {
+                    RandomTickDispatch::Cactus
+                } else if matches!(name.as_str(), "minecraft:bamboo" | "minecraft:bamboo_sapling")
+                {
+                    RandomTickDispatch::Bamboo
+                } else if name == "minecraft:kelp" {
+                    RandomTickDispatch::Kelp
+                } else if name == "minecraft:vine" {
+                    RandomTickDispatch::Vine
+                } else if name == "minecraft:farmland" {
+                    RandomTickDispatch::Farmland
+                } else {
+                    RandomTickDispatch::Other
+                };
+                samples.push(RandomTickSample { pos, dispatch });
+            }
+        }
+        samples
+    }
 
     const ROOT: &str = "minecraft:story/root";
     const STONE: &str = "minecraft:story/mine_stone";
@@ -12340,7 +12331,7 @@ mod p2_parity_world_tests {
             "minecraft:stone",
         ];
         let mut index = 0usize;
-        let samples = eval_random_ticks(&sections, 6, 7, |_| {
+        let samples = super::world_mechanisms_tests::eval_random_ticks(&sections, 6, 7, |_| {
             let name = names[index % names.len()];
             index += 1;
             name.to_string()

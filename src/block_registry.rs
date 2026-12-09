@@ -3004,6 +3004,18 @@ impl BReg {
         }
         None
     }
+    /// Maximum numeric value of an integer blockstate property (e.g. `age`),
+    /// read directly from the loaded 1.21.1 blockstate property table.
+    pub(crate) fn prop_max_u8(&self, st: u32, prop: &str) -> Option<u8> {
+        let bi = *self.st_blk.get(st as usize)?;
+        self.props[bi as usize]
+            .iter()
+            .find(|p| p.name == prop)?
+            .vals
+            .iter()
+            .filter_map(|v| v.parse::<u8>().ok())
+            .max()
+    }
     pub(crate) fn has_prop(&self, name: &str, prop: &str) -> bool {
         self.idx
             .get(&ns_name(name))

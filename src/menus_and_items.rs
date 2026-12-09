@@ -29299,7 +29299,7 @@ fn lock_predicate_from_tag(tag: &crate::nbt::Tag) -> Option<LockPredicate> {
             let find = |k: &str| {
                 map.iter().find(|(nk, _)| {
                     nk.to_utf8()
-                        .map(|n| n == k || n == format!("minecraft:{k}"))
+                        .map(|n| n.strip_prefix("minecraft:").unwrap_or(&n) == k)
                         .unwrap_or(false)
                 })
             };

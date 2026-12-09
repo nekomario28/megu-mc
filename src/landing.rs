@@ -508,34 +508,39 @@ pub fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
 ///
 /// DEBT (AGENTS.md exception): the vanilla owners are per-class overrides —
 /// `CobwebBlock`/`SweetBerryBushBlock`/`PowderSnowBlock.entityInside`,
-/// `LiquidBlock`, and the `minecraft:climbable` tag (which is real datapack data,
-/// already loaded here) — so no single state predicate answers this. The missing
-/// extractor is a "resets fall distance" column read from each block entity/class
-/// override (a `makeStuckInBlock`-shaped oracle); splitting the tag members out first
-/// would leave the rest of the list unchanged.
+/// `LiquidBlock`, and the datapack `#minecraft:climbable` tag.
 fn resets_fall_distance(name: &str) -> bool {
-    matches!(
+    if matches!(
         name,
         "minecraft:water"
             | "minecraft:lava"
             | "minecraft:cobweb"
             | "minecraft:powder_snow"
             | "minecraft:sweet_berry_bush"
-            | "minecraft:ladder"
-            | "minecraft:scaffolding"
-            | "minecraft:vine"
-            | "minecraft:twisting_vines"
-            | "minecraft:twisting_vines_plant"
-            | "minecraft:weeping_vines"
-            | "minecraft:weeping_vines_plant"
-            | "minecraft:cave_vines"
-            | "minecraft:cave_vines_plant"
             | "minecraft:bubble_column"
-    )
+    ) {
+        return true;
+    }
+    if let Some(registry) = breg() {
+        if !registry.tag_members("minecraft:climbable").is_empty() {
+            let state = registry.state_of(name, None);
+            if state != 0 {
+                return registry.in_tag(state, "minecraft:climbable");
+            }
+        }
+    }
+    // Clean-checkout fallback when `breg()` has not loaded `#minecraft:climbable`.
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(bare, "ladder" | "scaffolding" | "vine")
+        || bare.ends_with("_vines")
+        || bare.ends_with("_vines_plant")
 }
 
 fn block_resets_fall_distance(state: u32) -> bool {
-    breg().is_some_and(|registry| resets_fall_distance(registry.name_of(state)))
+    breg().is_some_and(|registry| {
+        registry.in_tag(state, "minecraft:climbable")
+            || resets_fall_distance(registry.name_of(state))
+    })
 }
 
 fn dim_from_slot(slot: u8) -> DimId {

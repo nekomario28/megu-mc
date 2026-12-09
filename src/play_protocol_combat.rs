@@ -1348,20 +1348,7 @@ fn player_melee_critical(me: &Client, charge: f32) -> bool {
             block_at_dim(dim, bx, by + 1, bz),
         ]
         .into_iter()
-        .any(|state| {
-            matches!(
-                r.name_of(state),
-                "minecraft:ladder"
-                    | "minecraft:vine"
-                    | "minecraft:scaffolding"
-                    | "minecraft:weeping_vines"
-                    | "minecraft:weeping_vines_plant"
-                    | "minecraft:twisting_vines"
-                    | "minecraft:twisting_vines_plant"
-                    | "minecraft:cave_vines"
-                    | "minecraft:cave_vines_plant"
-            )
-        })
+        .any(|state| r.in_tag(state, "minecraft:climbable"))
     });
     let blind = lk(&me.effs).iter().any(|effect| effect.id == 14);
     let fall_from = *lk(&me.fall_from);
