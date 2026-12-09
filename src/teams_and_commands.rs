@@ -3769,6 +3769,16 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     _ => {}
                 }
             }
+            // Apply stored NBT extras before authoritative live side-table
+            // state so live dyeing, shearing, naming, equipment, and collars
+            // always take precedence over stale spawn-time NBT fields.
+            if let Some(ExecTag::Compound(extra_fields)) = extras {
+                for (key, value) in extra_fields {
+                    if let Ok(name) = key.to_utf8() {
+                        put(&name, value.clone());
+                    }
+                }
+            }
             // Serialize authoritative live side-table state into entity NBT so
             // `/data get entity` reflects live shearing, dyeing, naming, collars,
             // saddles, chests, and mob equipment rather than stale spawn defaults.
@@ -4044,9 +4054,11 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     if !entity_tags.is_empty() {
         put("Tags", ExecTag::List(8, entity_tags));
     }
-    if let Some(ExecTag::Compound(extra_fields)) = extras {
-        for (key, value) in extra_fields {
-            fields.insert(key.clone(), value.clone());
+    if !matches!(entity, ExecuteEntity::Mob(_)) {
+        if let Some(ExecTag::Compound(extra_fields)) = extras {
+            for (key, value) in extra_fields {
+                fields.insert(key.clone(), value.clone());
+            }
         }
     }
     root
@@ -4356,6 +4368,44 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                             }
                         }
                     }
+                    ExecuteEntity::Mob(mob) => {
+                        let spec_name = entity_spec_by_id(mob.etype)
+                            .map(|spec| spec.name)
+                            .unwrap_or("");
+                        let (before, after) = {
+                            let mut equipment = mob_equipment()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let entry = equipment.entry(mob.eid).or_insert_with(|| {
+                                default_mob_equipment(
+                                    spec_name,
+                                    DIFFICULTY.load(Ordering::Relaxed),
+                                    world_rng::next_u64(),
+                                )
+                            });
+                            let before = entry.clone();
+                            for (eq_slot, item_tag) in [
+                                EquipmentSlot::Feet,
+                                EquipmentSlot::Legs,
+                                EquipmentSlot::Chest,
+                                EquipmentSlot::Head,
+                            ]
+                            .into_iter()
+                            .zip(entries.iter())
+                            {
+                                entry.set(
+                                    eq_slot,
+                                    data_item_stack(item_tag).unwrap_or_default(),
+                                );
+                            }
+                            (before, entry.clone())
+                        };
+                        if let Some(pkt) =
+                            encode_set_equipment_changes(mob.eid, &before, &after)
+                        {
+                            broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                        }
+                    }
                     _ => extra(entity, name, value),
                 }
             }
@@ -4377,9 +4427,58 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                             }
                         }
                     }
+                    ExecuteEntity::Mob(mob) => {
+                        let spec_name = entity_spec_by_id(mob.etype)
+                            .map(|spec| spec.name)
+                            .unwrap_or("");
+                        let (before, after) = {
+                            let mut equipment = mob_equipment()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let entry = equipment.entry(mob.eid).or_insert_with(|| {
+                                default_mob_equipment(
+                                    spec_name,
+                                    DIFFICULTY.load(Ordering::Relaxed),
+                                    world_rng::next_u64(),
+                                )
+                            });
+                            let before = entry.clone();
+                            for (eq_slot, item_tag) in
+                                [EquipmentSlot::MainHand, EquipmentSlot::OffHand]
+                                    .into_iter()
+                                    .zip(entries.iter())
+                            {
+                                entry.set(
+                                    eq_slot,
+                                    data_item_stack(item_tag).unwrap_or_default(),
+                                );
+                            }
+                            (before, entry.clone())
+                        };
+                        if let Some(pkt) =
+                            encode_set_equipment_changes(mob.eid, &before, &after)
+                        {
+                            broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                        }
+                    }
                     _ => extra(entity, name, value),
                 }
             }
+        }
+        "Color" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "sheep") {
+                    if let Some(color) = data_nbt_f64(value) {
+                        w1_wool_colors()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(mob.eid, (color as i32 & 0x0f) as u8);
+                        broadcast_sheep_wool(mob.eid);
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
         }
         "CustomName" => {
             let normalized = match value {

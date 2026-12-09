@@ -3260,6 +3260,11 @@ pub(crate) fn villager_raid_interact_mob(
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&mob_eid)
                     .is_some_and(|effs| effs.iter().any(|e| e.id == wid && e.left > 0))
+                    || mob_command_effects()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&mob_eid)
+                        .is_some_and(|effs| effs.iter().any(|e| e.id == wid && e.left > 0))
             });
             if !weakened_potion && !weakened_effect {
                 return None;
@@ -3290,6 +3295,13 @@ pub(crate) fn villager_raid_interact_mob(
             }
             if let Some(wid) = weakness_id {
                 if let Some(effs) = mob_effects()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&mob_eid)
+                {
+                    effs.retain(|e| e.id != wid);
+                }
+                if let Some(effs) = mob_command_effects()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_mut(&mob_eid)

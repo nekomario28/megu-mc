@@ -17897,7 +17897,9 @@ fn drop_player_items_on_death(player: &Client) {
             item,
             cnt,
             comps,
-            age: 0,
+            // Vanilla `Inventory.dropAll` calls `Player.drop(stack, true, false)`
+            // which sets a 40-tick pickup delay (30 + PICKUP_DELAY_GT 10).
+            age: -(server_ticks(30) as i32),
             target: None,
             thrower: None,
         }
@@ -21848,6 +21850,15 @@ fn try_use_block_family(
             .unwrap_or(0);
         if honey_level >= 5 {
             if held_name == Some("shears") {
+                {
+                    let mut store = lock_world_block_entities();
+                    if let Some(VanillaBlockEntity::Beehive(hive)) =
+                        store.get_mut(&(dim, x, y, z))
+                    {
+                        hive.honey_level = hive.honey_level.max(honey_level);
+                    }
+                }
+                let _ = interact_world_block_entity(dim, (x, y, z), Some("shears"), None);
                 let next = reg.with_prop(clicked, "honey_level", "0");
                 if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
                     note_block_update_dim(dim, x, y, z, next);
@@ -21873,6 +21884,15 @@ fn try_use_block_family(
                 return true;
             }
             if held_name == Some("glass_bottle") {
+                {
+                    let mut store = lock_world_block_entities();
+                    if let Some(VanillaBlockEntity::Beehive(hive)) =
+                        store.get_mut(&(dim, x, y, z))
+                    {
+                        hive.honey_level = hive.honey_level.max(honey_level);
+                    }
+                }
+                let _ = interact_world_block_entity(dim, (x, y, z), Some("glass_bottle"), None);
                 let next = reg.with_prop(clicked, "honey_level", "0");
                 if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
                     note_block_update_dim(dim, x, y, z, next);
@@ -24112,65 +24132,9 @@ fn play_c2s_world_interaction_inner(
                 );
                 return PlayPacketControl::Skip;
             }
-            // buckets: empty fills from source; filled places liquid
-            let held_b = {
-                let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                inv.get(&held_player_menu_slot(held_slot)).cloned()
-            };
-            if let Some((item, cnt, _hc)) = held_b {
-                let src = block_at_dim(dim, x, y, z);
-                // `MobBucketItem.use` -> `BucketItem.use` + `MobBucketItem.spawn`:
-                // the fluid empties into the clicked cell when it is a
-                // `LiquidBlock` (the water/lava block family), otherwise into
-                // the face-adjacent cell, and the bucket's `EntityType` spawns
-                // there with `bucket_entity_data` reloaded by
-                // `Bucketable.loadFromBucketTag`.
-                if let Some(etype) = mob_bucket_entity_type(item) {
-                    let liquid = crate::block_registry::breg().is_some_and(|reg| {
-                        matches!(reg.name_of(src), "minecraft:water" | "minecraft:lava")
-                    });
-                    let cell = if liquid { (x, y, z) } else { (tx, ty, tz) };
-                    let occupied = block_at_dim(dim, cell.0, cell.1, cell.2);
-                    let replaceable = crate::block_registry::breg()
-                        .is_some_and(|reg| reg.is_replaceable(occupied));
-                    if replaceable {
-                        if let Some(water) = name_to_state("water") {
-                            if place(cell, water) {
-                                if let Some(mob) =
-                                    spawn_item_entity(dim, cell, etype, &(item, cnt, _hc.clone()))
-                                {
-                                    if let Some(tag) = item_entity_data(
-                                        &(item, cnt, _hc.clone()),
-                                        COMP_BUCKET_ENTITY_DATA,
-                                    ) {
-                                        load_mob_bucket_tag(&mob, &tag);
-                                    }
-                                    mark_mob_bucket_spawned(mob.eid);
-                                }
-                                // `BucketItem.use` finishes with
-                                // `ItemUtils.createFilledResult(stack, player,
-                                // new ItemStack(Items.BUCKET), false)`.
-                                if let Some(bucket) = name_to_item("bucket") {
-                                    fill_held_result(
-                                        &me,
-                                        held_player_menu_slot(held_slot),
-                                        (bucket, 1, Vec::new()),
-                                    );
-                                }
-                            }
-                        }
-                        let _ = send_packet(
-                            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                            0x05,
-                            ack(seq),
-                        );
-                        return PlayPacketControl::Skip;
-                    }
-                }
-                // Fluid buckets (`bucket`, `water_bucket`, `lava_bucket`, `powder_snow_bucket`)
-                // return `InteractionResult.PASS` from `BucketItem.useOn` (`0x38`) and resolve
-                // through `BucketItem.use` (`0x39` -> `air_use_item`) with POV raycasting.
-            }
+            // Fluid and mob buckets (`BucketItem` and `MobBucketItem`) return
+            // `InteractionResult.PASS` from `useOn` (`0x38`) and resolve through
+            // `BucketItem.use` (`0x39` -> `try_use_bucket_air`) with POV raycasting.
             // Bed interaction resolves the pair before occupancy or respawn state.
             if default_block_use && block_registry::breg().is_some_and(|registry| {
                 let name = registry.name_of(clicked);
@@ -41860,8 +41824,12 @@ mod vp2_item_use_entity_component_tests {
             other => panic!("bucket Health must be a float, got {other:?}"),
         }
 
-        // Release: the clicked cell is water (`LiquidBlock`), so the bucket
-        // empties into it and the axolotl spawns there.
+        // Release: `MobBucketItem.useOn` (0x38) returns PASS; release resolves
+        // through `BucketItem.use` (0x39 -> `try_use_bucket_air`) with POV raycast.
+        let floor_below = block_at(CELL.0, CELL.1 - 1, CELL.2);
+        let stone = name_to_state("stone").expect("stone block state");
+        set_block(CELL.0, CELL.1 - 1, CELL.2, stone);
+        me.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = 90.0;
         let before: HashSet<i32> = mobs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41869,6 +41837,15 @@ mod vp2_item_use_entity_component_tests {
             .map(|live| live.eid)
             .collect();
         use_on(&me, 0, CELL, 1);
+        assert_eq!(
+            held(&me, slot).0,
+            bucket.0,
+            "MobBucketItem.useOn (0x38) returns PASS without emptying the bucket"
+        );
+        assert!(
+            try_use_bucket_air(&me, slot, bucket.0),
+            "BucketItem.use (0x39) empties the mob bucket via POV raycast"
+        );
         assert_eq!(
             held(&me, slot).0,
             name_to_item("bucket").expect("empty bucket"),
@@ -41906,6 +41883,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
+        set_block(CELL.0, CELL.1 - 1, CELL.2, floor_below);
         me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
         clear_mob_persistence_state(released.eid);
         remove_live_mob(released.eid);

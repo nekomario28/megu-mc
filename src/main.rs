@@ -9913,6 +9913,11 @@ fn commit_live_mob_dimension(
         // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
         // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
         let skip_sun_burn = is_invulnerable;
+        let has_helmet = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&m.eid)
+            .is_some_and(|eq| eq.get(EquipmentSlot::Head).1 > 0);
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -10079,11 +10084,11 @@ fn commit_live_mob_dimension(
             let mut sun_burn = if skip_sun_burn {
                 false
             } else if etype_is(m.etype, "skeleton") {
-                skeleton_burns_in_sun(day, sky_visible, sky_light, false)
+                skeleton_burns_in_sun(day, sky_visible, sky_light, has_helmet)
             } else if etype_is(m.etype, "phantom") {
                 phantom_burns_in_sun(day, sky_visible, sky_light)
             } else {
-                etype_is(m.etype, "zombie") && day && sky_visible && sky_light > 0.5
+                etype_is(m.etype, "zombie") && !has_helmet && day && sky_visible && sky_light > 0.5
             };
             // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
             // vanilla's "sky visible" verdict is not enough — the sun ray the

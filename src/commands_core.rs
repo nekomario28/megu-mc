@@ -12526,6 +12526,21 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             );
             if let Some(tag) = nbt {
                 setblock_attach_nbt(dim, x, y, z, tag);
+            } else if let Some(reg) = breg() {
+                if matches!(reg.name_of(st), "minecraft:beehive" | "minecraft:bee_nest") {
+                    let honey_level = reg
+                        .get_prop(st, "honey_level")
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(5);
+                    lock_world_block_entities().insert(
+                        (dim, x, y, z),
+                        VanillaBlockEntity::Beehive(BeehiveState {
+                            occupants: Vec::new(),
+                            honey_level,
+                        }),
+                    );
+                }
             }
             format!("Set block at {} {} {} in {}", x, y, z, dim.dimension_id())
         }
@@ -12613,11 +12628,19 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(data_nbt_f64)
                     .map_or(1u32, |v| v.clamp(1.0, 99.0) as u32);
                 let cnt = make_clamped_stack(item_id, raw_cnt, Vec::new()).1;
-                let age = nbt
+                let mut age = nbt
                     .as_ref()
                     .and_then(|tag| tag.get("Age"))
                     .and_then(data_nbt_f64)
                     .map_or(0i32, |v| v as i32);
+                if nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("PickupDelay"))
+                    .and_then(data_nbt_f64)
+                    .is_some_and(|delay| delay <= 0.0)
+                {
+                    age = age.max(server_ticks(PICKUP_DELAY_GT) as i32);
+                }
                 drop_spawn_in_dim(
                     dim,
                     DropSpawn {

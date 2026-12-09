@@ -253,6 +253,7 @@ pub(crate) fn evaluate_mob_item_pickups(
             let _ = mob_meta_rolls_for(mob);
         }
         if !mob_can_pick_up_dropped_item(mob.eid, mob.etype)
+            || etype_is(mob.etype, "villager")
             || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
             || mob_picked_up_items()
                 .lock()

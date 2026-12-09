@@ -3389,6 +3389,15 @@ pub(crate) fn interact_world_block_entity_for(
                     .entry(spawned.eid)
                     .or_default()
                     .insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
+                let mut extras = data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = extras
+                    .entry(format!("e:{}", spawned.eid))
+                    .or_insert_with(|| ExecTag::Compound(Default::default()));
+                if let ExecTag::Compound(fields) = entry {
+                    fields.insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
+                }
             }
         }
     }
@@ -3840,6 +3849,7 @@ pub(crate) fn sync_beehive_honey_level(dim: DimId, pos: BlockPos) {
     let next = reg.with_prop(state, "honey_level", &level);
     if next != state {
         set_block_dim(dim, pos.0, pos.1, pos.2, next);
+        note_block_update_dim(dim, pos.0, pos.1, pos.2, next);
     }
 }
 
@@ -3868,6 +3878,7 @@ fn sync_bookshelf_slot_props(dim: DimId, pos: BlockPos) {
     }
     if next != state {
         set_block_dim(dim, pos.0, pos.1, pos.2, next);
+        note_block_update_dim(dim, pos.0, pos.1, pos.2, next);
     }
 }
 
@@ -4247,18 +4258,28 @@ fn hive_admits_bee(entity_id: &str) -> bool {
 /// is exactly what vanilla's `tryEnterHive` does with the entity. The three
 /// registry accesses happen in sequence with no guard overlapping.
 fn live_bee_has_nectar(eid: i32) -> bool {
-    execute_entity_extra_nbt()
+    let tag_truthy = |tag: &ExecTag| match tag {
+        ExecTag::Byte(v) => *v != 0,
+        ExecTag::Short(v) => *v != 0,
+        ExecTag::Int(v) => *v != 0,
+        ExecTag::Long(v) => *v != 0,
+        _ => false,
+    };
+    let in_exec = execute_entity_extra_nbt()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .and_then(|fields| fields.get(&NbtString::text("HasNectar")))
-        .is_some_and(|tag| match tag {
-            ExecTag::Byte(v) => *v != 0,
-            ExecTag::Short(v) => *v != 0,
-            ExecTag::Int(v) => *v != 0,
-            ExecTag::Long(v) => *v != 0,
-            _ => false,
-        })
+        .is_some_and(tag_truthy);
+    if in_exec {
+        return true;
+    }
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("e:{eid}"))
+        .and_then(|tag| tag.get("HasNectar"))
+        .is_some_and(tag_truthy)
 }
 
 fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bool) -> bool {
