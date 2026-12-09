@@ -3716,9 +3716,9 @@ check "entity_hurt_window_rejects_equal_hits_inside_ten_ticks" \
 # inside two ticks (the integration assertion measures exactly that).
 check "entity_push_cramming_asks_the_hurt_window_before_damaging" \
   src/entity_push.rs '        if accepted
-            && apply_mob_damage(' \
+            && apply_mob_damage_mitigated(' \
   '        if dmg > 0.0
-            && apply_mob_damage(' \
+            && apply_mob_damage_mitigated(' \
   entity_push_tests::entity_push_integration_mob_tick_walls_spectator_cramming_and_breeding
 
 # `bsw.a(Lbsr;Leyi;Leyi$a;Lbsr;)Z` denies a *different-team* candidate when either side is
