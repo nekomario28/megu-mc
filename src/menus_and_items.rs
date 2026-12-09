@@ -4252,32 +4252,18 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
 /// One dispensed primed TNT entity, tracked with its dimension so Nether/End
 /// and modded dims get the same fuse countdown as the Overworld's
 /// `primed()` pool (which is Overworld-only by construction).
-#[derive(Clone, Copy)]
-struct LiveDispenseTnt {
-    eid: i32,
-    dim: DimId,
-    x: f64,
-    y: f64,
-    z: f64,
-    left: i32,
-}
-
-fn dispense_tnts() -> &'static Mutex<Vec<LiveDispenseTnt>> {
-    static TNTS: OnceLock<Mutex<Vec<LiveDispenseTnt>>> = OnceLock::new();
-    TNTS.get_or_init(Mutex::default)
-}
-
-/// `TntDispenseItemBehavior` (`kx$2`): spawn `PrimedTnt` — fuse 80 — at the
-/// front cell's `(x + 0.5, y, z + 0.5)` with zero initial velocity.
+/// `TntDispenseItemBehavior` (`kx$2`): spawn canonical `Primed` TNT — fuse 80 —
+/// at the front cell's `(x + 0.5, y, z + 0.5)` with zero initial velocity.
+/// Routed directly into canonical `primed()` so `@e[type=minecraft:tnt]`,
+/// `/kill`, `/data`, and `primed_tick()` share one single source of truth.
 fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, dim);
-    dispense_tnts()
+    primed()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(LiveDispenseTnt {
+        .push(Primed {
             eid,
-            dim,
             x,
             y,
             z,
@@ -4294,29 +4280,6 @@ fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
         1.0,
         1.0,
     );
-}
-
-/// Per-tick fuse countdown for dispensed primed TNT. Vanilla `PrimedTnt`
-/// has no initial velocity from a dispenser; gravity still applies.
-fn tick_dispense_tnts() {
-    let mut expired = Vec::new();
-    {
-        let mut tnts = dispense_tnts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for tnt in tnts.iter_mut() {
-            tnt.left -= 1;
-            if tnt.left <= 0 {
-                expired.push(*tnt);
-            }
-        }
-        tnts.retain(|tnt| tnt.left > 0);
-    }
-    for tnt in expired {
-        clear_entity_dim(tnt.eid);
-        broadcast_seen_destroy(tnt.eid);
-        explode_at_dim(tnt.dim, tnt.x, tnt.y, tnt.z, 4.0);
-    }
 }
 
 /// Write `remaining` back into the dispenser/dropper slot, removing it when
@@ -5345,6 +5308,49 @@ fn drop_tick() {
     // A spawn burst (explosion coalesced stacks, a farm's loot stream)
     // collapses into its older neighbours before the pickup scan sees it.
     drop_merge_pending();
+    // Vanilla `ItemEntity.tick`: hot item entities fall under -0.04 blocks/tick
+    // gravity until resting on a motion-blocking block face below them, so
+    // drops spawned slightly above a block (e.g. `/summon minecraft:item`,
+    // block breaks, mob loot) settle onto the floor where hoppers and hopper
+    // minecarts can collect them.
+    if let Some(reg) = breg() {
+        let falling: Vec<(i32, DimId, i32, f64, i32)> = {
+            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            dl.iter()
+                .filter_map(|d| {
+                    let bx = d.x.floor() as i32;
+                    let bz = d.z.floor() as i32;
+                    is_hot(bx, bz).then(|| (d.eid, drop_dim_in(&dims, d.eid), bx, d.y, bz))
+                })
+                .collect()
+        };
+        let mut settled: Vec<(i32, f64)> = Vec::new();
+        for (eid, ddim, bx, y, bz) in falling {
+            let next_y = y - 0.04;
+            let below_y = next_y.floor() as i32;
+            if below_y < -64 {
+                continue;
+            }
+            let target_y = if reg.blocks_motion(block_at_dim(ddim, bx, below_y, bz)) {
+                let floor_y = f64::from(below_y + 1);
+                if y > floor_y { floor_y } else { y }
+            } else {
+                next_y
+            };
+            if (target_y - y).abs() > 1e-9 {
+                settled.push((eid, target_y));
+            }
+        }
+        if !settled.is_empty() {
+            let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            for (eid, new_y) in settled {
+                if let Some(d) = dl.iter_mut().find(|d| d.eid == eid) {
+                    d.y = new_y;
+                }
+            }
+        }
+    }
     // 1.21.1 Player.aiStep() touch box + !isSpectator() + ItemEntity.target match
     let mut taken: Vec<(i32, Arc<Client>)> = vec![];
     {
@@ -22149,7 +22155,6 @@ fn live_menu_tick() {
     tick_elytra_firework_boosts(&players);
     tick_live_potion_projectiles(&players);
     tick_live_block_entities(&players);
-    tick_dispense_tnts();
     for c in players {
         let Some(connection) = live_menu_connection(&c) else {
             continue;
@@ -36297,7 +36302,7 @@ mod p0_farm_world_parity_tests {
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         pending: HashSet<i32>,
-        tnts: Vec<LiveDispenseTnt>,
+        tnts: Vec<Primed>,
         tick_idx: u64,
         entities: LiveBlockEntityStore,
     }
@@ -36306,7 +36311,7 @@ mod p0_farm_world_parity_tests {
         let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
         let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
         let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-        let tnts = std::mem::take(&mut *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()));
+        let tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
         let tick_idx = TICK_IDX.swap(1_000_000, Ordering::Relaxed);
         let entities =
             std::mem::take(&mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
@@ -36325,7 +36330,7 @@ mod p0_farm_world_parity_tests {
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
         *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
-        let spawned: Vec<i32> = dispense_tnts()
+        let spawned: Vec<i32> = primed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -36334,7 +36339,7 @@ mod p0_farm_world_parity_tests {
         for eid in spawned {
             clear_entity_dim(eid);
         }
-        *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
+        *primed().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
         *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.entities;
     }
@@ -36481,8 +36486,11 @@ mod p0_farm_world_parity_tests {
         put_container(dim, (dx, PY, 0), 0, (tnt_item, 1, Vec::new()));
         assert!(live_dispense_dim(dim, dx, PY, 0));
         {
-            let tnts = dispense_tnts().lock().unwrap_or_else(|e| e.into_inner());
-            let t = tnts.iter().find(|t| t.dim == dim).expect("primed tnt in nether");
+            let tnts = primed().lock().unwrap_or_else(|e| e.into_inner());
+            let t = tnts
+                .iter()
+                .find(|t| entity_dim_of(t.eid) == dim)
+                .expect("primed tnt in nether");
             assert_eq!(t.left, 80);
             assert_eq!((t.x, t.y, t.z), (f64::from(dx + 1) + 0.5, f64::from(PY), 0.5));
         }
@@ -36495,8 +36503,8 @@ mod p0_farm_world_parity_tests {
         assert!(live_dispense_dim(dim, dx, PY, 0));
         assert_eq!(block_at_dim(dim, dx + 1, PY, 0), 0, "tnt block consumed");
         {
-            let tnts = dispense_tnts().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(tnts.iter().filter(|t| t.dim == dim).count() >= 2);
+            let tnts = primed().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(tnts.iter().filter(|t| entity_dim_of(t.eid) == dim).count() >= 2);
         }
         let steel_after = container_slot(dim, (dx, PY, 0), 0).expect("steel remains");
         assert_eq!(steel_after.0, steel);
@@ -36795,7 +36803,7 @@ mod stage12_lane2_wiring_tests {
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         pending: HashSet<i32>,
-        tnts: Vec<LiveDispenseTnt>,
+        tnts: Vec<Primed>,
         tick_idx: u64,
     }
     fn save() -> Saved {
@@ -36811,7 +36819,7 @@ mod stage12_lane2_wiring_tests {
         let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
         let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
         let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-        let tnts = std::mem::take(&mut *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()));
+        let tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
         let tick_idx = TICK_IDX.swap(2_000_000, Ordering::Relaxed);
         Saved {
             chests,
@@ -36829,7 +36837,7 @@ mod stage12_lane2_wiring_tests {
         *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
         *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = saved.redstone;
         *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()) = saved.loot;
-        let spawned: Vec<i32> = dispense_tnts()
+        let spawned: Vec<i32> = primed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -36838,7 +36846,7 @@ mod stage12_lane2_wiring_tests {
         for eid in spawned {
             clear_entity_dim(eid);
         }
-        *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
+        *primed().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
         *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;

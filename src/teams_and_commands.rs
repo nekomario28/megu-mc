@@ -4415,8 +4415,8 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 match entity {
                     ExecuteEntity::Player(player) => {
                         let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        for (slot, entry) in [8, 7, 6, 5].into_iter().zip(entries.iter()) {
-                            match data_item_stack(entry) {
+                        for (idx, slot) in [8, 7, 6, 5].into_iter().enumerate() {
+                            match entries.get(idx).and_then(data_item_stack) {
                                 Some(stack) => {
                                     inv.insert(slot, stack);
                                 }
@@ -4442,18 +4442,21 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                                 )
                             });
                             let before = entry.clone();
-                            for (eq_slot, item_tag) in [
+                            for (idx, eq_slot) in [
                                 EquipmentSlot::Feet,
                                 EquipmentSlot::Legs,
                                 EquipmentSlot::Chest,
                                 EquipmentSlot::Head,
                             ]
                             .into_iter()
-                            .zip(entries.iter())
+                            .enumerate()
                             {
                                 entry.set(
                                     eq_slot,
-                                    data_item_stack(item_tag).unwrap_or_default(),
+                                    entries
+                                        .get(idx)
+                                        .and_then(data_item_stack)
+                                        .unwrap_or_default(),
                                 );
                             }
                             (before, entry.clone())
@@ -4474,8 +4477,8 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     ExecuteEntity::Player(player) => {
                         let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
                         let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        for (slot, entry) in [36 + held, 45].into_iter().zip(entries.iter()) {
-                            match data_item_stack(entry) {
+                        for (idx, slot) in [36 + held, 45].into_iter().enumerate() {
+                            match entries.get(idx).and_then(data_item_stack) {
                                 Some(stack) => {
                                     inv.insert(slot, stack);
                                 }
@@ -4501,14 +4504,17 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                                 )
                             });
                             let before = entry.clone();
-                            for (eq_slot, item_tag) in
+                            for (idx, eq_slot) in
                                 [EquipmentSlot::MainHand, EquipmentSlot::OffHand]
                                     .into_iter()
-                                    .zip(entries.iter())
+                                    .enumerate()
                             {
                                 entry.set(
                                     eq_slot,
-                                    data_item_stack(item_tag).unwrap_or_default(),
+                                    entries
+                                        .get(idx)
+                                        .and_then(data_item_stack)
+                                        .unwrap_or_default(),
                                 );
                             }
                             (before, entry.clone())

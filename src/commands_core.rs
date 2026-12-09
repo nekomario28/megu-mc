@@ -12575,8 +12575,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 None => None,
             };
             let dim = cmd_dim(ctx);
-            if etype == 106 && dim == DimId::Overworld {
+            if etype == 106 {
                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                set_entity_dim(eid, dim);
                 let fuse = nbt
                     .as_ref()
                     .and_then(|tag| tag.get("fuse").or_else(|| tag.get("Fuse")))

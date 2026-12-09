@@ -8479,6 +8479,7 @@ fn w1_vehicle_tick() {
         }
         let mut new_pos;
         let mut new_yaw = yaw;
+        let mut on_rail = false;
         match kind {
             VehicleKind::Boat | VehicleKind::ChestBoat => {
                 let paddle = paddle.unwrap_or(PaddleBoatPacket {
@@ -8624,6 +8625,7 @@ fn w1_vehicle_tick() {
                     }
                     // The rail carries y: the cart rides 0.0625 above the
                     // rail block's top face.
+                    on_rail = true;
                     new_pos = [pos[0] + vel[0], f64::from(ry) + 0.0625, pos[2] + vel[2]];
                     if is_detector_rail_name(name) && wm_detector_rail_signal(true) == 15 {
                         occupied_rails.insert((dim, bx, ry, bz));
@@ -8716,14 +8718,24 @@ fn w1_vehicle_tick() {
                 ];
             }
         }
-        // A falling vehicle stops on the terrain surface; the fluid paths
-        // (in_water boat float, strider buoyancy) own their own y.
+        // A falling vehicle stops on the first solid floor at or below its
+        // previous y — never the sky-facing heightmap, which would teleport
+        // minecarts on rails or vehicles under roofs onto the ceiling.
         let on_fluid = env.on_water || (*kind == VehicleKind::Strider && env.on_lava);
-        if new_pos[1] < pos[1] && !on_fluid {
-            let ground = height_at_dim(dim, new_pos[0].floor() as i32, new_pos[2].floor() as i32);
-            if new_pos[1] < f64::from(ground) {
-                new_pos[1] = f64::from(ground);
-                state.vel[1] = 0.0;
+        if !on_rail && new_pos[1] < pos[1] && !on_fluid {
+            let gx = new_pos[0].floor() as i32;
+            let gz = new_pos[2].floor() as i32;
+            let top_y = pos[1].floor() as i32;
+            let bot_y = new_pos[1].floor() as i32;
+            for gy in (bot_y..=top_y).rev() {
+                if reg.blocks_motion(block_at_dim(dim, gx, gy, gz)) {
+                    let floor_y = f64::from(gy + 1);
+                    if new_pos[1] < floor_y && floor_y <= pos[1] + 0.25 {
+                        new_pos[1] = floor_y;
+                        state.vel[1] = 0.0;
+                    }
+                    break;
+                }
             }
         }
         *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -42018,6 +42030,74 @@ mod mega_w2_tests {
         set_block_dim(DimId::Nether, x + 1, y, z, air);
     }
 
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn wave99_dispense_tnt_ssot_and_data_remove_armor() {
+        crate::test_support::require_vanilla_data();
+        let _world_guard = world_guard();
+        let ctx = CmdCtx { me: None, x: 0.0, y: 64.0, z: 0.0 };
+
+        // 1) Dispenser-spawned TNT lands in canonical `primed()` (visible to `@e[type=minecraft:tnt]`).
+        let old_primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+        dispense_spawn_primed_tnt(DimId::Overworld, 12.5, 70.0, 12.5);
+        let tnt_eid = primed()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|p| p.eid);
+        let eid = tnt_eid.expect("dispensed TNT must land in canonical primed() store");
+        assert_eq!(entity_dim_of(eid), DimId::Overworld);
+        let found = run_command_ctx(&ctx, "/execute if entity @e[type=minecraft:tnt]", &mut None);
+        assert!(
+            found.to_lowercase().contains("passed"),
+            "dispensed TNT must be selectable via @e[type=minecraft:tnt]: {found}"
+        );
+        clear_entity_dim(eid);
+        *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_primed;
+
+        // 2) `/data remove entity ... ArmorItems[3]` clears Head in live `mob_equipment()`.
+        let z_etype = name_to_etype("zombie").expect("zombie etype");
+        let mob = new_live_mob(z_etype, DimId::Overworld, (20.5, 70.0, 20.5, 0.0, 0.0), 20.0, None);
+        let z_eid = mob.eid;
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mob.clone());
+        let _ = run_command_ctx(&ctx, "/tag @e[type=minecraft:zombie,limit=1] add w99_armor", &mut None);
+        let _ = run_command_ctx(
+            &ctx,
+            "/data merge entity @e[tag=w99_armor,limit=1] {ArmorItems:[{},{},{},{id:\"minecraft:iron_helmet\",count:1}]}",
+            &mut None,
+        );
+        let head_before = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&z_eid)
+            .map(|eq| eq.get(EquipmentSlot::Head).clone())
+            .unwrap_or_default();
+        assert!(head_before.1 > 0, "iron_helmet must equip on Head");
+        let _ = run_command_ctx(
+            &ctx,
+            "/data remove entity @e[tag=w99_armor,limit=1] ArmorItems[3]",
+            &mut None,
+        );
+        let head_after = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&z_eid)
+            .map(|eq| eq.get(EquipmentSlot::Head).clone())
+            .unwrap_or_default();
+        assert_eq!(
+            head_after.1, 0,
+            "/data remove entity ArmorItems[3] must clear Head in mob_equipment()"
+        );
+        retire_mob_side_tables(z_eid, mob.etype, false);
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.eid != z_eid);
+    }
+
     #[test]
     fn mega_w2_set_blocks_bulk_dim_updates_sections_and_emits_0x49() {
         crate::test_support::require_vanilla_data();
@@ -45607,7 +45687,7 @@ mod w10_root_parity_main_tests {
     fn wave48_dispenser_tnt_broadcasts_add_entity_and_tracks_seen() {
         let _guard = world_guard();
         let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_tnts = std::mem::take(&mut *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
 
         let (near_c, mut near_rx) = effect_tests::client_pair();
         *near_c.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
@@ -45624,7 +45704,7 @@ mod w10_root_parity_main_tests {
 
         dispense_spawn_primed_tnt(DimId::Overworld, 10.5, 70.0, 10.5);
 
-        let tnt_eid = dispense_tnts()
+        let tnt_eid = primed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last()
@@ -45639,7 +45719,10 @@ mod w10_root_parity_main_tests {
         let near_seen = near.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let far_seen = far.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-        *dispense_tnts().lock().unwrap_or_else(|e| e.into_inner()) = old_tnts;
+        if let Some(eid) = tnt_eid {
+            clear_entity_dim(eid);
+        }
+        *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_tnts;
         *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
 
         let eid = tnt_eid.expect("dispensed primed TNT must be tracked");
