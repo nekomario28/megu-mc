@@ -4043,7 +4043,7 @@ fn apply_conduit_magic_damage(eid: i32, amount: f32) {
     let Some(accepted) = mob_melee_hurt_gate(&mob, amount) else {
         return;
     };
-    let _ = apply_mob_damage(
+    let _ = apply_mob_damage_mitigated(
         &mob,
         accepted,
         &DamageSource::new("magic"),

@@ -334,7 +334,7 @@ fn apply_entity_push_step(
             false
         };
         if accepted
-            && apply_mob_damage(
+            && apply_mob_damage_mitigated(
                 m,
                 dmg,
                 &DamageSource::new("cramming"),

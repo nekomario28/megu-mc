@@ -5481,6 +5481,10 @@ fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&tag_key);
     clear_mob_persistence_state(eid);
+    mob_sound_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     forget_mob_meta(eid);
 }
 
@@ -9787,7 +9791,7 @@ fn apply_entity_push_step_dim(
                 false
             };
             if accepted
-                && apply_mob_damage(
+                && apply_mob_damage_mitigated(
                     m,
                     dmg,
                     &DamageSource::new("cramming"),
@@ -10305,7 +10309,7 @@ fn commit_live_mob_dimension(
                 "in_wall"
             };
             drop(mp);
-            if apply_mob_damage(
+            if apply_mob_damage_mitigated(
                 m,
                 damage,
                 &DamageSource::new(env_src),
@@ -10717,7 +10721,7 @@ fn commit_live_mob_dimension(
                             RaidDifficulty::Hard => 4.5,
                         };
                         if dmg > 0.0 {
-                            let _ = apply_mob_damage(
+                            let _ = apply_mob_damage_mitigated(
                                 victim,
                                 dmg,
                                 &DamageSource::new("mob_attack"),
@@ -16777,7 +16781,7 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
         None
     };
     if damage > 0.0 {
-        let _ = apply_mob_damage(
+        let _ = apply_mob_damage_mitigated(
             &target,
             damage,
             &DamageSource::new("thrown"),
@@ -18479,6 +18483,32 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
         store.remove(&(dim, x, y, z, 0));
         store.remove(&(dim, x, y, z, 1));
     }
+    // Retire per-block-position auxiliary state tables on block identity change
+    // so broken/overwritten/pushed blocks never leave ghost state behind.
+    live_trial_vaults()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dbp);
+    live_trial_spawners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dbp);
+    live_incubations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(dim, pos));
+    sculk_sensor_frequencies()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dbp);
+    w1_detector_rails()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&dbp);
+    hopper_marks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(dim, pos));
     // The halves this container was part of, read from the state it still had
     // as a block: the pair lives in the block state, so the *old* state is the
     // one that knows it.
@@ -23823,7 +23853,7 @@ fn falling_tick() {
             let (mw, mh) = mob_dimensions(m.etype);
             let hw = f64::from(mw) * 0.5;
             if mx + hw > x0 && mx - hw < x1 && my + f64::from(mh) > y0 && my < y1 && mz + hw > z0 && mz - hw < z1 {
-                let _ = apply_mob_damage(
+                let _ = apply_mob_damage_mitigated(
                     &m,
                     dmg,
                     &DamageSource::new(dmg_type),
@@ -41830,6 +41860,67 @@ mod mega_w2_tests {
         assert_eq!(pushed, vec![stone, stone, dirt]);
         assert!(!hopper_push_from_own_slots(key, |_| true), "empty hopper returns false");
         chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn wave97_unified_mob_effects_damage_and_side_table_retirement() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+
+        // 1. Unified mob status effects SSOT (`mob_effects()`): `/effect give`
+        //    feeds `mob_resistance_damage_factor` directly AND `apply_mob_damage_mitigated`
+        //    honors it (Resistance III -> 60% reduction -> 4.0 damage on 10.0 raw).
+        let pig_etype = name_to_etype("pig").expect("pig etype");
+        let pig = new_live_mob(pig_etype, DimId::Overworld, (24.0, 64.0, 24.0, 0.0, 0.0), 20.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(pig.clone());
+        let res_id = name_to_effect("resistance").expect("resistance effect id");
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            pig.eid,
+            vec![Eff { id: res_id, amp: 2, left: 200 }],
+        );
+        let arrow = DamageSource::new("arrow");
+        let hp_after = apply_mob_damage_mitigated(
+            &pig,
+            10.0,
+            &arrow,
+            None,
+            MobDeathMode::Defer,
+        )
+        .expect("pig takes mitigated damage");
+        assert!(
+            (hp_after - 16.0).abs() < 1e-4,
+            "Resistance III must cut 10.0 arrow damage to 4.0 (hp_after={hp_after})"
+        );
+
+        // 2. Witch magic resistance is enforced uniformly inside `mob_damage_source_mitigated`.
+        let witch_etype = name_to_etype("witch").expect("witch etype");
+        let witch = new_live_mob(witch_etype, DimId::Overworld, (26.0, 64.0, 24.0, 0.0, 0.0), 26.0, None);
+        let magic = DamageSource::new("magic");
+        let witch_dmg = mob_damage_source_mitigated(&witch, 10.0, &magic, 0);
+        assert!(
+            (witch_dmg - 1.5).abs() < 1e-4,
+            "Witch must take 15% of magic damage (got {witch_dmg})"
+        );
+
+        // 3. `retire_mob_side_tables` clears newly wired synched-data + sound tables.
+        creeper_ignited().lock().unwrap_or_else(|e| e.into_inner()).insert(pig.eid);
+        retire_mob_side_tables(pig.eid, pig.etype, false);
+        assert!(!creeper_ignited().lock().unwrap_or_else(|e| e.into_inner()).contains(&pig.eid));
+        assert!(!mob_effects().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&pig.eid));
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != pig.eid);
+
+        // 4. `retire_block_entity_dim` clears auxiliary per-block-pos tables on identity change.
+        let dim = DimId::Overworld;
+        let dbp: DimBlockPos = (dim, 19_880, 90, 19_880);
+        let pos = (19_880, 90, 19_880);
+        sculk_sensor_frequencies().lock().unwrap_or_else(|e| e.into_inner()).insert(dbp, 7);
+        w1_detector_rails().lock().unwrap_or_else(|e| e.into_inner()).insert(dbp);
+        let stone = name_to_state("stone").expect("stone state");
+        let air = name_to_state("air").expect("air state");
+        retire_block_entity_dim(dim, pos.0, pos.1, pos.2, stone, air);
+        assert!(!sculk_sensor_frequencies().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dbp));
+        assert!(!w1_detector_rails().lock().unwrap_or_else(|e| e.into_inner()).contains(&dbp));
     }
 
     #[test]

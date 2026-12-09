@@ -204,6 +204,26 @@ fn forget_mob_meta(eid: i32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    creeper_ignited()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    creeper_swell_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    villager_meta_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    shulker_peek_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    guardian_meta_sent()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
     // `IS_PREGNANT`/`hasEgg`/`homePos` leave with the mob — eids are not
     // reused, so a leftover would just be an unreachable row.
     live_frog_pregnancies()

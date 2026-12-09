@@ -2609,7 +2609,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
                     fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
                 }
-                let eff_list: Vec<ExecTag> = mob_command_effects()
+                let eff_list: Vec<ExecTag> = mob_effects()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
@@ -2618,13 +2618,15 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                             .filter_map(|eff| {
                                 let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
                                 let full_id = format!("minecraft:{eff_name}");
+                                let duration = if eff.left == i32::MAX {
+                                    -1
+                                } else {
+                                    eff.left.saturating_mul(GAME_TICKS_PER_TICK as i32)
+                                };
                                 Some(execute_nbt_compound([
                                     ("id", ExecTag::String(NbtString::text(&full_id))),
                                     ("amplifier", ExecTag::Byte(eff.amp as i8)),
-                                    (
-                                        "duration",
-                                        ExecTag::Int(eff.left * GAME_TICKS_PER_TICK as i32),
-                                    ),
+                                    ("duration", ExecTag::Int(duration)),
                                 ]))
                             })
                             .collect()

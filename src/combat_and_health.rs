@@ -5061,11 +5061,23 @@ fn mob_damage_source_mitigated(
     breach_level: i64,
 ) -> f32 {
     let flags = damage_source_flags(source);
+    // Vanilla `Witch.applyDamageAfterMagicAbsorb`: 85% reduction against
+    // `#minecraft:witch_resistant_to` magic sources across every damage path
+    // (`/damage`, splash/lingering potions, `/effect instant_damage`, fangs).
+    let effective_raw = if flags.is_magic
+        && entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:witch")
+    {
+        raw * 0.15
+    } else {
+        raw
+    };
     let (armor, toughness) = mob_armor_values(mob);
-    let armor_effectiveness =
-        breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
+    let armor_effectiveness = breach_armor_effectiveness(
+        combat_armored_points(armor, toughness, effective_raw),
+        breach_level,
+    );
     living_mitigate_damage(
-        raw,
+        effective_raw,
         armor_effectiveness,
         mob_resistance_damage_factor(mob),
         mob_damage_type_epf(mob, &flags),
@@ -5819,7 +5831,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         // and sync entity shared-flags bit 0x40 (glowing).
         let glow_ticks = server_ticks(200) as i32;
         if let Some(glow_id) = name_to_effect("minecraft:glowing") {
-            let mut ce = mob_command_effects()
+            let mut ce = mob_effects()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let list = ce.entry(m.eid).or_default();
@@ -5893,7 +5905,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
                 } else {
                     let dur_gt = (effect.duration / 8).max(1) as u64;
                     if let Some(eff_id) = live_effect_id(row.name) {
-                        let mut ce = mob_command_effects()
+                        let mut ce = mob_effects()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let list = ce.entry(m.eid).or_default();
@@ -9357,6 +9369,22 @@ pub(crate) fn sync_entity_fire_flag(eid: i32, on_fire: bool) {
 /// hurt timestamps and loot damage source, broadcasts `S2C_DAMAGE_EVENT (0x1A)`,
 /// `0x24` hurt animation, `idx 9` health metadata, optional `0x5A` knockback,
 /// hurt sound, and routes lethal hits through `kill_mob_with_credit` / `mob_env_die`.
+/// Canonical mitigated mob damage entry point: runs raw damage through the
+/// shared `LivingDamagePipeline` (`mob_damage_source_mitigated`) — honoring
+/// armor, toughness, Resistance, typed Protection-family EPF, `DamageTypeFlags`,
+/// and Witch magic resistance — before applying HP reduction, hurt packets, and
+/// death handling via [`apply_mob_damage`].
+pub(crate) fn apply_mob_damage_mitigated(
+    mob: &Mob,
+    raw_damage: f32,
+    source: &DamageSource<'_>,
+    kb: Option<[f64; 3]>,
+    death_mode: MobDeathMode,
+) -> Option<f32> {
+    let damage = mob_damage_source_mitigated(mob, raw_damage, source, 0);
+    apply_mob_damage(mob, damage, source, kb, death_mode)
+}
+
 pub(crate) fn apply_mob_damage(
     mob: &Mob,
     damage: f32,

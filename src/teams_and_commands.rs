@@ -7702,19 +7702,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
-            // Vanilla `Witch.hurt`: an 85% resistance to the
-            // `witch_resistant_to` magic sources.
-            let hit = if flags.is_magic
-                && entity_spec_by_id(m.etype)
-                    .is_some_and(|spec| spec.name == "minecraft:witch")
-            {
-                amt * 0.15
-            } else {
-                amt
-            };
-            let _ = apply_mob_damage(
+            let _ = apply_mob_damage_mitigated(
                 &m,
-                hit,
+                amt,
                 &source,
                 None,
                 MobDeathMode::Kill(MobLootCredit::MemoryOnly),

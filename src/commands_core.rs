@@ -2605,20 +2605,12 @@ fn component_literal_text(input: &str) -> String {
 }
 
 // ---------------------------------------------------------- /effect (#225)
-/// `/effect` state for non-player targets. Players keep effects on the
-/// `Client` record; a mob has no such field, so command-applied effects live
-/// here keyed by entity id. `Eff.left` follows the same never-zero
-/// convention as players (`i32::MAX` stores `infinite`).
-fn mob_command_effects() -> &'static Mutex<HashMap<i32, Vec<Eff>>> {
-    static EFFECTS: OnceLock<Mutex<HashMap<i32, Vec<Eff>>>> = OnceLock::new();
-    EFFECTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// `/effect` with the non-player half of `<targets>` (#225).
 /// `run_effect_command` resolves players only; a `m:<eid>` selector result
 /// lands here — instant effects act on the mob's health, sustained ones enter
-/// `mob_command_effects` and reach tracking clients through the same
-/// entity-effect / remove-effect packets Vanilla sends.
+/// the canonical `mob_effects()` table (shared with potions, arrows, `/data`,
+/// and `LivingDamagePipeline` Resistance) and reach tracking clients through
+/// the same entity-effect / remove-effect packets Vanilla sends.
 fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
     let sub = args.first().copied().unwrap_or("");
     let sel = args.get(1).copied().unwrap_or("@s");
@@ -2695,7 +2687,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .iter()
                     .map(|m| m.eid)
                     .collect();
-                mob_command_effects()
+                mob_effects()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|eid, _| live.contains(eid));
@@ -2734,30 +2726,25 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                             }
                         } else {
                             // `hurt(damageSources().magic(), …)`: the mob hurt
-                            // window, then Resistance and protection EPF —
-                            // `magic` is `#minecraft:bypasses_armor`, so the
-                            // melee armor step does not apply.
+                            // window, then shared `LivingDamagePipeline`
+                            // (`mob_damage_source_mitigated` — honors
+                            // `#minecraft:bypasses_armor`, Resistance,
+                            // Protection EPF, and Witch magic resistance).
                             let amount = -delta;
                             if let Some(accepted) = mob_melee_hurt_gate(&mob, amount) {
-                                let dmg = (f64::from(accepted)
-                                    * mob_resistance_damage_factor(&mob)
-                                    * (1.0 - 0.04 * mob_melee_epf(&mob) as f64))
-                                    as f32;
-                                if dmg > 0.0 {
-                                    let _ = apply_mob_damage(
-                                        &mob,
-                                        dmg,
-                                        &DamageSource::new("magic"),
-                                        None,
-                                        MobDeathMode::Kill(MobLootCredit::MemoryOnly),
-                                    );
-                                }
+                                let _ = apply_mob_damage_mitigated(
+                                    &mob,
+                                    accepted,
+                                    &DamageSource::new("magic"),
+                                    None,
+                                    MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+                                );
                             }
                         }
                     }
                     _ => {
                         {
-                            let mut store = mob_command_effects()
+                            let mut store = mob_effects()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             let list = store.entry(*eid).or_default();
@@ -2840,7 +2827,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     continue;
                 }
                 let gone: Vec<i32> = {
-                    let mut store = mob_command_effects()
+                    let mut store = mob_effects()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let list = store.entry(*eid).or_default();
@@ -3147,7 +3134,7 @@ fn summon_apply_mob_effects(eid: i32, value: &ExecTag) {
         parsed.push(Eff { id, amp, left });
     }
     if !parsed.is_empty() {
-        mob_command_effects()
+        mob_effects()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(eid)
@@ -16565,7 +16552,7 @@ mod issue225_parity_tests {
             "Applied effect to 1 target(s)"
         );
         {
-            let store = mob_command_effects()
+            let store = mob_effects()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let list = store.get(&mob.eid).expect("mob effect entry");
@@ -16586,7 +16573,7 @@ mod issue225_parity_tests {
             c225_run(&ctx, "/effect clear @e[type=pig] slowness"),
             "Cleared effects from 1 target(s)"
         );
-        assert!(mob_command_effects()
+        assert!(mob_effects()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&mob.eid)
@@ -16602,7 +16589,7 @@ mod issue225_parity_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != mob.eid);
-        mob_command_effects()
+        mob_effects()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);

@@ -23276,7 +23276,7 @@ fn potion_apply_effect_to_mob(
             Some(eid) => DamageSource::new("indirect_magic").with_cause(eid),
             None => DamageSource::new("magic"),
         };
-        let _ = apply_mob_damage(
+        let _ = apply_mob_damage_mitigated(
             mob,
             dmg,
             &source,
