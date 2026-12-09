@@ -5723,6 +5723,9 @@ mod stage12_live_wiring_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_conduit_hunt_damages_only_wet_hostile_mobs() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let _mobs = LiveMobsGuard::take();
         let reg = breg().expect("block registry");

@@ -22335,6 +22335,11 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
             "signal_fire",
             if signal_fire { "true" } else { "false" },
         );
+    } else if n == "note_block" {
+        let above = reg.name_of(get((tx, ty + 1, tz)));
+        let below = reg.name_of(get((tx, ty - 1, tz)));
+        let inst = note_block_update_instrument(above, below);
+        st = reg.with_prop(st, "instrument", inst.state_name());
     } else if is("_bed") {
         if !reg.is_replaceable(get((tx, ty, tz))) {
             return Some(Vec::new());
@@ -24020,6 +24025,15 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     note_connected_shapes_dim(dim, x, y, z);
     note_doors_dim(dim, x, y, z);
     note_coral_dry_out(dim, x, y, z);
+    // Vanilla `NoteBlock.updateShape`: refresh a note block's instrument when
+    // placed or when the block directly below (instrument base) or above (mob
+    // head) changes.
+    for dy in [-1, 0, 1] {
+        let ny = y.wrapping_add(dy);
+        if (MIN_Y..MIN_Y + 384).contains(&ny) {
+            let _ = note_block_refresh_instrument_dim(dim, (x, ny, z));
+        }
+    }
     if let Some(reg) = breg() {
         // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
         // immediately resets and locks `tilt=none`.

@@ -6568,6 +6568,12 @@ fn setblock_update_from_neighbour_shapes(
             adjusted = shaped;
         }
     }
+    if name == "minecraft:note_block" {
+        let above = reg.name_of(block_at_dim(dim, x, y + 1, z));
+        let below = reg.name_of(block_at_dim(dim, x, y - 1, z));
+        let inst = note_block_update_instrument(above, below);
+        adjusted = reg.with_prop(adjusted, "instrument", inst.state_name());
+    }
     adjusted
 }
 
@@ -6598,7 +6604,9 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
     for (key, value) in [("x", x), ("y", y), ("z", z)] {
         block_entity_put(&mut fields, key, ExecTag::Int(value));
     }
-    restore_live_block_entity((dim, x, y, z), &ExecTag::Compound(fields));
+    if restore_live_block_entity((dim, x, y, z), &ExecTag::Compound(fields)) {
+        update_neighbour_for_output_signal(dim, (x, y, z));
+    }
 }
 
 #[cfg(feature = "neoforge-events")]

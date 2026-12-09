@@ -4612,41 +4612,57 @@ fn data_apply_modify(
 ) -> bool {
     match op {
         DataModifyOp::Set => path.set(root, value),
-        DataModifyOp::Merge => data_nbt_resolve_mut(root, &path.0)
-            .into_iter()
-            .fold(false, |changed, target| {
+        DataModifyOp::Merge => {
+            let targets = data_nbt_resolve_mut(root, &path.0);
+            if targets.is_empty() {
+                // Vanilla `DataCommands.manipulateData` uses `getOrCreate(CompoundTag::new)`
+                // before merging, so a missing compound path is created automatically.
+                return matches!(value, ExecTag::Compound(_)) && path.set(root, value);
+            }
+            targets.into_iter().fold(false, |changed, target| {
                 if let (ExecTag::Compound(_), ExecTag::Compound(_)) = (&*target, value) {
                     data_nbt_merge(target, value);
                     true
                 } else {
                     changed
                 }
-            }),
+            })
+        }
         DataModifyOp::Append | DataModifyOp::Prepend | DataModifyOp::Insert(_) => {
-            data_nbt_resolve_mut(root, &path.0)
-                .into_iter()
-                .fold(false, |changed, target| {
-                    let ExecTag::List(kind, entries) = target else {
-                        return changed;
-                    };
-                    if entries.is_empty() {
-                        *kind = value.id();
-                    }
-                    match op {
-                        DataModifyOp::Append => entries.push(value.clone()),
-                        DataModifyOp::Prepend => entries.insert(0, value.clone()),
-                        DataModifyOp::Insert(index) => {
-                            let len = entries.len() as i32;
-                            let index = if *index < 0 { len + index } else { *index };
-                            if !(0..=len).contains(&index) {
-                                return changed;
-                            }
-                            entries.insert(index as usize, value.clone());
+            let targets = data_nbt_resolve_mut(root, &path.0);
+            if targets.is_empty() {
+                // Vanilla `DataCommands.manipulateData` uses `getOrCreate(ListTag::new)`
+                // before list insertion, so a missing list path is created automatically.
+                if matches!(
+                    op,
+                    DataModifyOp::Append | DataModifyOp::Prepend | DataModifyOp::Insert(0)
+                ) {
+                    return path.set(root, &ExecTag::List(value.id(), vec![value.clone()]));
+                }
+                return false;
+            }
+            targets.into_iter().fold(false, |changed, target| {
+                let ExecTag::List(kind, entries) = target else {
+                    return changed;
+                };
+                if entries.is_empty() {
+                    *kind = value.id();
+                }
+                match op {
+                    DataModifyOp::Append => entries.push(value.clone()),
+                    DataModifyOp::Prepend => entries.insert(0, value.clone()),
+                    DataModifyOp::Insert(index) => {
+                        let len = entries.len() as i32;
+                        let index = if *index < 0 { len + index } else { *index };
+                        if !(0..=len).contains(&index) {
+                            return changed;
                         }
-                        _ => {}
+                        entries.insert(index as usize, value.clone());
                     }
-                    true
-                })
+                    _ => {}
+                }
+                true
+            })
         }
     }
 }
@@ -4737,9 +4753,46 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
     }
 }
 
+/// Reconcile a written block-entity root with the live typed block-entity
+/// store (`LiveBlockEntityStore`, signs) so `/data merge block` and `/data
+/// modify block` immediately update live lectern `Page`/`Book`, jukebox,
+/// chiseled bookshelf, decorated pot, crafter, etc.
+fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
+    let ExecTag::Compound(fields) = root else {
+        return;
+    };
+    let Some(reg) = breg() else { return };
+    let state = block_at_dim(dim, x, y, z);
+    let key = (dim, x, y, z);
+    if is_sign_block_state(state) {
+        let _ = restore_live_block_entity(key, root);
+        return;
+    }
+    let Some(id) = live_block_entity_id(reg.name_of(state)) else {
+        return;
+    };
+    let mut tagged = fields.clone();
+    block_entity_put(&mut tagged, "id", block_entity_string(id));
+    for (coord_key, value) in [("x", x), ("y", y), ("z", z)] {
+        block_entity_put(&mut tagged, coord_key, ExecTag::Int(value));
+    }
+    if restore_live_block_entity(key, &ExecTag::Compound(tagged))
+        && reg.name_of(state) == "minecraft:lectern"
+    {
+        let has_book = fields.contains_key(&NbtString::text("Book"));
+        let next = reg.with_prop(
+            state,
+            "has_book",
+            if has_book { "true" } else { "false" },
+        );
+        update_live_block_entity_state(key, state, next);
+    }
+}
+
 /// Land a rebuilt root back on the target. Entities apply each field through
 /// `data_apply_entity_field` and clear fields the rebuild dropped; blocks go
-/// to the overlay plus the `Items` sync; storage swaps the stored tag.
+/// to the overlay plus the `Items` and live block-entity sync with comparator
+/// and neighbor refresh; storage swaps the stored tag.
 fn data_write_root(
     source: &ExecuteSource,
     target: &DataTarget,
@@ -4753,6 +4806,9 @@ fn data_write_root(
                 .unwrap_or_else(|error| error.into_inner())
                 .insert((*dim, *x, *y, *z), root.clone());
             data_sync_block_items(*dim, *pos, root);
+            data_sync_live_block_entity(*dim, *pos, root);
+            update_neighbour_for_output_signal(*dim, *pos);
+            block_updated_dim(*dim, *x, *y, *z);
             Ok(())
         }
         DataTarget::Entity(selector) => {
@@ -4922,7 +4978,13 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 _ => return Err("usage: /data modify <target> <path> <op> <source>".into()),
             };
             let values = data_modify_source(&source, rest)?;
-            let (_, previous) = data_read_root(&source, &target)?;
+            let (_, previous) = match data_read_root(&source, &target) {
+                Ok(read) => read,
+                Err(error) => match &target {
+                    DataTarget::Storage(_) => (String::new(), execute_nbt_compound([])),
+                    _ => return Err(error),
+                },
+            };
             let mut root = previous.clone();
             for value in &values {
                 if !data_apply_modify(&mut root, &path, &op, value) {
@@ -7296,6 +7358,19 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // sources (`out_of_world`, `generic_kill`).
             if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
                 && !flags.bypasses_invulnerability
+            {
+                continue;
+            }
+            // Vanilla `LivingEntity.hurt`: `#minecraft:is_fire` damage sources
+            // are fully negated while the target has `minecraft:fire_resistance`.
+            if flags.is_fire
+                && name_to_effect("fire_resistance").is_some_and(|fire_res_id| {
+                    c.effs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|e| e.id == fire_res_id && e.left > 0)
+                })
             {
                 continue;
             }

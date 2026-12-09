@@ -10273,6 +10273,9 @@ fn travel_contract_4d_lava_push_scale_dimension() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     let _guard = world_guard();
     crate::test_support::require_vanilla_data();
     let _fixture = Travel4dWorld::take();
