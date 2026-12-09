@@ -18909,8 +18909,8 @@ fn commit_block_cell_hooks_dim(
         // Chest pairing is block state, so the chests beside this cell re-derive it
         // (`ChestBlock.updateShape`). A repair writes the same block, which is why it
         // has to run outside the identity branch above: it must not touch contents.
-        if dim == DimId::Overworld && chest_touches((x, y, z), old, st) {
-            repair_chest_neighbours((x, y, z));
+        if chest_touches_dim(dim, (x, y, z), old, st) {
+            repair_chest_neighbours_dim(dim, (x, y, z));
         }
     }
     register_scheduled_block_dim(dim, x, y, z, st, native_fluid_controlled);
@@ -19239,6 +19239,20 @@ fn dim_queue_due(
         .unwrap_or_default()
 }
 
+fn dim_queue_cancel(
+    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
+    dim: DimId,
+    pos: (i32, i32, i32),
+) {
+    if let Some(q) = queues
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&dim)
+    {
+        q.cancel(pos);
+    }
+}
+
 /// Promote registered hoppers adjacent to a changed container. The legacy
 /// overworld queue and dimension queues share the same DimBlockPos backoff
 /// keys, so a machine update can wake only the hoppers in its own dimension.
@@ -19346,6 +19360,7 @@ fn register_dim_scheduled(
             }
         } else {
             wtr.remove(&(dim, x, y, z));
+            dim_queue_cancel(dim_water_queues(), dim, (x, y, z));
         }
     }
     {
@@ -19360,6 +19375,7 @@ fn register_dim_scheduled(
             }
         } else {
             lv.remove(&(dim, x, y, z));
+            dim_queue_cancel(dim_lava_queues(), dim, (x, y, z));
         }
     }
 }
@@ -41921,6 +41937,85 @@ mod mega_w2_tests {
         retire_block_entity_dim(dim, pos.0, pos.1, pos.2, stone, air);
         assert!(!sculk_sensor_frequencies().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dbp));
         assert!(!w1_detector_rails().lock().unwrap_or_else(|e| e.into_inner()).contains(&dbp));
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn wave98_mob_effect_tick_loop_and_multidim_chest_pairing() {
+        crate::test_support::require_vanilla_data();
+        let _guard = world_guard();
+
+        // 1. `tick_mob_effects_step` ticks down finite effects, keeps `i32::MAX`
+        //    infinite, applies Regeneration heal, non-lethal Poison (clamped at 1.0 HP),
+        //    and lethal Wither damage, and removes expired rows.
+        let pig_etype = name_to_etype("pig").expect("pig etype");
+        let pig = new_live_mob(pig_etype, DimId::Overworld, (30.0, 64.0, 30.0, 0.0, 0.0), 10.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(pig.clone());
+
+        // Regeneration I (id 9): interval 50gt -> fires at duration 50, heals +1.0
+        // Infinite Resistance I (id 10): duration i32::MAX must remain i32::MAX
+        // Expiring Speed I (id 0): duration 1 -> removed after 1 tick
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            pig.eid,
+            vec![
+                Eff { id: 9, amp: 0, left: server_ticks(50) as i32 },
+                Eff { id: 10, amp: 0, left: i32::MAX },
+                Eff { id: 0, amp: 0, left: 1 },
+            ],
+        );
+        *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) = 5.0;
+        tick_mob_effects_step();
+        let hp_after_regen = *pig.hp.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            (hp_after_regen - 6.0).abs() < 1e-4,
+            "Regeneration I must heal mob +1.0 HP (got {hp_after_regen})"
+        );
+        {
+            let store = mob_effects().lock().unwrap_or_else(|e| e.into_inner());
+            let list = store.get(&pig.eid).expect("remaining effects");
+            assert!(list.iter().all(|e| e.id != 0), "1-tick effect must expire");
+            assert_eq!(
+                list.iter().find(|e| e.id == 10).map(|e| e.left),
+                Some(i32::MAX),
+                "infinite effect must not decrement"
+            );
+        }
+
+        // Poison I (id 18) on a 1.5 HP pig: clamped at 1.0 HP (non-lethal).
+        *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.5;
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            pig.eid,
+            vec![Eff { id: 18, amp: 0, left: server_ticks(25) as i32 }],
+        );
+        tick_mob_effects_step();
+        let hp_after_poison = *pig.hp.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            (hp_after_poison - 1.0).abs() < 1e-4,
+            "Poison must stop at 1.0 HP (got {hp_after_poison})"
+        );
+        retire_mob_side_tables(pig.eid, pig.etype, false);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != pig.eid);
+
+        // 2. Multi-dim chest pairing: breaking one half of a Nether double chest
+        //    repairs the surviving half back to `type=single` via `commit_block_cell_hooks_dim`.
+        let reg = breg().expect("block registry");
+        let base_chest = reg.state_of("minecraft:chest", None);
+        let left_chest = reg.with_prop(reg.with_prop(base_chest, "facing", "north"), "type", "left");
+        let right_chest = reg.with_prop(reg.with_prop(base_chest, "facing", "north"), "type", "right");
+        let air = name_to_state("air").expect("air");
+        let (x, y, z) = (19_910, 70, 19_910);
+        // Facing north: `left` connects clockwise (+X / East) to `right` at x+1.
+        set_block_dim(DimId::Nether, x, y, z, left_chest);
+        set_block_dim(DimId::Nether, x + 1, y, z, right_chest);
+        // Break the left half in the Nether; the right half at x+1 must repair to single.
+        set_block_dim(DimId::Nether, x, y, z, air);
+        let survivor = block_at_dim(DimId::Nether, x + 1, y, z);
+        assert_eq!(
+            chest_type(survivor),
+            Some("single"),
+            "Nether chest neighbour must repair to single when partner breaks"
+        );
+        set_block_dim(DimId::Nether, x + 1, y, z, air);
     }
 
     #[test]

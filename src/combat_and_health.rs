@@ -2445,6 +2445,7 @@ fn combat2_state_tick() {
         effects.retain(|eid, _| live_mobs.contains(eid));
         bound_mob_effects(&mut effects);
     }
+    tick_mob_effects_step();
     spin_attack_step();
     wind_charge_projectile_step();
     fireworks_step();
@@ -4960,6 +4961,176 @@ fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
     lk(mob_effects())
         .get(&mob.eid)
         .map_or(1.0, |effs| effs_resistance_damage_factor(effs))
+}
+
+/// Vanilla `LivingEntity.tickEffects` for all non-player mobs sharing the
+/// canonical `mob_effects()` table: decrements finite durations (leaving
+/// `i32::MAX` infinite effects intact), applies Regeneration (`50 >> amp`),
+/// non-lethal Poison (`25 >> amp`, down to 1.0 HP, immune on `#minecraft:undead`
+/// and spiders), and lethal Wither (`40 >> amp`, immune on wither/wither_skeleton)
+/// through `apply_mob_damage_mitigated`, and broadcasts `0x43` RemoveMobEffect
+/// plus Glowing shared-flag (`0x40`) clear on expiry.
+fn tick_mob_effects_step() {
+    enum MobEffectAction {
+        Heal(f32),
+        Poison(f32),
+        Wither(f32),
+    }
+
+    let mut actions: Vec<(i32, MobEffectAction)> = Vec::new();
+    let mut expired: Vec<(i32, i32)> = Vec::new();
+    {
+        let mut store = lk(mob_effects());
+        if store.is_empty() {
+            return;
+        }
+        let tick_now = TICK_IDX.load(Ordering::Relaxed);
+        store.retain(|&eid, list| {
+            for e in list.iter_mut() {
+                let duration = e.left;
+                if e.left != i32::MAX {
+                    e.left -= 1;
+                }
+                let due = |iv: i32| -> bool {
+                    if duration == i32::MAX {
+                        tick_now.is_multiple_of(iv as u64)
+                    } else {
+                        duration % iv == 0
+                    }
+                };
+                match e.id {
+                    9 => {
+                        let iv = server_ticks(
+                            crate::effects::periodic_effect_interval(50, e.amp) as u64,
+                        )
+                        .max(1) as i32;
+                        if due(iv) {
+                            actions.push((
+                                eid,
+                                MobEffectAction::Heal(crate::effects::regeneration_heal(e.amp)),
+                            ));
+                        }
+                    }
+                    18 => {
+                        let iv = server_ticks(
+                            crate::effects::periodic_effect_interval(25, e.amp) as u64,
+                        )
+                        .max(1) as i32;
+                        if due(iv) {
+                            actions.push((
+                                eid,
+                                MobEffectAction::Poison(crate::effects::poison_damage(e.amp)),
+                            ));
+                        }
+                    }
+                    19 => {
+                        let iv = server_ticks(
+                            crate::effects::periodic_effect_interval(40, e.amp) as u64,
+                        )
+                        .max(1) as i32;
+                        if due(iv) {
+                            actions.push((
+                                eid,
+                                MobEffectAction::Wither(crate::effects::wither_damage(e.amp)),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            list.retain(|e| {
+                if e.left <= 0 {
+                    expired.push((eid, e.id));
+                    false
+                } else {
+                    true
+                }
+            });
+            !list.is_empty()
+        });
+    }
+
+    if actions.is_empty() && expired.is_empty() {
+        return;
+    }
+
+    let mob_snap: HashMap<i32, Arc<Mob>> = lk(mobs())
+        .iter()
+        .map(|m| (m.eid, Arc::clone(m)))
+        .collect();
+
+    for (eid, action) in actions {
+        let Some(mob) = mob_snap.get(&eid) else {
+            continue;
+        };
+        let undead = enchantment_targets_undead(mob.etype);
+        let spec_name = entity_spec_by_id(mob.etype).map(|s| s.name).unwrap_or("");
+        match action {
+            MobEffectAction::Heal(amount) => {
+                if undead {
+                    continue;
+                }
+                let max_hp = entity_spec_by_id(mob.etype)
+                    .map(|s| s.max_health)
+                    .unwrap_or(20.0);
+                let next = {
+                    let mut h = lk(&mob.hp);
+                    if *h <= 0.0 || *h >= max_hp {
+                        continue;
+                    }
+                    *h = (*h + amount).min(max_hp);
+                    *h
+                };
+                broadcast_mob_meta(mob.eid, META_INDEX_HEALTH, MetaValue::Float(next));
+            }
+            MobEffectAction::Poison(amount) => {
+                if undead
+                    || matches!(spec_name, "minecraft:spider" | "minecraft:cave_spider")
+                {
+                    continue;
+                }
+                let cur_hp = *lk(&mob.hp);
+                if cur_hp <= 1.0 {
+                    continue;
+                }
+                let src = DamageSource::new("magic");
+                let mitigated = mob_damage_source_mitigated(mob, amount, &src, 0);
+                let capped = mitigated.min((cur_hp - 1.0).max(0.0));
+                if capped > 0.0 {
+                    let _ = apply_mob_damage(
+                        mob,
+                        capped,
+                        &src,
+                        None,
+                        MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+                    );
+                }
+            }
+            MobEffectAction::Wither(amount) => {
+                if matches!(spec_name, "minecraft:wither" | "minecraft:wither_skeleton") {
+                    continue;
+                }
+                let _ = apply_mob_damage_mitigated(
+                    mob,
+                    amount,
+                    &DamageSource::new("wither"),
+                    None,
+                    MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+                );
+            }
+        }
+    }
+
+    let glowing_id = name_to_effect("minecraft:glowing");
+    for (eid, eff_id) in expired {
+        broadcast_seen(eid, move |_c| (0x43, remove_effect_pkt(eid, eff_id)));
+        if Some(eff_id) == glowing_id {
+            if let Some(mob) = mob_snap.get(&eid) {
+                let fire_bit = u8::from(*lk(&mob.fire_ticks) > 0);
+                broadcast_mob_meta(eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(fire_bit));
+            }
+        }
+    }
 }
 
 /// Vanilla 1.21.1 mob natural `generic.armor` base attribute derived from the

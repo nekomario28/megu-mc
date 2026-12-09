@@ -1295,7 +1295,9 @@ pub(super) fn tick_effects(c: &Client) {
         // starts at 25. Reading the post-decrement value instead fires every
         // periodic effect one tick early and loses the final tick.
         let duration = e.left;
-        e.left -= 1;
+        if e.left != i32::MAX {
+            e.left -= 1;
+        }
         let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
         match e.id {
             // Instant Health (5) and Instant Damage (6). Vanilla

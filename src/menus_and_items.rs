@@ -10140,10 +10140,10 @@ fn chest_placement_state(
 /// neighbour *is* the same chest block only the pairing branch may change us, so a half
 /// left facing a chest that no longer points back keeps its stale `left`/`right` rather
 /// than unpairing.
-fn chest_shape_after(own: u32, own_pos: BlockPos, dir: HFace) -> Option<u32> {
+fn chest_shape_after_dim(dim: DimId, own: u32, own_pos: BlockPos, dir: HFace) -> Option<u32> {
     let reg = breg()?;
     let (dx, dz) = dir.step();
-    let nst = block_at(own_pos.0 + dx, own_pos.1, own_pos.2 + dz);
+    let nst = block_at_dim(dim, own_pos.0 + dx, own_pos.1, own_pos.2 + dz);
     if reg.name_of(nst) == reg.name_of(own) {
         let own_type = chest_type(own)?;
         let ntype = chest_type(nst)?;
@@ -10162,30 +10162,31 @@ fn chest_shape_after(own: u32, own_pos: BlockPos, dir: HFace) -> Option<u32> {
     }
     None
 }
-/// `Block.updateNeighbourShapes` for chests: after a write, each chest beside the cell
-/// re-derives its own state. The written cell is deliberately not repaired - vanilla
-/// only ever calls a block's own `updateShape` from its neighbours, so a `/setblock`ed
-/// ghost half stays a ghost half in both implementations.
-fn repair_chest_neighbours(pos: BlockPos) {
+/// `Block.updateNeighbourShapes` for chests across all dimensions: after a
+/// write, each chest beside the cell re-derives its own state. The written
+/// cell is deliberately not repaired — vanilla only ever calls a block's own
+/// `updateShape` from its neighbours, so a `/setblock`ed ghost half stays a
+/// ghost half in both implementations.
+fn repair_chest_neighbours_dim(dim: DimId, pos: BlockPos) {
     for dir in [HFace::South, HFace::West, HFace::North, HFace::East] {
         let (dx, dz) = dir.step();
         let np = (pos.0 + dx, pos.1, pos.2 + dz);
-        let own = block_at(np.0, np.1, np.2);
+        let own = block_at_dim(dim, np.0, np.1, np.2);
         if !chest_named(own) {
             continue;
         }
         // `dir` from the neighbour's own point of view is the direction it looks back.
-        if let Some(next) = chest_shape_after(own, np, dir.opposite()) {
+        if let Some(next) = chest_shape_after_dim(dim, own, np, dir.opposite()) {
             if next != own {
-                set_block(np.0, np.1, np.2, next);
-                note_block_update(np.0, np.1, np.2, next);
+                set_block_dim(dim, np.0, np.1, np.2, next);
+                note_block_update_dim(dim, np.0, np.1, np.2, next);
             }
         }
     }
 }
-/// Does a write at `pos` have to repair chest pairing? True when the cell itself is (or
-/// was) a chest, or when a horizontal neighbour is one.
-fn chest_touches(pos: BlockPos, before: u32, after: u32) -> bool {
+/// Does a write at `(dim, pos)` have to repair chest pairing? True when the
+/// cell itself is (or was) a chest, or when a horizontal neighbour is one.
+fn chest_touches_dim(dim: DimId, pos: BlockPos, before: u32, after: u32) -> bool {
     if chest_named(before) || chest_named(after) {
         return true;
     }
@@ -10193,7 +10194,7 @@ fn chest_touches(pos: BlockPos, before: u32, after: u32) -> bool {
         .iter()
         .any(|dir| {
             let (dx, dz) = dir.step();
-            chest_named(block_at(pos.0 + dx, pos.1, pos.2 + dz))
+            chest_named(block_at_dim(dim, pos.0 + dx, pos.1, pos.2 + dz))
         })
 }
 
