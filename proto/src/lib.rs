@@ -197,7 +197,7 @@ pub use router::{
 pub use session::{
     text_component, ServerSession, ServerSessionConfig, SessionEvent, SessionOutput, SessionPhase,
 };
-pub use data_v767::V767_ITEMS;
+pub use data_v767::{V767_ENTITY_TYPES, V767_ITEMS};
 pub use table::{IdRemapper, PacketDir, PacketPhase, ProtocolTable, Registry, RemapReport};
 pub use version::{
     BlockStateJsonFormat, NoTargetVersion, ProtocolVersion, RecipeSyncMode,

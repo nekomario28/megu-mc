@@ -1492,50 +1492,234 @@ fn furnace_kind_at(dim: DimId, x: i32, y: i32, z: i32) -> FurnaceKind {
         .unwrap_or(FurnaceKind::Furnace)
 }
 
-type VanillaCookingRecipe = (&'static str, &'static str, bool, bool);
-
-// (input, output, furnace, smoker/campfire). Preserve the existing station
-// membership while sharing the duplicated food-recipe outputs.
-const VANILLA_COOKING_RECIPES: &[VanillaCookingRecipe] = &[
-    ("beef", "cooked_beef", true, true),
-    ("porkchop", "cooked_porkchop", true, true),
-    ("chicken", "cooked_chicken", true, true),
-    ("mutton", "cooked_mutton", true, true),
-    ("potato", "baked_potato", true, true),
-    ("rabbit", "cooked_rabbit", true, true),
-    ("cod", "cooked_cod", true, true),
-    ("salmon", "cooked_salmon", false, true),
-    ("kelp", "dried_kelp", false, true),
-    ("sand", "glass", true, false),
-    ("cobblestone", "stone", true, false),
-    ("oak_log", "charcoal", true, false),
-    ("raw_iron", "iron_ingot", true, false),
-    ("raw_copper", "copper_ingot", true, false),
-    ("raw_gold", "gold_ingot", true, false),
-];
-
-fn vanilla_cooking_recipe(input: &str) -> Option<&'static VanillaCookingRecipe> {
-    VANILLA_COOKING_RECIPES
-        .iter()
-        .find(|(recipe_input, _, _, _)| *recipe_input == input)
+fn vanilla_datapack_sub_dir(subpath: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("MEGU_ASSETS_DIR") {
+        if !dir.is_empty() {
+            let base = std::path::PathBuf::from(dir);
+            for rel in [
+                format!("datapacks/vanilla/data/minecraft/{subpath}"),
+                format!("data/minecraft/{subpath}"),
+            ] {
+                let candidate = base.join(rel);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+            return None;
+        }
+    }
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(dir) = std::env::var_os("MEGU_VERSION_DIR") {
+        if !dir.is_empty() {
+            let base = std::path::PathBuf::from(dir);
+            candidates.push(base.join(format!("data/minecraft/{subpath}")));
+            candidates.push(base.join(format!("datapacks/vanilla/data/minecraft/{subpath}")));
+        }
+    }
+    let rel = format!("datapacks/vanilla/data/minecraft/{subpath}");
+    candidates.push(std::path::PathBuf::from(&rel));
+    candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&rel));
+    candidates.into_iter().find(|path| path.is_dir())
 }
 
-fn vanilla_blasting_input(item: i64) -> bool {
-    let Some(name) = item_to_name(item) else { return false };
-    let path = name.rsplit_once(':').map_or(name, |(_, path)| path);
-    path.starts_with("raw_")
-        || path.ends_with("_ore")
-        || path.starts_with("deepslate_") && path.ends_with("_ore")
-        || matches!(
-            path,
-            "ancient_debris"
-                | "iron_pickaxe" | "iron_shovel" | "iron_axe" | "iron_hoe" | "iron_sword"
-                | "iron_helmet" | "iron_chestplate" | "iron_leggings" | "iron_boots"
-                | "golden_pickaxe" | "golden_shovel" | "golden_axe" | "golden_hoe" | "golden_sword"
-                | "golden_helmet" | "golden_chestplate" | "golden_leggings" | "golden_boots"
-                | "chainmail_helmet" | "chainmail_chestplate" | "chainmail_leggings" | "chainmail_boots"
-                | "iron_horse_armor" | "golden_horse_armor"
-        )
+fn expand_vanilla_item_tag(
+    tag: &str,
+    raw: &HashMap<String, Vec<String>>,
+    visiting: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    if !visiting.insert(tag.to_owned()) {
+        return;
+    }
+    if let Some(entries) = raw.get(tag) {
+        for entry in entries {
+            if let Some(sub) = entry.strip_prefix('#') {
+                let bare = sub.strip_prefix("minecraft:").unwrap_or(sub);
+                expand_vanilla_item_tag(bare, raw, visiting, out);
+            } else {
+                let bare = entry.strip_prefix("minecraft:").unwrap_or(entry);
+                out.insert(bare.to_owned());
+            }
+        }
+    }
+}
+
+/// Lazily loaded Vanilla 1.21.1 item tags from
+/// `datapacks/vanilla/data/minecraft/tags/item/*.json`, with `#tag` references
+/// expanded. Empty when vanilla assets are absent (clean checkout / empty
+/// `MEGU_ASSETS_DIR`).
+fn vanilla_item_tags() -> &'static HashMap<String, HashSet<String>> {
+    static TAGS: OnceLock<HashMap<String, HashSet<String>>> = OnceLock::new();
+    TAGS.get_or_init(|| {
+        let Some(dir) = vanilla_datapack_sub_dir("tags/item") else {
+            return HashMap::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return HashMap::new();
+        };
+        let mut raw: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(root) = jparse(&bytes) else {
+                continue;
+            };
+            let Some(values) = root.get("values").and_then(J::as_arr) else {
+                continue;
+            };
+            let mut list = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    J::Str(s) if !s.is_empty() => list.push(s.clone()),
+                    J::Obj(_) => {
+                        if let Some(J::Str(id)) = v.get("id") {
+                            if !id.is_empty() {
+                                list.push(id.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            raw.insert(stem.to_owned(), list);
+        }
+        let mut expanded = HashMap::with_capacity(raw.len());
+        for tag in raw.keys() {
+            let mut visiting = HashSet::new();
+            let mut members = HashSet::new();
+            expand_vanilla_item_tag(tag, &raw, &mut visiting, &mut members);
+            expanded.insert(tag.clone(), members);
+        }
+        expanded
+    })
+}
+
+fn vanilla_item_tag_contains(tag: &str, bare_item: &str) -> bool {
+    let bare_tag = tag.strip_prefix("minecraft:").unwrap_or(tag);
+    vanilla_item_tags()
+        .get(bare_tag)
+        .is_some_and(|set| set.contains(bare_item))
+}
+
+fn item_in_tag_or_vanilla(item_id: i64, bare_item: &str, tag: &str) -> bool {
+    if ingr_match(&Ingr::Tag(tag.to_owned()), item_id, 0) {
+        return true;
+    }
+    !vanilla_datapack_loaded() && vanilla_item_tag_contains(tag, bare_item)
+}
+
+#[derive(Clone, Debug)]
+struct VanillaCookingEntry {
+    kind: CookingKind,
+    items: Vec<i64>,
+    tags: Vec<String>,
+    result: CookingResult,
+}
+
+fn push_cooking_ingredient(val: &J, items: &mut Vec<i64>, tags: &mut Vec<String>) {
+    match val {
+        J::Arr(arr) => {
+            for elem in arr {
+                push_cooking_ingredient(elem, items, tags);
+            }
+        }
+        J::Obj(_) => {
+            if let Some(J::Str(id)) = val.get("item") {
+                if let Some(item_id) = name_to_item(id) {
+                    items.push(item_id);
+                }
+            } else if let Some(J::Str(tag)) = val.get("tag") {
+                tags.push(tag.strip_prefix("minecraft:").unwrap_or(tag).to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lazily loaded Vanilla 1.21.1 cooking recipes (`smelting`, `blasting`,
+/// `smoking`, `campfire_cooking`) from `datapacks/vanilla/data/minecraft/recipe/*.json`.
+/// Used only when no vanilla datapack recipe registry has been mounted yet.
+fn vanilla_cooking_recipes() -> &'static [VanillaCookingEntry] {
+    static RECIPES: OnceLock<Vec<VanillaCookingEntry>> = OnceLock::new();
+    RECIPES.get_or_init(|| {
+        let Some(dir) = vanilla_datapack_sub_dir("recipe") else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        let mut out = Vec::new();
+        for path in files {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(root) = jparse(&bytes) else {
+                continue;
+            };
+            let (kind, default_ticks) = match root.get("type").map(J::str).unwrap_or("") {
+                "minecraft:smelting" => (CookingKind::Smelting, FurnaceKind::Furnace.cook_game_ticks()),
+                "minecraft:blasting" => (
+                    CookingKind::Blasting,
+                    FurnaceKind::BlastFurnace.cook_game_ticks(),
+                ),
+                "minecraft:smoking" => (CookingKind::Smoking, FurnaceKind::Smoker.cook_game_ticks()),
+                "minecraft:campfire_cooking" => (CookingKind::Campfire, 600),
+                _ => continue,
+            };
+            let Some(result_id) = root
+                .get("result")
+                .and_then(|r| r.get("id").or(Some(r)))
+                .map(J::str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(output_item) = name_to_item(result_id) else {
+                continue;
+            };
+            let mut items = Vec::new();
+            let mut tags = Vec::new();
+            if let Some(ing) = root.get("ingredient") {
+                push_cooking_ingredient(ing, &mut items, &mut tags);
+            }
+            if items.is_empty() && tags.is_empty() {
+                continue;
+            }
+            let game_ticks = root
+                .get("cookingtime")
+                .and_then(|v| match v {
+                    J::Num(n) if *n > 0.0 => Some(*n as u32),
+                    _ => None,
+                })
+                .unwrap_or(default_ticks);
+            let experience = root.get("experience").map_or(0.0, |v| v.num() as f32);
+            out.push(VanillaCookingEntry {
+                kind,
+                items,
+                tags,
+                result: CookingResult {
+                    item: output_item,
+                    count: 1,
+                    game_ticks,
+                    experience,
+                },
+            });
+        }
+        out
+    })
 }
 
 fn vanilla_datapack_loaded() -> bool {
@@ -1611,34 +1795,18 @@ fn cooking_result_keyed(kind: CookingKind, item: i64) -> Option<(u64, CookingRes
 }
 
 fn stripped_cooking_result(kind: CookingKind, item: i64) -> Option<CookingResult> {
-    let input = dp_bare_id(item_to_name(item)?);
-    let (_, output, furnace, smoker) = *vanilla_cooking_recipe(input)?;
-    let game_ticks = match kind {
-        CookingKind::Smelting if furnace => FurnaceKind::Furnace.cook_game_ticks(),
-        CookingKind::Blasting if furnace && vanilla_blasting_input(item) => {
-            FurnaceKind::BlastFurnace.cook_game_ticks()
-        }
-        CookingKind::Smoking if furnace && smoker => {
-            FurnaceKind::Smoker.cook_game_ticks()
-        }
-        CookingKind::Campfire if smoker => 600,
-        _ => return None,
-    };
-    // DEBT (AGENTS.md exception): these are the vanilla smelting recipes'
-    // `experience` fields, which the real path reads from the recipe JSON
-    // (`json_smelts`); this table is the stripped fallback for a checkout with no recipe
-    // data. The vanilla owner is `data/minecraft/recipe/*smelting*.json`, and this tree
-    // has no jar recipe export at all — `VANILLA_COOKING_RECIPES` beside this function is
-    // the same debt for the outputs. The missing extractor is a recipe export from the
-    // pinned jar; the fallback should then disappear rather than be regenerated.
-    let experience = match input {
-        "raw_gold" => 1.0,
-        "raw_iron" | "raw_copper" => 0.7,
-        "beef" | "porkchop" | "chicken" | "mutton" | "rabbit" | "cod" | "salmon" | "potato" | "kelp" => 0.35,
-        "oak_log" => 0.15,
-        _ => 0.1,
-    };
-    Some(CookingResult { item: name_to_item(output)?, count: 1, game_ticks, experience })
+    let bare = dp_bare_id(item_to_name(item)?);
+    vanilla_cooking_recipes()
+        .iter()
+        .find(|entry| {
+            entry.kind == kind
+                && (entry.items.contains(&item)
+                    || entry
+                        .tags
+                        .iter()
+                        .any(|tag| vanilla_item_tag_contains(tag, bare)))
+        })
+        .map(|entry| entry.result)
 }
 
 #[cfg(test)]
@@ -5742,96 +5910,37 @@ fn furnace_xp_pop(f: &mut Furnace, px: f64, py: f64, pz: f64) {
         );
     }
 }
-/// Whether `stem` names a wood family for fuel purposes: `{ns}:{stem}_planks`
-/// or `{ns}:{stem}_log` resolves to a real item — which covers every vanilla
-/// wood and any modded wood that ships the usual companions — plus the one
-/// mosaic wood that has no `_planks` form.
-fn fuel_wooden_stem(ns: &str, stem: &str) -> bool {
-    if stem == "bamboo_mosaic" {
-        return true;
-    }
-    name_to_item(&format!("{ns}:{stem}_planks")).is_some()
-        || name_to_item(&format!("{ns}:{stem}_log")).is_some()
-}
-
-/// `minecraft:non_flammable_wood`: crimson/warped stems, hyphae and every
-/// wood product milled from them are filtered out of every fuel tag, so they
-/// burn for 0 ticks even though `#minecraft:logs`/`#minecraft:planks` and
-/// friends list them.
-fn fuel_non_flammable_wood(path: &str) -> bool {
-    const PRODUCTS: &[&str] = &[
-        "_hanging_sign",
-        "_pressure_plate",
-        "_fence_gate",
-        "_trapdoor",
-        "_planks",
-        "_stairs",
-        "_slab",
-        "_fence",
-        "_door",
-        "_button",
-        "_sign",
-        "_stem",
-        "_hyphae",
-    ];
-    PRODUCTS.iter().any(|suffix| path.ends_with(suffix))
-        && (path.starts_with("crimson_")
-            || path.starts_with("warped_")
-            || path.starts_with("stripped_crimson_")
-            || path.starts_with("stripped_warped_"))
-}
-
-/// `{wood}{suffix}` membership in a `#minecraft:wooden_*` fuel tag: the stem
-/// must name a real wood family (`{ns}:{stem}_planks`/`_log` resolves), which
-/// covers every vanilla wood and properly registered modded woods while
-/// stone/iron variants stay cold.
-fn fuel_wood_product(ns: &str, path: &str, suffix: &str) -> bool {
-    path.strip_suffix(suffix)
-        .is_some_and(|stem| fuel_wooden_stem(ns, stem))
-}
-
-/// `#minecraft:logs` fuel membership (300): `{wood}_log`/`{wood}_wood` and
-/// their `stripped_` forms for every wood family. Crimson/warped stems and
-/// hyphae never reach this — `fuel_non_flammable_wood` already returned 0.
-fn fuel_logs_member(ns: &str, path: &str) -> bool {
-    let bare = path.strip_prefix("stripped_").unwrap_or(path);
-    ["_log", "_wood"].iter().any(|suffix| {
-        bare.strip_suffix(suffix)
-            .is_some_and(|stem| fuel_wooden_stem(ns, stem))
-    })
-}
-
 /// Item-tag fuel rules in vanilla `AbstractFurnaceBlockEntity.getFuel`
 /// insertion order; when several match, the last one wins (vanilla `put`s
-/// into one map). Membership is the loaded item tags first, then the vanilla
-/// tag contents as name patterns for `minecraft:` items.
-const FUEL_TAG_RULES: &[(&str, &str, i32)] = &[
-    // (tag, name-pattern kind, ticks)
-    ("logs", "logs", 300),
-    ("bamboo_blocks", "bamboo_blocks", 300),
-    ("planks", "planks", 300),
-    ("wooden_stairs", "stairs", 300),
-    ("wooden_slabs", "slab", 150),
-    ("wooden_trapdoors", "trapdoor", 300),
-    ("wooden_pressure_plates", "pressure_plate", 300),
-    ("wooden_fences", "fence", 300),
-    ("fence_gates", "fence_gate", 300),
-    ("banners", "banner", 300),
-    ("signs", "sign", 200),
-    ("hanging_signs", "hanging_sign", 800),
-    ("wooden_doors", "door", 200),
-    ("boats", "boat", 1200),
-    ("wool", "wool", 100),
-    ("wooden_buttons", "button", 100),
-    ("saplings", "sapling", 100),
-    ("wool_carpets", "carpet", 67),
+/// into one map). Membership comes from mounted datapack item tags first and
+/// `datapacks/vanilla/data/minecraft/tags/item/*.json` when unmounted.
+const FUEL_TAG_RULES: &[(&str, i32)] = &[
+    ("logs", 300),
+    ("bamboo_blocks", 300),
+    ("planks", 300),
+    ("wooden_stairs", 300),
+    ("wooden_slabs", 150),
+    ("wooden_trapdoors", 300),
+    ("wooden_pressure_plates", 300),
+    ("wooden_fences", 300),
+    ("fence_gates", 300),
+    ("banners", 300),
+    ("signs", 200),
+    ("hanging_signs", 800),
+    ("wooden_doors", 200),
+    ("boats", 1200),
+    ("wool", 100),
+    ("wooden_buttons", 100),
+    ("saplings", 100),
+    ("wool_carpets", 67),
 ];
 
 /// Vanilla 1.21.1 furnace fuel values in game ticks, mirroring
 /// `AbstractFurnaceBlockEntity.getFuel()`/`isNeverAFurnaceFuel` bytecode:
-/// exact item/block entries plus the item-tag expansions, with
-/// `non_flammable_wood` filtering tag members down to 0. Non-`minecraft:`
-/// items only burn through real item-tag membership — no suffix guessing.
+/// exact item/block entries from `block_behaviour_facts_1211.json` plus
+/// item-tag expansions from `tags/item/*.json`, with `#minecraft:non_flammable_wood`
+/// filtering tag members down to 0. Non-`minecraft:` items only burn through
+/// real datapack item-tag membership.
 fn fuel_ticks(item: i64) -> i32 {
     let Some(name) = item_to_name(item) else {
         return 0;
@@ -5839,12 +5948,9 @@ fn fuel_ticks(item: i64) -> i32 {
     let (ns, path) = name
         .rsplit_once(':')
         .map_or(("minecraft", name), |(ns, path)| (ns, path));
-    if ns == "minecraft" && fuel_non_flammable_wood(path) {
+    if ns == "minecraft" && item_in_tag_or_vanilla(item, path, "non_flammable_wood") {
         return 0;
     }
-    // `AbstractFurnaceBlockEntity.getFuel()`'s single-item entries, namespace-locked to
-    // `minecraft:` — a modded `other:lava_bucket` is a different item and stays cold.
-    // Tag-driven fuel is resolved below from the loaded item tags, exactly like vanilla.
     let exact = if ns == "minecraft" {
         block_behaviour_facts()
             .and_then(|facts| facts.item(path))
@@ -5856,13 +5962,13 @@ fn fuel_ticks(item: i64) -> i32 {
     if let Some(ticks) = exact {
         return server_ticks(ticks as u64) as i32;
     }
-    // Tag expansions: real datapack/legacy tag membership first (covers
-    // modded members), then the vanilla tag contents as name patterns —
-    // patterns only for `minecraft:` items, so unknown modded items stay 0.
     let mut ticks = 0;
-    for (tag, kind, value) in FUEL_TAG_RULES {
-        let member = ingr_match(&Ingr::Tag((*tag).to_owned()), item, 0)
-            || (ns == "minecraft" && fuel_tag_pattern(kind, ns, path));
+    for (tag, value) in FUEL_TAG_RULES {
+        let member = if ns == "minecraft" {
+            item_in_tag_or_vanilla(item, path, tag)
+        } else {
+            ingr_match(&Ingr::Tag((*tag).to_owned()), item, 0)
+        };
         if member {
             ticks = *value;
         }
@@ -5871,40 +5977,6 @@ fn fuel_ticks(item: i64) -> i32 {
         0
     } else {
         server_ticks(ticks as u64) as i32
-    }
-}
-
-/// Vanilla tag contents as name patterns, used only for `minecraft:` items
-/// the sparse legacy tag tables do not cover.
-fn fuel_tag_pattern(kind: &str, ns: &str, path: &str) -> bool {
-    match kind {
-        "logs" => fuel_logs_member(ns, path),
-        "bamboo_blocks" => matches!(path, "bamboo_block" | "stripped_bamboo_block"),
-        "planks" => fuel_wood_product(ns, path, "_planks"),
-        "stairs" => fuel_wood_product(ns, path, "_stairs"),
-        "slab" => fuel_wood_product(ns, path, "_slab"),
-        "trapdoor" => fuel_wood_product(ns, path, "_trapdoor"),
-        "pressure_plate" => fuel_wood_product(ns, path, "_pressure_plate"),
-        "fence" => fuel_wood_product(ns, path, "_fence"),
-        "fence_gate" => fuel_wood_product(ns, path, "_fence_gate"),
-        "banner" => path.ends_with("_banner"),
-        "sign" => {
-            path.ends_with("_sign")
-                && !path.ends_with("_hanging_sign")
-                && !path.ends_with("_wall_sign")
-                && fuel_wood_product(ns, path, "_sign")
-        }
-        "hanging_sign" => fuel_wood_product(ns, path, "_hanging_sign"),
-        "door" => fuel_wood_product(ns, path, "_door"),
-        "boat" => path.ends_with("_boat") || path.ends_with("_raft"),
-        "wool" => path.ends_with("_wool"),
-        "button" => fuel_wood_product(ns, path, "_button"),
-        "sapling" => {
-            path.ends_with("_sapling")
-                || matches!(path, "azalea" | "flowering_azalea" | "mangrove_propagule")
-        }
-        "carpet" => path.ends_with("_carpet"),
-        _ => false,
     }
 }
 static CHESTS: Registry<ContainerKey, HashMap<i16, Stack>> = OnceLock::new();
@@ -33523,15 +33595,17 @@ mod surv2_trials_furnaces_potions_tests {
 
         let beef = name_to_item("beef").unwrap();
         let iron = name_to_item("raw_iron").unwrap();
-        assert!(furnace_recipe_out(FurnaceKind::Smoker, beef).is_some());
-        assert!(furnace_recipe_out(FurnaceKind::Smoker, iron).is_none());
-        assert!(furnace_recipe_out(FurnaceKind::BlastFurnace, iron).is_some());
-        if let Some(debris) = name_to_item("ancient_debris") {
-            assert!(vanilla_blasting_input(debris));
+        if !vanilla_cooking_recipes().is_empty() {
+            assert!(furnace_recipe_out(FurnaceKind::Smoker, beef).is_some());
+            assert!(furnace_recipe_out(FurnaceKind::Smoker, iron).is_none());
+            assert!(furnace_recipe_out(FurnaceKind::BlastFurnace, iron).is_some());
+            if let Some(debris) = name_to_item("ancient_debris") {
+                assert!(furnace_recipe_out(FurnaceKind::BlastFurnace, debris).is_some());
+            }
+            assert!(furnace_recipe_out(FurnaceKind::BlastFurnace, beef).is_none());
+            assert!(furnace_recipe_out(FurnaceKind::Furnace, beef).is_some());
+            assert!(furnace_recipe_out(FurnaceKind::Furnace, iron).is_some());
         }
-        assert!(furnace_recipe_out(FurnaceKind::BlastFurnace, beef).is_none());
-        assert!(furnace_recipe_out(FurnaceKind::Furnace, beef).is_some());
-        assert!(furnace_recipe_out(FurnaceKind::Furnace, iron).is_some());
         assert_eq!(FurnaceKind::Smoker.cook_game_ticks(), 100);
         assert_eq!(FurnaceKind::BlastFurnace.cook_game_ticks(), 100);
         assert_eq!(FurnaceKind::Furnace.cook_game_ticks(), 200);
@@ -34486,7 +34560,7 @@ mod vanilla_1211_parity_tests {
     /// tag expansions, and the `non_flammable_wood` rejection.
     #[test]
     fn vanilla_1211_fuel_table_exact_and_non_flammable() {
-        if !crate::block_behaviour_facts_test_ready() {
+        if !crate::block_behaviour_facts_test_ready() || vanilla_item_tags().is_empty() {
             return;
         }
         let fuel = |name: &str| fuel_ticks(name_to_item(name).unwrap());
@@ -37500,7 +37574,7 @@ mod vanilla_behaviour_facts_wiring_tests {
 
     #[test]
     fn furnace_fuel_singles_come_from_the_pinned_facts() {
-        if !crate::block_behaviour_facts_test_ready() {
+        if !crate::block_behaviour_facts_test_ready() || vanilla_item_tags().is_empty() {
             return;
         }
         for (name, ticks) in [

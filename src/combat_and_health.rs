@@ -4276,7 +4276,7 @@ fn entity_loot_table_id(entity_name: &str) -> String {
 }
 
 fn mob_loot_table_id(etype: i64) -> String {
-    ENTITY_REGISTRY_1211
+    entity_registry_1211()
         .get(usize::try_from(etype).unwrap_or(usize::MAX))
         .map(|spec| entity_loot_table_id(spec.name))
         // A numeric id nothing names: report the id itself rather than a path a
@@ -15787,7 +15787,7 @@ mod mod_extension_registry_tests {
         assert_eq!(mob_loot_table_id(zombie), "minecraft:entities/zombie");
         // An id no entity row names still reports a table id instead of panicking.
         assert_eq!(
-            mob_loot_table_id(i64::from(ENTITY_REGISTRY_1211.len() as i32 + 7)),
+            mob_loot_table_id(i64::from(entity_registry_1211().len() as i32 + 7)),
             "minecraft:entities/137"
         );
     }

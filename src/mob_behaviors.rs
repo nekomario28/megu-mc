@@ -2093,19 +2093,21 @@ enum MobBehaviorState {
 
 impl MobBehaviorState {
     fn for_etype(etype: i64) -> Option<Self> {
-        Some(match etype {
-            2 => Self::Armadillo(ArmadilloBehavior::default()),
-            8 => Self::Blaze(BlazeBehavior::new()),
+        let name = entity_spec_by_id(etype)?.name;
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        Some(match bare {
+            "armadillo" => Self::Armadillo(ArmadilloBehavior::default()),
+            "blaze" => Self::Blaze(BlazeBehavior::new()),
             // The effect consumer supplies projectile ownership from the ticking entity.
-            45 => Self::Ghast(GhastBehavior::new(0, 0.0)),
-            78 => Self::Piglin(PiglinBehavior::default()),
-            51 => Self::Hoglin(HoglinBehavior::default()),
-            33 => Self::Enderman,
-            88 => Self::Shulker(ShulkerBehavior::new(0)),
-            31 => Self::EnderDragon(EnderDragonBehavior::new(false)),
-            67 | 93 => Self::Slime {
+            "ghast" => Self::Ghast(GhastBehavior::new(0, 0.0)),
+            "piglin" => Self::Piglin(PiglinBehavior::default()),
+            "hoglin" => Self::Hoglin(HoglinBehavior::default()),
+            "enderman" => Self::Enderman,
+            "shulker" => Self::Shulker(ShulkerBehavior::new(0)),
+            "ender_dragon" => Self::EnderDragon(EnderDragonBehavior::new(false)),
+            "magma_cube" | "slime" => Self::Slime {
                 behavior: SlimeBehavior {
-                    kind: if etype == 67 {
+                    kind: if bare == "magma_cube" {
                         SlimeKind::MagmaCube
                     } else {
                         SlimeKind::Slime
@@ -2116,13 +2118,13 @@ impl MobBehaviorState {
                 },
                 split_roll: 0,
             },
-            118 => Self::Witch(WitchBehavior::default()),
-            122 => Self::Wolf(PetBehavior::new(PetKind::Wolf)),
-            15 => Self::Cat(PetBehavior::new(PetKind::Cat)),
-            75 => Self::Parrot(PetBehavior::new(PetKind::Parrot)),
-            12 => Self::Breeze(BreezeBehavior::new()),
-            119 => Self::Wither(WitherBehavior::new()),
-            116 => Self::Warden(WardenBehavior::new()),
+            "witch" => Self::Witch(WitchBehavior::default()),
+            "wolf" => Self::Wolf(PetBehavior::new(PetKind::Wolf)),
+            "cat" => Self::Cat(PetBehavior::new(PetKind::Cat)),
+            "parrot" => Self::Parrot(PetBehavior::new(PetKind::Parrot)),
+            "breeze" => Self::Breeze(BreezeBehavior::new()),
+            "wither" => Self::Wither(WitherBehavior::new()),
+            "warden" => Self::Warden(WardenBehavior::new()),
             _ => return None,
         })
     }

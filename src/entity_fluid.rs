@@ -1005,7 +1005,7 @@ mod entity_fluid_single_source_tests {
 
     #[test]
     fn registry_lookup_covers_every_entity_type() {
-        assert_eq!(ENTITY_REGISTRY_1211.len(), 130);
+        assert_eq!(entity_registry_1211().len(), 130);
         for id in 0i64..130 {
             let spec = entity_spec_by_id(id).expect("every protocol id in 0..130 is dense");
             assert_eq!(spec.id, id);

@@ -1131,11 +1131,28 @@ fn anvil_max_damage(stack: &Stack) -> i64 {
         .clamp(0, i64::from(i32::MAX))
 }
 
+fn repair_material_in_tag(material: &str, tag: &str) -> bool {
+    let bare = material.strip_prefix("minecraft:").unwrap_or(material);
+    if let Some(item_id) = name_to_item(bare) {
+        if item_in_tag_or_vanilla(item_id, bare, tag) {
+            return true;
+        }
+        if vanilla_datapack_loaded() || !vanilla_item_tags().is_empty() {
+            return false;
+        }
+    }
+    match tag {
+        "planks" => bare.ends_with("_planks"),
+        "stone_tool_materials" => matches!(bare, "cobblestone" | "blackstone" | "cobbled_deepslate"),
+        _ => false,
+    }
+}
+
 fn is_anvil_repair_material(item: &str, material: &str) -> bool {
     if let Some((tier, _)) = tool_parts(item) {
         return match tier {
-            "wooden" => material.ends_with("_planks"),
-            "stone" => matches!(material, "cobblestone" | "blackstone" | "cobbled_deepslate"),
+            "wooden" => repair_material_in_tag(material, "planks"),
+            "stone" => repair_material_in_tag(material, "stone_tool_materials"),
             "iron" => material == "iron_ingot",
             "golden" => material == "gold_ingot",
             "diamond" => material == "diamond",
@@ -1156,7 +1173,7 @@ fn is_anvil_repair_material(item: &str, material: &str) -> bool {
     }
     match item {
         "elytra" => material == "phantom_membrane",
-        "shield" => material.ends_with("_planks"),
+        "shield" => repair_material_in_tag(material, "planks"),
         "mace" => material == "breeze_rod",
         "wolf_armor" => material == "armadillo_scute",
         _ => false,

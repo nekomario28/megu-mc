@@ -505,7 +505,8 @@ impl EntitySpatialGrid {
 // callers must validate modded or otherwise unknown IDs before using it for culling.
 fn client_tracking_range_chunks(entity_id: &str) -> u32 {
     let name = entity_id.strip_prefix("minecraft:").unwrap_or(entity_id);
-    ENTITY_REGISTRY_1211.iter()
+    entity_registry_1211()
+        .iter()
         .find(|spec| spec.name.strip_prefix("minecraft:") == Some(name))
         .map_or(5, |spec| spec.client_tracking_range as u32)
 }
@@ -514,7 +515,8 @@ fn client_tracking_range_chunks(entity_id: &str) -> u32 {
 // builder default is three; unknown IDs must be validated before use.
 fn entity_update_interval_ticks(entity_id: &str) -> u32 {
     let name = entity_id.strip_prefix("minecraft:").unwrap_or(entity_id);
-    ENTITY_REGISTRY_1211.iter()
+    entity_registry_1211()
+        .iter()
         .find(|spec| spec.name.strip_prefix("minecraft:") == Some(name))
         .map_or(3, |spec| spec.update_interval as u32)
 }

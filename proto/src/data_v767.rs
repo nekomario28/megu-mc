@@ -549,7 +549,7 @@ pub static V767_ITEMS: [&str; 1333] = [
 ];
 
 /// minecraft:entity_type names, index = protocol id (1.21.1).
-pub(crate) static V767_ENTITY_TYPES: [&str; 130] = [
+pub static V767_ENTITY_TYPES: [&str; 130] = [
     "minecraft:allay", "minecraft:area_effect_cloud", "minecraft:armadillo", "minecraft:armor_stand", "minecraft:arrow", "minecraft:axolotl", "minecraft:bat", "minecraft:bee",
     "minecraft:blaze", "minecraft:block_display", "minecraft:boat", "minecraft:bogged", "minecraft:breeze", "minecraft:breeze_wind_charge", "minecraft:camel", "minecraft:cat",
     "minecraft:cave_spider", "minecraft:chest_boat", "minecraft:chest_minecart", "minecraft:chicken", "minecraft:cod", "minecraft:command_block_minecart", "minecraft:cow", "minecraft:creeper",

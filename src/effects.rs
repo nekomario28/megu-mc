@@ -1449,14 +1449,6 @@ pub(super) fn tick_effects(c: &Client) {
             let _ = send_packet(&mut w, 0x5d, health_pkt_c(*c.hp.lock().unwrap_or_else(|e| e.into_inner()), c));
         }
     }
-    if !pending_damage.is_empty() {
-        drop(ef);
-        for (raw, damage_type) in pending_damage {
-            let source = crate::DamageSource::new(damage_type);
-            let _ = crate::player_hurt_apply(c, raw, &source, None);
-        }
-        ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
-    }
     for id in &expired {
         ef.retain(|e| e.id != *id);
         let pk = remove_effect_pkt(c.eid, *id);
@@ -1464,6 +1456,14 @@ pub(super) fn tick_effects(c: &Client) {
             let _ = send_packet(&mut w, 0x43, pk.clone());
         }
         broadcast_seen(c.eid, |_c| (0x43, pk.clone()));
+    }
+    if !pending_damage.is_empty() {
+        drop(ef);
+        for (raw, damage_type) in pending_damage {
+            let source = crate::DamageSource::new(damage_type);
+            let _ = crate::player_hurt_apply(c, raw, &source, None);
+        }
+        ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
     }
     // Expired effects belong to the old set, not to the death-protection grant.
     if grant_totem {

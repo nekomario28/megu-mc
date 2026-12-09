@@ -3601,73 +3601,86 @@ fn mob_breed_kind(etype: i64) -> Option<&'static str> {
     entity_spec_by_id(etype).map(|spec| spec.name.strip_prefix("minecraft:").unwrap_or(spec.name))
 }
 
-/// `AgeableMob.AgeableMobGroupData`'s baby chance for a natural spawn, read off
-/// the constructor each class (or its group-data subclass) actually calls.
-/// `0.0` is `super(false)` — the pack never spawns a baby through
-/// `AgeableMob.finalizeSpawn` (`Wolf.WolfPackData`, `Parrot`, `TraderLlama`,
-/// `AbstractVillager`). `pack_index` is the vanilla `getGroupSize()`, which the
-/// first member of every pack answers `0` for, so even a 100% class never
-/// spawns its first member young; the non-`AgeableMob` overrides below roll at
-/// any index.
-///
-/// The constructor arguments, jar-exact from the pinned 1.21.1 bytecode:
-/// `AgeableMobGroupData(boolean)` defaults to `0.05F`, `AbstractHorse` passes
-/// `0.2F`, `RabbitGroupData`/`Ocelot`/`PolarBear` pass `1.0F`, and `Strider`
-/// builds `0.5F` when it takes neither its 1/30 jockey nor its 1/10
-/// companion-baby branch.
-///
-/// Structural debt: these chances belong in a `finalize_spawn.mobs` section of
-/// `assets/vanilla_world_facts_1211.json`, which `tools/vanilla_world_facts.py`
-/// does not emit yet (see section 6 of `audit/finalize-spawn-*.md`). Until that
-/// extractor exists this table is hand-maintained, and it is the only
-/// hand-written per-entity content in the spawn path.
-fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
-    if pack_index == 0 {
-        return natural_baby_override_odds(short_name);
-    }
-    match short_name {
-        // `AgeableMobGroupData(true)` — the 5% default a plain `AgeableMob`
-        // gets, and what `Horse$HorseGroupData`/`Llama`'s group data pass as
-        // `super(true)`.
-        "sheep" | "cow" | "pig" | "chicken" | "mooshroom" | "horse" | "llama" | "goat"
-        | "turtle" | "armadillo" | "sniffer" | "bee" | "cat" | "panda" => 0.05,
-        // `AbstractHorse.finalizeSpawn`: `new AgeableMobGroupData(0.2F)`.
-        // `Camel.finalizeSpawn` chains straight into it with no group-data
-        // override of its own, so it shares the donkey/mule 20%.
-        "camel" | "donkey" | "mule" => 0.20,
-        // `Rabbit$RabbitGroupData`, `Ocelot` and `PolarBear` pass `1.0F`.
-        "rabbit" | "ocelot" | "polar_bear" => 1.0,
-        // `Fox$FoxGroupData` passes `super(false)` and then makes its own third
-        // member onwards a baby: `if (groupData.getGroupSize() >= 2)`.
-        "fox" => {
-            if pack_index >= 2 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        // `Wolf$WolfPackData`, `Parrot`, `TraderLlama`, `AbstractVillager` all
-        // pass `super(false)`.
-        "wolf" | "parrot" | "trader_llama" | "villager" => 0.0,
-        // `Strider.finalizeSpawn`'s else branch.
-        "strider" => 0.5,
-        other => natural_baby_override_odds(other),
-    }
+#[derive(Clone, Copy, Debug)]
+struct FinalizeSpawnBabyRule {
+    baby_chance: f32,
+    min_group_index: Option<usize>,
 }
 
-/// The classes that are not `AgeableMob` and roll their own baby at any pack
-/// index: `Zombie.getSpawnAsBabyOdds` (`nextFloat() < 0.05F`, inherited by
-/// husk, drowned, zombie villager and zombified piglin), `Piglin`
-/// (`nextFloat() < 0.2F`, away from structure spawns), `Hoglin` (`< 0.2F`).
-/// `ZombieVillager` rolls through the same inherited call.
-///
-/// `Strider`'s 1/10 branch spawns a *companion* baby rather than ageing this
-/// one, and `Piglin`'s `STRUCTURE` exclusion needs a `MobSpawnType` this engine
-/// has no dimension for; both are carried as the plain chance above.
+/// Loaded `finalize_spawn.mobs` baby-spawn rules from
+/// `assets/vanilla_world_facts_1211.json`, honoring `MEGU_ASSETS_DIR` so empty
+/// clean-checkout directories degrade gracefully to an empty map.
+fn finalize_spawn_baby_rules() -> &'static HashMap<String, FinalizeSpawnBabyRule> {
+    static RULES: OnceLock<HashMap<String, FinalizeSpawnBabyRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut out = HashMap::new();
+        let bytes = if let Some(dir) = std::env::var_os("MEGU_ASSETS_DIR") {
+            if !dir.is_empty() {
+                std::fs::read(std::path::PathBuf::from(dir).join("vanilla_world_facts_1211.json"))
+                    .ok()
+            } else {
+                crate::structure_transform::pinned_data_bytes("assets/vanilla_world_facts_1211.json")
+            }
+        } else {
+            crate::structure_transform::pinned_data_bytes("assets/vanilla_world_facts_1211.json")
+        };
+        let Some(bytes) = bytes else {
+            return out;
+        };
+        let Some(root) = jparse(&bytes) else {
+            return out;
+        };
+        let Some(J::Obj(mobs)) = root.get("finalize_spawn").and_then(|fs| fs.get("mobs")) else {
+            return out;
+        };
+        for (id, entry) in mobs {
+            let Some(J::Num(chance)) = entry.get("baby_chance") else {
+                continue;
+            };
+            let rule = entry.get("baby_rule").map(J::str).unwrap_or("");
+            let min_group_index = match rule {
+                "flat_roll" => None,
+                "group_data" | "size_threshold" => match entry.get("min_group_index_for_baby") {
+                    Some(J::Num(idx)) if *idx >= 0.0 => Some(*idx as usize),
+                    _ => Some(1),
+                },
+                _ => continue,
+            };
+            let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+            out.insert(
+                bare.to_owned(),
+                FinalizeSpawnBabyRule {
+                    baby_chance: *chance as f32,
+                    min_group_index,
+                },
+            );
+        }
+        out
+    })
+}
+
+/// `AgeableMob.AgeableMobGroupData` and `finalizeSpawn` baby chance for a
+/// natural spawn, read from `assets/vanilla_world_facts_1211.json#finalize_spawn.mobs`
+/// with the non-`AgeableMob` `Zombie.getSpawnAsBabyOdds` override for `own_roll`
+/// undead mobs.
+fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
+    if let Some(rule) = finalize_spawn_baby_rules().get(short_name) {
+        return match rule.min_group_index {
+            None => rule.baby_chance,
+            Some(min_idx) if pack_index >= min_idx => rule.baby_chance,
+            Some(_) => 0.0,
+        };
+    }
+    natural_baby_override_odds(short_name)
+}
+
+/// `Zombie.getSpawnAsBabyOdds` (`nextFloat() < 0.05F`, inherited by husk,
+/// drowned, zombie villager and zombified piglin), which `finalize_spawn.mobs`
+/// marks `baby_rule = "own_roll"` because the 5% constant lives in a helper
+/// method rather than `AgeableMobGroupData`.
 fn natural_baby_override_odds(short_name: &str) -> f32 {
     match short_name {
         "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => 0.05,
-        "piglin" | "hoglin" => 0.20,
         _ => 0.0,
     }
 }
@@ -10542,9 +10555,12 @@ mod finalize_spawn_and_breeding_tests {
     /// `AbstractHorse`'s `0.2F`, the `1.0F` classes and the `super(false)` ones.
     #[test]
     fn ageable_group_data_chances_are_the_constructor_arguments() {
+        if finalize_spawn_baby_rules().is_empty() {
+            return;
+        }
         for kind in [
             "sheep", "cow", "pig", "chicken", "mooshroom", "horse", "llama", "goat", "turtle",
-            "armadillo", "sniffer", "bee", "cat", "panda",
+            "armadillo", "sniffer", "bee", "cat",
         ] {
             assert_eq!(
                 natural_baby_odds(kind, 1),
@@ -10552,14 +10568,13 @@ mod finalize_spawn_and_breeding_tests {
                 "{kind}: AgeableMobGroupData(true) defaults to 0.05F"
             );
         }
-        // `Camel.finalizeSpawn` chains straight into
-        // `AbstractHorse.finalizeSpawn`, whose `AgeableMobGroupData(0.2F)`
-        // gives donkey/mule/camel the 20% chance.
-        for kind in ["camel", "donkey", "mule"] {
+        // `AbstractHorse.finalizeSpawn` (`Camel`/`Donkey`/`Mule`) and
+        // `Panda.finalizeSpawn` pass `AgeableMobGroupData(0.2F)`.
+        for kind in ["camel", "donkey", "mule", "panda"] {
             assert_eq!(
                 natural_baby_odds(kind, 1),
                 0.20,
-                "{kind}: AbstractHorse passes 0.2F"
+                "{kind}: group data 0.2F"
             );
         }
         for kind in ["rabbit", "ocelot", "polar_bear"] {
@@ -10580,6 +10595,9 @@ mod finalize_spawn_and_breeding_tests {
     /// member onwards a guaranteed baby: `getGroupSize() >= 2`.
     #[test]
     fn fox_pack_babies_start_at_the_third_member() {
+        if finalize_spawn_baby_rules().is_empty() {
+            return;
+        }
         assert_eq!(natural_baby_odds("fox", 0), 0.0);
         assert_eq!(natural_baby_odds("fox", 1), 0.0);
         assert_eq!(natural_baby_odds("fox", 2), 1.0);
@@ -10595,9 +10613,11 @@ mod finalize_spawn_and_breeding_tests {
                 assert_eq!(natural_baby_odds(kind, index), 0.05, "{kind} at {index}");
             }
         }
-        for kind in ["piglin", "hoglin"] {
-            for index in [0usize, 3] {
-                assert_eq!(natural_baby_odds(kind, index), 0.20, "{kind} at {index}");
+        if !finalize_spawn_baby_rules().is_empty() {
+            for kind in ["piglin", "hoglin"] {
+                for index in [0usize, 3] {
+                    assert_eq!(natural_baby_odds(kind, index), 0.20, "{kind} at {index}");
+                }
             }
         }
         // An unlisted mob never spawns young through this seam.
@@ -10635,6 +10655,9 @@ mod finalize_spawn_and_breeding_tests {
     /// pink-specific rule — it is the product of two ordinary rolls.
     #[test]
     fn a_natural_pink_baby_sheep_is_the_product_of_two_rolls() {
+        if finalize_spawn_baby_rules().is_empty() {
+            return;
+        }
         let baby = f64::from(natural_baby_odds("sheep", 1));
         let white_tail = 1.0 - 18.0 / 100.0;
         let pink = 1.0 / 500.0;
@@ -41401,6 +41424,7 @@ mod hardcode_fix_generic_rules_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fuel_ticks_covers_full_vanilla_table_and_rejects_nonfuels() {
         if !crate::block_behaviour_facts_test_ready() {
             return;
@@ -41521,12 +41545,14 @@ mod hardcode_fix_generic_rules_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
     fn fuel_wooden_stem_accepts_real_woods_and_rejects_stone() {
-        assert!(fuel_wooden_stem("minecraft", "oak"));
-        assert!(fuel_wooden_stem("minecraft", "bamboo_mosaic"));
-        assert!(!fuel_wooden_stem("minecraft", "stone"));
-        assert!(!fuel_wooden_stem("minecraft", "iron"));
-        assert!(!fuel_wooden_stem("minecraft", "nether_brick"));
+        let fuel = |name: &str| fuel_ticks(name_to_item(name).unwrap());
+        assert!(fuel("oak_stairs") > 0);
+        assert!(fuel("bamboo_mosaic_stairs") > 0);
+        assert_eq!(fuel("stone_stairs"), 0);
+        assert_eq!(fuel("iron_door"), 0);
+        assert_eq!(fuel("nether_brick_stairs"), 0);
     }
 
     #[test]

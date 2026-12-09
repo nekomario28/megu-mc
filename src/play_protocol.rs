@@ -4327,7 +4327,7 @@ thread_local! {
 fn entity_tracking_range(etype: i64) -> u32 {
     static RANGES: OnceLock<Vec<u32>> = OnceLock::new();
     let ranges = RANGES.get_or_init(|| {
-        ENTITY_REGISTRY_1211
+        entity_registry_1211()
             .iter()
             .map(|spec| client_tracking_range_chunks(spec.name))
             .collect()
@@ -20810,7 +20810,7 @@ fn place_painting(
         return false;
     }
     let mut fitting: Vec<&'static PaintingVariantSpec> = Vec::new();
-    for variant in &PAINTING_VARIANTS_1211 {
+    for variant in painting_variants_1211() {
         if painting_wall_fits(reg, dim, clicked, face, variant) {
             fitting.push(variant);
         }
@@ -25649,17 +25649,23 @@ mod decoration_placement_tests {
         assert_eq!(painting_span(4), (-1, 2));
         // A 1x1 variant is centred on its anchor cell, pulled `0.46875` toward
         // the wall it hangs on.
+        let one_by_one = PaintingVariantSpec {
+            name: "alban",
+            width: 1,
+            height: 1,
+        };
         assert_eq!(
-            painting_centre((0, 70, 1), 2, &PAINTING_VARIANTS_1211[0]),
+            painting_centre((0, 70, 1), 2, &one_by_one),
             (0.5, 70.5, 1.5 + 0.46875)
         );
         // `offsetForPaintingSize` shifts an even span by half a block.
-        let even = PAINTING_VARIANTS_1211
-            .iter()
-            .find(|variant| variant.width == 2 && variant.height == 1)
-            .expect("2x1 painting");
+        let even = PaintingVariantSpec {
+            name: "courbet",
+            width: 2,
+            height: 1,
+        };
         assert_eq!(
-            painting_centre((0, 70, 1), 2, even),
+            painting_centre((0, 70, 1), 2, &even),
             (1.0, 70.5, 1.5 + 0.46875)
         );
         // `floor((wrapDegrees(rotation - 180) + 22.5) / 45) * 45`.
@@ -25672,13 +25678,16 @@ mod decoration_placement_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn painting_variant_selection_matches_the_wall_rectangle() {
+        if painting_variants_1211().is_empty() {
+            return;
+        }
         let _guard = world_guard();
         let reg = crate::block_registry::breg().expect("block registry");
         let clicked = (0, 70, 0);
         // A single support block: only 1x1 variants fit, so the centre offset is
         // zero on both axes.
         set_block_dim(DimId::Overworld, 0, 70, 0, name_to_state("stone").unwrap());
-        let one_by_one = PAINTING_VARIANTS_1211
+        let one_by_one = painting_variants_1211()
             .iter()
             .filter(|variant| painting_wall_fits(reg, DimId::Overworld, clicked, 2, variant))
             .map(|variant| variant.name)
