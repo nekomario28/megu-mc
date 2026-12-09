@@ -10088,6 +10088,23 @@ fn attr_default(name: &str) -> f64 {
 /// `btn.dV` — the pure registry `defaultValue` with no overrides.
 fn attr_instance_default(key: &str, name: &str) -> f64 {
     if !key.starts_with("p:") {
+        if name == "generic.max_health" {
+            if let Some(eid) = key
+                .strip_prefix("e:")
+                .or_else(|| key.strip_prefix("m:"))
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                if let Some(max_hp) = lk(mobs())
+                    .iter()
+                    .find(|m| m.eid == eid)
+                    .and_then(|m| entity_spec_by_id(m.etype))
+                    .map(|spec| f64::from(spec.max_health))
+                    .filter(|hp| *hp > 0.0)
+                {
+                    return max_hp;
+                }
+            }
+        }
         if let Some(spec) = vanilla_attr_spec(name) {
             return spec.default;
         }

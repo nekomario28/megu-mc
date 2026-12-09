@@ -2231,6 +2231,17 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             NbtString::text("CookTime"),
             ExecTag::Short((furnace.progress * GAME_TICKS_PER_TICK as i32) as i16),
         );
+        let cook_total = if furnace.cook_total > 0 {
+            furnace.cook_total
+        } else if furnace.input.1 > 0 {
+            furnace_total_ticks(key, furnace.input.0)
+        } else {
+            0
+        };
+        fields.insert(
+            NbtString::text("CookTimeTotal"),
+            ExecTag::Short((cook_total * GAME_TICKS_PER_TICK as i32) as i16),
+        );
         return Some(ExecTag::Compound(fields));
     }
     if let Some(stand) = live_brewing_stands()

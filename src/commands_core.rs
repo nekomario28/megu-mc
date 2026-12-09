@@ -6159,6 +6159,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         .load(Ordering::Relaxed)
         .clamp(1, i32::MAX) as usize;
     with_save_guard(|| {
+        let mut cloned_block_entities: Vec<((i32, i32, i32), ExecTag)> = Vec::new();
         let changes = if cmd == "fill" {
             let fill = parse_fill_command(args, origin, modification_block_state)?;
             check_modification_bounds(dim, fill.from)?;
@@ -6184,7 +6185,13 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     block_modification_error(BlockModificationError::DestinationOverflow)
                 })?;
             check_modification_bounds(dim, far_corner)?;
-            eval_clone(
+            let dest_box = ModificationBox::between(clone.destination, far_corner);
+            let clone_offset = (
+                dest_box.min.0 - source.min.0,
+                dest_box.min.1 - source.min.1,
+                dest_box.min.2 - source.min.2,
+            );
+            let evaluated = eval_clone(
                 clone.from,
                 clone.to,
                 clone.destination,
@@ -6201,7 +6208,52 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                         state
                     }
                 },
-            )
+            );
+            if let Ok(ref mods) = evaluated {
+                for m in mods {
+                    let (dx, dy, dz) = m.pos;
+                    let in_dest = (dest_box.min.0..=dest_box.max.0).contains(&dx)
+                        && (dest_box.min.1..=dest_box.max.1).contains(&dy)
+                        && (dest_box.min.2..=dest_box.max.2).contains(&dz);
+                    if !in_dest {
+                        continue;
+                    }
+                    let src_pos = (
+                        dx - clone_offset.0,
+                        dy - clone_offset.1,
+                        dz - clone_offset.2,
+                    );
+                    let src_key = (dim, src_pos.0, src_pos.1, src_pos.2);
+                    let ov = data_block_overrides()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&src_key)
+                        .cloned();
+                    let live = execute_block_data(dim, src_pos);
+                    let merged = match (ov, live) {
+                        (Some(mut base), Some(ExecTag::Compound(live_fields))) => {
+                            if let ExecTag::Compound(base_fields) = &mut base {
+                                for (k, v) in live_fields {
+                                    base_fields.insert(k, v);
+                                }
+                            }
+                            Some(base)
+                        }
+                        (Some(base), _) => Some(base),
+                        (None, Some(live)) => Some(live),
+                        (None, None) => None,
+                    };
+                    if let Some(mut tag) = merged {
+                        if let ExecTag::Compound(fields) = &mut tag {
+                            fields.insert(NbtString::text("x"), ExecTag::Int(dx));
+                            fields.insert(NbtString::text("y"), ExecTag::Int(dy));
+                            fields.insert(NbtString::text("z"), ExecTag::Int(dz));
+                        }
+                        cloned_block_entities.push((m.pos, tag));
+                    }
+                }
+            }
+            evaluated
         }
         .map_err(block_modification_error)?;
         let count = changes.len();
@@ -6256,6 +6308,11 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 state,
                 TICK.load(Ordering::Relaxed),
             );
+        }
+        for (dest_pos, tag) in cloned_block_entities {
+            data_sync_block_items(dim, dest_pos, &tag);
+            data_sync_live_block_entity(dim, dest_pos, &tag);
+            update_neighbour_for_output_signal(dim, dest_pos);
         }
         // Vanilla FillCommand/CloneCommand run blockUpdated in a second pass
         // after all cells in the box have been written. `updateShape` /
@@ -13009,6 +13066,21 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     continue;
                                 }
                                 let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
+                                if let Some(ec_slot) = slot_sp
+                                    .strip_prefix("enderchest.")
+                                    .and_then(|s| s.parse::<i16>().ok())
+                                    .filter(|s| (0..27).contains(s))
+                                {
+                                    let mut map = chests().lock().unwrap_or_else(|e| e.into_inner());
+                                    let entry = map.entry(ender_container_key(&c.uuid)).or_default();
+                                    if item == 0 || cnt == 0 {
+                                        entry.remove(&ec_slot);
+                                    } else {
+                                        entry.insert(ec_slot, (item, cnt, comps.clone()));
+                                    }
+                                    done += 1;
+                                    continue;
+                                }
                                 let Some(slot) = slot_of(slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner())) else { continue };
                                 {
                                     let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());

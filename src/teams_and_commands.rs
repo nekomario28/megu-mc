@@ -2284,7 +2284,7 @@ fn tick_command(args: &[&str]) -> String {
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
-            "The game is no longer frozen".to_owned()
+            "The game is running normally".to_owned()
         }
         Some("step") => {
             if args.get(1) == Some(&"stop") {
@@ -2484,7 +2484,7 @@ fn ride_dismount(target: &ExecuteEntity) -> String {
     if let ExecuteEntity::Player(player) = target {
         // The C2S-dismount path already re-seats + broadcasts to trackers.
         player_dismount(player, true);
-        return "No longer riding".into();
+        return format!("{} stopped riding", target.score_holder());
     }
     let Some(at) = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.dismount(target.id()) else {
         return "Not riding anything".into();
@@ -2499,7 +2499,7 @@ fn ride_dismount(target: &ExecuteEntity) -> String {
         .registry
         .encode_set_passengers(vehicle);
     broadcast_seen(vehicle, |_c| (0x5f, packet.clone()));
-    "No longer riding".into()
+    format!("{} stopped riding", target.score_holder())
 }
 
 fn ride_command(ctx: &CmdCtx, args: &[&str]) -> String {
@@ -3259,6 +3259,14 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
             put("ArmorItems", data_armor_items(&inv));
             put("HandItems", data_hand_items(&inv, held));
+            drop(inv);
+            let ender_items = chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ender_container_key(&player.uuid))
+                .map(stacks_to_items_nbt)
+                .unwrap_or_else(|| ExecTag::List(10, Vec::new()));
+            put("EnderItems", ender_items);
         }
         ExecuteEntity::Mob(mob) => {
             let spec = entity_spec_by_id(mob.etype);
@@ -4209,12 +4217,25 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
     match target {
         DataTarget::Block(dim, pos @ (x, y, z)) => {
             let key = (*dim, *x, *y, *z);
-            let mut root = data_block_overrides()
+            let ov = data_block_overrides()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&key)
-                .cloned()
-                .or_else(|| execute_block_data(*dim, *pos));
+                .cloned();
+            let live = execute_block_data(*dim, *pos);
+            let mut root = match (ov, live) {
+                (Some(mut base), Some(ExecTag::Compound(live_fields))) => {
+                    if let ExecTag::Compound(base_fields) = &mut base {
+                        for (k, v) in live_fields {
+                            base_fields.insert(k, v);
+                        }
+                    }
+                    Some(base)
+                }
+                (Some(base), _) => Some(base),
+                (None, Some(live)) => Some(live),
+                (None, None) => None,
+            };
             let Some(root) = root.as_mut() else {
                 return Err("The target block is not a block entity".to_owned());
             };
@@ -4306,6 +4327,30 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     ExecuteEntity::Mob(mob) => *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = motion,
                     _ => extra(entity, name, value),
                 }
+            }
+        }
+        "Saddle" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                let saddled = data_nbt_f64(value).is_some_and(|v| v != 0.0);
+                {
+                    let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    if saddled {
+                        if guard.len() < MAX_SADDLED_MOBS || guard.contains(&mob.eid) {
+                            guard.insert(mob.eid);
+                        }
+                    } else {
+                        guard.remove(&mob.eid);
+                    }
+                }
+                if let Some(meta_idx) = match entity_spec_by_id(mob.etype).map(|s| s.name) {
+                    Some("minecraft:pig") => Some(17u8),
+                    Some("minecraft:strider") => Some(19u8),
+                    _ => None,
+                } {
+                    broadcast_mob_meta(mob.eid, meta_idx, MetaValue::Boolean(saddled));
+                }
+            } else {
+                extra(entity, name, value);
             }
         }
         "Health" => {
@@ -4990,15 +5035,21 @@ fn data_get(
 /// shows exactly what `/data` reports; its removal empties the container.
 fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
     let key = (dim, x, y, z);
-    let furnace = dim == DimId::Overworld && is_furnace_at(x, y, z);
+    let state = block_at_dim(dim, x, y, z);
+    if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:brewing_stand") {
+        return;
+    }
+    let furnace = is_furnace_at_dim(dim, x, y, z);
     match root.get("Items") {
         Some(items) => {
             if let Ok(mut slots) = items_nbt_to_stacks(items) {
                 if furnace {
                     if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                        let old_input = f.input.clone();
                         f.input = slots.remove(&0).unwrap_or_default();
                         f.fuel = slots.remove(&1).unwrap_or_default();
                         f.output = slots.remove(&2).unwrap_or_default();
+                        furnace_input_settled(f, key, &old_input);
                         wake_furnace_at(dim, x, y, z);
                     }
                 } else {
@@ -5015,9 +5066,11 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
             // anything; `furnace_slots` reports the non-empty slots.
             if furnace && !furnace_slots((x, y, z)).is_empty() {
                 if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                    let old_input = f.input.clone();
                     f.input = (0, 0, Vec::new());
                     f.fuel = (0, 0, Vec::new());
                     f.output = (0, 0, Vec::new());
+                    furnace_input_settled(f, key, &old_input);
                     wake_furnace_at(dim, x, y, z);
                 }
             }
@@ -5036,6 +5089,14 @@ fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) 
     let Some(reg) = breg() else { return };
     let state = block_at_dim(dim, x, y, z);
     let key = (dim, x, y, z);
+    if reg.name_of(state) == "minecraft:brewing_stand" {
+        hydrate_live_brewing_stand_from_nbt(key, fields);
+        return;
+    }
+    if furnace_named(state) {
+        hydrate_furnace_from_nbt(key, fields);
+        return;
+    }
     if is_sign_block_state(state) {
         let _ = restore_live_block_entity(key, root);
         return;
@@ -7864,13 +7925,7 @@ fn modifier_id_valid(id: &str) -> bool {
 /// The stored base (or Vanilla default) for `base get` — equipment and
 /// command modifiers stay out of it, matching `AttributeInstance.getBase`.
 fn attr_base_of(key: &str, name: &str) -> f64 {
-    attrs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .and_then(|m| m.get(name))
-        .copied()
-        .unwrap_or_else(|| attr_default(name))
+    attr_base_value(key, name)
 }
 
 /// Vanilla `AttributeInstance.calculateValue` over the command modifier set,
@@ -9748,7 +9803,7 @@ mod p3_parity_tests {
             p3_run(&ctx, "/ride p3rider mount p3rider"),
             "Entity cannot ride itself"
         );
-        assert_eq!(p3_run(&ctx, "/ride p3rider dismount"), "No longer riding");
+        assert_eq!(p3_run(&ctx, "/ride p3rider dismount"), "p3rider stopped riding");
         assert!(vehicle_of(player.eid).is_none());
         assert_eq!(p3_run(&ctx, "/ride p3rider dismount"), "Not riding anything");
 

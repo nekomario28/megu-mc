@@ -1390,7 +1390,7 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
     assert_eq!(TICK_IDX.load(Ordering::Relaxed), before + 1, "step budget runs one tick");
     game_tick(|_, tick| tick());
     assert_eq!(TICK_IDX.load(Ordering::Relaxed), before + 1, "budget exhausted");
-    assert_eq!(run("/tick unfreeze"), "The game is no longer frozen");
+    assert_eq!(run("/tick unfreeze"), "The game is running normally");
 
     // /locate and /random dispatch (found-or-not is world-dependent).
     let located = run("/locate biome minecraft:plains");

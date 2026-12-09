@@ -24360,6 +24360,70 @@ fn note_doors_dim(dim: DimId, x: i32, y: i32, z: i32) {
     }
 }
 
+/// Bed halves are a paired shape: when the cell on a half's pairing side stops
+/// being the same bed's opposite part it breaks (vanilla `BedBlock.updateShape`).
+fn note_beds_dim(dim: DimId, x: i32, y: i32, z: i32) {
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let changed = block_at_dim(dim, x, y, z);
+    let changed_name = reg.name_of(changed);
+    let changed_part = reg.get_prop(changed, "part");
+    for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+        let (qx, qz) = (x + dx, z + dz);
+        let st = block_at_dim(dim, qx, y, qz);
+        if !reg.in_tag(st, "minecraft:beds") {
+            continue;
+        }
+        let Some(part) = reg.get_prop(st, "part") else {
+            continue;
+        };
+        let Some(facing) = reg.get_prop(st, "facing") else {
+            continue;
+        };
+        // In vanilla, `facing` points from foot toward head.
+        let (fx, fz) = match facing.as_str() {
+            "north" => (0, -1),
+            "south" => (0, 1),
+            "west" => (-1, 0),
+            "east" => (1, 0),
+            _ => continue,
+        };
+        let (px, pz, want_part) = match part.as_str() {
+            "foot" => (qx + fx, qz + fz, "head"),
+            "head" => (qx - fx, qz - fz, "foot"),
+            _ => continue,
+        };
+        if (px, pz) != (x, z) {
+            continue;
+        }
+        let name = reg.name_of(st);
+        let intact = changed_name == name && changed_part.as_deref() == Some(want_part);
+        if !intact && set_block_if_dim(dim, qx, y, qz, 0, Some(st)) {
+            note_block_update_dim(dim, qx, y, qz, 0);
+            if part == "head" {
+                if let Some(item) = reg
+                    .block_drop(st)
+                    .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
+                {
+                    drop_spawn_scattered(
+                        dim,
+                        qx as f64 + 0.5,
+                        y as f64 + 0.5,
+                        qz as f64 + 0.5,
+                        item,
+                        1,
+                        Vec::new(),
+                        0,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Vanilla `CoralBlock` / `BaseCoralPlantTypeBlock`: when a living coral block
 /// is placed or loses adjacent water, schedule its dry-out tick 60..100 GT out
 /// (`60 + random.nextInt(40)`).
@@ -24395,6 +24459,7 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     note_fragile_supports_dim(dim, x, y, z);
     note_connected_shapes_dim(dim, x, y, z);
     note_doors_dim(dim, x, y, z);
+    note_beds_dim(dim, x, y, z);
     note_coral_dry_out(dim, x, y, z);
     // Vanilla `NoteBlock.updateShape`: refresh a note block's instrument when
     // placed or when the block directly below (instrument base) or above (mob
