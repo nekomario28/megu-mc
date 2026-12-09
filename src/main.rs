@@ -5222,11 +5222,28 @@ struct CanonicalMobSpawn<'a> {
 /// `PersistenceRequired`, `CustomName`, `Items`, etc.), and optionally
 /// broadcasts `S2C_ADD_ENTITY` + initial metadata/equipment synchronously.
 fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
+    let is_slime_kind = etype_is(spec.etype, "slime") || etype_is(spec.etype, "magma_cube");
+    let nbt_slime_edge: Option<u32> = if is_slime_kind {
+        spec.nbt
+            .and_then(|tag| tag.get("Size"))
+            .and_then(data_nbt_f64)
+            .map(|v| (v as i32).clamp(0, 127) as u32 + 1)
+    } else {
+        None
+    };
+    let slime_size = spec.slime_size.or_else(|| {
+        nbt_slime_edge.map(|edge| match edge {
+            1 => SlimeSize::Small,
+            2 => SlimeSize::Medium,
+            _ => SlimeSize::Large,
+        })
+    });
     let hp = spec.hp.unwrap_or_else(|| {
         spec.nbt
             .and_then(|tag| tag.get("Health"))
             .and_then(data_nbt_f64)
             .map(|v| v as f32)
+            .or_else(|| nbt_slime_edge.map(|edge| (edge * edge) as f32))
             .unwrap_or_else(|| {
                 entity_spec_by_id(spec.etype)
                     .filter(|s| s.max_health > 0.0)
@@ -5247,7 +5264,7 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         if live.len() >= MOB_CAP {
             return None;
         }
-        let mob = new_live_mob(spec.etype, spec.dim, spec.pos, hp, spec.slime_size);
+        let mob = new_live_mob(spec.etype, spec.dim, spec.pos, hp, slime_size);
         if spec.register_despawn {
             register_live_mob_for_despawn(&mut live, mob.clone());
         } else {
@@ -20982,8 +20999,9 @@ fn schedule_daylight_detector_tick(dim: DimId, pos: RsPos, state: u32) {
     let Some(block_id) = breg().and_then(|reg| reg.block_id_of(state)) else {
         return;
     };
-    let delay = 20 - (WORLD_TIME.load(Ordering::Relaxed) % 20);
     let now = TICK_IDX.load(Ordering::Relaxed);
+    let game_time = now.saturating_mul(u64::from(GAME_TICKS_PER_TICK));
+    let delay = 20 - (game_time % 20);
     let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
     let rs = dimensions.entry(dim).or_default();
     let key = (pos, block_id as u32);

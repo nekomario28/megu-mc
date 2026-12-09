@@ -12740,6 +12740,72 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     dim,
                     &[(eid, x, y, z, value.clamp(1, i16::MAX as i32) as i16)],
                 );
+            } else if let Some(arrow_kind) =
+                entity_spec_by_id(etype).and_then(|spec| match spec.name {
+                    "minecraft:arrow" => Some(0u8),
+                    "minecraft:spectral_arrow" => Some(2u8),
+                    _ => None,
+                })
+            {
+                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                let [dx, dy, dz] = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Motion"))
+                    .and_then(data_nbt_vec3)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let dmg_base = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("damage"))
+                    .and_then(data_nbt_f64)
+                    .map_or(2.0f32, |v| v.clamp(0.0, 1000.0) as f32);
+                let kind_name = if arrow_kind == 2 {
+                    "minecraft:spectral_arrow"
+                } else {
+                    "minecraft:arrow"
+                };
+                let ret_item = name_to_item(kind_name).unwrap_or(0);
+                arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+                    eid,
+                    owner: -1,
+                    x,
+                    y,
+                    z,
+                    dx,
+                    dy,
+                    dz,
+                    ttl: server_ticks(ARROW_TTL_GT) as i32,
+                    dmg: dmg_base,
+                    dmg_base,
+                    fire: 0,
+                    punch: 0,
+                    kind: arrow_kind,
+                    loy: 0,
+                    ret_item,
+                    ret_comps: Vec::new(),
+                    pierce: 0,
+                    last_hit: -1,
+                    stuck: false,
+                    crit: false,
+                    shake: 0,
+                    pickup: 1,
+                });
+                set_entity_dim(eid, dim);
+                let sp = spawn_entity_pkt(eid, etype as u32, x, y, z, 0.0, 0.0, 0);
+                broadcast_near(dim, x, y, z, -1, |_c| (0x01, sp.clone()));
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: kind_name,
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            data_apply_entity_field(&entity, &name, value);
+                        }
+                    }
+                }
             } else if let Some(proj_kind) = entity_spec_by_id(etype).and_then(|spec| match spec.name {
                 "minecraft:fireball" => Some(MobProjectileKind::GhastFireball),
                 "minecraft:small_fireball" => Some(MobProjectileKind::SmallFireball),
@@ -12947,7 +13013,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             }
             for c in &resync { held_slot_resync(c); }
             record_command_result(done);
-            format!("Enchanted {} item(s)", done)
+            match done {
+                0 => "Nothing changed. The target doesn't hold an item or the enchantment could not be applied".into(),
+                1 => format!("Applied enchantment {en_name} to {}'s item", resync[0].name),
+                n => format!("Applied enchantment {en_name} to {n} entities"),
+            }
         }
         "item" => {
             // /item modify|replace entity <sel> <slot> <modifier|with item>
