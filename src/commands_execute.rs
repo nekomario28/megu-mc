@@ -2233,6 +2233,55 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         );
         return Some(ExecTag::Compound(fields));
     }
+    if let Some(stand) = live_brewing_stands()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        let slots: HashMap<i16, Stack> = stand
+            .menu
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as i16, s.clone()))
+            .collect();
+        let mut fields = block_full_name
+            .as_deref()
+            .and_then(|full| vanilla_block_entity_defaults().get(full))
+            .cloned()
+            .unwrap_or_default();
+        fields.insert(NbtString::text("Items"), stacks_to_items_nbt(&slots));
+        fields.insert(
+            NbtString::text("Fuel"),
+            ExecTag::Byte(stand.stand.fuel as i8),
+        );
+        fields.insert(
+            NbtString::text("BrewTime"),
+            ExecTag::Short(stand.stand.brew_time as i16),
+        );
+        return Some(ExecTag::Compound(fields));
+    }
+    if matches!(
+        block_full_name.as_deref(),
+        Some("minecraft:beehive" | "minecraft:bee_nest")
+    ) {
+        let existing = lock_world_block_entities()
+            .get(&key)
+            .and_then(|be| match be {
+                VanillaBlockEntity::Beehive(hive) => Some(hive.to_nbt()),
+                _ => None,
+            });
+        if let Some(ExecTag::Compound(mut fields)) = existing {
+            fields.insert(
+                NbtString::text("id"),
+                ExecTag::String(NbtString::text("minecraft:beehive")),
+            );
+            fields
+                .entry(NbtString::text("bees"))
+                .or_insert_with(|| ExecTag::List(10, Vec::new()));
+            return Some(ExecTag::Compound(fields));
+        }
+    }
     if let Some(slots) = chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::Block(key)) {
         let mut fields = block_full_name
             .as_deref()

@@ -1346,16 +1346,23 @@ impl BeehiveState {
             for entry in entries {
                 let entity_data = entry.get("entity_data")?;
                 let entity_id = block_entity_str_field(entity_data, "id")?;
-                let has_nectar = match entry.get("has_nectar") {
+                let has_nectar = match entry
+                    .get("has_nectar")
+                    .or_else(|| entity_data.get("HasNectar"))
+                {
                     None => false,
                     Some(value) => nbt_int_val(value)? != 0,
                 };
+                let min_ticks = match entry
+                    .get("min_ticks_in_hive")
+                    .or_else(|| entry.get("min_occupation_ticks"))
+                {
+                    None => 0,
+                    Some(value) => nbt_int_val(value)?,
+                };
                 state.occupants.push(BeeOccupant {
                     entity_id,
-                    min_occupation_ticks: u32::try_from(
-                        be_num(entry, "min_occupation_ticks", 0)?,
-                    )
-                    .ok()?,
+                    min_occupation_ticks: u32::try_from(min_ticks).ok()?,
                     ticks_in_hive: u32::try_from(be_num(entry, "ticks_in_hive", 0)?).ok()?,
                     has_nectar,
                 });

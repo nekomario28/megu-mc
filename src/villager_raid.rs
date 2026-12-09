@@ -3244,7 +3244,8 @@ pub(crate) fn villager_raid_interact_mob(
         }
         "zombie_villager" if item == "golden_apple" => {
             let now = TICK.load(Ordering::Relaxed);
-            let weakened = live_mob_states()
+            let weakness_id = live_effect_id("weakness");
+            let weakened_potion = live_mob_states()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&mob_eid)
@@ -3253,7 +3254,14 @@ pub(crate) fn villager_raid_interact_mob(
                         *effect == WitchPotion::Weakness && *until > now
                     })
                 });
-            if !weakened {
+            let weakened_effect = weakness_id.is_some_and(|wid| {
+                mob_effects()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob_eid)
+                    .is_some_and(|effs| effs.iter().any(|e| e.id == wid && e.left > 0))
+            });
+            if !weakened_potion && !weakened_effect {
                 return None;
             }
             let owner = client_snapshot()
@@ -3279,6 +3287,15 @@ pub(crate) fn villager_raid_interact_mob(
             );
             if let Some(state) = live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&mob_eid) {
                 state.potions.retain(|(effect, _)| *effect != WitchPotion::Weakness);
+            }
+            if let Some(wid) = weakness_id {
+                if let Some(effs) = mob_effects()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&mob_eid)
+                {
+                    effs.retain(|e| e.id != wid);
+                }
             }
             // The cross-file outcome contract has no zombie-curing variant yet;
             // this variant carries the same consume-one-held-item consequence.
@@ -4675,10 +4692,13 @@ fn live_utility_mob_tick(tick: u64) {
             // tag carries the nether biomes, so no dimension shortcut is
             // needed. Snow trail placement runs every tick in non-melting
             // biomes when `mobGriefing` is enabled and the block below is solid.
-            let hot = worldgen::with_gen_dim(mob.dim, |g| {
-                g.biome_name_at(bx, by, bz)
-                    .is_some_and(|name| biome_tag_contains("snow_golem_melts", &name))
-            }).unwrap_or(false);
+            let hot = effective_biome_name(
+                mob.dim,
+                bx.div_euclid(4),
+                by.div_euclid(4),
+                bz.div_euclid(4),
+            )
+            .is_some_and(|name| biome_tag_contains("snow_golem_melts", &name));
             let snow_here = !hot
                 && reg.is_air(block_at_dim(mob.dim, bx, by, bz))
                 && reg.is_solid(block_at_dim(mob.dim, bx, by - 1, bz))
@@ -6104,6 +6124,8 @@ struct VillagerStores {
     zombie_data: Registry<i32, ZombieVillagerData>,
     /// Entity ids of villagers that converted to zombies this session.
     converted: OnceLock<Mutex<HashSet<i32>>>,
+    /// Ground-picked breeding food inventory (up to 8 slots) per live villager.
+    inventories: Registry<i32, Vec<Stack>>,
 }
 
 fn villager_stores() -> &'static VillagerStores {
@@ -6114,7 +6136,12 @@ fn villager_stores() -> &'static VillagerStores {
         traders: OnceLock::new(),
         zombie_data: OnceLock::new(),
         converted: OnceLock::new(),
+        inventories: OnceLock::new(),
     })
+}
+
+fn live_villager_inventories() -> &'static LockedMap<i32, Vec<Stack>> {
+    villager_stores().inventories.get_or_init(Mutex::default)
 }
 
 fn live_villager_family_states() -> &'static LockedMap<i32, VillagerFamilyState> {
@@ -6443,9 +6470,256 @@ fn live_villager_tick(tick: u64) {
         }
     }
 
+    live_villager_collect_food(&live);
     if tick.is_multiple_of(20) && live.len() >= 2 {
         live_villager_breeding(&live);
     }
+}
+
+fn villager_pickup_food_points(item_id: i64) -> i32 {
+    let Some(name) = item_to_name(item_id) else {
+        return 0;
+    };
+    match name.trim_start_matches("minecraft:") {
+        "bread" => villager_food_points(1, 0, 0, 0),
+        "carrot" => villager_food_points(0, 1, 0, 0),
+        "potato" => villager_food_points(0, 0, 1, 0),
+        "beetroot" => villager_food_points(0, 0, 0, 1),
+        _ => 0,
+    }
+}
+
+fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
+    if !world_griefing_enabled() || live.is_empty() {
+        return;
+    }
+    let live_eids: HashSet<i32> = live.iter().map(|&(eid, ..)| eid).collect();
+    {
+        let mut invs = village_lock(live_villager_inventories());
+        invs.retain(|eid, _| live_eids.contains(eid));
+    }
+    let adult_eids: HashSet<i32> = {
+        let family = village_lock(live_villager_family_states());
+        live.iter()
+            .filter(|&&(eid, ..)| family.get(&eid).is_none_or(|st| st.age_ticks >= 0))
+            .map(|&(eid, ..)| eid)
+            .collect()
+    };
+    if adult_eids.is_empty() {
+        return;
+    }
+    let positions: Vec<(i32, DimId, [f64; 3])> = {
+        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        current
+            .iter()
+            .filter(|m| adult_eids.contains(&m.eid) && village_mob_alive(m))
+            .map(|m| {
+                let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                (m.eid, m.dim, [x, y, z])
+            })
+            .collect()
+    };
+    for (eid, dim, at) in positions {
+        let picked = with_save_guard(|| {
+            let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let idx = ground.iter().position(|drop| {
+                dim == DimId::Overworld
+                    && drop.target.is_none()
+                    && drop.pickup_delay_elapsed()
+                    && drop.cnt > 0
+                    && villager_pickup_food_points(drop.item) > 0
+                    && (drop.x - at[0]).powi(2)
+                        + (drop.y - at[1]).powi(2)
+                        + (drop.z - at[2]).powi(2)
+                        < 2.0_f64.powi(2)
+            })?;
+            let drop = &ground[idx];
+            let stack: Stack = (drop.item, drop.cnt, drop.comps.clone());
+            let drop_eid = drop.eid;
+            let count = drop.cnt;
+            let pts_each = villager_pickup_food_points(drop.item);
+            ground.remove(idx);
+            Some((drop_eid, count, stack, pts_each * i32::from(count)))
+        });
+        let Some((drop_eid, count, stack, points)) = picked else {
+            continue;
+        };
+        {
+            let mut invs = village_lock(live_villager_inventories());
+            let slots = invs.entry(eid).or_default();
+            let mut rem = stack.1;
+            for existing in slots.iter_mut() {
+                if existing.0 == stack.0 && existing.2 == stack.2 && existing.1 < 64 {
+                    let take = rem.min(64 - existing.1);
+                    existing.1 += take;
+                    rem -= take;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+            if rem > 0 && slots.len() < 8 {
+                slots.push((stack.0, rem, stack.2));
+            }
+        }
+        {
+            let mut family = village_lock(live_villager_family_states());
+            family.entry(eid).or_default().food_points += points;
+        }
+        broadcast_seen(drop_eid, |_c| (0x6f, collect_pkt(drop_eid, eid, count)));
+        broadcast_seen_destroy(drop_eid);
+    }
+}
+
+pub(crate) fn live_villager_inventory_nbt(eid: i32) -> Option<ExecTag> {
+    let invs = village_lock(live_villager_inventories());
+    let slots = invs.get(&eid)?;
+    if slots.is_empty() {
+        return None;
+    }
+    let items: Vec<ExecTag> = slots
+        .iter()
+        .filter(|s| s.1 > 0)
+        .filter_map(|s| data_item_nbt(Some(s)))
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(ExecTag::List(10, items))
+    }
+}
+
+pub(crate) fn try_zombify_killed_villager(
+    villager_eid: i32,
+    dim: DimId,
+    pos: (f64, f64, f64),
+) -> bool {
+    let pct = zombie_villager_conversion_percent(raid_difficulty());
+    if pct == 0 || (pct < 100 && world_rng::next_below(100) >= u32::from(pct)) {
+        return false;
+    }
+    let (profession, mod_profession, xp, offers) = {
+        let mut villagers = village_lock(live_villagers());
+        villagers
+            .remove(&villager_eid)
+            .map(|v| (v.profession, None, v.villager_xp, v.offers))
+            .unwrap_or((VillagerProfession::None, None, 0, Vec::new()))
+    };
+    let age_ticks = {
+        let mut family = village_lock(live_villager_family_states());
+        family.remove(&villager_eid).map_or(0, |st| st.age_ticks)
+    };
+    let Some(zombie) = live_spawn_named(
+        dim,
+        "minecraft:zombie_villager",
+        (pos.0, pos.1, pos.2, 0.0, 0.0),
+    ) else {
+        return false;
+    };
+    live_zombie_villager_data()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            zombie.eid,
+            (profession, mod_profession, xp, offers, age_ticks),
+        );
+    true
+}
+
+pub(crate) fn live_zombie_villager_nbt_data(eid: i32) -> (i32, Option<(String, i32)>) {
+    if let Some(cure) = live_zombie_villager_cures()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+    {
+        return (
+            i32::from(cure.ticks_left),
+            Some((
+                format!("minecraft:{}", cure.profession.id()),
+                VillagerLevel::from_xp(cure.villager_xp) as i32,
+            )),
+        );
+    }
+    if let Some((prof, _, xp, _, _)) = live_zombie_villager_data()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+    {
+        return (
+            -1,
+            Some((
+                format!("minecraft:{}", prof.id()),
+                VillagerLevel::from_xp(*xp) as i32,
+            )),
+        );
+    }
+    (-1, None)
+}
+
+pub(crate) fn register_live_wandering_trader(eid: i32) {
+    let mut traders = live_wandering_traders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    traders.entry(eid).or_insert_with(|| LiveWanderingTrader {
+        despawn_delay: WANDERING_TRADER_DESPAWN_TICKS,
+        offers: wandering_trader_offers(|bound| world_rng::next_below(bound as u32) as usize),
+        customer: None,
+    });
+}
+
+pub(crate) fn live_wandering_trader_nbt_data(eid: i32) -> (i32, ExecTag) {
+    register_live_wandering_trader(eid);
+    let (despawn_delay, offers) = {
+        let traders = live_wandering_traders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        traders
+            .get(&eid)
+            .map(|t| (t.despawn_delay as i32, t.offers.clone()))
+            .unwrap_or((WANDERING_TRADER_DESPAWN_TICKS as i32, Vec::new()))
+    };
+    let recipes: Vec<ExecTag> = offers
+        .iter()
+        .map(|offer| {
+            let mut rec = BTreeMap::new();
+            let buy_stack: Stack = (
+                offer.cost_a.item,
+                offer.cost_a.count.clamp(1, 64) as u8,
+                offer.cost_a.components.clone(),
+            );
+            if let Some(buy_tag) = data_item_nbt(Some(&buy_stack)) {
+                rec.insert(NbtString::text("buy"), buy_tag);
+            }
+            if let Some(cost_b) = &offer.cost_b {
+                let buy_b_stack: Stack = (
+                    cost_b.item,
+                    cost_b.count.clamp(1, 64) as u8,
+                    cost_b.components.clone(),
+                );
+                if let Some(buy_b_tag) = data_item_nbt(Some(&buy_b_stack)) {
+                    rec.insert(NbtString::text("buyB"), buy_b_tag);
+                }
+            }
+            if let Some(sell_tag) = data_item_nbt(Some(&offer.result)) {
+                rec.insert(NbtString::text("sell"), sell_tag);
+            }
+            rec.insert(NbtString::text("uses"), ExecTag::Int(offer.uses));
+            rec.insert(NbtString::text("maxUses"), ExecTag::Int(offer.max_uses));
+            rec.insert(NbtString::text("xp"), ExecTag::Int(offer.xp_reward));
+            rec.insert(
+                NbtString::text("priceMultiplier"),
+                ExecTag::Float(offer.price_multiplier.to_bits()),
+            );
+            rec.insert(NbtString::text("demand"), ExecTag::Int(offer.demand));
+            rec.insert(
+                NbtString::text("specialPrice"),
+                ExecTag::Int(offer.special_price_diff),
+            );
+            ExecTag::Compound(rec)
+        })
+        .collect();
+    let offers_tag = execute_nbt_compound([("Recipes", ExecTag::List(10, recipes))]);
+    (despawn_delay, offers_tag)
 }
 
 /// Advance each villager one step toward the POI target returned by

@@ -70,7 +70,7 @@ fn with_advancement_body(payload: &[u8], body: &[u8]) -> Vec<u8> {
 #[test]
 #[cfg(megu_vanilla_data)]
 fn save_v2_advancements_round_trip_grants_and_criteria() {
-    if test_support::isolated_world_test() {
+    if test_support::isolated_world_test() || !crate::entity_registry_facts_loaded() {
         return;
     }
     let _guard = world_guard();

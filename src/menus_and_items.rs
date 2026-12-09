@@ -23387,6 +23387,106 @@ fn live_brewing_stands() -> &'static LockedMap<DimBlockPos, LiveBrewingStand> {
     STANDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn nbt_compound_i32(
+    fields: &BTreeMap<crate::nbt::NbtString, crate::nbt::Tag>,
+    key: &str,
+) -> Option<i32> {
+    match fields.get(&crate::nbt::NbtString::text(key))? {
+        crate::nbt::Tag::Byte(v) => Some(i32::from(*v)),
+        crate::nbt::Tag::Short(v) => Some(i32::from(*v)),
+        crate::nbt::Tag::Int(v) => Some(*v),
+        crate::nbt::Tag::Long(v) => i32::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn hydrate_live_brewing_stand_from_nbt(
+    key: DimBlockPos,
+    fields: &BTreeMap<crate::nbt::NbtString, crate::nbt::Tag>,
+) {
+    let mut entry = LiveBrewingStand::default();
+    if let Some(items) = fields.get(&crate::nbt::NbtString::text("Items")) {
+        if let Ok(slots) = items_nbt_to_stacks(items) {
+            for (slot, stack) in slots {
+                if let Ok(idx) = usize::try_from(slot) {
+                    if idx < entry.menu.slots.len() {
+                        entry.menu.slots[idx] = stack;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fuel) = nbt_compound_i32(fields, "Fuel") {
+        entry.stand.fuel = fuel.clamp(0, i32::from(BREW_FUEL_PER_POWDER)) as u8;
+    }
+    if let Some(brew_time) = nbt_compound_i32(fields, "BrewTime") {
+        entry.stand.brew_time = brew_time.clamp(0, i32::from(BREW_TIME_TICKS)) as u16;
+    }
+    let [first, second, third, ingredient, powder] = &entry.menu.slots;
+    entry.stand.bottles = [first, second, third].map(live_potion_stack);
+    entry.stand.ingredient = item_to_name(ingredient.0)
+        .and_then(BrewingIngredient::from_item)
+        .map(|item| (item, ingredient.1));
+    entry.stand.blaze_powder = powder.1;
+    entry.stand.active_ingredient = if entry.stand.brew_time > 0 {
+        entry.stand.ingredient.map(|(item, _)| item)
+    } else {
+        None
+    };
+    live_brewing_stands()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, entry);
+    brewing_sleep()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    update_brewing_bottles(key);
+}
+
+fn hydrate_furnace_from_nbt(
+    key @ (dim, x, y, z): DimBlockPos,
+    fields: &BTreeMap<crate::nbt::NbtString, crate::nbt::Tag>,
+) {
+    let mut f = Furnace::empty();
+    if let Some(items) = fields.get(&crate::nbt::NbtString::text("Items")) {
+        if let Ok(slots) = items_nbt_to_stacks(items) {
+            if let Some(stack) = slots.get(&0) {
+                f.input = stack.clone();
+            }
+            if let Some(stack) = slots.get(&1) {
+                f.fuel = stack.clone();
+            }
+            if let Some(stack) = slots.get(&2) {
+                f.output = stack.clone();
+            }
+        }
+    }
+    let scale = (GAME_TICKS_PER_TICK as i32).max(1);
+    if let Some(burn) = nbt_compound_i32(fields, "BurnTime") {
+        f.burn_left = burn.max(0) / scale;
+    }
+    if let Some(cook) = nbt_compound_i32(fields, "CookTime") {
+        f.progress = cook.max(0) / scale;
+    }
+    if let Some(total) = nbt_compound_i32(fields, "CookTimeTotal") {
+        f.cook_total = total.max(0) / scale;
+    }
+    if f.cook_total == 0 && f.input.1 > 0 {
+        f.cook_total = furnace_total_ticks(key, f.input.0);
+    }
+    f.lit_duration = if f.fuel.1 > 0 {
+        fuel_ticks(f.fuel.0)
+    } else {
+        f.burn_left
+    };
+    furnaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, f);
+    wake_furnace_at(dim, x, y, z);
+}
+
 fn update_brewing_bottles(key @ (dim, x, y, z): DimBlockPos) {
     let Some(reg) = breg() else { return };
     let bottles = live_brewing_stands()

@@ -3829,6 +3829,50 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
             if let Some(spec_name) = spec.map(|s| s.name) {
                 match spec_name {
+                    "minecraft:villager" => {
+                        if let Some(inv) = live_villager_inventory_nbt(mob.eid) {
+                            put("Inventory", inv);
+                        }
+                        if let Some((live_prof, live_lvl)) = live_villager_nbt_data(mob.eid) {
+                            let existing_type = extra("VillagerData")
+                                .and_then(|tag| match tag {
+                                    ExecTag::Compound(map) => map.get(&NbtString::text("type")),
+                                    _ => None,
+                                })
+                                .and_then(|tag| match tag {
+                                    ExecTag::String(s) => s.to_utf8().ok(),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "minecraft:plains".to_string());
+                            put(
+                                "VillagerData",
+                                execute_nbt_compound([
+                                    ("level", ExecTag::Int(live_lvl)),
+                                    ("profession", ExecTag::String(NbtString::text(&live_prof))),
+                                    ("type", ExecTag::String(NbtString::text(&existing_type))),
+                                ]),
+                            );
+                        }
+                    }
+                    "minecraft:zombie_villager" => {
+                        let (conv_time, vdata) = live_zombie_villager_nbt_data(mob.eid);
+                        put("ConversionTime", ExecTag::Int(conv_time));
+                        if let Some((prof, lvl)) = vdata {
+                            put(
+                                "VillagerData",
+                                execute_nbt_compound([
+                                    ("level", ExecTag::Int(lvl)),
+                                    ("profession", ExecTag::String(NbtString::text(&prof))),
+                                    ("type", ExecTag::String(NbtString::text("minecraft:plains"))),
+                                ]),
+                            );
+                        }
+                    }
+                    "minecraft:wandering_trader" => {
+                        let (despawn_delay, offers) = live_wandering_trader_nbt_data(mob.eid);
+                        put("DespawnDelay", ExecTag::Int(despawn_delay));
+                        put("Offers", offers);
+                    }
                     "minecraft:sheep" => {
                         if let Some(color) = w1_wool_colors()
                             .lock()

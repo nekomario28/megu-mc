@@ -5211,6 +5211,11 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         });
     }
     register_live_vehicle_mob(&mob);
+    if entity_spec_by_id(mob.etype)
+        .is_some_and(|spec| spec.name == "minecraft:wandering_trader")
+    {
+        register_live_wandering_trader(mob.eid);
+    }
     if let Some(tag) = spec.nbt {
         // Vanilla `SummonCommand` skips `Mob.finalizeSpawn` whenever explicit
         // NBT is supplied, so the mob starts bare-handed rather than receiving
@@ -10537,6 +10542,55 @@ fn commit_live_mob_dimension(
                     3.0
                 };
                 live_mob_melee(m, player.client, pos, dmg, 0.35);
+            }
+        }
+        if etype_any(m.etype, &["zombie", "husk", "drowned", "zombie_villager"]) {
+            let mut nearest_v: Option<(&Arc<Mob>, [f64; 3], f64)> = None;
+            for other in mobs_snap {
+                if other.eid == m.eid
+                    || other.dim != dim
+                    || !etype_is(other.etype, "villager")
+                    || *other.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                {
+                    continue;
+                }
+                let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dsq = (ox - pos[0]).powi(2) + (oy - pos[1]).powi(2) + (oz - pos[2]).powi(2);
+                if dsq <= 256.0 && nearest_v.is_none_or(|(_, _, best)| dsq < best) {
+                    nearest_v = Some((other, [ox, oy, oz], dsq));
+                }
+            }
+            if let Some((victim, [ox, oy, oz], dsq)) = nearest_v {
+                if dsq <= 4.0 {
+                    if TICK.load(Ordering::Relaxed).is_multiple_of(20) {
+                        let dmg = match raid_difficulty() {
+                            RaidDifficulty::Peaceful => 0.0,
+                            RaidDifficulty::Easy => 2.5,
+                            RaidDifficulty::Normal => 3.0,
+                            RaidDifficulty::Hard => 4.5,
+                        };
+                        if dmg > 0.0 {
+                            let _ = apply_mob_damage(
+                                victim,
+                                dmg,
+                                &DamageSource::new("mob_attack"),
+                                None,
+                                MobDeathMode::Env { in_lava: false },
+                            );
+                            if *victim.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                                try_zombify_killed_villager(victim.eid, dim, (ox, oy, oz));
+                            }
+                        }
+                    }
+                } else {
+                    let dist = (ox - pos[0]).hypot(oz - pos[2]).max(1e-6);
+                    let step = 0.14_f64.min(dist);
+                    let nx = pos[0] + (ox - pos[0]) / dist * step;
+                    let nz = pos[2] + (oz - pos[2]) / dist * step;
+                    let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    mp.0 = nx;
+                    mp.2 = nz;
+                }
             }
         }
     }

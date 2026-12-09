@@ -3254,6 +3254,7 @@ pub(crate) fn interact_world_block_entity_for(
     // store is never taken while it is held.
     let mut bookshelf_sync = false;
     let mut beehive_harvested = false;
+    let mut angered_bees: Vec<BeeOccupant> = Vec::new();
     let result = match be {
         VanillaBlockEntity::Lectern(lectern) => match actor_item {
             Some(book) if lectern.book_item.is_none() && matches!(
@@ -3316,7 +3317,10 @@ pub(crate) fn interact_world_block_entity_for(
                     released,
                     angers_bees,
                 } = harvest;
-                let _ = (count, released.len(), angers_bees);
+                let _ = count;
+                if angers_bees && !released.is_empty() {
+                    angered_bees = released;
+                }
                 WorldBlockEntityInteraction::ReturnedItem(item.to_string())
             })
         }
@@ -3367,6 +3371,26 @@ pub(crate) fn interact_world_block_entity_for(
     }
     if beehive_harvested {
         sync_beehive_honey_level(dim, pos);
+    }
+    if !angered_bees.is_empty() {
+        for bee in angered_bees {
+            let spawn_pos = (
+                f64::from(pos.0) + 0.5,
+                f64::from(pos.1) + 0.6,
+                f64::from(pos.2) + 1.1,
+                0.0_f32,
+                0.0_f32,
+            );
+            if let Some(spawned) = live_spawn_named(dim, &bee.entity_id, spawn_pos) {
+                let anger = 400 + world_rng::next_below(400) as i32;
+                execute_entity_extra_nbt()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(spawned.eid)
+                    .or_default()
+                    .insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
+            }
+        }
     }
     if result.is_some() {
         update_neighbour_for_output_signal(dim, pos);
@@ -4154,17 +4178,26 @@ pub(crate) fn break_world_beehive(
         return None;
     }
     let sedated = hive_is_sedated(reg, dim, pos);
-    let outcome = {
+    let key = (dim, pos.0, pos.1, pos.2);
+    let mut hive = {
         let mut store = lock_world_block_entities();
-        let Some(VanillaBlockEntity::Beehive(hive)) =
-            store.get_mut(&(dim, pos.0, pos.1, pos.2))
-        else {
-            return None;
-        };
-        let outcome = hive.on_break(silk_touch, sedated);
-        store.remove(&(dim, pos.0, pos.1, pos.2));
-        outcome
+        match store.remove(&key) {
+            Some(VanillaBlockEntity::Beehive(hive)) => Some(hive),
+            Some(other) => {
+                store.insert(key, other);
+                None
+            }
+            None => None,
+        }
     };
+    if hive.is_none() {
+        if let Some(block_id) = reg.block_id_of(broken) {
+            hive = take_destroyed_block_entity(key, block_id)
+                .and_then(|tag| BeehiveState::from_nbt(&tag));
+        }
+    }
+    let mut hive = hive?;
+    let outcome = hive.on_break(silk_touch, sedated);
     let (kept, released, angers_bees) = outcome;
     for occupant in &released {
         release_hive_occupant(dim, pos, occupant);
@@ -4213,7 +4246,26 @@ fn hive_admits_bee(entity_id: &str) -> bool {
 /// reached its nest is removed from the world and stored as an occupant, which
 /// is exactly what vanilla's `tryEnterHive` does with the entity. The three
 /// registry accesses happen in sequence with no guard overlapping.
-fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32) -> bool {
+fn live_bee_has_nectar(eid: i32) -> bool {
+    execute_entity_extra_nbt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .and_then(|fields| fields.get(&NbtString::text("HasNectar")))
+        .is_some_and(|tag| match tag {
+            ExecTag::Byte(v) => *v != 0,
+            ExecTag::Short(v) => *v != 0,
+            ExecTag::Int(v) => *v != 0,
+            ExecTag::Long(v) => *v != 0,
+            _ => false,
+        })
+}
+
+fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bool) -> bool {
+    let has_nectar = live_bee_has_nectar(eid);
+    if !force_enter && !has_nectar {
+        return false;
+    }
     let has_room = {
         let store = lock_world_block_entities();
         matches!(
@@ -4233,7 +4285,7 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32) -> bool {
     let stored = {
         let mut store = lock_world_block_entities();
         match store.get_mut(&(dim, pos.0, pos.1, pos.2)) {
-            Some(VanillaBlockEntity::Beehive(hive)) => hive.try_enter_hive(&entity_id, false),
+            Some(VanillaBlockEntity::Beehive(hive)) => hive.try_enter_hive(&entity_id, has_nectar),
             _ => false,
         }
     };
@@ -4312,7 +4364,7 @@ pub(crate) fn tick_world_block_entities(
     // `(hive, entity id)` admissions the hive pass wants. Vanilla's
     // `tryEnterHive` takes the bee out of the world, so the move happens once
     // the store guard is gone too.
-    let mut hive_admissions: Vec<(BlockPos, i32)> = Vec::new();
+    let mut hive_admissions: Vec<(BlockPos, i32, bool)> = Vec::new();
     // Crafters whose last applied powered state the redstone pass may since
     // have changed are re-polled after the store lock is released.
     for &(x, y, z) in positions.iter() {
@@ -4575,8 +4627,8 @@ pub(crate) fn tick_world_block_entities(
                 // `isFireNearby` — the 3x3x3 `instanceof FireBlock` scan, not
                 // `isSedated`. A missing block registry fails closed instead of
                 // admitting on a guess.
+                let force_enter = !day || raining;
                 if hive.occupants.len() < BEEHIVE_MAX_OCCUPANTS
-                    && (!day || raining)
                     && reg.is_some_and(|reg| !hive_fire_nearby(reg, dim, pos))
                 {
                     let hive_center = [
@@ -4594,7 +4646,7 @@ pub(crate) fn tick_world_block_entities(
                                 < 4.0
                     });
                     if let Some(bee) = incoming {
-                        hive_admissions.push((pos, bee.eid));
+                        hive_admissions.push((pos, bee.eid, force_enter));
                     }
                 }
                 let roll =
@@ -4625,8 +4677,8 @@ pub(crate) fn tick_world_block_entities(
     for (eid, damage) in conduit_hits.drain(..) {
         apply_conduit_magic_damage(eid, damage);
     }
-    for (pos, eid) in hive_admissions.drain(..) {
-        admit_live_bee_into_hive(dim, pos, eid);
+    for (pos, eid, force_enter) in hive_admissions.drain(..) {
+        admit_live_bee_into_hive(dim, pos, eid, force_enter);
     }
     for pos in beehive_sync.drain(..) {
         sync_beehive_honey_level(dim, pos);
@@ -5878,7 +5930,7 @@ mod stage12_live_wiring_tests {
         let bee_at = [f64::from(pos.0) + 1.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5];
         let bee = spawn("minecraft:bee", bee_at);
         let bee_hp = hp_of(&bee);
-        place(dim, pos, VanillaBlockEntity::Beehive(BeehiveState::default()));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(BeehiveState::default()));
 
         // Midday and dry: the bee stays out (`BeeEnterHiveGoal` wants night or
         // rain), and the hive keeps its placeholder occupant list empty.
@@ -7392,6 +7444,7 @@ pub(crate) fn wbe_reconcile_change(
     let new_name = reg.name_of(new);
     let key = (dim, pos.0, pos.1, pos.2);
     let new_default = wbe_default_for(new_name);
+    let mut removed_beehive = None;
     if new_default.is_some() || wbe_default_for(old_name).is_some() {
         let mut store = lock_world_block_entities();
         match (store.entry(key), new_default) {
@@ -7403,13 +7456,31 @@ pub(crate) fn wbe_reconcile_change(
                     .as_ref()
                     .is_none_or(|entity| discriminant(entity) != discriminant(entry.get())) =>
             {
-                if let Some(default) = default {
-                    *entry.into_mut() = default;
+                let old_entity = if let Some(default) = default {
+                    std::mem::replace(entry.into_mut(), default)
                 } else {
-                    entry.remove();
+                    entry.remove()
+                };
+                if let VanillaBlockEntity::Beehive(hive) = old_entity {
+                    removed_beehive = Some(hive);
                 }
             }
             _ => {}
+        }
+        if matches!(new_name, "minecraft:beehive" | "minecraft:bee_nest") {
+            if let Some(hl) = reg
+                .get_prop(new, "honey_level")
+                .and_then(|v| v.parse::<u8>().ok())
+            {
+                if let Some(VanillaBlockEntity::Beehive(hive)) = store.get_mut(&key) {
+                    hive.honey_level = hl.min(BEEHIVE_MAX_HONEY_LEVEL);
+                }
+            }
+        }
+    }
+    if let Some(hive) = removed_beehive {
+        if let Some(old_block) = reg.block_id_of(old) {
+            park_destroyed_block_entity(key, old_block, hive.to_nbt());
         }
     }
     if old_name == "minecraft:bell" || new_name == "minecraft:bell" {

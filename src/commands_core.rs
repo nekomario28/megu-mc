@@ -6585,26 +6585,55 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
     let ExecTag::Compound(mut fields) = tag else {
         return;
     };
+    let key = (dim, x, y, z);
+    let state = block_at_dim(dim, x, y, z);
+    let block_name = breg().map(|reg| reg.name_of(state).to_string());
+    if block_name.as_deref() == Some("minecraft:brewing_stand") {
+        hydrate_live_brewing_stand_from_nbt(key, &fields);
+        return;
+    }
+    if furnace_named(state) {
+        hydrate_furnace_from_nbt(key, &fields);
+        return;
+    }
+    if matches!(
+        block_name.as_deref(),
+        Some("minecraft:beehive" | "minecraft:bee_nest")
+    ) {
+        let has_nbt_honey = fields.contains_key(&NbtString::text("honey_level"));
+        let compound = ExecTag::Compound(fields);
+        if let Some(mut hive) = BeehiveState::from_nbt(&compound) {
+            if !has_nbt_honey {
+                if let Some(hl) = breg()
+                    .and_then(|reg| reg.get_prop(state, "honey_level"))
+                    .and_then(|v| v.parse::<u8>().ok())
+                {
+                    hive.honey_level = hl.min(BEEHIVE_MAX_HONEY_LEVEL);
+                }
+            }
+            lock_world_block_entities().insert(key, VanillaBlockEntity::Beehive(hive));
+        }
+        return;
+    }
     if let Some(items) = fields.remove(&NbtString::text("Items")) {
         if let Ok(slots) = items_nbt_to_stacks(&items) {
             if !slots.is_empty() {
                 chests()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(ContainerKey::Block((dim, x, y, z)), slots);
+                    .insert(ContainerKey::Block(key), slots);
             }
         }
     }
     let Some(reg) = breg() else { return };
-    let state = block_at_dim(dim, x, y, z);
     let Some(id) = live_block_entity_id(reg.name_of(state)) else {
         return;
     };
     block_entity_put(&mut fields, "id", block_entity_string(id));
-    for (key, value) in [("x", x), ("y", y), ("z", z)] {
-        block_entity_put(&mut fields, key, ExecTag::Int(value));
+    for (k, value) in [("x", x), ("y", y), ("z", z)] {
+        block_entity_put(&mut fields, k, ExecTag::Int(value));
     }
-    if restore_live_block_entity((dim, x, y, z), &ExecTag::Compound(fields)) {
+    if restore_live_block_entity(key, &ExecTag::Compound(fields)) {
         update_neighbour_for_output_signal(dim, (x, y, z));
     }
 }
