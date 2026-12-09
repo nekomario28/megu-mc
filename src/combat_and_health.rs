@@ -4588,26 +4588,103 @@ fn player_armored_points(c: &Client, raw: f32) -> f64 {
 fn armor_dmg_factor(c: &Client, raw: f32) -> f64 {
     1.0 - player_armored_points(c, raw) / 25.0
 }
-// vanilla EPF: protection-family enchantments on worn armor add a
-// post-armor reduction of min(epf,20)*4%. kind: 0 generic (prot only),
-// 1 fall (feather_falling 3x), 2 explosion (blast 2x), 3 projectile
-// (proj 2x), 4 fire (fire_prot 2x)
-fn enchant_epf(c: &Client, kind: u8) -> i64 {
-    let inv = lk(&c.inv);
+// Shared vanilla Protection-family EPF accumulator across worn armor component
+// slices, capped at the vanilla ceiling of 20. `kind`: 0 generic (Protection),
+// 1 fall (Feather Falling 3x), 2 explosion (Blast Protection 2x), 3 projectile
+// (Projectile Protection 2x), 4 fire (Fire Protection 2x).
+fn armor_comps_epf<'a>(comps_iter: impl IntoIterator<Item = &'a Comps>, kind: u8) -> i64 {
     let mut epf = 0i64;
-    for slot in [5i16, 6, 7, 8] {
-        if let Some((_, _, comps)) = inv.get(&slot) {
-            epf += enchant_level(comps, 27); // protection
-            match kind {
-                1 => epf += 3 * enchant_level(comps, 9),  // feather_falling
-                2 => epf += 2 * enchant_level(comps, 3),  // blast_protection
-                3 => epf += 2 * enchant_level(comps, 26), // projectile_protection
-                4 => epf += 2 * enchant_level(comps, 11), // fire_protection
-                _ => {}
-            }
+    for comps in comps_iter {
+        epf += enchant_level(comps, 27); // protection
+        match kind {
+            1 => epf += 3 * enchant_level(comps, 9),  // feather_falling
+            2 => epf += 2 * enchant_level(comps, 3),  // blast_protection
+            3 => epf += 2 * enchant_level(comps, 26), // projectile_protection
+            4 => epf += 2 * enchant_level(comps, 11), // fire_protection
+            _ => {}
         }
     }
     epf.min(20)
+}
+
+/// Shared vanilla `DamageTypeFlags` → EPF resolver used by both `Client`
+/// (`damage_type_epf`) and `Mob` (`mob_damage_type_epf`).
+fn armor_comps_epf_for_flags<F>(mut kind_epf: F, flags: &DamageTypeFlags) -> i64
+where
+    F: FnMut(u8) -> i64,
+{
+    let base = kind_epf(0);
+    let mut epf = base;
+    for (covered, kind) in [
+        (flags.is_fall, 1u8),
+        (flags.is_explosion, 2),
+        (flags.is_projectile, 3),
+        (flags.is_fire, 4),
+    ] {
+        if covered {
+            epf += kind_epf(kind) - base;
+        }
+    }
+    epf.min(20)
+}
+
+/// Shared vanilla `LivingEntity.getDamageAfterMagicAbsorb` Resistance factor:
+/// `(25 - 5 * (amp + 1)) / 25`, clamped at `>= 0.0`.
+fn effs_resistance_damage_factor(effs: &[Eff]) -> f64 {
+    let amp = effs
+        .iter()
+        .filter(|effect| effect.left > 0 && effect.id == 10)
+        .map(|effect| i64::from(effect.amp))
+        .max();
+    amp.map_or(1.0, |amp| {
+        ((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)
+    })
+}
+
+/// Canonical vanilla `LivingEntity.actuallyHurt` mitigation pipeline shared by
+/// both `Client` (`damage_source_mitigated`) and `Mob`
+/// (`mob_damage_source_mitigated`, `mob_mitigate_damage`):
+/// 1. Armor absorb (`getDamageAfterArmorAbsorb`, skipped for `bypasses_armor`).
+/// 2. `bypasses_effects` short-circuit (returns post-armor untouched).
+/// 3. Resistance (`getDamageAfterMagicAbsorb`, skipped for `bypasses_resistance`).
+/// 4. Protection-family EPF (skipped for `bypasses_enchantments`).
+fn living_mitigate_damage(
+    raw: f32,
+    armor_effectiveness: f64,
+    resistance_factor: f64,
+    epf: i64,
+    flags: &DamageTypeFlags,
+) -> f32 {
+    let after_armor = if flags.bypasses_armor {
+        f64::from(raw)
+    } else {
+        f64::from(raw) * (1.0 - armor_effectiveness)
+    };
+    if flags.bypasses_effects {
+        return after_armor as f32;
+    }
+    let after_resistance = if flags.bypasses_resistance {
+        after_armor
+    } else {
+        after_armor * resistance_factor
+    };
+    if after_resistance <= 0.0 {
+        return 0.0;
+    }
+    if flags.bypasses_enchantments {
+        return after_resistance as f32;
+    }
+    (after_resistance * (1.0 - 0.04 * epf as f64)) as f32
+}
+
+fn enchant_epf(c: &Client, kind: u8) -> i64 {
+    let inv = lk(&c.inv);
+    armor_comps_epf(
+        [5i16, 6, 7, 8]
+            .into_iter()
+            .filter_map(|slot| inv.get(&slot).map(|(_, _, comps)| comps)),
+        kind,
+    )
 }
 #[cfg(all(test, megu_vanilla_data))]
 fn dmg_after(c: &Client, raw: f32, kind: u8) -> f32 {
@@ -4880,16 +4957,9 @@ fn bound_mob_effects(map: &mut HashMap<i32, Vec<Eff>>) {
     }
 }
 fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
-    let amp = lk(mob_effects())
+    lk(mob_effects())
         .get(&mob.eid)
-        .into_iter()
-        .flatten()
-        .filter(|effect| effect.left > 0 && effect.id == 10)
-        .map(|effect| i64::from(effect.amp))
-        .max();
-    amp.map_or(1.0, |amp| {
-        ((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)
-    })
+        .map_or(1.0, |effs| effs_resistance_damage_factor(effs))
 }
 
 /// Vanilla 1.21.1 mob natural `generic.armor` base attribute derived from the
@@ -4959,28 +5029,48 @@ fn mob_enchant_epf(mob: &Mob, kind: u8) -> i64 {
     let Some(eq) = equipment.get(&mob.eid) else {
         return 0;
     };
-    let mut epf = 0i64;
-    for slot in [
-        EquipmentSlot::Feet,
-        EquipmentSlot::Legs,
-        EquipmentSlot::Chest,
-        EquipmentSlot::Head,
-    ] {
-        let comps = &eq.get(slot).2;
-        epf += enchant_level(comps, 27); // protection
-        match kind {
-            1 => epf += 3 * enchant_level(comps, 9),  // feather_falling
-            2 => epf += 2 * enchant_level(comps, 3),  // blast_protection
-            3 => epf += 2 * enchant_level(comps, 26), // projectile_protection
-            4 => epf += 2 * enchant_level(comps, 11), // fire_protection
-            _ => {}
-        }
-    }
-    epf.min(20)
+    armor_comps_epf(
+        [
+            EquipmentSlot::Feet,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Chest,
+            EquipmentSlot::Head,
+        ]
+        .into_iter()
+        .map(|slot| &eq.get(slot).2),
+        kind,
+    )
+}
+
+fn mob_damage_type_epf(mob: &Mob, flags: &DamageTypeFlags) -> i64 {
+    armor_comps_epf_for_flags(|kind| mob_enchant_epf(mob, kind), flags)
 }
 
 fn mob_melee_epf(mob: &Mob) -> i64 {
     mob_enchant_epf(mob, 0)
+}
+
+/// `LivingEntity.actuallyHurt` for a typed damage source on a mob: shares the
+/// exact `living_mitigate_damage` pipeline with players, honoring
+/// `bypasses_armor`, `bypasses_effects`, `bypasses_resistance`,
+/// `bypasses_enchantments`, and typed Protection-family EPF.
+fn mob_damage_source_mitigated(
+    mob: &Mob,
+    raw: f32,
+    source: &DamageSource<'_>,
+    breach_level: i64,
+) -> f32 {
+    let flags = damage_source_flags(source);
+    let (armor, toughness) = mob_armor_values(mob);
+    let armor_effectiveness =
+        breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
+    living_mitigate_damage(
+        raw,
+        armor_effectiveness,
+        mob_resistance_damage_factor(mob),
+        mob_damage_type_epf(mob, &flags),
+        &flags,
+    )
 }
 
 /// `LivingEntity.actuallyHurt` for a damage hit on a mob: armor with Breach
@@ -4990,9 +5080,13 @@ fn mob_mitigate_damage(mob: &Mob, raw: f32, kind: u8, breach_level: i64) -> f32 
     let (armor, toughness) = mob_armor_values(mob);
     let armor_effectiveness =
         breach_armor_effectiveness(combat_armored_points(armor, toughness, raw), breach_level);
-    let after_armor = f64::from(raw) * (1.0 - armor_effectiveness);
-    let after_resistance = after_armor * mob_resistance_damage_factor(mob);
-    (after_resistance * (1.0 - 0.04 * mob_enchant_epf(mob, kind) as f64)) as f32
+    living_mitigate_damage(
+        raw,
+        armor_effectiveness,
+        mob_resistance_damage_factor(mob),
+        mob_enchant_epf(mob, kind),
+        &DamageTypeFlags::default(),
+    )
 }
 
 /// `LivingEntity.actuallyHurt` for a player melee hit on a mob: armor with
@@ -7656,7 +7750,7 @@ fn explosion_hurt_entities(
             let Some(accepted) = mob_melee_hurt_gate(&mob, raw) else {
                 continue;
             };
-            let damage = mob_mitigate_damage(&mob, accepted, 2, 0);
+            let damage = mob_damage_source_mitigated(&mob, accepted, &spec.damage, 0);
             if damage <= 0.0 {
                 continue;
             }
@@ -8238,39 +8332,22 @@ fn damage_after_invulnerability_typed(
 /// `dmg_after_breach` rather than through this source-shaped chain.
 fn damage_source_mitigated(c: &Client, raw: f32, source: &DamageSource<'_>) -> f32 {
     let flags = damage_source_flags(source);
-    let after_armor = if flags.bypasses_armor {
-        f64::from(raw)
+    let armor_effectiveness = if flags.bypasses_armor {
+        0.0
     } else {
-        f64::from(raw) * armor_dmg_factor(c, raw)
+        1.0 - armor_dmg_factor(c, raw)
     };
-    // `getDamageAfterMagicAbsorb`'s first line: BYPASSES_EFFECTS returns the
-    // post-armor amount untouched (`btn.e` offsets 0..11 in the pinned jar).
-    if flags.bypasses_effects {
-        return after_armor as f32;
-    }
-    let after_resistance = if flags.bypasses_resistance {
-        after_armor
-    } else {
-        after_armor * resistance_damage_factor(c)
-    };
-    if after_resistance <= 0.0 {
-        return 0.0;
-    }
-    if flags.bypasses_enchantments {
-        return after_resistance as f32;
-    }
-    (after_resistance * (1.0 - 0.04 * damage_type_epf(c, &flags) as f64)) as f32
+    living_mitigate_damage(
+        raw,
+        armor_effectiveness,
+        resistance_damage_factor(c),
+        damage_type_epf(c, &flags),
+        &flags,
+    )
 }
 
 fn resistance_damage_factor(c: &Client) -> f64 {
-    let amp = lk(&c.effs)
-        .iter()
-        .filter(|e| e.left > 0 && e.id == 10)
-        .map(|e| i64::from(e.amp))
-        .max();
-    amp.map_or(1.0, |amp| {
-        ((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)
-    })
+    effs_resistance_damage_factor(&lk(&c.effs))
 }
 
 fn explosion_knockback_resist_of(c: &Client) -> f64 {

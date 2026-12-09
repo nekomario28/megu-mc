@@ -41755,6 +41755,84 @@ mod mega_w2_tests {
     }
 
     #[test]
+    #[cfg(megu_vanilla_data)]
+    fn wave96_shared_living_damage_pipeline_and_hopper_inventory_helpers() {
+        crate::test_support::require_vanilla_data();
+        let _world_guard = world_guard();
+
+        // 1. Shared `living_mitigate_damage` honors all four vanilla bypass flags identically.
+        let ordinary = DamageTypeFlags::default();
+        let taken_ordinary = living_mitigate_damage(20.0, 0.4, 0.8, 10, &ordinary);
+        // 20 * 0.6 (armor) * 0.8 (resistance I) * 0.6 (EPF 10) = 5.76
+        assert!((taken_ordinary - 5.76).abs() < 1e-4, "ordinary={taken_ordinary}");
+
+        let bypass_armor = DamageTypeFlags { bypasses_armor: true, ..Default::default() };
+        let taken_ba = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_armor);
+        // 20 * 0.8 * 0.6 = 9.6
+        assert!((taken_ba - 9.6).abs() < 1e-4, "bypass_armor={taken_ba}");
+
+        let bypass_effects = DamageTypeFlags { bypasses_effects: true, ..Default::default() };
+        let taken_be = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_effects);
+        // 20 * 0.6 = 12.0 (skips both Resistance and EPF)
+        assert!((taken_be - 12.0).abs() < 1e-4, "bypass_effects={taken_be}");
+
+        let bypass_res = DamageTypeFlags { bypasses_resistance: true, ..Default::default() };
+        let taken_br = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_res);
+        // 20 * 0.6 * 0.6 = 7.2
+        assert!((taken_br - 7.2).abs() < 1e-4, "bypass_resistance={taken_br}");
+
+        let bypass_ench = DamageTypeFlags { bypasses_enchantments: true, ..Default::default() };
+        let taken_bench = living_mitigate_damage(20.0, 0.4, 0.8, 10, &bypass_ench);
+        // 20 * 0.6 * 0.8 = 9.6
+        assert!((taken_bench - 9.6).abs() < 1e-4, "bypass_enchantments={taken_bench}");
+
+        // 2. Typed mob mitigation (`mob_damage_source_mitigated`) shares the exact
+        //    bypass semantics (e.g. `out_of_world` bypasses armor + resistance).
+        let zombie_etype = name_to_etype("zombie").expect("zombie etype");
+        let zombie = new_live_mob(zombie_etype, DimId::Overworld, (18.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(zombie.clone());
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            zombie.eid,
+            vec![Eff { id: 10, amp: 1, left: 200 }],
+        );
+        let oow = DamageSource::new("out_of_world");
+        let oow_dmg = mob_damage_source_mitigated(&zombie, 10.0, &oow, 0);
+        assert!((oow_dmg - 10.0).abs() < 1e-4, "out_of_world must bypass zombie natural armor & resistance: {oow_dmg}");
+        let blast = DamageSource::new("explosion");
+        let blast_dmg = mob_damage_source_mitigated(&zombie, 10.0, &blast, 0);
+        assert!(blast_dmg < 10.0, "explosion must be mitigated by zombie armor & resistance: {blast_dmg}");
+        let _ = remove_live_mob(zombie.eid);
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).remove(&zombie.eid);
+
+        // 3. Shared hopper inventory helpers preserve slot order, stack merge, and cleanup.
+        let stone = name_to_item("stone").expect("stone");
+        let dirt = name_to_item("dirt").expect("dirt");
+        let key = ContainerKey::Block((DimId::Overworld, 19_821, 210, 19_821));
+        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        assert!(hopper_can_accept_own(key, stone, &Vec::new()));
+        assert!(hopper_insert_own_one(key, stone, Vec::new()));
+        assert!(hopper_insert_own_one(key, stone, Vec::new()));
+        assert!(hopper_insert_own_one(key, dirt, Vec::new()));
+        let mut pushed = Vec::new();
+        assert!(hopper_push_from_own_slots(key, |stack| {
+            pushed.push(stack.0);
+            true
+        }));
+        assert_eq!(pushed, vec![stone], "must push from ascending slot 0 first");
+        assert!(hopper_push_from_own_slots(key, |stack| {
+            pushed.push(stack.0);
+            true
+        }));
+        assert!(hopper_push_from_own_slots(key, |stack| {
+            pushed.push(stack.0);
+            true
+        }));
+        assert_eq!(pushed, vec![stone, stone, dirt]);
+        assert!(!hopper_push_from_own_slots(key, |_| true), "empty hopper returns false");
+        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    #[test]
     fn mega_w2_set_blocks_bulk_dim_updates_sections_and_emits_0x49() {
         crate::test_support::require_vanilla_data();
         let _world_guard = world_guard();

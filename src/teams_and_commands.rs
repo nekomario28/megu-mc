@@ -6966,7 +6966,7 @@ fn damage_type_known(name: &str) -> bool {
 /// `damage_type` tag sets the source belongs to. Membership follows the
 /// vanilla tag files; the classification drives `/damage`'s armor, shield,
 /// invulnerability and enchantment-protection wiring.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DamageTypeFlags {
     /// `#minecraft:bypasses_armor` — armor points do not reduce the hit.
     pub(crate) bypasses_armor: bool,
@@ -7254,19 +7254,7 @@ pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
 /// `protection` EPF plus every specialised family whose tag the source is in
 /// (feather falling / blast / projectile / fire protection), capped at 20.
 fn damage_type_epf(c: &Client, flags: &DamageTypeFlags) -> i64 {
-    let base = enchant_epf(c, 0);
-    let mut epf = base;
-    for (covered, kind) in [
-        (flags.is_fall, 1u8),
-        (flags.is_explosion, 2),
-        (flags.is_projectile, 3),
-        (flags.is_fire, 4),
-    ] {
-        if covered {
-            epf += enchant_epf(c, kind) - base;
-        }
-    }
-    epf.min(20)
+    armor_comps_epf_for_flags(|kind| enchant_epf(c, kind), flags)
 }
 
 /// The display name a death message credits as `%2$s`: players keep their

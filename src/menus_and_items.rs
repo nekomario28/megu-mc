@@ -3595,71 +3595,81 @@ fn hopper_return_crafter_item(dim: DimId, src: BlockPos, index: usize, item: Blo
 /// ascending order, into the facing container. The dimension is carried
 /// through every world and block-entity lookup, including custom registered
 /// dimensions.
+/// Shared hopper-push loop: iterates the hopper's own non-empty slots in
+/// ascending slot order, invokes `try_push(&stack)`, and decrements/removes
+/// the first slot accepted by the target endpoint.
+fn hopper_push_from_own_slots(
+    source_pos: ContainerKey,
+    mut try_push: impl FnMut(&Stack) -> bool,
+) -> bool {
+    let mut candidates: Vec<(i16, Stack)> = chests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&source_pos)
+        .into_iter()
+        .flat_map(|slots| slots.iter())
+        .filter(|(_, stack)| stack.1 > 0)
+        .map(|(slot, stack)| (*slot, stack.clone()))
+        .collect();
+    candidates.sort_by_key(|(slot, _)| *slot);
+    for (source_slot, stack) in candidates {
+        if !try_push(&stack) {
+            continue;
+        }
+        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slots) = all.get_mut(&source_pos) {
+            if let Some(source) = slots.get_mut(&source_slot) {
+                source.1 -= 1;
+                if source.1 == 0 {
+                    slots.remove(&source_slot);
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Non-mutating check for whether the hopper's own 5 slots have room for one
+/// more `(item, comps)` unit in vanilla `addItem` slot order.
+fn hopper_can_accept_own(own_pos: ContainerKey, item: i64, comps: &Comps) -> bool {
+    let max = item_stack_max(item, comps) as u8;
+    let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+    match all.get(&own_pos) {
+        Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, comps, max).is_some(),
+        None => true,
+    }
+}
+
+/// Insert one `(item, comps)` unit into the hopper's own 5 slots in vanilla
+/// `addItem` slot order. Returns `false` if all 5 slots are full/incompatible.
+fn hopper_insert_own_one(own_pos: ContainerKey, item: i64, comps: Comps) -> bool {
+    let max = item_stack_max(item, &comps) as u8;
+    let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let own = all.entry(own_pos).or_default();
+    let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+        return false;
+    };
+    let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
+    own.insert(slot, (item, count + 1, comps));
+    true
+}
+
 fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool {
     let source_pos = ContainerKey::Block((dim, hx, hy, hz));
     if let Some(furnace_pos) = hopper_furnace_pos(dim, dst) {
-        let mut candidates: Vec<(i16, Stack)> = chests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&source_pos)
-            .into_iter()
-            .flat_map(|slots| slots.iter())
-            .filter(|(_, stack)| stack.1 > 0)
-            .map(|(slot, stack)| (*slot, stack.clone()))
-            .collect();
-        candidates.sort_by_key(|(slot, _)| *slot);
-        for (source_slot, stack) in candidates {
-            if !hopper_push_furnace(
-                furnace_pos,
-                (hx - dst.0, hy - dst.1, hz - dst.2),
-                &stack,
-            ) {
-                continue;
-            }
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slots) = all.get_mut(&source_pos) {
-                if let Some(source) = slots.get_mut(&source_slot) {
-                    source.1 -= 1;
-                    if source.1 == 0 {
-                        slots.remove(&source_slot);
-                    }
-                }
-            }
-            return true;
-        }
-        return false;
+        return hopper_push_from_own_slots(source_pos, |stack| {
+            hopper_push_furnace(furnace_pos, (hx - dst.0, hy - dst.1, hz - dst.2), stack)
+        });
     }
 
     // A crafter keeps its nine slots on the live block entity — `disabled`
     // mask and the vanilla lowest-count preference included — so it answers
     // through `LiveBlockEntity::Crafter`, never the `chests()` store.
     if hopper_crafter_at(dim, dst) {
-        let mut candidates: Vec<(i16, Stack)> = chests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&source_pos)
-            .into_iter()
-            .flat_map(|slots| slots.iter())
-            .filter(|(_, stack)| stack.1 > 0)
-            .map(|(slot, stack)| (*slot, stack.clone()))
-            .collect();
-        candidates.sort_by_key(|(slot, _)| *slot);
-        for (source_slot, stack) in candidates {
-            if !hopper_push_crafter(dim, dst, &stack) {
-                continue;
-            }
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slots) = all.get_mut(&source_pos) {
-                if let Some(source) = slots.get_mut(&source_slot) {
-                    source.1 -= 1;
-                    if source.1 == 0 {
-                        slots.remove(&source_slot);
-                    }
-                }
-            }
-            return true;
-        }
-        return false;
+        return hopper_push_from_own_slots(source_pos, |stack| {
+            hopper_push_crafter(dim, dst, stack)
+        });
     }
 
     // A capability-bus endpoint at the destination wins over the generic
@@ -3828,20 +3838,14 @@ fn hopper_carts_above_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> Vec<([u8; 16
 
 fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     let src = (hx, hy + 1, hz);
+    let own_pos = ContainerKey::Block((dim, hx, hy, hz));
     if let Some(furnace_pos) = hopper_furnace_pos(dim, src) {
         let Some((item, comps)) = hopper_furnace_peek(furnace_pos) else {
             return false;
         };
-        let own_pos = ContainerKey::Block((dim, hx, hy, hz));
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let own = all.entry(own_pos).or_default();
-        let max = item_stack_max(item, &comps) as u8;
-        let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+        if !hopper_insert_own_one(own_pos, item, comps) {
             return false;
-        };
-        let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
-        own.insert(slot, (item, count + 1, comps));
-        drop(all);
+        }
         let removed = hopper_pull_furnace(furnace_pos);
         debug_assert!(removed.is_some());
         return removed.is_some();
@@ -3856,18 +3860,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             && reg.get_prop(src_state, "level").as_deref() == Some("8")
         {
             if let Some(bone_meal) = name_to_item("bone_meal") {
-                let own_pos = ContainerKey::Block((dim, hx, hy, hz));
-                let comps = Vec::new();
-                let max = item_stack_max(bone_meal, &comps) as u8;
-                let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-                let own = all.entry(own_pos).or_default();
-                let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, bone_meal, &comps, max)
-                else {
+                if !hopper_insert_own_one(own_pos, bone_meal, Vec::new()) {
                     return false;
-                };
-                let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
-                own.insert(slot, (bone_meal, count + 1, comps));
-                drop(all);
+                }
                 let empty_state = reg.with_prop(src_state, "level", "0");
                 set_block_dim(dim, src.0, src.1, src.2, empty_state);
                 note_block_update_dim(dim, src.0, src.1, src.2, empty_state);
@@ -3893,16 +3888,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             let Some((item, _, comps)) = peek else {
                 return false;
             };
-            let own_pos = ContainerKey::Block((dim, hx, hy, hz));
-            let max = item_stack_max(item, &comps) as u8;
-            let landing = {
-                let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-                match all.get(&own_pos) {
-                    Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max),
-                    None => Some(0),
-                }
-            };
-            if landing.is_none() {
+            if !hopper_can_accept_own(own_pos, item, &comps) {
                 return false;
             }
             let ejected = {
@@ -3920,13 +3906,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             let Some(taken) = ejected.and_then(|item| item.to_stack()) else {
                 return false;
             };
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let own = all.entry(own_pos).or_default();
-            let max = item_stack_max(taken.0, &taken.2) as u8;
-            if let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, taken.0, &taken.2, max) {
-                let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
-                own.insert(slot, (taken.0, count + 1, taken.2));
-                drop(all);
+            if hopper_insert_own_one(own_pos, taken.0, taken.2) {
                 let cleared = reg.with_prop(src_state, "has_record", "false");
                 set_block_dim(dim, src.0, src.1, src.2, cleared);
                 note_block_update_dim(dim, src.0, src.1, src.2, cleared);
@@ -3942,18 +3922,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let Some((index, (item, _, comps))) = hopper_pull_crafter(dim, src) else {
             return false;
         };
-        let own_pos = ContainerKey::Block((dim, hx, hy, hz));
-        let max = item_stack_max(item, &comps) as u8;
-        // Find the landing slot without mutating: vanilla `addItem` slot
-        // order — first empty or mergeable-with-room of the five slots.
-        let landing = {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            match all.get(&own_pos) {
-                Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max),
-                None => Some(0),
-            }
-        };
-        if landing.is_none() {
+        if !hopper_can_accept_own(own_pos, item, &comps) {
             return false;
         }
         let Some(taken) = hopper_pull_crafter_commit(dim, src, index) else {
@@ -3963,19 +3932,10 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             hopper_return_crafter_item(dim, src, index, taken);
             return false;
         };
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let own = all.entry(own_pos).or_default();
-        // Recompute the landing for the actually-taken stack — a concurrent
-        // GUI edit may have swapped the slot's contents since the peek.
-        let max = item_stack_max(taken_item, &taken_comps) as u8;
-        let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, taken_item, &taken_comps, max)
-        else {
-            drop(all);
+        if !hopper_insert_own_one(own_pos, taken_item, taken_comps) {
             hopper_return_crafter_item(dim, src, index, taken);
             return false;
-        };
-        let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
-        own.insert(slot, (taken_item, count + 1, taken_comps));
+        }
         true
     } else {
     // Same preference on the pull side: a capability-bus endpoint above the
