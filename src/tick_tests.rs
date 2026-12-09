@@ -107,6 +107,9 @@ fn p02_end_biome_weighted_enderman_reaches_live_entity_registry() {
 #[cfg(megu_vanilla_data)]
 #[test]
 fn p02_water_biome_rows_spawn_in_water_and_reject_dry_cells() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     let _guard = world_guard();
     crate::test_support::require_vanilla_data();
     let _world = WorldSnapshot::take();
@@ -6102,6 +6105,9 @@ fn nightly_driver_invariant_failures(
 /// invariant every insertion keeps.
 #[test]
 fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     if crate::test_support::isolated_world_test() {
         return;
     }

@@ -1419,6 +1419,17 @@ enum RsAnalogSource {
     CommandBlock { success_count: i32 },
     /// `CopperBulbBlock.getAnalogOutputSignal`: 15 while LIT, else 0.
     CopperBulb { lit: bool },
+    /// `DetectorRailBlock.getAnalogOutputSignal`: container or command-block
+    /// minecart analog readout (0..=15) when powered.
+    DetectorRail { cart_signal: u8 },
+    /// `SculkSensorBlock.getAnalogOutputSignal`: last vibration frequency
+    /// (1..=15) while `sculk_sensor_phase=active`, else 0.
+    SculkSensor { frequency: u8 },
+    /// `CrafterBlock.getAnalogOutputSignal`: count of occupied or disabled
+    /// crafting slots (0..=9).
+    Crafter { signal: u8 },
+    /// `ItemFrame.getAnalogOutput`: 0 when empty, else `rotation % 8 + 1`.
+    ItemFrame { rotation: Option<u8> },
 }
 
 fn rs_comparator_signal(source: &RsAnalogSource) -> u8 {
@@ -1461,6 +1472,10 @@ fn rs_comparator_signal(source: &RsAnalogSource) -> u8 {
             (*success_count).clamp(0, 15) as u8
         }
         RsAnalogSource::CopperBulb { lit } => u8::from(*lit) * 15,
+        RsAnalogSource::DetectorRail { cart_signal } => (*cart_signal).min(15),
+        RsAnalogSource::SculkSensor { frequency } => (*frequency).min(15),
+        RsAnalogSource::Crafter { signal } => (*signal).min(9),
+        RsAnalogSource::ItemFrame { rotation } => rotation.map_or(0, |r| r.rem_euclid(8) + 1),
     }
 }
 

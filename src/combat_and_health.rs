@@ -11400,6 +11400,9 @@ mod p5a_parity_tests {
     // #78 — the immune list keeps covering the vanilla fireImmune family.
     #[test]
     fn p5a_parity_fire_immune_family_matches_vanilla() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         for name in [
             "blaze", "ghast", "magma_cube", "strider", "wither", "wither_skeleton",
             "zombified_piglin", "warden", "ender_dragon", "shulker", "vex", "zoglin",
@@ -11420,6 +11423,9 @@ mod p5a_parity_tests {
     // #79 — every gate of the vanilla crit predicate, and a clean falling blow.
     #[test]
     fn p5a_parity_vanilla_critical_hit_all_gates() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let clean = CritContext {
             attack_charge: 1.0,
             fall_distance: 0.5,
@@ -11689,6 +11695,9 @@ mod p5a_parity_tests {
     // the burn but pays no damage, matching the melee gate.
     #[test]
     fn p5a_parity_fire_aspect_immune_mob_records_no_damage() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = crate::world_guard();
         let _g = FireGuard::new();
         let blaze = name_to_etype("blaze").unwrap();

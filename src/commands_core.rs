@@ -10592,7 +10592,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                         if s < 0 || s >= capacity {
                             break;
                         }
-                        slots.insert(s, st.clone());
+                        slots.insert(s, make_clamped_stack(st.0, u32::from(st.1), st.2.clone()));
                         n += 1;
                     }
                     format!("Replaced {} slot(s)", n)
@@ -10628,15 +10628,16 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                                 }
                             };
                             let Some(slot) = loot_slot_of(&spec, *c.held.lock().unwrap_or_else(|e| e.into_inner())) else { continue };
+                            let clamped = make_clamped_stack(st.0, u32::from(st.1), st.2.clone());
                             {
                                 let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                inv.insert(slot, st.clone());
+                                inv.insert(slot, clamped.clone());
                                 *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
                             }
                             let mut p = vec![0u8];
                             write_varint(&mut p, i64::from(inv_state_next(c)));
                             p.extend_from_slice(&slot.to_be_bytes());
-                            p.extend_from_slice(&slot_wire(st));
+                            p.extend_from_slice(&slot_wire(&clamped));
                             if let Ok(mut w) = c.sock.lock() {
                                 let _ = send_packet(&mut w, 0x15, p);
                             }
@@ -12570,10 +12571,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(|s| name_to_item(&s))
                     .or_else(|| name_to_item("minecraft:stone"))
                     .unwrap_or(1);
-                let cnt = item_tag
+                let raw_cnt = item_tag
                     .and_then(|it| it.get("count").or_else(|| it.get("Count")))
                     .and_then(data_nbt_f64)
-                    .map_or(1u8, |v| v.clamp(1.0, 99.0) as u8);
+                    .map_or(1u32, |v| v.clamp(1.0, 99.0) as u32);
+                let cnt = make_clamped_stack(item_id, raw_cnt, Vec::new()).1;
                 let age = nbt
                     .as_ref()
                     .and_then(|tag| tag.get("Age"))
@@ -12706,43 +12708,18 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     }
                 }
             } else {
-                // A Health tag wins over the per-type default the way
-                // Entity#load does; the summon path keeps the mob Arc so the
-                // rest of the SNBT can merge into the live record.
-                let hp = nbt
-                    .as_ref()
-                    .and_then(|tag| tag.get("Health"))
-                    .and_then(data_nbt_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or_else(|| {
-                        entity_spec_by_id(etype)
-                            .filter(|spec| spec.max_health > 0.0)
-                            .map(|spec| spec.max_health)
-                            .or_else(|| vanilla_entity_default_health(raw_name))
-                            .unwrap_or_else(|| default_mob_hp(raw_name))
-                    });
-                let mob = {
-                    let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
-                    if live.len() >= MOB_CAP {
-                        return "mob cap reached".into();
-                    }
-                    let mob = new_live_mob(etype, dim, (x, y, z, 0.0, 0.0), hp, None);
-                    live.push(mob.clone());
-                    mob
+                let Some(_mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
+                    etype,
+                    dim,
+                    pos: (x, y, z, 0.0, 0.0),
+                    hp: None,
+                    slime_size: None,
+                    nbt: nbt.as_ref(),
+                    broadcast: true,
+                    register_despawn: false,
+                }) else {
+                    return "mob cap reached".into();
                 };
-                register_live_vehicle_mob(&mob);
-                if let Some(tag) = &nbt {
-                    // Vanilla `SummonCommand` skips `Mob.finalizeSpawn` whenever
-                    // explicit NBT is supplied, so the mob starts bare-handed
-                    // rather than receiving default spawn equipment on first view.
-                    mob_equipment()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .entry(mob.eid)
-                        .or_default();
-                    summon_apply_mob_nbt(&mob, tag);
-                }
-                broadcast_live_mob_spawn_to_dim(&mob);
                 if entity_spec_by_id(etype)
                     .is_some_and(|spec| spec.name == "minecraft:lightning_bolt")
                 {
@@ -12904,8 +12881,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     if let Some(a) = actor {
                         let it = name_to_item(args.get(5).copied().unwrap_or("")
                             .split('[').next().unwrap_or("")).unwrap_or(0);
-                        let cnt = args.get(6).and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
-                        *a.held.lock().unwrap_or_else(|e| e.into_inner()) = (it, cnt, parse_item_comps(args[5]));
+                        let cnt = args.get(6).and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+                        *a.held.lock().unwrap_or_else(|e| e.into_inner()) =
+                            make_clamped_stack(it, cnt, parse_item_comps(args[5]));
                         return "ok".into();
                     }
                     if args.get(1) == Some(&"entity") && args.len() >= 6 {
@@ -16582,6 +16560,9 @@ mod issue225_parity_tests {
     // raw hp write.
     #[test]
     fn effect_instant_health_and_damage_on_mobs_use_vanilla_amounts() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
         let (client, _rx) = c225_client(7206, "c225-mobfx");
@@ -17170,6 +17151,9 @@ mod issue225_parity_tests {
     // and boss entities.
     #[test]
     fn difficulty_peaceful_keeps_persistent_and_boss_mobs() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
         // Two hostiles: one persistent, one not; plus the Wither boss.

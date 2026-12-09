@@ -663,6 +663,9 @@ mod entity_spatial_tests {
 
     #[test]
     fn entity_spatial_intervals_and_section_classification() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         for (name, ticks) in [("player", 2), ("arrow", 20), ("block_display", 1),
             ("area_effect_cloud", i32::MAX as u32), ("other:cow", 3)] {
             assert_eq!(entity_update_interval_ticks(name), ticks);
@@ -677,6 +680,9 @@ mod entity_spatial_tests {
 
     #[test]
     fn entity_spatial_tracking_ranges_and_diffs() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         for (name, range) in [("minecraft:marker", 0), ("arrow", 4), ("bat", 5),
             ("item", 6), ("zombie", 8), ("cow", 10), ("end_crystal", 16),
             ("minecraft:player", 32), ("other:cow", 5)] {

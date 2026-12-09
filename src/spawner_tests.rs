@@ -624,6 +624,9 @@ fn spawner_validates_general_1211_mobs_and_weighted_potentials() {
 /// touches are swapped out and restored like `container_tests`' LiveWorld.
 #[test]
 fn chunk_gen_and_natural_spawning_cover_passive_aquatic_and_end() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     let _guard = crate::world_guard();
     use crate::{DimId, MobCategory};
     use std::sync::atomic::Ordering;

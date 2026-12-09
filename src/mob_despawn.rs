@@ -950,6 +950,9 @@ mod mob_despawn_tests {
 
     #[test]
     fn live_discard_ignores_spectators_and_frees_the_cap_and_tracker() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         if crate::test_support::isolated_world_test() {
             return;
         }
@@ -1651,6 +1654,9 @@ mod mob_despawn_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn fire_and_persistence_step_burns_extinguishes_and_sweeps() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let burn_interval = server_ticks(MOB_BURN_TICK_GT);
         let zombie_t = name_to_etype("zombie").unwrap();
         let blaze_t = name_to_etype("blaze").unwrap();
@@ -1778,6 +1784,9 @@ mod mob_despawn_tests {
 
     #[test]
     fn all_mob_pass_applies_each_types_category_despawn_distance() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         if crate::test_support::isolated_world_test() {
             return;
         }

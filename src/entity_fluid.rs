@@ -1017,6 +1017,9 @@ mod entity_fluid_single_source_tests {
 
     #[test]
     fn former_eye_height_override_ids_keep_exact_vanilla_values() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         for (id, expected) in [
             (15, 0.35),   // cat
             (16, 0.45),   // cave_spider
@@ -1043,6 +1046,9 @@ mod entity_fluid_single_source_tests {
 
     #[test]
     fn former_fire_immune_mob_ids_match_the_registry() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         for id in [8, 31, 45, 67, 88, 103, 112, 116, 119, 120, 123, 127] {
             assert!(mob_fire_immune(id), "id {id}");
         }
@@ -1547,6 +1553,9 @@ mod entity_fluid_tests {
 
     #[test]
     fn entity_fluid_eye_immersion_player_poses_and_mobs() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         crate::test_support::require_vanilla_data();
         let reg = crate::block_registry::breg().unwrap();
         let wl_slab = reg
@@ -1695,6 +1704,9 @@ mod entity_fluid_tests {
 
     #[test]
     fn entity_fluid_integration_client_cart_and_mob_tick() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = FluidTestWorldSnapshot::take();

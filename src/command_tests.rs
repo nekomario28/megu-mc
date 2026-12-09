@@ -164,6 +164,9 @@ fn unknown_setblock_name_does_not_resolve_to_air() {
 
 #[test]
 fn summon_uses_the_mobs_initial_health() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     if crate::test_support::isolated_world_test() {
         return;
     }

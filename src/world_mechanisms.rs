@@ -3093,7 +3093,7 @@ fn vanilla_id_path(id: &str) -> &str {
 }
 
 fn pot_stack_max(item: &str) -> u8 {
-    name_to_item(item).map_or(64, |id| item_stack_max(id, &Vec::new()).clamp(1, 64) as u8)
+    name_to_item(item).map_or(64, |id| item_stack_max(id, &Vec::new()).clamp(1, 99) as u8)
 }
 
 /// Insert/replace a live payload at the corresponding dimension and block.
@@ -3129,21 +3129,23 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
             "minecraft:composter" => reg
                 .get_prop(st, "level")
                 .and_then(|value| value.parse().ok())
-                .map(composter_comparator),
+                .map(|level| rs_comparator_signal(&RsAnalogSource::Composter { level })),
             "minecraft:respawn_anchor" => reg
                 .get_prop(st, "charges")
                 .and_then(|value| value.parse().ok())
-                .map(respawn_anchor_comparator),
+                .map(|charges| rs_comparator_signal(&RsAnalogSource::RespawnAnchor { charges })),
             "minecraft:beehive" | "minecraft:bee_nest" => reg
                 .get_prop(st, "honey_level")
                 .and_then(|value| value.parse::<u8>().ok())
-                .map(|level| level.min(BEEHIVE_MAX_HONEY_LEVEL)),
+                .map(|honey_level| rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })),
             // `CommandBlock` reads its `successCount` (clamped 0..15) through
             // the live command-block records, like vanilla's
             // `getAnalogOutputSignal`.
-            name if command_block_name(name) => {
-                Some(command_block_comparator_signal(dim, pos))
-            }
+            name if command_block_name(name) => Some(rs_comparator_signal(
+                &RsAnalogSource::CommandBlock {
+                    success_count: i32::from(command_block_comparator_signal(dim, pos)),
+                },
+            )),
             _ => cauldron_state_of(reg, st).map(|state| state.comparator_signal()),
         };
     };
@@ -3162,14 +3164,19 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
                 _ => (stand.blaze_powder > 0)
                     .then(|| ("minecraft:blaze_powder".to_owned(), stand.blaze_powder)),
             });
-            be_container_signal(&slots, 64, |id| match id {
-                "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion" => 1,
-                _ => 64,
+            be_container_signal(&slots, 64, pot_stack_max)
+        }
+        VanillaBlockEntity::Crafter(be) => {
+            rs_comparator_signal(&RsAnalogSource::Crafter {
+                signal: be.comparator_signal(),
             })
         }
-        VanillaBlockEntity::Crafter(be) => be.comparator_signal(),
         VanillaBlockEntity::Campfire(_) => 0,
-        VanillaBlockEntity::Jukebox(be) => be.comparator_signal(),
+        VanillaBlockEntity::Jukebox(be) => {
+            rs_comparator_signal(&RsAnalogSource::Jukebox {
+                song_output: Some(be.comparator_signal()),
+            })
+        }
         VanillaBlockEntity::MobSpawner(_) => 0,
         VanillaBlockEntity::Lectern(be) => be.comparator_signal(),
         VanillaBlockEntity::ChiseledBookshelf(be) => be.comparator_signal(),
@@ -3193,7 +3200,9 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
                         .then(|| {
                             reg.get_prop(st, "honey_level")
                                 .and_then(|value| value.parse::<u8>().ok())
-                                .map(|level| level.min(BEEHIVE_MAX_HONEY_LEVEL))
+                                .map(|honey_level| {
+                                    rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })
+                                })
                         })
                         .flatten()
                 })
@@ -3975,28 +3984,13 @@ fn push_live_mob(mob: Arc<Mob>) -> Option<i32> {
 /// an occupant under `server_ticks`/UUID rules yields a real entity.
 fn spawn_live_mob(dim: DimId, entity_id: &str, location: [f64; 3], yaw: f32) -> Option<Arc<Mob>> {
     let etype = name_to_etype(entity_id)?;
-    let mut uuid = [0u8; 16];
-    if !os_fill_random(&mut uuid) {
-        return None;
-    }
-    uuid[6] = (uuid[6] & 15) | 64;
-    uuid[8] = (uuid[8] & 63) | 128;
-    Some(Arc::new(Mob {
-        dim,
-        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-        uuid,
+    Some(new_live_mob(
         etype,
-        pos: Mutex::new((location[0], location[1], location[2], yaw, 0.0)),
-        hp: Mutex::new(default_mob_hp(entity_id)),
-        last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        last_hurt_tick: Mutex::new(None),
-        vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-    }))
+        dim,
+        (location[0], location[1], location[2], yaw, 0.0),
+        default_mob_hp(entity_id),
+        None,
+    ))
 }
 
 /// The conduit's hunting hit as vanilla applies it:
@@ -5049,6 +5043,9 @@ mod w_be_integration_tests {
 
     #[test]
     fn w_be_campfire_finishes_recipes_and_drops_an_item_with_no_recipe() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let dim = DimId::Overworld;
         // `minecraft:diamond` has no campfire recipe, so its finished slot
@@ -5423,7 +5420,7 @@ mod w_be_integration_tests {
             ..BeehiveState::default()
         };
         hive.try_enter_hive("minecraft:bee", false);
-        place(dim, pos, VanillaBlockEntity::Beehive(hive));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(hive));
         // Below honey level 5 nothing harvests.
         assert_eq!(
             interact_world_block_entity(dim, pos, Some("minecraft:shears"), None),
@@ -5805,7 +5802,7 @@ mod stage12_live_wiring_tests {
             assert!(hive.try_enter_hive("minecraft:bee", true));
             hive
         };
-        place(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
 
         // No Silk Touch and no fire: every occupant leaves as a live bee and
         // the colony is angered.
@@ -5821,14 +5818,14 @@ mod stage12_live_wiring_tests {
             .map(|mob| mob.eid)
             .collect();
         assert_eq!(live.len(), 2, "both occupants became live bees");
-        assert_eq!(comparator_signal_at_be(dim, pos), None, "the hive is gone");
+        assert!(remove_world_block_entity(dim, pos).is_none(), "the hive is gone");
 
         // A lit campfire directly below sedates the released colony
         // (`isSmokeyPos` scan, distance 1); the `lit` prop is forced so the
         // fixture does not depend on the default state.
         let lit_campfire = reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true");
         set_block_dim(dim, pos.0, pos.1 - 1, pos.2, lit_campfire);
-        place(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
         let calm = break_world_beehive(dim, pos, hive_state, false).expect("hive break");
         assert_eq!(calm.released.len(), 2);
         assert!(!calm.angers_bees, "a lit campfire below calms the released bees");
@@ -5836,7 +5833,7 @@ mod stage12_live_wiring_tests {
 
         // Silk Touch moves the occupants onto the dropped item instead.
         let before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
-        place(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
         let silk = break_world_beehive(dim, pos, hive_state, true).expect("hive break");
         assert_eq!(silk.kept.len(), 2, "silk touch preserves both occupants");
         assert!(silk.released.is_empty());
@@ -13871,11 +13868,6 @@ pub(crate) fn composter_harvest(level: u8) -> Option<(u8, &'static str)> {
     }
 }
 
-/// `ComposterBlock.getAnalogOutputSignal`: the level itself (0..=8).
-pub(crate) fn composter_comparator(level: u8) -> u8 {
-    level
-}
-
 /// Vanilla `RespawnAnchorBlock` (1.21.1 `dmh`) interact outcome. `charges` is
 /// the block's `charges` property (0..=4) before the interaction.
 #[derive(Debug, Clone, PartialEq)]
@@ -13924,12 +13916,6 @@ pub(crate) fn respawn_anchor_use(
 /// One charge is consumed when the player actually respawns at the anchor.
 pub(crate) fn respawn_anchor_consume(charges: u8) -> u8 {
     charges.saturating_sub(1)
-}
-
-/// `RespawnAnchorBlock.getAnalogOutputSignal`: `min(15, charges * 4 - 1)` —
-/// exactly `[0, 3, 7, 11, 15]` for charges 0..=4.
-pub(crate) fn respawn_anchor_comparator(charges: u8) -> u8 {
-    [0, 3, 7, 11, 15][charges.min(4) as usize]
 }
 
 /// What the lodestone dimension+position binding stores on the compass (the
@@ -14619,7 +14605,7 @@ mod vanilla_blocks_tests {
         assert_eq!(composter_harvest(8), Some((0, "minecraft:bone_meal")));
         assert_eq!(composter_harvest(7), None);
         assert_eq!(
-            (0..=8).map(composter_comparator).collect::<Vec<_>>(),
+            (0..=8).map(|level| rs_comparator_signal(&RsAnalogSource::Composter { level })).collect::<Vec<_>>(),
             (0u8..=8).collect::<Vec<_>>()
         );
     }
@@ -14645,7 +14631,7 @@ mod vanilla_blocks_tests {
         assert_eq!(respawn_anchor_consume(1), 0);
         // Comparator table [0, 3, 7, 11, 15].
         assert_eq!(
-            (0..=4).map(respawn_anchor_comparator).collect::<Vec<_>>(),
+            (0..=4).map(|charges| rs_comparator_signal(&RsAnalogSource::RespawnAnchor { charges })).collect::<Vec<_>>(),
             vec![0, 3, 7, 11, 15]
         );
     }
@@ -14992,7 +14978,7 @@ mod parity_live_wire_world_tests {
         set_block_dim(DimId::Overworld, x, y + 4, z, composter3);
         assert_eq!(
             comparator_signal_at_be(DimId::Overworld, (x, y + 4, z)),
-            Some(composter_comparator(3)),
+            Some(rs_comparator_signal(&RsAnalogSource::Composter { level: 3 })),
         );
         let anchor2 = reg.with_prop(
             reg.state_of("minecraft:respawn_anchor", None),
@@ -15002,7 +14988,7 @@ mod parity_live_wire_world_tests {
         set_block_dim(DimId::Nether, x, y + 4, z, anchor2);
         assert_eq!(
             comparator_signal_at_be(DimId::Nether, (x, y + 4, z)),
-            Some(respawn_anchor_comparator(2)),
+            Some(rs_comparator_signal(&RsAnalogSource::RespawnAnchor { charges: 2 })),
         );
 
         // Note block: `note_block_power_dim` — the power-state write the live

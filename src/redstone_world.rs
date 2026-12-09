@@ -1099,7 +1099,21 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
             "command_block" | "chain_command_block" | "repeating_command_block" => {
                 RsAnalogSource::CommandBlock { success_count: 0 }
             }
-            "crafter" | "brewing_stand" => return Some(0),
+            "detector_rail" => RsAnalogSource::DetectorRail { cart_signal: 0 },
+            "sculk_sensor" | "calibrated_sculk_sensor" => RsAnalogSource::SculkSensor {
+                frequency: if self.reg.get_prop(state, "sculk_sensor_phase").as_deref()
+                    == Some("active")
+                {
+                    level("power").unwrap_or(0)
+                } else {
+                    0
+                },
+            },
+            "crafter" => RsAnalogSource::Crafter { signal: 0 },
+            "brewing_stand" => RsAnalogSource::Container {
+                slots: Vec::new(),
+                num_slots: 5,
+            },
             // Every remaining `Container` block entity: the slot count is
             // `Container.getContainerSize()` from
             // `assets/block_behaviour_facts_1211.json`, and an empty container

@@ -16904,27 +16904,17 @@ fn pearl_landed_endermite(dim: DimId, x: f64, y: f64, z: f64, roll: u64) -> bool
     if !roll.is_multiple_of(20) || !gr_do_mob_spawning() {
         return false;
     }
-    let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-    if ms.len() >= MOB_CAP {
-        return false;
-    }
-    ms.push(Arc::new(Mob {
+    spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype: name_to_etype("endermite").unwrap_or(34),
         dim,
-        eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-        uuid: [0u8; 16],
-        etype: 34,
-        pos: Mutex::new((x, y, z, 0.0, 0.0)),
-        hp: Mutex::new(8.0),
-        last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        last_hurt_tick: Mutex::new(None),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-        vel: Mutex::new([0.0; 3]),
-    }));
-    true
+        pos: (x, y, z, 0.0, 0.0),
+        hp: Some(8.0),
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: true,
+    })
+    .is_some()
 }
 
 static SIGNS: Registry<SignKey, SignLines> = OnceLock::new();
@@ -22686,8 +22676,7 @@ fn play_c2s_world_interaction_inner(
                         return PlayPacketControl::Skip;
                     }
                 }
-                let hand = use_item_hand_store().lock().unwrap_or_else(|e| e.into_inner())
-                    .remove(&me.eid).unwrap_or(0);
+                let hand = stop_active_item_use(&me).unwrap_or(0);
                 let held_slot = if hand == 1 { OFFHAND_USE_INDEX } else { held_slot };
                 let draw_started = me
                     .bow_draw

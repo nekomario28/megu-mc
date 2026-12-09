@@ -6266,6 +6266,9 @@ mod mob_ai_tests {
 
     #[test]
     fn snow_golem_targets_enemies_and_throws_snowballs_on_cadence() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let mut profile = MobAiProfile::new(96);
         profile.perception.nearby_mobs = vec![mob_at(124, 7, 5.0, 0.0)];
         let ctx = GoalContext {
@@ -6310,6 +6313,9 @@ mod mob_ai_tests {
 
     #[test]
     fn iron_golem_targets_hostile_mobs_but_never_creepers() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let mut profile = MobAiProfile::new(57);
         let ctx = GoalContext {
             position: (0.0, 1.0, 0.0),

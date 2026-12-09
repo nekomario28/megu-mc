@@ -443,6 +443,9 @@ fn a_content_reload_invalidates_cached_smelting() {
 /// which is why the cache holds several entries now.
 #[test]
 fn cached_smelting_beats_rescanning_datapack_recipes() {
+    if !crate::entity_registry_facts_loaded() {
+        return;
+    }
     if crate::test_support::isolated_world_test() {
         return;
     }

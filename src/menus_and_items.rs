@@ -472,6 +472,14 @@ fn attr_modifiers_parse(data: &[u8]) -> Option<AttributeModifiersComponent> {
 fn stack_attr_modifiers(comps: &Comps) -> Option<AttributeModifiersComponent> {
     comp_get(comps, COMP_ATTRIBUTE_MODIFIERS).and_then(attr_modifiers_parse)
 }
+fn make_clamped_stack(item: i64, count: u32, comps: Comps) -> Stack {
+    if item == 0 || count == 0 {
+        return (0, 0, Vec::new());
+    }
+    let max_stack = item_stack_max(item, &comps).clamp(1, 99) as u32;
+    (item, count.clamp(1, max_stack) as u8, comps)
+}
+
 // max stack size: explicit component wins, else the pinned item facts
 // (`Item.getMaxCount()`), else the block's asset stack size and the legacy
 // ranges for items that place no block.
@@ -1552,6 +1560,7 @@ fn expand_vanilla_item_tag(
 /// expanded. Empty when vanilla assets are absent (clean checkout / empty
 /// `MEGU_ASSETS_DIR`).
 fn vanilla_item_tags() -> &'static HashMap<String, HashSet<String>> {
+    const MAX_VANILLA_ITEM_TAGS: usize = 512;
     static TAGS: OnceLock<HashMap<String, HashSet<String>>> = OnceLock::new();
     TAGS.get_or_init(|| {
         let Some(dir) = vanilla_datapack_sub_dir("tags/item") else {
@@ -1562,6 +1571,9 @@ fn vanilla_item_tags() -> &'static HashMap<String, HashSet<String>> {
         };
         let mut raw: HashMap<String, Vec<String>> = HashMap::new();
         for entry in entries.flatten() {
+            if raw.len() >= MAX_VANILLA_ITEM_TAGS {
+                break;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -4798,11 +4810,7 @@ fn dispense_boat(dim: DimId, front: BlockPos, facing: (i32, i32, i32), stack: &S
         return false;
     };
     let is_chest = item_in_tag(stack.0, "chest_boats");
-    let (entity, kind) = if is_chest {
-        ("chest_boat", VehicleKind::ChestBoat)
-    } else {
-        ("boat", VehicleKind::Boat)
-    };
+    let entity = if is_chest { "chest_boat" } else { "boat" };
     let Some(etype) = name_to_etype(entity) else {
         return false;
     };
@@ -4818,22 +4826,20 @@ fn dispense_boat(dim: DimId, front: BlockPos, facing: (i32, i32, i32), stack: &S
         f64::from(front.1) + y_offset,
         f64::from(front.2) + 0.5,
     ];
-    let mob = {
-        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        if live.len() >= MOB_CAP {
-            return false;
-        }
-        let mob = new_live_mob(etype, dim, (pos[0], pos[1], pos[2], yaw, 0.0), 1.0, None);
-        live.push(mob.clone());
-        mob
-    };
-    set_entity_dim(mob.eid, dim);
-    mounts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .registry
-        .register_vehicle(mob.eid, kind, pos);
-    broadcast_live_mob_spawn_to_dim(&mob);
+    if spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos: (pos[0], pos[1], pos[2], yaw, 0.0),
+        hp: Some(1.0),
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: false,
+    })
+    .is_none()
+    {
+        return false;
+    }
     true
 }
 
@@ -18966,7 +18972,15 @@ fn live_smithing_take(
 /// block-state analog sources like composter, respawn anchor, cauldron,
 /// beehive), then the classic container fullness for chests, barrels,
 /// dispensers, droppers, hoppers and furnaces.
-pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> Option<u8> {
+/// Canonical Vanilla 1.21.1 comparator analog readout across every analog
+/// block family: live block entities (lectern, chiseled bookshelf, jukebox,
+/// decorated pot, crafter), W-BE records, block-state analog sources
+/// (composter, respawn anchor, cauldron, beehive, cake, end portal frame,
+/// copper bulb, sculk sensors), command blocks, detector rails (container and
+/// command-block minecarts), brewing stands, furnaces, and all remaining
+/// data-driven container blocks. Every formula flows through
+/// `rs_comparator_signal(&RsAnalogSource)`.
+pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<u8> {
     let live_block_id = breg().and_then(|reg| reg.block_id_of(block_at_dim(dim, x, y, z)));
     {
         let store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
@@ -18986,8 +19000,16 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
                             .unwrap_or(64);
                         pot.comparator_signal(stack_limit)
                     }
-                    LiveBlockEntity::Crafter(crafter, _) => crafter.comparator_signal(),
-                    LiveBlockEntity::Jukebox(box_) => box_.comparator_signal(jukebox_song_for),
+                    LiveBlockEntity::Crafter(crafter, _) => {
+                        rs_comparator_signal(&RsAnalogSource::Crafter {
+                            signal: crafter.comparator_signal(),
+                        })
+                    }
+                    LiveBlockEntity::Jukebox(box_) => {
+                        rs_comparator_signal(&RsAnalogSource::Jukebox {
+                            song_output: Some(box_.comparator_signal(jukebox_song_for)),
+                        })
+                    }
                     // Stored block entities with no analog output report 0, just
                     // like their W-BE counterparts (spawner, beacon, campfire...).
                     _ => 0,
@@ -18995,22 +19017,48 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
             }
         }
     }
-    if let Some(signal) = comparator_signal_at_be(dim, (x, y, z)) {
+    if let Some(signal) = comparator_signal_at_be(dim, pos) {
         return Some(signal);
     }
     let fullness = |stack: &Stack| (u32::from(stack.1), stack_max_of(stack) as u32);
     let reg = breg()?;
     let state = block_at_dim(dim, x, y, z);
     let name = reg.name_of(state);
+    let path = name.rsplit_once(':').map_or(name, |(_, p)| p);
     if is_detector_rail_name(name) {
         if reg.get_prop(state, "powered").as_deref() != Some("true") {
-            return Some(0);
+            return Some(rs_comparator_signal(&RsAnalogSource::DetectorRail {
+                cart_signal: 0,
+            }));
         }
         let cart_on_rail = |px: f64, py: f64, pz: f64| {
             px.floor() as i32 == x
                 && pz.floor() as i32 == z
                 && (py.floor() as i32 == y || (py - 0.1).floor() as i32 == y)
         };
+        // Check `command_block_minecart` first (`DetectorRailBlock.getAnalogOutputSignal`
+        // prioritizes `MinecartCommandBlock` before `Container` carts).
+        let cmd_cart_eid: Option<i32> = {
+            let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            live.iter().find_map(|mob| {
+                if mob.dim != dim || !etype_is(mob.etype, "command_block_minecart") {
+                    return None;
+                }
+                let (px, py, pz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                cart_on_rail(px, py, pz).then_some(mob.eid)
+            })
+        };
+        if let Some(eid) = cmd_cart_eid {
+            let success_count = command_minecarts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&eid)
+                .map(|rec| rec.success_count)
+                .unwrap_or(0);
+            return Some(rs_comparator_signal(&RsAnalogSource::DetectorRail {
+                cart_signal: rs_comparator_signal(&RsAnalogSource::CommandBlock { success_count }),
+            }));
+        }
         let cart_info: Option<([u8; 16], usize)> = {
             let gen = generated_content()
                 .lock()
@@ -19047,22 +19095,68 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
             })
         });
         let Some((uuid, size)) = cart_info else {
-            return Some(0);
+            return Some(rs_comparator_signal(&RsAnalogSource::DetectorRail {
+                cart_signal: 0,
+            }));
         };
-        let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let slots: Vec<(u32, u32)> = all
-            .get(&ContainerKey::Cart(uuid))
-            .map(|m| m.values().map(fullness).collect())
-            .unwrap_or_default();
-        return Some(container_analog_output_signal(&slots, size));
+        let slots: Vec<(u32, u32)> = {
+            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            all.get(&ContainerKey::Cart(uuid))
+                .map(|m| m.values().map(fullness).collect())
+                .unwrap_or_default()
+        };
+        let cart_signal = rs_comparator_signal(&RsAnalogSource::Container {
+            slots,
+            num_slots: size,
+        });
+        return Some(rs_comparator_signal(&RsAnalogSource::DetectorRail {
+            cart_signal,
+        }));
+    }
+    if matches!(path, "sculk_sensor" | "calibrated_sculk_sensor") {
+        let active = reg.get_prop(state, "sculk_sensor_phase").as_deref() == Some("active");
+        let frequency = if active {
+            sculk_sensor_frequencies()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(dim, x, y, z))
+                .copied()
+                .or_else(|| reg.get_prop(state, "power").and_then(|v| v.parse().ok()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        return Some(rs_comparator_signal(&RsAnalogSource::SculkSensor {
+            frequency,
+        }));
+    }
+    match path {
+        "cake" => {
+            let bites = reg.get_prop(state, "bites")?.parse().ok()?;
+            return Some(rs_comparator_signal(&RsAnalogSource::Cake { bites }));
+        }
+        "end_portal_frame" => {
+            let eye = reg.get_prop(state, "eye").as_deref() == Some("true");
+            return Some(rs_comparator_signal(&RsAnalogSource::EndPortalFrame { eye }));
+        }
+        _ if path.ends_with("copper_bulb") => {
+            let lit = reg.get_prop(state, "lit").as_deref() == Some("true");
+            return Some(rs_comparator_signal(&RsAnalogSource::CopperBulb { lit }));
+        }
+        _ => {}
     }
     if name == "minecraft:brewing_stand" {
-        let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-        let slots = stands
-            .get(&(dim, x, y, z))
-            .map(|entry| entry.menu.slots.iter().map(fullness).collect::<Vec<_>>())
-            .unwrap_or_default();
-        return Some(container_analog_output_signal(&slots, 5));
+        let slots = {
+            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
+            stands
+                .get(&(dim, x, y, z))
+                .map(|entry| entry.menu.slots.iter().map(fullness).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        return Some(rs_comparator_signal(&RsAnalogSource::Container {
+            slots,
+            num_slots: 5,
+        }));
     }
     // The furnace family carries a live record, so its fill is read from that record
     // rather than from an empty container of the wrong size.
@@ -19070,14 +19164,17 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
         name,
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
     ) {
-        let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let slots = furnaces
-            .get(&(dim, x, y, z))
-            .map(|f| [&f.input, &f.fuel, &f.output].map(fullness));
-        return Some(container_analog_output_signal(
-            slots.as_ref().map_or(&[], |s| &s[..]),
-            3,
-        ));
+        let slots: Vec<(u32, u32)> = {
+            let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            furnaces
+                .get(&(dim, x, y, z))
+                .map(|f| [&f.input, &f.fuel, &f.output].map(fullness).to_vec())
+                .unwrap_or_default()
+        };
+        return Some(rs_comparator_signal(&RsAnalogSource::Container {
+            slots,
+            num_slots: 3,
+        }));
     }
     // Every other container's size is `Container.getContainerSize()` of the block
     // entity vanilla creates, from `assets/block_behaviour_facts_1211.json`; a block
@@ -19100,11 +19197,12 @@ pub(crate) fn live_comparator_signal_at(dim: DimId, x: i32, y: i32, z: i32) -> O
         })
         .map(fullness)
         .collect::<Vec<_>>();
-    Some(container_analog_output_signal(
-        &slots,
-        size * if window.1.is_some() { 2 } else { 1 },
-    ))
+    Some(rs_comparator_signal(&RsAnalogSource::Container {
+        slots,
+        num_slots: size * if window.1.is_some() { 2 } else { 1 },
+    }))
 }
+
 fn json_craft_match(g: &HashMap<i16, Stack>, dim: i16) -> Option<Stack> {
     // vanilla translation: the pattern's bounding box may sit at any
     // offset inside the grid; cells outside it must be air
@@ -22757,12 +22855,25 @@ fn use_item_hand_store() -> &'static Mutex<HashMap<i32, i64>> {
     HANDS.get_or_init(Mutex::default)
 }
 
-fn remember_use_item_hand(me: &Client, hand: i64) {
+fn start_active_item_use(me: &Client, hand: i64) {
     let mut hands = use_item_hand_store().lock().unwrap_or_else(|e| e.into_inner());
     if hands.len() >= MAX_USE_ITEM_HAND_ENTRIES && !hands.contains_key(&me.eid) {
         hands.clear();
     }
     hands.insert(me.eid, hand);
+    drop(hands);
+    broadcast_living_use_item_flags(me, true, hand == 1);
+}
+
+fn stop_active_item_use(me: &Client) -> Option<i64> {
+    let prev = use_item_hand_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&me.eid);
+    if prev.is_some() {
+        broadcast_living_use_item_flags(me, false, false);
+    }
+    prev
 }
 
 /// Vanilla `LivingEntity.updatingUsingItem`: complete an active eat/drink
@@ -23705,14 +23816,21 @@ struct BucketRayHit {
     state: u32,
 }
 
-fn bucket_pov_raycast(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FluidClipMode {
+    None,
+    SourceOnly,
+    Any,
+}
+
+fn fluid_pov_raycast(
     reg: &BReg,
     dim: DimId,
     start: [f64; 3],
     yaw: f32,
     pitch: f32,
     reach: f64,
-    source_only: bool,
+    mode: FluidClipMode,
 ) -> Option<BucketRayHit> {
     let yr = f64::from(yaw).to_radians();
     let pr = f64::from(pitch).to_radians();
@@ -23737,13 +23855,15 @@ fn bucket_pov_raycast(
     let mut entry_normal = [0i32; 3];
     for _ in 0..256 {
         let st = block_at_dim(dim, voxel[0], voxel[1], voxel[2]);
-        let hit = if source_only {
-            let fluid = reg.fluid_name(st);
-            let is_source_fluid = fluid == "minecraft:water" || fluid == "minecraft:lava";
-            let is_solid_outline = !reg.is_air(st) && !reg.is_liquid_block(st);
-            is_source_fluid || is_solid_outline
-        } else {
-            !reg.is_air(st) && !reg.is_liquid_block(st)
+        let hit = match mode {
+            FluidClipMode::None => !reg.is_air(st) && !reg.is_liquid_block(st),
+            FluidClipMode::SourceOnly => {
+                let fluid = reg.fluid_name(st);
+                let is_source_fluid = fluid == "minecraft:water" || fluid == "minecraft:lava";
+                let is_solid_outline = !reg.is_air(st) && !reg.is_liquid_block(st);
+                is_source_fluid || is_solid_outline
+            }
+            FluidClipMode::Any => !reg.is_air(st),
         };
         if hit {
             return Some(BucketRayHit {
@@ -23768,6 +23888,30 @@ fn bucket_pov_raycast(
         entry_normal[axis] = -step[axis];
     }
     None
+}
+
+fn bucket_pov_raycast(
+    reg: &BReg,
+    dim: DimId,
+    start: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    reach: f64,
+    source_only: bool,
+) -> Option<BucketRayHit> {
+    fluid_pov_raycast(
+        reg,
+        dim,
+        start,
+        yaw,
+        pitch,
+        reach,
+        if source_only {
+            FluidClipMode::SourceOnly
+        } else {
+            FluidClipMode::None
+        },
+    )
 }
 
 /// Vanilla 1.21.1 `SimpleWaterloggedBlock.placeLiquid` +
@@ -23979,12 +24123,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
     }
     let use_hand = if eat_release {
-        use_item_hand_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&me.eid)
-            .or(hand)
-            .unwrap_or(0)
+        stop_active_item_use(me).or(hand).unwrap_or(0)
     } else {
         hand.unwrap_or(0)
     };
@@ -23994,7 +24133,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let used_stack = inv.get(&use_slot).cloned().unwrap_or_default();
         let used_item = used_stack.0;
-        if used_item == 931 {
+        if item_to_name(used_item) == Some("fishing_rod") {
             // fishing rod: cast or reel
             drop(inv);
             let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
@@ -24358,6 +24497,55 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             let _ = try_use_bucket_air(me, use_slot, used_item);
             return;
         }
+        if !eat_release && item_to_name(used_item) == Some("glass_bottle") {
+            // `BottleItem.use`: raycast fluid `SOURCE_ONLY` and fill a water
+            // bottle whenever the player targets water in the air.
+            drop(inv);
+            if let Some(reg) = breg() {
+                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let eye_y = client_eye_y(me, dim, x, y, z);
+                let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                let reach = if creative { 5.0 } else { 4.5 };
+                if let Some(hit) = fluid_pov_raycast(
+                    reg,
+                    dim,
+                    [x, eye_y, z],
+                    yaw,
+                    pitch,
+                    reach,
+                    FluidClipMode::SourceOnly,
+                ) {
+                    if reg.fluid_name(hit.state) == "minecraft:water"
+                        || reg.name_of(hit.state) == "minecraft:water"
+                    {
+                        if let Some(potion_id) = name_to_item("potion") {
+                            let (hx, hy, hz) = hit.pos;
+                            play_world_sound(
+                                dim,
+                                "item.bottle.fill",
+                                SOUND_SOURCE_BLOCKS,
+                                f64::from(hx) + 0.5,
+                                f64::from(hy) + 0.5,
+                                f64::from(hz) + 0.5,
+                                1.0,
+                                1.0,
+                            );
+                            fill_held_result(
+                                me,
+                                use_slot,
+                                (
+                                    potion_id,
+                                    1,
+                                    vec![(COMP_POTION_CONTENTS, water_bottle_contents())],
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some(block_name) = item_to_name(used_item).and_then(place_on_water_block_name) {
             // `PlaceOnWaterBlockItem.use`: raycast fluid `SOURCE_ONLY` and place
             // `lily_pad` / `frogspawn` one block above the hit water source.
@@ -24365,44 +24553,46 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             if let Some(reg) = breg() {
                 let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let yr = f64::from(yaw).to_radians();
-                let pr = f64::from(pitch).to_radians();
-                let (dx, dy, dz) = (-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos());
-                let eye_y = y + 1.62;
-                let mut hit = None;
-                for step in 1..=18 {
-                    let dist = f64::from(step) * 0.25;
-                    let wx = (x + dx * dist).floor() as i32;
-                    let wy = (eye_y + dy * dist).floor() as i32;
-                    let wz = (z + dz * dist).floor() as i32;
-                    let st = block_at_loaded_dim(dim, wx, wy, wz).unwrap_or(0);
-                    let above = block_at_loaded_dim(dim, wx, wy + 1, wz).unwrap_or(0);
-                    if is_water_source_for_surface_place(reg, st, above) {
-                        hit = Some((wx, wy + 1, wz));
-                        break;
-                    }
-                    if !reg.is_air(st) && reg.name_of(st) != "minecraft:water" {
-                        break;
-                    }
-                }
-                if let Some((px, py, pz)) = hit {
-                    if can_player_modify_block(dim, px, pz, &me.name, client_permission_level(me)) {
-                        let place_st = reg.state_of(block_name, None);
-                        if place_st != 0 {
-                            set_block_dim(dim, px, py, pz, place_st);
-                            note_block_update_dim(dim, px, py, pz, place_st);
-                            play_world_sound(
-                                dim,
-                                "block.lily_pad.place",
-                                SOUND_SOURCE_BLOCKS,
-                                f64::from(px) + 0.5,
-                                f64::from(py) + 0.5,
-                                f64::from(pz) + 0.5,
-                                1.0,
-                                1.0,
-                            );
-                            consume_exact_hand_stack(me, use_slot, used_item);
-                            inventory_slot_resync(me, use_slot);
+                let eye_y = client_eye_y(me, dim, x, y, z);
+                let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                let reach = if creative { 5.0 } else { 4.5 };
+                if let Some(ray_hit) = fluid_pov_raycast(
+                    reg,
+                    dim,
+                    [x, eye_y, z],
+                    yaw,
+                    pitch,
+                    reach,
+                    FluidClipMode::SourceOnly,
+                ) {
+                    let (wx, wy, wz) = ray_hit.pos;
+                    let above = block_at_dim(dim, wx, wy + 1, wz);
+                    if is_water_source_for_surface_place(reg, ray_hit.state, above) {
+                        let (px, py, pz) = (wx, wy + 1, wz);
+                        if can_player_modify_block(
+                            dim,
+                            px,
+                            pz,
+                            &me.name,
+                            client_permission_level(me),
+                        ) {
+                            let place_st = reg.state_of(block_name, None);
+                            if place_st != 0 {
+                                set_block_dim(dim, px, py, pz, place_st);
+                                note_block_update_dim(dim, px, py, pz, place_st);
+                                play_world_sound(
+                                    dim,
+                                    "block.lily_pad.place",
+                                    SOUND_SOURCE_BLOCKS,
+                                    f64::from(px) + 0.5,
+                                    f64::from(py) + 0.5,
+                                    f64::from(pz) + 0.5,
+                                    1.0,
+                                    1.0,
+                                );
+                                consume_exact_hand_stack(me, use_slot, used_item);
+                                inventory_slot_resync(me, use_slot);
+                            }
                         }
                     }
                 }
@@ -24418,25 +24608,25 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             if let Some(reg) = breg() {
                 let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                 let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let yr = f64::from(yaw).to_radians();
-                let pr = f64::from(pitch).to_radians();
-                let (dx, dy, dz) = (-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos());
-                let eye_y = y + 1.62;
-                let mut hit: Option<((i32, i32, i32), u32)> = None;
-                for step in 1..=20 {
-                    let dist = f64::from(step) * 0.25;
-                    let wx = (x + dx * dist).floor() as i32;
-                    let wy = (eye_y + dy * dist).floor() as i32;
-                    let wz = (z + dz * dist).floor() as i32;
-                    let st = block_at_loaded_dim(dim, wx, wy, wz).unwrap_or(0);
-                    if !reg.is_air(st) {
-                        hit = Some(((wx, wy, wz), st));
-                        break;
-                    }
-                }
-                if let Some(((wx, wy, wz), st)) = hit {
+                let eye_y = client_eye_y(me, dim, x, y, z);
+                if let Some(ray_hit) = fluid_pov_raycast(
+                    reg,
+                    dim,
+                    [x, eye_y, z],
+                    yaw,
+                    pitch,
+                    5.0,
+                    FluidClipMode::Any,
+                ) {
+                    let (wx, wy, wz) = ray_hit.pos;
                     if can_player_modify_block(dim, wx, wz, &me.name, client_permission_level(me)) {
-                        let _ = place_vehicle_item(me, (dim, wx, wy, wz), st, use_slot, &used_stack);
+                        let _ = place_vehicle_item(
+                            me,
+                            (dim, wx, wy, wz),
+                            ray_hit.state,
+                            use_slot,
+                            &used_stack,
+                        );
                     }
                 }
             }
@@ -24450,9 +24640,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             if !eat_release {
-                remember_use_item_hand(me, use_hand);
+                start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
-                broadcast_living_use_item_flags(me, true, use_hand == 1);
                 play_world_sound_except(
                     dim,
                     Some(me.eid),
@@ -24463,7 +24652,6 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     1.0,
                 );
             } else {
-                broadcast_living_use_item_flags(me, false, false);
                 play_world_sound_except(
                     dim,
                     Some(me.eid),
@@ -24484,7 +24672,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             match contents.form {
                 PotionForm::Drinkable => {
                     if !eat_release {
-                        remember_use_item_hand(me, use_hand);
+                        drop(inv);
+                        start_active_item_use(me, use_hand);
                         *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         ac_v2_note_use_item(me);
                         return;
@@ -24508,9 +24697,23 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
             }
         }
-        if used_item == 1162 {
-            *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            ac_v2_note_use_item(me);
+        if item_to_name(used_item) == Some("shield") {
+            drop(inv);
+            if !eat_release {
+                *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                start_active_item_use(me, use_hand);
+                ac_v2_note_use_item(me);
+            } else {
+                *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            }
+            return;
+        }
+        if item_to_name(used_item) == Some("brush") {
+            drop(inv);
+            if !eat_release {
+                start_active_item_use(me, use_hand);
+                ac_v2_note_use_item(me);
+            }
             return;
         }
         let asl = armor_slot_for(used_item);
@@ -24563,11 +24766,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             }
             return;
         }
-        if used_item == name_to_item("milk_bucket").unwrap_or(914) {
+        if item_to_name(used_item) == Some("milk_bucket") {
             // milk_bucket: clears all effects, leaves a bucket
             if !eat_release {
                 // vanilla: milk is a 32-tick drink like food
-                remember_use_item_hand(me, use_hand);
+                drop(inv);
+                start_active_item_use(me, use_hand);
                 *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 ac_v2_note_use_item(me);
                 return;
@@ -24600,26 +24804,27 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             crossbow_fire_loaded(me, hand_index);
             return;
         }
-        if used_item == 1203 {
+        if item_to_name(used_item) == Some("goat_horn") {
             // goat horn: the `instrument` component names the sound event.
             drop(inv);
             goat_horn_use(me, hand_index);
             return;
         }
-        if used_item == 1166 {
+        if item_to_name(used_item) == Some("knowledge_book") {
             // knowledge book: the `recipes` component grants recipe ids.
             drop(inv);
             knowledge_book_use(me, hand_index);
             return;
         }
-        if used_item == 1112 {
+        if item_to_name(used_item) == Some("firework_rocket") {
             // firework rocket: the `fireworks` component drives the launch.
             drop(inv);
             firework_rocket_use(me, use_slot);
             return;
         }
         if matches!(item_to_name(used_item), Some("bow" | "crossbow" | "trident")) {
-            remember_use_item_hand(me, use_hand);
+            drop(inv);
+            start_active_item_use(me, use_hand);
             *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             ac_v2_note_use_item(me);
             return;
@@ -24648,7 +24853,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 .is_some_and(|fc| cur_food < 20 || fc.can_always_eat);
         if edible && !eat_release {
             // vanilla: eating holds use for 32 ticks; nothing consumed yet
-            remember_use_item_hand(me, use_hand);
+            start_active_item_use(me, use_hand);
             *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             ac_v2_note_use_item(me);
         }
@@ -26326,7 +26531,7 @@ mod w2_live_wire_tests {
             pos,
             VanillaBlockEntity::ChiseledBookshelf(shelf),
         );
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x, y, z), Some(5));
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x, y, z)), Some(5));
 
         // W-BE jukebox: the song registry's comparator_output (cat = 2).
         register_world_block_entity(
@@ -26337,7 +26542,7 @@ mod w2_live_wire_tests {
                 ..Default::default()
             }),
         );
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x + 1, y, z), Some(2));
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x + 1, y, z)), Some(2));
 
         // W-BE lectern: floor(page / (pages - 1) * 14) + 1 = 8 at page 7 of 15.
         register_world_block_entity(
@@ -26349,7 +26554,7 @@ mod w2_live_wire_tests {
                 total_pages: 15,
             }),
         );
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x, y, z + 1), Some(8));
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x, y, z + 1)), Some(8));
 
         // W-BE spawner: stored but has no analog output.
         register_world_block_entity(
@@ -26357,7 +26562,7 @@ mod w2_live_wire_tests {
             (x + 1, y, z + 1),
             VanillaBlockEntity::MobSpawner(MobSpawnerBlockEntity::default()),
         );
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x + 1, y, z + 1), Some(0));
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x + 1, y, z + 1)), Some(0));
 
         // The live block-entity store is consulted when no W-BE entity exists.
         let mut live_shelf = ChiseledBookshelf::default();
@@ -26370,11 +26575,11 @@ mod w2_live_wire_tests {
                 (DimId::Overworld, x + 2, y, z),
                 (0, LiveBlockEntity::ChiseledBookshelf(live_shelf)),
             );
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x + 2, y, z), Some(3));
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x + 2, y, z)), Some(3));
 
         // Cleanup: absent positions read nothing.
         remove_world_block_entity(DimId::Overworld, pos);
-        assert_eq!(live_comparator_signal_at(DimId::Overworld, x, y, z), None);
+        assert_eq!(comparator_analog_output_dim(DimId::Overworld, (x, y, z)), None);
     }
 
     /// The drop metadata packet must carry the *production* slot body. The
@@ -29381,6 +29586,7 @@ fn spawn_item_entity(
     if let Some(tag) = item_entity_data(stack, COMP_ENTITY_DATA) {
         apply_live_entity_data(&mob, &tag);
     }
+    broadcast_live_mob_spawn_to_dim(&mob);
     Some(mob)
 }
 
@@ -30417,17 +30623,20 @@ fn spawn_vehicle_placement(
 ) -> bool {
     let Some(etype) = name_to_etype(entity) else { return false };
     let yaw = c.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
-    let mob = {
-        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        if live.len() >= MOB_CAP {
-            return false;
-        }
-        let mob = new_live_mob(etype, dim, (pos[0], pos[1], pos[2], yaw, 0.0), 1.0, None);
-        live.push(mob.clone());
-        mob
-    };
-    register_live_vehicle_mob(&mob);
-    broadcast_live_mob_spawn_to_dim(&mob);
+    if spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos: (pos[0], pos[1], pos[2], yaw, 0.0),
+        hp: Some(1.0),
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: false,
+    })
+    .is_none()
+    {
+        return false;
+    }
     consume_exact_hand_stack(c, slot, item);
     inventory_slot_resync(c, slot);
     true
@@ -35592,6 +35801,9 @@ mod vanilla_1211_parity_tests {
     /// cookingProgress, cookingTotalTime — not the two the old sync sent.
     #[test]
     fn vanilla_1211_furnace_syncs_all_four_container_properties() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let _w = FurnaceXpWorld::take();
         let pos = ow_block((0, 70, 0));

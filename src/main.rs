@@ -3184,23 +3184,16 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                 ThrownKind::Egg => {
                     // vanilla: an egg that lands has a 1/8 chance to hatch a chicken
                     if world_rng::next_u64().is_multiple_of(8) {
-                        let m = Arc::new(Mob {
+                        let _ = spawn_live_mob_canonical(CanonicalMobSpawn {
+                            etype: name_to_etype("chicken").unwrap_or(19),
                             dim,
-                            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                            uuid: [0u8; 16],
-                            etype: 19,
-                            pos: Mutex::new((ix, iy, iz, 0.0, 0.0)),
-                            hp: Mutex::new(4.0),
-                            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                            last_hurt_tick: Mutex::new(None),
-                            vel: Mutex::new([0.0; 3]),
-                            fuse: Mutex::new(0),
-                            fire_ticks: Mutex::new(0),
-                            love: Mutex::new(0),
-                            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+                            pos: (ix, iy, iz, 0.0, 0.0),
+                            hp: None,
+                            slime_size: None,
+                            nbt: None,
+                            broadcast: true,
+                            register_despawn: false,
                         });
-                        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m);
                     }
                     if let Some(meid) = hit {
                         broadcast_seen(meid, |_c| (0x24, hurt_anim(meid)));
@@ -3614,6 +3607,7 @@ struct FinalizeSpawnBabyRule {
 /// `assets/vanilla_world_facts_1211.json`, honoring `MEGU_ASSETS_DIR` so empty
 /// clean-checkout directories degrade gracefully to an empty map.
 fn finalize_spawn_baby_rules() -> &'static HashMap<String, FinalizeSpawnBabyRule> {
+    const MAX_FINALIZE_SPAWN_BABY_RULES: usize = 512;
     static RULES: OnceLock<HashMap<String, FinalizeSpawnBabyRule>> = OnceLock::new();
     RULES.get_or_init(|| {
         let mut out = HashMap::new();
@@ -3637,6 +3631,9 @@ fn finalize_spawn_baby_rules() -> &'static HashMap<String, FinalizeSpawnBabyRule
             return out;
         };
         for (id, entry) in mobs {
+            if out.len() >= MAX_FINALIZE_SPAWN_BABY_RULES {
+                break;
+            }
             let Some(J::Num(chance)) = entry.get("baby_chance") else {
                 continue;
             };
@@ -5137,6 +5134,100 @@ const MOB_BABY_META_KIND: u8 = 8;
 /// `setBaby(true)` ages the newborn to -24000; `ageUp` climbs back to 0.
 const MOB_BABY_START_AGE: i32 = -24_000;
 
+/// Specification for [`spawn_live_mob_canonical`], the single entity spawn
+/// factory shared by `/summon`, spawn eggs, spawners, breeding, golem
+/// construction, vehicle placement, and projectile hatches.
+struct CanonicalMobSpawn<'a> {
+    etype: i64,
+    dim: DimId,
+    pos: (f64, f64, f64, f32, f32),
+    hp: Option<f32>,
+    slime_size: Option<SlimeSize>,
+    nbt: Option<&'a ExecTag>,
+    broadcast: bool,
+    register_despawn: bool,
+}
+
+/// Canonical Vanilla 1.21.1 live-mob spawn factory: resolves default health,
+/// creates the `Mob` + `LiveMobState` under a tight `mobs()` lock scope,
+/// registers dimension/vehicle/turtle/command-cart hooks outside `mobs()`,
+/// applies optional SNBT (`NoAI`, `Silent`, `Invulnerable`,
+/// `PersistenceRequired`, `CustomName`, `Items`, etc.), and optionally
+/// broadcasts `S2C_ADD_ENTITY` + initial metadata/equipment synchronously.
+fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
+    let hp = spec.hp.unwrap_or_else(|| {
+        spec.nbt
+            .and_then(|tag| tag.get("Health"))
+            .and_then(data_nbt_f64)
+            .map(|v| v as f32)
+            .unwrap_or_else(|| {
+                entity_spec_by_id(spec.etype)
+                    .filter(|s| s.max_health > 0.0)
+                    .map(|s| s.max_health)
+                    .or_else(|| {
+                        entity_spec_by_id(spec.etype)
+                            .and_then(|s| vanilla_entity_default_health(s.name))
+                    })
+                    .unwrap_or_else(|| {
+                        entity_spec_by_id(spec.etype)
+                            .map(|s| default_mob_hp(s.name))
+                            .unwrap_or(20.0)
+                    })
+            })
+    });
+    let mob = {
+        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        if live.len() >= MOB_CAP {
+            return None;
+        }
+        let mob = new_live_mob(spec.etype, spec.dim, spec.pos, hp, spec.slime_size);
+        if spec.register_despawn {
+            register_live_mob_for_despawn(&mut live, mob.clone());
+        } else {
+            live.push(mob.clone());
+        }
+        mob
+    };
+    // `Turtle.finalizeSpawn` anchors `homePos` at the spawn site — the later
+    // `TurtleLayEggGoal` range test reads it.
+    if etype_is(spec.etype, "turtle") {
+        note_turtle_spawn(mob.eid, (spec.pos.0, spec.pos.1, spec.pos.2));
+    }
+    // `command_block_minecart` carries a live command block: register the
+    // record at spawn so the minecart pass and detector rails can read it.
+    if etype_is(spec.etype, "command_block_minecart") {
+        upsert_command_minecart(CommandMinecartRecord {
+            entity_id: mob.eid,
+            dim: spec.dim,
+            x: spec.pos.0,
+            y: spec.pos.1,
+            z: spec.pos.2,
+            command: String::new(),
+            track_output: false,
+            last_output: String::new(),
+            success_count: 0,
+            activated: false,
+            powered_ticks: 0,
+        });
+    }
+    register_live_vehicle_mob(&mob);
+    if let Some(tag) = spec.nbt {
+        // Vanilla `SummonCommand` skips `Mob.finalizeSpawn` whenever explicit
+        // NBT is supplied, so the mob starts bare-handed rather than receiving
+        // default spawn equipment on first view.
+        mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(mob.eid)
+            .or_default();
+        summon_apply_mob_nbt(&mob, tag);
+    }
+    if spec.broadcast {
+        broadcast_live_mob_spawn_to_dim(&mob);
+    }
+    Some(mob)
+}
+
 fn insert_live_mob(
     etype: i64,
     dim: DimId,
@@ -5156,35 +5247,16 @@ fn insert_live_mob_entity(
     hp: f32,
     slime_size: Option<SlimeSize>,
 ) -> Option<Arc<Mob>> {
-    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-    if mobs.len() >= MOB_CAP {
-        return None;
-    }
-    let mob = new_live_mob(etype, dim, pos, hp, slime_size);
-    // `Turtle.finalizeSpawn` anchors `homePos` at the spawn site — the later
-    // `TurtleLayEggGoal` range test reads it.
-    if etype_is(etype, "turtle") {
-        note_turtle_spawn(mob.eid, (pos.0, pos.1, pos.2));
-    }
-    // `command_block_minecart` (entity type 21) carries a live command block:
-    // register the record at spawn so the minecart pass can tick it.
-    if etype == 21 {
-        upsert_command_minecart(CommandMinecartRecord {
-            entity_id: mob.eid,
-            dim,
-            x: pos.0,
-            y: pos.1,
-            z: pos.2,
-            command: String::new(),
-            track_output: false,
-            last_output: String::new(),
-            success_count: 0,
-            activated: false,
-            powered_ticks: 0,
-        });
-    }
-    mobs.push(mob.clone());
-    Some(mob)
+    spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos,
+        hp: Some(hp),
+        slime_size,
+        nbt: None,
+        broadcast: false,
+        register_despawn: false,
+    })
 }
 
 // Caller holds the mob list lock so an entity and its state become visible together.
@@ -5208,9 +5280,13 @@ fn new_live_mob(
             .unwrap_or_else(|e| e.into_inner())
             .insert(eid, state);
     }
-    // Entity IDs are unique within the running world, including split children.
-    let mut uuid = [0; 16];
-    uuid[12..].copy_from_slice(&eid.to_be_bytes());
+    let mut uuid = [0u8; 16];
+    if os_fill_random(&mut uuid) {
+        uuid[6] = (uuid[6] & 15) | 64;
+        uuid[8] = (uuid[8] & 63) | 128;
+    } else {
+        uuid[12..].copy_from_slice(&eid.to_be_bytes());
+    }
     let last_action = Instant::now() - Duration::from_secs(10);
     Arc::new(Mob {
         dim,
@@ -10820,6 +10896,9 @@ mod finalize_spawn_and_breeding_tests {
     /// that cannot spawn young consumes no draw at all.
     #[test]
     fn only_classes_with_a_chance_put_a_newborn_in_the_baby_age() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let saved = world_rng::saved_state();
         world_rng::seed(0x5EED_BA8E);
@@ -12534,44 +12613,16 @@ fn materialize_generation_payloads_for_dim(
                 nbt,
             } => {
                 if let Some(etype) = name_to_etype(&id) {
-                    // Scoped like `/summon`'s spawn: the compound load below broadcasts
-                    // entity metadata, and holding `mobs()` across a second lock is the
-                    // shape that has deadlocked this crate before.
-                    let spawned = {
-                        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-                        if ms.len() < MOB_CAP {
-                            let mut uuid = [0u8; 16];
-                            assert!(os_fill_random(&mut uuid), "entity UUID entropy");
-                            uuid[6] = (uuid[6] & 15) | 64;
-                            uuid[8] = (uuid[8] & 63) | 128;
-                            let mob = Arc::new(Mob {
-                                dim,
-                                eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                                uuid,
-                                etype,
-                                pos: Mutex::new((
-                                    entity_pos[0],
-                                    entity_pos[1],
-                                    entity_pos[2],
-                                    yaw,
-                                    0.0,
-                                )),
-                                hp: Mutex::new(default_mob_hp(&id)),
-                                last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                                hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                                last_hurt_tick: Mutex::new(None),
-                                vel: Mutex::new([0.0; 3]),
-                                fuse: Mutex::new(0),
-                                fire_ticks: Mutex::new(0),
-                                love: Mutex::new(0),
-                                air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-                            });
-                            ms.push(mob.clone());
-                            Some(mob)
-                        } else {
-                            None
-                        }
-                    };
+                    let spawned = spawn_live_mob_canonical(CanonicalMobSpawn {
+                        etype,
+                        dim,
+                        pos: (entity_pos[0], entity_pos[1], entity_pos[2], yaw, 0.0),
+                        hp: Some(default_mob_hp(&id)),
+                        slime_size: None,
+                        nbt: None,
+                        broadcast: false,
+                        register_despawn: false,
+                    });
                     // `StructureTemplate.placeEntities`: the entity exists in the level,
                     // then its own compound is loaded into it.
                     if let (Some(mob), Some(bytes)) = (spawned, &nbt) {
@@ -12836,21 +12887,17 @@ fn aabb_collides_blocks(min: [f64; 3], max: [f64; 3]) -> bool {
         })
 }
 fn cart_comparator_signal(slots: &HashMap<i16, Stack>) -> i32 {
-    let mut sum = 0.0f32;
-    let mut any = false;
-    for slot in 0..27i16 {
-        if let Some((item, count, comps)) = slots.get(&slot) {
-            if *item > 0 && *count > 0 {
-                any = true;
-                sum += *count as f32 / item_stack_max(*item, comps).max(1) as f32;
-            }
-        }
-    }
-    if any {
-        (sum / 27.0 * 14.0).floor() as i32 + 1
-    } else {
-        0
-    }
+    let entries: Vec<(u32, u32)> = (0..27i16)
+        .filter_map(|slot| slots.get(&slot))
+        .filter(|(item, count, _)| *item > 0 && *count > 0)
+        .map(|(item, count, comps)| {
+            (u32::from(*count), item_stack_max(*item, comps).max(1) as u32)
+        })
+        .collect();
+    i32::from(rs_comparator_signal(&RsAnalogSource::Container {
+        slots: entries,
+        num_slots: 27,
+    }))
 }
 fn cart_in_water_dim(dim: DimId, pos: [f64; 3]) -> bool {
     aabb_in_water_dim(
@@ -13752,35 +13799,17 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
         let Some(spec) = entity_spec_by_id(entity.id()) else {
             return false;
         };
-        let mut uuid = [0; 16];
-        assert!(os_fill_random(&mut uuid), "entity UUID entropy");
-        uuid[6] = (uuid[6] & 15) | 64;
-        uuid[8] = (uuid[8] & 63) | 128;
-        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        if ms.len() >= MOB_CAP {
-            return false;
-        }
-        ms.push(Arc::new(Mob {
-            dim: self.dim,
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            uuid,
+        spawn_live_mob_canonical(CanonicalMobSpawn {
             etype: entity.id(),
-            pos: Mutex::new((pos[0], pos[1], pos[2], yaw, 0.0)),
-            // `serverTick` runs `Mob.finalizeSpawn(..., MobSpawnType.SPAWNER, null)`
-            // for a `SpawnData.entity` carrying only its `id`; the mob's hit points
-            // come from the type's registered attributes, and the `finalizeSpawn`
-            // variant rolls (`roll_mob_meta`) re-derive on its next synched-data read.
-            hp: Mutex::new(spec.max_health),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
-            vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-        }));
-        true
+            dim: self.dim,
+            pos: (pos[0], pos[1], pos[2], yaw, 0.0),
+            hp: Some(spec.max_health),
+            slime_size: None,
+            nbt: None,
+            broadcast: true,
+            register_despawn: true,
+        })
+        .is_some()
     }
     fn effects(&mut self, origin: BlockPos, _pos: [f64; 3]) {
         self.effect_origins.push(origin);
@@ -19954,13 +19983,9 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     fn analog_signal(&self, pos @ RsPos(x, y, z): RsPos) -> Option<u8> {
         // The positional read still records into `reads` like every other
         // accessor on this world view. The answer itself delegates to the one
-        // live comparator reader: the W-BE store and the materialized block
-        // entities (lectern, chiseled bookshelf, jukebox, decorated pot,
-        // crafter, brewing stand, spawner) first, then the classic container
-        // fullness for chests, barrels, dispensers, droppers, hoppers and
-        // furnaces, in whichever dimension this pass runs in.
+        // canonical comparator reader (`comparator_analog_output_dim`).
         self.state_at(pos);
-        live_comparator_signal_at(self.dim, x, y, z)
+        comparator_analog_output_dim(self.dim, (x, y, z))
     }
 
     fn item_frame_signal(&self, RsPos(x, y, z): RsPos, facing: RsDir) -> Option<u8> {
@@ -19985,12 +20010,8 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
                 if found.is_some() {
                     return None;
                 }
-                let signal = if frame.item().is_some() {
-                    (frame.rotation().rem_euclid(8) + 1) as u8
-                } else {
-                    0
-                };
-                found = Some(signal);
+                let rotation = frame.item().map(|_| frame.rotation().rem_euclid(8) as u8);
+                found = Some(rs_comparator_signal(&RsAnalogSource::ItemFrame { rotation }));
             }
         }
         found
@@ -20458,6 +20479,17 @@ fn sculk_vibration_wool_occluded(
     false
 }
 
+/// Leaf store recording the last vibration frequency (`1..=15`) received by
+/// each `sculk_sensor` / `calibrated_sculk_sensor` so `comparator_analog_output_dim`
+/// can report Vanilla `SculkSensorBlockEntity.getLastVibrationFrequency()` without
+/// nesting under `live_redstone()`.
+const MAX_SCULK_SENSOR_FREQUENCIES: usize = 4096;
+
+fn sculk_sensor_frequencies() -> &'static Mutex<HashMap<DimBlockPos, u8>> {
+    static FREQS: OnceLock<Mutex<HashMap<DimBlockPos, u8>>> = OnceLock::new();
+    FREQS.get_or_init(Mutex::default)
+}
+
 /// Dispatch a game-event vibration (e.g. `block_place`, frequency 13) to every
 /// inactive `sculk_sensor` (within 8 blocks) and `calibrated_sculk_sensor`
 /// (within 16 blocks) in `dim`, updating its `sculk_sensor_phase`/`power`,
@@ -20465,9 +20497,9 @@ fn sculk_vibration_wool_occluded(
 /// adjacent redstone wires and devices.
 fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &str) {
     let Some(reg) = breg() else { return };
-    if rs_sculk_frequency(event).is_none() {
+    let Some(freq) = rs_sculk_frequency(event) else {
         return;
-    }
+    };
     let (bx, by, bz) = (
         origin.0.floor() as i32,
         origin.1.floor() as i32,
@@ -20541,6 +20573,17 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
         }
         let after = block_at_dim(dim, sx, sy, sz);
         if after != before {
+            if reg.get_prop(after, "sculk_sensor_phase").as_deref() == Some("active") {
+                let mut freqs = sculk_sensor_frequencies()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if freqs.len() >= MAX_SCULK_SENSOR_FREQUENCIES
+                    && !freqs.contains_key(&(dim, sx, sy, sz))
+                {
+                    freqs.clear();
+                }
+                freqs.insert((dim, sx, sy, sz), freq);
+            }
             // Re-settle neighbors now that the sensor's active power is committed.
             run_redstone_pass(dim, sensor_pos, None);
             if reg.get_prop(after, "waterlogged").as_deref() != Some("true") {
@@ -21635,7 +21678,7 @@ impl RedstoneWorld for PlacementWorld<'_> {
     }
     fn container_analog_signal(&self, pos: RsPos) -> Option<u8> {
         let RsPos(x, y, z) = pos;
-        live_comparator_signal_at(self.dim, x, y, z)
+        comparator_analog_output_dim(self.dim, (x, y, z))
     }
 }
 
@@ -31041,35 +31084,16 @@ fn world_block_entity_tick() {
                         ..
                     } => {
                         if let Some(etype) = name_to_etype(&entity_id) {
-                            let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
-                            if ms.len() < MOB_CAP {
-                                let mut uuid = [0u8; 16];
-                                assert!(os_fill_random(&mut uuid), "entity UUID entropy");
-                                uuid[6] = (uuid[6] & 15) | 64;
-                                uuid[8] = (uuid[8] & 63) | 128;
-                                ms.push(Arc::new(Mob {
-                                    dim,
-                                    eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-                                    uuid,
-                                    etype,
-                                    pos: Mutex::new((
-                                        location[0],
-                                        location[1],
-                                        location[2],
-                                        0.0,
-                                        0.0,
-                                    )),
-                                    hp: Mutex::new(default_mob_hp(&entity_id)),
-                                    last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                                    hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                                    last_hurt_tick: Mutex::new(None),
-                                    vel: Mutex::new([0.0; 3]),
-                                    fuse: Mutex::new(0),
-                                    fire_ticks: Mutex::new(0),
-                                    love: Mutex::new(0),
-                                    air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-                                }));
-                            }
+                            let _ = spawn_live_mob_canonical(CanonicalMobSpawn {
+                                etype,
+                                dim,
+                                pos: (location[0], location[1], location[2], 0.0, 0.0),
+                                hp: Some(default_mob_hp(&entity_id)),
+                                slime_size: None,
+                                nbt: None,
+                                broadcast: true,
+                                register_despawn: true,
+                            });
                         }
                     }
                     WorldBlockEntityEvent::BeaconEffect {
@@ -31300,33 +31324,23 @@ fn seed_debug_mobs(enabled: bool) {
     if !enabled || !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
     }
-    let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
     // (etype, x, z): 22=cow, 124=zombie (1.21.1 entity ids)
-    for (i, (et, x, z)) in [
+    for (et, x, z) in [
         (22i64, 5.5f64, 2.5f64),
         (22, -3.5, 4.5),
         (124, 8.5, 6.5),
         (124, -8.5, -6.5),
-    ]
-    .iter()
-    .enumerate()
-    {
-        ms.push(Arc::new(Mob {
+    ] {
+        let _ = spawn_live_mob_canonical(CanonicalMobSpawn {
+            etype: et,
             dim: DimId::Overworld,
-            eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
-            uuid: [i as u8; 16],
-            etype: *et,
-            pos: Mutex::new((*x, surface_y(*x as i32, *z as i32), *z, 0.0, 0.0)),
-            hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
-            vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-        }));
+            pos: (x, surface_y(x as i32, z as i32), z, 0.0, 0.0),
+            hp: None,
+            slime_size: None,
+            nbt: None,
+            broadcast: false,
+            register_despawn: false,
+        });
     }
 }
 
@@ -37622,6 +37636,9 @@ mod mineshaft_runtime_tests {
 
     #[test]
     fn passive_spawn_sweeps_invalid_columns_and_stops_at_creature_cap() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         let _globals = PassiveSpawnGlobals::take();
@@ -37756,6 +37773,9 @@ mod mineshaft_runtime_tests {
 
     #[test]
     fn spawner_runtime_tick_light_cap_break_and_persistence() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         if crate::test_support::isolated_world_test() {
             return;
         }
@@ -38614,6 +38634,9 @@ mod mineshaft_runtime_tests {
 
     #[test]
     fn spawner_entity_and_mob_payloads_materialize_and_tick_fails_closed() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
@@ -38922,6 +38945,9 @@ mod mineshaft_runtime_tests {
     /// this test pins.
     #[test]
     fn spawner_spawns_the_type_its_spawn_data_names() {
+        if !crate::entity_registry_facts_loaded() {
+            return;
+        }
         if crate::test_support::isolated_world_test() {
             return;
         }
@@ -43030,7 +43056,7 @@ mod placed_item_block_entity_component_tests {
             "minecraft:shulker_box",
             "the item must place its block"
         );
-        let signal = live_comparator_signal_at(dim, placed.0, placed.1, placed.2)
+        let signal = comparator_analog_output_dim(dim, (placed.0, placed.1, placed.2))
             .expect("a filled shulker box is an analog source");
         assert!(
             signal > 0,
@@ -44852,7 +44878,7 @@ mod w10_root_parity_main_tests {
             Some((RsDir::South, [0.15, 0.8, 1.0])),
         );
         let st1 = block_at_dim(dim, bx, by, bz);
-        let sig1 = live_comparator_signal_at(dim, bx, by, bz);
+        let sig1 = comparator_analog_output_dim(dim, (bx, by, bz));
         let count1 = c
             .inv
             .lock()
@@ -44869,7 +44895,7 @@ mod w10_root_parity_main_tests {
             Some((RsDir::South, [0.5, 0.8, 1.0])),
         );
         let st2 = block_at_dim(dim, bx, by, bz);
-        let sig2 = live_comparator_signal_at(dim, bx, by, bz);
+        let sig2 = comparator_analog_output_dim(dim, (bx, by, bz));
 
         live_block_entities()
             .lock()

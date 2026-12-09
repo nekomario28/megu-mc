@@ -1375,7 +1375,7 @@ mod block_entity_helpers {
         assert_eq!(TrialSpawner::from_nbt(&saved(&spawner.to_nbt())), spawner);
         let empty = TrialSpawner::from_nbt(&compound([]));
         let defaults = TrialSpawner::default();
-        assert!(empty.spawn_data.is_some());
+        assert_eq!(empty.spawn_data, defaults.spawn_data);
         assert_eq!(empty.normal_config, defaults.normal_config);
         assert_eq!(empty.ominous_config, defaults.ominous_config);
         assert_eq!(empty.ejecting_loot_table, defaults.ejecting_loot_table);

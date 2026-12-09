@@ -9,10 +9,7 @@ fn cancel_active_item_use(me: &Client) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid);
-    use_item_hand_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&me.eid);
+    let _ = stop_active_item_use(me);
 }
 
 fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
@@ -3077,7 +3074,7 @@ mod ac_hotbar_inventory_tests {
         *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         note_item_use_start(&me);
-        remember_use_item_hand(&me, 0);
+        start_active_item_use(&me, 0);
 
         let mut held_slot = 0i16;
         let mut retry_chunks = false;
