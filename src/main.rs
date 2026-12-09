@@ -18760,66 +18760,22 @@ fn set_block_if_inner_dim(
     set_block_if_inner_dim_opts(dim, x, y, z, st, expected, false)
 }
 
-/// `set_block_if_inner_dim` with vanilla's `Level.setBlock` neighbor flag
-/// split out: `quiet_neighbors` suppresses the `neighborChanged`/mechanics
-/// fan-out (`schedule_leaf_neighbors`, `block_updated_dim`,
-/// `live_block_changed`, the create hooks) while every state-dependent
-/// registry — lights, scheduled ticks, hidden shapes, block-entity retire —
-/// still updates. Piston-flight writes use it for `moveBlocks`' flag-68/20
-/// cells; client block updates are queued separately by the drain.
-fn set_block_if_inner_dim_opts(
+/// Single canonical post-write cell hook pipeline shared by Overworld,
+/// Nether/End, and bulk (`/fill`, `/clone`, structure) block mutations.
+/// Runs spawner cleanup, lighting, fluid-controller notification, leaf-decay
+/// scheduling, block-entity teardown/auto-registration (`retire_block_entity_dim`),
+/// lightning-rod tracking, chest pairing, scheduled-tick registration, and
+/// persistence/DWAL bookkeeping in strict Vanilla `Level.setBlock` order
+/// (always *before* neighbor/comparator fan-out).
+fn commit_block_cell_hooks_dim(
     dim: DimId,
     x: i32,
     y: i32,
     z: i32,
+    old: u32,
     st: u32,
-    expected: Option<u32>,
     quiet_neighbors: bool,
-) -> bool {
-    if dim != DimId::Overworld {
-        return set_block_if_dim_edit_opts(dim, x, y, z, st, expected, quiet_neighbors);
-    }
-    if y.checked_sub(MIN_Y).is_none() {
-        return false;
-    }
-    let idx = local_idx(x, y, z);
-    let key = (dim, x >> 4, z >> 4);
-    // Resolve published section/band state *before* acquiring `WORLD` write lock
-    // so `sched/write_loop` leaf writes never stall holding `SAVE_LOCK` + `WORLD`
-    // waiting on the global worldgen mutex.
-    let cached_cur = stored_state(dim, x, y, z).or_else(|| {
-        band_for(dim, x >> 4, z >> 4)
-            .and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
-    });
-    let fallback_base = if cached_cur.is_none() {
-        dim_base_state(dim, x, y, z).unwrap_or(0)
-    } else {
-        0
-    };
-    let mut w = world().write(&key);
-    let c = w.entry(key).or_default();
-    let (old, was_edited) = match c.get(&idx).copied() {
-        Some(prev) => (prev, true),
-        None => (cached_cur.unwrap_or(fallback_base), false),
-    };
-    if expected.is_some_and(|value| old != value) {
-        return false;
-    }
-    if !was_edited && st == old {
-        c.remove(&idx);
-    } else {
-        c.insert(idx, st);
-    }
-    drop(w);
-    if was_edited && !worldgen::on_tick_thread() && st == dim_base_state(dim, x, y, z).unwrap_or(0)
-    {
-        let mut w = world().write(&key);
-        if let Some(c) = w.get_mut(&key) {
-            if c.get(&idx).copied() == Some(st) {
-                c.remove(&idx);
-            }
-        }
-    }
+) {
     if Some(st) != name_to_state("spawner") {
         generated_content()
             .lock()
@@ -18827,38 +18783,10 @@ fn set_block_if_inner_dim_opts(
             .spawners
             .remove(&(dim, (x, y, z)));
     }
-    // The band is a write-through view of the chunk, not an invalidated one: a leaf tick
-    // writes every tick, so invalidating would rebuild a whole band per write (14 ms).
-    // The written cell is patched instead, which keeps the band equal to `block_at` for
-    // every cell it covers. The version still moves for the sky floors, which are derived
-    // from the column rather than stored per cell.
-    band_patch_dim(dim, x, y, z, st);
-    // Only Overworld reaches this point (the early return above handles the other
-    // dimensions), but pass `dim` so the patched store slot keeps its dimension key.
-    store_patch(dim, x, y, z, st);
-    if st != old {
-        // A rewrite of the identical state must not invalidate chunk caches —
-        // the stored content is unchanged; only the version tick cost real work.
-        let light_changed =
-            breg().is_none_or(|r| light_properties(r, old) != light_properties(r, st));
-        let surface_changed = world_surface_counts(old) != world_surface_counts(st);
-        bump_world_epoch_dim_opts(dim, x, z, light_changed || surface_changed);
-        if std::env::var_os("MEGU_CHUNK_PROF").is_some() {
-            static N2: AtomicU64 = AtomicU64::new(0);
-            let n = N2.fetch_add(1, Ordering::Relaxed);
-            if n.is_multiple_of(32) {
-                eprintln!(
-                    "[chunk-write] ({x},{y},{z}) {old}->{st} {} -> {}",
-                    breg().map(|r| r.name_of(old)).unwrap_or("?"),
-                    breg().map(|r| r.name_of(st)).unwrap_or("?")
-                );
-            }
-        }
-    }
     note_light_edit(dim, Position::new(x, y, z), old, st);
     let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
     if st != old {
-        if !quiet_neighbors {
+        if !quiet_neighbors && dim == DimId::Overworld {
             schedule_leaf_neighbors(x, y, z, st);
         }
         // Identity, not state: `Containers.dropContentsOnDestroy` is guarded by
@@ -18876,37 +18804,160 @@ fn set_block_if_inner_dim_opts(
         // Chest pairing is block state, so the chests beside this cell re-derive it
         // (`ChestBlock.updateShape`). A repair writes the same block, which is why it
         // has to run outside the identity branch above: it must not touch contents.
-        if chest_touches((x, y, z), old, st) {
+        if dim == DimId::Overworld && chest_touches((x, y, z), old, st) {
             repair_chest_neighbours((x, y, z));
         }
     }
-    register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
-    plugin_sched_remove(x, y, z);
-    if st == ST_GROWTH_LAMP {
-        plugin_cells()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry((DimId::Overworld, x >> 4, z >> 4))
-            .or_default()
-            .push(PluginCell {
-                pi: 0,
-                x,
-                y,
-                z,
-                key: 0,
-                warm_ok: true,
-            });
+    register_scheduled_block_dim(dim, x, y, z, st, native_fluid_controlled);
+    note_world_persist_dirty();
+    dwal_note_block_set(dim, x, y, z, st);
+}
+
+fn register_scheduled_block_dim(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    native_fluid_controlled: bool,
+) {
+    if dim == DimId::Overworld {
+        register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
+        plugin_sched_remove(x, y, z);
+        if st == ST_GROWTH_LAMP {
+            plugin_cells()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry((DimId::Overworld, x >> 4, z >> 4))
+                .or_default()
+                .push(PluginCell {
+                    pi: 0,
+                    x,
+                    y,
+                    z,
+                    key: 0,
+                    warm_ok: true,
+                });
+        }
+    } else {
+        register_dim_scheduled(dim, x, y, z, st, native_fluid_controlled);
     }
-    refresh_hidden_neighbors(x, y, z);
+}
+
+/// Unified single-block write across Overworld, Nether, and End with vanilla's
+/// `Level.setBlock` neighbor flag split out: `quiet_neighbors` suppresses the
+/// `neighborChanged`/mechanics fan-out while every state-dependent registry —
+/// lights, scheduled ticks, hidden shapes, block-entity retire/register — still
+/// updates in strict Vanilla order (before neighbor/comparator fan-out).
+fn set_block_if_inner_dim_opts(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    expected: Option<u32>,
+    quiet_neighbors: bool,
+) -> bool {
+    if y.checked_sub(MIN_Y).is_none() {
+        return false;
+    }
+    let idx = local_idx(x, y, z);
+    let key: DimChunkKey = (dim, x >> 4, z >> 4);
+    let (old, was_edited) = if dim == DimId::Overworld {
+        // Resolve published section/band state *before* acquiring `WORLD` write lock
+        // so `sched/write_loop` leaf writes never stall holding `SAVE_LOCK` + `WORLD`
+        // waiting on the global worldgen mutex.
+        let cached_cur = stored_state(dim, x, y, z).or_else(|| {
+            band_for(dim, x >> 4, z >> 4)
+                .and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+        });
+        let fallback_base = if cached_cur.is_none() {
+            dim_base_state(dim, x, y, z).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut w = world().write(&key);
+        let c = w.entry(key).or_default();
+        let (old, was_edited) = match c.get(&idx).copied() {
+            Some(prev) => (prev, true),
+            None => (cached_cur.unwrap_or(fallback_base), false),
+        };
+        if expected.is_some_and(|value| old != value) {
+            return false;
+        }
+        if !was_edited && st == old {
+            c.remove(&idx);
+        } else {
+            c.insert(idx, st);
+        }
+        (old, was_edited)
+    } else {
+        let base = dim_base_state(dim, x, y, z).unwrap_or(0);
+        let mut w = world().write(&key);
+        let c = w.entry(key).or_default();
+        let old = c.get(&idx).copied().unwrap_or(base);
+        if expected.is_some_and(|value| old != value) {
+            return false;
+        }
+        if st == base {
+            c.remove(&idx);
+        } else {
+            c.insert(idx, st);
+        }
+        (old, false)
+    };
+    if dim == DimId::Overworld
+        && was_edited
+        && !worldgen::on_tick_thread()
+        && st == dim_base_state(dim, x, y, z).unwrap_or(0)
+    {
+        let mut w = world().write(&key);
+        if let Some(c) = w.get_mut(&key) {
+            if c.get(&idx).copied() == Some(st) {
+                c.remove(&idx);
+            }
+        }
+    }
+    // The band and section store are dimension-keyed write-through views of
+    // the chunk, so patching the written dimension keeps them equal to
+    // `block_at_dim` without rebuilding the whole band.
+    band_patch_dim(dim, x, y, z, st);
+    store_patch(dim, x, y, z, st);
+    if st != old {
+        // A rewrite of the identical state must not invalidate chunk caches —
+        // the stored content is unchanged; only the version tick cost real work.
+        let light_changed =
+            breg().is_none_or(|r| light_properties(r, old) != light_properties(r, st));
+        let surface_changed = world_surface_counts(old) != world_surface_counts(st);
+        bump_world_epoch_dim_opts(dim, x, z, light_changed || surface_changed);
+        if dim == DimId::Overworld && std::env::var_os("MEGU_CHUNK_PROF").is_some() {
+            static N2: AtomicU64 = AtomicU64::new(0);
+            let n = N2.fetch_add(1, Ordering::Relaxed);
+            if n.is_multiple_of(32) {
+                eprintln!(
+                    "[chunk-write] ({x},{y},{z}) {old}->{st} {} -> {}",
+                    breg().map(|r| r.name_of(old)).unwrap_or("?"),
+                    breg().map(|r| r.name_of(st)).unwrap_or("?")
+                );
+            }
+        }
+    }
+    commit_block_cell_hooks_dim(dim, x, y, z, old, st, quiet_neighbors);
+    if dim == DimId::Overworld {
+        refresh_hidden_neighbors(x, y, z);
+    } else if old != st {
+        refresh_hidden_neighbors_dim(dim, x, y, z);
+    }
     if !quiet_neighbors {
         block_updated_dim(dim, x, y, z);
         live_block_changed(dim, RsPos(x, y, z), old, st);
+        if st != old {
+            update_neighbour_for_output_signal(dim, (x, y, z));
+        }
         #[cfg(feature = "create-offload")]
         create_block_changed(dim, x, y, z, old, st);
         live_create_on_block_set(dim, x, y, z, old, st);
     }
-    note_world_persist_dirty();
-    dwal_note_block_set(dim, x, y, z, st);
     true
 }
 
@@ -19017,100 +19068,8 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
     drop(lv);
 }
 
-/// `set_block_if_dim_edit_opts` — non-Overworld block write with the same
-/// `quiet_neighbors` split as [`set_block_if_inner_dim_opts`]: piston-flight
-/// writes in the Nether and the End suppress the neighbor cascade exactly like
-/// Overworld flag-68/20 cells.
-fn set_block_if_dim_edit_opts(
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    st: u32,
-    expected: Option<u32>,
-    quiet_neighbors: bool,
-) -> bool {
-    // The generator's answer for this cell does not depend on the overlay, so it is taken before
-    // the world lock: the write is the only thing this path serialises, and it is asked once.
-    if y.checked_sub(MIN_Y).is_none() {
-        return false;
-    }
-    let base = dim_base_state(dim, x, y, z).unwrap_or(0);
-    let cell = local_idx(x, y, z);
-    let key: DimChunkKey = (dim, x >> 4, z >> 4);
-    let mut w = world().write(&key);
-    let c = w.entry(key).or_default();
-    let old = c.get(&cell).copied().unwrap_or(base);
-    if expected.is_some_and(|value| old != value) {
-        return false;
-    }
-    if st == base {
-        c.remove(&cell);
-    } else {
-        c.insert(cell, st);
-    }
-    drop(w);
-    // The non-Overworld write path used to stop at the overlay, leaving the band and the
-    // section store answering with the *generated* state after an Nether/End edit. Those
-    // caches are dimension-keyed now, so patching the dimension that was written is as
-    // write-through here as it is on the Overworld path — with no chance of touching an
-    // Overworld slot at the same `(cx, cz)`.
-    band_patch_dim(dim, x, y, z, st);
-    store_patch(dim, x, y, z, st);
-    if st != old {
-        let light_changed =
-            breg().is_none_or(|r| light_properties(r, old) != light_properties(r, st));
-        let surface_changed = world_surface_counts(old) != world_surface_counts(st);
-        bump_world_epoch_dim_opts(dim, x, z, light_changed || surface_changed);
-    }
-    note_light_edit(dim, Position::new(x, y, z), old, st);
-    if old != st {
-        // The Overworld path does this in `set_block_if_inner_dim`: a mined neighbour
-        // reveals a hidden block, a filled one hides it again.
-        refresh_hidden_neighbors_dim(dim, x, y, z);
-        note_lightning_rod_dim(dim, x, y, z, old, st);
-    }
-    if !quiet_neighbors {
-        // The non-Overworld twin of the Overworld neighbour-update cascade:
-        // rails, copper bulbs and note blocks follow the written dimension.
-        block_updated_dim(dim, x, y, z);
-        live_block_changed(dim, RsPos(x, y, z), old, st);
-    }
-    if old != st {
-        if let Some(reg) = breg() {
-            if reg.name_of(old) != reg.name_of(st) {
-                // Entries die with the block identity, not the state: a
-                // same-block property write keeps them, a different block
-                // drops them. `retire_block_entity_dim` is the shared
-                // block-entity teardown the Overworld path runs — live block
-                // entities (retiring & parking their payload for post-break
-                // `copy_components`/`minecraft:dynamic` loot rolls), container
-                // contents, furnace state, sign text, command-block records,
-                // open windows and the dimension-aware spill all apply here
-                // too, so a Nether/End break cannot leave a live `chests()`
-                // entry behind or lose its pre-break block-entity loot source.
-                retire_block_entity_dim(dim, x, y, z, old, st);
-            }
-        } else {
-            // No registry: identity is unknowable, so every write is treated
-            // as a possible identity change — the same `None => true` the
-            // Overworld path applies.
-            retire_block_entity_dim(dim, x, y, z, old, st);
-        }
-    }
-    // MEGA-W2 §3.3: the non-Overworld twin of the Overworld registration in
-    // `set_block_if_inner_dim` — a hopper/water/lava placed in the Nether or
-    // the End registers and schedules exactly like an Overworld write.
-    register_dim_scheduled(dim, x, y, z, st);
-    if !quiet_neighbors {
-        #[cfg(feature = "create-offload")]
-        create_block_changed(dim, x, y, z, old, st);
-        live_create_on_block_set(dim, x, y, z, old, st);
-    }
-    note_world_persist_dirty();
-    dwal_note_block_set(dim, x, y, z, st);
-    true
-}
+// Non-Overworld single-block writes now share `set_block_if_inner_dim_opts`
+// and `commit_block_cell_hooks_dim` directly (Wave 94 Axis-1 unification).
 
 // ---------------------------------------------------------------------------
 // MEGA-W2 §3.3 — dimension-keyed event registration and ticking for
@@ -19244,7 +19203,14 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
 /// At the cap the block still lands — it just is not tick-scheduled.
 const DIM_SCHEDULED_CAP: usize = 1 << 18;
 
-fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
+fn register_dim_scheduled(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    native_fluid_controlled: bool,
+) {
     {
         let mut hh = dim_hoppers().lock().unwrap_or_else(|e| e.into_inner());
         if hopper_state_facing(st).is_some() {
@@ -19264,12 +19230,14 @@ fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
             if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(dim, x, y, z)) {
                 wtr.insert((dim, x, y, z));
-                dim_queue_schedule(
-                    dim_water_queues(),
-                    dim,
-                    (x, y, z),
-                    server_ticks(WATER_TICK_GT) as usize,
-                );
+                if !native_fluid_controlled {
+                    dim_queue_schedule(
+                        dim_water_queues(),
+                        dim,
+                        (x, y, z),
+                        server_ticks(WATER_TICK_GT) as usize,
+                    );
+                }
             }
         } else {
             wtr.remove(&(dim, x, y, z));
@@ -19281,7 +19249,9 @@ fn register_dim_scheduled(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
             if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(dim, x, y, z)) {
                 lv.insert((dim, x, y, z));
-                dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
+                if !native_fluid_controlled {
+                    dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
+                }
             }
         } else {
             lv.remove(&(dim, x, y, z));
@@ -19848,55 +19818,18 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
     let edit_set: HashSet<(i32, i32, i32)> =
         changed.iter().map(|&(x, y, z, _, _)| (x, y, z)).collect();
     with_redstone_origins(|| {
-        let reg = breg();
         for &(x, y, z, old, st) in &changed {
-            note_light_edit(dim, Position::new(x, y, z), old, st);
+            // Shared Vanilla block-commit pipeline: spawner cleanup, lighting,
+            // fluid controller, leaf decay, full `retire_block_entity_dim`
+            // (including `wbe_reconcile_change`, containers, signs, command
+            // blocks), lightning rods, chest pairing, scheduled registration,
+            // persistence & DWAL — always *before* redstone/neighbor fan-out.
+            commit_block_cell_hooks_dim(dim, x, y, z, old, st, false);
             note_block_update_dim(dim, x, y, z, st);
             live_block_changed(dim, RsPos(x, y, z), old, st);
             #[cfg(feature = "create-offload")]
             create_block_changed(dim, x, y, z, old, st);
             live_create_on_block_set(dim, x, y, z, old, st);
-            if let Some(reg) = reg {
-                if reg.name_of(old) != reg.name_of(st) {
-                    // Identity change — the same metadata rule the per-block
-                    // paths apply: sign faces and stale block entities die
-                    // with the block, command-block records follow the new
-                    // identity. O(1) direct key removal, no sign scan.
-                    {
-                        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-                        store.remove(&(dim, x, y, z, 0));
-                        store.remove(&(dim, x, y, z, 1));
-                    }
-                    {
-                        let mut store = live_block_entities()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(&(id, _)) = store.entries.get(&(dim, x, y, z)) {
-                            if reg.block_id_of(st) != Some(id) {
-                                store.entries.remove(&(dim, x, y, z));
-                            }
-                        }
-                    }
-                    if let Some(rec) = command_block_record_of(reg, st, dim, (x, y, z)) {
-                        upsert_command_block(rec);
-                    } else if command_block_name(reg.name_of(old)) {
-                        remove_command_block(dim, (x, y, z));
-                    }
-                }
-            }
-            // Event registration is per changed cell: placing a hopper or a
-            // fluid registers it in the same sets the per-block path owns.
-            if dim == DimId::Overworld {
-                let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
-                register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
-            } else {
-                let native_fluid_controlled = generated_fluid_changed(dim, (x, y, z), old, st);
-                if !native_fluid_controlled {
-                    register_dim_scheduled(dim, x, y, z, st);
-                }
-            }
-            note_world_persist_dirty();
-            dwal_note_block_set(dim, x, y, z, st);
         }
         // One batched boundary pass: a neighbour outside the edit set whose
         // anti-xray wire state depended on a replaced cover block re-resolves
@@ -41527,6 +41460,61 @@ mod mega_w2_tests {
     /// touched chunk, never one per block). The 0x49 multi-block packets
     /// are emitted by `apply_queued_block_updates`, which the call runs as
     /// its last step; the pending queue must therefore be drained.
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn wave94_unified_bulk_and_nether_block_commit_reconciles_block_entities() {
+        crate::test_support::require_vanilla_data();
+        let _world_guard = world_guard();
+        let reg = crate::block_registry::breg().expect("vanilla registry");
+        let campfire = reg.state_of("minecraft:campfire", None);
+        let beehive = reg.state_of("minecraft:beehive", None);
+        assert_ne!(campfire, 0);
+        assert_ne!(beehive, 0);
+
+        // 1. Bulk write (`/fill`/`/clone`) must auto-register and retire
+        // WorldBlockEntity entries through the same `commit_block_cell_hooks_dim`
+        // pipeline as single-block writes.
+        let ow = DimId::Overworld;
+        let bulk_pos = (19_811, 210, 19_811);
+        set_block_dim(ow, bulk_pos.0, bulk_pos.1, bulk_pos.2, 0);
+        assert_eq!(
+            set_blocks_bulk_dim(ow, &[(bulk_pos.0, bulk_pos.1, bulk_pos.2, campfire)]),
+            1
+        );
+        assert!(
+            matches!(
+                remove_world_block_entity(ow, bulk_pos),
+                Some(VanillaBlockEntity::Campfire(_))
+            ),
+            "bulk write must register CampfireBlockEntity via shared commit pipeline"
+        );
+        // Re-place via bulk and overwrite with air via bulk: must retire cleanly.
+        let _ = set_blocks_bulk_dim(ow, &[(bulk_pos.0, bulk_pos.1, bulk_pos.2, beehive)]);
+        assert_eq!(
+            set_blocks_bulk_dim(ow, &[(bulk_pos.0, bulk_pos.1, bulk_pos.2, 0)]),
+            1
+        );
+        assert!(
+            remove_world_block_entity(ow, bulk_pos).is_none(),
+            "bulk overwrite to air must retire WorldBlockEntity"
+        );
+
+        // 2. Non-Overworld (Nether) single-block write shares the exact same
+        // `set_block_if_inner_dim_opts` + `commit_block_cell_hooks_dim` path.
+        let nether = DimId::Nether;
+        let n_pos = (19_812, 100, 19_812);
+        set_block_dim(nether, n_pos.0, n_pos.1, n_pos.2, 0);
+        set_block_dim(nether, n_pos.0, n_pos.1, n_pos.2, beehive);
+        assert!(
+            matches!(
+                remove_world_block_entity(nether, n_pos),
+                Some(VanillaBlockEntity::Beehive(_))
+            ),
+            "Nether single-block write must register BeehiveBlockEntity"
+        );
+        set_block_dim(nether, n_pos.0, n_pos.1, n_pos.2, 0);
+    }
+
     #[test]
     fn mega_w2_set_blocks_bulk_dim_updates_sections_and_emits_0x49() {
         crate::test_support::require_vanilla_data();

@@ -279,6 +279,7 @@ impl LiveServerMeguHost {
                 continue;
             }
             if crate::set_block_if_dim(write.dim, write.x, write.y, write.z, write.previous, None) {
+                crate::note_block_update_dim(write.dim, write.x, write.y, write.z, write.previous);
                 reverted += 1;
             }
         }
@@ -394,6 +395,7 @@ impl MeguHost for LiveServerMeguHost {
         if !crate::set_block_if_dim(dim, x, y, z, state, None) {
             return -1;
         }
+        crate::note_block_update_dim(dim, x, y, z, state);
         if self.recording && !self.rolling_back {
             self.journal.push(BlockWrite {
                 dim,
