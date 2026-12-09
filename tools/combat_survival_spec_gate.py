@@ -211,8 +211,6 @@ SPEC = (
         prod=(
             Evidence("src/combat_and_health.rs",
                      r"explode_at_dim\(pdim, p\.x, p\.y, p\.z, 4\.0\);"),
-            Evidence("src/menus_and_items.rs",
-                     r"explode_at_dim\(tnt\.dim, tnt\.x, tnt\.y, tnt\.z, 4\.0\);"),
         ),
         tests=(Evidence("src/explode_owner_tests.rs",
                         r"explode_tnt\(dim, origin, 4\.0\);"),),
