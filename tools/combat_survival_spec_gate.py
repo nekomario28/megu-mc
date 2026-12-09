@@ -765,8 +765,11 @@ SPEC = (
         ),
         prod=(
             Evidence("src/combat_and_health.rs",
-                     r"fn resistance_damage_factor\(c: &Client\) -> f64 \{"
+                     r"fn effs_resistance_damage_factor\(effs: &\[Eff\]\) -> f64 \{"
                      r"[\s\S]{0,500}?\(25\.0 - 5\.0 \* \(amp as f64 \+ 1\.0\)\) / 25\.0"),
+            Evidence("src/combat_and_health.rs",
+                     r"fn resistance_damage_factor\(c: &Client\) -> f64 \{"
+                     r"[\s\S]{0,120}?effs_resistance_damage_factor\("),
         ),
         tests=(Evidence("src/combat_and_health.rs",
                         r"fn damage_source_magic_absorb_applies_resistance_then_epf_unless_bypassed\(\)"),),

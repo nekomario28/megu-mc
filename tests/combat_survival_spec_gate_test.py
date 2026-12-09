@@ -262,13 +262,12 @@ class PlantedRegressions(unittest.TestCase):
         self.assert_red("leash.cross_dimension")
 
     def test_resistance_formula_changed_is_red(self):
-        # The same expression serves the player and the mob mitigation paths; the
-        # invariant anchors the player's `resistance_damage_factor`, which is the
-        # second site in file order.
+        # One shared helper (`effs_resistance_damage_factor`) serves both player
+        # and mob mitigation paths.
         edit(self.root, "src/combat_and_health.rs",
              "((25.0 - 5.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)",
              "((25.0 - 4.0 * (amp as f64 + 1.0)) / 25.0).max(0.0)",
-             occurrence=1)
+             occurrence=0)
         self.assert_red("effects.resistance")
 
     def test_deleted_regression_test_is_red(self):
