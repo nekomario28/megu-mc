@@ -1953,15 +1953,29 @@ fn wind_charge_trigger_blocks(dim: DimId, impact: [f64; 3], radius: f64) -> usiz
     let [bx, by, bz] = impact.map(|v| v.floor() as i32);
     let r = radius.ceil() as i32;
     let mut hits = 0;
+    let mut visited_doors: HashSet<(i32, i32, i32)> = HashSet::new();
     for dx in -r..=r {
         for dy in -r..=r {
             for dz in -r..=r {
                 if (dx * dx + dy * dy + dz * dz) as f64 > radius * radius + 1e-9 {
                     continue;
                 }
-                if wind_charge_trigger_at(dim, bx + dx, by + dy, bz + dz) {
+                let pos = (bx + dx, by + dy, bz + dz);
+                if visited_doors.contains(&pos) {
+                    continue;
+                }
+                let is_door = breg().is_some_and(|reg| {
+                    reg.name_of(block_at_dim(dim, pos.0, pos.1, pos.2))
+                        .ends_with("_door")
+                });
+                if wind_charge_trigger_at(dim, pos.0, pos.1, pos.2) {
                     hits += 1;
-                    wind_charge_note_neighbors(dim, bx + dx, by + dy, bz + dz);
+                    if is_door {
+                        visited_doors.insert(pos);
+                        visited_doors.insert((pos.0, pos.1 - 1, pos.2));
+                        visited_doors.insert((pos.0, pos.1 + 1, pos.2));
+                    }
+                    wind_charge_note_neighbors(dim, pos.0, pos.1, pos.2);
                 }
             }
         }
@@ -3145,6 +3159,12 @@ fn mob_main_hand_is_axe(mob: &Mob) -> bool {
 fn apply_shield_disable(c: &Client) {
     *lk(&c.blocking) = false;
     *lk(&c.shield_cd) = Instant::now();
+    if let Some(shield_id) = name_to_item("shield") {
+        let mut cp = Vec::new();
+        write_varint(&mut cp, shield_id);
+        write_varint(&mut cp, 100);
+        let _ = send_packet(&mut lk(&c.sock), 0x17, cp);
+    }
 }
 
 // ---------- totem of undying ----------
@@ -5137,7 +5157,7 @@ fn mob_hurt_window_tick() {
 
 fn apply_arrow_punch(mob: &Mob, dx: f64, dz: f64, level: i32) {
     let speed = dx.hypot(dz).max(0.01);
-    let distance = 0.3 * f64::from(level);
+    let distance = 0.6 * f64::from(level);
     let (x, y, z, yaw, pitch) = {
         let mut pos = lk(&mob.pos);
         pos.0 += dx / speed * distance;
@@ -6081,6 +6101,7 @@ fn arrow_tick() {
                 if a.kind == 1 && a.loy > 0 {
                     // Loyalty trident: `ThrownTrident.tick`'s return
                     // branch (`l()`), whoosh once on the first tick.
+                    [a.dx, a.dy, a.dz] = [0.0; 3];
                     trident_return_whoosh(a);
                     returning.insert(eid);
                 } else {
@@ -10120,7 +10141,7 @@ mod p1_combat_tests {
 
         assert_eq!(
             read_packet(&mut receiver, Instant::now() + Duration::from_secs(1)),
-            Some((0x70, entity_teleport(mob.eid, 9.6, 65.0, 8.5, 90.0, 15.0, true)))
+            Some((0x70, entity_teleport(mob.eid, 10.2, 65.0, 8.5, 90.0, 15.0, true)))
         );
     }
 

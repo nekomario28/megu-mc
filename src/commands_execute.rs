@@ -2506,6 +2506,24 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             ];
             fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
             drop(inv);
+            let mut ender_items: Vec<ExecTag> = Vec::new();
+            if let Some(slots) = chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ender_container_key(&player.uuid))
+            {
+                let mut ordered: Vec<(i16, Stack)> =
+                    slots.iter().map(|(&s, st)| (s, st.clone())).collect();
+                ordered.sort_by_key(|(s, _)| *s);
+                for (slot, stack) in ordered {
+                    if stack.0 > 0 && stack.1 > 0 {
+                        if let Some(tag) = stack_to_nbt(slot, &stack) {
+                            ender_items.push(tag);
+                        }
+                    }
+                }
+            }
+            fields.insert(NbtString::text("EnderItems"), ExecTag::List(10, ender_items));
             let eff_list: Vec<ExecTag> = player
                 .effs
                 .lock()
@@ -2591,6 +2609,77 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
                     fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
                 }
+                let eff_list: Vec<ExecTag> = mob_command_effects()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob.eid)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|eff| {
+                                let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
+                                let full_id = format!("minecraft:{eff_name}");
+                                Some(execute_nbt_compound([
+                                    ("id", ExecTag::String(NbtString::text(&full_id))),
+                                    ("amplifier", ExecTag::Byte(eff.amp as i8)),
+                                    (
+                                        "duration",
+                                        ExecTag::Int(eff.left * GAME_TICKS_PER_TICK as i32),
+                                    ),
+                                ]))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !eff_list.is_empty() {
+                    fields.insert(
+                        NbtString::text("active_effects"),
+                        ExecTag::List(10, eff_list.clone()),
+                    );
+                    fields.insert(NbtString::text("ActiveEffects"), ExecTag::List(10, eff_list));
+                }
+            }
+            if matches!(kind, "minecraft:hopper_minecart" | "minecraft:chest_minecart") {
+                let mut cart_items: Vec<ExecTag> = Vec::new();
+                if let Some(slots) = chests()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ContainerKey::Cart(mob.uuid))
+                {
+                    let mut ordered: Vec<(i16, Stack)> =
+                        slots.iter().map(|(&s, st)| (s, st.clone())).collect();
+                    ordered.sort_by_key(|(s, _)| *s);
+                    for (slot, stack) in ordered {
+                        if stack.0 > 0 && stack.1 > 0 {
+                            if let Some(tag) = stack_to_nbt(slot, &stack) {
+                                cart_items.push(tag);
+                            }
+                        }
+                    }
+                }
+                fields.insert(NbtString::text("Items"), ExecTag::List(10, cart_items));
+            }
+            if kind == "minecraft:hopper_minecart" {
+                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let enabled = !hopper_cart_disabled_by_rail(mob.dim, [mx, my, mz]);
+                fields.insert(NbtString::text("Enabled"), ExecTag::Byte(i8::from(enabled)));
+            }
+            if kind == "minecraft:furnace_minecart" {
+                let fuel = furnace_minecarts()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob.eid)
+                    .map(|fc| fc.fuel.clamp(0, i32::from(i16::MAX)) as i16)
+                    .unwrap_or(0);
+                fields.insert(NbtString::text("Fuel"), ExecTag::Short(fuel));
+            }
+            if kind == "minecraft:tnt_minecart" {
+                let fuse = tnt_minecart_fuses()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob.eid)
+                    .copied()
+                    .unwrap_or(-1);
+                fields.insert(NbtString::text("TNTFuse"), ExecTag::Int(fuse));
             }
         }
         ExecuteEntity::Other {

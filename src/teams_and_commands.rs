@@ -4465,6 +4465,22 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 }
             }
         }
+        "Items" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if matches!(
+                    entity.kind(),
+                    "minecraft:chest_minecart" | "minecraft:hopper_minecart"
+                ) {
+                    if let Ok(slots) = items_nbt_to_stacks(value) {
+                        chests()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ContainerKey::Cart(mob.uuid), slots);
+                    }
+                }
+            }
+            extra(entity, name, value);
+        }
         "Color" => {
             if let ExecuteEntity::Mob(mob) = entity {
                 if etype_is(mob.etype, "sheep") {
@@ -6771,6 +6787,7 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             }
         }
     }
+    record_command_result(removed.min(i64::from(i32::MAX)) as i32);
     format!("Cleared {} item(s)", removed)
 }
 

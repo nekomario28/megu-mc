@@ -3847,6 +3847,95 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         return removed.is_some();
     }
 
+    // Vanilla `ComposterBlock.OutputContainer`: a hopper below a full composter
+    // (`level=8`) extracts 1 `minecraft:bone_meal` and resets the block to `level=0`.
+    if let Some(reg) = breg() {
+        let src_state = block_at_dim(dim, src.0, src.1, src.2);
+        let src_name = reg.name_of(src_state);
+        if src_name == "minecraft:composter"
+            && reg.get_prop(src_state, "level").as_deref() == Some("8")
+        {
+            if let Some(bone_meal) = name_to_item("bone_meal") {
+                let own_pos = ContainerKey::Block((dim, hx, hy, hz));
+                let comps = Vec::new();
+                let max = item_stack_max(bone_meal, &comps) as u8;
+                let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+                let own = all.entry(own_pos).or_default();
+                let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, bone_meal, &comps, max)
+                else {
+                    return false;
+                };
+                let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
+                own.insert(slot, (bone_meal, count + 1, comps));
+                drop(all);
+                let empty_state = reg.with_prop(src_state, "level", "0");
+                set_block_dim(dim, src.0, src.1, src.2, empty_state);
+                note_block_update_dim(dim, src.0, src.1, src.2, empty_state);
+                return true;
+            }
+        }
+        // Vanilla `JukeboxBlockEntity`: a hopper below a jukebox extracts its
+        // `RecordItem` and clears `has_record=false`.
+        if src_name == "minecraft:jukebox" {
+            let peek = {
+                let store = live_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store.entries.get(&(dim, src.0, src.1, src.2)).and_then(
+                    |(_, entity)| match entity {
+                        LiveBlockEntity::Jukebox(jb) => {
+                            jb.record.as_ref().and_then(BlockEntityItem::to_stack)
+                        }
+                        _ => None,
+                    },
+                )
+            };
+            let Some((item, _, comps)) = peek else {
+                return false;
+            };
+            let own_pos = ContainerKey::Block((dim, hx, hy, hz));
+            let max = item_stack_max(item, &comps) as u8;
+            let landing = {
+                let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+                match all.get(&own_pos) {
+                    Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max),
+                    None => Some(0),
+                }
+            };
+            if landing.is_none() {
+                return false;
+            }
+            let ejected = {
+                let mut store = live_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store
+                    .entries
+                    .get_mut(&(dim, src.0, src.1, src.2))
+                    .and_then(|(_, entity)| match entity {
+                        LiveBlockEntity::Jukebox(jb) => jb.eject(),
+                        _ => None,
+                    })
+            };
+            let Some(taken) = ejected.and_then(|item| item.to_stack()) else {
+                return false;
+            };
+            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let own = all.entry(own_pos).or_default();
+            let max = item_stack_max(taken.0, &taken.2) as u8;
+            if let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, taken.0, &taken.2, max) {
+                let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
+                own.insert(slot, (taken.0, count + 1, taken.2));
+                drop(all);
+                let cleared = reg.with_prop(src_state, "has_record", "false");
+                set_block_dim(dim, src.0, src.1, src.2, cleared);
+                note_block_update_dim(dim, src.0, src.1, src.2, cleared);
+                return true;
+            }
+            return false;
+        }
+    }
+
     // A crafter above the hopper yields through its live block entity (the
     // `chests()` store never holds crafter slots).
     if hopper_crafter_at(dim, src) {

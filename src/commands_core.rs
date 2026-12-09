@@ -6615,6 +6615,17 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
         }
         return;
     }
+    let Some(reg) = breg() else { return };
+    if let Some(id) = live_block_entity_id(reg.name_of(state)) {
+        block_entity_put(&mut fields, "id", block_entity_string(id));
+        for (k, value) in [("x", x), ("y", y), ("z", z)] {
+            block_entity_put(&mut fields, k, ExecTag::Int(value));
+        }
+        if restore_live_block_entity(key, &ExecTag::Compound(fields)) {
+            update_neighbour_for_output_signal(dim, (x, y, z));
+        }
+        return;
+    }
     if let Some(items) = fields.remove(&NbtString::text("Items")) {
         if let Ok(slots) = items_nbt_to_stacks(&items) {
             if !slots.is_empty() {
@@ -6622,19 +6633,9 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(ContainerKey::Block(key), slots);
+                update_neighbour_for_output_signal(dim, (x, y, z));
             }
         }
-    }
-    let Some(reg) = breg() else { return };
-    let Some(id) = live_block_entity_id(reg.name_of(state)) else {
-        return;
-    };
-    block_entity_put(&mut fields, "id", block_entity_string(id));
-    for (k, value) in [("x", x), ("y", y), ("z", z)] {
-        block_entity_put(&mut fields, k, ExecTag::Int(value));
-    }
-    if restore_live_block_entity(key, &ExecTag::Compound(fields)) {
-        update_neighbour_for_output_signal(dim, (x, y, z));
     }
 }
 

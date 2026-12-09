@@ -2634,6 +2634,10 @@ impl Client {
         shutdown_and_join_writer(&socket, writer, &self.name);
     }
 
+    fn is_creative(&self) -> bool {
+        *self.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+    }
+
     fn is_spectator(&self) -> bool {
         *self.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
     }
@@ -11754,6 +11758,7 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         p.extend_from_slice(&(slot_id as i16).to_be_bytes());
         p.extend_from_slice(&(disabled as i16).to_be_bytes());
         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x14, p);
+        wake_comparator_output_signal(dim, (x, y, z));
     }
 }
 

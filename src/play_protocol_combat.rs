@@ -2043,6 +2043,35 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     execute_note_last_attacker(m.eid, me.eid);
                     mob_hurt_sound(m);
                 }
+                // Vanilla `Thorns` on defender's worn armor: reflect 1..=4
+                // thorns damage back to a non-creative/spectator melee attacker.
+                if !me.is_creative() && !me.is_spectator() {
+                    let thorns_level: i64 = mob_equipment()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&m.eid)
+                        .map(|eq| {
+                            [
+                                EquipmentSlot::Feet,
+                                EquipmentSlot::Legs,
+                                EquipmentSlot::Chest,
+                                EquipmentSlot::Head,
+                            ]
+                            .into_iter()
+                            .map(|slot| enchant_level(&eq.get(slot).2, 38))
+                            .sum()
+                        })
+                        .unwrap_or(0);
+                    if thorns_level > 0
+                        && world_rng::next_u64() % 100 < (thorns_level * 15) as u64
+                    {
+                        let thorns_dmg = (1 + world_rng::next_u64() % 4) as f32;
+                        let thorns_src = DamageSource::new("thorns")
+                            .with_cause(m.eid)
+                            .with_direct(m.eid);
+                        let _ = player_hurt_apply(me, thorns_dmg, &thorns_src, Some(thorns_dmg));
+                    }
+                }
                 queue_mace_smash(me, &held, calc.mace_fall, m.eid, [mx2, my2, mz2]);
                 // Vanilla swords sweep even without Sweeping Edge.
                 if kind == 0 {
@@ -2248,6 +2277,72 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 ExplosionInteraction::Block,
                 DamageSource::new("player_explosion").with_cause(me.eid),
             ));
+        }
+        // `AbstractMinecart.destroy`: breaking a minecart drops the cart item
+        // (unless the attacker is in Creative) and spills any stored container
+        // contents when `doEntityDrops` is enabled.
+        if let Some(cart_name) = entity_spec_by_id(etype)
+            .map(|spec| spec.name)
+            .filter(|name| {
+                matches!(
+                    *name,
+                    "minecraft:minecart"
+                        | "minecraft:chest_minecart"
+                        | "minecraft:hopper_minecart"
+                        | "minecraft:furnace_minecart"
+                        | "minecraft:tnt_minecart"
+                )
+            })
+        {
+            let spilled: Vec<Stack> = chests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&ContainerKey::Cart(mob.uuid))
+                .map(|slots| {
+                    slots
+                        .into_values()
+                        .filter(|(it, cnt, _)| *it > 0 && *cnt > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if gr_do_entity_drops() {
+                if !me.is_creative() {
+                    if let Some(cart_item) =
+                        name_to_item(cart_name.trim_start_matches("minecraft:"))
+                    {
+                        drop_spawn_in_dim(
+                            mob.dim,
+                            DropSpawn {
+                                x: mx,
+                                y: my + 0.1,
+                                z: mz,
+                                item: cart_item,
+                                cnt: 1,
+                                comps: Vec::new(),
+                                age: 0,
+                                target: None,
+                                thrower: None,
+                            },
+                        );
+                    }
+                }
+                for (item, cnt, comps) in spilled {
+                    drop_spawn_in_dim(
+                        mob.dim,
+                        DropSpawn {
+                            x: mx,
+                            y: my + 0.1,
+                            z: mz,
+                            item,
+                            cnt,
+                            comps,
+                            age: 0,
+                            target: None,
+                            thrower: None,
+                        },
+                    );
+                }
+            }
         }
         live_mob_death(&mob, state, [mx, my, mz]);
         broadcast_seen_destroy(deid);
