@@ -2276,7 +2276,7 @@ fn tick_command(args: &[&str]) -> String {
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
-            "Froze the game".to_owned()
+            "The game is frozen".to_owned()
         }
         Some("unfreeze") => {
             ctl.lock().unwrap_or_else(|e| e.into_inner()).frozen = false;
@@ -2347,7 +2347,7 @@ fn locate_command(ctx: &CmdCtx, args: &[&str]) -> String {
     match kind {
         "structure" => match locate_structure_spiral_at(dim, arg, x, y, z, 100) {
             Ok(found) => reply("structure", found),
-            Err(e) => e,
+            Err(_) => reply("structure", None),
         },
         "biome" => reply("biome", locate_biome_spiral(dim, arg, x, y, z, 6400)),
         "poi" => reply("poi", locate_poi_nearest(dim, arg, x, y, z, 256)),
@@ -3973,6 +3973,9 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     "minecraft:bogged" => {
                         put("sheared", ExecTag::Byte(i8::from(is_bogged_sheared(mob.eid))));
                     }
+                    "minecraft:creeper" => {
+                        put("ignited", ExecTag::Byte(i8::from(is_creeper_ignited(mob.eid))));
+                    }
                     "minecraft:pig" | "minecraft:strider" => {
                         put("Saddle", ExecTag::Byte(i8::from(is_mob_saddled(mob.eid))));
                     }
@@ -4074,8 +4077,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     _ => {}
                 }
             }
+            let love_ticks = *mob.love.lock().unwrap_or_else(|e| e.into_inner());
+            if love_ticks > 0 {
+                put("InLove", ExecTag::Int(love_ticks));
+            }
         }
-        ExecuteEntity::Other { .. } => {
+        ExecuteEntity::Other { id, .. } => {
             put(
                 "Air",
                 extra("Air").cloned().unwrap_or(ExecTag::Short(300)),
@@ -4094,6 +4101,18 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 "Invulnerable",
                 extra("Invulnerable").cloned().unwrap_or(ExecTag::Byte(0)),
             );
+            if matches!(
+                entity.kind(),
+                "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+            ) {
+                let stuck = arrows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|a| a.eid == *id)
+                    .is_some_and(|a| a.stuck);
+                put("inGround", ExecTag::Byte(i8::from(stuck)));
+            }
             if entity.kind() == "minecraft:tnt" {
                 if entity_defaults.is_none_or(|d| !d.contains_key(&NbtString::text("fuse"))) {
                     put("fuse", ExecTag::Short(0));
@@ -4117,15 +4136,10 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
         }
     }
-    let mut entity_tags: Vec<ExecTag> = tags()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&entity.tag_key())
+    let entity_tags: Vec<ExecTag> = ordered_entity_tags(&entity.tag_key())
         .into_iter()
-        .flatten()
-        .map(|tag| ExecTag::String(NbtString::text(tag)))
+        .map(|tag| ExecTag::String(NbtString::text(&tag)))
         .collect();
-    entity_tags.sort_by_key(execute_tag_snbt);
     if !entity_tags.is_empty() {
         put("Tags", ExecTag::List(8, entity_tags));
     }
@@ -4417,20 +4431,26 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
         "Tags" => {
             if let ExecTag::List(_, entries) = value {
                 let mut set = HashSet::new();
+                let mut ordered = Vec::new();
                 for entry in entries {
                     if let ExecTag::String(tag) = entry {
                         if let Ok(tag) = tag.to_utf8() {
-                            set.insert(tag);
+                            if set.insert(tag.clone()) {
+                                ordered.push(tag);
+                            }
                         }
                     }
                 }
-                let mut store = tags().lock().unwrap_or_else(|e| e.into_inner());
                 let key = entity.tag_key();
-                if set.is_empty() {
-                    store.remove(&key);
-                } else {
-                    store.insert(key, set);
+                {
+                    let mut store = tags().lock().unwrap_or_else(|e| e.into_inner());
+                    if set.is_empty() {
+                        store.remove(&key);
+                    } else {
+                        store.insert(key.clone(), set);
+                    }
                 }
+                record_tag_order_set(&key, ordered);
             }
         }
         "Inventory" => {
@@ -4686,7 +4706,9 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
             drop_extra(entity, name);
         }
         "Tags" => {
-            tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&entity.tag_key());
+            let key = entity.tag_key();
+            tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            record_tag_order_set(&key, Vec::new());
         }
         "Inventory" => {
             if let ExecuteEntity::Player(player) = entity {
@@ -7814,6 +7836,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
         "add" | "remove" if !tg.is_empty() => {
             let mut tm = tm;
             let mut n = 0;
+            let mut changed_keys = Vec::new();
             for t in &tgts {
                 let key = if let Some(e) = t.strip_prefix("m:") {
                     format!("e:{}", e)
@@ -7835,7 +7858,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 }
                 match sub {
                     "add" => {
-                        tm.entry(key).or_default().insert(tg.to_string());
+                        tm.entry(key.clone()).or_default().insert(tg.to_string());
                     }
                     _ => {
                         if let Some(st) = tm.get_mut(&key) {
@@ -7843,7 +7866,16 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                         }
                     }
                 }
+                changed_keys.push(key);
                 n += 1;
+            }
+            drop(tm);
+            for key in changed_keys {
+                if sub == "add" {
+                    record_tag_order_add(&key, tg);
+                } else {
+                    record_tag_order_remove(&key, tg);
+                }
             }
             format!(
                 "{}ed {} target(s)",
@@ -10610,7 +10642,7 @@ mod p5d_parity_tests {
 
         let reply = p5d_run(&ctx, "/spreadplayers 0 0 4 10 true @a");
         assert!(
-            reply.starts_with("Successfully spread 2 teams around 0, 0"),
+            reply.starts_with("Spread 2 teams around 0, 0"),
             "{reply}"
         );
         {
@@ -10621,7 +10653,7 @@ mod p5d_parity_tests {
         // respectTeams=false gives every entity its own pile.
         let reply = p5d_run(&ctx, "/spreadplayers 0 0 4 10 false @a");
         assert!(
-            reply.starts_with("Successfully spread 3 entities around 0, 0"),
+            reply.starts_with("Spread 3 entities around 0, 0"),
             "{reply}"
         );
 

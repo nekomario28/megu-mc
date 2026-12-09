@@ -6518,6 +6518,19 @@ mod rabbit_jump_power_tests {
     }
 }
 
+fn mob_has_no_gravity(eid: i32) -> bool {
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("e:{eid}"))
+        .and_then(|t| t.get("NoGravity"))
+        .is_some_and(|t| match t {
+            ExecTag::Byte(b) => *b != 0,
+            ExecTag::Int(i) => *i != 0,
+            _ => false,
+        })
+}
+
 fn live_mob_move(
     mob: &Arc<Mob>,
     waypoint_y: Option<f64>,
@@ -6526,6 +6539,7 @@ fn live_mob_move(
     result: MobAiStepResult,
     in_fluid: bool,
 ) {
+    let no_gravity = mob_has_no_gravity(mob.eid);
     let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     let old = *pos;
     let (dx, _, dz) = result.movement_delta;
@@ -6569,22 +6583,32 @@ fn live_mob_move(
         }
         if !jumped {
             if dx != 0.0 || dz != 0.0 {
-                if dim == DimId::Overworld {
+                if no_gravity {
+                    let (w, h) = mob_dimensions(mob.etype);
+                    let on_ground = mob_has_support_dim(dim, mob.etype, pos.0, pos.1, pos.2);
+                    let (next_pos, _) =
+                        step_entity_move_dim(dim, [pos.0, pos.1, pos.2], w, h, [dx, 0.0, dz], on_ground, 0.6);
+                    pos.0 = next_pos[0];
+                    pos.1 = next_pos[1];
+                    pos.2 = next_pos[2];
+                } else if dim == DimId::Overworld {
                     mob_collide_move(mob, &mut pos, dx, dz);
                 } else {
                     mob_collide_move_dim(dim, mob, &mut pos, dx, dz);
                 }
-            } else if dim == DimId::Overworld {
-                if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
-                    drop(pos);
-                    let landed = landing::cow_land(mob, landing_pos, fall);
-                    pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    if landed {
-                        pos.1 += 1.0 / 16.0;
+            } else if !no_gravity {
+                if dim == DimId::Overworld {
+                    if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
+                        drop(pos);
+                        let landed = landing::cow_land(mob, landing_pos, fall);
+                        pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        if landed {
+                            pos.1 += 1.0 / 16.0;
+                        }
                     }
+                } else {
+                    mob_snap_y_dim(dim, mob, &mut pos);
                 }
-            } else {
-                mob_snap_y_dim(dim, mob, &mut pos);
             }
         }
     }

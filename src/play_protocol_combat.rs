@@ -1579,6 +1579,19 @@ fn melee_sweep_damage(env: &MeleeSweepEnv<'_>, candidate_box: PlayerAabb) -> Opt
     Some(1.0 + calc.sweep_ratio * scaled_base)
 }
 
+fn mob_is_invulnerable(eid: i32) -> bool {
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("e:{eid}"))
+        .and_then(|t| t.get("Invulnerable"))
+        .is_some_and(|t| match t {
+            ExecTag::Byte(b) => *b != 0,
+            ExecTag::Int(i) => *i != 0,
+            _ => false,
+        })
+}
+
 fn sweep_mobs_for_melee(
     me: &Arc<Client>,
     env: &MeleeSweepEnv<'_>,
@@ -1601,6 +1614,9 @@ fn sweep_mobs_for_melee(
         let Some(raw) = melee_sweep_damage(env, candidate) else {
             continue;
         };
+        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 && mob_is_invulnerable(other.eid) {
+            continue;
+        }
         if !live_mob_hit_allowed(other, me.eid, BossHit::Other, MobLootDirect::Attacker) {
             continue;
         }
@@ -2085,6 +2101,9 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             if m.dim != *me.dim.lock().unwrap_or_else(|e| e.into_inner()) {
                 return PlayPacketControl::Skip;
             }
+            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 && mob_is_invulnerable(m.eid) {
+                return PlayPacketControl::Skip;
+            }
             let fresh = true;
             if !live_mob_hit_allowed(m, me.eid, BossHit::Other, MobLootDirect::Attacker) {
                 return PlayPacketControl::Skip;
@@ -2154,11 +2173,17 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 // still run.
                 let after_armor = live_wolf_armor_absorb(m, "player_attack", accepted_damage);
                 let armor_absorbed = accepted_damage > 0.0 && after_armor == 0.0;
-                let damage = mob_melee_mitigate(
-                    m,
-                    after_armor,
-                    enchant_level(&held.2, 4),
-                );
+                let damage = if entity_spec_by_id(m.etype)
+                    .is_some_and(|spec| spec.name == "minecraft:end_crystal")
+                {
+                    (*h).max(1.0)
+                } else {
+                    mob_melee_mitigate(
+                        m,
+                        after_armor,
+                        enchant_level(&held.2, 4),
+                    )
+                };
                 drop(h);
                 if damage <= 0.0 && !armor_absorbed {
                     return PlayPacketControl::Skip;

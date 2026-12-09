@@ -994,10 +994,14 @@ fn effect_fx_seed(eid: i32) -> u64 {
 /// The `LivingEntity.die` arm of the 1.21.1 Trial Chambers effects: Oozing
 /// releases medium slimes under the cramming cap, Weaving scatters cobwebs
 /// into open cells, Wind Charged detonates its burst.
-fn apply_effect_death(c: &Client, summary: &EffectRuntimeSummary) {
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let seed = effect_fx_seed(c.eid);
+pub(super) fn apply_effect_death_at(
+    eid: i32,
+    dim: DimId,
+    pos: [f64; 3],
+    summary: &EffectRuntimeSummary,
+) {
+    let [x, y, z] = pos;
+    let seed = effect_fx_seed(eid);
     if summary.has_oozing {
         let nearby = mobs()
             .lock()
@@ -1045,6 +1049,12 @@ fn apply_effect_death(c: &Client, summary: &EffectRuntimeSummary) {
     if radius > 0.0 {
         wind_charged_death_burst(dim, [x, y + 0.5, z], radius);
     }
+}
+
+fn apply_effect_death(c: &Client, summary: &EffectRuntimeSummary) {
+    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    apply_effect_death_at(c.eid, dim, [x, y, z], summary);
 }
 
 /// `InfestedMobEffect` releases one or two silverfish next to the hurt entity.

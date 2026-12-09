@@ -1041,7 +1041,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     remove_live_mob(mob_eid);
     tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("e:{mob_eid}"));
 
-    assert!(first.starts_with("Successfully spread 3 entities"), "{first}");
+    assert!(first.starts_with("Spread 3 entities"), "{first}");
     assert_eq!(first, second);
     assert_eq!(pa, pa2);
     assert_eq!(pb, pb2);
@@ -1064,7 +1064,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     let under = run("/spreadplayers 0 0 1 10 under 100 false spread-under");
     let pc = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
     clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|cl| cl.eid != c.eid);
-    assert!(under.starts_with("Successfully spread"), "{under}");
+    assert!(under.starts_with("Spread"), "{under}");
     assert!(pc.1 <= 100.0 && pc.1 >= -64.0, "y {}", pc.1);
 }
 
@@ -1381,7 +1381,7 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
 
     // /tick freeze/step/unfreeze reach TickController, and the game_tick gate
     // skips world ticks while frozen except for queued steps.
-    assert_eq!(run("/tick freeze"), "Froze the game");
+    assert_eq!(run("/tick freeze"), "The game is frozen");
     let before = TICK_IDX.load(Ordering::Relaxed);
     game_tick(|_, tick| tick());
     assert_eq!(TICK_IDX.load(Ordering::Relaxed), before, "frozen world must not tick");
@@ -1464,7 +1464,7 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
     assert!(run_command_ctx(&level2, "/ban perm_none", &mut None).contains("permission"));
     assert!(run_command_ctx(&level2, "/tick freeze", &mut None).contains("permission"));
     assert!(run_command_ctx(&level3, "/ban perm_none", &mut None).starts_with("Banned perm_none"));
-    assert!(run_command_ctx(&level3, "/tick freeze", &mut None) == "Froze the game");
+    assert!(run_command_ctx(&level3, "/tick freeze", &mut None) == "The game is frozen");
     run_command_ctx(&level3, "/tick unfreeze", &mut None);
     assert!(run_command_ctx(&level3, "/pardon perm_none", &mut None).contains("perm_none"));
     assert!(run_command_ctx(&level3, "/save-off", &mut None).contains("permission"));

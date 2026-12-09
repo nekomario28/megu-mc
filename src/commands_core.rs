@@ -2,6 +2,102 @@
 // enchantments={a:lvl,...}, damage, max_damage, unbreakable, custom_name,
 // lore, max_stack_size, repair_cost. Unknown/unsupported keys are ignored
 // (bounded: no silent half-support claims).
+fn parse_block_predicates_comp(raw: &str) -> Option<Vec<u8>> {
+    let mut reader = brigadier::StringReader::new(raw);
+    let tag = execute_read_snbt(&mut reader, 0)?;
+    if reader.can_read() {
+        return None;
+    }
+    let mut show_in_tooltip = true;
+    let preds: Vec<&ExecTag> = match &tag {
+        ExecTag::Compound(_) => {
+            if matches!(
+                tag.get("show_in_tooltip"),
+                Some(ExecTag::Byte(0)) | Some(ExecTag::Int(0))
+            ) {
+                show_in_tooltip = false;
+            }
+            if let Some(ExecTag::List(_, items)) = tag.get("predicates") {
+                items.iter().collect()
+            } else {
+                vec![&tag]
+            }
+        }
+        ExecTag::List(_, items) => items.iter().collect(),
+        _ => return None,
+    };
+    let reg = breg()?;
+    let mut out = Vec::new();
+    write_varint(&mut out, preds.len() as i64);
+    for pred in preds {
+        let mut block_names: Vec<String> = Vec::new();
+        let mut block_tag: Option<String> = None;
+        if let Some(blocks) = pred.get("blocks") {
+            match blocks {
+                ExecTag::String(s) => {
+                    if let Ok(name) = s.to_utf8() {
+                        if let Some(t) = name.strip_prefix('#') {
+                            block_tag = Some(if t.contains(':') {
+                                t.to_owned()
+                            } else {
+                                format!("minecraft:{t}")
+                            });
+                        } else {
+                            block_names.push(name);
+                        }
+                    }
+                }
+                ExecTag::List(_, items) => {
+                    for it in items {
+                        if let ExecTag::String(s) = it {
+                            if let Ok(name) = s.to_utf8() {
+                                block_names.push(name);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(tag_name) = block_tag {
+            out.push(1);
+            write_varint(&mut out, -1);
+            write_varint(&mut out, tag_name.len() as i64);
+            out.extend_from_slice(tag_name.as_bytes());
+        } else if !block_names.is_empty() {
+            let mut ids = Vec::new();
+            for name in &block_names {
+                let norm = if name.contains(':') {
+                    name.clone()
+                } else {
+                    format!("minecraft:{name}")
+                };
+                let st = reg.state_of(&norm, None);
+                if st != 0 || norm == "minecraft:air" {
+                    if let Some(bid) = reg.block_id_of(st) {
+                        ids.push(i64::from(bid));
+                    }
+                }
+            }
+            if ids.is_empty() {
+                out.push(0);
+            } else {
+                out.push(1);
+                write_varint(&mut out, ids.len() as i64);
+                for id in ids {
+                    write_varint(&mut out, id);
+                }
+            }
+        } else {
+            out.push(0);
+        }
+        out.push(0); // no state properties
+        out.push(0); // no nbt matcher
+    }
+    out.push(u8::from(show_in_tooltip));
+    Some(out)
+}
+
 fn parse_item_comps(arg: &str) -> Comps {
     let Some(lb) = arg.find('[') else {
         return Vec::new();
@@ -153,6 +249,12 @@ fn parse_item_comps(arg: &str) -> Comps {
                 }
             }
             "unbreakable" => comp_set(&mut out, COMP_UNBREAKABLE, vec![1u8]),
+            "can_break" | "can_place_on" => {
+                let comp_ty = if kn == "can_break" { 11i64 } else { 10i64 };
+                if let Some(bytes) = parse_block_predicates_comp(v.trim()) {
+                    comp_set(&mut out, comp_ty, bytes);
+                }
+            }
             "custom_name" => {
                 let t = v.trim().trim_matches('\'').trim_matches('"');
                 comp_set(&mut out, COMP_CUSTOM_NAME, nbt_string(t));
@@ -728,6 +830,58 @@ fn sched_fns() -> &'static Mutex<Vec<(String, u64)>> {
 fn tags() -> &'static Mutex<HashMap<String, HashSet<String>>> {
     static T: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn tag_orders() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn record_tag_order_add(key: &str, tag: &str) {
+    let mut orders = tag_orders().lock().unwrap_or_else(|e| e.into_inner());
+    let list = orders.entry(key.to_owned()).or_default();
+    if !list.iter().any(|t| t == tag) {
+        list.push(tag.to_owned());
+    }
+}
+fn record_tag_order_remove(key: &str, tag: &str) {
+    let mut orders = tag_orders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = orders.get_mut(key) {
+        list.retain(|t| t != tag);
+        if list.is_empty() {
+            orders.remove(key);
+        }
+    }
+}
+fn record_tag_order_set(key: &str, new_list: Vec<String>) {
+    let mut orders = tag_orders().lock().unwrap_or_else(|e| e.into_inner());
+    if new_list.is_empty() {
+        orders.remove(key);
+    } else {
+        orders.insert(key.to_owned(), new_list);
+    }
+}
+fn ordered_entity_tags(key: &str) -> Vec<String> {
+    let set = tags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+        .unwrap_or_default();
+    if set.is_empty() {
+        return Vec::new();
+    }
+    let orders = tag_orders().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(set.len());
+    if let Some(list) = orders.get(key) {
+        for t in list {
+            if set.contains(t) && !out.iter().any(|x| x == t) {
+                out.push(t.clone());
+            }
+        }
+    }
+    let mut rem: Vec<String> = set.into_iter().filter(|t| !out.iter().any(|x| x == t)).collect();
+    rem.sort();
+    out.extend(rem);
+    out
 }
 
 static FORCELOADED: OnceLock<Mutex<HashSet<(i32, i32)>>> = OnceLock::new();
@@ -2930,26 +3084,74 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 }
             }
             "Owner" => {
-                if let ExecTag::IntArray(words) = value {
-                    if words.len() == 4 {
+                let resolved_uuid: Option<[u8; 16]> = match value {
+                    ExecTag::IntArray(words) if words.len() == 4 => {
                         let mut uuid = [0u8; 16];
                         for (i, w) in words.iter().enumerate() {
                             uuid[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
                         }
-                        if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
-                            let mut states =
-                                live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
-                            let state = states
-                                .entry(mob.eid)
-                                .or_insert_with(|| LiveMobState::new(mob.etype));
-                            if let Some(
-                                MobBehaviorState::Wolf(pet)
-                                | MobBehaviorState::Cat(pet)
-                                | MobBehaviorState::Parrot(pet),
-                            ) = &mut state.behavior
-                            {
-                                pet.owner = Some(uuid);
+                        Some(uuid)
+                    }
+                    ExecTag::String(s) => s.to_utf8().ok().and_then(|name| {
+                        let online = clients()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .find(|c| c.name == name)
+                            .map(|c| c.uuid);
+                        online.or_else(|| {
+                            let clean: String = name.chars().filter(|c| *c != '-').collect();
+                            if clean.len() == 32 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                let mut out = [0u8; 16];
+                                for i in 0..16 {
+                                    out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+                                }
+                                Some(out)
+                            } else {
+                                let mut out = generation_math::md5(
+                                    format!("OfflinePlayer:{name}").as_bytes(),
+                                );
+                                out[6] = (out[6] & 0x0f) | 0x30;
+                                out[8] = (out[8] & 0x3f) | 0x80;
+                                Some(out)
                             }
+                        })
+                    }),
+                    _ => None,
+                };
+                if let Some(uuid) = resolved_uuid {
+                    if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
+                        let mut states =
+                            live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+                        let state = states
+                            .entry(mob.eid)
+                            .or_insert_with(|| LiveMobState::new(mob.etype));
+                        if let Some(
+                            MobBehaviorState::Wolf(pet)
+                            | MobBehaviorState::Cat(pet)
+                            | MobBehaviorState::Parrot(pet),
+                        ) = &mut state.behavior
+                        {
+                            pet.owner = Some(uuid);
+                        }
+                    }
+                }
+            }
+            "Sitting" => {
+                if let Some(val) = data_nbt_f64(value) {
+                    if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
+                        let mut states =
+                            live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+                        let state = states
+                            .entry(mob.eid)
+                            .or_insert_with(|| LiveMobState::new(mob.etype));
+                        if let Some(
+                            MobBehaviorState::Wolf(pet)
+                            | MobBehaviorState::Cat(pet)
+                            | MobBehaviorState::Parrot(pet),
+                        ) = &mut state.behavior
+                        {
+                            pet.sitting = val != 0.0;
                         }
                     }
                 }
@@ -9461,7 +9663,7 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
     }
     let what = if respect_teams { "teams" } else { "entities" };
     let mut out = format!(
-        "Successfully spread {} {} around {}, {}",
+        "Spread {} {} around {}, {}",
         piles.len(),
         what,
         cx,
@@ -9653,7 +9855,7 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
             let _ = send_packet(&mut w, 0x29, packet.clone());
         }
     }
-    format!("Displayed {} {}", count, name)
+    format!("Displaying particle {}", name)
 }
 
 // ---------- /playsound ----------
@@ -12650,6 +12852,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     try_ignite_nether_portal(reg, dim, x, y, z);
                 }
             }
+            if old != st {
+                clear_detached_nether_portal(dim, x, y, z);
+            }
             // `place_block_dim` already queues the dirty cell via
             // `note_block_update_dim`; `apply_queued_block_updates` publishes a
             // single `block_update` (0x09) for a lone dirty cell in the column
@@ -12911,17 +13116,78 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         }
                     }
                 }
-            } else if let Some(proj_kind) = entity_spec_by_id(etype).and_then(|spec| match spec.name {
-                "minecraft:fireball" => Some(MobProjectileKind::GhastFireball),
-                "minecraft:small_fireball" => Some(MobProjectileKind::SmallFireball),
-                "minecraft:dragon_fireball" => Some(MobProjectileKind::DragonFireball),
-                "minecraft:wither_skull" => Some(MobProjectileKind::WitherSkull {
+            } else if entity_spec_by_id(etype)
+                .is_some_and(|spec| spec.name == "minecraft:potion")
+            {
+                let mut vel = [0.0f64; 3];
+                if let Some(motion) = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Motion"))
+                    .and_then(data_nbt_vec3)
+                {
+                    vel = motion;
+                }
+                let stack = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Item"))
+                    .and_then(data_item_stack)
+                    .unwrap_or_else(|| {
+                        let id = name_to_item("minecraft:splash_potion").unwrap_or(0);
+                        (id, 1, Vec::new())
+                    });
+                let contents = live_potion_contents(&stack).unwrap_or(LivePotionContents {
+                    form: PotionForm::Splash,
+                    kind: Some(PotionKind::Water),
+                    custom_color: None,
+                    custom_effects: Vec::new(),
+                });
+                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                let projectile = LivePotionProjectile {
+                    eid,
+                    owner: -1,
+                    dim,
+                    lingering: contents.form == PotionForm::Lingering,
+                    contents,
+                    x,
+                    y,
+                    z,
+                    dx: vel[0],
+                    dy: vel[1],
+                    dz: vel[2],
+                    age: 0,
+                };
+                live_potion_projectiles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(projectile);
+                set_entity_dim(eid, dim);
+                broadcast_simple_entity_spawn(dim, eid, "potion", [x, y, z], vel, 0);
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: "minecraft:potion",
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            data_apply_entity_field(&entity, &name, value);
+                        }
+                    }
+                }
+            } else if let Some((proj_kind, is_snowball)) = entity_spec_by_id(etype).and_then(|spec| match spec.name {
+                "minecraft:fireball" => Some((MobProjectileKind::GhastFireball, false)),
+                "minecraft:small_fireball" => Some((MobProjectileKind::SmallFireball, false)),
+                "minecraft:snowball" => Some((MobProjectileKind::SmallFireball, true)),
+                "minecraft:dragon_fireball" => Some((MobProjectileKind::DragonFireball, false)),
+                "minecraft:wither_skull" => Some((MobProjectileKind::WitherSkull {
                     blue: nbt
                         .as_ref()
                         .and_then(|tag| tag.get("dangerous"))
                         .and_then(data_nbt_f64)
                         .is_some_and(|v| v != 0.0),
-                }),
+                }, false)),
                 _ => None,
             }) {
                 let mut vel = [0.0f64; 3];
@@ -12961,7 +13227,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     eid,
                     owner: -1,
                     dim,
-                    snowball: false,
+                    snowball: is_snowball,
                     kind: proj_kind,
                     pos: [x, y, z],
                     velocity: vel,
@@ -13180,6 +13446,122 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         *a.held.lock().unwrap_or_else(|e| e.into_inner()) =
                             make_clamped_stack(it, cnt, parse_item_comps(args[5]));
                         return "ok".into();
+                    }
+                    if args.get(1) == Some(&"entity") && args.get(4) == Some(&"from") && args.len() >= 8 {
+                        let tgts = resolve_selector_in(ctx, args[2]);
+                        let dst_slot_sp = args[3];
+                        let dim = cmd_dim(ctx);
+                        let src_stack: Option<Stack> = if args.get(5) == Some(&"block") && args.len() >= 10 {
+                            let (bx, by, bz) = (
+                                coord(args[6], ctx.x) as i32,
+                                coord(args[7], ctx.y) as i32,
+                                coord(args[8], ctx.z) as i32,
+                            );
+                            let s_slot: i16 = args[9]
+                                .strip_prefix("container.")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            if is_furnace_at_dim(dim, bx, by, bz) && s_slot <= 2 {
+                                furnaces()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&(dim, bx, by, bz))
+                                    .map(|f| match s_slot {
+                                        0 => f.input.clone(),
+                                        1 => f.fuel.clone(),
+                                        _ => f.output.clone(),
+                                    })
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:crafter"
+                            }) && (0..9).contains(&s_slot)
+                            {
+                                breg().and_then(|reg| {
+                                    let st = block_at_dim(dim, bx, by, bz);
+                                    let mut store = live_block_entities()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                        store.at(reg, (dim, bx, by, bz), st)
+                                    {
+                                        crafter.slots[s_slot as usize]
+                                            .as_ref()
+                                            .and_then(|it| it.to_stack())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
+                            }) && (0..5).contains(&s_slot)
+                            {
+                                live_brewing_stands()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&(dim, bx, by, bz))
+                                    .map(|entry| entry.menu.slots[s_slot as usize].clone())
+                            } else {
+                                unpack_block_loot_if_needed((dim, bx, by, bz));
+                                chests()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&ContainerKey::at(dim, (bx, by, bz)))
+                                    .and_then(|m| m.get(&s_slot).cloned())
+                            }
+                        } else if args.get(5) == Some(&"entity") && args.len() >= 8 {
+                            let src_tgts = resolve_selector_in(ctx, args[6]);
+                            let s_slot_sp = args[7];
+                            src_tgts.first().and_then(|st| {
+                                let cls = client_snapshot();
+                                cls.iter()
+                                    .find(|c| c.eid.to_string() == *st)
+                                    .and_then(|c| {
+                                        let sl = slot_of(
+                                            s_slot_sp,
+                                            *c.held.lock().unwrap_or_else(|e| e.into_inner()),
+                                        )?;
+                                        c.inv
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&sl)
+                                            .cloned()
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        let (item, cnt, comps) = src_stack.unwrap_or((0, 0, Vec::new()));
+                        let mut done = 0;
+                        let cls = client_snapshot();
+                        for t in &tgts {
+                            let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else {
+                                continue;
+                            };
+                            let Some(slot) = slot_of(
+                                dst_slot_sp,
+                                *c.held.lock().unwrap_or_else(|e| e.into_inner()),
+                            ) else {
+                                continue;
+                            };
+                            {
+                                let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                if item == 0 || cnt == 0 {
+                                    inv.remove(&slot);
+                                } else {
+                                    inv.insert(slot, (item, cnt, comps.clone()));
+                                }
+                                *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    armor_pts_of(&inv);
+                            }
+                            let mut p = vec![0u8];
+                            write_varint(&mut p, i64::from(inv_state_next(c)));
+                            p.extend_from_slice(&slot.to_be_bytes());
+                            p.extend_from_slice(&slot_wire(&(item, cnt, comps.clone())));
+                            if let Ok(mut w) = c.sock.lock() {
+                                let _ = send_packet(&mut w, 0x15, p);
+                            }
+                            done += 1;
+                        }
+                        return format!("Replaced item on {} target(s)", done);
                     }
                     if args.get(1) == Some(&"entity") && args.len() >= 6 {
                         let tgts = resolve_selector_in(ctx, args[2]);
@@ -17324,7 +17706,7 @@ mod issue225_parity_tests {
 
         assert_eq!(
             c225_run(&ctx, "/particle minecraft:flame 0.5 16 0.5 0 0 0 0 5 force @a[name=c225-pv]"),
-            "Displayed 5 minecraft:flame"
+            "Displaying particle minecraft:flame"
         );
         let (id, _payload) = c225_frame(&mut rx).expect("particle packet");
         assert_eq!(id, 0x29);
@@ -17425,7 +17807,7 @@ mod issue225_parity_tests {
                 &ctx,
                 "/particle minecraft:dust 1 0 0 1 0.5 16 0.5 0 0 0 0 3 force @a[name=c225-nc2]"
             ),
-            "Displayed 3 minecraft:dust"
+            "Displaying particle minecraft:dust"
         );
         let (id, payload) = c225_frame(&mut rx).expect("dust packet");
         assert_eq!(id, 0x29);
@@ -17442,7 +17824,7 @@ mod issue225_parity_tests {
                 &ctx,
                 "/particle minecraft:block minecraft:stone 0.5 16 0.5 0 0 0 0 1 force @a[name=c225-nc2]"
             ),
-            "Displayed 1 minecraft:block"
+            "Displaying particle minecraft:block"
         );
         let (id, payload) = c225_frame(&mut rx).expect("block particle packet");
         assert_eq!(id, 0x29);

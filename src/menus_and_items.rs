@@ -23455,6 +23455,22 @@ fn potion_effect_area_apply(
             (1.0 - distance / 4.0).max(0.0)
         };
         let duration_scale = scale * if lingering { 0.25 } else { 1.0 };
+        if contents.kind == Some(PotionKind::Water)
+            && contents.custom_effects.is_empty()
+            && WATER_SENSITIVE_ETYPES.contains(&mob.etype)
+        {
+            let source = match owner {
+                Some(eid) => DamageSource::new("indirect_magic").with_cause(eid),
+                None => DamageSource::new("magic"),
+            };
+            let _ = apply_mob_damage_mitigated(
+                &mob,
+                1.0,
+                &source,
+                None,
+                MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+            );
+        }
         if let Some(kind) = contents.kind {
             for effect in potion_effect_specs(kind) {
                 potion_apply_effect_to_mob(&mob, owner, effect, duration_scale as f32, scale as f32);

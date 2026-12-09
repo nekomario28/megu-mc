@@ -8268,7 +8268,11 @@ fn primed_tick() {
 /// depends on that distinction, so it is recorded with the hit rather than
 /// guessed later from the attacker id.
 fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDirect) -> bool {
-    let accepted = if !matches!(mob.etype, 31 | 88 | 116 | 119) {
+    let accepted = if etype_is(mob.etype, "breeze")
+        && matches!(hit, BossHit::Arrow | BossHit::Trident | BossHit::WindCharge)
+    {
+        false
+    } else if !matches!(mob.etype, 31 | 88 | 116 | 119) {
         true
     } else {
         let mut states = lk(live_mob_states());
@@ -8910,6 +8914,16 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     // because several kill paths still hold the mob's `pos` guard here — the
     // emit cannot re-lock it on the same thread.
     mob_death_sound_pos(mob, pos[0], pos[1], pos[2]);
+    let eff_pairs: Vec<(i32, i32)> = lk(mob_effects())
+        .remove(&mob.eid)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id + 1, e.amp))
+        .collect();
+    if !eff_pairs.is_empty() {
+        let summary = effects::summarize_active_effects(&eff_pairs);
+        effects::apply_effect_death_at(mob.eid, mob.dim, pos, &summary);
+    }
     if let Some(behavior) = state.behavior {
         apply_live_mob_effects(mob, mob.dim, pos, behavior.on_death(), &[]);
     }
@@ -10102,6 +10116,26 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                     .filter(|hp| *hp > 0.0)
                 {
                     return max_hp;
+                }
+            }
+        } else if name == "generic.knockback_resistance" {
+            if let Some(eid) = key
+                .strip_prefix("e:")
+                .or_else(|| key.strip_prefix("m:"))
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                if let Some(kb_res) = lk(mobs())
+                    .iter()
+                    .find(|m| m.eid == eid)
+                    .and_then(|m| entity_spec_by_id(m.etype))
+                    .and_then(|spec| match spec.name {
+                        "minecraft:iron_golem" | "minecraft:warden" => Some(1.0),
+                        "minecraft:ravager" => Some(0.75),
+                        "minecraft:hoglin" | "minecraft:zoglin" => Some(0.6),
+                        _ => None,
+                    })
+                {
+                    return kb_res;
                 }
             }
         }

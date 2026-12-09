@@ -2549,13 +2549,9 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 .into(),
         ),
     );
-    let entity_tags_list: Vec<ExecTag> = tags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&entity.tag_key())
+    let entity_tags_list: Vec<ExecTag> = ordered_entity_tags(&entity.tag_key())
         .into_iter()
-        .flatten()
-        .map(|t| ExecTag::String(NbtString::text(t)))
+        .map(|t| ExecTag::String(NbtString::text(&t)))
         .collect();
     if !entity_tags_list.is_empty() {
         fields.insert(NbtString::text("Tags"), ExecTag::List(8, entity_tags_list));
@@ -2565,6 +2561,10 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
     }
     match entity {
         ExecuteEntity::Player(player) => {
+            fields.insert(
+                NbtString::text("AbsorptionAmount"),
+                ExecTag::Float((*player.absorb.lock().unwrap_or_else(|e| e.into_inner())).to_bits()),
+            );
             let on_ground = player.pos.lock().unwrap_or_else(|e| e.into_inner()).5;
             fields.insert(
                 NbtString::text("OnGround"),
@@ -2643,7 +2643,11 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                         ("amplifier", ExecTag::Byte(eff.amp as i8)),
                         (
                             "duration",
-                            ExecTag::Int(eff.left * GAME_TICKS_PER_TICK as i32),
+                            ExecTag::Int(if eff.left == i32::MAX {
+                                -1
+                            } else {
+                                eff.left * GAME_TICKS_PER_TICK as i32
+                            }),
                         ),
                     ]))
                 })
