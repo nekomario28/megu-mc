@@ -1186,14 +1186,51 @@ fn open_horse_screen(me: &Client) {
     ) {
         return;
     }
+    open_horse_screen_for_entity(me, vehicle);
+}
+
+/// Vanilla `ServerPlayer.openHorseInventory`: opens the 2-slot equine/llama
+/// equipment screen (`horse_screen_open` 0x23 + `container_set_content` 0x13)
+/// and registers a `LiveMenu::Horse` session so clicks persist saddle/armor/carpet.
+fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
+    let is_llama = {
+        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        ms.iter().find(|m| m.eid == vehicle).is_some_and(|m| {
+            entity_spec_by_id(m.etype)
+                .is_some_and(|spec| matches!(spec.name, "minecraft:llama" | "minecraft:trader_llama"))
+        })
+    };
+    close_live_menu(me, false, true);
+    let Some(connection) = live_menu_connection(me) else {
+        return;
+    };
     let Some(window_id) = next_horse_window_id(me) else {
         return;
     };
-    // Unchested equines expose two slots (saddle + armor); chest columns only
-    // exist once the animal actually carries a chest.
+    // Unchested equines expose two slots (saddle + armor/carpet); chest columns
+    // only exist once the animal actually carries a chest.
     let slots: u32 = 2;
-    let (_, payload) = encode_play_horse_screen_open(window_id, slots, vehicle);
     let empty: Stack = (0, 0, Vec::new());
+    let saddle = if is_mob_saddled(vehicle) {
+        name_to_item("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
+    } else {
+        empty.clone()
+    };
+    let armor = live_wolf_body_armor(vehicle).unwrap_or_else(|| empty.clone());
+    {
+        let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = Some(LiveMenuSession {
+            id: window_id,
+            state_id: 0,
+            anchor: None,
+            menu: LiveMenu::Horse {
+                entity_id: vehicle,
+                is_llama,
+            },
+            sent_container: vec![saddle.clone(), armor.clone()],
+        });
+    }
+    let (_, payload) = encode_play_horse_screen_open(window_id, slots, vehicle);
     let mut w = me.sock.lock().unwrap_or_else(|e| e.into_inner());
     if send_packet(&mut w, 0x23, payload).is_err() {
         return;
@@ -1202,9 +1239,8 @@ fn open_horse_screen(me: &Client) {
     let mut content = vec![window_id];
     write_varint(&mut content, 0);
     write_varint(&mut content, i64::from(slots) + 36);
-    for _ in 0..slots {
-        content.extend_from_slice(&slot_wire(&empty));
-    }
+    content.extend_from_slice(&slot_wire(&saddle));
+    content.extend_from_slice(&slot_wire(&armor));
     for islot in 9..=44i16 {
         content.extend_from_slice(&slot_wire(inv.get(&islot).unwrap_or(&empty)));
     }
@@ -18427,7 +18463,7 @@ fn vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
         "pig" => VehicleKind::Pig,
         "strider" => VehicleKind::Strider,
         "camel" => VehicleKind::Camel,
-        "llama" => VehicleKind::Llama,
+        "llama" | "trader_llama" => VehicleKind::Llama,
         _ => return None,
     })
 }

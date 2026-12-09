@@ -1763,6 +1763,66 @@ fn apply_lightning_bolt_strike(dim: DimId, x: f64, y: f64, z: f64) {
     };
     power_lightning_rod(dim, strike_pos.0, strike_pos.1, strike_pos.2);
     clear_copper_on_lightning_strike(dim, strike_pos.0, strike_pos.1, strike_pos.2);
+    // Vanilla `LightningBolt.spawnFire`: ignite air on solid/flammable support
+    // at the strike position (plus up to 4 adjacent attempts on Normal/Hard)
+    // when `doFireTick` is enabled and no lightning rod absorbed the strike.
+    let hit_rod = breg().is_some_and(|reg| {
+        reg.name_of(block_at_dim(dim, strike_pos.0, strike_pos.1, strike_pos.2))
+            == "minecraft:lightning_rod"
+    });
+    if !hit_rod && GR_DO_FIRE_TICK.load(Ordering::Relaxed) != 0 {
+        if let Some(reg) = breg() {
+            let can_place_fire = |px: i32, py: i32, pz: i32| -> bool {
+                if !reg.is_air(block_at_dim(dim, px, py, pz)) {
+                    return false;
+                }
+                let below = block_at_dim(dim, px, py - 1, pz);
+                reg.is_collision_shape_full_block(below) || fire_flammable(reg, below)
+            };
+            let fx = x.floor() as i32;
+            let fy = y.floor() as i32;
+            let fz = z.floor() as i32;
+            if can_place_fire(fx, fy, fz) {
+                let fire = reg.state_of("minecraft:fire", None);
+                set_block_dim(dim, fx, fy, fz, fire);
+                note_block_update_dim(dim, fx, fy, fz, fire);
+            }
+            let extra = if DIFFICULTY.load(Ordering::Relaxed) >= 2 { 4 } else { 0 };
+            for _ in 0..extra {
+                let ox = fx + world_rng::next_below(3) as i32 - 1;
+                let oy = fy + world_rng::next_below(3) as i32 - 1;
+                let oz = fz + world_rng::next_below(3) as i32 - 1;
+                if can_place_fire(ox, oy, oz) {
+                    let fire = reg.state_of("minecraft:fire", None);
+                    set_block_dim(dim, ox, oy, oz, fire);
+                    note_block_update_dim(dim, ox, oy, oz, fire);
+                }
+            }
+        }
+    }
+    // Vanilla `LightningBolt.tick`: apply `Entity.thunderHit` to every mob in
+    // the bolt's 3-block horizontal / [-3, +9] vertical AABB.
+    let bolt_etype = name_to_etype("lightning_bolt");
+    let hit: Vec<Arc<Mob>> = {
+        let mobs_snap = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        mobs_snap
+            .iter()
+            .filter(|m| {
+                if m.dim != dim || Some(m.etype) == bolt_etype {
+                    return false;
+                }
+                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                (mx - x).abs() <= 3.0
+                    && my >= y - 3.0
+                    && my <= y + 9.0
+                    && (mz - z).abs() <= 3.0
+            })
+            .cloned()
+            .collect()
+    };
+    for m in hit {
+        thunder_hit_apply(&m, dim, eid);
+    }
 }
 
 /// One `ServerLevel.tickChunk` natural strike in a ticking Overworld chunk:
@@ -1897,6 +1957,22 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
                 } else {
                     "red"
                 };
+                {
+                    let mut extras = data_entity_extras()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let key = format!("e:{}", mob.eid);
+                    let mut root = extras
+                        .remove(&key)
+                        .unwrap_or_else(|| ExecTag::Compound(std::collections::BTreeMap::new()));
+                    if let ExecTag::Compound(fields) = &mut root {
+                        fields.insert(
+                            crate::nbt::NbtString::text("Type"),
+                            ExecTag::String(crate::nbt::NbtString::text(variant)),
+                        );
+                    }
+                    extras.insert(key, root);
+                }
                 broadcast_mob_meta(mob.eid, 17, MetaValue::String(variant.to_owned()));
                 let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                 play_world_sound(
@@ -2477,16 +2553,7 @@ fn tick_environment_players(
                         let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
                         (5i16..=8).any(|slot| {
                             iv.get(&slot)
-                                .and_then(|v| item_to_name(v.0))
-                                .is_some_and(|n| {
-                                    matches!(
-                                        n.trim_start_matches("minecraft:"),
-                                        "leather_helmet"
-                                            | "leather_chestplate"
-                                            | "leather_leggings"
-                                            | "leather_boots"
-                                    )
-                                })
+                                .is_some_and(|v| item_in_tag(v.0, "minecraft:freeze_immune_wearables"))
                         })
                     };
                     let max_frozen = server_ticks(140);
@@ -15263,6 +15330,14 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
             }
             continue;
         }
+        // `FireBlock.tick`: scheduled every 30..=39 game ticks; spreads and
+        // burns adjacent flammable blocks when `doFireTick` is enabled.
+        if reg.name_of(tick.block) == "minecraft:fire" {
+            if reg.name_of(st) == "minecraft:fire" {
+                fire_scheduled_tick(reg, DimId::Overworld, x, y, z, st);
+            }
+            continue;
+        }
         // `CoralBlock.tick` / `BaseCoralPlantTypeBlock.tick`: dry out to the
         // dead variant if still unhydrated when the 60..100 GT tick fires.
         if living_coral_dead_name(reg.name_of(tick.block)).is_some() {
@@ -17038,6 +17113,123 @@ fn fire_random_tick(
             try_ignite_nether_portal(reg, dim, nx, ny, nz);
         }
     }
+}
+
+/// Vanilla `FireBlock.tick` scheduled every `30 + nextInt(10)` game ticks:
+/// always re-arms the timer so toggling `doFireTick` from `false` to `true`
+/// wakes existing fire, and when `doFireTick` is enabled runs `fire_random_tick`,
+/// `checkBurnOut` on the 6 cardinal faces, and volume air-spread.
+fn fire_scheduled_tick(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+) {
+    let delay = u64::from(30 + world_rng::next_below(10));
+    if GR_DO_FIRE_TICK.load(Ordering::Relaxed) == 0 {
+        schedule_block_tick_gt(dim, x, y, z, st, delay);
+        return;
+    }
+    fire_random_tick(reg, dim, x, y, z, st);
+    let cur = block_at_dim(dim, x, y, z);
+    if reg.name_of(cur) != "minecraft:fire" {
+        return;
+    }
+    let burn_odds = |nst: u32| -> u32 {
+        if !fire_flammable(reg, nst) {
+            return 0;
+        }
+        if reg.in_tag(nst, "minecraft:wool")
+            || reg.in_tag(nst, "minecraft:wool_carpets")
+            || reg.in_tag(nst, "minecraft:leaves")
+        {
+            60
+        } else {
+            20
+        }
+    };
+    let ignite_odds = |nst: u32| -> u32 {
+        if !fire_flammable(reg, nst) {
+            return 0;
+        }
+        if reg.in_tag(nst, "minecraft:wool")
+            || reg.in_tag(nst, "minecraft:wool_carpets")
+            || reg.in_tag(nst, "minecraft:leaves")
+        {
+            30
+        } else {
+            5
+        }
+    };
+    let dirs = [
+        (1, 0, 0, 300u32),
+        (-1, 0, 0, 300u32),
+        (0, 1, 0, 250u32),
+        (0, -1, 0, 250u32),
+        (0, 0, 1, 300u32),
+        (0, 0, -1, 300u32),
+    ];
+    let fire_base = reg.state_of("minecraft:fire", None);
+    for (dx, dy, dz, bound) in dirs {
+        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+        let odds = burn_odds(block_at_dim(dim, nx, ny, nz));
+        if odds > 0 && world_rng::next_below(bound) < odds {
+            let replacement = if world_rng::next_below(2) == 0 {
+                fire_base
+            } else {
+                0
+            };
+            set_block_dim(dim, nx, ny, nz, replacement);
+            note_block_update_dim(dim, nx, ny, nz, replacement);
+            if replacement == fire_base {
+                try_ignite_nether_portal(reg, dim, nx, ny, nz);
+            }
+        }
+    }
+    let age = reg
+        .get_prop(cur, "age")
+        .and_then(|a| a.parse::<u32>().ok())
+        .unwrap_or(0);
+    let diff = u32::from(DIFFICULTY.load(Ordering::Relaxed));
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            for dy in -1..=4 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                if !reg.is_air(block_at_dim(dim, nx, ny, nz)) {
+                    continue;
+                }
+                let mut max_ignite = 0u32;
+                for (ox, oy, oz, _) in dirs {
+                    max_ignite = max_ignite.max(ignite_odds(block_at_dim(
+                        dim,
+                        nx + ox,
+                        ny + oy,
+                        nz + oz,
+                    )));
+                }
+                if max_ignite == 0 {
+                    continue;
+                }
+                let limit = if dy > 1 {
+                    100 + (dy as u32 - 1) * 100
+                } else {
+                    100
+                };
+                let chance = (max_ignite + 40 + diff * 7) / (age + 30);
+                if chance > 0 && world_rng::next_below(limit) < chance {
+                    set_block_dim(dim, nx, ny, nz, fire_base);
+                    note_block_update_dim(dim, nx, ny, nz, fire_base);
+                    try_ignite_nether_portal(reg, dim, nx, ny, nz);
+                }
+            }
+        }
+    }
+    schedule_block_tick_gt(dim, x, y, z, cur, delay);
 }
 
 /// `LeavesBlock.randomTick`: a leaf with `persistent=false` and `distance=7`
@@ -20056,20 +20248,74 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
             RsDir::West => 4,
             RsDir::East => 5,
         };
-        let gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut found: Option<u8> = None;
-        for frame in &gen.frames {
-            if frame.dim() != self.dim || frame.facing().ok() != Some(want_face) {
-                continue;
+        {
+            let gen = generated_content()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for frame in &gen.frames {
+                if frame.dim() != self.dim || frame.facing().ok() != Some(want_face) {
+                    continue;
+                }
+                let Ok(p) = frame.pos() else { continue };
+                if p[0].floor() as i32 == x && p[1].floor() as i32 == y && p[2].floor() as i32 == z {
+                    if found.is_some() {
+                        return None;
+                    }
+                    let rotation = frame.item().map(|_| frame.rotation().rem_euclid(8) as u8);
+                    found = Some(rs_comparator_signal(&RsAnalogSource::ItemFrame { rotation }));
+                }
             }
-            let Ok(p) = frame.pos() else { continue };
-            if p[0].floor() as i32 == x && p[1].floor() as i32 == y && p[2].floor() as i32 == z {
+        }
+        // Also scan live summoned `item_frame` / `glow_item_frame` entities in `mobs()`.
+        let frame_eids: Vec<i32> = {
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            ms.iter()
+                .filter(|m| {
+                    m.dim == self.dim
+                        && entity_spec_by_id(m.etype).is_some_and(|spec| {
+                            matches!(spec.name, "minecraft:item_frame" | "minecraft:glow_item_frame")
+                        })
+                })
+                .filter_map(|m| {
+                    let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    (mx.floor() as i32 == x && my.floor() as i32 == y && mz.floor() as i32 == z)
+                        .then_some(m.eid)
+                })
+                .collect()
+        };
+        if !frame_eids.is_empty() {
+            let extras = data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for eid in frame_eids {
+                let root = extras.get(&format!("e:{eid}"));
+                let frame_face = root
+                    .and_then(|t| t.get("Facing"))
+                    .and_then(|t| match t {
+                        ExecTag::Byte(b) => Some(*b as u8),
+                        ExecTag::Int(i) => Some(*i as u8),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if frame_face != want_face {
+                    continue;
+                }
                 if found.is_some() {
                     return None;
                 }
-                let rotation = frame.item().map(|_| frame.rotation().rem_euclid(8) as u8);
+                let has_item = root
+                    .and_then(|t| t.get("Item"))
+                    .is_some_and(|t| matches!(t, ExecTag::Compound(m) if !m.is_empty()));
+                let rot = root
+                    .and_then(|t| t.get("ItemRotation"))
+                    .and_then(|t| match t {
+                        ExecTag::Byte(b) => Some(i32::from(*b)),
+                        ExecTag::Int(i) => Some(*i),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let rotation = has_item.then_some(rot.rem_euclid(8) as u8);
                 found = Some(rs_comparator_signal(&RsAnalogSource::ItemFrame { rotation }));
             }
         }
@@ -24094,6 +24340,12 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         }
     }
     if let Some(reg) = breg() {
+        // Vanilla `FireBlock.onPlace`: schedule `FireBlock.tick` 30..=39 game
+        // ticks out whenever a fire block is placed or updated.
+        let here_st = block_at_dim(dim, x, y, z);
+        if reg.name_of(here_st) == "minecraft:fire" {
+            schedule_block_tick_gt(dim, x, y, z, here_st, u64::from(30 + world_rng::next_below(10)));
+        }
         // `BigDripleafBlock.neighborChanged`: powering a tilted big_dripleaf
         // immediately resets and locks `tilt=none`.
         for (dx, dy, dz) in LEAF_NEIGHBORS {

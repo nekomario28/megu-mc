@@ -5172,7 +5172,7 @@ mod w_be_integration_tests {
         for item in ["beef", "chicken", "potato", "salmon"] {
             assert!(fire.place(item, 600).is_some());
         }
-        place(dim, pos, VanillaBlockEntity::Campfire(fire));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Campfire(fire));
         for tick in 0..599 {
             assert!(tick_world_block_entities(dim, tick, &[], 17).is_empty());
         }
@@ -5185,6 +5185,7 @@ mod w_be_integration_tests {
         ]);
         let VanillaBlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
         assert!(fire.slots.iter().all(Option::is_none));
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
     }
 
     #[test]
@@ -5200,7 +5201,7 @@ mod w_be_integration_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, reg.with_prop(campfire, "lit", "true"));
         let mut fire = CampfireBlockEntity::default();
         fire.place("minecraft:diamond", 1).expect("free slot");
-        place(dim, pos, VanillaBlockEntity::Campfire(fire));
+        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Campfire(fire));
         let diamond = name_to_item("minecraft:diamond").expect("diamond item");
         let before = drops()
             .lock()
@@ -5211,6 +5212,7 @@ mod w_be_integration_tests {
         assert!(tick_world_block_entities(dim, 0, &[], 17).is_empty());
         let VanillaBlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
         assert_eq!(fire.slots[0], None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
         let dropped = drops()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

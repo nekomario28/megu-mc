@@ -1918,7 +1918,16 @@ fn wind_charge_trigger_at(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         return !powered && set(st, "powered", "true", x, y, z);
     }
     if is_bell_name(name) {
-        return !powered && set(st, "powered", "true", x, y, z);
+        if powered {
+            return false;
+        }
+        let mut bells = bell_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = bells.entry((dim, x, y, z)).or_default();
+        entry.shaking = true;
+        entry.ticks = 0;
+        return true;
     }
     let iron_path = block_path(name);
     let iron = iron_path == "iron_door" || iron_path == "iron_trapdoor";
@@ -11972,11 +11981,20 @@ mod vanilla_combat2_tests {
                 wind_charge_trigger_at(d, x, y, z),
                 "{name} should trigger"
             );
-            assert_ne!(
-                block_at_dim(d, x, y, z),
-                st,
-                "{name} state should have flipped"
-            );
+            if *name == "bell" {
+                let shaking = bell_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(d, x, y, z))
+                    .is_some_and(|b| b.shaking);
+                assert!(shaking, "bell should have rung (shaking=true)");
+            } else {
+                assert_ne!(
+                    block_at_dim(d, x, y, z),
+                    st,
+                    "{name} state should have flipped"
+                );
+            }
         }
         // Iron variants: never move.
         for (i, name) in ["iron_door", "iron_trapdoor"].iter().enumerate() {

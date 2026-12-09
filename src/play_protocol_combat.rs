@@ -353,7 +353,8 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(fi) = gen.frames.iter().position(|f| f.eid == target) else {
-        return false;
+        drop(gen);
+        return summoned_frame_interact(me, target, hand_slot);
     };
     let held = me
         .inv
@@ -429,6 +430,126 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         pos[0],
         pos[1],
         pos[2],
+        1.0,
+        1.0,
+    );
+    true
+}
+
+/// Same `ItemFrame.interact` path for live `/summon`ed `minecraft:item_frame`
+/// and `minecraft:glow_item_frame` entities stored in `mobs()` + `data_entity_extras`.
+fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
+    let frame_mob = {
+        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        ms.iter()
+            .find(|m| {
+                m.eid == target
+                    && entity_spec_by_id(m.etype).is_some_and(|spec| {
+                        matches!(spec.name, "minecraft:item_frame" | "minecraft:glow_item_frame")
+                    })
+            })
+            .cloned()
+    };
+    let Some(mob) = frame_mob else {
+        return false;
+    };
+    let dim = mob.dim;
+    let (px, py, pz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let held = me
+        .inv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hand_slot)
+        .cloned();
+    let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
+    let key = format!("e:{target}");
+    let (has_item, cur_rot) = {
+        let extras = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = extras.get(&key);
+        let has_item = root
+            .and_then(|t| t.get("Item"))
+            .is_some_and(|t| matches!(t, ExecTag::Compound(m) if !m.is_empty()));
+        let rot = root
+            .and_then(|t| t.get("ItemRotation"))
+            .and_then(|t| match t {
+                ExecTag::Byte(b) => Some(i32::from(*b)),
+                ExecTag::Int(i) => Some(*i),
+                _ => None,
+            })
+            .unwrap_or(0);
+        (has_item, rot)
+    };
+    if has_item {
+        let rot = (cur_rot + 1).rem_euclid(8);
+        {
+            let mut extras = data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut root = extras
+                .remove(&key)
+                .unwrap_or_else(|| ExecTag::Compound(std::collections::BTreeMap::new()));
+            if let ExecTag::Compound(fields) = &mut root {
+                fields.insert(
+                    crate::nbt::NbtString::text("ItemRotation"),
+                    ExecTag::Byte(rot as i8),
+                );
+            }
+            extras.insert(key, root);
+        }
+        broadcast_frame_rotation(target, rot);
+        wake_comparator_output_signal(dim, (px.floor() as i32, py.floor() as i32, pz.floor() as i32));
+        play_world_sound(
+            dim,
+            "entity.item_frame.rotate",
+            SOUND_SOURCE_NEUTRAL,
+            px,
+            py,
+            pz,
+            1.0,
+            1.0,
+        );
+        return true;
+    }
+    let Some(stack) = held.filter(|_| !held_empty) else {
+        return true;
+    };
+    if item_to_name(stack.0) == Some("filled_map")
+        && comp_varint(&stack.2, COMP_MAP_ID).is_some()
+    {
+        return true;
+    }
+    let stored: Stack = (stack.0, 1, stack.2.clone());
+    let Some(item_nbt) = data_item_nbt(Some(&stored)) else {
+        return true;
+    };
+    {
+        let mut extras = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut root = extras
+            .remove(&key)
+            .unwrap_or_else(|| ExecTag::Compound(std::collections::BTreeMap::new()));
+        if let ExecTag::Compound(fields) = &mut root {
+            fields.insert(crate::nbt::NbtString::text("Item"), item_nbt);
+            fields.insert(
+                crate::nbt::NbtString::text("ItemRotation"),
+                ExecTag::Byte(0),
+            );
+        }
+        extras.insert(key, root);
+    }
+    consume_one_item(me, hand_slot);
+    broadcast_frame_item(target, Some(&stored));
+    wake_comparator_output_signal(dim, (px.floor() as i32, py.floor() as i32, pz.floor() as i32));
+    play_world_sound(
+        dim,
+        "entity.item_frame.add_item",
+        SOUND_SOURCE_NEUTRAL,
+        px,
+        py,
+        pz,
         1.0,
         1.0,
     );
@@ -871,6 +992,21 @@ fn play_c2s_use_entity_interact(
     // before the rideable-mount branch so wheat does not mount a damaged horse.
     if try_feed_equine(me, target, hand_slot) {
         return PlayPacketControl::Skip;
+    }
+    // `AbstractHorse.mobInteract`: sneak+interact on a tamed equine (horse,
+    // donkey, mule, llama, trader_llama) opens the horse inventory screen
+    // (`S2C_HORSE_SCREEN_OPEN`, 0x23) instead of mounting.
+    if sneaking && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 3 {
+        let is_tamed_equine = {
+            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            ms.iter()
+                .find(|m| m.eid == target && m.dim == dim)
+                .is_some_and(|m| equine_kind_of(m.etype).is_some())
+        } && live_equine_tamed(target);
+        if is_tamed_equine {
+            open_horse_screen_for_entity(me, target);
+            return PlayPacketControl::Skip;
+        }
     }
     // Boats, minecarts and the rideable mobs: `interact` on a
     // free seat starts the ride and updates every tracker with

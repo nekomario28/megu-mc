@@ -19631,6 +19631,9 @@ enum LiveMenu {
     /// `chests()` store: vanilla `HopperMenu` (5 slots) and `DispenserMenu`
     /// (`generic_3x3`, 9 slots). The block at `anchor` decides which.
     Container(BlockMenu),
+    /// Entity-backed equine/llama equipment menu (`HorseInventoryMenu`, 0x23):
+    /// slot 0 is the saddle (unused on llamas), slot 1 is horse armor or carpet.
+    Horse { entity_id: i32, is_llama: bool },
 }
 
 impl LiveMenu {
@@ -19654,6 +19657,7 @@ impl LiveMenu {
             Self::Loom(_) => LoomMenu::screen(),
             Self::Cartography(_) => CartographyMenu::screen(),
             Self::Container(menu) => (menu.menu_type(), menu.title()),
+            Self::Horse { .. } => (0, "Horse"),
         }
     }
 
@@ -19668,10 +19672,14 @@ impl LiveMenu {
             Self::Loom(menu) => vec![&mut menu.banner, &mut menu.dye, &mut menu.pattern_item],
             Self::Cartography(menu) => vec![&mut menu.map, &mut menu.addition],
             Self::Beacon(menu) => vec![&mut menu.payment],
-            // Store-backed menus keep their contents in the block entity, so
-            // nothing is held in the menu struct and nothing is returned to the
-            // player when the window closes.
-            Self::Brewing | Self::Crafter | Self::Lectern | Self::Container(_) => Vec::new(),
+            // Store-backed menus keep their contents in the block entity or mob,
+            // so nothing is held in the menu struct and nothing is returned to
+            // the player when the window closes.
+            Self::Brewing
+            | Self::Crafter
+            | Self::Lectern
+            | Self::Container(_)
+            | Self::Horse { .. } => Vec::new(),
         }
     }
 }
@@ -20403,6 +20411,26 @@ fn live_map_state(stack: &Stack) -> Option<MapState> {
     )
 }
 
+/// Vanilla `MapItem.getSavedData(stack, level)` without synthesizing data for
+/// unknown map ids: `CartographyTableMenu.setupResultSlot` returns an empty
+/// result when no `MapItemSavedData` exists for the map's id.
+fn live_map_state_existing(stack: &Stack) -> Option<MapState> {
+    if stack.1 != 1 || item_to_name(stack.0) != Some("filled_map") {
+        return None;
+    }
+    let map_id = comp_varint(&stack.2, COMP_MAP_ID)?;
+    let locked = comp_varint(&stack.2, COMP_MAP_POST_PROCESSING) == Some(0);
+    live_map_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&map_id)
+        .cloned()
+        .map(|state| MapState {
+            locked: locked || state.locked,
+            ..state
+        })
+}
+
 /// The map's saved data as its carrier sees it. `MapItem.getSavedData` creates the data when the
 /// map is made; Megu creates it the first time a map is carried, centred on the carrier's block
 /// position and in the carrier's dimension, and keeps it from then on so the colours accumulate
@@ -20587,7 +20615,7 @@ fn sync_live_menu_mode(
             ]
         }
         LiveMenu::Cartography(menu) => {
-            menu.map_state = live_map_state(&menu.map);
+            menu.map_state = live_map_state_existing(&menu.map);
             let result = menu
                 .preview()
                 .map(|(mut result, state)| {
@@ -20635,6 +20663,16 @@ fn sync_live_menu_mode(
                 return;
             };
             slots
+        }
+        LiveMenu::Horse { entity_id, .. } => {
+            let empty: Stack = (0, 0, Vec::new());
+            let saddle = if is_mob_saddled(*entity_id) {
+                name_to_item("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
+            } else {
+                empty.clone()
+            };
+            let armor = live_wolf_body_armor(*entity_id).unwrap_or(empty);
+            vec![saddle, armor]
         }
     };
     match mode {
@@ -21044,6 +21082,15 @@ fn live_input_limit(menu: &LiveMenu, slot: usize, stack: &Stack) -> u8 {
         // one at a time (`Slot.getMaxStackSize() == 1`).
         LiveMenu::Beacon(_) if !beacon_payment_item(stack) => 0,
         LiveMenu::Beacon(_) => 1,
+        LiveMenu::Horse { is_llama, .. } if slot == 0 => u8::from(!is_llama && item == "saddle"),
+        LiveMenu::Horse { is_llama, .. } if slot == 1 => {
+            let ok = if *is_llama {
+                item_in_tag(stack.0, "minecraft:wool_carpets")
+            } else {
+                item.ends_with("_horse_armor")
+            };
+            u8::from(ok)
+        }
         _ => stack_max_of(stack) as u8,
     }
 }
@@ -21382,6 +21429,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         LiveMenu::Loom(_) => 4,
         LiveMenu::Beacon(_) => 1,
         LiveMenu::Container(menu) => menu.container_slots().unwrap_or(0),
+        LiveMenu::Horse { .. } => 2,
     };
     let output_slot = match session.menu {
         LiveMenu::Crafter => CRAFTER_OUTPUT_SLOT,
@@ -21403,6 +21451,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut grind_xp = 0i64;
     let mut carto_state = None;
     let mut container_changed = false;
+    let mut horse_armor_sync: Option<(i32, Stack)> = None;
 
     // `SWAP`, `CLONE`, `THROW` and `PICKUP_ALL` never reach the region chain
     // below: that chain is `PICKUP`/`QUICK_MOVE`'s take-and-place path, whose
@@ -21652,7 +21701,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 }
             }
             LiveMenu::Cartography(menu) => {
-                menu.map_state = live_map_state(&menu.map);
+                menu.map_state = live_map_state_existing(&menu.map);
                 menu.preview().and_then(|(result, _)| {
                     if !receive(&result) {
                         return None;
@@ -21802,6 +21851,53 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 return;
             }
             container_changed = true;
+        } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
+            let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = live_input_limit(&session.menu, slot as usize, &cursor);
+            if slot == 0 && !is_llama {
+                let mut target: Stack = if is_mob_saddled(entity_id) {
+                    name_to_item("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new()))
+                } else {
+                    Stack::default()
+                };
+                if click == ClickType::Pickup {
+                    click_live_input(&mut target, &mut cursor, button, limit);
+                } else {
+                    pickup_into_inventory(&mut inventory, selected, false, &mut target);
+                }
+                let now_saddled = target.1 > 0;
+                {
+                    let mut s = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    if now_saddled {
+                        s.insert(entity_id);
+                    } else {
+                        s.remove(&entity_id);
+                    }
+                }
+                if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&entity_id)
+                {
+                    eq.saddled = now_saddled;
+                }
+            } else if slot == 1 {
+                let mut target = live_wolf_body_armor(entity_id).unwrap_or_default();
+                if click == ClickType::Pickup {
+                    click_live_input(&mut target, &mut cursor, button, limit);
+                } else {
+                    pickup_into_inventory(&mut inventory, selected, false, &mut target);
+                }
+                {
+                    let mut worn = wolf_body_armor().lock().unwrap_or_else(|e| e.into_inner());
+                    if target.1 > 0 {
+                        worn.insert(entity_id, target.clone());
+                    } else {
+                        worn.remove(&entity_id);
+                    }
+                }
+                horse_armor_sync = Some((entity_id, target));
+            }
         } else {
             // Vanilla `StonecutterMenu.slotsChanged`: a different input item
             // resets the selected recipe index (count changes do not).
@@ -21880,6 +21976,34 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                         }
                     }
                 }
+            } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
+                if !is_llama
+                    && item_to_name(source.0) == Some("saddle")
+                    && !is_mob_saddled(entity_id)
+                {
+                    saddled_mobs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(entity_id);
+                    if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&entity_id)
+                    {
+                        eq.saddled = true;
+                    }
+                    consume_menu_stack(&mut source, 1);
+                } else if live_input_limit(&session.menu, 1, &source) > 0
+                    && live_wolf_body_armor(entity_id).is_none()
+                {
+                    let equipped = (source.0, 1, source.2.clone());
+                    wolf_body_armor()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(entity_id, equipped.clone());
+                    consume_menu_stack(&mut source, 1);
+                    horse_armor_sync = Some((entity_id, equipped));
+                }
             } else if !matches!(session.menu, LiveMenu::Merchant(..)) {
                 // Lapis belongs in the second slot, even when the first is empty.
                 let first = usize::from(
@@ -21940,6 +22064,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     sync_live_menu(c, session, offer_changed);
     let anchor = session.anchor;
     drop(active);
+    if let Some((eid, stack)) = horse_armor_sync {
+        broadcast_seen(eid, move |_| (0x5b, wolf_body_armor_packet(eid, &stack)));
+    }
     if wear_anvil {
         if let Some((dim, x, y, z)) = anchor {
             wear_live_anvil(dim, x, y, z);
@@ -22011,7 +22138,7 @@ fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
     let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
     let close_to =
         |x: f64, y: f64, z: f64| (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2) <= 64.0;
-    if let LiveMenu::Merchant(eid, _) = session.menu {
+    if let LiveMenu::Merchant(eid, _) | LiveMenu::Horse { entity_id: eid, .. } = session.menu {
         return mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
             if mob.eid != eid || mob.dim != dim
                 || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0

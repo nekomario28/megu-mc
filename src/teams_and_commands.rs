@@ -3898,20 +3898,51 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             .contains(&mob.eid);
                         put("Sheared", ExecTag::Byte(i8::from(is_sheared)));
                     }
-                    "minecraft:wolf" | "minecraft:cat" => {
+                    "minecraft:mooshroom" => {
+                        let is_brown = is_mooshroom_brown(mob.eid)
+                            || matches!(
+                                extra("Type"),
+                                Some(ExecTag::String(s)) if s.to_utf8().ok().as_deref() == Some("brown")
+                            );
+                        put(
+                            "Type",
+                            ExecTag::String(NbtString::text(if is_brown { "brown" } else { "red" })),
+                        );
+                    }
+                    "minecraft:wolf" | "minecraft:cat" | "minecraft:parrot" => {
                         let pet_info = live_mob_states()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get(&mob.eid)
                             .and_then(|state| match &state.behavior {
-                                Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
-                                    Some((pet.collar_color, pet.sitting))
-                                }
+                                Some(
+                                    MobBehaviorState::Wolf(pet)
+                                    | MobBehaviorState::Cat(pet)
+                                    | MobBehaviorState::Parrot(pet),
+                                ) => Some((pet.collar_color, pet.sitting, pet.owner)),
                                 _ => None,
                             });
-                        if let Some((collar_color, sitting)) = pet_info {
-                            put("CollarColor", ExecTag::Byte(collar_color as i8));
+                        if let Some((collar_color, sitting, owner)) = pet_info {
+                            if spec_name != "minecraft:parrot" {
+                                put("CollarColor", ExecTag::Byte(collar_color as i8));
+                            }
                             put("Sitting", ExecTag::Byte(i8::from(sitting)));
+                            if let Some(uuid) = owner {
+                                let words = [
+                                    i32::from_be_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]),
+                                    i32::from_be_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]),
+                                    i32::from_be_bytes([uuid[8], uuid[9], uuid[10], uuid[11]]),
+                                    i32::from_be_bytes([uuid[12], uuid[13], uuid[14], uuid[15]]),
+                                ];
+                                put("Owner", ExecTag::IntArray(words.to_vec()));
+                            }
+                        }
+                        if spec_name == "minecraft:wolf" {
+                            if let Some(armor) = live_wolf_body_armor(mob.eid) {
+                                if let Some(tag) = data_item_nbt(Some(&armor)) {
+                                    put("body_armor_item", tag);
+                                }
+                            }
                         }
                     }
                     "minecraft:snow_golem" => {
@@ -3939,14 +3970,27 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                             .and_then(|state| match state {
                                 NativeUtilityState::Equine(eq) => Some((
                                     eq.tamed,
+                                    eq.owner,
                                     eq.saddled,
                                     eq.chested,
                                     eq.chest_slots.clone(),
                                 )),
                                 _ => None,
                             });
+                        if let Some((tamed, owner, _, _, _)) = equine_flags.as_ref() {
+                            put("Tame", ExecTag::Byte(i8::from(*tamed)));
+                            if let Some(uuid) = owner {
+                                let words = [
+                                    i32::from_be_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]),
+                                    i32::from_be_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]),
+                                    i32::from_be_bytes([uuid[8], uuid[9], uuid[10], uuid[11]]),
+                                    i32::from_be_bytes([uuid[12], uuid[13], uuid[14], uuid[15]]),
+                                ];
+                                put("Owner", ExecTag::IntArray(words.to_vec()));
+                            }
+                        }
                         let saddled = is_mob_saddled(mob.eid)
-                            || equine_flags.as_ref().is_some_and(|(_, s, _, _)| *s);
+                            || equine_flags.as_ref().is_some_and(|(_, _, s, _, _)| *s);
                         if saddled
                             && !matches!(
                                 spec_name,
@@ -3971,12 +4015,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                                 | "minecraft:donkey"
                                 | "minecraft:mule"
                         ) {
-                            let chested = equine_flags.as_ref().is_some_and(|(_, _, c, _)| *c);
+                            let chested = equine_flags.as_ref().is_some_and(|(_, _, _, c, _)| *c);
                             put("ChestedHorse", ExecTag::Byte(i8::from(chested)));
                             if chested {
                                 let items: Vec<ExecTag> = equine_flags
                                     .as_ref()
-                                    .map(|(_, _, _, slots)| {
+                                    .map(|(_, _, _, _, slots)| {
                                         slots
                                             .iter()
                                             .enumerate()
@@ -3993,6 +4037,16 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                                     })
                                     .unwrap_or_default();
                                 put("Items", ExecTag::List(10, items));
+                            }
+                        }
+                        if matches!(
+                            spec_name,
+                            "minecraft:horse" | "minecraft:llama" | "minecraft:trader_llama"
+                        ) {
+                            if let Some(armor) = live_wolf_body_armor(mob.eid) {
+                                if let Some(tag) = data_item_nbt(Some(&armor)) {
+                                    put("body_armor_item", tag);
+                                }
                             }
                         }
                     }
