@@ -2949,25 +2949,20 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                         for (i, w) in words.iter().enumerate() {
                             uuid[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
                         }
-                        if etype_any(mob.etype, &["wolf", "cat"]) {
+                        if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
                             let mut states =
                                 live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
                             let state = states
                                 .entry(mob.eid)
                                 .or_insert_with(|| LiveMobState::new(mob.etype));
                             if let Some(
-                                MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet),
+                                MobBehaviorState::Wolf(pet)
+                                | MobBehaviorState::Cat(pet)
+                                | MobBehaviorState::Parrot(pet),
                             ) = &mut state.behavior
                             {
                                 pet.owner = Some(uuid);
                             }
-                        } else if etype_is(mob.etype, "parrot") {
-                            let mut pets =
-                                parrot_pets().lock().unwrap_or_else(|e| e.into_inner());
-                            let pet = pets
-                                .entry(mob.eid)
-                                .or_insert_with(|| PetBehavior::new(PetKind::Parrot));
-                            pet.owner = Some(uuid);
                         }
                     }
                 }

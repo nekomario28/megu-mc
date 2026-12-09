@@ -5378,17 +5378,18 @@ fn new_live_mob(
     })
 }
 
-fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
+/// Retire every per-entity side-table row owned by a mob when it leaves the
+/// world (`remove_live_mob`, `convert_live_mob`, `discard_natural_hostiles`).
+///
+/// Each table lock is acquired and released independently (never nested) so
+/// lock ordering stays acyclic and no per-eid row can leak across death,
+/// despawn, or conversion. When `keep_death_context` is true (`remove_live_mob`),
+/// `mob_loot_hits()` (consumed immediately afterwards by `take_mob_loot_hit`)
+/// and `mob_effects()` (inspected after lethal effect application) are left for
+/// the death pipeline; non-death removals (`convert_live_mob`,
+/// `discard_natural_hostiles`) clear them too.
+fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
     mob_reset_fall_distance(eid);
-    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-    let index = mobs.iter().position(|mob| mob.eid == eid)?;
-    let state = live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    let mob = mobs.remove(index);
-    shrink_if_sparse(&mut mobs);
-    drop(mobs);
     live_mob_ages()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5405,10 +5406,14 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
-    if etype_is(mob.etype, "command_block_minecart") {
+    if etype_is(etype, "command_block_minecart") {
         remove_command_minecart(eid);
     }
     furnace_minecarts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    tnt_minecart_fuses()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
@@ -5420,7 +5425,76 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
+    w1_wool_colors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    w1_live_mob_ai()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    w1_frozen_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    w1_vehicle_phys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    mob_equipment()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    mob_fire_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    mob_last_hurt_amount()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    if !keep_death_context {
+        mob_effects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        mob_loot_hits()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+    }
+    entity_dims()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    water_touch_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    let tag_key = format!("e:{eid}");
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&tag_key);
+    tags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&tag_key);
+    clear_mob_persistence_state(eid);
     forget_mob_meta(eid);
+}
+
+fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
+    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let index = mobs.iter().position(|mob| mob.eid == eid)?;
+    let state = live_mob_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&eid);
+    let mob = mobs.remove(index);
+    shrink_if_sparse(&mut mobs);
+    drop(mobs);
+    retire_mob_side_tables(eid, mob.etype, true);
     // Vanilla `Entity.remove` drops the leash at the dying entity; any tether
     // this mob anchored (a mob cannot hold a lead, but the generic table does
     // not know that) detaches with its own drop at the other end.
@@ -5456,6 +5530,7 @@ fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&mob.eid);
     drop(mobs);
+    retire_mob_side_tables(mob.eid, mob.etype, false);
     broadcast_seen_destroy(mob.eid);
     Some(fresh)
 }
@@ -41513,6 +41588,170 @@ mod mega_w2_tests {
             "Nether single-block write must register BeehiveBlockEntity"
         );
         set_block_dim(nether, n_pos.0, n_pos.1, n_pos.2, 0);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn wave95_retire_mob_side_tables_and_parrot_single_source() {
+        crate::test_support::require_vanilla_data();
+        let _world_guard = world_guard();
+
+        let seed_side_tables = |eid: i32| {
+            let tag_key = format!("e:{eid}");
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tag_key.clone(), ExecTag::Compound(BTreeMap::new()));
+            tags()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tag_key, HashSet::from(["w95".to_string()]));
+            w1_wool_colors()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, 14);
+            w1_frozen_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, 40);
+            mob_equipment()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, EntityEquipment::default());
+            mob_effects()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, Vec::new());
+            mob_fire_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, 20);
+            entity_dims()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, DimId::Overworld);
+        };
+        let assert_retired = |eid: i32, check_death_ctx: bool, ctx: &str| {
+            let tag_key = format!("e:{eid}");
+            assert!(
+                !data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&tag_key),
+                "{ctx}: data_entity_extras leaked"
+            );
+            assert!(
+                !tags()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&tag_key),
+                "{ctx}: tags leaked"
+            );
+            assert!(
+                !w1_wool_colors()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: w1_wool_colors leaked"
+            );
+            assert!(
+                !w1_frozen_ticks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: w1_frozen_ticks leaked"
+            );
+            assert!(
+                !mob_equipment()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: mob_equipment leaked"
+            );
+            if check_death_ctx {
+                assert!(
+                    !mob_effects()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&eid),
+                    "{ctx}: mob_effects leaked"
+                );
+            }
+            assert!(
+                !mob_fire_ticks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: mob_fire_ticks leaked"
+            );
+            assert!(
+                !entity_dims()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: entity_dims leaked"
+            );
+            assert!(
+                !live_mob_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&eid),
+                "{ctx}: live_mob_states leaked"
+            );
+        };
+
+        let zombie_etype = name_to_etype("zombie").expect("zombie etype");
+        let pig_etype = name_to_etype("pig").expect("pig etype");
+        let piglin_etype = name_to_etype("zombified_piglin").expect("zombified_piglin etype");
+        let parrot_etype = name_to_etype("parrot").expect("parrot etype");
+
+        // 1. remove_live_mob retires every non-death-context side-table.
+        let m1 = new_live_mob(zombie_etype, DimId::Overworld, (10.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m1.clone());
+        seed_side_tables(m1.eid);
+        assert!(remove_live_mob(m1.eid).is_some());
+        assert_retired(m1.eid, false, "remove_live_mob");
+        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).remove(&m1.eid);
+
+        // 2. convert_live_mob retires every side-table for the old eid.
+        let m2 = new_live_mob(pig_etype, DimId::Overworld, (12.0, 64.0, 10.0, 0.0, 0.0), 10.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m2.clone());
+        seed_side_tables(m2.eid);
+        let converted = convert_live_mob(&m2, DimId::Overworld, piglin_etype).expect("convert_live_mob");
+        assert_retired(m2.eid, true, "convert_live_mob");
+        let _ = remove_live_mob(converted.eid);
+
+        // 3. discard_natural_hostiles retires every side-table.
+        let m3 = new_live_mob(zombie_etype, DimId::Overworld, (14.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m3.clone());
+        seed_side_tables(m3.eid);
+        let mut discarded = HashMap::new();
+        discarded.insert(m3.eid, m3.clone());
+        discard_natural_hostiles(&discarded);
+        assert_retired(m3.eid, true, "discard_natural_hostiles");
+
+        // 4. Parrot single-source-of-truth: live_mob_states() drives both
+        //    entity metadata (`pet_meta_fields`) and `/data get entity` (`Owner`, `Sitting`).
+        let parrot = new_live_mob(parrot_etype, DimId::Overworld, (16.0, 64.0, 10.0, 0.0, 0.0), 6.0, None);
+        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(parrot.clone());
+        let owner_uuid = [0x11u8; 16];
+        {
+            let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let state = states
+                .entry(parrot.eid)
+                .or_insert_with(|| LiveMobState::new(parrot.etype));
+            if let Some(MobBehaviorState::Parrot(pet)) = &mut state.behavior {
+                pet.owner = Some(owner_uuid);
+                pet.sitting = true;
+            } else {
+                panic!("LiveMobState::new(parrot) must construct MobBehaviorState::Parrot");
+            }
+        }
+        assert_eq!(pet_meta_fields(parrot.eid), Some((true, Some(owner_uuid), 14)));
+        let root = data_entity_root(&ExecuteEntity::Mob(parrot.clone()));
+        assert_eq!(root.get("Sitting"), Some(&ExecTag::Byte(1)));
+        assert!(matches!(root.get("Owner"), Some(ExecTag::IntArray(words)) if words.len() == 4));
+        let _ = remove_live_mob(parrot.eid);
     }
 
     #[test]

@@ -26272,13 +26272,9 @@ static LOGINS: connection_limits::LoginRegistry = connection_limits::LoginRegist
 // Wolf/cat tame + sitting already ride `live_mob_interact`; this front half
 // covers what it does not know: vanilla dyes on a player-owned collar, the
 // parrot (whose `mobInteract` is its own model in `ParrotState`), and the wolf's
-// weapon-less body-armor arm. Parrot tame/sit facts are mirrored into
-// `parrot_pets` because `live_parrot_utility_step` owns the shoulder goal and
-// reads that table — `ParrotState` itself is created lazily by the live tick.
-fn parrot_pets() -> &'static Mutex<HashMap<i32, PetBehavior>> {
-    static P: OnceLock<Mutex<HashMap<i32, PetBehavior>>> = OnceLock::new();
-    P.get_or_init(Mutex::default)
-}
+// weapon-less body-armor arm. Parrot tame/sit state lives directly in
+// `live_mob_states()` (`MobBehaviorState::Parrot`), shared with entity
+// metadata, `/data`, `execute on owner`, and `live_parrot_utility_step`.
 
 // `Parrot.mobInteract`'s tame roll is `random.nextInt(10) == 0`; vanilla sends
 // entity event 7 on a tame and 6 on a plain feed.
@@ -26990,34 +26986,39 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // order. Matching by item name — not by registry id — is what keeps a
         // mod's own item from impersonating vanilla seed ids.
         let held_name = item_to_name(item).unwrap_or("air");
-        let mut pets = parrot_pets().lock().unwrap_or_else(|e| e.into_inner());
-        let pet = pets
+        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let state = states
             .entry(target)
-            .or_insert_with(|| PetBehavior::new(PetKind::Parrot));
-        let mut parrot = parrot_state_view(pet);
-        match parrot.mob_interact(client.uuid, held_name, world_rng::next_below(10)) {
-            ParrotInteract::Ate { tamed_now } => {
-                consume = true;
-                pet.owner = parrot.owner;
-                pet.sitting = parrot.sitting_ordered;
-                if tamed_now {
-                    pet.hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+            .or_insert_with(|| LiveMobState::new(mob.etype));
+        if !matches!(state.behavior, Some(MobBehaviorState::Parrot(_))) {
+            state.behavior = Some(MobBehaviorState::Parrot(PetBehavior::new(PetKind::Parrot)));
+        }
+        if let Some(MobBehaviorState::Parrot(pet)) = &mut state.behavior {
+            let mut parrot = parrot_state_view(pet);
+            match parrot.mob_interact(client.uuid, held_name, world_rng::next_below(10)) {
+                ParrotInteract::Ate { tamed_now } => {
+                    consume = true;
+                    pet.owner = parrot.owner;
+                    pet.sitting = parrot.sitting_ordered;
+                    if tamed_now {
+                        pet.hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                    effect = Some(PetInteract::ParrotFed {
+                        tamed_now,
+                        sitting: parrot.sitting_ordered,
+                    });
                 }
-                effect = Some(PetInteract::ParrotFed {
-                    tamed_now,
-                    sitting: parrot.sitting_ordered,
-                });
+                ParrotInteract::Sat { sitting } => {
+                    pet.owner = parrot.owner;
+                    pet.sitting = sitting;
+                    effect = Some(PetInteract::Sitting(sitting));
+                }
+                ParrotInteract::Poisoned => {
+                    consume = true;
+                    poisoned = true;
+                }
+                ParrotInteract::Pass => {}
             }
-            ParrotInteract::Sat { sitting } => {
-                pet.owner = parrot.owner;
-                pet.sitting = sitting;
-                effect = Some(PetInteract::Sitting(sitting));
-            }
-            ParrotInteract::Poisoned => {
-                consume = true;
-                poisoned = true;
-            }
-            ParrotInteract::Pass => {}
         }
     } else if mob.etype == WOLF_ENTITY_TYPE && Some(item) == name_to_item("wolf_armor") {
         // `Wolf.mobInteract`'s body-armor arm: a tamed wolf owned by the
@@ -30304,16 +30305,21 @@ let (mut owner, _os) = effect_tests::client_pair();
             Some(7),
             "a seed fed to an untamed parrot is consumed"
         );
+        let parrot_pet = |eid: i32| -> Option<(Option<[u8; 16]>, bool)> {
+            live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&eid)
+                .and_then(|state| match &state.behavior {
+                    Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
+                    _ => None,
+                })
+        };
         let mut tamed = false;
         for _ in 0..500 {
             // Stop on the tame: once it is owned by this player the next click
             // is a sit toggle, not a feed.
-            if parrot_pets()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&parrot.eid)
-                .is_some_and(|pet| pet.owner.is_some())
-            {
+            if parrot_pet(parrot.eid).is_some_and(|(owner, _)| owner.is_some()) {
                 tamed = true;
                 break;
             }
@@ -30333,11 +30339,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             pet_collar_or_parrot_interact(&owner, parrot.eid, 36);
         }
         assert!(tamed, "seeds tame the parrot within the 1-in-10 rolls");
-        assert!(parrot_pets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&parrot.eid)
-            .is_some_and(|pet| pet.owner == Some(owner.uuid) && !pet.sitting));
+        assert_eq!(parrot_pet(parrot.eid), Some((Some(owner.uuid), false)));
 
         // Strangers cannot toggle the parrot; the owner can. `Parrot.mobInteract`
         // does not sit a parrot when the tame lands (`TamableAnimal.tame` only
@@ -30345,30 +30347,11 @@ let (mut owner, _os) = effect_tests::client_pair();
         // orders it to sit and the second lifts the order again.
         assert!(!pet_collar_or_parrot_interact(&stranger, parrot.eid, 36));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
-        assert!(parrot_pets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&parrot.eid)
-            .is_some_and(|pet| pet.sitting));
+        assert_eq!(parrot_pet(parrot.eid), Some((Some(owner.uuid), true)));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
-        assert!(parrot_pets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&parrot.eid)
-            .is_some_and(|pet| !pet.sitting));
+        assert_eq!(parrot_pet(parrot.eid), Some((Some(owner.uuid), false)));
 
-        mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|m| m.eid != parrot.eid);
-        live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&parrot.eid);
-        parrot_pets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&parrot.eid);
+        let _ = remove_live_mob(parrot.eid);
     }
 
     #[test]
@@ -30427,10 +30410,6 @@ let (mut owner, _os) = effect_tests::client_pair();
             .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&eid);
-        parrot_pets()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);

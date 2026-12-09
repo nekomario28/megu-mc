@@ -789,18 +789,18 @@ fn discard_natural_hostiles(discarded: &HashMap<i32, Arc<Mob>>) {
                 Arc::ptr_eq(mob, candidate) && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             });
             if discard {
-                removed.push(mob.eid);
+                removed.push((mob.eid, mob.etype));
             }
             !discard
         });
-        let mut tags = tags().lock().unwrap_or_else(|e| e.into_inner());
-        for &eid in &removed {
-            tags.remove(&format!("e:{eid}"));
-        }
         removed
     });
-    for eid in removed {
-        clear_mob_persistence_state(eid);
+    for (eid, etype) in removed {
+        live_mob_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&eid);
+        retire_mob_side_tables(eid, etype, false);
         broadcast_seen_destroy(eid);
     }
 }

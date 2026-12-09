@@ -3197,8 +3197,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     let mut put = |name: &str, value: ExecTag| {
         fields.insert(NbtString::text(name), value);
     };
-    let extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let extras = extras.get(&entity.tag_key());
+    let extras_owned = data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&entity.tag_key())
+        .cloned();
+    let extras = extras_owned.as_ref();
     let extra = |name: &str| -> Option<&ExecTag> {
         extras.and_then(|tag| tag.get(name))
     };
@@ -4638,21 +4642,70 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
             drop_extra(entity, name);
         }
         "ArmorItems" => {
-            if let ExecuteEntity::Player(player) = entity {
-                let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
-                for slot in [8, 7, 6, 5] {
-                    inv.remove(&slot);
+            match entity {
+                ExecuteEntity::Player(player) => {
+                    let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+                    for slot in [8, 7, 6, 5] {
+                        inv.remove(&slot);
+                    }
                 }
+                ExecuteEntity::Mob(mob) => {
+                    let change = {
+                        let mut equipment = mob_equipment()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        equipment.get_mut(&mob.eid).map(|entry| {
+                            let before = entry.clone();
+                            for eq_slot in [
+                                EquipmentSlot::Feet,
+                                EquipmentSlot::Legs,
+                                EquipmentSlot::Chest,
+                                EquipmentSlot::Head,
+                            ] {
+                                entry.set(eq_slot, Stack::default());
+                            }
+                            (before, entry.clone())
+                        })
+                    };
+                    if let Some((before, after)) = change {
+                        if let Some(pkt) = encode_set_equipment_changes(mob.eid, &before, &after) {
+                            broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                        }
+                    }
+                }
+                ExecuteEntity::Other { .. } => {}
             }
             drop_extra(entity, name);
         }
         "HandItems" => {
-            if let ExecuteEntity::Player(player) = entity {
-                let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
-                let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
-                for slot in [36 + held, 45] {
-                    inv.remove(&slot);
+            match entity {
+                ExecuteEntity::Player(player) => {
+                    let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+                    for slot in [36 + held, 45] {
+                        inv.remove(&slot);
+                    }
                 }
+                ExecuteEntity::Mob(mob) => {
+                    let change = {
+                        let mut equipment = mob_equipment()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        equipment.get_mut(&mob.eid).map(|entry| {
+                            let before = entry.clone();
+                            for eq_slot in [EquipmentSlot::MainHand, EquipmentSlot::OffHand] {
+                                entry.set(eq_slot, Stack::default());
+                            }
+                            (before, entry.clone())
+                        })
+                    };
+                    if let Some((before, after)) = change {
+                        if let Some(pkt) = encode_set_equipment_changes(mob.eid, &before, &after) {
+                            broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                        }
+                    }
+                }
+                ExecuteEntity::Other { .. } => {}
             }
             drop_extra(entity, name);
         }

@@ -3958,19 +3958,23 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
 }
 
 /// `LandOnOwnersShoulderGoal` + `removeEntitiesOnShoulder`: the tame/sit flags
-/// live in `parrot_pets` (the interact path), the shoulder goal mirrors them
-/// here each tick, and a perched parrot is re-seated on its owner — the live
-/// stand-in for shoulder NBT — until a hazard forces the dismount.
+/// live in `live_mob_states` (`MobBehaviorState::Parrot`, shared with interact,
+/// `/data`, `execute on owner`, and entity metadata); the shoulder goal mirrors
+/// them here each tick and re-seats a perched parrot on its owner until a
+/// hazard forces the dismount.
 fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
     let (owner, on_shoulder, perched_ticks) = {
-        let pet = parrot_pets()
+        let pet = live_mob_states()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&mob.eid)
-            .map(|pet| (pet.owner, pet.sitting));
+            .and_then(|state| match &state.behavior {
+                Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
+                _ => None,
+            });
         let mut states = live_native_utility_states()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
