@@ -3921,7 +3921,7 @@ fn resolve_respawn_stand_for(target: &SpawnTarget, player_eid: i32) -> Option<Re
             .map(|position| stand(RespawnRole::Mod, position, 0));
     }
     if !possible_to_respawn_in_this(state)
-        || !possible_to_respawn_in_this(block_at_dim(dim, x, y - 1, z))
+        || !possible_to_respawn_in_this(block_at_dim(dim, x, y + 1, z))
     {
         return None;
     }
@@ -5233,7 +5233,7 @@ fn adventure_predicate_match(
     *b = &b[1..];
     if has_blocks {
         let n = read_varint(b).ok_or(())?;
-        let in_set = if n < 0 {
+        let in_set = if (n as i32) < 0 {
             let tag = read_string_bounded(b, 32767).ok_or(())?;
             reg.in_tag(st, &tag)
         } else {
@@ -20266,7 +20266,11 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         if age >= max_age {
             return false;
         }
-        let bump = 2 + u8::from((x.wrapping_mul(7) ^ z.wrapping_mul(13) ^ y) & 1 != 0);
+        let bump = if matches!(bare, "cocoa" | "sweet_berry_bush") {
+            1
+        } else {
+            2 + u8::from((x.wrapping_mul(7) ^ z.wrapping_mul(13) ^ y) & 1 != 0)
+        };
         let new_age = (age + bump).min(max_age);
         if new_age == age {
             return false;
@@ -22069,28 +22073,27 @@ fn try_use_block_family(
     // `RedStoneOreBlock.useItemOn`: any non-BlockItem activates the ore (lit
     // state + particles); a held BlockItem that can place returns
     // SKIP_DEFAULT so the placement path claims the click.
-    if name == "minecraft:redstone_ore" || name == "minecraft:lit_redstone_ore" {
+    if matches!(
+        name,
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" | "minecraft:lit_redstone_ore"
+    ) {
         let block_item = held_item != 0
             && held_name.is_some_and(|item| name_to_state(item).is_some());
         if block_item {
             return false;
         }
-        if name == "minecraft:redstone_ore" {
-            let lit = reg.state_of("minecraft:lit_redstone_ore", None);
-            if lit != 0 && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
+        if reg.get_prop(clicked, "lit").as_deref() != Some("true") {
+            let lit = reg.with_prop(clicked, "lit", "true");
+            if lit != clicked && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
                 note_block_update_dim(dim, x, y, z, lit);
             }
         }
         return true;
     }
-    // `CandleBlock.useItemOn` / `CandleCakeBlock.useItemOn`: creative + empty
-    // hand + lit extinguishes the candle. The cake variant additionally wants
-    // the hit on its top face (`CandleCakeBlock.a(BlockHitResult)`), and both
-    // answer flint-and-steel/fire-charge with SKIP_DEFAULT so the item path
-    // claims the click — neither reaches this arm with those items held.
+    // `CandleBlock.useItemOn` / `CandleCakeBlock.useItemOn`: empty hand + lit
+    // extinguishes the candle for players who may build (survival or creative).
     let candle_like = name.ends_with("candle") || name.ends_with("candle_cake");
     if candle_like
-        && creative
         && held_item == 0
         && (!name.ends_with("candle_cake") || face == 1)
         && reg.get_prop(clicked, "lit").as_deref() == Some("true")
@@ -22131,10 +22134,10 @@ fn try_use_block_family(
     // within ±15 x/z and ±7 y of the click, inside the world border; the scan
     // gives up after 1000 tries exactly like `DragonEggBlock.teleport`.
     if name == "minecraft:dragon_egg" {
-        for _ in 0..1000 {
-            let rx = (use_random(dim, x, y, z, 0xD161) % 31) as i32 - 15;
-            let ry = (use_random(dim, x, y, z, 0xE66) % 15) as i32 - 7;
-            let rz = (use_random(dim, x, y, z, 0x691) % 31) as i32 - 15;
+        for attempt in 0..1000u64 {
+            let rx = (use_random(dim, x, y, z, 0xD161 ^ attempt) % 31) as i32 - 15;
+            let ry = (use_random(dim, x, y, z, 0xE66 ^ (attempt.wrapping_mul(0x9E37))) % 15) as i32 - 7;
+            let rz = (use_random(dim, x, y, z, 0x691 ^ (attempt.wrapping_mul(0x517C))) % 31) as i32 - 15;
             let (tx, ty, tz) = (x + rx, y + ry, z + rz);
             if !(MIN_Y..MIN_Y + 384).contains(&ty) || block_at_dim(dim, tx, ty, tz) != 0 {
                 continue;
@@ -27065,7 +27068,27 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             let removed = wolf_body_armor()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&target);
+                .remove(&target)
+                .or_else(|| {
+                    let mut ex = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(ExecTag::Compound(fields)) = ex.get_mut(&format!("e:{target}")) else {
+                        return None;
+                    };
+                    let tag = fields.remove(&NbtString::text("body_armor_item"))?;
+                    let id = tag
+                        .get("id")
+                        .and_then(ExecTag::string)
+                        .and_then(|s| s.to_utf8().ok())
+                        .and_then(|s| name_to_item(&s))?;
+                    Some((id, 1, Vec::new()))
+                });
+            if let Some(ExecTag::Compound(fields)) = data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&format!("e:{target}"))
+            {
+                fields.remove(&NbtString::text("body_armor_item"));
+            }
             if let Some(armor_stack) = removed {
                 let (mx, my, mz) = mob_xyz(&mob);
                 drop_spawn_scattered(
@@ -27357,6 +27380,14 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .insert(target, name.clone());
         mark_mob_named_persistent(target);
+        if let ExecTag::Compound(fields) = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(format!("e:{target}"))
+            .or_insert_with(|| ExecTag::Compound(std::collections::BTreeMap::new()))
+        {
+            fields.insert(NbtString::text("PersistenceRequired"), ExecTag::Byte(1));
+        }
         broadcast_mob_custom_name(target, &name);
         consume_one_item(client, slot);
         return true;

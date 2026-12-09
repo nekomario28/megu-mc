@@ -68,7 +68,7 @@ fn forceload_can_query_negative_chunk_and_remove_all() {
     let removed = run_command_ctx(&ctx, "/forceload remove all", &mut None);
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = previous;
     assert!(added.contains("1 chunks"), "{added}");
-    assert!(queried.contains("Chunk -1, -1 is force loaded"), "{queried}");
+    assert!(queried.contains("Chunk [-1, -1]") && queried.contains("force loading"), "{queried}");
     assert!(removed.contains("Removed 1"), "{removed}");
 }
 
@@ -856,7 +856,7 @@ fn command_dispatch_rejects_unclosed_quotes_and_incomplete_title() {
     // is. A tokenizer that split it would answer `Invalid command:` instead.
     let titled = run_command_ctx(&ctx, r#"/title @a title {"text": "hello world"}"#, &mut None);
     assert!(
-        titled.starts_with("Title title to ") && titled.ends_with(" player(s)"),
+        titled.starts_with("Showing new title for "),
         "a spaced JSON component is one argument: {titled}"
     );
     assert!(run_command_ctx(&ctx, "/gamerule randomTickSpeed 1 extra", &mut None).starts_with("usage:"));
@@ -1091,7 +1091,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
     // anyway for `normal`, but force widens it to 512 — the viewer argument
     // is what keeps `particle-b` (100 blocks out) from receiving it.
     let ok = run("/particle flame 0.5 16 0.5 0.1 0.2 0.3 0.5 7 force particle-a");
-    assert!(ok.starts_with("Displayed"), "{ok}");
+    assert!(ok.starts_with("Displaying particle"), "{ok}");
     let (id, payload) = read_frame(&mut ra).expect("particle packet for viewer");
     assert_eq!(id, 0x29);
     assert_eq!(payload[0], 1, "longDistance/force flag");
@@ -1116,7 +1116,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
 
     // Simple form: one particle at the executor position, normal range.
     let simple = run("/particle flame");
-    assert!(simple.starts_with("Displayed"), "{simple}");
+    assert!(simple.starts_with("Displaying particle"), "{simple}");
     let (id, payload) = read_frame(&mut ra).expect("simple particle packet");
     assert_eq!(id, 0x29);
     assert_eq!(payload[0], 0);
@@ -1130,7 +1130,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
     let ranged = run("/particle flame 0.5 16 0.5 0 0 0 0 1 normal particle-b");
     assert_eq!(ranged, "No players in range");
     let forced = run("/particle flame 0.5 16 0.5 0 0 0 0 1 force particle-b");
-    assert!(forced.starts_with("Displayed"), "{forced}");
+    assert!(forced.starts_with("Displaying particle"), "{forced}");
     let (id, payload) = read_frame(&mut rb).expect("force reaches 40 blocks");
     assert_eq!(id, 0x29);
     assert_eq!(payload[0], 1);
@@ -1395,12 +1395,14 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
     // /locate and /random dispatch (found-or-not is world-dependent).
     let located = run("/locate biome minecraft:plains");
     assert!(!located.starts_with("usage:") && !located.starts_with("unknown"), "{located}");
+    let val = run("/random value 1..100");
+    assert!(val.contains("Random number"), "{val}");
     let rolled = run("/random roll 1..100");
-    assert!(rolled.contains("Server rolled"), "{rolled}");
+    assert!(rolled.is_empty() || rolled.contains("Server rolled"), "{rolled}");
 
     // /recipe give|take against the live recipe universe.
     recipe_ids().lock().unwrap_or_else(|e| e.into_inner()).insert("fixture:stone".to_owned());
-    assert_eq!(run("/recipe give wl_beta fixture:stone"), "Gave 1 new recipes to wl_beta");
+    assert_eq!(run("/recipe give wl_beta fixture:stone"), "Unlocked 1 recipes for wl_beta");
     assert_eq!(run("/recipe take wl_beta fixture:stone"), "Took 1 recipes from wl_beta");
     assert_eq!(run("/recipe give wl_beta fixture:bogus"), "Unknown recipe 'fixture:bogus'");
 

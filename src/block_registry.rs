@@ -1532,7 +1532,11 @@ impl BReg {
             // by one line instead of a new branch in the tick.
             reg.behaviour.push(match name.as_str() {
                 "minecraft:sugar_cane" => B_SUGAR_CANE,
-                "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel" => B_FALLING,
+                "minecraft:sand"
+                | "minecraft:red_sand"
+                | "minecraft:gravel"
+                | "minecraft:suspicious_sand"
+                | "minecraft:suspicious_gravel" => B_FALLING,
                 n if n.ends_with("_concrete_powder") => B_FALLING,
                 _ => B_NONE,
             });

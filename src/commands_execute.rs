@@ -780,6 +780,36 @@ impl ExecuteSource {
             .iter()
             .map(|entity| p3b_team_of(&entity.score_holder()))
             .collect();
+        let entity_names: Vec<String> = {
+            let custom = mob_custom_names().lock().unwrap_or_else(|e| e.into_inner());
+            entities
+                .iter()
+                .map(|entity| match entity {
+                    ExecuteEntity::Player(player) => player.name.clone(),
+                    ExecuteEntity::Mob(mob) => custom
+                        .get(&mob.eid)
+                        .map(|raw| {
+                            let s = raw.trim();
+                            match jparse(s.as_bytes()) {
+                                Some(J::Str(t)) => return t,
+                                Some(J::Obj(entries)) => {
+                                    if let Some((_, J::Str(t))) =
+                                        entries.into_iter().find(|(k, _)| k == "text")
+                                    {
+                                        return t;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            s.trim_matches('"').to_owned()
+                        })
+                        .unwrap_or_else(|| {
+                            entity.kind().trim_start_matches("minecraft:").to_owned()
+                        }),
+                    _ => entity.kind().trim_start_matches("minecraft:").to_owned(),
+                })
+                .collect()
+        };
         let candidates: Vec<_> = entities
             .iter()
             .zip(&entity_tags)
@@ -797,7 +827,7 @@ impl ExecuteSource {
                             _ => Survival,
                         };
                         (
-                            player.name.as_str(),
+                            entity_names[index].as_str(),
                             Some(
                                 player_mechanism_sessions()
                                     .lock()
@@ -808,7 +838,7 @@ impl ExecuteSource {
                             Some(mode),
                         )
                     }
-                    _ => (entity.kind().trim_start_matches("minecraft:"), None, None),
+                    _ => (entity_names[index].as_str(), None, None),
                 };
                 let bounds = entity_spec_by_name(entity.kind()).map(|spec| {
                     let [x, y, z] = position;
@@ -2417,6 +2447,18 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     if is_sign_block_state(state) {
         return Some(execute_sign_block_data(dim, (x, y, z), state));
     }
+    if block_full_name.as_deref() == Some("minecraft:comparator") {
+        let sig = live_redstone()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dim)
+            .and_then(|rs| rs.comparator_outputs.get(&RsPos(x, y, z)).copied())
+            .unwrap_or(0);
+        return Some(execute_nbt_compound([
+            ("id", ExecTag::String(NbtString::text("minecraft:comparator"))),
+            ("OutputSignal", ExecTag::Int(i32::from(sig))),
+        ]));
+    }
     if let Some(full_name) = block_full_name.as_deref() {
         if let Some(defaults) = vanilla_block_entity_defaults().get(full_name) {
             return Some(ExecTag::Compound(defaults.clone()));
@@ -3258,7 +3300,9 @@ fn execute_write_block_data(
             return Ok(());
         }
         let (x, y, z) = pos;
-        if let Some(furnace) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(dim, x, y, z)) {
+        if is_furnace_at_dim(dim, x, y, z) {
+            let mut fm = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let furnace = fm.entry((dim, x, y, z)).or_default();
             match (key.as_str(), path.0.len()) {
                 ("BurnTime", 1) | ("CookTime", 1) => {
                     let ticks = execute_nbt_number(value).ok_or_else(unsupported)? as i16;
@@ -3691,6 +3735,38 @@ fn execute_run(
                 } else {
                     value.to_string()
                 };
+            }
+        }
+    }
+    if matches!(name, "tp" | "teleport")
+        && args.len() >= 4
+        && args[0] == "@s"
+    {
+        if let Some(ExecuteEntity::Mob(mob)) = &source.entity {
+            if let (Ok(tx), Ok(ty), Ok(tz)) = (
+                args[1].parse::<f64>(),
+                args[2].parse::<f64>(),
+                args[3].parse::<f64>(),
+            ) {
+                if tx.is_finite() && ty.is_finite() && tz.is_finite() {
+                    let (yaw, pitch) = {
+                        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        p.0 = tx;
+                        p.1 = ty;
+                        p.2 = tz;
+                        (p.3, p.4)
+                    };
+                    let mut tp_pkt = Vec::new();
+                    write_varint(&mut tp_pkt, i64::from(mob.eid));
+                    tp_pkt.extend_from_slice(&tx.to_be_bytes());
+                    tp_pkt.extend_from_slice(&ty.to_be_bytes());
+                    tp_pkt.extend_from_slice(&tz.to_be_bytes());
+                    tp_pkt.push((yaw * 256.0 / 360.0) as i8 as u8);
+                    tp_pkt.push((pitch * 256.0 / 360.0) as i8 as u8);
+                    tp_pkt.push(1);
+                    broadcast_seen(mob.eid, |_| (0x70, tp_pkt.clone()));
+                    return Ok(1);
+                }
             }
         }
     }

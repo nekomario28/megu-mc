@@ -1612,6 +1612,9 @@ mod block_entity_helpers {
             ("vault", "vault"),
         ];
         for (i, (block, _)) in cases.iter().enumerate() {
+            if matches!(*block, "suspicious_gravel" | "suspicious_sand") {
+                world.place((DimId::Nether, 91_000 + i as i32, 219, 91_000), "stone");
+            }
             world.place((DimId::Nether, 91_000 + i as i32, 220, 91_000), block);
         }
         world.tick_at(0);

@@ -3870,6 +3870,26 @@ fn kill_mob_with_credit(
     credit: MobLootCredit,
 ) {
     extinguish_mob_fire(deid);
+    let is_baby = live_mob_ages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&deid)
+        .is_some_and(|&age| age < 0)
+        || data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("e:{deid}"))
+            .is_some_and(|tag| {
+                tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
+                    || tag
+                        .get("IsBaby")
+                        .and_then(data_nbt_f64)
+                        .is_some_and(|b| b != 0.0)
+            });
+    let was_saddled = saddled_mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&deid);
     let mut facts = mob_loot_facts(deid, false);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
     facts.burning = *lk(&mob.fire_ticks) > 0;
@@ -3890,10 +3910,19 @@ fn kill_mob_with_credit(
     }
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
-    mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, credit);
-    let xp = mob_xp(etype);
-    if !notify_sculk_catalyst_mob_death(mob.dim, [mx, my, mz], xp) {
-        xp_spawn_dim(mob.dim, mx, my, mz, xp);
+    if !is_baby {
+        mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, credit);
+        if was_saddled && GR_MOB_LOOT.load(Ordering::Relaxed) == 1 {
+            if let Some(saddle) = name_to_item("saddle") {
+                drop_spawn_scattered(mob.dim, mx, my, mz, saddle, 1, Vec::new(), 0, None, None);
+            }
+        }
+        let xp = mob_xp(etype);
+        if !notify_sculk_catalyst_mob_death(mob.dim, [mx, my, mz], xp) {
+            xp_spawn_dim(mob.dim, mx, my, mz, xp);
+        }
+    } else {
+        lk(mob_loot_hits()).remove(&deid);
     }
     // spawn streams via interest_tick
 }
@@ -5232,6 +5261,24 @@ fn mob_damage_source_mitigated(
     breach_level: i64,
 ) -> f32 {
     let flags = damage_source_flags(source);
+    if !flags.bypasses_invulnerability {
+        if flags.is_fire
+            && (mob_fire_immune(mob.etype)
+                || name_to_effect("fire_resistance").is_some_and(|fire_res_id| {
+                    lk(mob_effects())
+                        .get(&mob.eid)
+                        .is_some_and(|rows| rows.iter().any(|e| e.id == fire_res_id && e.left > 0))
+                }))
+        {
+            return 0.0;
+        }
+        if flags.is_fall && mob_fall_damage_immune(mob.etype) {
+            return 0.0;
+        }
+        if flags.is_projectile && etype_is(mob.etype, "enderman") {
+            return 0.0;
+        }
+    }
     // Vanilla `Witch.applyDamageAfterMagicAbsorb`: 85% reduction against
     // `#minecraft:witch_resistant_to` magic sources across every damage path
     // (`/damage`, splash/lingering potions, `/effect instant_damage`, fangs).
@@ -5900,6 +5947,9 @@ enum ArrowStrike {
 }
 
 fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, f64)>) -> ArrowStrike {
+    if etype_is(m.etype, "enderman") {
+        return ArrowStrike::Enderman;
+    }
     let (mx, my, mz, ..) = *lk(&m.pos);
     let kind = match a.kind {
         0 | 2 => BossHit::Arrow,
@@ -6364,6 +6414,36 @@ fn arrow_tick() {
             [a.x, a.y, a.z] = hit.point;
             let ProjectileContact::Entity(id) = hit.contact else {
                 if let ProjectileContact::Block { cell, normal, .. } = hit.contact {
+                    if a.fire > 0
+                        && breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(adim, cell[0], cell[1], cell[2]))
+                                == "minecraft:tnt"
+                        })
+                    {
+                        set_block_dim(adim, cell[0], cell[1], cell[2], 0);
+                        note_block_update_dim(adim, cell[0], cell[1], cell[2], 0);
+                        let teid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                        primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+                            eid: teid,
+                            x: f64::from(cell[0]) + 0.5,
+                            y: f64::from(cell[1]),
+                            z: f64::from(cell[2]) + 0.5,
+                            left: server_ticks(TNT_FUSE_GT) as i32,
+                        });
+                        set_entity_dim(teid, adim);
+                        play_world_sound(
+                            adim,
+                            "entity.tnt.primed",
+                            SOUND_SOURCE_BLOCKS,
+                            f64::from(cell[0]) + 0.5,
+                            f64::from(cell[1]),
+                            f64::from(cell[2]) + 0.5,
+                            1.0,
+                            1.0,
+                        );
+                        a.ttl = 0;
+                        break;
+                    }
                     if shatter_decorated_pot_on_projectile_hit(adim, (cell[0], cell[1], cell[2])) {
                         if a.kind == 1 && a.loy > 0 {
                             trident_return_whoosh(a);
@@ -8915,11 +8995,9 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     // emit cannot re-lock it on the same thread.
     mob_death_sound_pos(mob, pos[0], pos[1], pos[2]);
     let eff_pairs: Vec<(i32, i32)> = lk(mob_effects())
-        .remove(&mob.eid)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|e| (e.id + 1, e.amp))
-        .collect();
+        .get(&mob.eid)
+        .map(|rows| rows.iter().map(|e| (e.id + 1, e.amp)).collect())
+        .unwrap_or_default();
     if !eff_pairs.is_empty() {
         let summary = effects::summarize_active_effects(&eff_pairs);
         effects::apply_effect_death_at(mob.eid, mob.dim, pos, &summary);

@@ -254,6 +254,17 @@ fn parse_item_comps(arg: &str) -> Comps {
                 if let Some(bytes) = parse_block_predicates_comp(v.trim()) {
                     comp_set(&mut out, comp_ty, bytes);
                 }
+                let raw_key = k.trim();
+                let raw_val = v.trim();
+                if kv.contains('=') && !raw_key.is_empty() && !raw_val.is_empty() {
+                    let mut reader = brigadier::StringReader::new(raw_val);
+                    if let Some(tag) = execute_read_snbt(&mut reader, 0) {
+                        if !reader.can_read() {
+                            let canonical = canonicalize_passthrough_component(raw_key, tag);
+                            comp_set_passthrough(&mut out, raw_key, canonical);
+                        }
+                    }
+                }
             }
             "custom_name" => {
                 let t = v.trim().trim_matches('\'').trim_matches('"');
@@ -4774,9 +4785,21 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
 
 fn scoreboard_holders(holder: &str, source: Option<&Arc<Client>>) -> Vec<String> {
     if holder.starts_with('@') {
-        player_command_targets(holder, source)
+        let (x, y, z) = source.map_or((0.0, 0.0, 0.0), |c| {
+            let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            (p.0, p.1, p.2)
+        });
+        let ctx = CmdCtx {
+            me: source.cloned(),
+            x,
+            y,
+            z,
+        };
+        ExecuteSource::new(&ctx)
+            .select(holder)
+            .unwrap_or_default()
             .into_iter()
-            .map(|c| c.name.clone())
+            .map(|entity| entity.score_holder())
             .collect()
     } else {
         vec![holder.chars().take(64).collect()]
@@ -6721,6 +6744,15 @@ fn setblock_update_from_neighbour_shapes(
         }
     }
 
+    if name == "minecraft:scaffolding" {
+        let dist = scaffolding_distance(reg, dim, x, y, z);
+        let below = block_at_dim(dim, x, y - 1, z);
+        let bottom = dist > 0 && !reg.is_face_sturdy(below, 1, Support::Full);
+        let mut s = reg.with_prop(st, "distance", &dist.to_string());
+        s = reg.with_prop(s, "bottom", if bottom { "true" } else { "false" });
+        return s;
+    }
+
     let mut adjusted = st;
     let horiz_dirs = [
         (2u8, "north", (0, -1)),
@@ -6933,6 +6965,71 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
                 }
             }
             lock_world_block_entities().insert(key, VanillaBlockEntity::Beehive(hive));
+        }
+        return;
+    }
+    if is_sign_block_state(state) {
+        let mut meta = sign_meta_at(dim, x, y, z);
+        if let Some(waxed) = fields.get(&NbtString::text("is_waxed")).and_then(data_nbt_f64) {
+            meta.is_waxed = waxed != 0.0;
+        }
+        let parse_side = |side_tag: &ExecTag, side_meta: &mut SignSideMeta| -> Option<[String; 4]> {
+            let ExecTag::Compound(sf) = side_tag else { return None };
+            if let Some(ExecTag::String(col)) = sf.get(&NbtString::text("color")) {
+                if let Ok(c) = col.to_utf8() {
+                    side_meta.color = c;
+                }
+            }
+            if let Some(glow) = sf.get(&NbtString::text("has_glowing_text")).and_then(data_nbt_f64) {
+                side_meta.has_glowing_text = glow != 0.0;
+            }
+            if let Some(ExecTag::List(_, msgs)) = sf.get(&NbtString::text("messages")) {
+                let mut lines: [String; 4] = Default::default();
+                for (i, m) in msgs.iter().take(4).enumerate() {
+                    if let ExecTag::String(s) = m {
+                        if let Ok(raw) = s.to_utf8() {
+                            let plain = match jparse(raw.as_bytes()) {
+                                Some(J::Str(t)) => t,
+                                Some(J::Obj(entries)) => entries
+                                    .into_iter()
+                                    .find(|(k, _)| k == "text")
+                                    .and_then(|(_, v)| match v {
+                                        J::Str(t) => Some(t),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| raw.trim_matches('"').to_owned()),
+                                _ => raw.trim_matches('"').to_owned(),
+                            };
+                            lines[i] = plain;
+                        }
+                    }
+                }
+                return Some(lines);
+            }
+            None
+        };
+        if let Some(ft) = fields.get(&NbtString::text("front_text")) {
+            if let Some(lines) = parse_side(ft, &mut meta.front) {
+                signs().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, x, y, z, 1), lines);
+            }
+        }
+        if let Some(bt) = fields.get(&NbtString::text("back_text")) {
+            if let Some(lines) = parse_side(bt, &mut meta.back) {
+                signs().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, x, y, z, 0), lines);
+            }
+        }
+        sign_meta().lock().unwrap_or_else(|e| e.into_inner()).insert(key, meta);
+        return;
+    }
+    if block_name.as_deref() == Some("minecraft:comparator") {
+        if let Some(sig) = fields.get(&NbtString::text("OutputSignal")).and_then(data_nbt_f64) {
+            live_redstone()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(dim)
+                .or_default()
+                .comparator_outputs
+                .insert(RsPos(x, y, z), (sig as i32).clamp(0, 15) as u8);
         }
         return;
     }
@@ -12367,15 +12464,20 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         "difficulty" => {
             match args.first().copied().unwrap_or("") {
                 "peaceful" | "easy" | "normal" | "hard" => {
-                    let d = match args[0] { "peaceful" => 0u8, "easy" => 1, "hard" => 3, _ => 2 };
+                    let (d, label) = match args[0] {
+                        "peaceful" => (0u8, "Peaceful"),
+                        "easy" => (1, "Easy"),
+                        "hard" => (3, "Hard"),
+                        _ => (2, "Normal"),
+                    };
                     set_difficulty(d);
                     record_command_result(i32::from(d));
-                    format!("Set difficulty to {}", args[0])
+                    format!("The difficulty has been set to {label}")
                 }
                 "" => {
                     let cur = DIFFICULTY.load(Ordering::Relaxed);
                     record_command_result(i32::from(cur));
-                    format!("The difficulty is {}", ["peaceful","easy","normal","hard"].get(cur as usize).copied().unwrap_or("peaceful"))
+                    format!("The difficulty is {}", ["Peaceful","Easy","Normal","Hard"].get(cur as usize).copied().unwrap_or("Peaceful"))
                 }
                 _ => "usage: /difficulty [peaceful|easy|normal|hard]".into(),
             }
@@ -12992,7 +13094,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 {
                     age = age.max(server_ticks(PICKUP_DELAY_GT) as i32);
                 }
-                drop_spawn_in_dim(
+                let eid = drop_spawn_in_dim(
                     dim,
                     DropSpawn {
                         x,
@@ -13006,6 +13108,22 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         thrower: None,
                     },
                 );
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: "minecraft:item",
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            if name == "Tags" {
+                                data_apply_entity_field(&entity, &name, value);
+                            }
+                        }
+                    }
+                }
             } else if entity_spec_by_id(etype)
                 .is_some_and(|spec| spec.name == "minecraft:experience_orb")
             {
@@ -13050,9 +13168,26 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     dim,
                     &[(eid, x, y, z, value.clamp(1, i16::MAX as i32) as i16)],
                 );
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: "minecraft:experience_orb",
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            if name == "Tags" {
+                                data_apply_entity_field(&entity, &name, value);
+                            }
+                        }
+                    }
+                }
             } else if let Some(arrow_kind) =
                 entity_spec_by_id(etype).and_then(|spec| match spec.name {
                     "minecraft:arrow" => Some(0u8),
+                    "minecraft:trident" => Some(1u8),
                     "minecraft:spectral_arrow" => Some(2u8),
                     _ => None,
                 })
@@ -13063,15 +13198,21 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .and_then(|tag| tag.get("Motion"))
                     .and_then(data_nbt_vec3)
                     .unwrap_or([0.0, 0.0, 0.0]);
+                let default_dmg = if arrow_kind == 1 { 8.0f32 } else { 2.0f32 };
                 let dmg_base = nbt
                     .as_ref()
                     .and_then(|tag| tag.get("damage"))
                     .and_then(data_nbt_f64)
-                    .map_or(2.0f32, |v| v.clamp(0.0, 1000.0) as f32);
-                let kind_name = if arrow_kind == 2 {
-                    "minecraft:spectral_arrow"
-                } else {
-                    "minecraft:arrow"
+                    .map_or(default_dmg, |v| v.clamp(0.0, 1000.0) as f32);
+                let fire_ticks = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Fire"))
+                    .and_then(data_nbt_f64)
+                    .map_or(0i32, |v| (v as i32).max(0));
+                let kind_name = match arrow_kind {
+                    1 => "minecraft:trident",
+                    2 => "minecraft:spectral_arrow",
+                    _ => "minecraft:arrow",
                 };
                 let ret_item = name_to_item(kind_name).unwrap_or(0);
                 arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
@@ -13086,7 +13227,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     ttl: server_ticks(ARROW_TTL_GT) as i32,
                     dmg: dmg_base,
                     dmg_base,
-                    fire: 0,
+                    fire: fire_ticks,
                     punch: 0,
                     kind: arrow_kind,
                     loy: 0,
@@ -13673,6 +13814,55 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                         }
                         format!("Replaced item on {} target(s)", done)
+                    } else if args.get(1) == Some(&"block") && args.get(6) == Some(&"from") && args.len() >= 10 {
+                        let dim = cmd_dim(ctx);
+                        let (bx, by, bz) = (coord(args[2], ctx.x) as i32, coord(args[3], ctx.y) as i32, coord(args[4], ctx.z) as i32);
+                        let dst_slot: i16 = args[5].strip_prefix("container.").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let src_stack: Option<Stack> = if args.get(7) == Some(&"block") && args.len() >= 12 {
+                            let (sx, sy, sz) = (coord(args[8], ctx.x) as i32, coord(args[9], ctx.y) as i32, coord(args[10], ctx.z) as i32);
+                            let s_slot: i16 = args[11].strip_prefix("container.").and_then(|v| v.parse().ok()).unwrap_or(0);
+                            if is_furnace_at_dim(dim, sx, sy, sz) && s_slot <= 2 {
+                                furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&(dim, sx, sy, sz)).map(|f| match s_slot {
+                                    0 => f.input.clone(),
+                                    1 => f.fuel.clone(),
+                                    _ => f.output.clone(),
+                                })
+                            } else {
+                                chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::at(dim, (sx, sy, sz))).and_then(|m| m.get(&s_slot)).cloned()
+                            }
+                        } else if args.get(7) == Some(&"entity") && args.len() >= 10 {
+                            let s_tgts = resolve_selector_in(ctx, args[8]);
+                            let s_slot_sp = args[9];
+                            s_tgts.first().and_then(|t| {
+                                client_snapshot().into_iter().find(|c| c.eid.to_string() == *t).and_then(|c| {
+                                    let slot = slot_of(s_slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner()))?;
+                                    c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).cloned()
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let stack = src_stack.unwrap_or((0, 0, Vec::new()));
+                        if is_furnace_at_dim(dim, bx, by, bz) && dst_slot <= 2 {
+                            let mut fm = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+                            let f = fm.entry((dim, bx, by, bz)).or_default();
+                            match dst_slot {
+                                0 => f.input = stack,
+                                1 => f.fuel = stack,
+                                _ => f.output = stack,
+                            }
+                            f.dirty = true;
+                        } else {
+                            let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            let map = ch.entry(ContainerKey::at(dim, (bx, by, bz))).or_default();
+                            if stack.0 == 0 || stack.1 == 0 {
+                                map.remove(&dst_slot);
+                            } else {
+                                map.insert(dst_slot, stack);
+                            }
+                        }
+                        wake_comparator_output_signal(dim, (bx, by, bz));
+                        return format!("Replaced a slot at {}, {}, {}", bx, by, bz);
                     } else if args.get(1) == Some(&"block") && args.len() >= 8 {
                         // item replace block x y z container.N with <item>[comps] [count]
                         // The container registry is keyed by dimension, so the
@@ -13919,7 +14109,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let mut p = Vec::new();
                     p.extend_from_slice(&a.to_be_bytes()); p.extend_from_slice(&b.to_be_bytes()); p.extend_from_slice(&c.to_be_bytes());
                     let n = send_to(0x66, &p);
-                    format!("Set title times for {} player(s)", n)
+                    format!("Changed title display times for {} player(s)", n)
                 }
                 "title" | "subtitle" | "actionbar" => {
                     if args.len() < 3 {
@@ -13933,7 +14123,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let pkt_id: i64 = match mode { "title" => 0x65, "subtitle" => 0x63, _ => 0x4c };
                     let n = send_to(pkt_id, &payload);
                     record_command_result(n as i32);
-                    format!("Title {} to {} player(s)", mode, n)
+                    let label = match mode {
+                        "subtitle" => "subtitle",
+                        "actionbar" => "actionbar title",
+                        _ => "title",
+                    };
+                    format!("Showing new {label} for {n} player(s)")
                 }
                 _ => "usage: /title <targets> title|subtitle|actionbar|times|clear|reset ...".into(),
             }
@@ -14029,12 +14224,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 "query" if args.len() >= 3 => {
                     let (x, z) = (coord(args[1], ctx.x) as i32, coord(args[2], ctx.z) as i32);
                     let chunk = (x.div_euclid(16), z.div_euclid(16));
+                    let dim_id = cmd_dim(ctx).dimension_id();
                     if forceloaded().lock().unwrap_or_else(|e| e.into_inner()).contains(&chunk) {
                         record_command_result(1);
-                        format!("Chunk {}, {} is force loaded", chunk.0, chunk.1)
+                        format!("Chunk [{}, {}] in {dim_id} is marked for force loading", chunk.0, chunk.1)
                     } else {
                         record_command_result(0);
-                        format!("Chunk {}, {} is not force loaded", chunk.0, chunk.1)
+                        format!("Chunk [{}, {}] in {dim_id} is not marked for force loading", chunk.0, chunk.1)
                     }
                 }
                 "query" => {
@@ -14278,7 +14474,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 "commands.seed.success",
                 vec![copy_on_click_text_component(&seed)],
             );
-            seed
+            format!("Seed: [{seed}]")
         }
         "" => "".into(),
         _ => format!("Unknown command: {}", cmd),
@@ -15075,8 +15271,8 @@ fn run_recipe_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let name = targets[0].name.as_str();
     match (verb, total_changed, single) {
         (RecipeCommandVerb::Give, 0, _) => "No new recipes could be given".into(),
-        (RecipeCommandVerb::Give, n, true) => format!("Gave {n} new recipes to {name}"),
-        (RecipeCommandVerb::Give, n, false) => format!("Gave {n} new recipes to {players_changed} players"),
+        (RecipeCommandVerb::Give, n, true) => format!("Unlocked {n} recipes for {name}"),
+        (RecipeCommandVerb::Give, n, false) => format!("Unlocked {n} recipes for {players_changed} players"),
         (RecipeCommandVerb::Take, 0, _) => "No recipes could be taken".into(),
         (RecipeCommandVerb::Take, n, true) => format!("Took {n} recipes from {name}"),
         (RecipeCommandVerb::Take, n, false) => format!("Took {n} recipes from {players_changed} players"),
@@ -16223,11 +16419,11 @@ mod p5f_parity_tests {
         // any re-reading of the reply text.
         assert_eq!(
             run_command_outcome_level(&ctx, "/forceload query 7 9", &mut None, None),
-            CommandOutcome::ok(1, "Chunk 0, 0 is force loaded")
+            CommandOutcome::ok(1, "Chunk [0, 0] in minecraft:overworld is marked for force loading")
         );
         assert_eq!(
             run_command_outcome_level(&ctx, "/forceload query 40 9", &mut None, None),
-            CommandOutcome::ok(0, "Chunk 2, 0 is not force loaded")
+            CommandOutcome::ok(0, "Chunk [2, 0] in minecraft:overworld is not marked for force loading")
         );
         assert!(p5f_run(&ctx, "/forceload add 20 9").contains("force"));
         assert_eq!(
@@ -16383,7 +16579,11 @@ mod w_brig_tests {
         let previous_time = WORLD_TIME.load(Ordering::Relaxed);
         assert_eq!(w_brig_run(&console, "/time set 42"), "Set time to 42");
         assert!(w_brig_run(&console, "/time query daytime").starts_with("The time is "));
-        assert!(w_brig_run(&console, "/seed").parse::<u64>().is_ok());
+        let seed_reply = w_brig_run(&console, "/seed");
+        assert!(
+            seed_reply.starts_with("Seed: [") && seed_reply.ends_with(']'),
+            "{seed_reply}"
+        );
         WORLD_TIME.store(previous_time, Ordering::Relaxed);
 
         // A genuinely unknown root keeps the legacy reply while the parse
@@ -17112,7 +17312,7 @@ mod issue225_parity_tests {
                 &ctx,
                 "/title @a[name=c225-title] title {\"text\":\"Hi\",\"color\":\"red\",\"bold\":true}"
             ),
-            "Title title to 1 player(s)"
+            "Showing new title for 1 player(s)"
         );
         let (id, payload) = c225_frame(&mut rx).expect("title packet");
         assert_eq!(id, 0x65);
@@ -17134,7 +17334,7 @@ mod issue225_parity_tests {
         // Plain text still arrives as a literal component.
         assert_eq!(
             c225_run(&ctx, "/title @a[name=c225-title] subtitle plain words"),
-            "Title subtitle to 1 player(s)"
+            "Showing new subtitle for 1 player(s)"
         );
         let (id, payload) = c225_frame(&mut rx).expect("subtitle packet");
         assert_eq!(id, 0x63);
@@ -17872,7 +18072,7 @@ mod issue225_parity_tests {
         let prev_difficulty = DIFFICULTY.load(Ordering::Relaxed);
         assert_eq!(
             c225_run(&ctx, "/difficulty peaceful"),
-            "Set difficulty to peaceful"
+            "The difficulty has been set to Peaceful"
         );
         {
             let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
@@ -18974,7 +19174,11 @@ mod vanilla_command_feedback_tests {
         let args = tag.get("with").and_then(ExecTag::list).expect("seed args");
         assert_eq!(args.len(), 1);
         assert_eq!(translate_key(&args[0]), "chat.square_brackets");
-        assert_eq!(with_texts(&args[0]), vec![reply.clone()]);
+        assert!(reply.starts_with("Seed: [") && reply.ends_with(']'), "{reply}");
+        assert_eq!(
+            with_texts(&args[0]),
+            vec![WORLD_SEED.load(Ordering::Relaxed).to_string()]
+        );
         let literal = &args[0].get("with").and_then(ExecTag::list).expect("bracket args")[0];
         for key in ["clickEvent", "hoverEvent", "insertion", "color"] {
             assert!(literal.get(key).is_some(), "copyOnClickText carries {key}");
@@ -20276,7 +20480,7 @@ mod w26_player_commands_tests {
             z: 0.0,
         };
         let diff_reply = run_command_ctx(&ctx, "/difficulty peaceful", &mut None);
-        assert_eq!(diff_reply, "Set difficulty to peaceful");
+        assert_eq!(diff_reply, "The difficulty has been set to Peaceful");
         assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 0);
 
         let stop_all = run_command_ctx(&ctx, "/stopsound @a *", &mut None);

@@ -5274,7 +5274,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
         .filter(|&st| reg.behaviour_of(st) == crate::block_registry::B_FALLING)
         .map(|st| reg.name_of(st).trim_start_matches("minecraft:").to_string())
         .collect();
-    assert_eq!(names.len(), 22, "the asset set changed: {names:?}");
+    assert_eq!(names.len(), 24, "the asset set changed: {names:?}");
     let base = 150;
     let mut x = 20;
     for n in &names {
@@ -5314,6 +5314,12 @@ fn every_falling_block_becomes_an_entity_and_lands() {
                 reg.in_tag(landed, "minecraft:anvil")
                     || (n == "damaged_anvil" && reg.is_air(landed)),
                 "{n} must land as an anvil (or shatter if damaged_anvil), got {}",
+                reg.name_of(landed)
+            );
+        } else if matches!(n.as_str(), "suspicious_sand" | "suspicious_gravel") {
+            assert!(
+                reg.is_air(landed),
+                "{n} must shatter on landing, got {}",
                 reg.name_of(landed)
             );
         } else {

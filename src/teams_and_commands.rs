@@ -1893,13 +1893,11 @@ fn p3b_team_members(token: &str, ctx: &CmdCtx) -> Vec<String> {
     if !token.starts_with('@') {
         return vec![token.to_owned()];
     }
-    let eids: HashSet<String> = resolve_selector(token, ctx.me.as_ref())
+    ExecuteSource::new(ctx)
+        .select(token)
+        .unwrap_or_default()
         .into_iter()
-        .collect();
-    client_snapshot()
-        .iter()
-        .filter(|c| eids.contains(&c.eid.to_string()))
-        .map(|c| c.name.clone())
+        .map(|entity| entity.score_holder())
         .collect()
 }
 
@@ -3229,6 +3227,14 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     );
     match entity {
         ExecuteEntity::Player(player) => {
+            let food = *player.food.lock().unwrap_or_else(|e| e.into_inner());
+            let sat = *player.sat.lock().unwrap_or_else(|e| e.into_inner());
+            put("foodLevel", ExecTag::Int(food));
+            put("foodSaturationLevel", ExecTag::Float(sat.to_bits()));
+            put(
+                "Dimension",
+                ExecTag::String(NbtString::text(entity.dimension().dimension_id())),
+            );
             let air = *player.air.lock().unwrap_or_else(|e| e.into_inner());
             put("Air", ExecTag::Short(air.clamp(-300, 30_000) as i16));
             let frozen_ticks = w1_frozen_ticks()
@@ -4081,6 +4087,36 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             if love_ticks > 0 {
                 put("InLove", ExecTag::Int(love_ticks));
             }
+            if let Some(&age) = live_mob_ages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+            {
+                put("Age", ExecTag::Int(age));
+            }
+            let passenger_ids: Vec<i32> = mounts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .registry
+                .passengers_of(mob.eid)
+                .to_vec();
+            if !passenger_ids.is_empty() {
+                let live_mobs = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let live_clients = client_snapshot();
+                let mut plist = Vec::with_capacity(passenger_ids.len());
+                for pid in passenger_ids {
+                    if let Some(pm) = live_mobs.iter().find(|m| m.eid == pid) {
+                        let pe = ExecuteEntity::Mob(pm.clone());
+                        plist.push(data_entity_root(&pe));
+                    } else if let Some(pc) = live_clients.iter().find(|c| c.eid == pid) {
+                        let pe = ExecuteEntity::Player(pc.clone());
+                        plist.push(data_entity_root(&pe));
+                    }
+                }
+                if !plist.is_empty() {
+                    put("Passengers", ExecTag::List(10, plist));
+                }
+            }
         }
         ExecuteEntity::Other { id, .. } => {
             put(
@@ -4112,6 +4148,14 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     .find(|a| a.eid == *id)
                     .is_some_and(|a| a.stuck);
                 put("inGround", ExecTag::Byte(i8::from(stuck)));
+            }
+            if entity.kind() == "minecraft:experience_orb" {
+                let val = xp_orb_model()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map_or(0, |o| o.value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+                put("Value", ExecTag::Short(val));
             }
             if entity.kind() == "minecraft:tnt" {
                 if entity_defaults.is_none_or(|d| !d.contains_key(&NbtString::text("fuse"))) {
@@ -4628,6 +4672,108 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(mob.eid, (color as i32 & 0x0f) as u8);
                         broadcast_sheep_wool(mob.eid);
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "Sheared" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "sheep") {
+                    if let Some(v) = data_nbt_f64(value) {
+                        let mut sh = sheared().lock().unwrap_or_else(|e| e.into_inner());
+                        if v != 0.0 {
+                            sh.insert(mob.eid);
+                        } else {
+                            sh.remove(&mob.eid);
+                        }
+                        drop(sh);
+                        broadcast_sheep_wool(mob.eid);
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "Pumpkin" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "snow_golem") {
+                    if let Some(v) = data_nbt_f64(value) {
+                        let has_pumpkin = v != 0.0;
+                        let mut states = live_native_utility_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(NativeUtilityState::Snow(snow)) = states.get_mut(&mob.eid) {
+                            snow.sheared = !has_pumpkin;
+                        } else {
+                            states.insert(
+                                mob.eid,
+                                NativeUtilityState::Snow(SnowGolemState {
+                                    sheared: !has_pumpkin,
+                                }),
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "CollarColor" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "wolf") || etype_is(mob.etype, "cat") {
+                    if let Some(v) = data_nbt_f64(value) {
+                        let col = (v as i32).clamp(0, 15) as u8;
+                        if let Some(state) = live_mob_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&mob.eid)
+                        {
+                            if let Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) =
+                                &mut state.behavior
+                            {
+                                pet.collar_color = col;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "Age" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if let Some(v) = data_nbt_f64(value) {
+                    live_mob_ages()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(mob.eid, v as i32);
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "ChestedHorse" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                let equine_kind = match entity.kind() {
+                    "minecraft:donkey" => Some(EquineKind::Donkey),
+                    "minecraft:mule" => Some(EquineKind::Mule),
+                    "minecraft:llama" | "minecraft:trader_llama" => Some(EquineKind::Llama),
+                    _ => None,
+                };
+                if let Some(kind) = equine_kind {
+                    if let Some(v) = data_nbt_f64(value) {
+                        let chested = v != 0.0;
+                        let mut states = live_native_utility_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let state = states
+                            .entry(mob.eid)
+                            .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
+                        if let NativeUtilityState::Equine(eq) = state {
+                            eq.chested = chested;
+                        }
                     }
                     return;
                 }
@@ -7707,9 +7853,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         if let Some(e) = t.strip_prefix("m:").and_then(|e| e.parse::<i32>().ok()) {
             mob_hits.push((e, amt));
         } else if let Some(c) = cls_snap.iter().find(|c| c.eid.to_string() == *t) {
-            // Creative immunity yields only to `bypasses_invulnerability`
+            // Creative and Spectator immunity yields only to `bypasses_invulnerability`
             // sources (`out_of_world`, `generic_kill`).
-            if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+            if matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3)
                 && !flags.bypasses_invulnerability
             {
                 continue;
@@ -7724,6 +7870,12 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                         .iter()
                         .any(|e| e.id == fire_res_id && e.left > 0)
                 })
+            {
+                continue;
+            }
+            if flags.is_fall
+                && GR_FALL_DAMAGE.load(Ordering::Relaxed) == 0
+                && !flags.bypasses_invulnerability
             {
                 continue;
             }
@@ -7974,18 +8126,70 @@ fn attr_base_of(key: &str, name: &str) -> f64 {
 /// `(base + Σadd) → + that × Σmultiply_base → × Π(1 + multiply)`.
 fn attr_effective_of(key: &str, name: &str) -> f64 {
     let base = attr_of(key, name);
-    let mods = attr_modifiers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(mods) = mods.get(key).and_then(|m| m.get(name)) else {
-        return base;
-    };
     let (mut add, mut mb, mut mt) = (0.0, 0.0, 1.0);
-    for &(amount, op) in mods.values() {
-        match op {
-            AttrModOp::Add => add += amount,
-            AttrModOp::MultiplyBase => mb += amount,
-            AttrModOp::MultiplyTotal => mt *= 1.0 + amount,
+    if let Some(mods) = attr_modifiers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .and_then(|m| m.get(name))
+    {
+        for &(amount, op) in mods.values() {
+            match op {
+                AttrModOp::Add => add += amount,
+                AttrModOp::MultiplyBase => mb += amount,
+                AttrModOp::MultiplyTotal => mt *= 1.0 + amount,
+            }
+        }
+    }
+    // Active Vanilla status-effect & armor attribute modifiers.
+    let effs: Vec<(i32, i32)> = if let Some(pname) = key.strip_prefix("p:") {
+        let player = client_snapshot().into_iter().find(|c| c.name == pname);
+        if let Some(c) = player {
+            if name == "generic.armor" {
+                add += f64::from(*c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            c.effs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|e| e.left > 0)
+                .map(|e| (e.id, e.amp))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else if let Some(eid) = key
+        .strip_prefix("e:")
+        .or_else(|| key.strip_prefix("m:"))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        mob_effects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&eid)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|e| e.left > 0)
+                    .map(|e| (e.id, e.amp))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for (eid, amp) in effs {
+        let lvl = f64::from(amp + 1);
+        match (effects::effect_registry_name(eid + 1), name) {
+            (Some("speed"), "generic.movement_speed") => mt *= 1.0 + 0.2 * lvl,
+            (Some("slowness"), "generic.movement_speed") => mt *= (1.0 - 0.15 * lvl).max(0.0),
+            (Some("strength"), "generic.attack_damage") => add += 3.0 * lvl,
+            (Some("weakness"), "generic.attack_damage") => add -= 4.0 * lvl,
+            (Some("health_boost"), "generic.max_health") => add += 4.0 * lvl,
+            (Some("luck"), "generic.luck") => add += 1.0 * lvl,
+            (Some("unluck"), "generic.luck") => add -= 1.0 * lvl,
+            (Some("haste"), "generic.attack_speed") => mt *= 1.0 + 0.1 * lvl,
+            (Some("mining_fatigue"), "generic.attack_speed") => mt *= (1.0 - 0.1 * lvl).max(0.0),
+            _ => {}
         }
     }
     let post_add = base + add;
@@ -10305,10 +10509,10 @@ mod p5d_parity_tests {
         assert!(added.contains("1 chunks"), "{added}");
         assert!(forceloaded().lock().unwrap_or_else(|e| e.into_inner()).contains(&(2, 3)));
         // every block inside the chunk reports forced; the neighbour does not.
-        assert_eq!(p5d_run(&ctx, "/forceload query 32 48"), "Chunk 2, 3 is force loaded");
-        assert_eq!(p5d_run(&ctx, "/forceload query 47 63"), "Chunk 2, 3 is force loaded");
-        assert_eq!(p5d_run(&ctx, "/forceload query 16 48"), "Chunk 1, 3 is not force loaded");
-        assert_eq!(p5d_run(&ctx, "/forceload query -1 -1"), "Chunk -1, -1 is not force loaded");
+        assert_eq!(p5d_run(&ctx, "/forceload query 32 48"), "Chunk [2, 3] in minecraft:overworld is marked for force loading");
+        assert_eq!(p5d_run(&ctx, "/forceload query 47 63"), "Chunk [2, 3] in minecraft:overworld is marked for force loading");
+        assert_eq!(p5d_run(&ctx, "/forceload query 16 48"), "Chunk [1, 3] in minecraft:overworld is not marked for force loading");
+        assert_eq!(p5d_run(&ctx, "/forceload query -1 -1"), "Chunk [-1, -1] in minecraft:overworld is not marked for force loading");
         let removed = p5d_run(&ctx, "/forceload remove all");
         assert_eq!(removed, "Removed 1 forceloaded chunk(s)");
         assert!(forceloaded().lock().unwrap_or_else(|e| e.into_inner()).is_empty());

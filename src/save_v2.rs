@@ -341,7 +341,7 @@ impl PlayerSave {
                         if saved.position == live.position {
                             return true;
                         }
-                        if saved.kind.role().is_none() {
+                        if saved.kind.role().is_none() && !saved.forced {
                             return false;
                         }
                         // Vanilla's bed/anchor stand scan reaches at most two

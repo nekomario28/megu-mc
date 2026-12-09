@@ -2283,18 +2283,18 @@ fn ensure_drop_cells() {
 fn in_suction_cell(x: f64, y: f64, z: f64, hx: i32, hy: i32, hz: i32) -> bool {
     x - 0.125 < hx as f64 + 1.0
         && x + 0.125 > hx as f64
-        && y < hy as f64 + 1.0
+        && y < hy as f64 + 2.0
         && y + 0.25 > hy as f64
         && z - 0.125 < hz as f64 + 1.0
         && z + 0.125 > hz as f64
 }
 /// The cell range the suction window can touch for integer hopper coords:
 /// x/z span `(h - 0.125, h + 1.125)` → cells `h-1..=h+1`; y spans
-/// `(hy-0.25, hy+1)` → cells `hy-1..=hy+1`. The predicate re-checks every
-/// snap exactly, so the coarse range only bounds the lookup count.
+/// `(hy-0.25, hy+2)` → cells `hy-1..=hy+2` (Vanilla `Hopper.SUCK_AABB` covers
+/// both the hopper bowl and the full block directly above it).
 fn each_suction_cell(hx: i32, hy: i32, hz: i32, mut f: impl FnMut(i32, i32, i32) -> bool) -> bool {
     for cx in hx - 1..=hx + 1 {
-        for cy in hy - 1..=hy + 1 {
+        for cy in hy - 1..=hy + 2 {
             for cz in hz - 1..=hz + 1 {
                 if f(cx, cy, cz) {
                     return true;
@@ -5763,6 +5763,7 @@ fn drop_tick() {
     }
 }
 
+#[derive(Default)]
 struct Furnace {
     input: Stack,
     fuel: Stack,

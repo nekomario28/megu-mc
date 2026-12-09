@@ -484,13 +484,18 @@ fn mob_apply_fall_landing(
     if damage <= 0.0 {
         return;
     }
-    let _ = apply_mob_damage(
+    if let Some(next_hp) = apply_mob_damage(
         m,
         damage,
         &DamageSource::new("fall"),
         None,
-        MobDeathMode::Env { in_lava: false },
-    );
+        MobDeathMode::Defer,
+    ) {
+        if next_hp <= 0.0 {
+            let burning = *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+            mob_env_die(m.eid, m.etype, x, y, z, burning);
+        }
+    }
 }
 
 fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
@@ -5272,6 +5277,14 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         }
         mob
     };
+    if let Some(edge) = nbt_slime_edge {
+        attrs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(format!("e:{}", mob.eid))
+            .or_default()
+            .insert("generic.max_health".to_string(), f64::from(edge * edge));
+    }
     // `Turtle.finalizeSpawn` anchors `homePos` at the spawn site — the later
     // `TurtleLayEggGoal` range test reads it.
     if etype_is(spec.etype, "turtle") {
@@ -8463,6 +8476,15 @@ fn w1_vehicle_tick() {
             .retain(|eid, _| live.contains(eid));
     }
     if snap.is_empty() {
+        let vacated: Vec<_> = {
+            let mut rails = w1_detector_rails()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rails.drain().collect()
+        };
+        for key in vacated {
+            w1_detector_power(key.0, key.1, key.2, key.3, false);
+        }
         return;
     }
     let seats: HashMap<i32, SeatSnapshot> = {
@@ -10276,18 +10298,43 @@ fn commit_live_mob_dimension(
             // brightness above 0.5 — water and rain take the light to 0 here.
             // Skeletons and phantoms share the family predicates; zombies use
             // the same rule written inline (they have no dedicated helper).
-            let sky_visible = mob_env.sky_visible_or(plans.epoch_fresh(), by, || {
-                by + 1 >= height_at_dim(dim, bx, bz) && block_at_cached_dim(dim, bx, by + 2, bz) == 0
-            });
             let sky_light = if in_water || raining { 0.0 } else { 1.0 };
+            let can_sun_burn_species = etype_is(m.etype, "skeleton")
+                || etype_is(m.etype, "stray")
+                || etype_is(m.etype, "bogged")
+                || etype_is(m.etype, "phantom")
+                || etype_is(m.etype, "zombie")
+                || etype_is(m.etype, "drowned")
+                || etype_is(m.etype, "zombie_villager");
+            let sky_visible = if !skip_sun_burn && day && !has_helmet && sky_light > 0.5 && can_sun_burn_species {
+                mob_env.sky_visible_or(false, by, || {
+                    if !dim.has_skylight() {
+                        return false;
+                    }
+                    let top = dim.min_y() + dim.height();
+                    ((by + 1).max(dim.min_y())..top)
+                        .all(|yy| reg.opacity_of(block_at_cached_dim(dim, bx, yy, bz)) == 0)
+                })
+            } else {
+                false
+            };
             let mut sun_burn = if skip_sun_burn {
                 false
-            } else if etype_is(m.etype, "skeleton") {
+            } else if etype_is(m.etype, "skeleton")
+                || etype_is(m.etype, "stray")
+                || etype_is(m.etype, "bogged")
+            {
                 skeleton_burns_in_sun(day, sky_visible, sky_light, has_helmet)
             } else if etype_is(m.etype, "phantom") {
                 phantom_burns_in_sun(day, sky_visible, sky_light)
             } else {
-                etype_is(m.etype, "zombie") && !has_helmet && day && sky_visible && sky_light > 0.5
+                (etype_is(m.etype, "zombie")
+                    || etype_is(m.etype, "drowned")
+                    || etype_is(m.etype, "zombie_villager"))
+                    && !has_helmet
+                    && day
+                    && sky_visible
+                    && sky_light > 0.5
             };
             // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
             // vanilla's "sky visible" verdict is not enough — the sun ray the
@@ -22196,6 +22243,24 @@ fn candle_can_stack_onto(reg: &BReg, state: u32, item_name: &str) -> bool {
             .is_some_and(|c| c < 4)
 }
 
+fn sea_pickle_can_stack_onto(reg: &BReg, state: u32, item_name: &str) -> bool {
+    item_name == "sea_pickle"
+        && reg.name_of(state) == "minecraft:sea_pickle"
+        && reg
+            .get_prop(state, "pickles")
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|p| p < 4)
+}
+
+fn pink_petals_can_stack_onto(reg: &BReg, state: u32, item_name: &str) -> bool {
+    item_name == "pink_petals"
+        && reg.name_of(state) == "minecraft:pink_petals"
+        && reg
+            .get_prop(state, "flower_amount")
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_some_and(|f| f < 4)
+}
+
 fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Option<PlacementCtx> {
     let (x, y, z) = ctx.clicked;
     let clicked = block_at_dim(ctx.dim, x, y, z);
@@ -22204,6 +22269,8 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
     let snow_stack = snow_can_stack_onto(reg, clicked, item_name, ctx.face);
     let egg_stack = turtle_egg_can_stack_onto(reg, clicked, item_name);
     let candle_stack = !ctx.sneaking && candle_can_stack_onto(reg, clicked, item_name);
+    let pickle_stack = !ctx.sneaking && sea_pickle_can_stack_onto(reg, clicked, item_name);
+    let petals_stack = !ctx.sneaking && pink_petals_can_stack_onto(reg, clicked, item_name);
     let snow_full = item_name == "snow"
         && reg.name_of(clicked) == "minecraft:snow"
         && reg
@@ -22215,6 +22282,8 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
         || snow_stack
         || egg_stack
         || candle_stack
+        || pickle_stack
+        || petals_stack
         || (!snow_full && reg.is_replaceable(clicked))
     {
         ctx.target = ctx.clicked;
@@ -22226,6 +22295,8 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
         && !snow_stack
         && !egg_stack
         && !candle_stack
+        && !pickle_stack
+        && !petals_stack
         && !reg.is_replaceable(ctx.target_old)
     {
         return Some(ctx); // occupied target: attempt, no write
@@ -22808,7 +22879,33 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
         st = reg.with_prop(st, "lit", &lit);
         st = reg.with_prop(st, "waterlogged", &waterlogged);
     } else if n == "sea_pickle" {
-        st = reg.with_prop(st, "pickles", "1");
+        let (pickles, waterlogged) = if reg.name_of(ctx.target_old) == "minecraft:sea_pickle" {
+            let cur = reg
+                .get_prop(ctx.target_old, "pickles")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1);
+            let wl = reg
+                .get_prop(ctx.target_old, "waterlogged")
+                .unwrap_or_else(|| "false".to_string());
+            ((cur + 1).min(4), wl)
+        } else {
+            let wl = reg
+                .get_prop(st, "waterlogged")
+                .unwrap_or_else(|| "false".to_string());
+            (1, wl)
+        };
+        st = reg.with_prop(st, "pickles", &pickles.to_string());
+        st = reg.with_prop(st, "waterlogged", &waterlogged);
+    } else if n == "pink_petals" {
+        if reg.name_of(ctx.target_old) == "minecraft:pink_petals" {
+            let cur = reg
+                .get_prop(ctx.target_old, "flower_amount")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1);
+            st = reg.with_prop(ctx.target_old, "flower_amount", &(cur + 1).min(4).to_string());
+        } else {
+            st = reg.with_prop(st, "flower_amount", "1");
+        }
     } else if n == "turtle_egg" {
         let (eggs, hatch) = if reg.name_of(ctx.target_old) == "minecraft:turtle_egg" {
             let cur = reg
@@ -23086,8 +23183,26 @@ fn try_live_block_placement(
         return false;
     };
     let game_mode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
-    if game_mode == 2 || game_mode == 3 {
+    if game_mode == 3 {
         return true;
+    }
+    if game_mode == 2 {
+        let held_stack = c
+            .inv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&held_player_menu_slot(held))
+            .cloned()
+            .unwrap_or((0, 0, Vec::new()));
+        let clicked_for_adv = block_at_dim(dim, x, y, z);
+        if !adventure_stack_allows(
+            reg,
+            AdventureTarget::at(clicked_for_adv, dim, x, y, z),
+            &held_stack,
+            COMP_CAN_PLACE_ON,
+        ) {
+            return true;
+        }
     }
     // The slab-absorb special case writes `double` over the clicked cell.
     let (tx, ty, tz) = ctx.target;
@@ -23142,6 +23257,8 @@ fn try_live_block_placement(
         && !snow_can_stack_onto(reg, ctx.target_old, item_name, ctx.face)
         && !turtle_egg_can_stack_onto(reg, ctx.target_old, item_name)
         && !candle_can_stack_onto(reg, ctx.target_old, item_name)
+        && !sea_pickle_can_stack_onto(reg, ctx.target_old, item_name)
+        && !pink_petals_can_stack_onto(reg, ctx.target_old, item_name)
     {
         // Occupied target: `ac_check_place` flags "target occupied" under a
         // live policy; under `off` the legacy path's unconditional write is the
@@ -23802,6 +23919,13 @@ fn falling_tick() {
                             }
                         }
                     }
+                } else if matches!(
+                    reg.name_of(fa.state),
+                    "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
+                ) {
+                    // Vanilla `BrushableBlock.onBrokenAfterFall`: suspicious sand/gravel
+                    // shatters on landing without placing a block or dropping an item.
+                    anvil_shattered = true;
                 } else if reg.name_of(fa.state) == "minecraft:pointed_dripstone" {
                     let fall_dist = (start_y - top as f64).max(0.0);
                     let steps = (fall_dist - 1.0).ceil() as i32;
@@ -24023,6 +24147,11 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
                             | "minecraft:rooted_dirt"
                             | "minecraft:grass_block"
                     ))
+        }
+        "minecraft:snow" => {
+            toward == 0
+                && !reg.is_face_sturdy(support, 1, crate::block_registry::Support::Full)
+                && reg.name_of(support) != "minecraft:snow"
         }
         _ => false,
     }
@@ -39075,6 +39204,13 @@ mod mineshaft_runtime_tests {
             mob.dim == DimId::End && mob.etype == name_to_etype("shulker").unwrap()
         }));
         let brushable_pos = (6, 64, 0);
+        set_block_dim(
+            DimId::End,
+            brushable_pos.0,
+            brushable_pos.1 - 1,
+            brushable_pos.2,
+            name_to_state("stone").unwrap(),
+        );
         set_block_dim(
             DimId::End,
             brushable_pos.0,
