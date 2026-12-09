@@ -4781,10 +4781,6 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
             }
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, stage);
         }
-        if elapsed_ticks >= required_ticks {
-            *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            finish_block_break(c, dim, x, y, z, dig.state);
-        }
     }
 }
 

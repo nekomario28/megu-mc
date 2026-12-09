@@ -1370,27 +1370,30 @@ fn drop_spawn_scattered(
     thrower: Option<[u8; 16]>,
 ) -> i32 {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(
-        Drop {
-            eid,
-            x,
-            y,
-            z,
-            item,
-            cnt,
-            comps,
-            age,
-            target,
-            thrower,
-        }
-        .world_scatter(dim),
-    );
+    let drop = Drop {
+        eid,
+        x,
+        y,
+        z,
+        item,
+        cnt,
+        comps,
+        age,
+        target,
+        thrower,
+    }
+    .world_scatter(dim);
+    drops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(drop.clone());
     note_drop_dim(eid, dim);
     mark_drops_merge_dirty();
     drop_pending()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
+    broadcast_drop_spawn_to_dim(dim, &drop);
     eid
 }
 
@@ -11611,6 +11614,35 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         );
                     }
                 }
+                COMP_BANNER_PATTERNS => {
+                    let layers = decode_banner_layers(data);
+                    let mut list = Vec::with_capacity(layers.len());
+                    for layer in layers {
+                        let Some(cname) = base_color_name_for_id(i64::from(layer.color)) else {
+                            continue;
+                        };
+                        let pattern_id = if layer.pattern.contains(':') {
+                            layer.pattern
+                        } else {
+                            format!("minecraft:{}", layer.pattern)
+                        };
+                        let mut entry_fields = std::collections::BTreeMap::new();
+                        entry_fields.insert(
+                            NbtString::text("color"),
+                            Tag::String(NbtString::text(cname)),
+                        );
+                        entry_fields.insert(
+                            NbtString::text("pattern"),
+                            Tag::String(NbtString::text(&pattern_id)),
+                        );
+                        list.push(Tag::Compound(entry_fields));
+                    }
+                    let kind = if list.is_empty() { 0 } else { 10 };
+                    comp_map.insert(
+                        NbtString::text("minecraft:banner_patterns"),
+                        Tag::List(kind, list),
+                    );
+                }
                 COMP_NOTE_BLOCK_SOUND => {
                     let mut p = 0;
                     if let Some(sound) = comp_read_string(data, &mut p) {
@@ -19485,11 +19517,8 @@ fn live_menu_connection(c: &Client) -> Option<Arc<LiveMenuConnection>> {
         .get(&c.eid)
         .map(|session| Arc::clone(&session.menus))?;
     if let Some(saved) = saved_player_enchantment_seed(&c.uuid) {
-        let uuid_seed = i32::from_be_bytes(c.uuid[..4].try_into().unwrap_or([0; 4]));
         let mut seed = connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
-        if *seed == uuid_seed {
-            *seed = saved;
-        }
+        *seed = saved;
     }
     Some(connection)
 }
@@ -20012,11 +20041,8 @@ fn live_banner_pattern_order() -> Arc<[String]> {
 // Read the banner's banner_patterns component into menu layers. Inline
 // (non-registry) pattern definitions keep their asset id as the pattern name,
 // which re-encodes inline.
-fn live_banner_layers(stack: &Stack) -> Vec<BannerLayer> {
+fn decode_banner_layers(mut data: &[u8]) -> Vec<BannerLayer> {
     let mut layers = Vec::new();
-    let Some(mut data) = comp_get(&stack.2, COMP_BANNER_PATTERNS) else {
-        return layers;
-    };
     let Some(count) = read_protocol_i32(&mut data) else {
         return layers;
     };
@@ -20051,6 +20077,13 @@ fn live_banner_layers(stack: &Stack) -> Vec<BannerLayer> {
         });
     }
     layers
+}
+
+fn live_banner_layers(stack: &Stack) -> Vec<BannerLayer> {
+    let Some(data) = comp_get(&stack.2, COMP_BANNER_PATTERNS) else {
+        return Vec::new();
+    };
+    decode_banner_layers(data)
 }
 
 fn live_banner_patterns_data(layers: &[BannerLayer]) -> Vec<u8> {
@@ -21417,7 +21450,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 })
             }),
             LiveMenu::Loom(menu) => {
-                let result = menu.result();
+                let result = live_loom_result(menu);
                 if result.1 != 0 && receive(&result) {
                     menu.take_result().map(|(mut output, layers)| {
                         comp_set(

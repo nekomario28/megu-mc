@@ -4184,14 +4184,12 @@ impl EquineKind {
 
     /// `AbstractChestedHorse`: donkeys, mules and llamas take a chest; horses
     /// take body armor instead.
-    #[cfg(test)]
     fn can_carry_chest(self) -> bool {
         matches!(self, Self::Donkey | Self::Mule | Self::Llama)
     }
 
     /// `isSaddleable`: horses, donkeys and mules take a saddle. Llamas can
     /// never be saddled in vanilla — their body slot accepts carpets instead.
-    #[cfg(test)]
     fn can_wear_saddle(self) -> bool {
         matches!(self, Self::Horse | Self::Donkey | Self::Mule)
     }
@@ -4313,16 +4311,13 @@ struct EquineState {
     owner: Option<[u8; 16]>,
     /// Vanilla `temper`; `modify_temper` clamps to `0..=kind.max_temper()`.
     temper: i32,
-    #[cfg(test)]
     saddled: bool,
-    #[cfg(test)]
     chested: bool,
     /// Horse body armor: 0 none, 1 leather, 2 iron, 3 gold, 4 diamond.
     #[cfg(test)]
     armor_tier: u8,
     /// Vanilla `Llama.strength` clamped to `1..=5` (`Llama.setStrength`); the
     /// chest inventory is `3 * strength` columns. Always `0` on non-llamas.
-    #[cfg(test)]
     llama_strength: u8,
     /// Wool carpet on a llama's body slot (`0..=15` dye index). Vanilla has
     /// no carpet slot on Horse/Donkey/Mule, so it is always `None` there.
@@ -4331,7 +4326,6 @@ struct EquineState {
     /// `AbstractChestedHorse.inventory`: the chest contents, allocated only
     /// while `chested` — 15 slots on donkey/mule, `3 * llama_strength` on a
     /// llama, always empty on a horse (which cannot carry a chest).
-    #[cfg(test)]
     chest_slots: Vec<Option<(String, u8)>>,
     jump_strength: f64,
     move_speed: f64,
@@ -4364,17 +4358,13 @@ impl EquineState {
             tamed: false,
             owner: None,
             temper: 0,
-            #[cfg(test)]
             saddled: false,
-            #[cfg(test)]
             chested: false,
             #[cfg(test)]
             armor_tier: 0,
-            #[cfg(test)]
             llama_strength: if kind == EquineKind::Llama { 1 } else { 0 },
             #[cfg(test)]
             carpet_color: None,
-            #[cfg(test)]
             chest_slots: Vec::new(),
             jump_strength: 0.7,
             move_speed: 0.225,
@@ -4406,7 +4396,6 @@ impl EquineState {
         state
     }
 
-    #[cfg(test)]
     fn is_baby(&self) -> bool {
         self.age_ticks < 0
     }
@@ -4501,7 +4490,6 @@ impl EquineState {
     /// The live `AbstractChestedHorse` chest column count for this kind:
     /// 15 on donkey/mule (`AbstractChestedHorse.getInventoryColumns`), the
     /// llama's `3 * strength` (`Llama.getInventorySize`), 0 on a horse.
-    #[cfg(test)]
     fn chest_capacity(&self) -> usize {
         match self.kind {
             EquineKind::Donkey | EquineKind::Mule => 15,
@@ -4529,7 +4517,6 @@ impl EquineState {
     /// `isSaddleable` + `equipSaddle`: tamed adult of a saddle-wearing kind
     /// without a saddle already. Llamas have no saddle slot — a tamed llama
     /// still refuses a saddle exactly like vanilla.
-    #[cfg(test)]
     fn equip_saddle(&mut self) -> bool {
         if !(self.kind.can_wear_saddle() && self.tamed && !self.is_baby() && !self.saddled) {
             return false;
@@ -4542,7 +4529,6 @@ impl EquineState {
     /// a chested kind only. Success allocates the exact vanilla slot count —
     /// a second chest is refused before anything is allocated, so the chest
     /// inventory can never be duplicated or re-created over live contents.
-    #[cfg(test)]
     fn equip_chest(&mut self) -> bool {
         if !(self.kind.can_carry_chest()
             && self.tamed

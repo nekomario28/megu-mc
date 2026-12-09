@@ -3769,6 +3769,182 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     _ => {}
                 }
             }
+            // Serialize authoritative live side-table state into entity NBT so
+            // `/data get entity` reflects live shearing, dyeing, naming, collars,
+            // saddles, chests, and mob equipment rather than stale spawn defaults.
+            if let Some(custom_name) = mob_custom_names()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .cloned()
+            {
+                let json = canonical_json_text_component(&custom_name);
+                put("CustomName", ExecTag::String(NbtString::text(&json)));
+            }
+            if is_living {
+                let live_eq = mob_equipment()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&mob.eid)
+                    .cloned();
+                if let Some(eq) = live_eq {
+                    let hand_slots = [EquipmentSlot::MainHand, EquipmentSlot::OffHand];
+                    let armor_slots = [
+                        EquipmentSlot::Feet,
+                        EquipmentSlot::Legs,
+                        EquipmentSlot::Chest,
+                        EquipmentSlot::Head,
+                    ];
+                    if hand_slots.iter().any(|&s| eq.get(s).1 > 0) {
+                        put(
+                            "HandItems",
+                            ExecTag::List(
+                                10,
+                                hand_slots
+                                    .iter()
+                                    .map(|&s| {
+                                        data_item_nbt(Some(eq.get(s)))
+                                            .unwrap_or_else(data_empty_item)
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if armor_slots.iter().any(|&s| eq.get(s).1 > 0) {
+                        put(
+                            "ArmorItems",
+                            ExecTag::List(
+                                10,
+                                armor_slots
+                                    .iter()
+                                    .map(|&s| {
+                                        data_item_nbt(Some(eq.get(s)))
+                                            .unwrap_or_else(data_empty_item)
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(spec_name) = spec.map(|s| s.name) {
+                match spec_name {
+                    "minecraft:sheep" => {
+                        if let Some(color) = w1_wool_colors()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&mob.eid)
+                            .copied()
+                        {
+                            put("Color", ExecTag::Byte(color as i8));
+                        }
+                        let is_sheared = sheared()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&mob.eid);
+                        put("Sheared", ExecTag::Byte(i8::from(is_sheared)));
+                    }
+                    "minecraft:wolf" | "minecraft:cat" => {
+                        let pet_info = live_mob_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&mob.eid)
+                            .and_then(|state| match &state.behavior {
+                                Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
+                                    Some((pet.collar_color, pet.sitting))
+                                }
+                                _ => None,
+                            });
+                        if let Some((collar_color, sitting)) = pet_info {
+                            put("CollarColor", ExecTag::Byte(collar_color as i8));
+                            put("Sitting", ExecTag::Byte(i8::from(sitting)));
+                        }
+                    }
+                    "minecraft:snow_golem" => {
+                        let has_pumpkin = snow_golem_pumpkin_byte(mob.eid) != 0;
+                        put("Pumpkin", ExecTag::Byte(i8::from(has_pumpkin)));
+                    }
+                    "minecraft:bogged" => {
+                        put("sheared", ExecTag::Byte(i8::from(is_bogged_sheared(mob.eid))));
+                    }
+                    "minecraft:pig" | "minecraft:strider" => {
+                        put("Saddle", ExecTag::Byte(i8::from(is_mob_saddled(mob.eid))));
+                    }
+                    "minecraft:horse"
+                    | "minecraft:donkey"
+                    | "minecraft:mule"
+                    | "minecraft:camel"
+                    | "minecraft:skeleton_horse"
+                    | "minecraft:zombie_horse"
+                    | "minecraft:llama"
+                    | "minecraft:trader_llama" => {
+                        let equine_flags = live_native_utility_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&mob.eid)
+                            .and_then(|state| match state {
+                                NativeUtilityState::Equine(eq) => Some((
+                                    eq.tamed,
+                                    eq.saddled,
+                                    eq.chested,
+                                    eq.chest_slots.clone(),
+                                )),
+                                _ => None,
+                            });
+                        let saddled = is_mob_saddled(mob.eid)
+                            || equine_flags.as_ref().is_some_and(|(_, s, _, _)| *s);
+                        if saddled
+                            && !matches!(
+                                spec_name,
+                                "minecraft:llama" | "minecraft:trader_llama"
+                            )
+                        {
+                            put(
+                                "SaddleItem",
+                                execute_nbt_compound([
+                                    ("count", ExecTag::Int(1)),
+                                    (
+                                        "id",
+                                        ExecTag::String(NbtString::text("minecraft:saddle")),
+                                    ),
+                                ]),
+                            );
+                        }
+                        if matches!(
+                            spec_name,
+                            "minecraft:llama"
+                                | "minecraft:trader_llama"
+                                | "minecraft:donkey"
+                                | "minecraft:mule"
+                        ) {
+                            let chested = equine_flags.as_ref().is_some_and(|(_, _, c, _)| *c);
+                            put("ChestedHorse", ExecTag::Byte(i8::from(chested)));
+                            if chested {
+                                let items: Vec<ExecTag> = equine_flags
+                                    .as_ref()
+                                    .map(|(_, _, _, slots)| {
+                                        slots
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, s)| {
+                                                s.as_ref().map(|(id, count)| {
+                                                    execute_nbt_compound([
+                                                        ("Slot", ExecTag::Byte((i + 2) as i8)),
+                                                        ("count", ExecTag::Int(i32::from(*count))),
+                                                        ("id", ExecTag::String(NbtString::text(id))),
+                                                    ])
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                put("Items", ExecTag::List(10, items));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         ExecuteEntity::Other { .. } => {
             put(

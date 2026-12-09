@@ -309,7 +309,6 @@ impl WorldBorderState {
         (x - min_x).min(max_x - x).min(z - min_z).min(max_z - z)
     }
 
-    #[cfg(test)]
     fn border_damage_for_pos(&self, x: f64, z: f64, now_ms: u64) -> f32 {
         let distance = self.distance_to_border(x, z, now_ms);
         if distance < -self.damage_safe_zone && self.damage_per_block > 0.0 {

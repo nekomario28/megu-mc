@@ -12255,7 +12255,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let cls: Vec<Arc<Client>> = client_snapshot();
                     if let Some(c) = cls.iter().find(|c| c.eid == eid) {
                         c.generic_kill_pending.store(true, Ordering::SeqCst);
-                        let _ = live_typed_damage(c, f32::MAX, "generic_kill");
+                        if live_typed_damage(c, f32::MAX, "generic_kill")
+                            .is_some_and(|hp| hp <= 0.0)
+                        {
+                            drop_player_items_on_death(c);
+                        }
                         killed += 1;
                     } else if remove_non_mob_entity_by_eid(eid) {
                         killed += 1;
@@ -12928,9 +12932,60 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         }
                         let cnt = raw_cnt.min(u32::from(u8::MAX)) as u8;
                         let mut done = 0;
+                        let mob_eq_slot = match slot_sp {
+                            "weapon.mainhand" | "weapon" => Some(EquipmentSlot::MainHand),
+                            "weapon.offhand" => Some(EquipmentSlot::OffHand),
+                            "armor.feet" => Some(EquipmentSlot::Feet),
+                            "armor.legs" => Some(EquipmentSlot::Legs),
+                            "armor.chest" => Some(EquipmentSlot::Chest),
+                            "armor.head" => Some(EquipmentSlot::Head),
+                            _ => None,
+                        };
                         {
                             let cls: Vec<Arc<Client>> = client_snapshot();
                             for t in &tgts {
+                                if let Some(mob_eid) =
+                                    t.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
+                                {
+                                    let Some(eq_slot) = mob_eq_slot else { continue };
+                                    let mob = mobs()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .iter()
+                                        .find(|m| m.eid == mob_eid)
+                                        .cloned();
+                                    let Some(mob) = mob else { continue };
+                                    let spec_name = entity_spec_by_id(mob.etype)
+                                        .map(|spec| spec.name)
+                                        .unwrap_or("");
+                                    let new_stack = if item == 0 || cnt == 0 {
+                                        (0, 0, Vec::new())
+                                    } else {
+                                        (item, cnt, comps.clone())
+                                    };
+                                    let (before, after) = {
+                                        let mut equipment = mob_equipment()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let entry = equipment.entry(mob.eid).or_insert_with(|| {
+                                            default_mob_equipment(
+                                                spec_name,
+                                                DIFFICULTY.load(Ordering::Relaxed),
+                                                world_rng::next_u64(),
+                                            )
+                                        });
+                                        let before = entry.clone();
+                                        entry.set(eq_slot, new_stack);
+                                        (before, entry.clone())
+                                    };
+                                    if let Some(pkt) =
+                                        encode_set_equipment_changes(mob.eid, &before, &after)
+                                    {
+                                        broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                                    }
+                                    done += 1;
+                                    continue;
+                                }
                                 let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
                                 let Some(slot) = slot_of(slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner())) else { continue };
                                 {

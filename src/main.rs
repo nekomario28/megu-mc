@@ -1571,23 +1571,10 @@ fn weather_command_apply(mode: &str, duration: i32) {
     weather_mirror(&w);
     drop(w);
     // §5.2①: weather is serialized world state — a command is a save payload change.
+    // Vanilla `WeatherCommand` only updates `ServerLevelData` timers; `weather_tick_once`
+    // (`ServerLevel.advanceWeatherCycle`) drives the gradual rain/thunder level ramps
+    // and emits `START_RAINING`/`STOP_RAINING` when `rainLevel` crosses 0.2.
     note_world_persist_dirty();
-    let thunder_level = if mode == "thunder" { 1.0f32 } else { 0.0f32 };
-    let code = if mode == "clear" {
-        megu_core::world_cycle::GAME_EVENT_STOP_RAINING
-    } else {
-        megu_core::world_cycle::GAME_EVENT_START_RAINING
-    };
-    broadcast(-1, move |_c| {
-        let mut p = vec![megu_core::world_cycle::GAME_EVENT_THUNDER_LEVEL_CHANGE];
-        p.extend_from_slice(&thunder_level.to_be_bytes());
-        (0x22, p)
-    });
-    broadcast(-1, move |_c| {
-        let mut p = vec![code];
-        p.extend_from_slice(&0f32.to_be_bytes());
-        (0x22, p)
-    });
 }
 
 /// Lightning-rod positions, registered on the block write paths so
@@ -2599,6 +2586,22 @@ fn tick_environment_players(
                         drop(h);
                         if live_env_damage(c, 0.5, "sweet_berry_bush").is_some() {
                             lethal_damage_type = Some("sweet_berry_bush");
+                            dirty = true;
+                        }
+                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                    // Vanilla 1.21.1 `LivingEntity.baseTick` world-border damage:
+                    // survival/adventure players outside `border + damage_safe_zone`
+                    // take `max(1, floor((dist - safe_zone) * damage_per_block))`
+                    // `outside_border` damage gated by hurt invulnerability.
+                    let wb_dmg = world_border()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .border_damage_for_pos(px, pz, border_now_ms());
+                    if wb_dmg > 0.0 {
+                        drop(h);
+                        if live_env_damage(c, wb_dmg, "outside_border").is_some() {
+                            lethal_damage_type = Some("outside_border");
                             dirty = true;
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
@@ -7979,9 +7982,11 @@ fn is_mob_saddled(eid: i32) -> bool {
         .contains(&eid)
 }
 
-/// Vanilla 1.21.1 `SaddleItem.interactLivingEntity` -> `Saddleable.equipSaddle`:
-/// right-clicking an alive, adult, unsaddled `pig` (meta 17) or `strider`
-/// (meta 19) with `minecraft:saddle` equips the saddle and consumes 1 saddle.
+/// Vanilla 1.21.1 `SaddleItem.interactLivingEntity` -> `Saddleable.equipSaddle`
+/// plus `AbstractChestedHorse.mobInteract` chest equipping:
+/// - `minecraft:saddle` on alive, adult, unsaddled `pig` (meta 17), `strider` (meta 19),
+///   or tamed `horse`/`donkey`/`mule`/`camel`/`skeleton_horse`/`zombie_horse` (flags meta 17 bit 0x04)
+/// - `minecraft:chest` on alive, adult, tamed, unchested `llama`/`trader_llama`/`donkey`/`mule` (meta 19)
 fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
         return false;
@@ -7993,7 +7998,8 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
-    if item_to_name(held_id) != Some("saddle") {
+    let held_name = item_to_name(held_id);
+    if !matches!(held_name, Some("saddle") | Some("chest")) {
         return false;
     }
     let mob = mobs()
@@ -8003,11 +8009,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         .find(|m| m.eid == target)
         .cloned();
     let Some(mob) = mob else { return false };
-    let Some((meta_idx, sound)) = entity_spec_by_id(mob.etype).and_then(|spec| match spec.name {
-        "minecraft:pig" => Some((17u8, "entity.pig.saddle")),
-        "minecraft:strider" => Some((19u8, "entity.strider.saddle")),
-        _ => None,
-    }) else {
+    let Some(spec_name) = entity_spec_by_id(mob.etype).map(|spec| spec.name) else {
         return false;
     };
     if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
@@ -8021,6 +8023,111 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     if is_baby {
         return false;
     }
+    if held_name == Some("chest") {
+        let Some(kind) = equine_kind_of(mob.etype).filter(|k| k.can_carry_chest()) else {
+            return false;
+        };
+        let extra_tamed = {
+            let key = format!("e:{target}");
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .and_then(|tag| tag.get("Tame"))
+                .and_then(data_nbt_f64)
+                .is_some_and(|v| v != 0.0)
+        };
+        let equipped = {
+            let mut states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(target).or_insert_with(|| {
+                let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
+                let mut eq = EquineState::spawned(
+                    kind,
+                    [roll(), roll(), roll()],
+                    [roll(), roll(), roll()],
+                    [roll(), roll()],
+                );
+                eq.tamed = extra_tamed;
+                NativeUtilityState::Equine(eq)
+            });
+            match state {
+                NativeUtilityState::Equine(equine) => {
+                    if extra_tamed {
+                        equine.tamed = true;
+                    }
+                    equine.equip_chest()
+                }
+                _ => false,
+            }
+        };
+        if !equipped {
+            return false;
+        }
+        broadcast_mob_meta(target, 19, MetaValue::Boolean(true));
+        let sound = if matches!(spec_name, "minecraft:llama" | "minecraft:trader_llama") {
+            "entity.llama.chest"
+        } else {
+            "entity.donkey.chest"
+        };
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+        consume_one_item(client, slot);
+        return true;
+    }
+    if let Some((meta_idx, sound)) = match spec_name {
+        "minecraft:pig" => Some((17u8, "entity.pig.saddle")),
+        "minecraft:strider" => Some((19u8, "entity.strider.saddle")),
+        _ => None,
+    } {
+        let newly_saddled = {
+            let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&target) {
+                return false;
+            }
+            guard.insert(target)
+        };
+        if !newly_saddled {
+            return false;
+        }
+        broadcast_mob_meta(target, meta_idx, MetaValue::Boolean(true));
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+        consume_one_item(client, slot);
+        return true;
+    }
+    let is_saddleable_mount = matches!(
+        spec_name,
+        "minecraft:horse"
+            | "minecraft:donkey"
+            | "minecraft:mule"
+            | "minecraft:camel"
+            | "minecraft:skeleton_horse"
+            | "minecraft:zombie_horse"
+    );
+    if !is_saddleable_mount {
+        return false;
+    }
+    let is_camel = spec_name == "minecraft:camel";
+    let extra_tamed = {
+        let key = format!("e:{target}");
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|tag| tag.get("Tame"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0)
+    };
+    let equine_tamed = live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target)
+        .is_some_and(|state| matches!(state, NativeUtilityState::Equine(eq) if eq.tamed));
+    if !(is_camel || extra_tamed || equine_tamed) {
+        return false;
+    }
     let newly_saddled = {
         let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&target) {
@@ -8031,7 +8138,33 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     if !newly_saddled {
         return false;
     }
-    broadcast_mob_meta(target, meta_idx, MetaValue::Boolean(true));
+    if let Some(kind) = equine_kind_of(mob.etype) {
+        let mut states = live_native_utility_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = states.entry(target).or_insert_with(|| {
+            let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
+            let mut eq = EquineState::spawned(
+                kind,
+                [roll(), roll(), roll()],
+                [roll(), roll(), roll()],
+                [roll(), roll()],
+            );
+            eq.tamed = true;
+            NativeUtilityState::Equine(eq)
+        });
+        if let NativeUtilityState::Equine(equine) = state {
+            equine.tamed = true;
+            let _ = equine.equip_saddle();
+        }
+    }
+    // `AbstractHorse` flags byte (meta 17): 0x02 = tamed, 0x04 = saddled.
+    broadcast_mob_meta(target, 17, MetaValue::Byte(0x02 | 0x04));
+    let sound = if is_camel {
+        "entity.camel.saddle"
+    } else {
+        "entity.horse.saddle"
+    };
     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
     consume_one_item(client, slot);
@@ -9695,7 +9828,10 @@ fn commit_live_mob_dimension(
                     )
                 })
         };
-        let skip_sun_burn = is_no_ai || is_invulnerable;
+        // Vanilla 1.21.1 `Zombie.aiStep`/`AbstractSkeleton.aiStep`: `NoAI:1b`
+        // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
+        // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
+        let skip_sun_burn = is_invulnerable;
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -21711,6 +21847,27 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
                     || up_sturdy(below))
         }
         "minecraft:sugar_cane" => sugar_cane_can_survive(reg, dim, tx, ty, tz),
+        "minecraft:nether_wart" => reg.name_of(below) == "minecraft:soul_sand",
+        "minecraft:chorus_flower" => {
+            let below_name = reg.name_of(below);
+            if matches!(below_name, "minecraft:end_stone" | "minecraft:chorus_plant") {
+                true
+            } else if reg.is_air(below) {
+                let mut chorus_neighbors = 0u8;
+                let mut non_air_neighbors = 0u8;
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nst = block_at_dim(dim, tx + dx, ty, tz + dz);
+                    if reg.name_of(nst) == "minecraft:chorus_plant" {
+                        chorus_neighbors += 1;
+                    } else if !reg.is_air(nst) {
+                        non_air_neighbors += 1;
+                    }
+                }
+                chorus_neighbors == 1 && non_air_neighbors == 0
+            } else {
+                false
+            }
+        }
         "minecraft:redstone_wire" | "minecraft:repeater" | "minecraft:comparator" => {
             up_sturdy(below) || reg.name_of(below) == "minecraft:hopper"
         }

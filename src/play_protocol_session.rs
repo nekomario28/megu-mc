@@ -1680,9 +1680,8 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
                         active: Mutex::new(None),
                         next_id: std::sync::atomic::AtomicU8::new(4),
                         enchantment_seed: Mutex::new(
-                            saved_player_enchantment_seed(&me.uuid).unwrap_or_else(|| {
-                                i32::from_be_bytes(me.uuid[..4].try_into().unwrap())
-                            }),
+                            saved_player_enchantment_seed(&me.uuid)
+                                .unwrap_or_else(|| world_rng::next_u64() as i32),
                         ),
                     }),
                 },
