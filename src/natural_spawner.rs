@@ -1946,7 +1946,8 @@ fn with_spawn_scratch<R>(f: impl FnOnce(&mut SpawnTickScratch) -> R) -> R {
 /// Maximum materialized chunks probed per game tick during the continuous
 /// per-tick Overworld hostile spawn cadence, keeping tick work bounded while
 /// rotating evenly across the full ticket area.
-const HOSTILE_CHUNKS_PER_TICK: usize = 16;
+const HOSTILE_CHUNKS_PER_TICK: usize = 24;
+const PASSIVE_CHUNKS_PER_TICK: usize = 16;
 
 fn spawn_nightly_hostile(tick: u64) {
     with_spawn_scratch(|scratch| {
@@ -2226,6 +2227,16 @@ pub(crate) fn spawn_natural_category_scratch(
     category: MobCategory,
     tick: u64,
 ) -> usize {
+    spawn_natural_category_scratch_bounded(clients, dim, category, tick, None)
+}
+
+fn spawn_natural_category_scratch_bounded(
+    clients: &[Arc<Client>],
+    dim: DimId,
+    category: MobCategory,
+    tick: u64,
+    max_chunks: Option<usize>,
+) -> usize {
     if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1
         || (category == MobCategory::Monster && DIFFICULTY.load(Ordering::Relaxed) == 0)
         || (category == MobCategory::Creature && !tick.is_multiple_of(server_ticks(400)))
@@ -2304,6 +2315,15 @@ pub(crate) fn spawn_natural_category_scratch(
             census.push((spec.name, pos));
         }
     }
+    // Skip biome spawn-cost construction and chunk iteration immediately when
+    // the category is already at its global cap.
+    if !can_spawn_for_category(
+        category,
+        caps.counts[category.index()],
+        spawn_chunks.len() as u32,
+    ) {
+        return 0;
+    }
     let mut costs = SpawnCostState::from_existing(census.iter().copied(), |pos, chunk| {
         if !spawn_chunks.contains(&chunk) {
             return None;
@@ -2337,6 +2357,16 @@ pub(crate) fn spawn_natural_category_scratch(
     let mut spawned_total = 0usize;
     let mut sorted_chunks: Vec<(i32, i32)> = spawn_chunks.iter().copied().collect();
     sorted_chunks.sort_unstable();
+    if let Some(limit) = max_chunks {
+        if sorted_chunks.len() > limit {
+            let offset = (tick as usize)
+                .wrapping_mul(limit)
+                .wrapping_add(category.index() * 7)
+                % sorted_chunks.len();
+            sorted_chunks.rotate_left(offset);
+            sorted_chunks.truncate(limit);
+        }
+    }
     for &(cx, cz) in &sorted_chunks {
         // `spawnForChunk` reads the caps once per (chunk, category); a pack the
         // gate admits then fills past the cap inside this chunk.
@@ -2954,27 +2984,34 @@ pub(crate) fn live_overworld_passive_spawn_tick(tick: u64) {
     // Run the bounded per-tick hostile attempt pass every game tick (matching
     // vanilla's per-tick Monster cadence instead of waiting 200 ticks).
     live_hostile_spawn_tick_dim(tick, DimId::Overworld);
-    let creature_tick = tick.is_multiple_of(server_ticks(400));
-    let ambient_tick = tick.is_multiple_of(server_ticks(200));
-    if !creature_tick && !ambient_tick {
-        return;
-    }
     let clients = client_snapshot();
     if clients.is_empty() {
         return;
     }
-    if ambient_tick {
-        for category in [
-            MobCategory::Ambient,
-            MobCategory::Axolotls,
-            MobCategory::UndergroundWaterCreature,
-        ] {
-            spawn_natural_category_scratch(&clients, DimId::Overworld, category, tick);
-        }
+    // Rotate the 5 non-Creature passive categories across ticks (1 category per
+    // tick, 16 chunks/pass = every 0.25s per category) so Ambient/Water/Axolotl
+    // spawning stays active continuously without stalling the 50 ms tick budget.
+    const PASSIVE_CATEGORIES: [MobCategory; 5] = [
+        MobCategory::Ambient,
+        MobCategory::Axolotls,
+        MobCategory::UndergroundWaterCreature,
+        MobCategory::WaterCreature,
+        MobCategory::WaterAmbient,
+    ];
+    let mob_scale = current_load_budget().mob_spawn_scale;
+    if mob_spawn_permitted(3, mob_scale) {
+        let category = PASSIVE_CATEGORIES[(tick as usize) % PASSIVE_CATEGORIES.len()];
+        spawn_natural_category_scratch_bounded(
+            &clients,
+            DimId::Overworld,
+            category,
+            tick,
+            Some(PASSIVE_CHUNKS_PER_TICK),
+        );
     }
     // Vanilla ticks Creature spawning every 400 game ticks independently of
     // any outer phase offset (avoiding the former `1500 % 400 != 0` deadlock).
-    if creature_tick {
+    if tick.is_multiple_of(server_ticks(400)) && mob_spawn_permitted(2, mob_scale) {
         spawn_natural_category_scratch(&clients, DimId::Overworld, MobCategory::Creature, tick);
     }
 }

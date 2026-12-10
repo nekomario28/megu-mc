@@ -18461,7 +18461,7 @@ fn block_at_cached_dim(dim: DimId, x: i32, y: i32, z: i32) -> u32 {
 /// so random ticks and precipitation never trigger synchronous worldgen on the
 /// tick thread for unloaded frontier chunks.
 fn chunk_is_materialized_for_tick(dim: DimId, cx: i32, cz: i32) -> bool {
-    if !worldgen::enabled() {
+    if !worldgen::enabled() || worldgen::world_is_flat() || worldgen::world_is_debug() {
         return true;
     }
     let key = (dim, cx, cz);

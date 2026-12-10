@@ -692,12 +692,20 @@ impl ChunkPacketCache {
         gen: &mut crate::GenSources,
     ) {
         self.sync_generation(generation);
+        // Seed both the requested chunks and their 1-chunk halo so border
+        // chunks receive cached cross-chunk neighbour emitters (e.g. from boot
+        // spawn prewarm) and hit the pre-lit Pass 2 frames on first lookup.
         for &(cx, cz) in coords {
-            if gen.contains_key(&(cx, cz)) {
-                continue;
-            }
-            if let Some(entry) = self.map.get(&(dim, cx, cz, occluded)) {
-                gen.insert((cx, cz), entry.own_emitters.clone());
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    let pos = (cx + dx, cz + dz);
+                    if gen.contains_key(&pos) {
+                        continue;
+                    }
+                    if let Some(entry) = self.map.get(&(dim, pos.0, pos.1, occluded)) {
+                        gen.insert(pos, entry.own_emitters.clone());
+                    }
+                }
             }
         }
     }

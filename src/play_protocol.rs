@@ -10366,6 +10366,13 @@ fn stream_chunks(
     }
     let mut dirty: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     let compression = sock.with(|s| socket_compression(s));
+    // Seed `gen` from already-cached frames (including the 1-chunk halo around
+    // `news` warmed at boot or by peer joins) before lookup so initial join
+    // hits Pass-2 pre-lit frames with full 3x3 cross-chunk block light.
+    chunk_packet_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .seed_emitters(current_gen_seq(), dim, occluded, &news, gen);
     // The default arm builds misses on the bounded async delivery pool: cache
     // hits write immediately, misses build on background workers while earlier
     // frames go out, and the send loop only waits on the chunk it is about to
