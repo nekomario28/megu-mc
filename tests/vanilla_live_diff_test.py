@@ -239,6 +239,65 @@ def command_responses(text, session):
         return [(0x09, _pos_body(9, 80, 8) + vld.vint(7417))]
     if text == "setblock 10 80 8 minecraft:furnace[facing=south,lit=true]":
         return [(0x09, _pos_body(10, 80, 8) + vld.vint(4296))]
+    if text == "setblock 5 80 5 minecraft:redstone_lamp":
+        return [(0x09, _pos_body(5, 80, 5) + vld.vint(7418))]
+    if text == "setblock 6 80 5 minecraft:redstone_block":
+        return [(0x09, _pos_body(6, 80, 5) + vld.vint(9327)),
+                (0x09, _pos_body(5, 80, 5) + vld.vint(7417))]
+    if text == "setblock 6 80 5 minecraft:air":
+        return [(0x09, _pos_body(6, 80, 5) + vld.vint(0)),
+                (0x09, _pos_body(5, 80, 5) + vld.vint(7418))]
+    if text == "setblock 12 80 12 minecraft:water":
+        return [(0x09, _pos_body(12, 80, 12) + vld.vint(80)),
+                (0x09, _pos_body(13, 80, 12) + vld.vint(81))]
+    if text.startswith("bossbar set megu:diff players "):
+        return [(0x0A, bytes(16) + vld.vint(0) + b"\x08\x00\x07DiffBar"
+                 + struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(0) + b"\x00")]
+    if text == "bossbar set megu:diff value 50":
+        return [(0x0A, bytes(16) + vld.vint(2) + struct.pack(">f", 0.5))]
+    if text == "bossbar set megu:diff color green":
+        return [(0x0A, bytes(16) + vld.vint(4) + vld.vint(3) + vld.vint(0))]
+    if text == "bossbar remove megu:diff":
+        return [(0x0A, bytes(16) + vld.vint(1))]
+    if text == "worldborder center 10.5 -19.5":
+        return [(0x4D, struct.pack(">dd", 10.5, -19.5))]
+    if text == "worldborder set 200":
+        return [(0x4F, struct.pack(">d", 200.0))]
+    if text == "worldborder warning distance 12":
+        return [(0x51, vld.vint(12))]
+    if text.startswith("title ") and " times " in text:
+        return [(0x66, struct.pack(">iii", 5, 40, 10))]
+    if text.startswith("title ") and ' title "Hello"' in text:
+        return [(0x65, b"\x08\x00\x05Hello")]
+    if text.startswith("title ") and ' subtitle "World"' in text:
+        return [(0x63, b"\x08\x00\x05World")]
+    if text.startswith("title ") and ' actionbar "Status"' in text:
+        return [(0x4C, b"\x08\x00\x06Status")]
+    if text == "team add diff_t":
+        return [(0x60, vld.mc_string("diff_t") + b"\x00")]
+    if text == "team modify diff_t color gold":
+        return [(0x60, vld.mc_string("diff_t") + b"\x02")]
+    if text.startswith("team join diff_t "):
+        return [(0x60, vld.mc_string("diff_t") + b"\x03")]
+    if text == "team remove diff_t":
+        return [(0x60, vld.mc_string("diff_t") + b"\x01")]
+    if text.startswith("attribute ") and "generic.max_health base set 30" in text:
+        return [(0x75, vld.vint(1) + vld.vint(1) + vld.vint(18)
+                 + struct.pack(">d", 30.0) + vld.vint(0))]
+    if text.startswith("attribute ") and "generic.movement_speed base set 0.2" in text:
+        return [(0x75, vld.vint(1) + vld.vint(1) + vld.vint(21)
+                 + struct.pack(">d", 0.2) + vld.vint(0))]
+    if text.startswith("enchant ") and "sharpness 5" in text:
+        return [(0x15, b"\x00" + vld.vint(2) + struct.pack(">h", 36)
+                 + bytes.fromhex("01c60601000901200501"))]
+    if text.startswith("particle minecraft:flame 0 80 0"):
+        return [(0x29, b"\x00" + struct.pack(">ddd", 0.5, 80.0, 0.5)
+                 + struct.pack(">ffffi", 0.0, 0.0, 0.0, 0.0, 1) + vld.vint(31))]
+    if text.startswith("playsound minecraft:entity.experience_orb.pickup "):
+        return [(0x68, vld.vint(0)
+                 + vld.mc_string("minecraft:entity.experience_orb.pickup")
+                 + b"\x00" + vld.vint(0) + struct.pack(">iiiffq", 4, 640, 4,
+                                                       1.0, 1.0, 0))]
     if text.startswith("give "):
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(838, 1))]
@@ -582,7 +641,16 @@ class DifferentialTest(unittest.TestCase):
             "custom_name_visible_flag_wire",
             "mob_noai_flag_meta_wire",
             "experience_set_and_add_wire",
-            "axolotl_vs_dolphin_air_supply_meta_wire"])
+            "axolotl_vs_dolphin_air_supply_meta_wire",
+            "redstone_lamp_and_block_wire",
+            "fluid_water_spread_wire",
+            "bossbar_lifecycle_wire",
+            "worldborder_wire",
+            "title_subtitle_actionbar_wire",
+            "team_lifecycle_wire",
+            "attribute_base_set_wire",
+            "enchant_structured_component_wire",
+            "particle_and_playsound_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -591,12 +659,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 22)
-        self.assertEqual(report["total"], 22)
+        self.assertEqual(report["matched"], 31)
+        self.assertEqual(report["total"], 31)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 22, repr(report["results"]))
+        self.assertEqual(report["matched"], 31, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -614,7 +682,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 18)
+        self.assertEqual(report["matched"], 27)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

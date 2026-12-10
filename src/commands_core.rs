@@ -9564,6 +9564,18 @@ fn strict_coord(tok: &str, base: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// Vanilla `Vec3Argument.vec3()` (`centerCorrect = true`): absolute X/Z
+/// integer tokens without a decimal point center on the block (`v + 0.5`),
+/// while Y, decimal tokens, and `~`-relative offsets keep their exact value.
+fn strict_coord_centered(tok: &str, base: f64, center: bool) -> Option<f64> {
+    let v = strict_coord(tok, base)?;
+    if center && !tok.starts_with('~') && !tok.contains('.') {
+        Some(v + 0.5)
+    } else {
+        Some(v)
+    }
+}
+
 fn strict_num(tok: &str) -> Option<f64> {
     tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
@@ -9917,9 +9929,9 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
             0 => (ctx.x, ctx.y, ctx.z),
             3 => {
                 let (Some(x), Some(y), Some(z)) = (
-                    strict_coord(rest[0], ctx.x),
-                    strict_coord(rest[1], ctx.y),
-                    strict_coord(rest[2], ctx.z),
+                    strict_coord_centered(rest[0], ctx.x, true),
+                    strict_coord_centered(rest[1], ctx.y, false),
+                    strict_coord_centered(rest[2], ctx.z, true),
                 ) else {
                     return USAGE.into();
                 };
@@ -9935,9 +9947,9 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
             return USAGE.into();
         }
         let (Some(px), Some(py), Some(pz)) = (
-            strict_coord(rest[0], ctx.x),
-            strict_coord(rest[1], ctx.y),
-            strict_coord(rest[2], ctx.z),
+            strict_coord_centered(rest[0], ctx.x, true),
+            strict_coord_centered(rest[1], ctx.y, false),
+            strict_coord_centered(rest[2], ctx.z, true),
         ) else {
             return USAGE.into();
         };
@@ -10067,14 +10079,21 @@ fn playsound_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> S
     let Some(name) = args.first() else {
         return USAGE.into();
     };
-    // `SoundEventArgumentType` resolves a `minecraft:` name against the synced
-    // `sound_event` registry, so an unregistered vanilla name fails the command; a
-    // name from another namespace is a modded event no registry here holds and is
-    // written as the inline direct holder instead of being refused.
-    let mut holder = Vec::new();
-    if write_sound_event_holder(&mut holder, name).is_none() {
+    // Vanilla `PlaySoundCommand.playSound` (`anr.a`) always constructs
+    // `Holder.direct(SoundEvent.createVariableRangeEvent(sound))` — an inline
+    // direct holder (`0`, canonical `namespace:path`, `0` absent fixed range).
+    let (namespace, path) = match name.split_once(':') {
+        Some((ns, p)) => (ns, p),
+        None => ("minecraft", *name),
+    };
+    if namespace == "minecraft" && sound_id(path).is_none() {
         return format!("Unknown sound '{name}'");
     }
+    let canonical_sound = format!("{namespace}:{path}");
+    let mut holder = Vec::new();
+    write_varint(&mut holder, 0);
+    write_str(&mut holder, &canonical_sound);
+    holder.push(0); // no fixed audible range
     let mut i = 1;
     let mut source = "master";
     if let Some(tok) = args.get(i) {
@@ -10114,9 +10133,9 @@ fn playsound_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> S
         (ctx.x, ctx.y, ctx.z, 1.0f64, 1.0f64, 0.0f64)
     } else {
         let (Some(x), Some(y), Some(z)) = (
-            strict_coord(args[i], ctx.x),
-            strict_coord(args[i + 1], ctx.y),
-            strict_coord(args[i + 2], ctx.z),
+            strict_coord_centered(args[i], ctx.x, true),
+            strict_coord_centered(args[i + 1], ctx.y, false),
+            strict_coord_centered(args[i + 2], ctx.z, true),
         ) else {
             return USAGE.into();
         };
@@ -18038,13 +18057,14 @@ mod issue225_parity_tests {
         );
         let (id, payload) = c225_frame(&mut rx).expect("playsound packet");
         assert_eq!(id, 0x68);
-        // [sound varint = registry id + 1][source varint][x,y,z i32*3]
-        // [volume f32][pitch f32][seed i64]
+        // [direct holder: 0, "minecraft:ambient.cave", 0][source varint]
+        // [x,y,z i32*3][volume f32][pitch f32][seed i64]
         let mut body = payload.as_slice();
-        // `ambient.cave` is raw `minecraft:sound_event` id 7, so the reference
-        // holder is 8 — one offset, applied by `write_sound_event_holder`. The
-        // old `sound_id(...) + 1` wrote 9 and selected the next event.
-        assert_eq!(read_varint(&mut body), Some(8));
+        assert_eq!(read_varint(&mut body), Some(0));
+        let len = usize::try_from(read_varint(&mut body).expect("identifier length")).unwrap();
+        assert_eq!(std::str::from_utf8(&body[..len]).unwrap(), "minecraft:ambient.cave");
+        assert_eq!(body[len], 0, "absent fixed range");
+        body = &body[len + 1..];
         assert_eq!(read_varint(&mut body), Some(0)); // master source
         body = &body[12..]; // x,y,z fixed-point
         let (volume, rest) = body.split_at(4);
@@ -18054,8 +18074,8 @@ mod issue225_parity_tests {
         c225_remove_client(&client);
     }
 
-    // NET-CLEANUP-2 — the sound holder is the registry id + 1 written once, a
-    // modded name falls back to the inline direct holder, and `/particle` writes
+    // Vanilla `PlaySoundCommand.playSound` always writes the inline direct
+    // holder (`0`, canonical `namespace:path`, `0`), and `/particle` writes
     // the particle's own options body instead of ending the record at the id.
     #[test]
     #[cfg(megu_vanilla_data)]
@@ -18069,9 +18089,8 @@ mod issue225_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(client.clone());
 
-        // `block.stone.break` is raw `minecraft:sound_event` id 1361, so the
-        // reference holder on the wire is 1362 — not 1363, the value the old
-        // `sound_id(...) + 1` double offset wrote.
+        // Vanilla `/playsound` writes `Holder.direct(SoundEvent.createVariableRangeEvent)`
+        // for `minecraft:` events too: `0`, canonical identifier, `0` fixed-range flag.
         assert_eq!(
             c225_run(&ctx, "/playsound minecraft:block.stone.break @a[name=c225-nc2]"),
             "Played sound to 1 player(s)"
@@ -18079,7 +18098,10 @@ mod issue225_parity_tests {
         let (id, payload) = c225_frame(&mut rx).expect("playsound packet");
         assert_eq!(id, 0x68);
         let mut body = payload.as_slice();
-        assert_eq!(read_varint(&mut body), Some(1362));
+        assert_eq!(read_varint(&mut body), Some(0));
+        let len = usize::try_from(read_varint(&mut body).expect("identifier length")).unwrap();
+        assert_eq!(std::str::from_utf8(&body[..len]).unwrap(), "minecraft:block.stone.break");
+        assert_eq!(body[len], 0, "absent fixed range closes the holder");
 
         // A modded namespace has no ordinal here: `0`, the identifier, then the
         // absent fixed range.

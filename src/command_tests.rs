@@ -1181,26 +1181,24 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
         "minVolume must be between 0.0 and 1.0"
     );
 
+    // Helper: decode direct inline `Holder<SoundEvent>` (`0`, string, `0`) and
+    // return `(sound_name, bytes_consumed)`.
+    let parse_direct_holder = |payload: &[u8]| -> (String, usize) {
+        assert_eq!(payload[0], 0, "direct inline sound holder");
+        let len = payload[1] as usize;
+        let name = std::str::from_utf8(&payload[2..2 + len]).unwrap().to_string();
+        assert_eq!(payload[2 + len], 0, "no fixed audible range");
+        (name, 2 + len + 1)
+    };
+
     // No targets argument: defaults to the executing player.
     let basic = run("/playsound entity.player.levelup");
     assert_eq!(basic, "Played sound to 1 player(s)");
     let (id, payload) = read_frame(&mut ra).expect("sound packet");
     assert_eq!(id, 0x68);
-    // ItemSoundHolder: registry id + 1 as varint, then source category.
-    let (sid, used) = {
-        let mut v = 0i64;
-        let mut n = 0;
-        for (i, &b) in payload.iter().enumerate().take(5) {
-            v |= ((b & 0x7f) as i64) << (7 * i);
-            n = i + 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        (v, n)
-    };
-    assert_eq!(sid, i64::from(sound_id("entity.player.levelup").unwrap()) + 1);
-    // source varint follows the holder id
+    let (sound_name, used) = parse_direct_holder(&payload);
+    assert_eq!(sound_name, "minecraft:entity.player.levelup");
+    // source varint follows the direct holder
     let source = payload[used] & 0x7f;
     assert_eq!(i64::from(source), 0, "master");
     let base = used + 1;
@@ -1213,28 +1211,18 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     assert_eq!(payload.len(), base + 28, "seed i64 closes the packet");
 
     // Full form: source, named target, position, volume, pitch, minVolume.
+    // Integer X/Z tokens center on the block (`+0.5`) like Vanilla `Vec3Argument`.
     let full = run("/playsound entity.player.levelup music sound-a 1 16 2 2.0 1.5 0.5");
     assert_eq!(full, "Played sound to 1 player(s)");
     let (id, payload) = read_frame(&mut ra).expect("full sound packet");
     assert_eq!(id, 0x68);
-    let (sid, used) = {
-        let mut v = 0i64;
-        let mut n = 0;
-        for (i, &b) in payload.iter().enumerate().take(5) {
-            v |= ((b & 0x7f) as i64) << (7 * i);
-            n = i + 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        (v, n)
-    };
-    assert_eq!(sid, i64::from(sound_id("entity.player.levelup").unwrap()) + 1);
+    let (sound_name, used) = parse_direct_holder(&payload);
+    assert_eq!(sound_name, "minecraft:entity.player.levelup");
     assert_eq!(i64::from(payload[used] & 0x7f), 1, "music source");
     let base = used + 1;
-    assert_eq!(be_i32(&payload, base), 8, "x = 1 * 8");
+    assert_eq!(be_i32(&payload, base), 12, "x = 1.5 * 8 (centered)");
     assert_eq!(be_i32(&payload, base + 4), 128, "y = 16 * 8");
-    assert_eq!(be_i32(&payload, base + 8), 16, "z = 2 * 8");
+    assert_eq!(be_i32(&payload, base + 8), 20, "z = 2.5 * 8 (centered)");
     assert_eq!(be_f32(&payload, base + 12), 2.0);
     assert_eq!(be_f32(&payload, base + 16), 1.5);
     assert_eq!(payload.len(), base + 28);
@@ -1245,9 +1233,9 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     let distant = run("/playsound entity.player.levelup @a 0 16 0 1.0 1.0 0.5");
     assert_eq!(distant, "Played sound to 1 player(s)");
     let (_id, payload) = read_frame(&mut ra).expect("minVolume packet");
-    // holder varint (2 bytes for this id) + 1-byte master source
-    let base = 3;
-    // position ~ (198, 16, 0.5): two blocks from the player toward (0,16,0)
+    let (_, used) = parse_direct_holder(&payload);
+    let base = used + 1;
+    // position ~ (198, 16, 0.5): two blocks from the player toward (0.5,16,0.5)
     let x = be_i32(&payload, base);
     assert!((x - 1584).abs() <= 2, "re-centred x {x}");
     assert_eq!(be_i32(&payload, base + 4), 128);

@@ -339,6 +339,144 @@ def parse_remove_entities(body):
     return [reader.varint() for _ in range(min(reader.varint(), 4096))]
 
 
+def parse_section_blocks_update(body):
+    """0x49 section_blocks_update: i64 section_pos + VarInt count + VarLong entries."""
+    reader = Reader(body)
+    sp = reader.number(">q")
+    sx = _signed((sp >> 42) & 0x3FFFFF, 22)
+    sz = _signed((sp >> 20) & 0x3FFFFF, 22)
+    sy = _signed(sp & 0xFFFFF, 20)
+    count = min(reader.varint(), 4096)
+    updates = []
+    for _ in range(count):
+        val = reader.varlong()
+        state = val >> 12
+        lx = (val >> 8) & 0xF
+        lz = (val >> 4) & 0xF
+        ly = val & 0xF
+        updates.append({"x": sx * 16 + lx, "y": sy * 16 + ly,
+                        "z": sz * 16 + lz, "state": state})
+    return updates
+
+
+def parse_boss_event(body):
+    """0x0a boss_event: 16B uuid + VarInt action + action payload."""
+    reader = Reader(body)
+    uuid_hex = reader.take(16).hex()
+    action = reader.varint()
+    out = {"uuid": uuid_hex, "action": action}
+    if action == 2:
+        out["progress"] = reader.number(">f")
+    elif action == 4:
+        out["color"] = reader.varint()
+        out["division"] = reader.varint()
+    return out
+
+
+def parse_border_center(body):
+    """0x4d set_border_center: f64 x + f64 z."""
+    reader = Reader(body)
+    return {"x": reader.number(">d"), "z": reader.number(">d")}
+
+
+def parse_border_size(body):
+    """0x4f set_border_size: f64 diameter."""
+    return {"size": Reader(body).number(">d")}
+
+
+def parse_border_warning_distance(body):
+    """0x51 set_border_warning_distance: VarInt blocks."""
+    return {"blocks": Reader(body).varint()}
+
+
+def parse_titles_animation(body):
+    """0x66 set_titles_animation: i32 fade_in, stay, fade_out."""
+    reader = Reader(body)
+    return {"fade_in": reader.number(">i"), "stay": reader.number(">i"),
+            "fade_out": reader.number(">i")}
+
+
+def parse_text_component(body):
+    """0x4c / 0x63 / 0x65 text component packet (anonymous network NBT)."""
+    tag, val = read_anonymous_nbt(Reader(body))
+    return _component_text(tag, val)
+
+
+def parse_set_player_team(body):
+    """0x60 set_player_team: String name + u8 mode."""
+    reader = Reader(body)
+    return {"name": reader.string(), "mode": reader.number("B")}
+
+
+def parse_update_attributes(body):
+    """0x75 update_attributes: VarInt eid + VarInt count + (id, base, mods)."""
+    reader = Reader(body)
+    eid = reader.varint()
+    count = min(reader.varint(), 256)
+    attrs = {}
+    for _ in range(count):
+        attr_id = reader.varint()
+        base = reader.number(">d")
+        mod_count = min(reader.varint(), 256)
+        for _ in range(mod_count):
+            reader.string()
+            reader.number(">d")
+            reader.number("B")
+        attrs[attr_id] = base
+    return {"entity_id": eid, "attributes": attrs}
+
+
+def parse_level_particles(body):
+    """0x29 level_particles: bool long_dist, 3xf64 pos, 3xf32 delta, f32 speed, i32 count, VarInt id."""
+    reader = Reader(body)
+    return {
+        "long_distance": bool(reader.number("B")),
+        "x": reader.number(">d"),
+        "y": reader.number(">d"),
+        "z": reader.number(">d"),
+        "dx": reader.number(">f"),
+        "dy": reader.number(">f"),
+        "dz": reader.number(">f"),
+        "speed": reader.number(">f"),
+        "count": reader.number(">i"),
+        "particle_id": reader.varint(),
+    }
+
+
+def parse_sound_packet(body):
+    """0x68 sound: Holder<SoundEvent>, VarInt source, 3xi32 pos*8, f32 vol, f32 pitch, i64 seed."""
+    reader = Reader(body)
+    holder_id = reader.varint()
+    sound_name = None
+    has_fixed_range = None
+    if holder_id == 0:
+        sound_name = reader.string()
+        has_fixed_range = bool(reader.number("B"))
+        if has_fixed_range:
+            reader.number(">f")
+    return {
+        "holder_id": holder_id,
+        "sound_name": sound_name,
+        "has_fixed_range": has_fixed_range,
+        "source": reader.varint(),
+        "x8": reader.number(">i"),
+        "y8": reader.number(">i"),
+        "z8": reader.number(">i"),
+        "volume": reader.number(">f"),
+        "pitch": reader.number(">f"),
+    }
+
+
+def parse_container_set_slot_raw(body):
+    """0x15 container_set_slot: returns window, slot, and raw Slot wire hex."""
+    reader = Reader(body)
+    window = reader.number("B")
+    _state_id = reader.varint()
+    slot_idx = reader.number(">h")
+    slot_raw = reader.take(reader.remaining())
+    return {"window": window, "slot": slot_idx, "slot_hex": slot_raw.hex()}
+
+
 # ---------------------------------------------------------------------------
 # Anonymous network-NBT components (chat/title/entity metadata values)
 # ---------------------------------------------------------------------------
@@ -608,6 +746,7 @@ C2S_USE_ITEM_ON = 0x38
 
 S2C_ADD_ENTITY = 0x01
 S2C_BLOCK_UPDATE = 0x09
+S2C_BOSS_EVENT = 0x0A
 S2C_CHANGE_DIFFICULTY = 0x0B
 S2C_CHUNK_BATCH_FINISHED = 0x0C
 S2C_CONTAINER_CLOSE = 0x12
@@ -617,6 +756,7 @@ S2C_COOKIE_REQUEST = 0x16
 S2C_DISCONNECT = 0x1C
 S2C_GAME_EVENT = 0x22
 S2C_KEEP_ALIVE = 0x26
+S2C_LEVEL_PARTICLES = 0x29
 S2C_LOGIN_PLAY = 0x2B
 S2C_OPEN_SCREEN = 0x33
 S2C_PING = 0x35
@@ -624,13 +764,24 @@ S2C_PONG_RESPONSE = 0x36
 S2C_PLAYER_ABILITIES = 0x38
 S2C_PLAYER_POSITION = 0x40
 S2C_REMOVE_ENTITIES = 0x42
+S2C_SECTION_BLOCKS_UPDATE = 0x49
+S2C_SET_ACTION_BAR_TEXT = 0x4C
+S2C_SET_BORDER_CENTER = 0x4D
+S2C_SET_BORDER_SIZE = 0x4F
+S2C_SET_BORDER_WARNING_DISTANCE = 0x51
 S2C_SET_ENTITY_DATA = 0x58
 S2C_SET_EXPERIENCE = 0x5C
 S2C_SET_HEALTH = 0x5D
 S2C_SET_OBJECTIVE = 0x5E
+S2C_SET_PLAYER_TEAM = 0x60
 S2C_SET_SCORE = 0x61
+S2C_SET_SUBTITLE_TEXT = 0x63
 S2C_SET_TIME = 0x64
+S2C_SET_TITLE_TEXT = 0x65
+S2C_SET_TITLES_ANIMATION = 0x66
+S2C_SOUND = 0x68
 S2C_SYSTEM_CHAT = 0x6C
+S2C_UPDATE_ATTRIBUTES = 0x75
 S2C_UPDATE_MOB_EFFECT = 0x76
 
 
@@ -1756,6 +1907,295 @@ def sc_axolotl_vs_dolphin_air_supply_meta_wire(ctx):
     }
 
 
+def _block_states_at(events, target_pos):
+    """Extract ordered block state IDs broadcast for `target_pos` across
+    both 0x09 block_update and 0x49 section_blocks_update."""
+    tx, ty, tz = target_pos
+    states = []
+    for pid, body in events:
+        if pid == S2C_BLOCK_UPDATE:
+            u = parse_block_update(body)
+            if (u["x"], u["y"], u["z"]) == (tx, ty, tz):
+                states.append(u["state"])
+        elif pid == S2C_SECTION_BLOCKS_UPDATE:
+            for u in parse_section_blocks_update(body):
+                if (u["x"], u["y"], u["z"]) == (tx, ty, tz):
+                    states.append(u["state"])
+    return states
+
+
+def sc_redstone_lamp_and_block_wire(ctx):
+    """Placing an adjacent `redstone_block` lights a `redstone_lamp`
+    (7418 -> 7417); removing it turns the lamp back off (7418) after
+    Vanilla's 4-tick turn-off delay."""
+    lamp = (5, 80, 5)
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("setblock 5 80 5 minecraft:redstone_lamp")
+        client.command("setblock 6 80 5 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        lit_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            states = _block_states_at(client.events_since(base), lamp)
+            if 7417 in states:
+                lit_state = 7417
+                break
+            time.sleep(0.02)
+        base = client.baseline()
+        client.command("setblock 6 80 5 minecraft:air")
+        end = time.monotonic() + ctx.per_wait
+        off_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            states = _block_states_at(client.events_since(base), lamp)
+            if 7418 in states:
+                off_state = 7418
+                break
+            time.sleep(0.02)
+    return {"lit_state": lit_state, "off_state": off_state}
+
+
+def sc_fluid_water_spread_wire(ctx):
+    """Placing a water source on a flat 3x3 solid floor spreads `water[level=1]`
+    (state 81) symmetrically to an adjacent open cell."""
+    adj = (13, 80, 12)
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("fill 11 79 11 13 79 13 minecraft:stone")
+        client.command("fill 11 80 11 13 80 13 minecraft:air")
+        client.command("setblock 12 80 12 minecraft:water")
+        end = time.monotonic() + ctx.per_wait
+        spread_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            states = _block_states_at(client.events_since(base), adj)
+            if 81 in states:
+                spread_state = 81
+                break
+            time.sleep(0.02)
+    return {"adjacent_water_state": spread_state}
+
+
+def sc_bossbar_lifecycle_wire(ctx):
+    """`/bossbar add/players/value/color/remove` emits exact `0x0a` actions."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command('bossbar add megu:diff "DiffBar"')
+        client.command(f"bossbar set megu:diff players {BOT_NAME}")
+        client.command("bossbar set megu:diff value 50")
+        client.command("bossbar set megu:diff color green")
+        client.command("bossbar remove megu:diff")
+        end = time.monotonic() + ctx.per_wait
+        added = False
+        progress = None
+        color = None
+        removed = False
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_BOSS_EVENT:
+                    ev = parse_boss_event(body)
+                    if ev["action"] == 0:
+                        added = True
+                    elif ev["action"] == 2:
+                        progress = round(ev["progress"], 4)
+                    elif ev["action"] == 4:
+                        color = ev["color"]
+                    elif ev["action"] == 1:
+                        removed = True
+            if added and progress is not None and color is not None and removed:
+                break
+            time.sleep(0.02)
+    return {
+        "added": added,
+        "progress": progress,
+        "color": color,
+        "removed": removed,
+    }
+
+
+def sc_worldborder_wire(ctx):
+    """`/worldborder center/set/warning distance` emit `0x4d`, `0x4f`, `0x51`."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("worldborder center 10.5 -19.5")
+        client.command("worldborder set 200")
+        client.command("worldborder warning distance 12")
+        end = time.monotonic() + ctx.per_wait
+        center = None
+        size = None
+        warning = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_SET_BORDER_CENTER:
+                    center = parse_border_center(body)
+                elif pid == S2C_SET_BORDER_SIZE:
+                    size = parse_border_size(body)["size"]
+                elif pid == S2C_SET_BORDER_WARNING_DISTANCE:
+                    warning = parse_border_warning_distance(body)["blocks"]
+            if center is not None and size is not None and warning is not None:
+                break
+            time.sleep(0.02)
+    return {
+        "center_x": center["x"] if center else None,
+        "center_z": center["z"] if center else None,
+        "size": size,
+        "warning_blocks": warning,
+    }
+
+
+def sc_title_subtitle_actionbar_wire(ctx):
+    """`/title` times/title/subtitle/actionbar emit `0x66`, `0x65`, `0x63`, `0x4c`."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command(f"title {BOT_NAME} times 5 40 10")
+        client.command(f'title {BOT_NAME} title "Hello"')
+        client.command(f'title {BOT_NAME} subtitle "World"')
+        client.command(f'title {BOT_NAME} actionbar "Status"')
+        end = time.monotonic() + ctx.per_wait
+        anim = None
+        title = None
+        subtitle = None
+        actionbar = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_SET_TITLES_ANIMATION:
+                    anim = parse_titles_animation(body)
+                elif pid == S2C_SET_TITLE_TEXT:
+                    title = parse_text_component(body)
+                elif pid == S2C_SET_SUBTITLE_TEXT:
+                    subtitle = parse_text_component(body)
+                elif pid == S2C_SET_ACTION_BAR_TEXT:
+                    actionbar = parse_text_component(body)
+            if all(v is not None for v in (anim, title, subtitle, actionbar)):
+                break
+            time.sleep(0.02)
+    return {
+        "fade_in": anim["fade_in"] if anim else None,
+        "stay": anim["stay"] if anim else None,
+        "fade_out": anim["fade_out"] if anim else None,
+        "title": title,
+        "subtitle": subtitle,
+        "actionbar": actionbar,
+    }
+
+
+def sc_team_lifecycle_wire(ctx):
+    """`/team add/modify/join/remove` emit `0x60` modes 0, 2, 3, 1."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("team add diff_t")
+        client.command("team modify diff_t color gold")
+        client.command(f"team join diff_t {BOT_NAME}")
+        client.command("team remove diff_t")
+        end = time.monotonic() + ctx.per_wait
+        modes = set()
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_SET_PLAYER_TEAM:
+                    t = parse_set_player_team(body)
+                    if t["name"] == "diff_t":
+                        modes.add(t["mode"])
+            if {0, 1, 2, 3}.issubset(modes):
+                break
+            time.sleep(0.02)
+    return {
+        "created": 0 in modes,
+        "updated": 2 in modes,
+        "joined": 3 in modes,
+        "removed": 1 in modes,
+    }
+
+
+def sc_attribute_base_set_wire(ctx):
+    """`/attribute base set` emits `0x75` for `generic.max_health` (18)
+    and `generic.movement_speed` (21)."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command(
+            f"attribute {BOT_NAME} minecraft:generic.max_health base set 30")
+        client.command(
+            f"attribute {BOT_NAME} minecraft:generic.movement_speed base set 0.2")
+        end = time.monotonic() + ctx.per_wait
+        max_hp = None
+        speed = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_UPDATE_ATTRIBUTES:
+                    attrs = parse_update_attributes(body)["attributes"]
+                    if 18 in attrs:
+                        max_hp = attrs[18]
+                    if 21 in attrs:
+                        speed = attrs[21]
+            if max_hp is not None and speed is not None:
+                break
+            time.sleep(0.02)
+    return {"max_health": max_hp, "movement_speed": speed}
+
+
+def sc_enchant_structured_component_wire(ctx):
+    """`/give diamond_sword` + `/enchant sharpness 5` emits identical
+    structured-component `Slot` wire bytes in `0x15`."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command(f"clear {BOT_NAME}")
+        client.command(f"give {BOT_NAME} minecraft:diamond_sword 1")
+        client.command(f"enchant {BOT_NAME} minecraft:sharpness 5")
+        end = time.monotonic() + ctx.per_wait
+        enchanted_hex = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot_raw(body)
+                    # Enchanted diamond_sword carries data components (> 4 bytes).
+                    if s["slot_hex"].startswith("01c606") and len(s["slot_hex"]) > 10:
+                        enchanted_hex = s["slot_hex"]
+            if enchanted_hex is not None:
+                break
+            time.sleep(0.02)
+    return {"enchanted_slot_hex": enchanted_hex}
+
+
+def sc_particle_and_playsound_wire(ctx):
+    """`/particle` (`0x29`) centers integer X/Z (+0.5) via `Vec3Argument`,
+    and `/playsound` (`0x68`) emits a direct inline `Holder<SoundEvent>`
+    with centered fixed-point X/Z."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command(f"tp {BOT_NAME} 0 80 0")
+        client.wait_event(lambda pid, _: pid == S2C_PLAYER_POSITION,
+                          ctx.per_wait, base)
+        base = client.baseline()
+        client.command("particle minecraft:flame 0 80 0 0 0 0 0 1")
+        client.command(
+            f"playsound minecraft:entity.experience_orb.pickup master {BOT_NAME} 0 80 0 1 1")
+        end = time.monotonic() + ctx.per_wait
+        part = None
+        snd = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_LEVEL_PARTICLES and part is None:
+                    part = parse_level_particles(body)
+                elif pid == S2C_SOUND and snd is None:
+                    cand = parse_sound_packet(body)
+                    # Filter to master source (0) so ambient mob sounds from
+                    # prior scenarios (neutral=6) do not shadow /playsound.
+                    if cand["source"] == 0:
+                        snd = cand
+            if part is not None and snd is not None:
+                break
+            time.sleep(0.02)
+    return {
+        "particle_x": part["x"] if part else None,
+        "particle_y": part["y"] if part else None,
+        "particle_z": part["z"] if part else None,
+        "particle_id": part["particle_id"] if part else None,
+        "sound_holder_id": snd["holder_id"] if snd else None,
+        "sound_name": snd["sound_name"] if snd else None,
+        "sound_has_fixed_range": snd["has_fixed_range"] if snd else None,
+        "sound_x8": snd["x8"] if snd else None,
+        "sound_y8": snd["y8"] if snd else None,
+        "sound_z8": snd["z8"] if snd else None,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -1807,6 +2247,30 @@ SCENARIOS = [
     ("axolotl_vs_dolphin_air_supply_meta_wire",
      sc_axolotl_vs_dolphin_air_supply_meta_wire,
      {"dolphin_initial_air": None, "axolotl_initial_air": None}),
+    ("redstone_lamp_and_block_wire", sc_redstone_lamp_and_block_wire,
+     {"lit_state": 7417, "off_state": 7418}),
+    ("fluid_water_spread_wire", sc_fluid_water_spread_wire,
+     {"adjacent_water_state": 81}),
+    ("bossbar_lifecycle_wire", sc_bossbar_lifecycle_wire,
+     {"added": True, "progress": 0.5, "color": 3, "removed": True}),
+    ("worldborder_wire", sc_worldborder_wire,
+     {"center_x": 10.5, "center_z": -19.5, "size": 200.0,
+      "warning_blocks": 12}),
+    ("title_subtitle_actionbar_wire", sc_title_subtitle_actionbar_wire,
+     {"fade_in": 5, "stay": 40, "fade_out": 10, "title": "Hello",
+      "subtitle": "World", "actionbar": "Status"}),
+    ("team_lifecycle_wire", sc_team_lifecycle_wire,
+     {"created": True, "updated": True, "joined": True, "removed": True}),
+    ("attribute_base_set_wire", sc_attribute_base_set_wire,
+     {"max_health": 30.0, "movement_speed": 0.2}),
+    ("enchant_structured_component_wire", sc_enchant_structured_component_wire,
+     {"enchanted_slot_hex": "01c60601000901200501"}),
+    ("particle_and_playsound_wire", sc_particle_and_playsound_wire,
+     {"particle_x": 0.5, "particle_y": 80.0, "particle_z": 0.5,
+      "particle_id": 31, "sound_holder_id": 0,
+      "sound_name": "minecraft:entity.experience_orb.pickup",
+      "sound_has_fixed_range": False, "sound_x8": 4, "sound_y8": 640,
+      "sound_z8": 4}),
 ]
 
 FLOAT_TOL = 1e-3

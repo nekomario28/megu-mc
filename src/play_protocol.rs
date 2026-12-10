@@ -7402,34 +7402,6 @@ fn sound_id(name: &str) -> Option<i32> {
     sound_event_id_by_name(name).map(|id| id as i32)
 }
 
-/// Write the `Holder<SoundEvent>` prefix every sound packet starts with.
-///
-/// A `minecraft:`-namespaced event resolves through [`sound_id`] and is written
-/// as `VarInt(id + 1)`, the reference form `Registry.writeById` produces. Any
-/// other namespace is a modded event no 1.21.1 registry holds, so it is written
-/// as the inline direct holder (`0`, identifier, absent fixed range) — the form
-/// a vanilla client decodes for an event outside the synced registry, and the
-/// only truthful encoding for a name no ordinal names.
-///
-/// `None` for a `minecraft:` event the pinned registry does not carry: vanilla's
-/// `SoundEventArgumentType` resolves that namespace against
-/// `Registries.SOUND_EVENT` and fails the command, so the caller reports the
-/// unknown name instead of playing a neighbour's sound.
-fn write_sound_event_holder(out: &mut Vec<u8>, name: &str) -> Option<()> {
-    let (namespace, path) = match name.split_once(':') {
-        Some((namespace, path)) => (namespace, path),
-        None => ("minecraft", name),
-    };
-    if namespace == "minecraft" {
-        write_varint(out, i64::from(sound_id(path)?) + 1);
-    } else {
-        write_varint(out, 0);
-        write_str(out, name);
-        out.push(0); // no fixed audible range
-    }
-    Some(())
-}
-
 /// Zero-based `minecraft:particle_type` id of the named particle.
 ///
 /// The payload families below are the ones whose `ParticleOptions` stream codec
@@ -25486,6 +25458,21 @@ mod decoration_placement_tests {
         // The 1.21.1 spelling; the pre-1.21 name is not an event at all.
         assert!(sound_id("block.waxed_sign_interact_fail").is_none());
         assert!(sound_id("block.sign.waxed_interact_fail").is_some());
+    }
+
+    fn write_sound_event_holder(out: &mut Vec<u8>, name: &str) -> Option<()> {
+        let (namespace, path) = match name.split_once(':') {
+            Some((namespace, path)) => (namespace, path),
+            None => ("minecraft", name),
+        };
+        if namespace == "minecraft" {
+            write_varint(out, i64::from(sound_id(path)?) + 1);
+        } else {
+            write_varint(out, 0);
+            write_str(out, name);
+            out.push(0); // no fixed audible range
+        }
+        Some(())
     }
 
     /// `Holder<SoundEvent>`: `id + 1` once for a registered event, the inline
