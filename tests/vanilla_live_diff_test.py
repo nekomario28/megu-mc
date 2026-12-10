@@ -248,8 +248,33 @@ def command_responses(text, session):
         return [(0x09, _pos_body(6, 80, 5) + vld.vint(0)),
                 (0x09, _pos_body(5, 80, 5) + vld.vint(7418))]
     if text == "setblock 12 80 12 minecraft:water":
+        if getattr(session, "drop_hole", False):
+            return [(0x09, _pos_body(12, 80, 12) + vld.vint(80)),
+                    (0x09, _pos_body(11, 80, 12) + vld.vint(81))]
         return [(0x09, _pos_body(12, 80, 12) + vld.vint(80)),
                 (0x09, _pos_body(13, 80, 12) + vld.vint(81))]
+    if text == "setblock 11 79 12 minecraft:air":
+        session.drop_hole = True
+        return [(0x09, _pos_body(11, 79, 12) + vld.vint(0))]
+    if text == "setblock 22 80 22 minecraft:lava":
+        return [(0x09, _pos_body(22, 80, 22) + vld.vint(96)),
+                (0x09, _pos_body(23, 80, 22) + vld.vint(98))]
+    if text == "setblock -5 80 -5 minecraft:redstone_block":
+        return [(0x09, _pos_body(-4, 80, -5) + vld.vint(5907)),
+                (0x09, _pos_body(-3, 80, -5) + vld.vint(7417))]
+    if text == "setblock -5 80 5 minecraft:redstone_block":
+        return [(0x09, _pos_body(-4, 80, 5) + vld.vint(9185)),
+                (0x09, _pos_body(-3, 80, 5) + vld.vint(3714))]
+    if text == "setblock 3 80 -5 minecraft:redstone_block":
+        return [(0x09, _pos_body(4, 80, -5) + vld.vint(1993)),
+                (0x09, _pos_body(5, 80, -5) + vld.vint(2030)),
+                (0x09, _pos_body(6, 80, -5) + vld.vint(1))]
+    if text == "setblock 3 80 -5 minecraft:air":
+        return [(0x09, _pos_body(4, 80, -5) + vld.vint(1999)),
+                (0x09, _pos_body(5, 80, -5) + vld.vint(1)),
+                (0x09, _pos_body(6, 80, -5) + vld.vint(0))]
+    if text.startswith("summon minecraft:tnt 18 81 -7"):
+        return [(0x09, _pos_body(18, 80, -7) + vld.vint(0))]
     if text.startswith("bossbar set megu:diff players "):
         return [(0x0A, bytes(16) + vld.vint(0) + b"\x08\x00\x07DiffBar"
                  + struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(0) + b"\x00")]
@@ -650,7 +675,11 @@ class DifferentialTest(unittest.TestCase):
             "team_lifecycle_wire",
             "attribute_base_set_wire",
             "enchant_structured_component_wire",
-            "particle_and_playsound_wire"])
+            "particle_and_playsound_wire",
+            "fluid_slope_and_lava_dropoff_wire",
+            "redstone_repeater_and_comparator_wire",
+            "sticky_piston_push_and_retract_wire",
+            "tnt_explosion_block_destruction_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -659,12 +688,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 31)
-        self.assertEqual(report["total"], 31)
+        self.assertEqual(report["matched"], 35)
+        self.assertEqual(report["total"], 35)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 31, repr(report["results"]))
+        self.assertEqual(report["matched"], 35, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -682,7 +711,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 27)
+        self.assertEqual(report["matched"], 31)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

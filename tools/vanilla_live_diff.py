@@ -2196,6 +2196,180 @@ def sc_particle_and_playsound_wire(ctx):
     }
 
 
+def sc_fluid_slope_and_lava_dropoff_wire(ctx):
+    """`FlowingFluid.getSlopeDistance` routes water exclusively toward a
+    nearby drop-off, and Overworld `LavaFluid.getDropOff` spreads directly
+    to `lava[level=2]` (state 98) without emitting `lava[level=1]` (97)."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("fill 10 78 10 14 82 14 minecraft:air")
+        client.command("fill 11 79 11 13 79 13 minecraft:stone")
+        client.command("setblock 11 79 12 minecraft:air")
+        base = client.baseline()
+        client.command("setblock 12 80 12 minecraft:water")
+        end = time.monotonic() + ctx.per_wait
+        drop_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            if 81 in _block_states_at(client.events_since(base), (11, 80, 12)):
+                drop_state = 81
+                break
+            time.sleep(0.02)
+        time.sleep(ctx.tail)
+        away_states = _block_states_at(client.events_since(base), (13, 80, 12))
+
+        client.command("fill 20 78 20 24 82 24 minecraft:air")
+        client.command("fill 21 79 21 23 79 23 minecraft:stone")
+        base_lava = client.baseline()
+        client.command("setblock 22 80 22 minecraft:lava")
+        end = time.monotonic() + max(ctx.per_wait, 3.0)
+        lava_states = []
+        while time.monotonic() < end and client.disconnected is None:
+            lava_states = _block_states_at(
+                client.events_since(base_lava), (23, 80, 22))
+            if 98 in lava_states:
+                break
+            time.sleep(0.05)
+    return {
+        "water_toward_drop": drop_state,
+        "water_away_from_drop": away_states[-1] if away_states else None,
+        "lava_adj_states": lava_states,
+    }
+
+
+def sc_redstone_repeater_and_comparator_wire(ctx):
+    """`repeater[facing=west,delay=2]` powers an output `redstone_lamp`, and
+    `comparator[facing=west,mode=subtract]` outputs the exact subtracted wire
+    state id."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -10 78 -10 0 82 0 minecraft:air")
+        client.command("fill -8 79 -6 -2 79 -4 minecraft:stone")
+        client.command("setblock -4 80 -5 minecraft:repeater[facing=west,delay=2]")
+        client.command("setblock -3 80 -5 minecraft:redstone_lamp")
+        base_rep = client.baseline()
+        client.command("setblock -5 80 -5 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        rep_state = None
+        lamp_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base_rep)
+            rs = _block_states_at(ev, (-4, 80, -5))
+            ls = _block_states_at(ev, (-3, 80, -5))
+            if rs:
+                rep_state = rs[-1]
+            if 7417 in ls:
+                lamp_state = 7417
+            if rep_state == 5907 and lamp_state == 7417:
+                break
+            time.sleep(0.02)
+
+        client.command("fill -8 78 2 2 82 8 minecraft:air")
+        client.command("fill -8 79 3 0 79 7 minecraft:stone")
+        client.command("fill -4 79 6 -4 79 9 minecraft:stone")
+        client.command("setblock -4 80 5 minecraft:comparator[facing=west,mode=subtract]")
+        client.command("setblock -3 80 5 minecraft:redstone_wire")
+        client.command("setblock -4 80 6 minecraft:redstone_wire")
+        client.command("setblock -4 80 7 minecraft:redstone_wire")
+        client.command("setblock -4 80 8 minecraft:redstone_block")
+        base_cmp = client.baseline()
+        client.command("setblock -5 80 5 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        cmp_state = None
+        wire_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base_cmp)
+            cs = _block_states_at(ev, (-4, 80, 5))
+            ws = _block_states_at(ev, (-3, 80, 5))
+            if cs:
+                cmp_state = cs[-1]
+            if ws:
+                wire_state = ws[-1]
+            if cmp_state == 9185 and wire_state == 3714:
+                break
+            time.sleep(0.02)
+    return {
+        "repeater_state": rep_state,
+        "repeater_lamp_state": lamp_state,
+        "comparator_state": cmp_state,
+        "comparator_wire_state": wire_state,
+    }
+
+
+def sc_sticky_piston_push_and_retract_wire(ctx):
+    """`sticky_piston[facing=east]` pushes `stone` on power and retracts it
+    back to `(5, 80, -5)` on unpower with exact block state IDs."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 0 78 -10 10 82 -2 minecraft:air")
+        client.command("setblock 4 80 -5 minecraft:sticky_piston[facing=east]")
+        client.command("setblock 5 80 -5 minecraft:stone")
+        base_push = client.baseline()
+        client.command("setblock 3 80 -5 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        push_piston = push_head = push_stone = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base_push)
+            ps = _block_states_at(ev, (4, 80, -5))
+            hs = _block_states_at(ev, (5, 80, -5))
+            ss = _block_states_at(ev, (6, 80, -5))
+            if ps:
+                push_piston = ps[-1]
+            if hs:
+                push_head = hs[-1]
+            if ss:
+                push_stone = ss[-1]
+            if push_piston == 1993 and push_head == 2030 and push_stone == 1:
+                break
+            time.sleep(0.02)
+
+        base_pull = client.baseline()
+        client.command("setblock 3 80 -5 minecraft:air")
+        end = time.monotonic() + ctx.per_wait
+        pull_piston = pull_stone = pull_air = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base_pull)
+            ps = _block_states_at(ev, (4, 80, -5))
+            ss = _block_states_at(ev, (5, 80, -5))
+            aa = _block_states_at(ev, (6, 80, -5))
+            if ps:
+                pull_piston = ps[-1]
+            if ss:
+                pull_stone = ss[-1]
+            if aa:
+                pull_air = aa[-1]
+            if pull_piston == 1999 and pull_stone == 1 and pull_air == 0:
+                break
+            time.sleep(0.02)
+    return {
+        "push_piston": push_piston,
+        "push_head": push_head,
+        "push_stone": push_stone,
+        "pull_piston": pull_piston,
+        "pull_stone": pull_stone,
+        "pull_air": pull_air,
+    }
+
+
+def sc_tnt_explosion_block_destruction_wire(ctx):
+    """Summoned `minecraft:tnt` with `{fuse:10}` detonates and breaks
+    adjacent `stone` at `(18, 80, -7)` to `air` (state 0)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 15 78 -10 21 82 -4 minecraft:air")
+        client.command("setblock 18 80 -7 minecraft:stone")
+        base_tnt = client.baseline()
+        client.command("summon minecraft:tnt 18 81 -7 {fuse:10}")
+        end = time.monotonic() + ctx.per_wait
+        stone_after = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(base_tnt), (18, 80, -7))
+            if 0 in ss:
+                stone_after = 0
+                break
+            time.sleep(0.02)
+    return {"stone_after": stone_after}
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -2271,6 +2445,20 @@ SCENARIOS = [
       "sound_name": "minecraft:entity.experience_orb.pickup",
       "sound_has_fixed_range": False, "sound_x8": 4, "sound_y8": 640,
       "sound_z8": 4}),
+    ("fluid_slope_and_lava_dropoff_wire", sc_fluid_slope_and_lava_dropoff_wire,
+     {"water_toward_drop": 81, "water_away_from_drop": None,
+      "lava_adj_states": [98]}),
+    ("redstone_repeater_and_comparator_wire",
+     sc_redstone_repeater_and_comparator_wire,
+     {"repeater_state": 5907, "repeater_lamp_state": 7417,
+      "comparator_state": 9185, "comparator_wire_state": 3714}),
+    ("sticky_piston_push_and_retract_wire",
+     sc_sticky_piston_push_and_retract_wire,
+     {"push_piston": 1993, "push_head": 2030, "push_stone": 1,
+      "pull_piston": 1999, "pull_stone": 1, "pull_air": 0}),
+    ("tnt_explosion_block_destruction_wire",
+     sc_tnt_explosion_block_destruction_wire,
+     {"stone_after": 0}),
 ]
 
 FLOAT_TOL = 1e-3

@@ -4980,17 +4980,31 @@ fn lava_tick() {
             requeue_lava(x, y, z);
             continue;
         }
-        if lvl >= 3 || (8..=15).contains(&lvl) {
+        let drop_off = u32::from(flowing_fluid::lava_drop_off(false));
+        let next_lvl = lvl + drop_off;
+        if next_lvl > 7 || (8..=15).contains(&lvl) {
             sched_result(x, y, z, false);
             requeue_lava(x, y, z);
             continue;
         }
+        let dir_mask = fluid_spread_dir_mask(
+            reg,
+            "minecraft:lava",
+            x,
+            y,
+            z,
+            flowing_fluid::lava_slope_find_distance(false),
+            &block_at,
+        );
         let mut spread = false;
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
+            if (dir_mask & (1 << idx)) == 0 {
+                continue;
+            }
             if water_intoable(block_at(x + dx, y, z + dz)) {
-                if !solidify_on_contact(x + dx, y, z + dz, lvl + 1) {
+                if !solidify_on_contact(x + dx, y, z + dz, next_lvl) {
                     wash_away(x + dx, y, z + dz);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
                         set_block(x + dx, y, z + dz, nst);
                         note_block_update(x + dx, y, z + dz, nst);
                     }
@@ -5042,6 +5056,107 @@ fn water_recompute_flowing_level(
     }
     let amount = max_amount.saturating_sub(1);
     (amount > 0).then_some(8 - amount)
+}
+
+/// Vanilla 1.21.1 `FlowingFluid.getSlopeDistance` / `getSpread` direction mask:
+/// returns the 4-bit mask over `[(1, 0), (-1, 0), (0, 1), (0, -1)]` of cardinal
+/// directions achieving the minimum horizontal distance (up to `max_depth`:
+/// 4 for water, 2 for overworld lava, 4 for ultrawarm lava) to a drop-off hole
+/// (`water_intoable` or same fluid directly below). When no drop-off exists
+/// within `max_depth`, all passable directions tie and spread symmetrically.
+fn fluid_spread_dir_mask(
+    reg: &BReg,
+    fluid_name: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    max_depth: u8,
+    read_block: &impl Fn(i32, i32, i32) -> u32,
+) -> u8 {
+    const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    const OPP: [usize; 4] = [1, 0, 3, 2];
+
+    fn is_passable(reg: &BReg, fluid_name: &str, st: u32) -> bool {
+        water_intoable(st)
+            || fluid_cell_level(reg, st, fluid_name).is_some_and(|l| l != 0)
+    }
+
+    fn is_hole(reg: &BReg, fluid_name: &str, st: u32) -> bool {
+        water_intoable(st) || fluid_cell_level(reg, st, fluid_name).is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slope_dist(
+        reg: &BReg,
+        fluid_name: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        depth: u8,
+        max_depth: u8,
+        came_from: usize,
+        read_block: &impl Fn(i32, i32, i32) -> u32,
+    ) -> u8 {
+        let mut best = 255u8;
+        for (i, &(dx, dz)) in DIRS.iter().enumerate() {
+            if i == came_from {
+                continue;
+            }
+            let nx = x + dx;
+            let nz = z + dz;
+            let nst = read_block(nx, y, nz);
+            if !is_passable(reg, fluid_name, nst) {
+                continue;
+            }
+            if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+                return depth;
+            }
+            if depth < max_depth {
+                let d = slope_dist(
+                    reg,
+                    fluid_name,
+                    nx,
+                    y,
+                    nz,
+                    depth + 1,
+                    max_depth,
+                    OPP[i],
+                    read_block,
+                );
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+        best
+    }
+
+    let mut dists = [255u8; 4];
+    let mut min_dist = 255u8;
+    for (i, &(dx, dz)) in DIRS.iter().enumerate() {
+        let nx = x + dx;
+        let nz = z + dz;
+        let nst = read_block(nx, y, nz);
+        if !is_passable(reg, fluid_name, nst) {
+            continue;
+        }
+        let d = if is_hole(reg, fluid_name, read_block(nx, y - 1, nz)) {
+            0
+        } else {
+            slope_dist(reg, fluid_name, nx, y, nz, 1, max_depth, OPP[i], read_block)
+        };
+        dists[i] = d;
+        if d < min_dist {
+            min_dist = d;
+        }
+    }
+    let mut mask = 0u8;
+    for (i, &d) in dists.iter().enumerate() {
+        if d == min_dist {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 fn water_tick() {
@@ -5144,8 +5259,9 @@ fn water_tick() {
             requeue_water(x, y, z);
             continue;
         }
+        let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &block_at);
         let mut spread = false;
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
             let cst = block_at(x + dx, y, z + dz);
             if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
                 // water flowing into lava: source -> obsidian, flowing -> cobble
@@ -5154,6 +5270,9 @@ fn water_tick() {
                     note_block_update(x + dx, y, z + dz, st);
                 }
                 spread = true;
+                continue;
+            }
+            if (dir_mask & (1 << idx)) == 0 {
                 continue;
             }
             if water_intoable(cst) {
@@ -19825,8 +19944,10 @@ fn dim_water_tick(dim: DimId) {
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
         }
+        let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
+        let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &read_dim);
         let mut spread = false;
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
             let cst = block_at_dim(dim, x + dx, y, z + dz);
             if fluid_cell_level(reg, cst, "minecraft:lava").is_some() {
                 // water flowing into lava: source -> obsidian, flowing -> cobble
@@ -19835,6 +19956,9 @@ fn dim_water_tick(dim: DimId) {
                     note_block_update_dim(dim, x + dx, y, z + dz, st);
                 }
                 spread = true;
+                continue;
+            }
+            if (dir_mask & (1 << idx)) == 0 {
                 continue;
             }
             if water_intoable(cst) {
@@ -19928,7 +20052,10 @@ fn dim_lava_tick(dim: DimId) {
             );
             continue;
         }
-        if lvl >= 3 || (8..=15).contains(&lvl) {
+        let ultra_warm = dim_ultrawarm(dim);
+        let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
+        let next_lvl = lvl + drop_off;
+        if next_lvl > 7 || (8..=15).contains(&lvl) {
             sched_result_dim(dim, x, y, z, false);
             requeue_fluid_dim(
                 dim_lava_queues(),
@@ -19938,12 +20065,25 @@ fn dim_lava_tick(dim: DimId) {
             );
             continue;
         }
+        let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
+        let dir_mask = fluid_spread_dir_mask(
+            reg,
+            "minecraft:lava",
+            x,
+            y,
+            z,
+            flowing_fluid::lava_slope_find_distance(ultra_warm),
+            &read_dim,
+        );
         let mut spread = false;
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
+            if (dir_mask & (1 << idx)) == 0 {
+                continue;
+            }
             if water_intoable(block_at_dim(dim, x + dx, y, z + dz)) {
-                if !solidify_on_contact_dim(dim, x + dx, y, z + dz, lvl + 1) {
+                if !solidify_on_contact_dim(dim, x + dx, y, z + dz, next_lvl) {
                     wash_away_dim(dim, x + dx, y, z + dz);
-                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", lvl + 1) {
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
                         set_block_dim(dim, x + dx, y, z + dz, nst);
                         note_block_update_dim(dim, x + dx, y, z + dz, nst);
                     }
