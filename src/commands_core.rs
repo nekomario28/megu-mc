@@ -16655,12 +16655,12 @@ mod w_brig_tests {
 
         // The 10-character context window truncates with `...` like vanilla.
         let long = tree
-            .parse_command_for_level("/defaultgamemode bogus", 4)
-            .expect_err("bad gamemode branch fails");
+            .parse_command_for_level("/worldborder bogus", 4)
+            .expect_err("bad worldborder branch fails");
         assert_eq!(long.kind(), brigadier::BrigadierErrorKind::InvalidBranch);
         assert_eq!(
             long.context().as_deref(),
-            Some("...tgamemode <--[HERE]")
+            Some("...rldborder <--[HERE]")
         );
     }
 

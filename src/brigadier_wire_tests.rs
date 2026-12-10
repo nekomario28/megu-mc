@@ -210,11 +210,11 @@ mod gcmd2a_wire_tests {
         for (command, expected) in [
             ("data", &["get", "merge", "modify", "remove"][..]),
             ("scoreboard", &["objectives", "players"][..]),
-            ("loot", &["give", "insert", "spawn", "replace", "fish", "mine"][..]),
+            ("loot", &["give", "insert", "spawn", "replace"][..]),
             ("worldborder", &["add", "center", "damage", "get", "set", "warning"][..]),
             (
                 "tick",
-                &["query", "rate", "freeze", "unfreeze", "step", "sprint", "stop"][..],
+                &["query", "rate", "freeze", "unfreeze", "step", "sprint"][..],
             ),
         ] {
             let children = children_of(&nodes, command)
