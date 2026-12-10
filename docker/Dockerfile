@@ -24,6 +24,8 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY core/Cargo.toml core/Cargo.lock core/
 COPY core/src core/src
+COPY command/Cargo.toml command/Cargo.lock command/
+COPY command/src command/src
 COPY proto/Cargo.toml proto/Cargo.lock proto/
 COPY proto/src proto/src
 COPY state-store/Cargo.toml state-store/Cargo.lock state-store/

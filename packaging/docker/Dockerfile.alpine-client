@@ -66,6 +66,8 @@ WORKDIR /build
 COPY src ./src
 COPY core/Cargo.toml core/Cargo.lock core/
 COPY core/src core/src
+COPY command/Cargo.toml command/Cargo.lock command/
+COPY command/src command/src
 COPY proto/Cargo.toml proto/Cargo.lock proto/
 COPY proto/src proto/src
 COPY client-kernel/Cargo.toml client-kernel/Cargo.lock client-kernel/
