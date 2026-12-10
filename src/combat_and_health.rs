@@ -2600,26 +2600,29 @@ fn fireworks_step() {
             .unwrap_or_else(|e| e.into_inner());
         for (eid, dim, x, y, z) in summoned_rockets {
             let key = format!("e:{eid}");
-            let life = extras
+            let cur_life = extras
                 .get(&key)
                 .and_then(|t| t.get("Life"))
                 .and_then(data_nbt_f64)
-                .map_or(0i32, |v| v as i32)
-                .saturating_add(1);
+                .map_or(0i32, |v| v as i32);
             let lifetime = extras
                 .get(&key)
                 .and_then(|t| t.get("LifeTime"))
                 .and_then(data_nbt_f64)
                 .map_or(0i32, |v| v as i32);
-            if life > lifetime {
+            // Vanilla `FireworkRocketEntity.tick` checks `life > lifetime` BEFORE
+            // incrementing `life`, so a freshly summoned rocket (`Life: 0, LifeTime: 0`)
+            // survives its first tick and explodes on the second.
+            if cur_life > lifetime {
                 extras.remove(&key);
                 summoned_expired.push((eid, dim, x, y, z));
             } else {
+                let next_life = cur_life.saturating_add(1);
                 let root = extras
                     .entry(key)
                     .or_insert_with(|| ExecTag::Compound(Default::default()));
                 if let ExecTag::Compound(fields) = root {
-                    fields.insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(life));
+                    fields.insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(next_life));
                 }
             }
         }

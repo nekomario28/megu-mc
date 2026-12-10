@@ -15112,6 +15112,51 @@ const LEAF_NEIGHBORS: [(i32, i32, i32); 6] = [
     (1, 0, 0),
 ];
 
+fn is_growing_plant_block_name(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:cave_vines"
+            | "minecraft:cave_vines_plant"
+            | "minecraft:weeping_vines"
+            | "minecraft:weeping_vines_plant"
+            | "minecraft:twisting_vines"
+            | "minecraft:twisting_vines_plant"
+    )
+}
+
+fn growing_plant_can_survive_dim(
+    reg: &crate::block_registry::BReg,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) -> bool {
+    use crate::block_registry::Support;
+    let name = reg.name_of(state);
+    let (dy, face, family): (i32, u8, &[&str]) = match name {
+        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => (
+            1,
+            0,
+            &["minecraft:cave_vines", "minecraft:cave_vines_plant"],
+        ),
+        "minecraft:weeping_vines" | "minecraft:weeping_vines_plant" => (
+            1,
+            0,
+            &["minecraft:weeping_vines", "minecraft:weeping_vines_plant"],
+        ),
+        "minecraft:twisting_vines" | "minecraft:twisting_vines_plant" => (
+            -1,
+            1,
+            &["minecraft:twisting_vines", "minecraft:twisting_vines_plant"],
+        ),
+        _ => return true,
+    };
+    let anchor = block_at_dim(dim, x, y + dy, z);
+    let anchor_name = reg.name_of(anchor);
+    family.contains(&anchor_name) || reg.is_face_sturdy(anchor, face, Support::Full)
+}
+
 fn leaf_block(reg: &crate::block_registry::BReg, state: u32) -> Option<u32> {
     let name = reg.name_of(state);
     name.ends_with("_leaves").then(|| reg.state_of(name, None))
@@ -15531,6 +15576,17 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
                         }
                     }
                 }
+            }
+            continue;
+        }
+        // `GrowingPlantBlock.tick`: unsupported cave/weeping/twisting vines
+        // break 1 game tick after `updateShape` schedules the self-tick.
+        if is_growing_plant_block_name(reg.name_of(tick.block)) {
+            if reg.name_of(st) == reg.name_of(tick.block)
+                && !growing_plant_can_survive_dim(reg, DimId::Overworld, x, y, z, st)
+                && set_block_if(x, y, z, 0, Some(st))
+            {
+                note_block_update(x, y, z, 0);
             }
             continue;
         }

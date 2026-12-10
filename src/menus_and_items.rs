@@ -11806,6 +11806,22 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
                         comp_map.insert(NbtString::text("minecraft:dyed_color"), tag);
                     }
                 }
+                COMP_CHARGED_PROJECTILES => {
+                    if let Some(stacks) = decode_stack_list(data, 256) {
+                        let mut list = Vec::new();
+                        for st in &stacks {
+                            if let Some(Tag::Compound(mut item_fields)) = stack_to_nbt(0, st) {
+                                item_fields.remove(&NbtString::text("Slot"));
+                                list.push(Tag::Compound(item_fields));
+                            }
+                        }
+                        let kind = if list.is_empty() { 0 } else { 10 };
+                        comp_map.insert(
+                            NbtString::text("minecraft:charged_projectiles"),
+                            Tag::List(kind, list),
+                        );
+                    }
+                }
                 COMP_BUNDLE_CONTENTS => {
                     if let Some(stacks) = decode_stack_list(data, 256) {
                         let mut list = Vec::new();
@@ -16231,6 +16247,12 @@ fn tick_live_trial_spawner(
             phase = reg.get_prop(state, property);
         }
     }
+    // Vanilla `TrialSpawner.tickServer` returns immediately when
+    // `canSpawnInLevel` is false (Peaceful difficulty or `doMobSpawning=false`),
+    // leaving the current `trial_spawner_state` untouched.
+    if DIFFICULTY.load(Ordering::Relaxed) == 0 || gamerule_live_value("doMobSpawning") == 0 {
+        return state;
+    }
     let ominous = reg.get_prop(state, "ominous").as_deref() == Some("true");
     spawner.ensure_spawn_data(ominous, world_rng::next_u64());
     let Some(spawn) = spawner.spawn_data.as_ref() else {
@@ -16244,9 +16266,6 @@ fn tick_live_trial_spawner(
     else {
         return state;
     };
-    if DIFFICULTY.load(Ordering::Relaxed) == 0 {
-        return state;
-    }
     match phase.as_deref() {
         Some("cooldown") if now < spawner.cooldown_ends_at => return state,
         Some("cooldown") => {

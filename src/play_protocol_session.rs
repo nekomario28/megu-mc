@@ -1259,20 +1259,24 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             encode_play_server_data(&motd, icon.as_deref()).1,
         );
     }
-    // `aea.a(this.l)` to the joiner and `aea.a(List.of(player))` broadcast to
-    // everyone else — the full 0x3f action set with real game modes.
+    // `aea.a(List.of(player))` broadcast to everyone (including the joiner)
+    // and `aea.a(this.l)` to the joiner — matching Vanilla `PlayerList.placeNewPlayer`'s
+    // two `0x3e` player_info_update packets before level info and the first chunk.
     let others: Vec<Arc<Client>> = client_snapshot();
-    if !others.is_empty() {
-        let _ = send_packet(&mut s, 0x3e, player_info_update_for_clients(&others));
-    }
     {
         let skin = login_skin.clone();
-        let entry =
+        let self_entry =
             player_info_update_body(&[(&player_uuid, name.as_str(), &skin, initial_gm, true, 0)]);
         for c in &others {
             if let Ok(mut w) = c.sock.lock() {
-                let _ = send_packet(&mut w, 0x3e, entry.clone());
+                let _ = send_packet(&mut w, 0x3e, self_entry.clone());
             }
+        }
+        let _ = send_packet(&mut s, 0x3e, self_entry.clone());
+        if !others.is_empty() {
+            let _ = send_packet(&mut s, 0x3e, player_info_update_for_clients(&others));
+        } else {
+            let _ = send_packet(&mut s, 0x3e, self_entry);
         }
     }
     // Level info (`PlayerList.a(player, level)` / `aur.java:546`): the
@@ -1313,20 +1317,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             let _ = send_packet(&mut s, 0x22, tp);
         }
     }
-    // `Level.addNewPlayer` always emits the two gamerule game events:
-    // 11 = doImmediateRespawn, 12 = doLimitedCrafting.
-    for (event, rule) in [(11u8, "doImmediateRespawn"), (12u8, "doLimitedCrafting")] {
-        let mut gp = vec![event];
-        gp.extend_from_slice(
-            &if gamerule_live_value(rule) != 0 {
-                1.0f32
-            } else {
-                0.0
-            }
-            .to_be_bytes(),
-        );
-        let _ = send_packet(&mut s, 0x22, gp);
-    }
+    // Vanilla `PlayerList.placeNewPlayer` already carries `enableRespawnScreen`
+    // (`!doImmediateRespawn`) and `doLimitedCrafting` inside `0x2b` Join Game;
+    // game events 11 and 12 are only broadcast on subsequent `/gamerule` changes.
     {
         let ctl = tick_controller().lock().unwrap_or_else(|e| e.into_inner());
         let _ = send_packet(
@@ -1392,22 +1385,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         let (id, body) = tracker.join_advancement_packet(&name);
         let _ = send_packet(&mut s, id, body);
     }
-    let mut xp = Vec::new();
-    xp.extend_from_slice(
-        &saved_player
-            .as_ref()
-            .map_or(0.0, |save| save.xp_progress)
-            .to_be_bytes(),
-    );
-    write_varint(
-        &mut xp,
-        saved_player.as_ref().map_or(0, |save| save.xp_level) as i64,
-    );
-    write_varint(
-        &mut xp,
-        saved_player.as_ref().map_or(0, |save| save.xp_total),
-    );
-    let _ = send_packet(&mut s, 0x5c, xp);
     let mut hp = Vec::new();
     hp.extend_from_slice(
         &saved_player
@@ -1426,6 +1403,22 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             .to_be_bytes(),
     );
     let _ = send_packet(&mut s, 0x5d, hp);
+    let mut xp = Vec::new();
+    xp.extend_from_slice(
+        &saved_player
+            .as_ref()
+            .map_or(0.0, |save| save.xp_progress)
+            .to_be_bytes(),
+    );
+    write_varint(
+        &mut xp,
+        saved_player.as_ref().map_or(0, |save| save.xp_level) as i64,
+    );
+    write_varint(
+        &mut xp,
+        saved_player.as_ref().map_or(0, |save| save.xp_total),
+    );
+    let _ = send_packet(&mut s, 0x5c, xp);
     // Live mod suite: the armed `megu:mod_sync_v1` (MSY1) manifest rides
     // the play-phase 0x19 custom payload. No-op unless an operator manifest
     // validated at boot (default builds send nothing new).

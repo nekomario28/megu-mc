@@ -6647,6 +6647,16 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                         set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                         live_state = COMMAND_AIR_STATE;
                     }
+                } else if reg.name_of(live_state) == "minecraft:redstone_wire" {
+                    // `RedStoneWireBlock.updateShape` checks `canSurvive` (rigid top
+                    // face or hopper below) even on a 1x1x1 `/fill` or `/clone`.
+                    let below = block_at_dim(dim, x, y - 1, z);
+                    let ok = reg.is_face_sturdy(below, 1, crate::block_registry::Support::Rigid)
+                        || reg.name_of(below) == "minecraft:hopper";
+                    if !ok {
+                        set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
+                        live_state = COMMAND_AIR_STATE;
+                    }
                 } else if has_written_neighbor {
                     // `BaseRailBlock.neighborChanged`: unsupported rails over air
                     // pop off during `/fill`'s second-pass neighbor notifications.
@@ -6656,15 +6666,21 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                             set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                             live_state = COMMAND_AIR_STATE;
                         }
-                    } else if reg.in_tag(live_state, "minecraft:small_flowers") {
-                        // `FlowerBlock`/`BushBlock.mayPlaceOn`: requires `#minecraft:dirt` or
-                        // `minecraft:farmland` below (with `wither_rose` also accepting nether
-                        // soul/netherrack substrates).
+                    } else if reg.in_tag(live_state, "minecraft:small_flowers")
+                        || reg.in_tag(live_state, "minecraft:saplings")
+                    {
+                        // `FlowerBlock`/`SaplingBlock`/`BushBlock.mayPlaceOn`: requires
+                        // `#minecraft:dirt` or `minecraft:farmland` below (with `wither_rose`
+                        // accepting nether soul/netherrack and `mangrove_propagule` accepting
+                        // `minecraft:clay`).
                         let below = block_at_dim(dim, x, y - 1, z);
                         let bname = reg.name_of(below);
+                        let lname = reg.name_of(live_state);
                         let ok = reg.in_tag(below, "minecraft:dirt")
                             || bname == "minecraft:farmland"
-                            || (reg.name_of(live_state) == "minecraft:wither_rose"
+                            || (lname == "minecraft:mangrove_propagule"
+                                && bname == "minecraft:clay")
+                            || (lname == "minecraft:wither_rose"
                                 && matches!(
                                     bname,
                                     "minecraft:netherrack"
@@ -6679,6 +6695,15 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 }
             }
             note_block_update_dim(dim, x, y, z, live_state);
+            if let Some(reg) = crate::block_registry::breg() {
+                if let Some(lb) = leaf_block(reg, live_state) {
+                    schedule_block_tick_gt(dim, x, y, z, lb, 1);
+                } else if is_growing_plant_block_name(reg.name_of(live_state))
+                    && !growing_plant_can_survive_dim(reg, dim, x, y, z, live_state)
+                {
+                    schedule_block_tick_gt(dim, x, y, z, live_state, 1);
+                }
+            }
             if live_state != COMMAND_AIR_STATE
                 && !breg().is_some_and(|reg| reg.name_of(state) == "minecraft:bubble_column")
             {
@@ -6714,18 +6739,43 @@ fn setblock_update_from_neighbour_shapes(
     let name = reg.name_of(st);
 
     // Survival / support checks first — unsupported blocks collapse to air.
-    if reg.in_tag(st, "minecraft:rails")
-        || matches!(
-            name,
-            "minecraft:rail"
-                | "minecraft:powered_rail"
-                | "minecraft:detector_rail"
-                | "minecraft:activator_rail"
-        )
-    {
+    // Note: `BaseRailBlock.updateShape` does NOT break plain `rail` on single-block
+    // `/setblock` (only `neighborChanged` in multi-block `/fill` does), whereas
+    // `DetectorRailBlock.onPlace` triggers `checkPressed` -> neighbor update -> break.
+    if name == "minecraft:detector_rail" {
         let below = block_at_dim(dim, x, y - 1, z);
         if !reg.is_face_sturdy(below, 1, Support::Rigid) {
             return COMMAND_AIR_STATE;
+        }
+    }
+    if name == "minecraft:redstone_wire" {
+        let below = block_at_dim(dim, x, y - 1, z);
+        if !reg.is_face_sturdy(below, 1, Support::Rigid)
+            && reg.name_of(below) != "minecraft:hopper"
+        {
+            return COMMAND_AIR_STATE;
+        }
+    }
+    // `GrowingPlantBodyBlock.updateShape`: when the growth-direction neighbor
+    // is neither the body nor the head, the body converts into its head block.
+    let body_to_head: Option<(i32, &str, bool)> = match name {
+        "minecraft:cave_vines_plant" => Some((-1, "minecraft:cave_vines", true)),
+        "minecraft:weeping_vines_plant" => Some((-1, "minecraft:weeping_vines", false)),
+        "minecraft:twisting_vines_plant" => Some((1, "minecraft:twisting_vines", false)),
+        "minecraft:kelp_plant" => Some((1, "minecraft:kelp", false)),
+        _ => None,
+    };
+    if let Some((dy, head_name, copy_berries)) = body_to_head {
+        let tip = reg.name_of(block_at_dim(dim, x, y + dy, z));
+        if tip != name && tip != head_name {
+            if let Some(mut head_st) = name_to_state(head_name.trim_start_matches("minecraft:")) {
+                if copy_berries {
+                    if let Some(berries) = reg.get_prop(st, "berries") {
+                        head_st = reg.with_prop(head_st, "berries", &berries);
+                    }
+                }
+                return head_st;
+            }
         }
     }
     if name == "minecraft:tripwire_hook" && reg.has_prop(name, "facing") {
@@ -12952,6 +13002,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if let Some(reg) = crate::block_registry::breg() {
                 if reg.name_of(st) == "minecraft:fire" {
                     try_ignite_nether_portal(reg, dim, x, y, z);
+                }
+                if let Some(lb) = leaf_block(reg, st) {
+                    schedule_block_tick_gt(dim, x, y, z, lb, 1);
+                } else if is_growing_plant_block_name(reg.name_of(st))
+                    && !growing_plant_can_survive_dim(reg, dim, x, y, z, st)
+                {
+                    schedule_block_tick_gt(dim, x, y, z, st, 1);
                 }
             }
             if old != st {

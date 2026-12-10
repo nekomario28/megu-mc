@@ -12625,7 +12625,13 @@ fn warm_chunk_frames(
         return;
     }
     let compression = with_sock(&client.sock, |s| socket_compression(s));
-    for (cx, cz) in warm {
+    let mut warm_ordered: Vec<(i32, i32)> = warm.into_iter().collect();
+    warm_ordered.sort_by_key(|&(cx, cz)| {
+        let dx = i64::from(cx) - i64::from(window.center.0);
+        let dz = i64::from(cz) - i64::from(window.center.1);
+        (dx * dx + dz * dz, cx, cz)
+    });
+    for (cx, cz) in warm_ordered {
         if !warm_probe_due(warm_state.get(&(cx, cz)), tick) {
             continue;
         }
@@ -12710,9 +12716,14 @@ fn harvest_warm_outcome(
     outcome: &FrameOutcome,
     tick: u64,
 ) {
-    if let FrameOutcome::Uncached { own_emitters, .. } = outcome {
-        gen.insert(c, own_emitters.clone());
-        rearm_warm_recheck(warm_state, c, tick);
+    match outcome {
+        FrameOutcome::Cached { own_emitters, .. } => {
+            gen.insert(c, own_emitters.clone());
+        }
+        FrameOutcome::Uncached { own_emitters, .. } => {
+            gen.insert(c, own_emitters.clone());
+            rearm_warm_recheck(warm_state, c, tick);
+        }
     }
 }
 
@@ -12762,7 +12773,8 @@ mod chunk_warm_delivery_tests {
             },
             7,
         );
-        assert!(warm_state.is_empty() && gen.is_empty());
+        assert!(warm_state.is_empty());
+        assert_eq!(gen.get(&(1, 2)), Some(&Vec::new()));
         // A declined or failed build resolves `None` and is filtered by the
         // caller before this helper; with no entry the next pass probes
         // fresh — the column is owed a verification, never assumed resolved.

@@ -2185,9 +2185,14 @@ fn zombie_cure_accelerants_in_cube(
     count.min(ZOMBIE_VILLAGER_CURE_MAX_ACCELERANTS)
 }
 
-/// Wandering traders use the 48000 tick despawn delay; zero means despawn now.
+/// Wandering traders use the 48000 tick despawn delay.
+/// Vanilla `WanderingTrader.maybeDespawn`: only ticks down and discards when
+/// `despawnDelay > 0`; a `/summon`ed trader with `DespawnDelay: 0` never despawns.
 fn wandering_trader_despawn_tick(delay: u32) -> (u32, bool) {
-    let next = delay.saturating_sub(1);
+    if delay == 0 {
+        return (0, false);
+    }
+    let next = delay - 1;
     (next, next == 0)
 }
 
@@ -4778,6 +4783,27 @@ fn live_utility_mob_tick(tick: u64) {
                     live_camel_dash(mob.eid, tick, yaw);
                 }
             }
+        } else if Some(mob.etype) == allay_type {
+            // Vanilla `Allay.tick`: once ticked with `duplicationCooldown <= 0`,
+            // `DATA_CAN_DUPLICATE` becomes true (`CanDuplicate: 1b`).
+            let key = format!("e:{}", mob.eid);
+            let mut extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+            let cd = extras
+                .get(&key)
+                .and_then(|t| t.get("DuplicationCooldown"))
+                .and_then(data_nbt_f64)
+                .map_or(0i64, |v| v as i64);
+            if cd <= 0 {
+                let root = extras
+                    .entry(key)
+                    .or_insert_with(|| ExecTag::Compound(Default::default()));
+                if let ExecTag::Compound(fields) = root {
+                    fields.insert(
+                        crate::nbt::NbtString::text("CanDuplicate"),
+                        ExecTag::Byte(1),
+                    );
+                }
+            }
         } else if let Some(kind) = equine_kind_of(mob.etype) {
             live_equine_utility_step(&mob, kind, [x, y, z], tick);
         } else if Some(mob.etype) == panda_type {
@@ -6669,8 +6695,10 @@ pub(crate) fn register_live_wandering_trader(eid: i32) {
     let mut traders = live_wandering_traders()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // Vanilla `WanderingTrader` initializes `despawnDelay = 0`; only
+    // `WanderingTraderSpawner` sets `48000` on natural spawns.
     traders.entry(eid).or_insert_with(|| LiveWanderingTrader {
-        despawn_delay: WANDERING_TRADER_DESPAWN_TICKS,
+        despawn_delay: 0,
         offers: wandering_trader_offers(|bound| world_rng::next_below(bound as u32) as usize),
         customer: None,
     });
@@ -6685,7 +6713,7 @@ pub(crate) fn live_wandering_trader_nbt_data(eid: i32) -> (i32, ExecTag) {
         traders
             .get(&eid)
             .map(|t| (t.despawn_delay as i32, t.offers.clone()))
-            .unwrap_or((WANDERING_TRADER_DESPAWN_TICKS as i32, Vec::new()))
+            .unwrap_or((0, Vec::new()))
     };
     let recipes: Vec<ExecTag> = offers
         .iter()

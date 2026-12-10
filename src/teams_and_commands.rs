@@ -3298,10 +3298,19 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     ExecTag::Short(fire_ticks.clamp(-20, 30_000) as i16),
                 );
             } else {
-                let default_fire = entity_defaults
-                    .and_then(|d| d.get(&NbtString::text("Fire")))
-                    .cloned()
-                    .unwrap_or(ExecTag::Short(0));
+                let default_fire = if matches!(
+                    entity.kind(),
+                    "minecraft:fireball" | "minecraft:small_fireball"
+                ) {
+                    // Vanilla `AbstractHurtingProjectile.tick` calls `igniteForSeconds(1)`
+                    // every tick when `shouldBurn()` is true (`fireball`, `small_fireball`).
+                    ExecTag::Short(20)
+                } else {
+                    entity_defaults
+                        .and_then(|d| d.get(&NbtString::text("Fire")))
+                        .cloned()
+                        .unwrap_or(ExecTag::Short(0))
+                };
                 put("Fire", extra("Fire").cloned().unwrap_or(default_fire));
             }
             put(

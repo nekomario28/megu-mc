@@ -2433,6 +2433,9 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
                 _ => None,
             });
         if let Some(ExecTag::Compound(mut fields)) = existing {
+            // Vanilla `BeehiveBlockEntity.saveAdditional` does not write
+            // `honey_level` into block entity NBT (it is a blockstate property).
+            fields.remove(&NbtString::text("honey_level"));
             fields.insert(
                 NbtString::text("id"),
                 ExecTag::String(NbtString::text("minecraft:beehive")),
@@ -2465,6 +2468,11 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
                         *joint = NbtString::text(&text.to_ascii_lowercase());
                     }
                 }
+            } else if block_full_name.as_deref() == Some("minecraft:crafter")
+                && breg().and_then(|reg| reg.get_prop(state, "triggered")).as_deref()
+                    == Some("true")
+            {
+                fields.insert(NbtString::text("triggered"), ExecTag::Int(1));
             }
         }
         return Some(tag);
@@ -2486,7 +2494,14 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     }
     if let Some(full_name) = block_full_name.as_deref() {
         if let Some(defaults) = vanilla_block_entity_defaults().get(full_name) {
-            return Some(ExecTag::Compound(defaults.clone()));
+            let mut fields = defaults.clone();
+            if full_name == "minecraft:crafter"
+                && breg().and_then(|reg| reg.get_prop(state, "triggered")).as_deref()
+                    == Some("true")
+            {
+                fields.insert(NbtString::text("triggered"), ExecTag::Int(1));
+            }
+            return Some(ExecTag::Compound(fields));
         }
     }
     let state_name = breg()?.canonical_state(state);

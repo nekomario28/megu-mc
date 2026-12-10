@@ -5807,13 +5807,9 @@ fn show_gui_message(title: &str, message: &str, is_error: bool) {
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped_msg = message.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display dialog \"{escaped_msg}\" with title \"{escaped_title}\" buttons {{\"OK\"}} default button \"OK\""
-        );
+        let script = "on run argv\ndisplay dialog (item 1 of argv) with title (item 2 of argv) buttons {\"OK\"} default button \"OK\"\nend run";
         let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-e", script, "--", message, title])
             .status();
     }
 }
