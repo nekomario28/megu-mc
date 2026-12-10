@@ -359,7 +359,7 @@ pub(crate) fn worker_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get() / 2)
         .unwrap_or(1)
-        .clamp(1, 4)
+        .clamp(1, 8)
 }
 
 /// Jobs the pool accepted.

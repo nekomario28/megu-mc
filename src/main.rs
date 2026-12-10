@@ -16767,25 +16767,24 @@ mod precipitation_snow_tests {
 mod server_lighting_parity_tests {
     use super::*;
 
-    /// Vanilla 1.21.1 wire capture (`audit/light-window-probe-20261129.md`): the
-    /// fresh-generation light window is block-based
-    /// `0..((top_block_y + 80)/16)+1` in light-section indices — the Overworld's
-    /// `light_min_y` is -80, so top 63 -> sections 0..9, top 64 -> 0..10, top
-    /// 191 -> 0..17, and the count never exceeds the dimension's section count.
+    /// Vanilla 1.21.1 wire capture (normal + flat): the fresh-generation light
+    /// window materializes through one section above the highest non-air block
+    /// section, `0..((top_block_y - light_min_y)/16)+2` in light-section
+    /// indices — Overworld `light_min_y = -80`, so flat `top = -61` -> 3
+    /// sections (0..3), `top = 63` -> 10, `top = 64` -> 11, `top = 191` -> 18,
+    /// `top = 319` -> 26 (all Overworld light sections).
     #[test]
     fn fresh_chunk_light_window_matches_vanilla_block_window() {
         let ow = DimId::Overworld;
         assert_eq!(ow.light_min_y(), -80);
-        assert_eq!(light_window_sections(ow, 63), 9);
-        assert_eq!(light_window_sections(ow, 64), 10);
-        assert_eq!(light_window_sections(ow, 191), 17);
-        // The window tops out at the section containing the dimension's
-        // highest buildable block: OW y=319 -> section 24 -> 25 sections,
-        // End y=255 -> section 16 -> 17 of the End's 18 light sections.
-        assert_eq!(light_window_sections(ow, 319), 25);
-        assert_eq!(light_window_sections(ow, ow.min_y() + ow.height() - 1), 25);
-        assert_eq!(light_window_sections(DimId::Nether, 127), 9);
-        assert_eq!(light_window_sections(DimId::End, 255), 17);
+        assert_eq!(light_window_sections(ow, -61), 3);
+        assert_eq!(light_window_sections(ow, 63), 10);
+        assert_eq!(light_window_sections(ow, 64), 11);
+        assert_eq!(light_window_sections(ow, 191), 18);
+        assert_eq!(light_window_sections(ow, 319), 26);
+        assert_eq!(light_window_sections(ow, ow.min_y() + ow.height() - 1), 26);
+        assert_eq!(light_window_sections(DimId::Nether, 127), 10);
+        assert_eq!(light_window_sections(DimId::End, 255), 18);
     }
 
     /// Sections at or above the window must be absent from BOTH the full and
@@ -16805,7 +16804,7 @@ mod server_lighting_parity_tests {
             *b = 0xff;
         }
         let window = light_window_sections(dim, 63);
-        assert_eq!(window, 9);
+        assert_eq!(window, 10);
         let (mask, empty) = split_light_masks(&sky, window, words);
         let above_window = !((1u64 << window) - 1);
         // Section 3 is lit inside the window -> full mask only.
@@ -28601,6 +28600,52 @@ fn build_map_chunk_lane(
         if reg.is_some() {
             top_block_y = Some(max_ws_y);
         }
+    } else if let Some(flat_surface) = worldgen::custom_surface_height(dim) {
+        let min_y = dim.min_y();
+        let max_y = min_y + dim.height() - 1;
+        let base_top = (flat_surface - 1).clamp(min_y, max_y);
+        let mut edit_tops = [i32::MIN; 256];
+        let reg = breg();
+        if let Some(reg) = reg {
+            for (&cell, &st) in &overlay {
+                if reg.heightmap_counts(st, HeightmapKind::WorldSurface) {
+                    let (ex, ez) = ((cell & 15) as usize, ((cell >> 4) & 15) as usize);
+                    let ey = MIN_Y + (cell >> 8) as i32;
+                    let i = ez * 16 + ex;
+                    edit_tops[i] = edit_tops[i].max(ey);
+                }
+            }
+        }
+        let mut max_ws_y = min_y;
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let i = lz * 16 + lx;
+                let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                let bound = base_top.max(edit_tops[i]);
+                let ws_y = heightmap_scan_top(
+                    reg,
+                    min_y,
+                    max_y,
+                    bound,
+                    HeightmapKind::WorldSurface,
+                    |y| block_at_dim(dim, bx, y, bz),
+                );
+                ws_tops[i] = ws_y + 1;
+                max_ws_y = max_ws_y.max(ws_y);
+                let m = heightmap_scan_top(
+                    reg,
+                    min_y,
+                    max_y,
+                    bound.max(ws_tops[i] - 1),
+                    HeightmapKind::MotionBlocking,
+                    |y| block_at_dim(dim, bx, y, bz),
+                );
+                tops[i] = m + 1;
+            }
+        }
+        if reg.is_some() {
+            top_block_y = Some(max_ws_y);
+        }
     }
     p.extend_from_slice(&heightmaps_nbt_dim(&tops, &ws_tops, dim.min_y()));
     let __td = chunkprof::enabled().then(std::time::Instant::now);
@@ -28972,7 +29017,7 @@ fn write_light_arrays(p: &mut Vec<u8>, cx: i32, cz: i32, dim: DimId, gen: &GenSo
 /// the way vanilla's per-section DataLayers do. The count is clamped into the
 /// dimension's light-section range.
 fn light_window_sections(dim: DimId, top_block_y: i32) -> usize {
-    (((top_block_y - dim.light_min_y()) / 16) + 1).clamp(1, dim.light_sections() as i32) as usize
+    (((top_block_y - dim.light_min_y()) / 16) + 2).clamp(1, dim.light_sections() as i32) as usize
 }
 
 /// The mask/empty split for one light kind over the materialized window:
@@ -29049,7 +29094,7 @@ fn write_light_arrays_lane(
     // all-zero sky sections the client derives itself. The top is the live
     // WORLD_SURFACE height (edit overlay included), so a raised column widens
     // the window exactly like vanilla's per-section DataLayers.
-    let top_block_y = hint
+    let mut top_block_y = hint
         .as_ref()
         .and_then(|h| h.top_block_y)
         .unwrap_or_else(|| {
@@ -29059,13 +29104,33 @@ fn write_light_arrays_lane(
                 .max()
                 .unwrap_or(dim.min_y())
         });
+    // Vanilla's `ThreadedLevelLightEngine` lights each chunk against its 3x3
+    // neighborhood, materializing light sections up to one section above the
+    // highest non-air block section across the 3x3 box. Peek already-generated
+    // neighbors without triggering extra worldgen.
+    if has_sky && worldgen::enabled() && !worldgen::world_is_flat() {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                if let worldgen::PeekCols::Ready(cc) =
+                    worldgen::peek_cols_dim(dim, cx + dx, cz + dz)
+                {
+                    for lz in 0..16usize {
+                        for lx in 0..16usize {
+                            top_block_y = top_block_y.max(cc.wtop(lx, lz));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut window = light_window_sections(dim, top_block_y);
-    // An edited chunk keeps every section that carries non-zero light or a
-    // modified block, even above the generated window: the live light engine
-    // and the edit overlay can legitimately produce light out there, and
-    // vanilla materializes those sections too. The section lists are scanned
-    // separately — chaining them would offset the block list's indices by the
-    // sky list's length and stretch the window to the top on any lit section.
+    // An edited chunk keeps every section that carries non-default light or a
+    // modified block, even above the generated window: open-sky sections above
+    // the terrain are all `0xff` and stay unmaterialized unless attenuated
+    // (`b != 0xff`), while block-light sections expand on any non-zero nibble.
     let owned_edits;
     let edits = match hint {
         Some(h) => h.overlay,
@@ -29079,11 +29144,14 @@ fn write_light_arrays_lane(
         }
     };
     if !edits.is_empty() {
-        for sections in [&sky, &block] {
-            for (i, s) in sections.iter().enumerate().skip(window) {
-                if s.iter().any(|b| *b != 0) {
-                    window = window.max(i + 1);
-                }
+        for (i, s) in sky.iter().enumerate().skip(window) {
+            if s.iter().any(|&b| b != 0xff) {
+                window = window.max(i + 1);
+            }
+        }
+        for (i, s) in block.iter().enumerate().skip(window) {
+            if s.iter().any(|&b| b != 0) {
+                window = window.max(i + 1);
             }
         }
         let lmin = dim.light_min_y();
@@ -35863,18 +35931,89 @@ fn main() {
     let vanilla_spawn = (fresh_world && std::env::var("MEGU_SAFE_SPAWN").as_deref() != Ok("1"))
         .then(|| vanilla_initial_world_spawn(DimId::Overworld))
         .flatten();
-    if let Some((x, y, z)) = vanilla_spawn {
+    let prewarm_spawn_xz = {
         let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        *spawn = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0);
-        eprintln!("[spine] vanilla world spawn at {x} {y} {z}");
-    } else if safe_spawn_search_enabled(fresh_world) {
-        let (x, y, z) = compute_safe_initial_world_spawn();
-        let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        *spawn = (x, y, z, spawn.3);
-        SAFE_WORLD_SPAWN_ACTIVE.store(true, Ordering::Relaxed);
-        eprintln!("[spine] safe world spawn at {x:.1} {y:.1} {z:.1}");
-    }
+        if let Some((x, y, z)) = vanilla_spawn {
+            *spawn = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0);
+            eprintln!("[spine] vanilla world spawn at {x} {y} {z}");
+        } else if safe_spawn_search_enabled(fresh_world) {
+            let (x, y, z) = compute_safe_initial_world_spawn();
+            *spawn = (x, y, z, spawn.3);
+            SAFE_WORLD_SPAWN_ACTIVE.store(true, Ordering::Relaxed);
+            eprintln!("[spine] safe world spawn at {x:.1} {y:.1} {z:.1}");
+        }
+        (spawn.0, spawn.2)
+    };
     boot_prof.mark("spawn-search");
+    // Vanilla `MinecraftServer.prepareLevels()`: pre-generate the
+    // `spawnChunkRadius` square plus its 1-chunk lighting halo (default radius
+    // 2 -> 7x7 = 49 chunks) around world spawn before accepting players, and
+    // pre-warm their wire frames in `chunk_frame_pool` so initial join chunk
+    // streaming delivers the full spawn window without cold-generation stalls.
+    if worldgen::enabled()
+        && !worldgen::world_is_flat()
+        && !worldgen::world_is_debug()
+        && std::env::var("MEGU_SKIP_SPAWN_PREWARM").as_deref() != Ok("1")
+    {
+        let radius = gamerule_live_value("spawnChunkRadius").clamp(0, 10);
+        if radius > 0 {
+            let warm_r = radius + 1;
+            let (sx, sz) = prewarm_spawn_xz;
+            let scx = (sx.floor() as i32) >> 4;
+            let scz = (sz.floor() as i32) >> 4;
+            let mut coords: Vec<(i32, i32)> = Vec::new();
+            for dx in -warm_r..=warm_r {
+                for dz in -warm_r..=warm_r {
+                    coords.push((scx + dx, scz + dz));
+                }
+            }
+            coords.sort_by_key(|&(cx, cz)| {
+                let dx = i64::from(cx - scx);
+                let dz = i64::from(cz - scz);
+                (dx * dx + dz * dz, cx, cz)
+            });
+            let t0 = Instant::now();
+            let tickets: Vec<_> = coords
+                .iter()
+                .filter_map(|&(cx, cz)| stream_gen::request(DimId::Overworld, cx, cz))
+                .collect();
+            for ticket in tickets {
+                let _ = ticket.wait();
+            }
+            let threshold =
+                connection_limits::compression_threshold_env(|name| std::env::var(name).ok());
+            let compression = usize::try_from(threshold).ok();
+            let generation = current_gen_seq();
+            let frame_tickets: Vec<_> = coords
+                .iter()
+                .filter_map(|&(cx, cz)| {
+                    let plan = ChunkFramePlan {
+                        key: (DimId::Overworld, cx, cz, false),
+                        generation,
+                        revision: 0,
+                        entities: Vec::new(),
+                    };
+                    let job = FrameJob {
+                        plan,
+                        gen: GenSources::new(),
+                        compression,
+                        gen_ticket: None,
+                    };
+                    chunk_frame_pool().request((DimId::Overworld, cx, cz, false, 0), job)
+                })
+                .collect();
+            for ticket in frame_tickets {
+                let _ = ticket.wait_timeout(Duration::from_secs(30));
+            }
+            eprintln!(
+                "[spine] prepared {} spawn chunks (radius {}+1 halo) in {:.2}s",
+                coords.len(),
+                radius,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    boot_prof.mark("spawn-prewarm");
     // The Java owner boots only when the runtime selection gives it the mods:
     // `MEGU_MOD_RUNTIME=wasm` keeps the embedded JVM down even with a classpath
     // armed, and a selection that answers `jvm` always has one, because

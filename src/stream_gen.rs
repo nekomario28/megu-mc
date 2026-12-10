@@ -875,7 +875,7 @@ fn stream_gen_jobs_for_cores(cores: usize) -> usize {
     if cores <= 2 {
         1
     } else {
-        cores.saturating_sub(2).clamp(1, 4)
+        cores.saturating_sub(2).clamp(1, 8)
     }
 }
 

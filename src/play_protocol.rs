@@ -12659,7 +12659,7 @@ fn warm_chunk_frames(
         let dz = i64::from(cz) - i64::from(window.center.1);
         (has_ready, dx * dx + dz * dz, cx, cz)
     });
-    const WARM_MAX_INFLIGHT: usize = 24;
+    const WARM_MAX_INFLIGHT: usize = 32;
     let mut in_flight = warm_state
         .values()
         .filter(|e| e.ticket.is_some())
