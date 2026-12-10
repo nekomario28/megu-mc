@@ -1375,14 +1375,46 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             ],
         ),
     );
+    // Vanilla `minecraft:tick` advancement rewards (e.g. `minecraft:crafting_table`
+    // from `minecraft:recipes/decorations/crafting_table`) unlock right before
+    // `PlayerAdvancements` flushes its first `0x74` packet, sending `0x41` ADD.
+    {
+        let tick_recipes: Vec<&str> = vanilla_tick_advancements()
+            .iter()
+            .flat_map(|entry| entry.reward_recipes.iter().copied())
+            .collect();
+        if !tick_recipes.is_empty() {
+            let universe: Vec<String> = recipe_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            let packets: Vec<Vec<u8>> = {
+                let mut books = recipe_books().lock().unwrap_or_else(|e| e.into_inner());
+                let book = books.entry(player_uuid).or_default();
+                tick_recipes
+                    .iter()
+                    .filter_map(|id| {
+                        exec_recipe_command(book, RecipeCommandVerb::Give, &universe, id)
+                    })
+                    .flat_map(|outcome| outcome.packets)
+                    .collect()
+            };
+            for payload in packets {
+                let _ = send_packet(&mut s, 0x41, payload);
+            }
+        }
+    }
     // `PlayerAdvancements` first flush (`akz.b`/`afz` isFirstPacket): only the
-    // advancements `AdvancementVisibilityEvaluator` marks visible are added.
+    // advancements `AdvancementVisibilityEvaluator` marks visible (plus any
+    // `minecraft:tick` join unlocks) are added.
     {
         let mut tracker = player_advancements()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         restore_player_advancements(&mut tracker, &name);
-        let (id, body) = tracker.join_advancement_packet(&name);
+        let (id, body) = tracker.join_advancement_packet_live(&name, advancement_time_ms());
         let _ = send_packet(&mut s, id, body);
     }
     let mut hp = Vec::new();
@@ -1530,7 +1562,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             &mut chunk_ack,
             saved_dim,
             initial_window,
-            true,
+            false,
             Some(&mut chunk_delivery),
             initial_occluded,
             initial_gm != 3 || gamerule_live_value("spectatorsGenerateChunks") != 0,

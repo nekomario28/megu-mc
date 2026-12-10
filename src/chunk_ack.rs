@@ -227,6 +227,15 @@ impl ChunkFeedback {
         self.last_progress = now;
     }
 
+    /// The pre-play initial chunk batch went out outside `select_batch`:
+    /// count it as in-flight so the client's first `0x08` Chunk Batch
+    /// Received acknowledges it and raises `max_unacked` to 10, matching
+    /// Vanilla `PlayerChunkSender.sendNextChunks`.
+    pub(crate) fn sent_initial_batch(&mut self, now: Instant) {
+        self.unacked += 1;
+        self.last_progress = now;
+    }
+
     /// No send or acknowledgement progress for `ACK_TIMEOUT` while batches
     /// are outstanding.
     pub(crate) fn timed_out(&self, now: Instant) -> bool {

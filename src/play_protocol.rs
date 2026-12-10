@@ -2526,6 +2526,10 @@ struct Client {
 struct ChunkWarmEntry {
     attempted: u64,
     ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
+    /// Already-framed `0x27` wire bytes built by a background worker (or
+    /// verified in the shared cache), used as a non-blocking fallback if live
+    /// ticks bump `chunk_versions_3x3` between worker completion and send.
+    ready: Option<Arc<[u8]>>,
 }
 
 /// Ticks between warm-pass cache re-validations for a column with no build
@@ -9613,13 +9617,15 @@ fn build_chunk_frame_inline(
     compression: Option<usize>,
 ) -> Arc<[u8]> {
     let (dim, cx, cz, occluded) = plan.key;
+    let versions_before = chunk_versions_3x3(dim, cx, cz);
     let built = map_chunk_lane(cx, cz, dim, gen, occluded);
     let emitters = gen.get(&(cx, cz)).cloned().unwrap_or_default();
-    let still_current = chunk_packet_revision(
-        &chunk_versions_3x3(dim, cx, cz),
+    let still_current = chunk_versions_3x3(dim, cx, cz) == versions_before;
+    let post_revision = chunk_packet_revision(
+        &versions_before,
         map_chunk_sig(dim, cx, cz, gen),
         &plan.entities,
-    ) == plan.revision;
+    );
     let (_, packet) = encode_play_level_chunk_with_light(built, plan.entities, dim);
     // Frame (and deflate when compression is enabled) off-lock so other
     // connection threads and workers never stall behind zlib on the cache mutex.
@@ -9635,7 +9641,7 @@ fn build_chunk_frame_inline(
     cache.insert_framed(
         plan.generation,
         plan.key,
-        plan.revision,
+        post_revision,
         emitters,
         compression,
         frame,
@@ -9728,8 +9734,9 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
     // describe the world this frame actually encodes — the same inputs a
     // post-generation `chunk_frame_lookup` computes on the send loop.
     let entities = chunk_frame_entities(dim, cx, cz, occluded);
+    let versions_before = chunk_versions_3x3(dim, cx, cz);
     let revision = chunk_packet_revision(
-        &chunk_versions_3x3(dim, cx, cz),
+        &versions_before,
         map_chunk_sig(dim, cx, cz, &gen),
         &entities,
     );
@@ -9749,11 +9756,12 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
     }
     let built = map_chunk_lane(cx, cz, dim, &mut gen, occluded);
     let own_emitters = gen.get(&(cx, cz)).cloned().unwrap_or_default();
-    let still_current = chunk_packet_revision(
-        &chunk_versions_3x3(dim, cx, cz),
+    let still_current = chunk_versions_3x3(dim, cx, cz) == versions_before;
+    let post_revision = chunk_packet_revision(
+        &versions_before,
         map_chunk_sig(dim, cx, cz, &gen),
         &entities,
-    ) == revision;
+    );
     let (_, packet) = encode_play_level_chunk_with_light(built, entities, dim);
     if !still_current {
         return Some(FrameOutcome::Uncached {
@@ -9770,7 +9778,7 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
         cache.insert_framed(
             job.plan.generation,
             job.plan.key,
-            revision,
+            post_revision,
             own_emitters.clone(),
             job.compression,
             frame,
@@ -10323,7 +10331,7 @@ fn stream_chunks(
         }
     }
     if sock.with(|s| send_packet(s, 0x0c, encode_chunk_batch_finished(batch))).is_ok() {
-        ack.sent_batch(Instant::now(), batch);
+        ack.sent_initial_batch(Instant::now());
     }
 }
 
@@ -12508,7 +12516,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     let player = (x, z);
     let allow_generate =
         !client.is_spectator() || gamerule_live_value("spectatorsGenerateChunks") != 0;
-    warm_chunk_frames(client, dim, window, occluded, allow_generate);
+    let ready_frames = warm_chunk_frames(client, dim, window, occluded, allow_generate);
     // `seen` precedes `ack` here for the same reason `switch_client_dimension`
     // takes it first: entity pairing inside the batch mutates `seen`, and the
     // interest sweep holds `seen → chunks`.
@@ -12535,6 +12543,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
         announce_center,
         player,
         view,
+        &ready_frames,
     );
     let __t2 = __t.elapsed();
     if conn_prof() && __t2 > Duration::from_millis(50) {
@@ -12573,7 +12582,7 @@ fn warm_chunk_frames(
     window: ChunkWindow,
     occluded: bool,
     allow_generate: bool,
-) {
+) -> HashMap<(i32, i32), Arc<[u8]>> {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // `sent` is sampled and released before `gen`/`chunk_warm` are taken: the
     // send pass holds `chunks → gen`, so nesting them here in the other order
@@ -12599,10 +12608,11 @@ fn warm_chunk_frames(
     /// produced)`.
     type WarmResolution = ((i32, i32), Option<Arc<FrameOutcome>>);
     let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    let compression = with_sock(&client.sock, |s| socket_compression(s));
     // Harvest resolved builds first: `FrameOutcome::Uncached` carries the
     // chunk's own emitters — the same insert the send loop performs — while
-    // `Cached` outcomes need nothing (the shared cache already holds the
-    // frame the sender's own lookup will hit).
+    // `Cached` outcomes also carry the framed wire bytes so `select_batch`
+    // can deliver them without blocking if a live tick bumps `chunk_versions_3x3`.
     let resolved: Vec<WarmResolution> = warm_state
         .iter()
         .filter_map(|(c, e)| {
@@ -12616,30 +12626,60 @@ fn warm_chunk_frames(
         warm_state.remove(&c);
         if let Some(outcome) = outcome {
             harvest_warm_outcome(&mut warm_state, &mut gen, c, &outcome, tick);
+            let ready_frame = match outcome.as_ref() {
+                FrameOutcome::Cached { frame, .. } => Some(Arc::clone(frame)),
+                FrameOutcome::Uncached { packet, .. } => Some(
+                    connection_limits::ChunkPacketCache::frame_uncached(packet, compression),
+                ),
+            };
+            if let Some(frame) = ready_frame {
+                warm_state
+                    .entry(c)
+                    .and_modify(|e| e.ready = Some(Arc::clone(&frame)))
+                    .or_insert(ChunkWarmEntry {
+                        attempted: tick,
+                        ticket: None,
+                        ready: Some(frame),
+                    });
+            }
         }
     }
     // Bound the state map to the live warm set: columns that left the window
     // (or whose lane flipped) are re-probed fresh if they ever return.
     warm_state.retain(|c, _| warm.contains(c));
     if warm.is_empty() {
-        return;
+        return HashMap::new();
     }
-    let compression = with_sock(&client.sock, |s| socket_compression(s));
     let mut warm_ordered: Vec<(i32, i32)> = warm.into_iter().collect();
     warm_ordered.sort_by_key(|&(cx, cz)| {
+        let has_ready = warm_state
+            .get(&(cx, cz))
+            .is_some_and(|e| e.ready.is_some());
         let dx = i64::from(cx) - i64::from(window.center.0);
         let dz = i64::from(cz) - i64::from(window.center.1);
-        (dx * dx + dz * dz, cx, cz)
+        (has_ready, dx * dx + dz * dz, cx, cz)
     });
+    const WARM_MAX_INFLIGHT: usize = 24;
+    let mut in_flight = warm_state
+        .values()
+        .filter(|e| e.ticket.is_some())
+        .count();
     for (cx, cz) in warm_ordered {
         if !warm_probe_due(warm_state.get(&(cx, cz)), tick) {
             continue;
         }
         match chunk_frame_lookup(compression, &mut gen, dim, cx, cz, occluded) {
-            ChunkFrameLookup::Hit(_) => {
+            ChunkFrameLookup::Hit(frame) => {
                 rearm_warm_recheck(&mut warm_state, (cx, cz), tick);
+                if let Some(entry) = warm_state.get_mut(&(cx, cz)) {
+                    entry.ready = Some(frame);
+                }
             }
             ChunkFrameLookup::Miss(plan) => {
+                if in_flight >= WARM_MAX_INFLIGHT {
+                    continue;
+                }
+                let prev_ready = warm_state.get(&(cx, cz)).and_then(|e| e.ready.clone());
                 let gen_ticket = allow_generate
                     .then(|| stream_gen::request(dim, cx, cz))
                     .flatten();
@@ -12652,16 +12692,24 @@ fn warm_chunk_frames(
                 };
                 let ticket =
                     chunk_frame_pool().request((dim, cx, cz, occluded, revision), job);
+                if ticket.is_some() {
+                    in_flight += 1;
+                }
                 warm_state.insert(
                     (cx, cz),
                     ChunkWarmEntry {
                         attempted: tick,
                         ticket,
+                        ready: prev_ready,
                     },
                 );
             }
         }
     }
+    warm_state
+        .iter()
+        .filter_map(|(&c, e)| e.ready.as_ref().map(|f| (c, Arc::clone(f))))
+        .collect()
 }
 
 /// Whether the warm pass owes column `(cx, cz)` a frame-cache probe this
@@ -12694,11 +12742,13 @@ fn rearm_warm_recheck(
     c: (i32, i32),
     tick: u64,
 ) {
+    let prev_ready = warm_state.get(&c).and_then(|e| e.ready.clone());
     warm_state.insert(
         c,
         ChunkWarmEntry {
             attempted: tick,
             ticket: None,
+            ready: prev_ready,
         },
     );
 }
@@ -12810,6 +12860,7 @@ mod chunk_warm_delivery_tests {
             ChunkWarmEntry {
                 attempted: 110,
                 ticket: None,
+                ready: None,
             },
         );
         assert!(!warm_probe_due(warm_state.get(&c), 119));
@@ -12844,6 +12895,7 @@ mod chunk_warm_delivery_tests {
         let inflight = ChunkWarmEntry {
             attempted: 0,
             ticket: Some(ticket),
+            ready: None,
         };
         assert!(!warm_probe_due(Some(&inflight), u64::MAX));
     }
@@ -13071,6 +13123,7 @@ fn chunk_send_pass_locked(
     // `seen → ack → chunks → gen`.
     player: (f64, f64),
     view: i32,
+    ready_frames: &HashMap<(i32, i32), Arc<[u8]>>,
 ) -> bool {
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let compression = sock.with(|s| socket_compression(s));
@@ -13132,9 +13185,10 @@ fn chunk_send_pass_locked(
     let batch = ack.select_batch(window.center, tick, |c| {
         match chunk_frame_lookup(compression, gen, dim, c.0, c.1, occluded) {
             ChunkFrameLookup::Hit(frame) => Some(frame),
-            // Not built yet: the chunk stays pending and the warm pass keeps
-            // its build queued — a send never waits on one.
-            ChunkFrameLookup::Miss(_) => None,
+            // If live fluid/block ticks bumped `chunk_versions_3x3` between
+            // worker completion and send lookup, deliver the already-built
+            // background frame without blocking the connection thread.
+            ChunkFrameLookup::Miss(_) => ready_frames.get(&c).cloned(),
         }
     });
     if !batch.is_empty() {

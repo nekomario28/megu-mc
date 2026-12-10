@@ -889,6 +889,9 @@ struct AdvancementDefinition {
     /// The `rewards` block; `None` when completing the advancement pays
     /// nothing.
     rewards: Option<AdvancementRewardSpec>,
+    /// Vanilla `sends_telemetry_event` flag (`true` on gameplay advancements,
+    /// `false` on recipe advancements).
+    sends_telemetry: bool,
 }
 
 impl AdvancementDefinition {
@@ -1051,12 +1054,151 @@ fn parse_advancement_json(id: String, bytes: &[u8]) -> Option<AdvancementDefinit
         Box::leak(req_groups.into_boxed_slice());
     let display = root.get("display").and_then(parse_advancement_display);
     let rewards = root.get("rewards").and_then(parse_advancement_rewards);
+    let sends_telemetry = root
+        .get("sends_telemetry_event")
+        .is_some_and(|v| v.num() != 0.0);
     Some(AdvancementDefinition {
         id: leak_static_str(id),
         parent,
         requirements,
         display,
         rewards,
+        sends_telemetry,
+    })
+}
+
+struct JoinTickAdvancement {
+    chain: &'static [&'static AdvancementDefinition],
+    tick_criteria: &'static [&'static str],
+    reward_recipes: &'static [&'static str],
+}
+
+fn read_vanilla_advancement_bytes(id: &str) -> Option<Vec<u8>> {
+    let rel = id.strip_prefix("minecraft:").unwrap_or(id);
+    if let Some(base) = vanilla_advancement_dir() {
+        if let Ok(bytes) = std::fs::read(base.join(format!("{rel}.json"))) {
+            return Some(bytes);
+        }
+    }
+    vanilla_jar_data()
+        .and_then(|data| data.read_data_entry(&format!("minecraft/advancement/{rel}.json")))
+        .map(|b| b.to_vec())
+}
+
+fn collect_advancement_json_files(dir: &std::path::Path, rel_prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            let next_prefix = if rel_prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            collect_advancement_json_files(&path, &next_prefix, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let id = if rel_prefix.is_empty() {
+                format!("minecraft:{stem}")
+            } else {
+                format!("minecraft:{rel_prefix}/{stem}")
+            };
+            out.push((id, bytes));
+        }
+    }
+}
+
+/// Vanilla 1.21.1 advancements triggered by `minecraft:tick` on first join
+/// (e.g. `minecraft:recipes/decorations/crafting_table` and its parent
+/// `minecraft:recipes/root`), loaded data-driven from the active Vanilla
+/// advancement JSONs.
+fn vanilla_tick_advancements() -> &'static [JoinTickAdvancement] {
+    static LOADED: OnceLock<&'static [JoinTickAdvancement]> = OnceLock::new();
+    LOADED.get_or_init(|| {
+        let mut candidates: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Some(base) = vanilla_advancement_dir() {
+            collect_advancement_json_files(&base, "", &mut candidates);
+        } else if let Some(data) = vanilla_jar_data() {
+            for path in data.list_prefix("minecraft/advancement/") {
+                let Some(rel) = path
+                    .strip_prefix("minecraft/advancement/")
+                    .and_then(|p| p.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if let Some(bytes) = data.read_data_entry(path) {
+                    if bytes.windows(4).any(|w| w == b"tick") {
+                        candidates.push((format!("minecraft:{rel}"), bytes.to_vec()));
+                    }
+                }
+            }
+        }
+        let mut results = Vec::new();
+        for (id, bytes) in candidates {
+            if !bytes.windows(4).any(|w| w == b"tick") {
+                continue;
+            }
+            let Some(root) = jparse(&bytes) else {
+                continue;
+            };
+            let Some(J::Obj(criteria)) = root.get("criteria") else {
+                continue;
+            };
+            let mut tick_criteria: Vec<&'static str> = Vec::new();
+            for (crit_name, crit_val) in criteria {
+                let trigger = crit_val.get("trigger").map_or("", J::str);
+                if dp_bare_id(trigger) == "tick" {
+                    tick_criteria.push(leak_static_str(crit_name.clone()));
+                }
+            }
+            if tick_criteria.is_empty() {
+                continue;
+            }
+            tick_criteria.sort_unstable();
+            let Some(leaf_def) = parse_advancement_json(id, &bytes) else {
+                continue;
+            };
+            let reward_recipes = leaf_def
+                .rewards
+                .map_or(&[][..], |r| r.recipes);
+            let leaf_ref: &'static AdvancementDefinition = Box::leak(Box::new(leaf_def));
+            let mut chain_rev = vec![leaf_ref];
+            let mut parent_id = leaf_ref.parent;
+            while let Some(pid) = parent_id {
+                let Some(pbytes) = read_vanilla_advancement_bytes(pid) else {
+                    break;
+                };
+                let Some(pdef) = parse_advancement_json(pid.to_owned(), &pbytes) else {
+                    break;
+                };
+                parent_id = pdef.parent;
+                chain_rev.push(Box::leak(Box::new(pdef)));
+            }
+            chain_rev.reverse();
+            results.push(JoinTickAdvancement {
+                chain: Box::leak(chain_rev.into_boxed_slice()),
+                tick_criteria: leak_static_str_slice(tick_criteria),
+                reward_recipes,
+            });
+        }
+        if results.is_empty() {
+            &[]
+        } else {
+            Box::leak(results.into_boxed_slice())
+        }
     })
 }
 
@@ -1540,10 +1682,24 @@ impl AdvancementTracker {
     /// Vanilla `PlayerAdvancements` first flush (`akz.b` -> `afz` with
     /// `isFirstPacket`): only visible definitions are added; progress rides for
     /// visible definitions that hold a record.
+    #[cfg(test)]
     fn join_advancement_packet(&mut self, player: &str) -> (i64, Vec<u8>) {
-        let adds = self.visible_definitions(player);
-        self.sent_visible
-            .insert(player.to_owned(), adds.iter().map(|d| d.id).collect());
+        self.build_join_advancement_packet(player, None)
+    }
+
+    /// Live join flush: includes `minecraft:tick`-triggered advancements (and
+    /// their parent chain) alongside any already-visible gameplay advancements,
+    /// matching Vanilla's first-tick `PlayerAdvancements.flushDirty`.
+    fn join_advancement_packet_live(&mut self, player: &str, now_ms: i64) -> (i64, Vec<u8>) {
+        self.build_join_advancement_packet(player, Some(now_ms))
+    }
+
+    fn build_join_advancement_packet(
+        &mut self,
+        player: &str,
+        tick_time_ms: Option<i64>,
+    ) -> (i64, Vec<u8>) {
+        let mut adds = self.visible_definitions(player);
         let mut progress = Vec::new();
         for &definition in &adds {
             if let Some(criteria) = self
@@ -1555,6 +1711,27 @@ impl AdvancementTracker {
                 progress.push((definition, criteria.clone()));
             }
         }
+        if let Some(now_ms) = tick_time_ms {
+            let mut present: std::collections::HashSet<&'static str> =
+                adds.iter().map(|d| d.id).collect();
+            for entry in vanilla_tick_advancements() {
+                let leaf_id = entry.chain.last().map(|d| d.id);
+                for &def in entry.chain {
+                    if present.insert(def.id) {
+                        adds.push(def);
+                        let mut earned = AdvancementCriteriaProgress::new();
+                        if Some(def.id) == leaf_id {
+                            for &crit in entry.tick_criteria {
+                                earned.insert(crit, now_ms);
+                            }
+                        }
+                        progress.push((def, earned));
+                    }
+                }
+            }
+        }
+        self.sent_visible
+            .insert(player.to_owned(), adds.iter().map(|d| d.id).collect());
         let packet = AdvancementDelta {
             reset: true,
             added: adds,
@@ -1698,7 +1875,7 @@ impl AdvancementDelta {
                     write_str(&mut out, criterion);
                 }
             }
-            out.push(1); // Core definitions send telemetry in 1.21.1.
+            out.push(u8::from(definition.sends_telemetry));
         }
         write_varint(&mut out, self.removed.len() as i64);
         for id in self.removed {
@@ -9617,6 +9794,7 @@ mod world_mechanisms_tests {
             requirements: &[&["a", "b"], &["c", "d"]],
             display: None,
             rewards: None,
+            sends_telemetry: true,
         }];
         let mut tracker = AdvancementTracker {
             definitions: MULTI_GROUP,
@@ -10210,6 +10388,7 @@ mod world_mechanisms_tests {
             requirements: &[&["a", "b"], &["b", "c"]],
             display: None,
             rewards: None,
+            sends_telemetry: true,
         }];
         let mut tracker = AdvancementTracker {
             definitions: DEFINITIONS,
@@ -10475,6 +10654,7 @@ mod world_mechanisms_tests {
             requirements: &[&["first", "second"]],
             display: None,
             rewards: Some(EVERY_KIND),
+            sends_telemetry: true,
         }];
         let player = "RewardEdge";
         let mut tracker = AdvancementTracker {
