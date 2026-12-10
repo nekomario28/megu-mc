@@ -1460,6 +1460,7 @@ META_FLOAT = (3,)
 META_STRING = (4,)
 META_COMPONENT = (5, 16)
 META_OPTIONAL_COMPONENT = (6,)
+META_BLOCK_POS = (10,)
 META_OPTIONAL_BLOCK_POS = (11,)
 META_OPTIONAL_UUID = (13,)
 META_VILLAGER = (19,)
@@ -1511,6 +1512,8 @@ def _skip_metadata_value(reader, serializer):
     elif serializer in META_OPTIONAL_COMPONENT:
         if reader.boolean():
             read_nbt(reader)
+    elif serializer in META_BLOCK_POS:
+        reader.take(8)
     elif serializer in META_OPTIONAL_BLOCK_POS:
         if reader.boolean():
             reader.take(8)
@@ -1522,14 +1525,19 @@ def _skip_metadata_value(reader, serializer):
         reader.varint()
         reader.varint()
     elif serializer in META_OPTIONAL_VARINT:
-        if reader.boolean():
-            reader.varint()
+        reader.varint()
     elif serializer in META_VECTOR3:
         reader.take(12)
     elif serializer in META_QUATERNION:
         reader.take(16)
     elif serializer in META_SLOT:
-        return reader.varint() == 0
+        count = reader.varint()
+        if count == 0:
+            return True
+        reader.varint()  # item_id
+        added = reader.varint()
+        removed = reader.varint()
+        return added == 0 and removed == 0
     else:
         return False
     return True

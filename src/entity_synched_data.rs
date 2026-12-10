@@ -1943,6 +1943,17 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         out.push(MetaEntry::new(3, MetaValue::Boolean(true)));
     }
 
+    // `LivingEntity.DATA_HEALTH_ID` (9, float): define default is 1.0f and
+    // `LivingEntity`'s constructor sets it to `getMaxHealth()`, so every live
+    // mob with `hp != 1.0` carries index 9 in `getNonDefaultValues()`.
+    let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+    push_nondefault(
+        &mut out,
+        9,
+        MetaValue::Float(hp),
+        (hp - 1.0).abs() < f32::EPSILON,
+    );
+
     // `Blaze.DATA_FLAGS` (16, byte): bit 0 is the charged state.
     let blaze_charged = live_mob_states()
         .lock()
@@ -2848,7 +2859,13 @@ mod tests {
         let before = world_rng::saved_state();
         assert_eq!(
             mob_spawn_meta_packet(&mob),
-            encode_set_entity_data_checked(mob.eid, &[MetaEntry::new(17, MetaValue::Byte(dye))])
+            encode_set_entity_data_checked(
+                mob.eid,
+                &[
+                    MetaEntry::new(9, MetaValue::Float(8.0)),
+                    MetaEntry::new(17, MetaValue::Byte(dye)),
+                ]
+            )
         );
         assert_eq!(
             world_rng::saved_state(),
@@ -2878,7 +2895,7 @@ mod tests {
         );
         assert_eq!(
             mob_spawn_meta_packet(&mob),
-            encode_set_entity_data_checked(mob.eid, &[])
+            encode_set_entity_data_checked(mob.eid, &[MetaEntry::new(9, MetaValue::Float(10.0))])
         );
         mooshroom_brown()
             .lock()
@@ -2888,7 +2905,10 @@ mod tests {
             mob_spawn_meta_packet(&mob),
             encode_set_entity_data_checked(
                 mob.eid,
-                &[MetaEntry::new(17, MetaValue::String("brown".to_string()))]
+                &[
+                    MetaEntry::new(9, MetaValue::Float(10.0)),
+                    MetaEntry::new(17, MetaValue::String("brown".to_string())),
+                ]
             )
         );
         forget_mob_meta(mob.eid);
@@ -3202,7 +3222,10 @@ mod tests {
         );
         assert_eq!(
             mob_spawn_meta_packet(&bogged),
-            encode_set_entity_data_checked(bogged.eid, &[])
+            encode_set_entity_data_checked(
+                bogged.eid,
+                &[MetaEntry::new(9, MetaValue::Float(16.0))]
+            )
         );
         set_bogged_sheared(bogged.eid, true);
         assert!(is_bogged_sheared(bogged.eid));
@@ -3210,7 +3233,10 @@ mod tests {
             mob_spawn_meta_packet(&bogged),
             encode_set_entity_data_checked(
                 bogged.eid,
-                &[MetaEntry::new(16, MetaValue::Boolean(true))]
+                &[
+                    MetaEntry::new(9, MetaValue::Float(16.0)),
+                    MetaEntry::new(16, MetaValue::Boolean(true)),
+                ]
             )
         );
         forget_mob_meta(bogged.eid);
@@ -3228,7 +3254,7 @@ mod tests {
         assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0x10);
         assert_eq!(
             mob_spawn_meta_packet(&snow),
-            encode_set_entity_data_checked(snow.eid, &[]),
+            encode_set_entity_data_checked(snow.eid, &[MetaEntry::new(9, MetaValue::Float(4.0))]),
             "the define-time 0x10 byte is not emitted as a non-default value"
         );
         {
@@ -3247,7 +3273,13 @@ mod tests {
         assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0);
         assert_eq!(
             mob_spawn_meta_packet(&snow),
-            encode_set_entity_data_checked(snow.eid, &[MetaEntry::new(16, MetaValue::Byte(0))])
+            encode_set_entity_data_checked(
+                snow.eid,
+                &[
+                    MetaEntry::new(9, MetaValue::Float(4.0)),
+                    MetaEntry::new(16, MetaValue::Byte(0)),
+                ]
+            )
         );
         live_native_utility_states()
             .lock()

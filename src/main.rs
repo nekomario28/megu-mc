@@ -28274,10 +28274,12 @@ fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
                 }
                 h = (h ^ ((dx + 2) as u64 * 7 + (dz + 2) as u64)).wrapping_mul(PRIME);
                 if let Some(list) = gen.get(&(cx + dx, cz + dz)) {
-                    h = (h ^ list.len() as u64).wrapping_mul(PRIME);
-                    for ((ex, ey, ez), lum) in list {
-                        for v in [*ex as u64, *ey as u64, *ez as u64, *lum as u64] {
-                            h = (h ^ v).wrapping_mul(PRIME);
+                    if !list.is_empty() {
+                        h = (h ^ list.len() as u64).wrapping_mul(PRIME);
+                        for ((ex, ey, ez), lum) in list {
+                            for v in [*ex as u64, *ey as u64, *ez as u64, *lum as u64] {
+                                h = (h ^ v).wrapping_mul(PRIME);
+                            }
                         }
                     }
                 }
@@ -35931,7 +35933,7 @@ fn main() {
     let vanilla_spawn = (fresh_world && std::env::var("MEGU_SAFE_SPAWN").as_deref() != Ok("1"))
         .then(|| vanilla_initial_world_spawn(DimId::Overworld))
         .flatten();
-    let prewarm_spawn_xz = {
+    let prewarm_spawn_xyz = {
         let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((x, y, z)) = vanilla_spawn {
             *spawn = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0);
@@ -35942,7 +35944,7 @@ fn main() {
             SAFE_WORLD_SPAWN_ACTIVE.store(true, Ordering::Relaxed);
             eprintln!("[spine] safe world spawn at {x:.1} {y:.1} {z:.1}");
         }
-        (spawn.0, spawn.2)
+        (spawn.0, spawn.1, spawn.2)
     };
     boot_prof.mark("spawn-search");
     // Vanilla `MinecraftServer.prepareLevels()`: pre-generate the
@@ -35958,7 +35960,7 @@ fn main() {
         let radius = gamerule_live_value("spawnChunkRadius").clamp(0, 10);
         if radius > 0 {
             let warm_r = radius + 1;
-            let (sx, sz) = prewarm_spawn_xz;
+            let (sx, sy, sz) = prewarm_spawn_xyz;
             let scx = (sx.floor() as i32) >> 4;
             let scz = (sz.floor() as i32) >> 4;
             let mut coords: Vec<(i32, i32)> = Vec::new();
@@ -35973,38 +35975,12 @@ fn main() {
                 (dx * dx + dz * dz, cx, cz)
             });
             let t0 = Instant::now();
-            let tickets: Vec<_> = coords
-                .iter()
-                .filter_map(|&(cx, cz)| stream_gen::request(DimId::Overworld, cx, cz))
-                .collect();
-            for ticket in tickets {
-                let _ = ticket.wait();
-            }
             let threshold =
                 connection_limits::compression_threshold_env(|name| std::env::var(name).ok());
             let compression = usize::try_from(threshold).ok();
-            let generation = current_gen_seq();
-            let frame_tickets: Vec<_> = coords
-                .iter()
-                .filter_map(|&(cx, cz)| {
-                    let plan = ChunkFramePlan {
-                        key: (DimId::Overworld, cx, cz, false),
-                        generation,
-                        revision: 0,
-                        entities: Vec::new(),
-                    };
-                    let job = FrameJob {
-                        plan,
-                        gen: GenSources::new(),
-                        compression,
-                        gen_ticket: None,
-                    };
-                    chunk_frame_pool().request((DimId::Overworld, cx, cz, false, 0), job)
-                })
-                .collect();
-            for ticket in frame_tickets {
-                let _ = ticket.wait_timeout(Duration::from_secs(30));
-            }
+            let occluded =
+                should_occlude_underground(DimId::Overworld, sy, sy.floor() as i32, 0, false);
+            prewarm_chunk_frames(DimId::Overworld, &coords, occluded, compression);
             eprintln!(
                 "[spine] prepared {} spawn chunks (radius {}+1 halo) in {:.2}s",
                 coords.len(),

@@ -679,6 +679,29 @@ impl ChunkPacketCache {
         self.maybe_compact_lru();
     }
 
+    /// Seed a caller's `GenSources` with already-cached `own_emitters` for any
+    /// coordinates present in this generation's cache, so newly joined clients
+    /// reuse boot-prewarmed or peer-discovered emitters instead of missing on an
+    /// empty `GenSources` map.
+    pub(crate) fn seed_emitters(
+        &mut self,
+        generation: u64,
+        dim: crate::DimId,
+        occluded: bool,
+        coords: &[(i32, i32)],
+        gen: &mut crate::GenSources,
+    ) {
+        self.sync_generation(generation);
+        for &(cx, cz) in coords {
+            if gen.contains_key(&(cx, cz)) {
+                continue;
+            }
+            if let Some(entry) = self.map.get(&(dim, cx, cz, occluded)) {
+                gen.insert((cx, cz), entry.own_emitters.clone());
+            }
+        }
+    }
+
     /// The ready-to-write frame for `key` at `revision`, with the chunk's own
     /// emitters to restore into the caller's `GenSources`. `None` when the
     /// entry is absent or stale — the caller rebuilds and offers `insert`.

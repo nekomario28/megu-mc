@@ -9811,6 +9811,97 @@ fn chunk_frame_pool() -> &'static async_chunk_delivery::Pool<FramePoolKey, Frame
     })
 }
 
+/// Pre-generate and warm wire frames in `chunk_packet_cache` for a batch of
+/// chunks (used by boot spawn-chunk preparation matching Vanilla
+/// `MinecraftServer.prepareLevels()`).
+///
+/// Pass 1 generates terrain in parallel (`stream_gen`) and builds initial wire
+/// frames while harvesting each chunk's `own_emitters`. Pass 2 rebuilds only
+/// the subset of chunks whose 3x3 neighbours carry non-empty light emitters so
+/// their cached frames include final cross-chunk block light and match the
+/// `map_chunk_sig` a newly joined client computes after `seed_emitters`.
+fn prewarm_chunk_frames(
+    dim: DimId,
+    coords: &[(i32, i32)],
+    occluded: bool,
+    compression: Option<usize>,
+) {
+    let gen_tickets: Vec<_> = coords
+        .iter()
+        .filter_map(|&(cx, cz)| stream_gen::request(dim, cx, cz))
+        .collect();
+    for ticket in gen_tickets {
+        let _ = ticket.wait();
+    }
+    let generation = current_gen_seq();
+    let pass1: Vec<((i32, i32), _)> = coords
+        .iter()
+        .filter_map(|&(cx, cz)| {
+            let plan = ChunkFramePlan {
+                key: (dim, cx, cz, occluded),
+                generation,
+                revision: 0,
+                entities: Vec::new(),
+            };
+            let job = FrameJob {
+                plan,
+                gen: GenSources::new(),
+                compression,
+                gen_ticket: None,
+            };
+            chunk_frame_pool()
+                .request((dim, cx, cz, occluded, 0), job)
+                .map(|t| ((cx, cz), t))
+        })
+        .collect();
+    let mut prewarm_gen = GenSources::new();
+    for ((cx, cz), ticket) in pass1 {
+        if let Some(Some(outcome)) = ticket.wait_timeout(Duration::from_secs(30)) {
+            let emitters = match outcome.as_ref() {
+                FrameOutcome::Cached { own_emitters, .. }
+                | FrameOutcome::Uncached { own_emitters, .. } => own_emitters.clone(),
+            };
+            prewarm_gen.insert((cx, cz), emitters);
+        }
+    }
+    // Pass 2: only chunks with at least one non-empty emitter in their 8
+    // neighbours need a relit frame; chunks without neighbour emitters already
+    // have identical bytes and identical `map_chunk_sig` from Pass 1.
+    let pass2: Vec<_> = coords
+        .iter()
+        .copied()
+        .filter(|&(cx, cz)| {
+            (-1..=1).any(|dx| {
+                (-1..=1).any(|dz| {
+                    (dx != 0 || dz != 0)
+                        && prewarm_gen
+                            .get(&(cx + dx, cz + dz))
+                            .is_some_and(|e| !e.is_empty())
+                })
+            })
+        })
+        .filter_map(|(cx, cz)| {
+            let neighbor_gen = gen_neighborhood(&prewarm_gen, cx, cz);
+            let plan = ChunkFramePlan {
+                key: (dim, cx, cz, occluded),
+                generation,
+                revision: 1,
+                entities: Vec::new(),
+            };
+            let job = FrameJob {
+                plan,
+                gen: neighbor_gen,
+                compression,
+                gen_ticket: None,
+            };
+            chunk_frame_pool().request((dim, cx, cz, occluded, 1), job)
+        })
+        .collect();
+    for ticket in pass2 {
+        let _ = ticket.wait_timeout(Duration::from_secs(30));
+    }
+}
+
 /// The emitter window a frame build actually reads: `map_chunk_sig` and the
 /// unsettled-light fallback only ever touch the 3x3 around `(cx, cz)`, so the
 /// worker's `GenSources` is that slice of the requester's map rather than the
@@ -12659,6 +12750,13 @@ fn warm_chunk_frames(
         let dz = i64::from(cz) - i64::from(window.center.1);
         (has_ready, dx * dx + dz * dz, cx, cz)
     });
+    // Seed `gen` from already-cached frames (e.g. boot spawn prewarm or peer
+    // joins) so `chunk_frame_lookup` hits on the first tick instead of missing
+    // on empty neighbour emitters.
+    chunk_packet_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .seed_emitters(current_gen_seq(), dim, occluded, &warm_ordered, &mut gen);
     const WARM_MAX_INFLIGHT: usize = 32;
     let mut in_flight = warm_state
         .values()
