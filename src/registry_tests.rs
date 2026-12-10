@@ -1403,12 +1403,16 @@ fn sky_light_reaches_sideways_through_an_opening() {
     );
     let at = |x: i32, y: i32, z: i32| spill.get(&(x, y, z)).copied().unwrap_or(0);
 
-    assert_eq!(at(10, 61, 7), 15, "the shaft's own lit cell is the seed");
+    // The spill holds dark cells only, so the shaft's own sunlit column (`y > floor`) is not in
+    // it: the per-column rule already lights every cell of that column to 15.
+    assert_eq!(
+        at(10, 61, 7),
+        0,
+        "the shaft's own column is the column rule's business"
+    );
     assert_eq!(at(9, 61, 7), 14, "one step into the cave loses one");
     assert_eq!(at(8, 61, 7), 13, "two steps lose two");
     assert_eq!(at(6, 61, 7), 11, "four steps lose four");
-    // The spill holds dark cells only, so the shaft's own column above the floor is not in it: the
-    // per-column rule already lights those to 15.
     assert_eq!(
         at(10, 62, 7),
         0,
@@ -1420,8 +1424,8 @@ fn sky_light_reaches_sideways_through_an_opening() {
     assert_eq!(at(10, 61, 9), 0, "and nothing arrives behind it");
     assert_eq!(
         at(6, 66, 7),
-        6,
-        "the far corner keeps the fall of nine steps"
+        11,
+        "sky light enters horizontally from the shaft at y=66 (four steps -> 11)"
     );
 }
 
@@ -1981,16 +1985,44 @@ fn p5_reference_sky_spill(
 ) -> HashMap<(i32, i32, i32), u8> {
     let (x0, x1) = (cx * 16 - 15, cx * 16 + 30);
     let (z0, z1) = (cz * 16 - 15, cz * 16 + 30);
-    let dark = |x: i32, y: i32, z: i32| -> bool { y <= floor_of(x, z) };
+    let max_y = MIN_Y + 383;
+    let dark = |x: i32, y: i32, z: i32| -> bool {
+        let f = floor_of(x, z);
+        f != i32::MIN && y <= f
+    };
     let mut lit: HashMap<(i32, i32, i32), u8> = HashMap::new();
     let mut queue: std::collections::VecDeque<((i32, i32, i32), u8)> =
         std::collections::VecDeque::new();
-    for lz in 0..16usize {
-        for lx in 0..16usize {
-            let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-            let y = floor_of(x, z) + 1;
-            lit.insert((x, y, z), 15);
-            queue.push_back(((x, y, z), 15));
+    for z in z0..=z1 {
+        for x in x0..=x1 {
+            let f = floor_of(x, z);
+            if f == i32::MIN {
+                continue;
+            }
+            if (MIN_Y..max_y).contains(&f) {
+                let nl = 15u8.saturating_sub(opacity(x, f, z).max(1));
+                if nl > 0 && lit.get(&(x, f, z)).copied().unwrap_or(0) < nl {
+                    lit.insert((x, f, z), nl);
+                    queue.push_back(((x, f, z), nl));
+                }
+            }
+            for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, nz) = (x + dx, z + dz);
+                if !(x0..=x1).contains(&nx) || !(z0..=z1).contains(&nz) {
+                    continue;
+                }
+                let nf = floor_of(nx, nz);
+                if nf == i32::MIN || nf <= f {
+                    continue;
+                }
+                for y in (f + 1).max(MIN_Y)..=nf.min(max_y) {
+                    let nl = 15u8.saturating_sub(opacity(nx, y, nz).max(1));
+                    if nl > 0 && lit.get(&(nx, y, nz)).copied().unwrap_or(0) < nl {
+                        lit.insert((nx, y, nz), nl);
+                        queue.push_back(((nx, y, nz), nl));
+                    }
+                }
+            }
         }
     }
     while let Some((p, level)) = queue.pop_front() {
@@ -2057,12 +2089,10 @@ fn p5_check_spill_scene(label: &str, solid: impl Fn(i32, i32, i32) -> bool) {
 
     let dense = sky_spill(DimId::Overworld, 0, 0, floor_of, light_block);
     let sparse = p5_reference_sky_spill(0, 0, &floor_of, &opacity);
-    // A scene that produced nothing would agree trivially, and one that produced only seeds
-    // would never enter the BFS at all.
+    // A scene that produced nothing would agree trivially.
     assert!(
-        sparse.len() > 256,
-        "{label}: the spread visited nothing beyond the 256 seeds ({} entries)",
-        sparse.len()
+        !sparse.is_empty(),
+        "{label}: the spread lit no dark cells at all"
     );
     assert!(
         sparse.values().any(|&level| level > 0 && level < 15),

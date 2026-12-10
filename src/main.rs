@@ -25958,23 +25958,37 @@ fn sky_spill(
     let (x0, x1) = (cx * 16 - 15, cx * 16 + 30);
     let (z0, z1) = (cz * 16 - 15, cz * 16 + 30);
     let (w, d) = ((x1 - x0 + 1) as usize, (z1 - z0 + 1) as usize);
-    // The box has to hold every seed before it can be sized, and the seeds are the centre
-    // chunk's own columns (256 of them). Two passes over the columns rather than a `Vec` of
-    // seeds: `floor_of` is a read of a cached floor array.
+    let min_y = dim.min_y();
+    let max_y = dim.min_y() + dim.height() - 1;
+    // Cache every column's sky floor across the 46x46 spill window (strictly inside the 3x3
+    // neighborhood `f9` covers) so both vertical downward entry into translucent roofs and
+    // horizontal spillover from every sunlit column cell `y > floor_of(x, z)` — including from
+    // neighbor chunks — seed the BFS in a single pass.
+    let mut floors_box = vec![i32::MIN; w * d];
     let (mut smin, mut smax) = (i32::MAX, i32::MIN);
-    for lz in 0..16usize {
-        for lx in 0..16usize {
-            let y = floor_of(cx * 16 + lx as i32, cz * 16 + lz as i32) + 1;
-            smin = smin.min(y);
-            smax = smax.max(y);
+    for zi in 0..d {
+        let z = z0 + zi as i32;
+        for xi in 0..w {
+            let x = x0 + xi as i32;
+            let f = floor_of(x, z);
+            floors_box[zi * w + xi] = f;
+            if f != i32::MIN {
+                smin = smin.min(f);
+                smax = smax.max(f);
+            }
         }
     }
-    // Fourteen steps of reach in both directions, clipped to the world — plus the seeds
-    // themselves, which a floor outside the world's range can put a block past that clip.
-    let y0 = (smin.saturating_sub(14).max(dim.min_y())).min(smin);
-    let y1 = (smax.saturating_add(14).min(dim.min_y() + dim.height() - 1)).max(smax);
+    if smin > smax {
+        return SkySpill::default();
+    }
+    // Dark cells in the window exist only at or below `smax` (`y <= floor_of`), and sky light
+    // entering at `smin` can reach at most 14 blocks further down.
+    let y0 = smin.saturating_sub(14).max(min_y);
+    let y1 = smax.min(max_y);
+    if y0 > y1 {
+        return SkySpill::default();
+    }
     let h = (y1 - y0 + 1) as usize;
-    let dark = |x: i32, y: i32, z: i32| -> bool { y <= floor_of(x, z) };
     let mut grid = SkySpill {
         x0,
         z0,
@@ -25986,13 +26000,7 @@ fn sky_spill(
         light: vec![0u8; w * d * h],
         lit: Vec::new(),
     };
-    // Flat index plus level, so a queue entry is five bytes of payload instead of a position
-    // triple: the queue holds tens of thousands of these at the worst point of a spread.
     let mut queue: std::collections::VecDeque<(u32, u8)> = std::collections::VecDeque::new();
-    // Per-cell `LightBlock` cache for the shared `transmitted` step: a cell is
-    // asked about by each of its six neighbours, so the occlusion shape is
-    // resolved once per cell rather than once per step. `seen` keeps the
-    // all-air default from being mistaken for a computed value.
     let cells_n = w * d * h;
     let mut blocks = vec![LightBlock::default(); cells_n];
     let mut seen = vec![false; cells_n];
@@ -26008,17 +26016,60 @@ fn sky_spill(
         }
         blocks[i]
     };
-    for lz in 0..16usize {
-        for lx in 0..16usize {
-            let (x, z) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-            let y = floor_of(x, z) + 1;
-            // Every column seeds: the floor+1 cell is never dark by the `y <= floor` test, so the
-            // old `if dark(..) { continue }` guard was dead. The per-column rule already lights
-            // this cell to 15; the seed exists so the BFS has a source to spread sideways from.
-            let i = grid.index(x, y, z);
-            grid.light[i] = 15;
-            grid.lit.push((i as u32, 15));
-            queue.push_back((i as u32, 15));
+    // Seed every dark cell directly adjacent to a sunlit (`sky == 15`) cell:
+    // 1. Directly beneath `f + 1` (entering translucent blocks like leaves/water from above).
+    // 2. Horizontally adjacent to any sunlit column `(x, z)` at every `y` in `(f + 1)..=nf`
+    //    where a neighbor column has a higher floor `nf > f` (overhangs, canopies, cave mouths).
+    for zi in 0..d {
+        let z = z0 + zi as i32;
+        for xi in 0..w {
+            let x = x0 + xi as i32;
+            let f = floors_box[zi * w + xi];
+            if f == i32::MIN {
+                continue;
+            }
+            if f >= y0 && f <= y1 && f < max_y {
+                let from = if f < y1 {
+                    lb_at(x, f + 1, z)
+                } else {
+                    light(x, f + 1, z)
+                };
+                let nl = from.transmitted(Face::Down, lb_at(x, f, z), 15);
+                if nl > 0 {
+                    let i = grid.index(x, f, z);
+                    if grid.light[i] < nl {
+                        grid.light[i] = nl;
+                        grid.lit.push((i as u32, nl));
+                        queue.push_back((i as u32, nl));
+                    }
+                }
+            }
+            for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let (nxi, nzi) = (xi as i32 + dx, zi as i32 + dz);
+                if !(0..w as i32).contains(&nxi) || !(0..d as i32).contains(&nzi) {
+                    continue;
+                }
+                let nf = floors_box[nzi as usize * w + nxi as usize];
+                if nf == i32::MIN || nf <= f {
+                    continue;
+                }
+                let (nx, nz) = (x + dx, z + dz);
+                let face = Face::along(dx, 0, dz);
+                let lo = (f + 1).max(y0);
+                let hi = nf.min(y1);
+                for y in lo..=hi {
+                    let nl = lb_at(x, y, z).transmitted(face, lb_at(nx, y, nz), 15);
+                    if nl == 0 {
+                        continue;
+                    }
+                    let i = grid.index(nx, y, nz);
+                    if grid.light[i] < nl {
+                        grid.light[i] = nl;
+                        grid.lit.push((i as u32, nl));
+                        queue.push_back((i as u32, nl));
+                    }
+                }
+            }
         }
     }
     while let Some((at, level)) = queue.pop_front() {
@@ -26029,9 +26080,6 @@ fn sky_spill(
         let x = x0 + (at % w) as i32;
         let z = z0 + ((at / w) % d) as i32;
         let y = y0 + (at / (w * d)) as i32;
-        // The shared sealing/transmission step: the same `LightBlock::transmitted`
-        // the light engine and the block-light spread reduce every step to, so a
-        // sealed slab/stair face pair stops the spill exactly like it stops live light.
         let from = lb_at(x, y, z);
         for (dx, dy, dz) in [
             (1, 0, 0),
@@ -26045,11 +26093,12 @@ fn sky_spill(
             if !(x0..=x1).contains(&qx)
                 || !(z0..=z1).contains(&qz)
                 || !(y0..=y1).contains(&qy)
-                || !(dim.min_y()..dim.min_y() + dim.height()).contains(&qy)
+                || !(min_y..=max_y).contains(&qy)
             {
                 continue;
             }
-            if !dark(qx, qy, qz) {
+            let qf = floors_box[(qz - z0) as usize * w + (qx - x0) as usize];
+            if qf == i32::MIN || qy > qf {
                 continue;
             }
             let nl = from.transmitted(Face::along(dx, dy, dz), lb_at(qx, qy, qz), level);
@@ -29188,8 +29237,8 @@ fn write_light_arrays_lane(
         });
     // Vanilla's `ThreadedLevelLightEngine` lights each chunk against its 3x3
     // neighborhood, materializing light sections up to one section above the
-    // highest non-air block section across the 3x3 box. Peek already-generated
-    // neighbors without triggering extra worldgen.
+    // highest non-air block section across the 3x3 box (terrain + features).
+    // Note `feature_height` is exclusive (`y + 1`), so convert to inclusive `y`.
     if has_sky && worldgen::enabled() && !worldgen::world_is_flat() {
         for dx in -1..=1 {
             for dz in -1..=1 {
@@ -29207,12 +29256,37 @@ fn write_light_arrays_lane(
                 }
             }
         }
+        worldgen::with_gen_dim(dim, |g| {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let (ncx, ncz) = (cx + dx, cz + dz);
+                    for lz in 0..16usize {
+                        for lx in 0..16usize {
+                            let fh =
+                                g.feature_height(ncx * 16 + lx as i32, ncz * 16 + lz as i32, 0);
+                            if fh > i32::MIN && fh - 1 > top_block_y {
+                                top_block_y = fh - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
     let mut window = light_window_sections(dim, top_block_y);
-    // An edited chunk keeps every section that carries non-default light or a
-    // modified block, even above the generated window: open-sky sections above
-    // the terrain are all `0xff` and stay unmaterialized unless attenuated
-    // (`b != 0xff`), while block-light sections expand on any non-zero nibble.
+    for (i, s) in sky.iter().enumerate().skip(window) {
+        if s.iter().any(|&b| b != 0xff) {
+            window = window.max(i + 1);
+        }
+    }
+    for (i, s) in block.iter().enumerate().skip(window) {
+        if s.iter().any(|&b| b != 0) {
+            window = window.max(i + 1);
+        }
+    }
     let owned_edits;
     let edits = match hint {
         Some(h) => h.overlay,
@@ -29226,16 +29300,6 @@ fn write_light_arrays_lane(
         }
     };
     if !edits.is_empty() {
-        for (i, s) in sky.iter().enumerate().skip(window) {
-            if s.iter().any(|&b| b != 0xff) {
-                window = window.max(i + 1);
-            }
-        }
-        for (i, s) in block.iter().enumerate().skip(window) {
-            if s.iter().any(|&b| b != 0) {
-                window = window.max(i + 1);
-            }
-        }
         let lmin = dim.light_min_y();
         for &cell in edits.keys() {
             let y = MIN_Y + (cell >> 8) as i32;
