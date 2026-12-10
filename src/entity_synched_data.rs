@@ -1948,16 +1948,11 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         .unwrap_or("");
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
 
-    // `Entity.DATA_AIR_SUPPLY_ID` (1, int): define default is 300 ticks, and
-    // `Entity`'s constructor calls `setAirSupply(getMaxAirSupply())`. Mobs
-    // overriding `getMaxAirSupply()` (`dolphin` = 4800, `axolotl` = 6000)
-    // therefore carry index 1 in `getNonDefaultValues()` on spawn.
-    let max_air: i32 = match short {
-        "dolphin" => 4800,
-        "axolotl" => 6000,
-        _ => 300,
-    };
-    push_nondefault(&mut out, 1, MetaValue::Int(max_air), max_air == 300);
+    // `Entity.DATA_AIR_SUPPLY_ID` (1, int): `Entity.defineSynchedData` defines
+    // index 1's initial default as `this.getMaxAirSupply()` (`4800` for
+    // dolphin, `6000` for axolotl, `300` for other mobs), so at full air on
+    // initial spawn `air == default` and `getNonDefaultValues()` omits index 1
+    // for every mob class (verified against live Vanilla 1.21.1 `summon`).
 
     // `Entity.DATA_CUSTOM_NAME` (2, optional_component) and
     // `DATA_CUSTOM_NAME_VISIBLE` (3, boolean): in Vanilla `Entity`, index 3

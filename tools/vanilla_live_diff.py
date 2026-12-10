@@ -1725,6 +1725,37 @@ def sc_experience_set_and_add_wire(ctx):
     }
 
 
+def sc_axolotl_vs_dolphin_air_supply_meta_wire(ctx):
+    """`Entity.defineSynchedData` defines `Entity.DATA_AIR_SUPPLY_ID` (index 1)
+    with `this.getMaxAirSupply()` as the per-class default (`4800` dolphin,
+    `6000` axolotl), so initial spawn `0x58` omits index 1 for both."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command("summon minecraft:dolphin ~ ~ ~")
+        client.command("summon minecraft:axolotl ~2 ~ ~")
+        eids = {}  # eid -> entity_type (24=dolphin, 5=axolotl)
+        seen = {}
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_ADD_ENTITY:
+                    ent = parse_add_entity(body)
+                    if ent["entity_type"] in (24, 5):
+                        eids[ent["entity_id"]] = ent["entity_type"]
+                elif pid == S2C_SET_ENTITY_DATA:
+                    pkt = parse_set_entity_data(body)
+                    etype = eids.get(pkt["entity_id"])
+                    if etype is not None and etype not in seen:
+                        seen[etype] = pkt["meta"].get(1)
+            if 24 in seen and 5 in seen:
+                break
+            time.sleep(0.02)
+    return {
+        "dolphin_initial_air": seen.get(24),
+        "axolotl_initial_air": seen.get(5),
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -1773,6 +1804,9 @@ SCENARIOS = [
     ("experience_set_and_add_wire", sc_experience_set_and_add_wire,
      {"after_points_level": 1, "after_points_total": 7,
       "after_levels_level": 6}),
+    ("axolotl_vs_dolphin_air_supply_meta_wire",
+     sc_axolotl_vs_dolphin_air_supply_meta_wire,
+     {"dolphin_initial_air": None, "axolotl_initial_air": None}),
 ]
 
 FLOAT_TOL = 1e-3

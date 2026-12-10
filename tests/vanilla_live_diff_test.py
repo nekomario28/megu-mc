@@ -581,7 +581,8 @@ class DifferentialTest(unittest.TestCase):
             "block_state_properties_parity",
             "custom_name_visible_flag_wire",
             "mob_noai_flag_meta_wire",
-            "experience_set_and_add_wire"])
+            "experience_set_and_add_wire",
+            "axolotl_vs_dolphin_air_supply_meta_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -590,12 +591,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 21)
-        self.assertEqual(report["total"], 21)
+        self.assertEqual(report["matched"], 22)
+        self.assertEqual(report["total"], 22)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 21, repr(report["results"]))
+        self.assertEqual(report["matched"], 22, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -613,7 +614,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 17)
+        self.assertEqual(report["matched"], 18)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

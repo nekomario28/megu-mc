@@ -16914,19 +16914,31 @@ impl Gen {
     /// loop would hold for that chunk. The driver is passed in, as at every other call site here:
     /// the choice of placement implementation belongs to the caller's boundary, not to worldgen.
     ///
-    /// A chunk that is already decorated needs nothing: everything that can write into its cells
-    /// either decorated them or was decorated itself when the demand that reached it was served
-    /// (a writer sits within `POP_WRITE_RADIUS` of it, so within the same three rings).
+    /// A chunk is only complete for serialization (`ChunkStatus.FULL`) once its entire
+    /// `POP_WRITE_RADIUS` (3x3) neighbourhood has finished `FEATURES`: a chunk that landed
+    /// on ring 3 of an earlier request is in `pop_done` itself, yet its outer neighbours
+    /// have not populated or spilled cross-border features (e.g., `size=64` ore veins,
+    /// trees) into it, nor has it promoted (`promotion_window_ready`).
     pub(crate) fn ensure_populated(
         &mut self,
         cx: i32,
         cz: i32,
         mut populate: impl FnMut(&mut Gen, i32, i32),
     ) {
-        if self.pop_done.contains(&(cx, cz)) {
+        if self.promotion_window_ready(cx, cz) {
             return;
         }
-        self.populate_request_box(cx, cz, cx, cz, &mut populate);
+        if !self.pop_done.contains(&(cx, cz)) {
+            self.populate_request_box(cx, cz, cx, cz, &mut populate);
+        } else {
+            let halo = request_box(
+                cx - POP_WRITE_RADIUS,
+                cz - POP_WRITE_RADIUS,
+                cx + POP_WRITE_RADIUS,
+                cz + POP_WRITE_RADIUS,
+            );
+            self.populate_in_order(halo, &mut populate);
+        }
     }
 
     /// Highest non-air (`0`) / solid (`1`) feature-written block + 1 in a column.

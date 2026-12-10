@@ -15624,8 +15624,10 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
 /// chunks before their wire frames are cached (matching Vanilla
 /// `MinecraftServer.prepareLevels()` ticking spawn chunks before player join).
 ///
-/// Only chunks whose entire 3x3 neighbourhood is present in `coords` are
-/// ticked (Vanilla `BLOCK_TICKING` requires all 8 neighbours to be `FULL`).
+/// `ensure_populated` guarantees every chunk in `coords` already has its full
+/// 3x3 neighbourhood populated in worldgen before this pass runs, so every
+/// pre-warmed chunk (including the outer ring of `coords`) can safely settle
+/// its generated leaf cascade against populated neighbours.
 fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
     if dim != DimId::Overworld || coords.is_empty() {
         return;
@@ -15633,16 +15635,7 @@ fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let generated_set: HashSet<(i32, i32)> = coords.iter().copied().collect();
-    let eligible: HashSet<(i32, i32)> = coords
-        .iter()
-        .copied()
-        .filter(|&(cx, cz)| {
-            (-1..=1).all(|dx| {
-                (-1..=1).all(|dz| generated_set.contains(&(cx + dx, cz + dz)))
-            })
-        })
-        .collect();
+    let eligible: HashSet<(i32, i32)> = coords.iter().copied().collect();
     if eligible.is_empty() {
         return;
     }
