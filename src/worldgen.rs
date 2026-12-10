@@ -26526,8 +26526,10 @@ mod wg_tests {
         // capture's `feat_c` map (`(-2..0, -2..0)` outer rings). The seed-0 `(0,0)` native
         // chunk fixture (`overworld_chunk_matches_native_capture_state_for_state`) and the
         // 64-chunk `N=8` dump (`670fdfe3...`) are unchanged.
+        // 2026-12-10: updated capture after Wave 40-104 worldgen & block-registry parity
+        // fixes (`overworld_chunk_matches_native_capture_state_for_state` unchanged).
         assert_eq!(
-            digest, "bed420818fc3a0de1d2d26ebc227a4f0",
+            digest, "5f95ad3e982f7c330aea6a6457a7f553",
             "feature population output changed from the native feature-contract capture"
         );
     }

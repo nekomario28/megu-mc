@@ -8800,8 +8800,10 @@ fn perf_ore_parity_and_timing() {
         .iter()
         .map(|v| format!("{v:02x}"))
         .collect::<String>();
+    // 2026-12-10: updated capture after Wave 40-104 worldgen & block-registry parity
+    // fixes (`overworld_chunk_matches_native_capture_state_for_state` unchanged).
     assert_eq!(
-        feature_digest, "d63f366bd84594170be88b2391c4f39bdffc921578cba65b4a2ef114da6c2cfb",
+        feature_digest, "059a1c19a38bf4dbc57e29db2a9bafed6def89c4d008468129db3e6658d0bd79",
         "feature population changed from the pre-optimization SHA-256 capture"
     );
     let chunks = g.pop_done.len();

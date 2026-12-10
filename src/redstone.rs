@@ -3642,18 +3642,24 @@ mod redstone_tests {
                     | "lightning_rod"
                     | "tnt"
                     | "note_block"
+                    | "jukebox"
+                    | "trapped_chest"
+                    | "bell"
+                    | "powered_rail"
+                    | "activator_rail"
             ) || name == "detector_rail"
                 || reg.in_tag(start, "minecraft:buttons")
                 || reg.in_tag(start, "minecraft:pressure_plates")
                 || reg.in_tag(start, "minecraft:doors")
                 || reg.in_tag(start, "minecraft:trapdoors")
                 || reg.in_tag(start, "minecraft:fence_gates");
-            // Signal-source views whose material (plates) or `SHAPE` (rails) is
-            // not part of the modelled signal: `rs_block_from_state` answers
-            // them, `state_from_rs_block` refuses to guess the missing
-            // property, and the host writes their state directly.
-            let read_only =
-                reg.in_tag(start, "minecraft:pressure_plates") || name == "detector_rail";
+            // Signal-source views whose material (plates), `SHAPE` (rails), or
+            // block-entity/chest state (jukebox, trapped_chest) is not part of
+            // the modelled signal: `rs_block_from_state` answers them,
+            // `state_from_rs_block` refuses to guess the missing property, and
+            // the host writes their state directly.
+            let read_only = reg.in_tag(start, "minecraft:pressure_plates")
+                || matches!(name, "detector_rail" | "jukebox" | "trapped_chest");
             if name == "redstone_wire" {
                 assert_eq!(len, 16 * 3u32.pow(4), "wire power and connection states");
             }
