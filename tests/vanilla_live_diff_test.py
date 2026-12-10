@@ -76,16 +76,18 @@ def _remove_body(eids):
     return vld.vint(len(eids)) + b"".join(vld.vint(e) for e in eids)
 
 
-def _name_meta_body(eid, name, with_visible=False):
+def _name_meta_body(eid, name, with_visible=False, no_ai=False):
     """0x58 for a named mob: index 2 OptionalComponent (bare TAG_String, the
     compact form vanilla picks for a literal component) + index 9 health
-    float. `with_visible` appends index 3 CustomNameVisible (live Megu
-    writes it; vanilla leaves the default off the wire)."""
+    float. `with_visible` appends index 3 CustomNameVisible; `no_ai` appends
+    index 15 Mob.DATA_MOB_FLAGS_ID bit 0."""
     body = (vld.vint(eid) + b"\x02\x06\x01" + b"\x08"
             + struct.pack(">H", len(name)) + name.encode()
             + b"\x09\x03" + struct.pack(">f", 20.0))
     if with_visible:
         body += b"\x03\x08\x01"
+    if no_ai:
+        body += b"\x0f\x00\x01"
     return body + b"\xff"
 
 
@@ -128,7 +130,7 @@ class _Session:
 
 
 def _summon(text, session):
-    """add_entity + optional name metadata for `summon minecraft:<t> .. {nbt}`."""
+    """add_entity + optional name/flag metadata for `summon minecraft:<t> .. {nbt}`."""
     if ":zombie" in text:
         etype = 124
     elif ":sheep" in text:
@@ -138,6 +140,8 @@ def _summon(text, session):
     name = None
     if 'CustomName:"' in text:
         name = text.split('CustomName:"', 1)[1].split('"', 1)[0]
+    with_visible = "CustomNameVisible:1b" in text
+    no_ai = "NoAI:1b" in text
     persistent = "PersistenceRequired:1b" in text or name is not None
     eid = session.next_eid
     session.next_eid += 1
@@ -148,7 +152,8 @@ def _summon(text, session):
     x = 8.0 + (float(rel[1:]) if rel.startswith("~") and len(rel) > 1 else 0.0)
     out = [(0x01, _add_entity_body(eid, etype, x=x))]
     if name is not None and not (name == "jeb_" and "no_jeb" in session.flaws):
-        out.append((0x58, _name_meta_body(eid, name)))
+        out.append((0x58, _name_meta_body(eid, name, with_visible=with_visible,
+                                          no_ai=no_ai)))
     return out
 
 
@@ -245,6 +250,12 @@ def command_responses(text, session):
         health = 18.0 if broken else 16.0
         return [(0x5D, struct.pack(">f", health) + vld.vint(20)
                  + struct.pack(">f", 5.0))]
+    if text.startswith("xp set "):
+        return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
+    if text.startswith("xp add ") and text.endswith(" 7 points"):
+        return [(0x5C, struct.pack(">f", 0.0) + vld.vint(1) + vld.vint(7))]
+    if text.startswith("xp add ") and text.endswith(" 5 levels"):
+        return [(0x5C, struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(7))]
     # Live 1.21.1 sends no scoreboard packets to a client with no display
     # slot, so the scoreboard commands intentionally fall through to [].
     if text.startswith("summon "):
@@ -556,7 +567,7 @@ class DifferentialTest(unittest.TestCase):
             timeout=60, per_wait=0.5, command_delay=0.005, settle=0.02,
             tail=0.02)
 
-    def test_all_18_scenarios_registered(self):
+    def test_all_21_scenarios_registered(self):
         self.assertEqual(vld.SCHEMA, "megu-live-diff/1")
         names = [name for name, _, _ in vld.SCENARIOS]
         self.assertEqual(names, [
@@ -567,7 +578,10 @@ class DifferentialTest(unittest.TestCase):
             "peaceful_hostile_vs_passive", "easter_egg_custom_name_wire",
             "persistent_mob_survives_far_teleport",
             "gamerule_query_and_toggle", "container_chest_open_close",
-            "block_state_properties_parity"])
+            "block_state_properties_parity",
+            "custom_name_visible_flag_wire",
+            "mob_noai_flag_meta_wire",
+            "experience_set_and_add_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -576,12 +590,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 18)
-        self.assertEqual(report["total"], 18)
+        self.assertEqual(report["matched"], 21)
+        self.assertEqual(report["total"], 21)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 18, repr(report["results"]))
+        self.assertEqual(report["matched"], 21, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -599,7 +613,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 14)
+        self.assertEqual(report["matched"], 17)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

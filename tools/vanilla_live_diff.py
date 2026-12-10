@@ -522,7 +522,11 @@ def parse_set_entity_data(body):
         if index == 0xFF:
             break
         serializer = reader.varint()
-        if serializer == 6:
+        if serializer == 0:
+            meta[index] = reader.number("B")
+        elif serializer == 1:
+            meta[index] = reader.varint()
+        elif serializer == 6:
             value = None
             if reader.number("B"):
                 tag, comp = read_anonymous_nbt(reader)
@@ -533,6 +537,15 @@ def parse_set_entity_data(body):
         elif not _meta_skip(reader, serializer):
             break
     return {"entity_id": entity_id, "meta": meta}
+
+
+def parse_set_experience(body):
+    """0x5c set_experience: f32 progress + VarInt level + VarInt total_xp."""
+    reader = Reader(body)
+    progress = reader.number(">f")
+    level = reader.varint()
+    total_xp = reader.varint()
+    return {"progress": progress, "level": level, "total_xp": total_xp}
 
 
 def _parse_slot(reader):
@@ -586,6 +599,7 @@ def parse_pong_response(body):
 C2S_TELEPORT_CONFIRM = 0x00
 C2S_CHAT_COMMAND = 0x04
 C2S_KEEP_ALIVE = 0x18
+C2S_MOVE_PLAYER_POS_ROT = 0x1B
 C2S_PING_REQUEST = 0x21
 C2S_PONG = 0x27
 C2S_CHUNK_BATCH_RECEIVED = 0x08
@@ -611,6 +625,7 @@ S2C_PLAYER_ABILITIES = 0x38
 S2C_PLAYER_POSITION = 0x40
 S2C_REMOVE_ENTITIES = 0x42
 S2C_SET_ENTITY_DATA = 0x58
+S2C_SET_EXPERIENCE = 0x5C
 S2C_SET_HEALTH = 0x5D
 S2C_SET_OBJECTIVE = 0x5E
 S2C_SET_SCORE = 0x61
@@ -782,8 +797,16 @@ class Client:
             if pid == S2C_KEEP_ALIVE:
                 self.send(C2S_KEEP_ALIVE, body)
             elif pid == S2C_PLAYER_POSITION:
-                teleport_id = parse_player_position(body)["teleport_id"]
-                self.send(C2S_TELEPORT_CONFIRM, vint(teleport_id))
+                pos = parse_player_position(body)
+                self.send(C2S_TELEPORT_CONFIRM, vint(pos["teleport_id"]))
+                # Vanilla `ClientPacketListener.handleMovePlayer` follows
+                # `accept_teleportation` with `move_player_pos_rot` so
+                # `ChunkMap.move(player)` updates chunk & entity tracking.
+                self.send(
+                    C2S_MOVE_PLAYER_POS_ROT,
+                    struct.pack(">dddff?", pos["x"], pos["y"], pos["z"],
+                                pos["yaw"], pos["pitch"], True),
+                )
             elif pid == S2C_PING:
                 self.send(C2S_PONG, body)
             elif pid == S2C_CHUNK_BATCH_FINISHED:
@@ -1015,6 +1038,7 @@ def vanilla_server(jar, deadline):
             "view-distance=6\n"
             "simulation-distance=6\n"
             "sync-chunk-writes=false\n"
+            "allow-flight=true\n"
             "enforce-secure-profile=false\n",
             encoding="utf-8")
         uuid = dashed_uuid(offline_uuid(BOT_NAME))
@@ -1583,9 +1607,8 @@ def sc_container_chest_open_close(ctx):
 
 def sc_block_state_properties_parity(ctx):
     """`/setblock` with property-rich blocks must broadcast the exact
-    Vanilla 1.21.1 block state id in 0x09. Observed-only fields pin live
-    Megu's known gap: `[states]` is silently dropped outside a whitelist
-    (stairs->2885, furnace->4295 defaults instead of 2935/4296)."""
+    Vanilla 1.21.1 block state id in 0x09 (stairs=2935, lamp=7417,
+    furnace=4296)."""
     spots = (("stairs",
               "setblock 8 80 8 minecraft:oak_stairs[facing=east,half=top]",
               (8, 80, 8)),
@@ -1614,6 +1637,92 @@ def sc_block_state_properties_parity(ctx):
             obs[f"{name}_state"] = (parse_block_update(got[1])["state"]
                                     if got else None)
     return obs
+
+
+def sc_custom_name_visible_flag_wire(ctx):
+    """`Entity.DATA_CUSTOM_NAME_VISIBLE` (index 3) defaults to false and is
+    only emitted on 0x58 when `CustomNameVisible:1b` is explicitly set."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command('summon minecraft:sheep ~ ~ ~ '
+                       '{CustomName:"VisibleMob",CustomNameVisible:1b}')
+        client.command('summon minecraft:sheep ~2 ~ ~ '
+                       '{CustomName:"HiddenMob"}')
+        seen = {}
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_SET_ENTITY_DATA:
+                    meta = parse_set_entity_data(body)["meta"]
+                    name = meta.get(2)
+                    if name in ("VisibleMob", "HiddenMob"):
+                        seen[name] = meta.get(3)
+            if "VisibleMob" in seen and "HiddenMob" in seen:
+                break
+            time.sleep(0.02)
+    return {
+        "visible_flag": seen.get("VisibleMob"),
+        "hidden_flag": seen.get("HiddenMob"),
+    }
+
+
+def sc_mob_noai_flag_meta_wire(ctx):
+    """`Mob.DATA_MOB_FLAGS_ID` (index 15, byte) bit 0 must reflect `{NoAI:1b}`
+    vs a plain mob on 0x58."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command('summon minecraft:sheep ~ ~ ~ '
+                       '{NoAI:1b,CustomName:"StillSheep"}')
+        client.command('summon minecraft:sheep ~2 ~ ~ '
+                       '{CustomName:"FreeSheep"}')
+        seen = {}
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base):
+                if pid == S2C_SET_ENTITY_DATA:
+                    meta = parse_set_entity_data(body)["meta"]
+                    name = meta.get(2)
+                    if name in ("StillSheep", "FreeSheep"):
+                        flags = meta.get(15) or 0
+                        seen[name] = bool(flags & 0x01)
+            if "StillSheep" in seen and "FreeSheep" in seen:
+                break
+            time.sleep(0.02)
+    return {
+        "still_noai": seen.get("StillSheep"),
+        "free_noai": seen.get("FreeSheep"),
+    }
+
+
+def sc_experience_set_and_add_wire(ctx):
+    """`/xp set` and `/xp add` must broadcast exact `0x5c set_experience`
+    (progress, level, total_xp) values."""
+    with _play(ctx) as client:
+        base = client.settled_baseline(ctx.settle)
+        client.command(f"xp set {BOT_NAME} 0 levels")
+        client.collect_last(lambda pid, _: pid == S2C_SET_EXPERIENCE,
+                            ctx.per_wait, base, tail=ctx.tail)
+        base = client.baseline()
+        client.command(f"xp set {BOT_NAME} 0 points")
+        client.collect_last(lambda pid, _: pid == S2C_SET_EXPERIENCE,
+                            ctx.per_wait, base, tail=ctx.tail)
+        base = client.baseline()
+        client.command(f"xp add {BOT_NAME} 7 points")
+        after_pts = client.collect_last(
+            lambda pid, _: pid == S2C_SET_EXPERIENCE,
+            ctx.per_wait, base, tail=ctx.tail)
+        base = client.baseline()
+        client.command(f"xp add {BOT_NAME} 5 levels")
+        after_lvls = client.collect_last(
+            lambda pid, _: pid == S2C_SET_EXPERIENCE,
+            ctx.per_wait, base, tail=ctx.tail)
+    pts = parse_set_experience(after_pts[1]) if after_pts else {}
+    lvls = parse_set_experience(after_lvls[1]) if after_lvls else {}
+    return {
+        "after_points_level": pts.get("level"),
+        "after_points_total": pts.get("total_xp"),
+        "after_levels_level": lvls.get("level"),
+    }
 
 
 SCENARIOS = [
@@ -1656,7 +1765,14 @@ SCENARIOS = [
       "alive_after_close": True}),
     ("block_state_properties_parity", sc_block_state_properties_parity,
      {"stairs_seen": True, "lamp_seen": True, "furnace_seen": True,
-      "lamp_state": 7417}),
+      "stairs_state": 2935, "lamp_state": 7417, "furnace_state": 4296}),
+    ("custom_name_visible_flag_wire", sc_custom_name_visible_flag_wire,
+     {"visible_flag": True, "hidden_flag": None}),
+    ("mob_noai_flag_meta_wire", sc_mob_noai_flag_meta_wire,
+     {"still_noai": True, "free_noai": False}),
+    ("experience_set_and_add_wire", sc_experience_set_and_add_wire,
+     {"after_points_level": 1, "after_points_total": 7,
+      "after_levels_level": 6}),
 ]
 
 FLOAT_TOL = 1e-3
