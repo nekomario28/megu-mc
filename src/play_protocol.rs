@@ -347,6 +347,7 @@ impl MetaEntry {
 /// the checked encoder refuses it in tests and debug builds.
 const META_FIELD_TABLE: &[(u8, u8)] = &[
     (META_INDEX_SHARED_FLAGS, META_SERIALIZER_BYTE),
+    (1, META_SERIALIZER_INT),
     (META_INDEX_POSE, META_SERIALIZER_POSE),
     (META_INDEX_HEALTH, META_SERIALIZER_FLOAT),
     (META_INDEX_SLEEPING_POS, META_SERIALIZER_OPTIONAL_BLOCK_POS),
@@ -2535,8 +2536,8 @@ struct ChunkWarmEntry {
 /// Ticks between warm-pass cache re-validations for a column with no build
 /// in flight — a declined or `Uncached` build retries on this cadence, and a
 /// verified cache `Hit` re-probes on it too so an eviction before first send
-/// is always noticed. 10 ticks = 0.5 s at the vanilla 20 TPS cadence.
-const WARM_RETRY_TICKS: u64 = 10;
+/// is always noticed. 4 ticks = 0.2 s at the vanilla 20 TPS cadence.
+const WARM_RETRY_TICKS: u64 = 4;
 
 // Per-player bed occupancy: the bed position, game ticks slept so far and the
 // `last_hurt` watermark at sleep entry so damage wakes the player.
@@ -10433,7 +10434,7 @@ fn stream_chunks(
         }
     }
     if sock.with(|s| send_packet(s, 0x0c, encode_chunk_batch_finished(batch))).is_ok() {
-        ack.sent_initial_batch(Instant::now());
+        ack.sent_batch(Instant::now(), batch);
     }
 }
 

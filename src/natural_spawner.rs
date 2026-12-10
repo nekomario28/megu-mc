@@ -1948,6 +1948,7 @@ fn with_spawn_scratch<R>(f: impl FnOnce(&mut SpawnTickScratch) -> R) -> R {
 /// rotating evenly across the full ticket area.
 const HOSTILE_CHUNKS_PER_TICK: usize = 24;
 const PASSIVE_CHUNKS_PER_TICK: usize = 16;
+const FLAT_SPAWN_CHUNKS_PER_TICK: usize = 256;
 
 fn spawn_nightly_hostile(tick: u64) {
     with_spawn_scratch(|scratch| {
@@ -1970,13 +1971,13 @@ fn live_hostile_spawn_tick_dim(tick: u64, dim: DimId) {
     if !mob_spawn_permitted(0, mob_scale) {
         return;
     }
+    let chunk_budget = if worldgen::world_is_flat() {
+        FLAT_SPAWN_CHUNKS_PER_TICK
+    } else {
+        HOSTILE_CHUNKS_PER_TICK
+    };
     with_spawn_scratch(|scratch| {
-        spawn_nightly_hostile_scratch_bounded(
-            tick,
-            dim,
-            scratch,
-            Some(HOSTILE_CHUNKS_PER_TICK),
-        )
+        spawn_nightly_hostile_scratch_bounded(tick, dim, scratch, Some(chunk_budget))
     });
 }
 

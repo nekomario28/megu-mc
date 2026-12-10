@@ -1952,6 +1952,17 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         out.push(MetaEntry::new(3, MetaValue::Boolean(true)));
     }
 
+    // `Entity.DATA_AIR_SUPPLY_ID` (1, int): define default is 300 ticks, and
+    // `Entity`'s constructor calls `setAirSupply(getMaxAirSupply())`. Mobs
+    // overriding `getMaxAirSupply()` (`dolphin` = 4800, `axolotl` = 6000)
+    // therefore carry index 1 in `getNonDefaultValues()` on spawn.
+    let max_air: i32 = match short {
+        "dolphin" => 4800,
+        "axolotl" => 6000,
+        _ => 300,
+    };
+    push_nondefault(&mut out, 1, MetaValue::Int(max_air), max_air == 300);
+
     // `LivingEntity.DATA_HEALTH_ID` (9, float): define default is 1.0f and
     // `LivingEntity`'s constructor sets it to `getMaxHealth()`, so every live
     // mob with `hp != 1.0` carries index 9 in `getNonDefaultValues()`.
