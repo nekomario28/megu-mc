@@ -12787,7 +12787,11 @@ fn warm_chunk_frames(
             }
             ChunkFrameLookup::Miss(plan) => {
                 if in_flight >= WARM_MAX_INFLIGHT {
-                    continue;
+                    // `warm_ordered` is sorted closest-first: once the in-flight
+                    // pool budget is full and we hit an uncached frontier column,
+                    // stop probing hundreds of farther uncached columns on the
+                    // tick thread every tick.
+                    break;
                 }
                 let prev_ready = warm_state.get(&(cx, cz)).and_then(|e| e.ready.clone());
                 let gen_ticket = allow_generate
@@ -12914,7 +12918,7 @@ mod chunk_warm_delivery_tests {
         // Emitters alone must not satisfy the probe gate: inside the retry
         // cadence the column defers, past it the cache is probed again —
         // the arm the old `gen`-skip defeated.
-        assert!(!warm_probe_due(warm_state.get(&c), 109));
+        assert!(!warm_probe_due(warm_state.get(&c), 100 + WARM_RETRY_TICKS - 1));
         assert!(warm_probe_due(warm_state.get(&c), 100 + WARM_RETRY_TICKS));
     }
 
@@ -12973,7 +12977,7 @@ mod chunk_warm_delivery_tests {
                 ready: None,
             },
         );
-        assert!(!warm_probe_due(warm_state.get(&c), 119));
+        assert!(!warm_probe_due(warm_state.get(&c), 110 + WARM_RETRY_TICKS - 1));
         assert!(warm_probe_due(warm_state.get(&c), 110 + WARM_RETRY_TICKS));
 
         // No record at all — first sight, post-retain re-entry, or the tick
