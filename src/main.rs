@@ -699,6 +699,12 @@ fn compute_world_surface_chunk(dim: DimId, cx: i32, cz: i32) -> [i16; 256] {
     } else {
         None
     };
+    // Ensure generated features (trees/foliage) are populated for this chunk
+    // before reading `feature_height`, matching Vanilla `getChunk(cx, cz)`
+    // loading to `FULL` before `PlayerRespawnLogic` reads heightmaps.
+    if worldgen::enabled() && !worldgen::world_is_flat() && !worldgen::world_is_debug() {
+        let _ = base_state_dim(dim, cx * 16, min_y, cz * 16);
+    }
     let feature = worldgen::with_gen_dim(dim, |g| {
         let mut values = [i32::MIN; 256];
         for lz in 0..16usize {

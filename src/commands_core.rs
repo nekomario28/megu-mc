@@ -8421,8 +8421,6 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
                     shape("entity", &[shape_arg("target", &[shape_arg("slot", &[shape_arg("loot_table", &[])])])]),
                 ],
             ),
-            shape("fish", &[shape_arg("loot_table", &[shape_arg("pos", &[shape_arg("tool", &[])])])]),
-            shape("mine", &[shape_arg("pos", &[shape_arg("tool", &[])])]),
         ],
     ),
     (
@@ -8763,16 +8761,17 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
     (
         "teleport",
         &[
-            shape_arg(
-                "destination",
-                &[shape_arg("location", &[]), shape_arg("rotation", &[]), shape("facing", &[shape_arg("entity", &[shape_arg("anchor", &[])])])],
-            ),
+            shape_arg("destination", &[]),
+            shape_arg("location", &[]),
             shape_arg(
                 "targets",
-                &[shape_arg(
-                    "location",
-                    &[shape_arg("rotation", &[]), shape("facing", &[shape_arg("pos", &[]), shape("entity", &[shape_arg("anchor", &[])])])],
-                )],
+                &[
+                    shape_arg("destination", &[]),
+                    shape_arg(
+                        "location",
+                        &[shape_arg("rotation", &[]), shape("facing", &[shape_arg("pos", &[]), shape("entity", &[shape_arg("anchor", &[])])])],
+                    ),
+                ],
             ),
         ],
     ),
@@ -8787,9 +8786,8 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
             shape("rate", &[shape_arg("rate", &[])]),
             shape("freeze", &[]),
             shape("unfreeze", &[]),
-            shape("step", &[shape_arg("time", &[])]),
-            shape("sprint", &[shape_arg("time", &[])]),
-            shape("stop", &[]),
+            shape("step", &[shape("stop", &[]), shape_arg("time", &[])]),
+            shape("sprint", &[shape("stop", &[]), shape_arg("time", &[])]),
         ],
     ),
     (
@@ -8811,10 +8809,13 @@ static COMMAND_SHAPES: &[(&str, &[AdvertisedNode])] = &[
     ),
     (
         "trigger",
-        &[
-            shape("add", &[shape_arg("value", &[])]),
-            shape("set", &[shape_arg("value", &[])]),
-        ],
+        &[shape_arg(
+            "objective",
+            &[
+                shape("add", &[shape_arg("value", &[])]),
+                shape("set", &[shape_arg("value", &[])]),
+            ],
+        )],
     ),
     (
         "worldborder",
@@ -9150,10 +9151,8 @@ fn native_command_dispatcher(
     let message = || completion_argument("message", greedy(), None);
     let player =
         || completion_argument("player", word(), completions.map(|c| c.players.as_slice()));
-    let mut time = literal("time");
-    for query in ["query", "get"] {
-        time = time.then(choices(done(query), &["daytime", "gametime", "day"]));
-    }
+    let mut time = literal("time")
+        .then(choices(done("query"), &["daytime", "gametime", "day"]));
     if level >= 2 {
         let ticks = PlayCommandBuilder::argument(
             "ticks",
@@ -9204,7 +9203,13 @@ fn native_command_dispatcher(
     if let Some(teammsg_node) = dispatcher.root().child("teammsg") {
         register(literal("tm").redirect(teammsg_node));
     }
-    register(literal("trigger").then(args("arguments")));
+    register(
+        literal("trigger").then(
+            completion_argument("objective", word(), None)
+                .then(literal("add").then(args("value")))
+                .then(literal("set").then(args("value"))),
+        ),
+    );
     // `/server`/`/hub` stay dispatch-only at level 0 — the advertised
     // player-level tree is pinned by `brigadier_play_tree_and_completion_
     // respect_permissions`, and the hub commands parse through the
@@ -9235,8 +9240,15 @@ fn native_command_dispatcher(
             Box::new(brigadier::IntegerArgumentType::integer_at_least(0)),
         ).executes(|_| Ok(0))),
     );
-    register(["survival", "creative", "adventure", "spectator", "0", "1", "2", "3"]
-        .iter().fold(literal("defaultgamemode"), |node, mode| node.then(done(mode))));
+    let gamemode_choices: Vec<String> = ["survival", "creative", "adventure", "spectator"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    register(literal("defaultgamemode").then(completion_argument(
+        "gamemode",
+        word(),
+        completions.map(|_| gamemode_choices.as_slice()),
+    )));
     register_at_level("op", literal("op").then(player()));
     register_at_level(
         "deop",
@@ -9265,11 +9277,9 @@ fn native_command_dispatcher(
     );
     register_at_level(
         "whitelist",
-        choices(
-            literal("whitelist"),
-            &["on", "off", "list", "add", "remove", "reload"],
-        )
-        .then(player()),
+        choices(literal("whitelist"), &["on", "off", "list", "reload"])
+            .then(literal("add").then(player()))
+            .then(literal("remove").then(player())),
     );
     // Vanilla level-2 literals wired this lane. Their sub-trees come from
     // `COMMAND_SHAPES` below, which owns one row per command.
@@ -9314,32 +9324,16 @@ fn native_command_dispatcher(
                 ),
             ),
     );
-    register(
-        [
-            "survival",
-            "creative",
-            "adventure",
-            "spectator",
-            "0",
-            "1",
-            "2",
-            "3",
-        ]
-        .iter()
-        .fold(literal("gamemode"), |node, mode| {
-            node.then(done(mode).then(player()))
-        }),
-    );
+    register(literal("gamemode").then(
+        completion_argument("gamemode", word(), completions.map(|_| gamemode_choices.as_slice()))
+            .then(player()),
+    ));
     register(done("kill").then(completion_argument(
         "targets",
         greedy(),
         completions.map(|c| c.players.as_slice()),
     )));
-    register(
-        literal("give")
-            .then(player().then(args("item and count")))
-            .then(args("targets, item and count")),
-    );
+    register(literal("give").then(player().then(args("item and count"))));
     register(literal("say").then(args("message")));
     // P0-5/P1-1 — every Vanilla 1.21.1 literal whose children `run_command_ctx`
     // already accepts, alphabetically. `COMMAND_SHAPES` owns each root's
@@ -19634,16 +19628,16 @@ mod gcmd2a_tests {
         let shapes: &[(&str, &[&str])] = &[
             ("data", &["get", "merge", "modify", "remove"]),
             ("scoreboard", &["objectives", "players"]),
-            ("teleport", &["destination", "targets"]),
-            ("loot", &["give", "insert", "spawn", "replace", "fish", "mine"]),
+            ("teleport", &["destination", "location", "targets"]),
+            ("loot", &["give", "insert", "spawn", "replace"]),
             ("effect", &["give", "clear"]),
             ("team", &["list", "add", "remove", "empty", "join", "leave", "modify"]),
             ("worldborder", &["add", "center", "damage", "get", "set", "warning"]),
             ("schedule", &["function", "clear"]),
-            ("gamemode", &["survival", "creative", "adventure", "spectator"]),
-            ("gamerule", &["rule"]),
+            ("gamemode", &["gamemode"]),
+            ("gamerule", &["doDaylightCycle"]),
             ("list", &["uuids"]),
-            ("tick", &["query", "rate", "freeze", "unfreeze", "step", "sprint", "stop"]),
+            ("tick", &["query", "rate", "freeze", "unfreeze", "step", "sprint"]),
             ("setblock", &["pos"]),
             ("summon", &["entity"]),
             ("playsound", &["sound"]),
@@ -19712,10 +19706,16 @@ mod gcmd2a_tests {
                 "/function … with must advertise `{source}`"
             );
         }
-        // `/xp` is `/experience`'s alias, so it carries the same sub-tree.
+        // `/xp` is `/experience`'s Vanilla Brigadier redirect, so its redirect target carries the sub-tree.
         let xp = tree.child("xp").expect("the /xp alias");
+        let Some(xp_target) = xp.redirect() else {
+            panic!("/xp must redirect to /experience");
+        };
         for child in ["add", "set", "query"] {
-            assert!(xp.child(child).is_some(), "/xp must advertise `{child}`");
+            assert!(
+                xp_target.child(child).is_some(),
+                "/xp redirect target must advertise `{child}`"
+            );
         }
     }
 
