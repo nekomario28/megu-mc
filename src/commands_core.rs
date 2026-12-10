@@ -8026,6 +8026,30 @@ fn advertised_command_node(name: &str) -> PlayCommandBuilder {
     if name == "execute" {
         return execute_command_node();
     }
+    if name == "gamerule" {
+        let mut node = PlayCommandBuilder::literal("gamerule");
+        for &(rule, is_bool, _) in COMMAND_GAMERULE_DEFAULTS {
+            let value_arg = if is_bool {
+                PlayCommandBuilder::argument(
+                    "value",
+                    Box::new(brigadier::BoolArgumentType::bool()),
+                )
+                .executes(|_| Ok(0))
+            } else {
+                PlayCommandBuilder::argument(
+                    "value",
+                    Box::new(brigadier::IntegerArgumentType::integer_at_least(0)),
+                )
+                .executes(|_| Ok(0))
+            };
+            node = node.then(
+                PlayCommandBuilder::literal(rule)
+                    .executes(|_| Ok(0))
+                    .then(value_arg),
+            );
+        }
+        return node;
+    }
     let alias_target = COMMAND_SHAPE_ALIASES
         .iter()
         .find(|(alias, _)| *alias == name)
@@ -9170,11 +9194,15 @@ fn native_command_dispatcher(
         register(node);
     }
     register(done("me").then(message()));
-    for name in ["msg", "tell", "w"] {
-        register(literal(name).then(player().then(message())));
+    register(literal("msg").then(player().then(message())));
+    if let Some(msg_node) = dispatcher.root().child("msg") {
+        for alias in ["tell", "w"] {
+            register(literal(alias).redirect(msg_node.clone()));
+        }
     }
-    for name in ["teammsg", "tm"] {
-        register(literal(name).then(message()));
+    register(literal("teammsg").then(message()));
+    if let Some(teammsg_node) = dispatcher.root().child("teammsg") {
+        register(literal("tm").redirect(teammsg_node));
     }
     register(literal("trigger").then(args("arguments")));
     // `/server`/`/hub` stay dispatch-only at level 0 — the advertised
@@ -9340,7 +9368,15 @@ fn native_command_dispatcher(
         "team", "teleport", "tellraw", "tick", "title", "tp", "trigger",
         "worldborder", "xp",
     ] {
-        register_at_level(name, advertised_command_node(name));
+        let alias_target = COMMAND_SHAPE_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == name)
+            .and_then(|(_, target)| dispatcher.root().child(target));
+        let node = match alias_target {
+            Some(target) => literal(name).redirect(target),
+            None => advertised_command_node(name),
+        };
+        register_at_level(name, node);
     }
     // `/world` is a Megu extension (managed worlds), not a vanilla literal.
     register_at_level("world", done("world").then(args("arguments")));
@@ -9384,9 +9420,17 @@ fn native_command_dispatcher(
     // P8c cluster-C owner commands. `required_permission_level` maps `/debug`
     // to 3 (Vanilla `hasPermission(3)`) and the other three to 4, so
     // `register_at_level` advertises each at exactly the level that admits it.
-    for name in ["debug", "jfr", "perf", "publish"] {
-        register_at_level(name, literal(name).then(args("arguments")));
+    register_at_level(
+        "debug",
+        literal("debug")
+            .then(done("start"))
+            .then(done("stop"))
+            .then(literal("function").then(completion_argument("name", word(), None).executes(|_| Ok(0)))),
+    );
+    for name in ["jfr", "perf"] {
+        register_at_level(name, literal(name).then(done("start")).then(done("stop")));
     }
+    register_at_level("publish", literal("publish").then(args("arguments")));
     dispatcher
 }
 

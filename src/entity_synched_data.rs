@@ -56,6 +56,9 @@ fn evict_excess_entity_ids(set: &mut HashSet<i32>, max: usize) {
 /// receives the spawn packet and for later change broadcasts.
 #[derive(Clone, Copy, Default)]
 struct MobMetaRolls {
+    /// `Mob.finalizeSpawn`: `this.setLeftHanded(random.nextFloat() < 0.05F)`
+    /// (`Mob.DATA_MOB_FLAGS_ID`, index 15, bit 1).
+    left_handed: bool,
     sheep_wool: Option<u8>,
     cat_variant: Option<u32>,
     wolf_variant: Option<u32>,
@@ -1438,6 +1441,12 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         .map(|spec| spec.name)
         .unwrap_or("");
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    // `Mob.finalizeSpawn`: `this.setLeftHanded(random.nextFloat() < 0.05F)`.
+    // `armor_stand` extends `LivingEntity` directly (not `Mob`), and bred
+    // newborns (`spawnChildFromBreeding`) never run `finalizeSpawn`.
+    if short != "armor_stand" && wool_record.is_none() && !is_baby(mob.eid) {
+        rolls.left_handed = world_rng::next_f64() < 0.05;
+    }
     // `Zombie.finalizeSpawn` and `AbstractSkeleton.finalizeSpawn` both write
     // `setCanPickUpLoot(nextFloat() < 0.55F * specialMultiplier)`. The jar
     // facts classify every inheriting type as `spawn_roll`; the result is a
@@ -1953,6 +1962,19 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         MetaValue::Float(hp),
         (hp - 1.0).abs() < f32::EPSILON,
     );
+
+    // `Mob.DATA_MOB_FLAGS_ID` (15, byte): bit 0 = NoAI, bit 1 = LeftHanded.
+    if short != "armor_stand" {
+        let no_ai = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("e:{}", mob.eid))
+            .and_then(|tag| tag.get("NoAI"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0);
+        let mob_flags = u8::from(no_ai) | (u8::from(rolls.left_handed) << 1);
+        push_nondefault(&mut out, 15, MetaValue::Byte(mob_flags), mob_flags == 0);
+    }
 
     // `Blaze.DATA_FLAGS` (16, byte): bit 0 is the charged state.
     let blaze_charged = live_mob_states()
@@ -2893,6 +2915,10 @@ mod tests {
             10.0,
             None,
         );
+        mob_meta_rolls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mob.eid, MobMetaRolls::default());
         assert_eq!(
             mob_spawn_meta_packet(&mob),
             encode_set_entity_data_checked(mob.eid, &[MetaEntry::new(9, MetaValue::Float(10.0))])
@@ -3220,6 +3246,10 @@ mod tests {
             16.0,
             None,
         );
+        mob_meta_rolls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bogged.eid, MobMetaRolls::default());
         assert_eq!(
             mob_spawn_meta_packet(&bogged),
             encode_set_entity_data_checked(
@@ -3250,6 +3280,10 @@ mod tests {
             4.0,
             None,
         );
+        mob_meta_rolls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(snow.eid, MobMetaRolls::default());
         assert!(snow_golem_has_pumpkin(snow.eid));
         assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0x10);
         assert_eq!(
