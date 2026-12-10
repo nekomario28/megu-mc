@@ -90,6 +90,7 @@ FROM debian:bookworm-slim AS runtime
 # python3 runs tools/mod_launcher.py (the MEGU_MODPACK pre-flight) and
 # tools/vanilla_data/version_pack.py; ca-certificates keeps TLS fetches sane.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
