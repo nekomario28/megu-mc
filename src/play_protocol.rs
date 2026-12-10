@@ -25460,6 +25460,7 @@ mod decoration_placement_tests {
         assert!(sound_id("block.sign.waxed_interact_fail").is_some());
     }
 
+    #[cfg(megu_vanilla_data)]
     fn write_sound_event_holder(out: &mut Vec<u8>, name: &str) -> Option<()> {
         let (namespace, path) = match name.split_once(':') {
             Some((namespace, path)) => (namespace, path),
