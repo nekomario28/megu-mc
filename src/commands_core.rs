@@ -3671,6 +3671,9 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     }
                 }
             }
+            if max != Some(0) {
+                *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+            }
             // resync window 0 so the client drops the cleared items
             let mut q = vec![0u8];
             write_varint(&mut q, i64::from(inv_state_next(c)));
@@ -3682,6 +3685,10 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
             q.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x13, q);
+            }
+            drop(inv);
+            if max != Some(0) {
+                refresh_equip_attrs(c);
             }
         }
     }
@@ -14109,8 +14116,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         inv.remove(&slot);
                                     } else {
                                         inv.insert(slot, next.clone());
-                                        *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
                                     }
+                                    *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
                                 }
                                 {   // resync the touched slot
                                     let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
@@ -14805,6 +14812,7 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
             }
         }
         if max != Some(0) && player_removed > 0 {
+            *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
             let mut q = vec![0u8];
             write_varint(&mut q, i64::from(inv_state_next(c)));
             write_varint(&mut q, 46);
@@ -14816,6 +14824,8 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x13, q);
             }
+            drop(inv);
+            refresh_equip_attrs(c);
         }
     }
     record_command_result(removed.min(i64::from(i32::MAX)) as i32);

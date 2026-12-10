@@ -326,14 +326,80 @@ def command_responses(text, session):
     if text.startswith("give "):
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(838, 1))]
+    if text.startswith("clear "):
+        session.armor_mode = "none"
+        return []
+    if text.startswith("item replace ") and "diamond_chestplate" in text:
+        session.armor_mode = "prot4" if "protection" in text else "diamond"
+        return []
+    if text.startswith("effect clear"):
+        session.effect_mode = None
+        return []
     if text.startswith("effect give"):
+        if "instant_health" in text:
+            return [(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
+                     + struct.pack(">f", 5.0))]
+        if "resistance" in text:
+            session.effect_mode = "resist2"
+            return []
+        if "absorption" in text:
+            session.effect_mode = "abs1"
+            return []
         # Live 1.21.1 wires minecraft:speed as mob_effect id 0.
         return [(0x76, vld.vint(1) + vld.vint(0) + b"\x01" + vld.vint(600)
                  + b"\x0e" + b"\x00")]
     if text.startswith("damage "):
-        health = 18.0 if broken else 16.0
+        if "minecraft:magic" in text:
+            health = 10.0
+        elif "minecraft:mob_attack" in text:
+            mode = getattr(session, "armor_mode", "none")
+            eff = getattr(session, "effect_mode", None)
+            if eff == "abs1":
+                health = 18.0
+            elif eff == "resist2":
+                health = 14.0
+            elif mode == "prot4":
+                health = 12.944
+            elif mode == "diamond":
+                health = 11.6
+            else:
+                health = 10.0
+        else:
+            health = 18.0 if broken else 16.0
         return [(0x5D, struct.pack(">f", health) + vld.vint(20)
                  + struct.pack(">f", 5.0))]
+    if text == "setblock -12 80 -10 minecraft:redstone_block":
+        return [(0x09, _pos_body(-9, 80, -10) + vld.vint(5747))]
+    if text == "setblock -12 80 -10 minecraft:air":
+        return [(0x09, _pos_body(-9, 80, -10) + vld.vint(5746))]
+    if text == "setblock -11 80 -5 minecraft:stone":
+        return [
+            (0x09, _pos_body(-10, 80, -5) + vld.vint(12556)),
+            (0x09, _pos_body(-9, 80, -5) + vld.vint(7417)),
+            (0x09, _pos_body(-10, 80, -5) + vld.vint(12557)),
+            (0x09, _pos_body(-9, 80, -5) + vld.vint(7418)),
+        ]
+    if text == "setblock 12 80 12 minecraft:sand":
+        return [
+            (0x09, _pos_body(12, 80, 12) + vld.vint(112)),
+            (0x09, _pos_body(12, 80, 12) + vld.vint(0)),
+            (0x09, _pos_body(12, 77, 12) + vld.vint(112)),
+        ]
+    if text == "setblock 21 80 10 minecraft:fire":
+        return [
+            (0x09, _pos_body(21, 80, 10) + vld.vint(5864)),
+            (0x09, _pos_body(22, 82, 10) + vld.vint(5864)),
+        ]
+    if text == "fill 2 80 12 3 80 13 minecraft:stone":
+        return [
+            (0x09, _pos_body(2, 80, 12) + vld.vint(1)),
+            (0x09, _pos_body(3, 80, 13) + vld.vint(1)),
+        ]
+    if text == "clone 2 80 12 3 80 13 5 80 12":
+        return [
+            (0x09, _pos_body(5, 80, 12) + vld.vint(1)),
+            (0x09, _pos_body(6, 80, 13) + vld.vint(1)),
+        ]
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
@@ -352,9 +418,10 @@ def _open_screen_body(window=1, menu=2, title_key="container.chest"):
             + _nbt_translate_component(title_key, []))
 
 
-def _container_content_body(window=1, slots=63):
-    return (b"\x01"[:0] + bytes([window]) + vld.vint(1) + vld.vint(slots)
-            + bytes(slots) + b"\x00")
+def _container_content_body(window=1, slots=63, slot0=None):
+    first = _slot_body(slot0[0], slot0[1]) if slot0 else b"\x00"
+    return (bytes([window]) + vld.vint(1) + vld.vint(slots)
+            + first + bytes(slots - 1) + b"\x00")
 
 
 class MockServer:
@@ -456,10 +523,22 @@ class MockServer:
                 command = _command_text(body)
                 for out_pid, out_body in command_responses(command, session):
                     conn.sendall(_frame(out_pid, out_body))
-            elif pid == 0x38:                        # use_item_on -> open chest
-                session.window = 1
-                conn.sendall(_frame(0x33, _open_screen_body()))
-                conn.sendall(_frame(0x13, _container_content_body()))
+            elif pid == 0x38:                        # use_item_on
+                rd = vld.Reader(body)
+                rd.varint()  # hand
+                pos = vld.unpack_position(rd.number(">Q"))
+                if pos == (3, 81, -12):
+                    conn.sendall(_frame(0x09, _pos_body(3, 81, -12) + vld.vint(5626)))
+                    conn.sendall(_frame(0x09, _pos_body(4, 80, -12) + vld.vint(7417)))
+                else:
+                    slot0 = None
+                    if pos == (10, 80, -10):
+                        slot0 = (805, 3)
+                    elif pos == (11, 80, 0):
+                        slot0 = (806, 1)
+                    session.window = 1
+                    conn.sendall(_frame(0x33, _open_screen_body()))
+                    conn.sendall(_frame(0x13, _container_content_body(slot0=slot0)))
             elif pid == 0x0F:                        # container_close -> echo
                 if session.window is not None:
                     conn.sendall(_frame(0x12, bytes([session.window])))
@@ -679,7 +758,15 @@ class DifferentialTest(unittest.TestCase):
             "fluid_slope_and_lava_dropoff_wire",
             "redstone_repeater_and_comparator_wire",
             "sticky_piston_push_and_retract_wire",
-            "tnt_explosion_block_destruction_wire"])
+            "tnt_explosion_block_destruction_wire",
+            "armor_enchant_resistance_and_clear_wire",
+            "absorption_damage_wire",
+            "redstone_torch_not_gate_wire",
+            "observer_pulse_and_lamp_wire",
+            "falling_sand_gravity_wire",
+            "nether_portal_ignition_wire",
+            "fill_and_clone_wire",
+            "hopper_dropper_and_lever_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -688,12 +775,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 35)
-        self.assertEqual(report["total"], 35)
+        self.assertEqual(report["matched"], 43)
+        self.assertEqual(report["total"], 43)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 35, repr(report["results"]))
+        self.assertEqual(report["matched"], 43, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -711,7 +798,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 31)
+        self.assertEqual(report["matched"], 39)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

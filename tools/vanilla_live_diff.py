@@ -2370,6 +2370,321 @@ def sc_tnt_explosion_block_destruction_wire(ctx):
     return {"stone_after": stone_after}
 
 
+def _wait_health_not(client, base, excluded, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and client.disconnected is None:
+        for pid, body in client.events_since(base):
+            if pid == S2C_SET_HEALTH:
+                hp = parse_set_health(body)["health"]
+                if excluded is None or abs(hp - excluded) > 1e-4:
+                    return round(hp, 4)
+        time.sleep(0.02)
+    return None
+
+
+def _prepare_survival_damage_subject(client, ctx, join_t):
+    """Ensure the bot is alive, standing on solid ground with 20 max_health,
+    and past Vanilla's 60-tick (3.0s) post-login/respawn spawnInvulnerableTime."""
+    hps = [parse_set_health(b)["health"]
+           for pid, b in client.events_since(0) if pid == S2C_SET_HEALTH]
+    if hps and hps[-1] <= 0.0:
+        client.send(0x09, vint(0))  # C2S client_command: PERFORM_RESPAWN
+        if ctx.tail >= 0.1:
+            time.sleep(0.3)
+        join_t = time.monotonic()
+    client.command(f"gamemode creative {BOT_NAME}")
+    client.command("setblock 0 84 0 minecraft:stone")
+    client.command(f"tp {BOT_NAME} 0.5 85 0.5")
+    client.command(f"attribute {BOT_NAME} minecraft:generic.max_health base set 20")
+    client.command(f"effect clear {BOT_NAME}")
+    client.command(f"clear {BOT_NAME}")
+    client.command(f"gamemode survival {BOT_NAME}")
+    if ctx.tail >= 0.1:
+        rem = 3.2 - (time.monotonic() - join_t)
+        if rem > 0:
+            time.sleep(rem)
+
+
+def sc_armor_enchant_resistance_and_clear_wire(ctx):
+    """Armor mitigation (`diamond_chestplate`), `magic` armor bypass,
+    `protection:4` EPF, and `/clear` resyncing armor_pts before `resistance` II."""
+    with _play(ctx) as client:
+        join_t = time.monotonic()
+        client.settled_baseline(ctx.settle)
+        _prepare_survival_damage_subject(client, ctx, join_t)
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        client.command(
+            f"item replace entity {BOT_NAME} armor.chest with minecraft:diamond_chestplate"
+        )
+        b = client.baseline()
+        client.command(f"damage {BOT_NAME} 10 minecraft:mob_attack")
+        hp_armor = _wait_health_not(client, b, 20.0, ctx.per_wait)
+
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        if ctx.tail >= 0.1:
+            time.sleep(0.55)  # Clear Vanilla's 10-tick invulnerableTime.
+        b = client.baseline()
+        client.command(f"damage {BOT_NAME} 10 minecraft:magic")
+        hp_magic = _wait_health_not(client, b, 20.0, ctx.per_wait)
+
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        client.command(
+            f'item replace entity {BOT_NAME} armor.chest with '
+            f'minecraft:diamond_chestplate[enchantments={{levels:{{"minecraft:protection":4}}}}]'
+        )
+        if ctx.tail >= 0.1:
+            time.sleep(0.55)
+        b = client.baseline()
+        client.command(f"damage {BOT_NAME} 10 minecraft:mob_attack")
+        hp_prot4 = _wait_health_not(client, b, 20.0, ctx.per_wait)
+
+        client.command(f"clear {BOT_NAME}")
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        client.command(f"effect give {BOT_NAME} minecraft:resistance 30 1 true")
+        if ctx.tail >= 0.1:
+            time.sleep(0.55)
+        b = client.baseline()
+        client.command(f"damage {BOT_NAME} 10 minecraft:mob_attack")
+        hp_resist2 = _wait_health_not(client, b, 20.0, ctx.per_wait)
+        client.command(f"effect clear {BOT_NAME}")
+        client.command(f"gamemode creative {BOT_NAME}")
+    return {
+        "hp_armor_mob10": hp_armor,
+        "hp_magic10": hp_magic,
+        "hp_prot4_mob10": hp_prot4,
+        "hp_resist2_mob10": hp_resist2,
+    }
+
+
+def sc_absorption_damage_wire(ctx):
+    """Absorption I (4 absorption HP) absorbs 4 of 6 `mob_attack` damage,
+    leaving 18.0 health."""
+    with _play(ctx) as client:
+        join_t = time.monotonic()
+        client.settled_baseline(ctx.settle)
+        _prepare_survival_damage_subject(client, ctx, join_t)
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        client.command(f"effect give {BOT_NAME} minecraft:absorption 30 0 true")
+        b = client.baseline()
+        client.command(f"damage {BOT_NAME} 6 minecraft:mob_attack")
+        hp_after = _wait_health_not(client, b, 20.0, ctx.per_wait)
+        client.command(f"effect clear {BOT_NAME}")
+        client.command(f"gamemode creative {BOT_NAME}")
+    return {"hp_after_6_with_abs1": hp_after}
+
+
+def sc_redstone_torch_not_gate_wire(ctx):
+    """`redstone_wall_torch[facing=east]` mounted on a repeater-powered stone
+    block inverts to `lit=false` (5747) and recovers to `lit=true` (5746)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -14 78 -12 -7 82 -8 minecraft:air")
+        client.command("fill -14 79 -12 -7 79 -8 minecraft:stone")
+        client.command("setblock -10 80 -10 minecraft:stone")
+        client.command("setblock -9 80 -10 minecraft:redstone_wall_torch[facing=east]")
+        client.command("setblock -11 80 -10 minecraft:repeater[facing=west]")
+        b_off = client.baseline()
+        client.command("setblock -12 80 -10 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        torch_off = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_off), (-9, 80, -10))
+            if 5747 in ss:
+                torch_off = 5747
+                break
+            time.sleep(0.02)
+        b_on = client.baseline()
+        client.command("setblock -12 80 -10 minecraft:air")
+        end = time.monotonic() + ctx.per_wait
+        torch_on = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_on), (-9, 80, -10))
+            if 5746 in ss:
+                torch_on = 5746
+                break
+            time.sleep(0.02)
+    return {"torch_off": torch_off, "torch_on": torch_on}
+
+
+def sc_observer_pulse_and_lamp_wire(ctx):
+    """`observer[facing=west]` emits a 2-tick pulse (12556 -> 12557) when a
+    block is placed in front of it, toggling an adjacent `redstone_lamp`
+    (7417 -> 7418)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -13 78 -7 -7 82 -3 minecraft:air")
+        client.command("setblock -10 80 -5 minecraft:observer[facing=west]")
+        client.command("setblock -9 80 -5 minecraft:redstone_lamp")
+        b_obs = client.baseline()
+        client.command("setblock -11 80 -5 minecraft:stone")
+        end = time.monotonic() + ctx.per_wait
+        obs_pulsed = False
+        lamp_pulsed = False
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_obs)
+            os_s = _block_states_at(ev, (-10, 80, -5))
+            ls_s = _block_states_at(ev, (-9, 80, -5))
+            if 12556 in os_s and 12557 in os_s:
+                obs_pulsed = True
+            if 7417 in ls_s and 7418 in ls_s:
+                lamp_pulsed = True
+            if obs_pulsed and lamp_pulsed:
+                break
+            time.sleep(0.02)
+    return {"observer_pulsed": obs_pulsed, "lamp_pulsed": lamp_pulsed}
+
+
+def sc_falling_sand_gravity_wire(ctx):
+    """Unsupported `sand` at `(12, 80, 12)` falls to rest on stone at
+    `(12, 77, 12)` with state 112 while its origin clears to air (0)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 10 75 10 14 85 14 minecraft:air")
+        client.command("setblock 12 76 12 minecraft:stone")
+        b_sand = client.baseline()
+        client.command("setblock 12 80 12 minecraft:sand")
+        end = time.monotonic() + ctx.per_wait
+        top_cleared = False
+        landed = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_sand)
+            ts = _block_states_at(ev, (12, 80, 12))
+            ls = _block_states_at(ev, (12, 77, 12))
+            if 0 in ts:
+                top_cleared = True
+            if 112 in ls:
+                landed = 112
+            if top_cleared and landed == 112:
+                break
+            time.sleep(0.02)
+    return {"top_cleared": top_cleared, "landed_state": landed}
+
+
+def sc_nether_portal_ignition_wire(ctx):
+    """Placing `fire` inside a 4x5 `obsidian` frame ignites `nether_portal[axis=x]`
+    (5864) across the interior."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 19 78 9 24 85 11 minecraft:air")
+        client.command("fill 20 79 10 23 83 10 minecraft:obsidian")
+        client.command("fill 21 80 10 22 82 10 minecraft:air")
+        b_port = client.baseline()
+        client.command("setblock 21 80 10 minecraft:fire")
+        end = time.monotonic() + ctx.per_wait
+        p_low = p_high = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_port)
+            s1 = _block_states_at(ev, (21, 80, 10))
+            s2 = _block_states_at(ev, (22, 82, 10))
+            if 5864 in s1:
+                p_low = 5864
+            if 5864 in s2:
+                p_high = 5864
+            if p_low == 5864 and p_high == 5864:
+                break
+            time.sleep(0.02)
+    return {"portal_low": p_low, "portal_high": p_high}
+
+
+def sc_fill_and_clone_wire(ctx):
+    """`/fill` and `/clone` both replicate `stone` (1) across the target volume."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 1 79 11 8 81 15 minecraft:air")
+        b_fc = client.baseline()
+        client.command("fill 2 80 12 3 80 13 minecraft:stone")
+        client.command("clone 2 80 12 3 80 13 5 80 12")
+        end = time.monotonic() + ctx.per_wait
+        f_a = f_b = c_a = c_b = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_fc)
+            if 1 in _block_states_at(ev, (2, 80, 12)):
+                f_a = 1
+            if 1 in _block_states_at(ev, (3, 80, 13)):
+                f_b = 1
+            if 1 in _block_states_at(ev, (5, 80, 12)):
+                c_a = 1
+            if 1 in _block_states_at(ev, (6, 80, 13)):
+                c_b = 1
+            if f_a == 1 and f_b == 1 and c_a == 1 and c_b == 1:
+                break
+            time.sleep(0.02)
+    return {"fill_a": f_a, "fill_b": f_b, "clone_a": c_a, "clone_b": c_b}
+
+
+def sc_hopper_dropper_and_lever_wire(ctx):
+    """Chest -> hopper -> chest transfers diamonds, powered dropper transfers
+    an emerald into a chest, and `use_item_on` toggles a lever lighting a lamp."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 8 79 -12 12 84 -8 minecraft:air")
+        client.command("setblock 10 80 -10 minecraft:chest")
+        client.command("setblock 10 81 -10 minecraft:hopper[facing=down]")
+        client.command(
+            'setblock 10 82 -10 minecraft:chest{Items:[{Slot:0b,id:"minecraft:diamond",count:3}]}'
+        )
+        time.sleep(min(1.5, ctx.tail * 5))
+        client.command(f"tp {BOT_NAME} 10.5 80.0 -8.5")
+        b_hop = client.baseline()
+        client.use_item_on(10, 80, -10)
+        opened = client.wait_event(lambda pid, b: pid == S2C_OPEN_SCREEN, ctx.per_wait, b_hop)
+        screen = parse_open_screen(opened[1]) if opened else None
+        content = client.wait_event(
+            lambda pid, b: pid == S2C_CONTAINER_SET_CONTENT, ctx.per_wait, b_hop
+        )
+        parsed = parse_container_set_content(content[1]) if content else None
+        if screen and screen["window"] is not None:
+            client.close_container(screen["window"])
+        hop_slot0 = parsed["slots"][0] if parsed and parsed["slots"] else None
+
+        client.command("fill 8 79 -2 13 82 2 minecraft:air")
+        client.command("setblock 11 80 0 minecraft:chest")
+        client.command(
+            'setblock 10 80 0 minecraft:dropper[facing=east]{Items:[{Slot:0b,id:"minecraft:emerald",count:2}]}'
+        )
+        client.command("setblock 9 80 0 minecraft:redstone_block")
+        time.sleep(min(0.5, ctx.tail * 2))
+        client.command(f"tp {BOT_NAME} 11.5 80.0 1.5")
+        b_drop = client.baseline()
+        client.use_item_on(11, 80, 0)
+        opened2 = client.wait_event(lambda pid, b: pid == S2C_OPEN_SCREEN, ctx.per_wait, b_drop)
+        screen2 = parse_open_screen(opened2[1]) if opened2 else None
+        content2 = client.wait_event(
+            lambda pid, b: pid == S2C_CONTAINER_SET_CONTENT, ctx.per_wait, b_drop
+        )
+        parsed2 = parse_container_set_content(content2[1]) if content2 else None
+        if screen2 and screen2["window"] is not None:
+            client.close_container(screen2["window"])
+        drop_slot0 = parsed2["slots"][0] if parsed2 and parsed2["slots"] else None
+
+        client.command("fill 1 79 -14 5 82 -10 minecraft:air")
+        client.command("setblock 3 80 -12 minecraft:stone")
+        client.command("setblock 3 81 -12 minecraft:lever[face=floor,facing=north]")
+        client.command("setblock 4 80 -12 minecraft:redstone_lamp")
+        client.command(f"tp {BOT_NAME} 3.5 80.0 -10.5")
+        b_lev = client.baseline()
+        client.use_item_on(3, 81, -12)
+        end = time.monotonic() + ctx.per_wait
+        lever_on = lamp_on = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_lev)
+            if 5626 in _block_states_at(ev, (3, 81, -12)):
+                lever_on = 5626
+            if 7417 in _block_states_at(ev, (4, 80, -12)):
+                lamp_on = 7417
+            if lever_on == 5626 and lamp_on == 7417:
+                break
+            time.sleep(0.02)
+    return {
+        "hopper_item": hop_slot0.get("item") if hop_slot0 else None,
+        "hopper_count": hop_slot0.get("count") if hop_slot0 else None,
+        "dropper_item": drop_slot0.get("item") if drop_slot0 else None,
+        "dropper_count": drop_slot0.get("count") if drop_slot0 else None,
+        "lever_state": lever_on,
+        "lever_lamp_state": lamp_on,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -2459,6 +2774,26 @@ SCENARIOS = [
     ("tnt_explosion_block_destruction_wire",
      sc_tnt_explosion_block_destruction_wire,
      {"stone_after": 0}),
+    ("armor_enchant_resistance_and_clear_wire",
+     sc_armor_enchant_resistance_and_clear_wire,
+     {"hp_armor_mob10": 11.6, "hp_magic10": 10.0,
+      "hp_prot4_mob10": 12.944, "hp_resist2_mob10": 14.0}),
+    ("absorption_damage_wire", sc_absorption_damage_wire,
+     {"hp_after_6_with_abs1": 18.0}),
+    ("redstone_torch_not_gate_wire", sc_redstone_torch_not_gate_wire,
+     {"torch_off": 5747, "torch_on": 5746}),
+    ("observer_pulse_and_lamp_wire", sc_observer_pulse_and_lamp_wire,
+     {"observer_pulsed": True, "lamp_pulsed": True}),
+    ("falling_sand_gravity_wire", sc_falling_sand_gravity_wire,
+     {"top_cleared": True, "landed_state": 112}),
+    ("nether_portal_ignition_wire", sc_nether_portal_ignition_wire,
+     {"portal_low": 5864, "portal_high": 5864}),
+    ("fill_and_clone_wire", sc_fill_and_clone_wire,
+     {"fill_a": 1, "fill_b": 1, "clone_a": 1, "clone_b": 1}),
+    ("hopper_dropper_and_lever_wire", sc_hopper_dropper_and_lever_wire,
+     {"hopper_item": 805, "hopper_count": 3,
+      "dropper_item": 806, "dropper_count": 1,
+      "lever_state": 5626, "lever_lamp_state": 7417}),
 ]
 
 FLOAT_TOL = 1e-3

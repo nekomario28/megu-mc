@@ -7141,6 +7141,9 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     }
                 }
             }
+            if max != Some(0) {
+                *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+            }
             // resync window 0 so the client drops the cleared items
             let mut q = vec![0u8];
             write_varint(&mut q, i64::from(inv_state_next(c)));
@@ -7152,6 +7155,10 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             q.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x13, q);
+            }
+            drop(inv);
+            if max != Some(0) {
+                refresh_equip_attrs(c);
             }
         }
     }
