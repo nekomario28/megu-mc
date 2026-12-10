@@ -3795,6 +3795,14 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     }
                     _ => {}
                 }
+                if entity_class == "net.minecraft.world.entity.monster.Phantom" {
+                    // Vanilla `Phantom.anchorPoint` defaults to `BlockPos.ZERO`
+                    // on fresh `/summon`; ignore any post-tick `AY` captured in
+                    // `vanilla_entity_defaults_1211.json` (explicit `extras` below still win).
+                    for key in ["AX", "AY", "AZ"] {
+                        put(key, ExecTag::Int(0));
+                    }
+                }
             }
             // Apply stored NBT extras before authoritative live side-table
             // state so live dyeing, shearing, naming, equipment, and collars

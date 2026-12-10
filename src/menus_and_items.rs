@@ -5390,50 +5390,9 @@ fn drop_tick() {
     // A spawn burst (explosion coalesced stacks, a farm's loot stream)
     // collapses into its older neighbours before the pickup scan sees it.
     drop_merge_pending();
-    // Vanilla `ItemEntity.tick`: hot item entities fall under -0.04 blocks/tick
-    // gravity until resting on a motion-blocking block face below them, so
-    // drops spawned slightly above a block (e.g. `/summon minecraft:item`,
-    // block breaks, mob loot) settle onto the floor where hoppers and hopper
-    // minecarts can collect them.
-    if let Some(reg) = breg() {
-        let falling: Vec<(i32, DimId, i32, f64, i32)> = {
-            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
-            dl.iter()
-                .filter_map(|d| {
-                    let bx = d.x.floor() as i32;
-                    let bz = d.z.floor() as i32;
-                    is_hot(bx, bz).then(|| (d.eid, drop_dim_in(&dims, d.eid), bx, d.y, bz))
-                })
-                .collect()
-        };
-        let mut settled: Vec<(i32, f64)> = Vec::new();
-        for (eid, ddim, bx, y, bz) in falling {
-            let next_y = y - 0.04;
-            let below_y = next_y.floor() as i32;
-            if below_y < -64 {
-                continue;
-            }
-            let target_y = if reg.blocks_motion(block_at_dim(ddim, bx, below_y, bz)) {
-                let floor_y = f64::from(below_y + 1);
-                if y > floor_y { floor_y } else { y }
-            } else {
-                next_y
-            };
-            if (target_y - y).abs() > 1e-9 {
-                settled.push((eid, target_y));
-            }
-        }
-        if !settled.is_empty() {
-            let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-            for (eid, new_y) in settled {
-                if let Some(d) = dl.iter_mut().find(|d| d.eid == eid) {
-                    d.y = new_y;
-                }
-            }
-        }
-    }
     // 1.21.1 Player.aiStep() touch box + !isSpectator() + ItemEntity.target match
+    // runs before ItemEntity.tick() gravity so items at the exact upper AABB
+    // boundary do not fall into touch range on the same tick.
     let mut taken: Vec<(i32, Arc<Client>)> = vec![];
     {
         // The dimension rides in the snapshot: the pickup scan needs one dim
@@ -5661,6 +5620,49 @@ fn drop_tick() {
             broadcast_seen(deid, move |_c| (0x58, pkt.clone()));
         } else {
             broadcast_seen_destroy(deid);
+        }
+    }
+    // Vanilla `ItemEntity.tick`: remaining hot item entities fall under
+    // -0.04 blocks/tick gravity until resting on a motion-blocking block face
+    // below them, so drops spawned slightly above a block (e.g.
+    // `/summon minecraft:item`, block breaks, mob loot) settle onto the floor
+    // where hoppers and hopper minecarts can collect them.
+    if let Some(reg) = breg() {
+        let falling: Vec<(i32, DimId, i32, f64, i32)> = {
+            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            dl.iter()
+                .filter_map(|d| {
+                    let bx = d.x.floor() as i32;
+                    let bz = d.z.floor() as i32;
+                    is_hot(bx, bz).then(|| (d.eid, drop_dim_in(&dims, d.eid), bx, d.y, bz))
+                })
+                .collect()
+        };
+        let mut settled: Vec<(i32, f64)> = Vec::new();
+        for (eid, ddim, bx, y, bz) in falling {
+            let next_y = y - 0.04;
+            let below_y = next_y.floor() as i32;
+            if below_y < -64 {
+                continue;
+            }
+            let target_y = if reg.blocks_motion(block_at_dim(ddim, bx, below_y, bz)) {
+                let floor_y = f64::from(below_y + 1);
+                if y > floor_y { floor_y } else { y }
+            } else {
+                next_y
+            };
+            if (target_y - y).abs() > 1e-9 {
+                settled.push((eid, target_y));
+            }
+        }
+        if !settled.is_empty() {
+            let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            for (eid, new_y) in settled {
+                if let Some(d) = dl.iter_mut().find(|d| d.eid == eid) {
+                    d.y = new_y;
+                }
+            }
         }
     }
     {

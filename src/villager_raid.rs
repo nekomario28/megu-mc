@@ -4669,7 +4669,7 @@ fn live_utility_mob_tick(tick: u64) {
                 fluid_from_block(block).is_some_and(|fluid| fluid.kind == flowing_fluid::Kind::Water)
                     || waterlogged_source(block)
             });
-            let dmg = {
+            let (dmg, heal_to) = {
                 let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
                 let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
                 let mut tmp_hp = cur_hp;
@@ -4677,7 +4677,10 @@ fn live_utility_mob_tick(tick: u64) {
                 if let NativeUtilityState::Axolotl(axolotl) = state {
                     axolotl.tick(hydrated, &mut tmp_hp, 14.0);
                 }
-                (cur_hp - tmp_hp).max(0.0)
+                (
+                    (cur_hp - tmp_hp).max(0.0),
+                    (tmp_hp > cur_hp).then_some(tmp_hp),
+                )
             };
             if dmg > 0.0 {
                 let _ = apply_mob_damage(
@@ -4687,6 +4690,8 @@ fn live_utility_mob_tick(tick: u64) {
                     None,
                     MobDeathMode::Env { in_lava: false },
                 );
+            } else if let Some(new_hp) = heal_to {
+                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = new_hp;
             }
         } else if Some(mob.etype) == snow_type {
             // `SnowGolem.aiStep`: `level().getBiome(blockPosition()).is(

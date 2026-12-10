@@ -331,7 +331,7 @@ impl ExecuteEntity {
                 let prefix = match *kind {
                     "minecraft:item" => 'd',
                     "minecraft:tnt" => 't',
-                    "minecraft:arrow" => 'a',
+                    "minecraft:arrow" | "minecraft:trident" | "minecraft:spectral_arrow" => 'a',
                     "minecraft:ender_pearl" => 'p',
                     "minecraft:fishing_bobber" => 'b',
                     "minecraft:experience_orb" => 'x',
@@ -498,10 +498,26 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     }
     add_entities!(drops, "item", |_: &Drop| None);
     add_entities!(primed, "tnt", |_: &Primed| None);
-    add_entities!(arrows, "arrow", |a: &Arrow| Some(a.owner));
     add_entities!(pearls, "ender_pearl", |p: &Pearl| Some(p.owner));
     add_entities!(bobbers, "fishing_bobber", |b: &Bobber| Some(b.owner));
     add_entities!(xps, "experience_orb", |_: &Xp| None);
+    let arrow_raw: Vec<_> = arrows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|a| {
+            (
+                a.eid,
+                match a.kind {
+                    1 => "minecraft:trident",
+                    2 => "minecraft:spectral_arrow",
+                    _ => "minecraft:arrow",
+                },
+                [a.x, a.y, a.z],
+                a.owner,
+            )
+        })
+        .collect();
     let sb_raw: Vec<_> = snowballs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -525,8 +541,17 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         .iter()
         .map(|f| (f.eid, [f.x, f.y, f.z], f.owner))
         .collect();
-    if !sb_raw.is_empty() || !fw_raw.is_empty() {
+    if !arrow_raw.is_empty() || !sb_raw.is_empty() || !fw_raw.is_empty() {
         let dims = entity_dims().read().unwrap_or_else(|e| e.into_inner());
+        for (id, kind, pos, owner) in arrow_raw {
+            entities.push(ExecuteEntity::Other {
+                id,
+                kind,
+                pos,
+                owner: Some(owner),
+                dimension: dims.get(&id).copied().unwrap_or(DimId::Overworld),
+            });
+        }
         for (id, kind, pos, owner) in sb_raw {
             entities.push(ExecuteEntity::Other {
                 id,

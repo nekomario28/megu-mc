@@ -9846,13 +9846,15 @@ mod support_shape_matrix_tests {
         let wallfan = "minecraft:tube_coral_wall_fan[facing=north]";
         assert_eq!(side_case(reg, wallfan, 3, "minecraft:stone"), state(reg, wallfan));
         assert_eq!(side_case(reg, wallfan, 3, "minecraft:air"), air);
-        // Vertical growing plants attach opposite their growth direction.
+        // Vertical growing plants (`GrowingPlantBlock.updateShape`): when
+        // `!canSurvive`, Vanilla only schedules a 1-tick self-tick and returns
+        // `state` unchanged rather than collapsing immediately to AIR.
         let twisting = state(reg, "minecraft:twisting_vines");
         assert_eq!(below_case(reg, "minecraft:twisting_vines", "minecraft:stone"), twisting);
-        assert_eq!(below_case(reg, "minecraft:twisting_vines", "minecraft:air"), air);
+        assert_eq!(below_case(reg, "minecraft:twisting_vines", "minecraft:air"), twisting);
         let weeping = state(reg, "minecraft:weeping_vines");
         assert_eq!(side_case(reg, "minecraft:weeping_vines", 1, "minecraft:stone"), weeping);
-        assert_eq!(side_case(reg, "minecraft:weeping_vines", 1, "minecraft:air"), air);
+        assert_eq!(side_case(reg, "minecraft:weeping_vines", 1, "minecraft:air"), weeping);
     }
 
     // ------------------------------------------------------------ generic jigsaw

@@ -2045,7 +2045,9 @@ mod mob_despawn_tests {
     #[cfg(megu_vanilla_data)]
     fn vanilla_pickup_types_take_a_dropped_item_and_become_persistent() {
         let _guard = crate::world_guard();
-        for (index, name) in ["dolphin", "panda", "pillager", "piglin_brute", "villager"]
+        // Villagers only pick up food/crops via the dedicated villager pickup
+        // pass, never arbitrary items through generic `evaluate_mob_item_pickups`.
+        for (index, name) in ["dolphin", "panda", "pillager", "piglin_brute"]
             .iter()
             .enumerate()
         {

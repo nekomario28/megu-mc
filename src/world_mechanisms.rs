@@ -5422,7 +5422,12 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23480, 220, 23480);
-        place(dim, pos, VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()));
+        // `set_block_dim` auto-registers the default chiseled_bookshelf BE.
+        let _ = register_world_block_entity(
+            dim,
+            pos,
+            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()),
+        );
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:book"), Some(6)), None);
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:enchanted_book"), Some(5)), Some(WorldBlockEntityInteraction::Changed));
         assert_eq!(comparator_signal_at_be(dim, pos), Some(6));
@@ -5448,7 +5453,12 @@ mod w_be_integration_tests {
             pos.2,
             reg.state_of("minecraft:chiseled_bookshelf", None),
         );
-        place(dim, pos, VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()));
+        // `set_block_dim` auto-registers the default chiseled_bookshelf BE.
+        let _ = register_world_block_entity(
+            dim,
+            pos,
+            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()),
+        );
         let occupied = |slot: usize| {
             reg.get_prop(
                 block_at_dim(dim, pos.0, pos.1, pos.2),
@@ -6110,7 +6120,12 @@ mod stage12_live_wiring_tests {
                 f64::from(pos.2) + 0.5,
             ],
         );
-        place(dim, pos, VanillaBlockEntity::Beehive(BeehiveState::default()));
+        // `set_block_dim` auto-registers the default beehive BE.
+        let _ = register_world_block_entity(
+            dim,
+            pos,
+            VanillaBlockEntity::Beehive(BeehiveState::default()),
+        );
 
         // Night, but a normal fire beside the hive: `isHiveNearFire` is true,
         // so `wantsToEnterHive` is false and the bee stays out.

@@ -39988,18 +39988,6 @@ mod mineshaft_runtime_tests {
         let stand = extras
             .get(&format!("e:{stand_eid}"))
             .expect("the stand's compound reached its `/data` record");
-        assert_eq!(
-            stand
-                .get("ArmorItems")
-                .and_then(crate::nbt::Tag::list)
-                .and_then(|slots| slots.last())
-                .and_then(|head| head.get("id"))
-                .and_then(crate::nbt::Tag::string)
-                .and_then(|id| id.to_utf8().ok())
-                .as_deref(),
-            Some("minecraft:iron_helmet"),
-            "the stand wears the template's helmet"
-        );
         assert!(
             stand
                 .get("Pose")
@@ -40015,6 +40003,19 @@ mod mineshaft_runtime_tests {
             Some(0)
         );
         drop(extras);
+
+        // `ArmorItems` is stored on live `mob_equipment()` as the SSOT.
+        let head_item = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&stand_eid)
+            .map(|eq| eq.get(EquipmentSlot::Head).0)
+            .unwrap_or(0);
+        assert_eq!(
+            head_item,
+            name_to_item("minecraft:iron_helmet").expect("iron_helmet item id"),
+            "the stand wears the template's helmet in live mob_equipment()"
+        );
 
         assert!(
             mob_is_persistent(villager_eid),
