@@ -15611,6 +15611,86 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
     }
 }
 
+/// Settle generated leaf-distance scheduled ticks inside pre-warmed Overworld
+/// chunks before their wire frames are cached (matching Vanilla
+/// `MinecraftServer.prepareLevels()` ticking spawn chunks before player join).
+///
+/// Only chunks whose entire 3x3 neighbourhood is present in `coords` are
+/// ticked (Vanilla `BLOCK_TICKING` requires all 8 neighbours to be `FULL`).
+fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
+    if dim != DimId::Overworld || coords.is_empty() {
+        return;
+    }
+    let Some(reg) = crate::block_registry::breg() else {
+        return;
+    };
+    let generated_set: HashSet<(i32, i32)> = coords.iter().copied().collect();
+    let eligible: HashSet<(i32, i32)> = coords
+        .iter()
+        .copied()
+        .filter(|&(cx, cz)| {
+            (-1..=1).all(|dx| {
+                (-1..=1).all(|dz| generated_set.contains(&(cx + dx, cz + dz)))
+            })
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+    let now = TICK_IDX.load(Ordering::Relaxed) as i64;
+    let generated = worldgen::take_generated_leaf_ticks();
+    if !generated.is_empty() {
+        block_ticks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unpack_generated(generated, now);
+    }
+    const STRIDE: usize = 7;
+    with_save_guard(|| {
+        for pass in 0..=7_i64 {
+            let due = block_ticks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .collect(now + pass, 65_536, |chunk| eligible.contains(&chunk));
+            if due.is_empty() {
+                if pass > 0 {
+                    break;
+                }
+                continue;
+            }
+            let mut positions: Vec<(i32, i32, i32)> = Vec::with_capacity(due.len() * STRIDE);
+            for tick in &due {
+                let (x, y, z) = tick.pos;
+                positions.push(tick.pos);
+                for (dx, dy, dz) in LEAF_NEIGHBORS {
+                    positions.push((x + dx, y + dy, z + dz));
+                }
+            }
+            let states = read_states_batched(&positions);
+            for (i, tick) in due.iter().enumerate() {
+                let (x, y, z) = tick.pos;
+                let b = i * STRIDE;
+                let st = states[b];
+                if leaf_block(reg, st) != Some(tick.block) {
+                    continue;
+                }
+                let neighbors = [
+                    states[b + 1],
+                    states[b + 2],
+                    states[b + 3],
+                    states[b + 4],
+                    states[b + 5],
+                    states[b + 6],
+                ];
+                let result = leaf_distance_update(reg, st, neighbors);
+                if result != st && set_block_if(x, y, z, result, Some(st)) {
+                    note_block_update(x, y, z, result);
+                }
+            }
+        }
+    });
+}
+
 // Generated source-fluid reservations share the proto handoff, but only their
 // supported fluid/shape/contact paths belong to this runtime owner.
 thread_local! { static NATIVE_FLUID_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

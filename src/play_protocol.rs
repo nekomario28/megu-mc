@@ -9833,6 +9833,10 @@ fn prewarm_chunk_frames(
     for ticket in gen_tickets {
         let _ = ticket.wait();
     }
+    // Settle generated leaf-distance ticks inside the pre-warmed inner chunks
+    // before caching wire frames so clients receive Vanilla-settled leaf
+    // distances on first send without post-boot cache invalidations.
+    settle_prewarmed_leaf_ticks(dim, coords);
     let generation = current_gen_seq();
     let pass1: Vec<((i32, i32), _)> = coords
         .iter()
