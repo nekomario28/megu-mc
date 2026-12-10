@@ -1279,10 +1279,32 @@ def _registry_evidence(root, packets, registries, module, consts):
 
     entity_source = _read(root, "src/entity_registry.rs")
     client_entity = _read(root, "client-port/src/entity_rig.rs")
-    for match in re.finditer(r'\bentity_spec_1211!\s*\(\s*(' + INTEGER + r')\s*,\s*(' + STRING + r')', entity_source):
-        number = _number(match.group(1))
-        if number < len(registries["entity_type"]) and registries["entity_type"][number]["name"] == "minecraft:" + _literal(match.group(2)):
-            evidence["entity_type"]["server"].add(number)
+    if re.search(r'\bfn\s+loaded_entity_registry\b', rust_code(entity_source)) and "assets/vanilla_world_facts_1211.json" in entity_source:
+        world_facts_path = Path(root) / "assets/vanilla_world_facts_1211.json"
+        if world_facts_path.exists():
+            try:
+                wf = json.loads(world_facts_path.read_text(encoding="utf-8"))
+                listed = wf.get("entity_types")
+                if not isinstance(listed, list) or len(listed) != len(registries["entity_type"]):
+                    errors.append(
+                        f"server entity_types asset count mismatch: v767={len(registries['entity_type'])} world_facts={len(listed) if isinstance(listed, list) else 'invalid'}"
+                    )
+                else:
+                    for index, row in enumerate(listed):
+                        name = row.get("id") if isinstance(row, dict) else None
+                        if isinstance(name, str) and not name.startswith("minecraft:"):
+                            name = "minecraft:" + name
+                        if name == registries["entity_type"][index]["name"]:
+                            evidence["entity_type"]["server"].add(index)
+                        else:
+                            errors.append(f"server entity_types asset mismatch at {index}: {name!r}")
+            except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                errors.append(f"invalid server world facts entity_types: {exc}")
+    else:
+        for match in re.finditer(r'\bentity_spec_1211!\s*\(\s*(' + INTEGER + r')\s*,\s*(' + STRING + r')', entity_source):
+            number = _number(match.group(1))
+            if number < len(registries["entity_type"]) and registries["entity_type"][number]["name"] == "minecraft:" + _literal(match.group(2)):
+                evidence["entity_type"]["server"].add(number)
     # Natural spawning handles a subset of entity types. Check its explicit
     # dispatch names against the authority without requiring every entity to
     # be naturally spawnable (e.g. projectiles and display entities).

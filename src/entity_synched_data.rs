@@ -1926,6 +1926,18 @@ fn push_nondefault(out: &mut Vec<MetaEntry>, index: u8, value: MetaValue, is_def
     }
 }
 
+/// True when `CustomNameVisible` was explicitly set to a non-zero value on this
+/// entity's NBT extras (`Entity.DATA_CUSTOM_NAME_VISIBLE` defaults to `false`).
+fn mob_custom_name_visible(eid: i32) -> bool {
+    data_entity_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("e:{eid}"))
+        .and_then(|tag| tag.get("CustomNameVisible"))
+        .and_then(data_nbt_f64)
+        .is_some_and(|v| v != 0.0)
+}
+
 /// The `set_entity_data` body entries for one live mob: the vanilla
 /// non-default set for its class, in ascending index order.
 fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
@@ -1935,22 +1947,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         .map(|spec| spec.name)
         .unwrap_or("");
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
-
-    // `Entity.DATA_CUSTOM_NAME` (2, optional_component) and
-    // `DATA_CUSTOM_NAME_VISIBLE` (3, boolean) — the same pair
-    // `mob_custom_name_meta_pkt` used to send as its own packet; vanilla
-    // folds them into the one spawn `set_entity_data`.
-    if let Some(custom) = mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&mob.eid)
-    {
-        out.push(MetaEntry::new(
-            2,
-            MetaValue::OptionalComponent(Some(nbt_string(custom))),
-        ));
-        out.push(MetaEntry::new(3, MetaValue::Boolean(true)));
-    }
 
     // `Entity.DATA_AIR_SUPPLY_ID` (1, int): define default is 300 ticks, and
     // `Entity`'s constructor calls `setAirSupply(getMaxAirSupply())`. Mobs
@@ -1962,6 +1958,27 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         _ => 300,
     };
     push_nondefault(&mut out, 1, MetaValue::Int(max_air), max_air == 300);
+
+    // `Entity.DATA_CUSTOM_NAME` (2, optional_component) and
+    // `DATA_CUSTOM_NAME_VISIBLE` (3, boolean): in Vanilla `Entity`, index 3
+    // defaults to `false` and is only non-default when `CustomNameVisible: 1b`
+    // is explicitly set (independent of `setCustomName`).
+    if let Some(custom) = mob_custom_names()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&mob.eid)
+    {
+        out.push(MetaEntry::new(
+            2,
+            MetaValue::OptionalComponent(Some(nbt_string(custom))),
+        ));
+    }
+    push_nondefault(
+        &mut out,
+        3,
+        MetaValue::Boolean(true),
+        !mob_custom_name_visible(mob.eid),
+    );
 
     // `LivingEntity.DATA_HEALTH_ID` (9, float): define default is 1.0f and
     // `LivingEntity`'s constructor sets it to `getMaxHealth()`, so every live

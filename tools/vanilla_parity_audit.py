@@ -384,11 +384,25 @@ def parse_v767_name_table(text, static_name):
     return re.findall(r'"((?:minecraft:)?[^"]+)"', body)
 
 
-def parse_entity_specs(text):
+def parse_entity_specs(text, repo=None):
     """ENTITY_REGISTRY_1211 -> {protocol_id: 'minecraft:name'}."""
     out = {}
     for m in re.finditer(r'entity_spec_1211!\(\s*(\d+)\s*,\s*"([^"]+)"', text):
         out[int(m.group(1))] = "minecraft:" + m.group(2)
+    if not out and "loaded_entity_registry" in text and "assets/vanilla_world_facts_1211.json" in text:
+        base = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
+        wf_path = base / "assets/vanilla_world_facts_1211.json"
+        if wf_path.exists():
+            try:
+                wf = json.loads(wf_path.read_text(encoding="utf-8"))
+                listed = wf.get("entity_types")
+                if isinstance(listed, list):
+                    for idx, row in enumerate(listed):
+                        name = row.get("id") if isinstance(row, dict) else None
+                        if isinstance(name, str):
+                            out[idx] = name if name.startswith("minecraft:") else f"minecraft:{name}"
+            except (OSError, ValueError, TypeError):
+                pass
     return out
 
 
@@ -1600,7 +1614,7 @@ def mode_a(repo):
     # consistency: V767 entity table vs entity_registry (same protocol ids)
     d767 = (repo / "proto/src/data_v767.rs").read_text()
     v767_entities = parse_v767_name_table(d767, "V767_ENTITY_TYPES") or []
-    ent = parse_entity_specs((repo / "src/entity_registry.rs").read_text())
+    ent = parse_entity_specs((repo / "src/entity_registry.rs").read_text(), repo=repo)
     mism = []
     for i, name in enumerate(v767_entities):
         if ent.get(i) != name:
@@ -1842,7 +1856,7 @@ def audit_vanilla(repo, report_offline, data, source):
     ours_tables = {
         "minecraft:entity_type": [
             ("entity_registry", {i: n for i, n in parse_entity_specs(
-                (repo / "src/entity_registry.rs").read_text()).items()}),
+                (repo / "src/entity_registry.rs").read_text(), repo=repo).items()}),
             ("v767_entity_types", {i: n for i, n in enumerate(
                 parse_v767_name_table(d767, "V767_ENTITY_TYPES") or [])}),
         ],

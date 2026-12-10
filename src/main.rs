@@ -2126,15 +2126,15 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .insert(new_eid, age);
     }
+    if rules.no_ai || rules.custom_name_visible || rules.persistence_required {
+        thunder_hit_copy_extras(extras.as_ref(), new_eid);
+    }
     if let Some(name) = custom_name {
         mob_custom_names()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(new_eid, name.clone());
         broadcast_mob_custom_name(new_eid, &name);
-    }
-    if rules.no_ai || rules.custom_name_visible || rules.persistence_required {
-        thunder_hit_copy_extras(extras.as_ref(), new_eid);
     }
     if persistent {
         update_mob_persistence_flags(new_eid, |flags| {
@@ -5835,9 +5835,10 @@ fn break_leash_knot(knot_eid: i32) -> bool {
     true
 }
 
-/// `set_entity_data` (`0x58`) for the two custom-name slots vanilla writes in
+/// `set_entity_data` (`0x58`) for the custom-name slots vanilla writes in
 /// `Entity`: index 2 `Optional<TextComponent>` (serializer 6 — a boolean then
-/// the component tag) and index 3 `CustomNameVisible` (serializer 8 boolean).
+/// the component tag), plus index 3 `CustomNameVisible` (serializer 8 boolean)
+/// only when `CustomNameVisible: 1b` is explicitly set in entity extras.
 /// A bare `TAG_String` is the serialized form vanilla picks for a literal
 /// component without style or siblings.
 fn mob_custom_name_meta_pkt(eid: i32, name: &str) -> Vec<u8> {
@@ -5847,9 +5848,11 @@ fn mob_custom_name_meta_pkt(eid: i32, name: &str) -> Vec<u8> {
     write_varint(&mut p, 6);
     p.push(1);
     p.extend_from_slice(&nbt_string(name));
-    p.push(3);
-    write_varint(&mut p, 8);
-    p.push(1);
+    if mob_custom_name_visible(eid) {
+        p.push(3);
+        write_varint(&mut p, 8);
+        p.push(1);
+    }
     p.push(0xff);
     p
 }
@@ -42069,13 +42072,33 @@ mod vanilla_leash_tests {
         assert_eq!(id, 0x58);
         assert_eq!(body, mob_custom_name_meta_pkt(mob.eid, "Bessie"));
         // Slot 2 (Optional<TextComponent>, serializer 6) carries the name;
-        // slot 3 (boolean) marks it always visible.
+        // Vanilla NameTagItem does not set slot 3 (CustomNameVisible) unless
+        // explicitly enabled via NBT.
         let mut sl = &body[..];
         let _eid = read_varint(&mut sl).unwrap();
         assert_eq!(&sl[..4], &[2, 6, 1, 8]);
         let name_len = u16::from_be_bytes(sl[4..6].try_into().unwrap()) as usize;
         assert_eq!(&sl[6..6 + name_len], b"Bessie");
-        assert_eq!(&sl[6 + name_len..], &[3, 8, 1, 0xff]);
+        assert_eq!(&sl[6 + name_len..], &[0xff]);
+        // When CustomNameVisible: 1b is explicitly set, slot 3 is emitted.
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                format!("e:{}", mob.eid),
+                ExecTag::Compound(std::collections::BTreeMap::from([(
+                    crate::nbt::NbtString::text("CustomNameVisible"),
+                    ExecTag::Byte(1),
+                )])),
+            );
+        let visible_body = mob_custom_name_meta_pkt(mob.eid, "Bessie");
+        let mut vsl = &visible_body[..];
+        assert!(read_varint(&mut vsl).is_some());
+        assert_eq!(&vsl[6 + name_len..], &[3, 8, 1, 0xff]);
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("e:{}", mob.eid));
         assert!(client
             .inv
             .lock()
