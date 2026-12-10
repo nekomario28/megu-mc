@@ -1359,21 +1359,39 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         0x13,
         container_content_body_zero(&join_inv, &Stack::default(), join_state_id),
     );
-    // The joining player's own entity metadata (`set_entity_data` for self).
+    // The joining player's own entity metadata (`set_entity_data` for self):
+    // Vanilla `SynchedEntityData.getNonDefaultValues()` emits non-default
+    // entries on initial join — health (index 9) and the client's skin-parts
+    // bitmask (index 17, `DATA_PLAYER_MODE_CUSTOMISATION`), plus main hand
+    // (index 18) only when non-default (left hand != 1).
     let join_health = saved_player
         .as_ref()
         .map_or_else(|| max_hp_of(&name), |save| save.health);
+    let join_client_info = link
+        .client_information
+        .clone()
+        .unwrap_or_else(ClientInformation::unannounced);
+    let mut join_meta = vec![MetaEntry::new(
+        META_INDEX_HEALTH,
+        MetaValue::Float(join_health),
+    )];
+    if join_client_info.model_customisation != 0 {
+        join_meta.push(MetaEntry::new(
+            META_INDEX_MODEL_CUSTOMISATION,
+            MetaValue::Byte(join_client_info.model_customisation),
+        ));
+    }
+    let join_main_hand = join_client_info.main_hand.wire_id();
+    if join_main_hand != 1 {
+        join_meta.push(MetaEntry::new(
+            META_INDEX_MAIN_HAND,
+            MetaValue::Byte(join_main_hand),
+        ));
+    }
     let _ = send_packet(
         &mut s,
         0x58,
-        encode_set_entity_data_checked(
-            player_eid,
-            &[
-                MetaEntry::new(META_INDEX_SHARED_FLAGS, MetaValue::Byte(0)),
-                MetaEntry::new(META_INDEX_POSE, MetaValue::Pose(POSE_STANDING)),
-                MetaEntry::new(META_INDEX_HEALTH, MetaValue::Float(join_health)),
-            ],
-        ),
+        encode_set_entity_data_checked(player_eid, &join_meta),
     );
     // Vanilla `minecraft:tick` advancement rewards (e.g. `minecraft:crafting_table`
     // from `minecraft:recipes/decorations/crafting_table`) unlock right before

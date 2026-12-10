@@ -19175,7 +19175,7 @@ fn rbs_write_shaped(json: &J, out: &mut Vec<u8>) -> Option<()> {
     write_varint(out, i64::from(rbs_crafting_category(json)));
     // `pattern` is a list of row strings; the codec also takes one bare
     // string as a single row.
-    let rows: Vec<&str> = match json.get("pattern") {
+    let raw_rows: Vec<&str> = match json.get("pattern") {
         Some(J::Str(row)) => vec![row.as_str()],
         Some(J::Arr(list))
             if !list.is_empty() && list.iter().all(|row| matches!(row, J::Str(_))) =>
@@ -19184,11 +19184,34 @@ fn rbs_write_shaped(json: &J, out: &mut Vec<u8>) -> Option<()> {
         }
         _ => return None,
     };
-    let width = rows.iter().map(|row| row.chars().count()).max()?;
-    let height = rows.len();
-    if width == 0 || width > 8 || height > 8 {
+    let raw_width = raw_rows.iter().map(|row| row.chars().count()).max()?;
+    if raw_width == 0 || raw_width > 8 || raw_rows.len() > 8 {
         return None;
     }
+    // Vanilla `ShapedRecipePattern.shrink`: strip leading/trailing all-space
+    // rows and columns before encoding width, height, and row-major ingredients
+    // (e.g. `minecraft:mace` `[" I ", " B "]` -> 1x2, `minecraft:spyglass`
+    // `[" # ", " X ", " X "]` -> 1x3).
+    let row_chars: Vec<Vec<char>> = raw_rows.iter().map(|row| row.chars().collect()).collect();
+    let mut min_col = usize::MAX;
+    let mut max_col = 0usize;
+    let mut first_row = None;
+    let mut last_row = 0usize;
+    for (r_idx, cells) in row_chars.iter().enumerate() {
+        let first_non_space = cells.iter().position(|&c| c != ' ');
+        if let Some(first_c) = first_non_space {
+            let last_c = cells.iter().rposition(|&c| c != ' ').unwrap_or(first_c);
+            min_col = min_col.min(first_c);
+            max_col = max_col.max(last_c);
+            if first_row.is_none() {
+                first_row = Some(r_idx);
+            }
+            last_row = r_idx;
+        }
+    }
+    let first_row = first_row?;
+    let width = max_col - min_col + 1;
+    let height = last_row - first_row + 1;
     write_varint(out, width as i64);
     write_varint(out, height as i64);
     let mut keys: HashMap<char, &J> = HashMap::new();
@@ -19200,9 +19223,8 @@ fn rbs_write_shaped(json: &J, out: &mut Vec<u8>) -> Option<()> {
             }
         }
     }
-    for row in rows {
-        let cells: Vec<char> = row.chars().collect();
-        for x in 0..width {
+    for cells in &row_chars[first_row..=last_row] {
+        for x in min_col..=max_col {
             let ch = cells.get(x).copied().unwrap_or(' ');
             if ch == ' ' {
                 write_varint(out, 0);
@@ -41366,6 +41388,24 @@ mod update_recipes_wire_tests {
             r##"{"type":"minecraft:crafting_shaped","pattern":["#"],"key":{"#":{"item":"minecraft:stone"}}}"##
         )
         .is_none());
+    }
+
+    #[test]
+    fn shaped_recipe_pattern_shrinks_blank_margins_like_vanilla() {
+        // Vanilla `ShapedRecipePattern.shrink` trims leading/trailing all-space
+        // rows and columns (`minecraft:mace` `[" I ", " B "]` -> 1x2,
+        // `minecraft:spyglass` `[" # ", " X ", " X "]` -> 1x3).
+        let (ser, payload) = rbs_encode_recipe(
+            r##"{"type":"minecraft:crafting_shaped","category":"equipment","pattern":["   "," # "," X "," X ","   "],"key":{"#":{"item":"minecraft:amethyst_shard"},"X":{"item":"minecraft:copper_ingot"}},"result":{"id":"minecraft:spyglass","count":1}}"##,
+        )
+        .expect("padded shaped recipe encodes");
+        assert_eq!(ser, 0);
+        let mut b: &[u8] = &payload;
+        let _group = rbs_read_str(&mut b).expect("group");
+        let _category = read_varint(&mut b).expect("category");
+        let width = read_varint(&mut b).expect("width");
+        let height = read_varint(&mut b).expect("height");
+        assert_eq!((width, height), (1, 3));
     }
 
     #[test]

@@ -2437,8 +2437,17 @@ def _diff_burst(diff, reference, candidate):
         diff.compare("play.burst", name, reference_fields.get(name),
                      candidate_fields.get(name))
     for name in OPTIONAL_BURST:
-        diff.compare_presence("play.burst", name, reference_fields.get(name),
-                              candidate_fields.get(name))
+        left_val = reference_fields.get(name)
+        right_val = candidate_fields.get(name)
+        if name == "update_recipes":
+            # `parse_update_recipes` records `sha` for drill-down only; vanilla
+            # emits entries in map iteration order, so `recipe_count` and
+            # `bytes` are the wire invariants.
+            if isinstance(left_val, dict):
+                left_val = {k: v for k, v in left_val.items() if k != "sha"}
+            if isinstance(right_val, dict):
+                right_val = {k: v for k, v in right_val.items() if k != "sha"}
+        diff.compare_presence("play.burst", name, left_val, right_val)
 
     # 0x1f op level: vanilla sends the joining player's permission level as
     # status 24 + level, so that status is the invariant. Entity ids are
