@@ -15621,13 +15621,16 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
 }
 
 /// Settle generated leaf-distance scheduled ticks inside pre-warmed Overworld
-/// chunks before their wire frames are cached (matching Vanilla
-/// `MinecraftServer.prepareLevels()` ticking spawn chunks before player join).
+/// `BLOCK_TICKING` chunks before their wire frames are cached (matching Vanilla
+/// `MinecraftServer.prepareLevels()`, where `spawnChunkRadius = r` issues a
+/// `TicketType.START` of radius `r + 1` (level `33 - (r + 1)`), promoting
+/// `chebyshev <= r` to `BLOCK_TICKING`/`ENTITY_TICKING` while the `r + 1`
+/// halo ring sits at level 33 `FULL` and never runs scheduled block ticks).
 ///
-/// `ensure_populated` guarantees every chunk in `coords` already has its full
-/// 3x3 neighbourhood populated in worldgen before this pass runs, so every
-/// pre-warmed chunk (including the outer ring of `coords`) can safely settle
-/// its generated leaf cascade against populated neighbours.
+/// Since prewarm loads `warm_r = r + 1`, a chunk is in the `BLOCK_TICKING`
+/// interior (`chebyshev <= r`) iff its full 3x3 neighbourhood (`-1..=1`) is
+/// contained in `coords`. The outer `r + 1` `FULL` halo keeps its generated
+/// leaf ticks queued until a player promotes it to `BLOCK_TICKING`.
 fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
     if dim != DimId::Overworld || coords.is_empty() {
         return;
@@ -15635,7 +15638,14 @@ fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let eligible: HashSet<(i32, i32)> = coords.iter().copied().collect();
+    let present: HashSet<(i32, i32)> = coords.iter().copied().collect();
+    let eligible: HashSet<(i32, i32)> = coords
+        .iter()
+        .copied()
+        .filter(|&(cx, cz)| {
+            (-1..=1).all(|dx| (-1..=1).all(|dz| present.contains(&(cx + dx, cz + dz))))
+        })
+        .collect();
     if eligible.is_empty() {
         return;
     }
