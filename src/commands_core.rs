@@ -925,6 +925,21 @@ fn state_from_arg(arg: &str) -> Option<u32> {
     if breg().is_some_and(|reg| redstone_component(reg, base)) {
         return modification_block_state(arg);
     }
+    // Generic `[k=v,...]` handling: resolve declared properties straight from
+    // the authoritative block registry state table first so doors, trapdoors,
+    // pistons, crops, and every other vanilla block match 1.21.1 state IDs.
+    if let Some(reg) = breg() {
+        let parsed_props: Vec<(String, String)> = props
+            .split(',')
+            .filter_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                Some((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+        if let Some(st) = reg.checked_state(&format!("minecraft:{name}"), &parsed_props) {
+            return Some(st);
+        }
+    }
     let get = |k: &str| -> Option<String> {
         props.split(',').find_map(|kv| {
             kv.trim()
@@ -982,21 +997,6 @@ fn state_from_arg(arg: &str) -> Option<u32> {
             st = breg()?.with_prop(st, "waterlogged", &v);
         }
         return Some(st);
-    }
-    // Generic `[k=v,...]` handling: families above have non-state quirks
-    // (piston arithmetic, door half packing); every other block resolves
-    // declared properties straight from the registry's state table.
-    if let Some(reg) = breg() {
-        let props: Vec<(String, String)> = props
-            .split(',')
-            .filter_map(|kv| {
-                let (k, v) = kv.split_once('=')?;
-                Some((k.trim().to_string(), v.trim().to_string()))
-            })
-            .collect();
-        if let Some(st) = reg.checked_state(&format!("minecraft:{name}"), &props) {
-            return Some(st);
-        }
     }
     Some(base)
 }

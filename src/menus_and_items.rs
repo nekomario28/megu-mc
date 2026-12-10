@@ -1467,11 +1467,11 @@ impl FurnaceKind {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title_key(self) -> &'static str {
         match self {
-            Self::BlastFurnace => "Blast Furnace",
-            Self::Furnace => "Furnace",
-            Self::Smoker => "Smoker",
+            Self::BlastFurnace => "container.blast_furnace",
+            Self::Furnace => "container.furnace",
+            Self::Smoker => "container.smoker",
         }
     }
 
@@ -18757,7 +18757,7 @@ fn open_furnace_window_kind(
     let mut p = Vec::new();
     write_varint(&mut p, 2); // windowId 2 (chest uses 1)
     write_varint(&mut p, kind.menu_type());
-    p.extend_from_slice(&chat_nbt(kind.title()));
+    p.extend_from_slice(&translate_component_nbt(kind.title_key()));
     if let Ok(mut s) = me.sock.lock() {
         let _ = send_packet(&mut s, 0x33, p);
     }

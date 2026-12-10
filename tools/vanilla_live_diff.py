@@ -2685,6 +2685,217 @@ def sc_hopper_dropper_and_lever_wire(ctx):
     }
 
 
+def _open_container_wire(client, pos, timeout):
+    b = client.baseline()
+    client.use_item_on(*pos)
+    opened = client.wait_event(
+        lambda pid, body: pid == S2C_OPEN_SCREEN, timeout, b
+    )
+    screen = parse_open_screen(opened[1]) if opened else None
+    content = client.wait_event(
+        lambda pid, body: pid == S2C_CONTAINER_SET_CONTENT, timeout, b
+    )
+    parsed = parse_container_set_content(content[1]) if content else None
+    if screen and screen["window"] is not None:
+        client.close_container(screen["window"])
+    return screen, parsed
+
+
+def sc_furnace_open_translate_wire(ctx):
+    """Opening a `furnace` sends menu type 14, `translate:container.furnace()`,
+    and a 39-slot container snapshot."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 8 79 8 12 82 12 minecraft:air")
+        client.command("setblock 10 80 10 minecraft:furnace[facing=north]")
+        client.command(f"tp {BOT_NAME} 10.5 80.0 11.5")
+        screen, parsed = _open_container_wire(client, (10, 80, 10), ctx.per_wait)
+    return {
+        "menu": screen["menu"] if screen else None,
+        "title": screen["title"] if screen else None,
+        "slot_count": len(parsed["slots"]) if parsed else None,
+    }
+
+
+def sc_dispenser_water_bucket_wire(ctx):
+    """Powered `dispenser[facing=east]` holding a `water_bucket` places a
+    water source block (`80`) directly in front of it."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 8 79 -6 13 82 -2 minecraft:air")
+        client.command("fill 8 79 -6 13 79 -2 minecraft:stone")
+        client.command(
+            'setblock 10 80 -4 minecraft:dispenser[facing=east]'
+            '{Items:[{Slot:0b,id:"minecraft:water_bucket",count:1}]}'
+        )
+        b = client.baseline()
+        client.command("setblock 9 80 -4 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        water_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            if 80 in _block_states_at(client.events_since(b), (11, 80, -4)):
+                water_state = 80
+                break
+            time.sleep(0.02)
+    return {"dispensed_water_state": water_state}
+
+
+def sc_composter_comparator_wire(ctx):
+    """`composter[level=5]` drives a `comparator[facing=west]` (`9183`) and
+    downstream `redstone_wire` (`3750`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -8 79 8 -2 82 12 minecraft:air")
+        client.command("fill -8 79 8 -2 79 12 minecraft:stone")
+        client.command("setblock -4 80 10 minecraft:redstone_wire")
+        client.command("setblock -5 80 10 minecraft:comparator[facing=west]")
+        b = client.baseline()
+        client.command("setblock -6 80 10 minecraft:composter[level=5]")
+        end = time.monotonic() + ctx.per_wait
+        cmp_state = wire_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b)
+            if 9183 in _block_states_at(ev, (-5, 80, 10)):
+                cmp_state = 9183
+            if 3750 in _block_states_at(ev, (-4, 80, 10)):
+                wire_state = 3750
+            if cmp_state == 9183 and wire_state == 3750:
+                break
+            time.sleep(0.02)
+    return {"comparator_state": cmp_state, "wire_state": wire_state}
+
+
+def sc_ender_chest_open_wire(ctx):
+    """Opening an `ender_chest` sends menu type 2, title `Ender Chest`, and
+    63 container slots."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 4 79 -8 8 82 -4 minecraft:air")
+        client.command("setblock 6 80 -6 minecraft:ender_chest")
+        client.command(f"tp {BOT_NAME} 6.5 80.0 -4.5")
+        screen, parsed = _open_container_wire(client, (6, 80, -6), ctx.per_wait)
+    return {
+        "menu": screen["menu"] if screen else None,
+        "title": screen["title"] if screen else None,
+        "slot_count": len(parsed["slots"]) if parsed else None,
+    }
+
+
+def sc_noteblock_and_door_toggle_wire(ctx):
+    """`use_item_on` increments `note_block[note=0]` to `note=1` (`541`) and
+    toggles both halves of `oak_door[facing=north,open=false]` to `open=true`
+    (`4599` lower, `4591` upper)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 1 79 -8 5 83 -4 minecraft:air")
+        client.command("setblock 4 80 -6 minecraft:note_block[note=0]")
+        client.command(
+            "setblock 2 80 -6 minecraft:oak_door[facing=north,half=lower,open=false]"
+        )
+        client.command(
+            "setblock 2 81 -6 minecraft:oak_door[facing=north,half=upper,open=false]"
+        )
+        client.command(f"tp {BOT_NAME} 3.0 80.0 -4.5")
+        b_nb = client.baseline()
+        client.use_item_on(4, 80, -6)
+        end = time.monotonic() + ctx.per_wait
+        nb_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_nb), (4, 80, -6))
+            if ss:
+                nb_state = ss[-1]
+            if nb_state == 541:
+                break
+            time.sleep(0.02)
+
+        b_door = client.baseline()
+        client.use_item_on(2, 80, -6)
+        end = time.monotonic() + ctx.per_wait
+        door_lo = door_hi = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_door)
+            lo = _block_states_at(ev, (2, 80, -6))
+            hi = _block_states_at(ev, (2, 81, -6))
+            if lo:
+                door_lo = lo[-1]
+            if hi:
+                door_hi = hi[-1]
+            if door_lo == 4599 and door_hi == 4591:
+                break
+            time.sleep(0.02)
+    return {
+        "noteblock_state": nb_state,
+        "door_lower_open": door_lo,
+        "door_upper_open": door_hi,
+    }
+
+
+def sc_poison_and_regen_wire(ctx):
+    """`poison` II lowers survival health below 20.0 and `regeneration` III
+    heals it back upward."""
+    with _play(ctx) as client:
+        join_t = time.monotonic()
+        client.settled_baseline(ctx.settle)
+        _prepare_survival_damage_subject(client, ctx, join_t)
+        client.command(f"effect give {BOT_NAME} minecraft:instant_health 1 10 true")
+        b_poi = client.baseline()
+        client.command(f"effect give {BOT_NAME} minecraft:poison 4 1 true")
+        end = time.monotonic() + ctx.per_wait
+        poi_hp = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_poi):
+                if pid == S2C_SET_HEALTH:
+                    hp = parse_set_health(body)["health"]
+                    if hp < 20.0:
+                        poi_hp = hp
+            if poi_hp is not None:
+                break
+            time.sleep(0.02)
+        client.command(f"effect clear {BOT_NAME}")
+        b_reg = client.baseline()
+        client.command(f"effect give {BOT_NAME} minecraft:regeneration 4 2 true")
+        end = time.monotonic() + ctx.per_wait
+        regen_healed = False
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_reg):
+                if pid == S2C_SET_HEALTH:
+                    hp = parse_set_health(body)["health"]
+                    if poi_hp is not None and hp > poi_hp + 1e-4:
+                        regen_healed = True
+            if regen_healed:
+                break
+            time.sleep(0.02)
+        client.command(f"effect clear {BOT_NAME}")
+        client.command(f"gamemode creative {BOT_NAME}")
+    return {
+        "poison_dropped": poi_hp is not None,
+        "regen_healed": regen_healed,
+    }
+
+
+def sc_cross_dimension_nether_tp_wire(ctx):
+    """`/execute in minecraft:the_nether run tp` and returning to
+    `minecraft:overworld` each emit S2C `respawn` (`0x47`) cleanly."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        b_nether = client.baseline()
+        client.command(f"execute in minecraft:the_nether run tp {BOT_NAME} 0.5 80 0.5")
+        nether_ev = client.wait_event(
+            lambda pid, body: pid == 0x47, ctx.per_wait, b_nether
+        )
+        b_over = client.baseline()
+        client.command(f"execute in minecraft:overworld run tp {BOT_NAME} 0.5 85 0.5")
+        over_ev = client.wait_event(
+            lambda pid, body: pid == 0x47, ctx.per_wait, b_over
+        )
+        alive = client.disconnected is None
+    return {
+        "nether_respawn": nether_ev is not None,
+        "overworld_respawn": over_ev is not None,
+        "alive": alive,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -2794,6 +3005,21 @@ SCENARIOS = [
      {"hopper_item": 805, "hopper_count": 3,
       "dropper_item": 806, "dropper_count": 1,
       "lever_state": 5626, "lever_lamp_state": 7417}),
+    ("furnace_open_translate_wire", sc_furnace_open_translate_wire,
+     {"menu": 14, "title": "translate:container.furnace()", "slot_count": 39}),
+    ("dispenser_water_bucket_wire", sc_dispenser_water_bucket_wire,
+     {"dispensed_water_state": 80}),
+    ("composter_comparator_wire", sc_composter_comparator_wire,
+     {"comparator_state": 9183, "wire_state": 3750}),
+    ("ender_chest_open_wire", sc_ender_chest_open_wire,
+     {"menu": 2, "title": "Ender Chest", "slot_count": 63}),
+    ("noteblock_and_door_toggle_wire", sc_noteblock_and_door_toggle_wire,
+     {"noteblock_state": 541, "door_lower_open": 4599,
+      "door_upper_open": 4591}),
+    ("poison_and_regen_wire", sc_poison_and_regen_wire,
+     {"poison_dropped": True, "regen_healed": True}),
+    ("cross_dimension_nether_tp_wire", sc_cross_dimension_nether_tp_wire,
+     {"nether_respawn": True, "overworld_respawn": True, "alive": True}),
 ]
 
 FLOAT_TOL = 1e-3

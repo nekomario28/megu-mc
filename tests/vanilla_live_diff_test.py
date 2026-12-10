@@ -345,6 +345,12 @@ def command_responses(text, session):
         if "absorption" in text:
             session.effect_mode = "abs1"
             return []
+        if "poison" in text:
+            return [(0x5D, struct.pack(">f", 19.0) + vld.vint(20)
+                     + struct.pack(">f", 5.0))]
+        if "regeneration" in text:
+            return [(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
+                     + struct.pack(">f", 5.0))]
         # Live 1.21.1 wires minecraft:speed as mob_effect id 0.
         return [(0x76, vld.vint(1) + vld.vint(0) + b"\x01" + vld.vint(600)
                  + b"\x0e" + b"\x00")]
@@ -400,6 +406,17 @@ def command_responses(text, session):
             (0x09, _pos_body(5, 80, 12) + vld.vint(1)),
             (0x09, _pos_body(6, 80, 13) + vld.vint(1)),
         ]
+    if text == "setblock 9 80 -4 minecraft:redstone_block":
+        return [(0x09, _pos_body(11, 80, -4) + vld.vint(80))]
+    if text == "setblock -6 80 10 minecraft:composter[level=5]":
+        return [
+            (0x09, _pos_body(-5, 80, 10) + vld.vint(9183)),
+            (0x09, _pos_body(-4, 80, 10) + vld.vint(3750)),
+        ]
+    if text.startswith("execute in minecraft:the_nether run tp "):
+        return [(0x47, b"\x00")]
+    if text.startswith("execute in minecraft:overworld run tp "):
+        return [(0x47, b"\x00")]
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
@@ -530,6 +547,23 @@ class MockServer:
                 if pos == (3, 81, -12):
                     conn.sendall(_frame(0x09, _pos_body(3, 81, -12) + vld.vint(5626)))
                     conn.sendall(_frame(0x09, _pos_body(4, 80, -12) + vld.vint(7417)))
+                elif pos == (4, 80, -6):
+                    conn.sendall(_frame(0x09, _pos_body(4, 80, -6) + vld.vint(541)))
+                elif pos == (2, 80, -6):
+                    conn.sendall(_frame(0x09, _pos_body(2, 80, -6) + vld.vint(4599)))
+                    conn.sendall(_frame(0x09, _pos_body(2, 81, -6) + vld.vint(4591)))
+                elif pos == (10, 80, 10):
+                    session.window = 2
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=2, menu=14, title_key="container.furnace")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=2, slots=39)))
+                elif pos == (6, 80, -6):
+                    session.window = 1
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=1, menu=2, title_key="container.enderchest")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=1, slots=63)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -766,7 +800,14 @@ class DifferentialTest(unittest.TestCase):
             "falling_sand_gravity_wire",
             "nether_portal_ignition_wire",
             "fill_and_clone_wire",
-            "hopper_dropper_and_lever_wire"])
+            "hopper_dropper_and_lever_wire",
+            "furnace_open_translate_wire",
+            "dispenser_water_bucket_wire",
+            "composter_comparator_wire",
+            "ender_chest_open_wire",
+            "noteblock_and_door_toggle_wire",
+            "poison_and_regen_wire",
+            "cross_dimension_nether_tp_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -775,12 +816,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 43)
-        self.assertEqual(report["total"], 43)
+        self.assertEqual(report["matched"], 50)
+        self.assertEqual(report["total"], 50)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 43, repr(report["results"]))
+        self.assertEqual(report["matched"], 50, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -798,7 +839,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 39)
+        self.assertEqual(report["matched"], 46)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
