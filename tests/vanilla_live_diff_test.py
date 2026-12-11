@@ -147,6 +147,8 @@ def _summon(text, session):
         etype = 10
     elif ":item_frame" in text:
         etype = 60
+    elif ":pig" in text:
+        etype = 77
     else:
         return []
     name = None
@@ -168,6 +170,7 @@ def _summon(text, session):
     if name is not None and not (name == "jeb_" and "no_jeb" in session.flaws):
         out.append((0x58, _name_meta_body(eid, name, with_visible=with_visible,
                                           no_ai=no_ai)))
+    out.append((0x6C, _translate_chat("commands.summon.success", ["entity"])))
     return out
 
 
@@ -232,7 +235,8 @@ def command_responses(text, session):
         value = rest[0] if rest else "true"
         return [(0x6C, _translate_chat(key, [rule, value]))]
     if text.startswith("setworldspawn"):
-        return []
+        return [(0x6C, _translate_chat("commands.setworldspawn.success",
+                                       ["0", "80", "0", "0.0"]))]
     if text.startswith("tp "):
         # Live 1.21.1 centres integer x/z coordinates on block centres.
         parts = text.split()
@@ -367,6 +371,8 @@ def command_responses(text, session):
     if text.startswith("give "):
         if "ender_pearl" in text:
             session.held_ender_pearl = True
+        if "splash_potion" in text:
+            session.held_splash_potion = True
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(838, 1)),
                 (0x6C, _translate_chat("commands.give.success.single",
@@ -374,6 +380,7 @@ def command_responses(text, session):
     if text.startswith("clear "):
         session.armor_mode = "none"
         session.held_ender_pearl = False
+        session.held_splash_potion = False
         return [(0x6C, _translate_chat("commands.clear.success.single",
                                        ["1", vld.BOT_NAME]))]
     if text.startswith("item replace ") and "diamond_chestplate" in text:
@@ -536,11 +543,19 @@ def command_responses(text, session):
             return [(0x5F, vld.vint(mounted) + vld.vint(0))]
         return []
     if text.startswith("xp set "):
-        return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
+        return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0)),
+                (0x6C, _translate_chat("commands.experience.set.levels.success.single",
+                                       ["10", vld.BOT_NAME]))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(1) + vld.vint(7))]
     if text.startswith("xp add ") and text.endswith(" 5 levels"):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(7))]
+    if text.startswith("xp add ") and text.endswith(" 5 points"):
+        return [(0x6C, _translate_chat("commands.experience.add.points.success.single",
+                                       ["5", vld.BOT_NAME]))]
+    if text.startswith("xp query "):
+        return [(0x6C, _translate_chat("commands.experience.query.levels",
+                                       [vld.BOT_NAME, "10"]))]
     # Live 1.21.1 sends no scoreboard packets to a client with no display
     # slot, so the scoreboard commands intentionally fall through to [].
     if text.startswith("setblock 34 80 -21 minecraft:"):
@@ -583,6 +598,40 @@ def command_responses(text, session):
         return [(0x6C, _translate_chat("commands.fill.success", ["2"]))]
     if text == "clone 40 80 1 41 80 1 40 80 3":
         return [(0x6C, _translate_chat("commands.clone.success", ["2"]))]
+    if text == "kill @e[type=minecraft:pig]":
+        return [(0x6C, _translate_chat("commands.kill.success.single", ["Pig"]))]
+    if text.startswith("enchant ") and "unbreaking 1" in text:
+        return [(0x6C, _translate_chat("commands.enchant.success.single", ["Unbreaking I", vld.BOT_NAME]))]
+    if text.startswith("attribute ") and "generic.max_health base set 20" in text:
+        return [(0x6C, _translate_chat("commands.attribute.base_value.set.success", ["Max Health", vld.BOT_NAME, "20"]))]
+    if text.startswith("attribute ") and "generic.max_health base get" in text:
+        return [(0x6C, _translate_chat("commands.attribute.base_value.get.success", ["Max Health", vld.BOT_NAME, "20"]))]
+    if text == "team add w10t":
+        return [(0x6C, _translate_chat("commands.team.add.success", ["w10t"]))]
+    if text.startswith("team join w10t "):
+        return [(0x6C, _translate_chat("commands.team.join.success.single", [vld.BOT_NAME, "w10t"]))]
+    if text.startswith("team leave "):
+        return [(0x6C, _translate_chat("commands.team.leave.success.single", [vld.BOT_NAME]))]
+    if text == "team remove w10t":
+        return [(0x6C, _translate_chat("commands.team.remove.success", ["w10t"]))]
+    if text.startswith("bossbar add megu:w10 "):
+        return [(0x6C, _translate_chat("commands.bossbar.create.success", ["W10"]))]
+    if text == "bossbar remove megu:w10":
+        return [(0x6C, _translate_chat("commands.bossbar.remove.success", ["W10"]))]
+    if text == "worldborder set 1000":
+        return [(0x6C, _translate_chat("commands.worldborder.set.immediate", ["1000.0"]))]
+    if text == "worldborder center 0 0":
+        return [(0x6C, _translate_chat("commands.worldborder.center.success", ["0.00", "0.00"]))]
+    if text.startswith("spawnpoint "):
+        return [(0x6C, _translate_chat("commands.spawnpoint.success.single", ["0", "80", "0", "0.0", "overworld", vld.BOT_NAME]))]
+    if text.startswith("title ") and ' title "Hi"' in text:
+        return [(0x6C, _translate_chat("commands.title.show.title.single", [vld.BOT_NAME]))]
+    if text.startswith("title ") and text.endswith(" clear"):
+        return [(0x6C, _translate_chat("commands.title.cleared.single", [vld.BOT_NAME]))]
+    if text == "scoreboard objectives add w10o dummy":
+        return [(0x6C, _translate_chat("commands.scoreboard.objectives.add.success", ["w10o"]))]
+    if text == "scoreboard objectives remove w10o":
+        return [(0x6C, _translate_chat("commands.scoreboard.objectives.remove.success", ["w10o"]))]
     if text.startswith("summon "):
         return _summon(text, session)
     return []
@@ -866,6 +915,20 @@ class MockServer:
                     conn.sendall(_frame(0x33, _open_screen_body(
                         window=28, menu=23, title_key="container.cartography_table")))
                     conn.sendall(_frame(0x13, _container_content_body(window=28, slots=39)))
+                elif pos == (50, 80, 2):
+                    session.window = 29
+                    session.w8_menu = "ender_chest_1"
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=29, menu=2, title_key="container.enderchest")))
+                    conn.sendall(_frame(0x13, _container_content_body(window=29, slots=63)))
+                elif pos == (52, 80, 2):
+                    session.window = 30
+                    session.w8_menu = "ender_chest_2"
+                    slot0 = (805, 3) if getattr(session, "ec_stored", False) else None
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=30, menu=2, title_key="container.enderchest")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=30, slots=63, slot0=slot0)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -891,6 +954,10 @@ class MockServer:
                     conn.sendall(_frame(0x5F, vld.vint(target) + vld.vint(1) + vld.vint(1)))
                     if prev is not None and prev != target:
                         conn.sendall(_frame(0x5F, vld.vint(prev) + vld.vint(0)))
+                elif info.get("type") == 77:
+                    conn.sendall(_frame(0x1A, vld.vint(target) + vld.vint(0)
+                                        + vld.vint(0) + vld.vint(0) + b"\x00"))
+                    conn.sendall(_frame(0x42, _remove_body([target])))
             elif pid == 0x09:                        # client_command perform_respawn
                 conn.sendall(_frame(0x47, b"\x00"))
                 conn.sendall(_frame(0x40, _position_body(20.5, 80.1, -9.5, teleport_id=43)))
@@ -899,10 +966,14 @@ class MockServer:
             elif pid == 0x24:                        # player_action creative break
                 conn.sendall(_frame(0x09, _pos_body(6, 80, 6) + vld.vint(0)))
                 conn.sendall(_frame(0x05, vld.vint(1)))
-            elif pid == 0x39:                        # use_item snowball / ender pearl
+            elif pid == 0x39:                        # use_item snowball / ender pearl / splash potion
                 if getattr(session, "held_ender_pearl", False):
                     session.held_ender_pearl = False
                     conn.sendall(_frame(0x40, _position_body(43.5, 80.0, 12.5, teleport_id=45)))
+                elif getattr(session, "held_splash_potion", False):
+                    session.held_splash_potion = False
+                    conn.sendall(_frame(0x76, vld.vint(1) + vld.vint(0) + b"\x00"
+                                        + vld.vint(1800) + b"\x0e" + b"\x00"))
                 else:
                     conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
             elif pid == 0x0E:                        # container_click (quick_move)
@@ -912,6 +983,8 @@ class MockServer:
                     conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 2) + _slot_body(833, 1)))
                 elif menu == "smithing":
                     conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 3) + _slot_body(877, 1)))
+                elif menu == "ender_chest_1":
+                    session.ec_stored = True
                 elif menu == "enchant":
                     conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, 7)))
                     conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 1, 15)))
@@ -1191,7 +1264,11 @@ class DifferentialTest(unittest.TestCase):
             "data_tag_spreadplayers_translate_wire",
             "core_command_translate_keys_wire",
             "smithing_netherite_and_cartography_wire",
-            "ender_pearl_throw_and_teleport_wire"])
+            "ender_pearl_throw_and_teleport_wire",
+            "extended_command_translate_keys_wire",
+            "ender_chest_cross_block_persistence_wire",
+            "melee_attack_mob_damage_and_kill_wire",
+            "splash_potion_swiftness_throw_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1200,12 +1277,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 79)
-        self.assertEqual(report["total"], 79)
+        self.assertEqual(report["matched"], 83)
+        self.assertEqual(report["total"], 83)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 79, repr(report["results"]))
+        self.assertEqual(report["matched"], 83, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1223,7 +1300,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 75)
+        self.assertEqual(report["matched"], 79)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

@@ -1936,6 +1936,10 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 Some(&team),
                 &members,
             ));
+            command_feedback_translate(
+                "commands.team.add.success",
+                vec![ExecTag::String(NbtString::text(name))],
+            );
             format!("Created team {name}")
         }
         "remove" => {
@@ -1955,6 +1959,10 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                         None,
                         &[],
                     ));
+                    command_feedback_translate(
+                        "commands.team.remove.success",
+                        vec![ExecTag::String(NbtString::text(name))],
+                    );
                     format!("Removed team {name}")
                 }
                 Err(e) => e,
@@ -2013,8 +2021,26 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 ));
             }
             match (joined.len(), errors.len()) {
-                (1, 0) => format!("Added {} to team {name}", joined[0]),
-                (n, 0) => format!("Added {n} members to team {name}"),
+                (1, 0) => {
+                    command_feedback_translate(
+                        "commands.team.join.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(&joined[0])),
+                            ExecTag::String(NbtString::text(name)),
+                        ],
+                    );
+                    format!("Added {} to team {name}", joined[0])
+                }
+                (n, 0) => {
+                    command_feedback_translate(
+                        "commands.team.join.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(&n.to_string())),
+                            ExecTag::String(NbtString::text(name)),
+                        ],
+                    );
+                    format!("Added {n} members to team {name}")
+                }
                 (0, _) => errors.join("; "),
                 (n, _) => format!("Added {n} members to team {name} ({})", errors.join("; ")),
             }
@@ -2059,8 +2085,20 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             }
             let left: Vec<String> = left.into_iter().map(|(m, _)| m).collect();
             match (left.len(), errors.len()) {
-                (1, 0) => format!("Removed {} from their team", left[0]),
-                (n, 0) => format!("Removed {n} members from their teams"),
+                (1, 0) => {
+                    command_feedback_translate(
+                        "commands.team.leave.success.single",
+                        vec![ExecTag::String(NbtString::text(&left[0]))],
+                    );
+                    format!("Removed {} from their team", left[0])
+                }
+                (n, 0) => {
+                    command_feedback_translate(
+                        "commands.team.leave.success.multiple",
+                        vec![ExecTag::String(NbtString::text(&n.to_string()))],
+                    );
+                    format!("Removed {n} members from their teams")
+                }
                 (0, _) => errors.join("; "),
                 (n, _) => format!("Removed {n} members ({})", errors.join("; ")),
             }
@@ -8469,10 +8507,16 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            format!(
-                "Value of attribute {aname} for entity {who} is {}",
-                attr_effective_of(&key, &attr) * scale
-            )
+            let val = attr_effective_of(&key, &attr) * scale;
+            command_feedback_translate(
+                "commands.attribute.value.get.success",
+                vec![
+                    ExecTag::String(NbtString::text(aname)),
+                    ExecTag::String(NbtString::text(&who)),
+                    ExecTag::String(NbtString::text(&val.to_string())),
+                ],
+            );
+            format!("Value of attribute {aname} for entity {who} is {val}")
         }
         ["base", "get", rest @ ..] => {
             if rest.len() > 1 {
@@ -8482,10 +8526,16 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            format!(
-                "Base value of attribute {aname} for entity {who} is {}",
-                attr_base_of(&key, &attr) * scale
-            )
+            let val = attr_base_of(&key, &attr) * scale;
+            command_feedback_translate(
+                "commands.attribute.base_value.get.success",
+                vec![
+                    ExecTag::String(NbtString::text(aname)),
+                    ExecTag::String(NbtString::text(&who)),
+                    ExecTag::String(NbtString::text(&val.to_string())),
+                ],
+            );
+            format!("Base value of attribute {aname} for entity {who} is {val}")
         }
         ["base", "set", raw] => {
             let Ok(value) = raw.parse::<f64>() else {
@@ -8501,6 +8551,14 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 .or_default()
                 .insert(attr.clone(), value);
             broadcast_attr(target, value);
+            command_feedback_translate(
+                "commands.attribute.base_value.set.success",
+                vec![
+                    ExecTag::String(NbtString::text(aname)),
+                    ExecTag::String(NbtString::text(&who)),
+                    ExecTag::String(NbtString::text(&value.to_string())),
+                ],
+            );
             format!("Set base value of attribute {aname} for entity {who} to {value}")
         }
         ["modifier", "add", id, raw, op] => {

@@ -3856,6 +3856,18 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
             (xp.progress * xp.points_to_next_level() as f32).round() as i32
         };
         record_command_result(amount);
+        let query_key = if *unit == "levels" {
+            "commands.experience.query.levels"
+        } else {
+            "commands.experience.query.points"
+        };
+        command_feedback_translate(
+            query_key,
+            vec![
+                ExecTag::String(NbtString::text(&player.name)),
+                ExecTag::String(NbtString::text(&amount.to_string())),
+            ],
+        );
         return format!("{} has {} experience {}", player.name, amount, unit);
     }
     let [action @ ("add" | "set"), target, amount, units @ ..] = args else {
@@ -3877,6 +3889,7 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         return "No player found".into();
     }
     let mut changed = 0;
+    let mut first_target_name = String::new();
     for c in targets {
         let old_level = player_mechanism_sessions()
             .lock()
@@ -3903,6 +3916,9 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
             }
         });
         if result.is_ok() {
+            if changed == 0 {
+                first_target_name = c.name.clone();
+            }
             changed += 1;
             if *action == "add" {
                 let new_level = player_mechanism_sessions()
@@ -3920,6 +3936,24 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         "Experience level is too large to add points".into()
     } else {
         record_command_result(changed);
+        let unit_key = if levels { "levels" } else { "points" };
+        if changed == 1 {
+            command_feedback_translate(
+                &format!("commands.experience.{action}.{unit_key}.success.single"),
+                vec![
+                    ExecTag::String(NbtString::text(&amount.to_string())),
+                    ExecTag::String(NbtString::text(&first_target_name)),
+                ],
+            );
+        } else {
+            command_feedback_translate(
+                &format!("commands.experience.{action}.{unit_key}.success.multiple"),
+                vec![
+                    ExecTag::String(NbtString::text(&amount.to_string())),
+                    ExecTag::String(NbtString::text(&changed.to_string())),
+                ],
+            );
+        }
         format!("{action} xp for {changed} target(s)")
     }
 }
@@ -4193,6 +4227,14 @@ fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
         }
         Err(error) => return format!("Invalid world border argument: {error:?}"),
     };
+    command_feedback_translate(
+        feedback.key,
+        feedback
+            .arguments
+            .iter()
+            .map(|a| ExecTag::String(NbtString::text(a)))
+            .collect(),
+    );
     match (feedback.key, feedback.arguments.as_slice()) {
         ("commands.worldborder.set.immediate", [size]) => {
             format!("Set the world border to {size} blocks wide")
@@ -4904,8 +4946,24 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         return replies.join("; ");
     }
     let ["players", _, holder, ..] = args else {
-        return apply_scoreboard_command(&mut scoreboard().lock().unwrap_or_else(|e| e.into_inner()), args)
-            .unwrap_or_else(|err| err);
+        let res = apply_scoreboard_command(
+            &mut scoreboard().lock().unwrap_or_else(|e| e.into_inner()),
+            args,
+        );
+        if res.is_ok() {
+            match args {
+                ["objectives", "add", name, ..] => command_feedback_translate(
+                    "commands.scoreboard.objectives.add.success",
+                    vec![ExecTag::String(NbtString::text(name))],
+                ),
+                ["objectives", "remove", name] => command_feedback_translate(
+                    "commands.scoreboard.objectives.remove.success",
+                    vec![ExecTag::String(NbtString::text(name))],
+                ),
+                _ => {}
+            }
+        }
+        return res.unwrap_or_else(|err| err);
     };
     let holders = scoreboard_holders(holder, source);
     let mut args = args.to_vec();
@@ -5710,6 +5768,10 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 players: HashSet::new(),
             },
         );
+        command_feedback_translate(
+            "commands.bossbar.create.success",
+            vec![ExecTag::String(NbtString::text(&id))],
+        );
         return format!("Created bossbar {id}");
     }
     let Some(bar) = bars.get_mut(&id) else {
@@ -5729,6 +5791,10 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 send(player, 1, None);
             }
             bars.remove(&id);
+            command_feedback_translate(
+                "commands.bossbar.remove.success",
+                vec![ExecTag::String(NbtString::text(&id))],
+            );
             return format!("Removed bossbar {id}");
         }
         ("get", ["max"]) => {
@@ -12982,6 +13048,17 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(c.uuid, snapshot);
                     }
+                    command_feedback_translate(
+                        "commands.spawnpoint.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(&x.to_string())),
+                            ExecTag::String(NbtString::text(&y.to_string())),
+                            ExecTag::String(NbtString::text(&z.to_string())),
+                            ExecTag::String(NbtString::text(&yaw.to_string())),
+                            ExecTag::String(NbtString::text(dim.dimension_id())),
+                            ExecTag::String(NbtString::text(&c.name)),
+                        ],
+                    );
                     format!("Set spawn point to {x}, {y}, {z} facing {yaw} for {}", c.name)
                 }
             }
@@ -13005,6 +13082,15 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 &client_snapshot(),
                 |player| *player.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld,
                 |_| (0x56, spawn_position_packet(spawn)),
+            );
+            command_feedback_translate(
+                "commands.setworldspawn.success",
+                vec![
+                    ExecTag::String(NbtString::text(&x.to_string())),
+                    ExecTag::String(NbtString::text(&y.to_string())),
+                    ExecTag::String(NbtString::text(&z.to_string())),
+                    ExecTag::String(NbtString::text(&yaw.to_string())),
+                ],
             );
             format!("Set the world spawn point to {x}, {y}, {z} facing {yaw}")
         }
@@ -13172,6 +13258,19 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 killed += sweep_remaining_non_mob_entities();
             }
             record_command_result(killed);
+            if killed == 1 {
+                command_feedback_translate(
+                    "commands.kill.success.single",
+                    vec![ExecTag::String(NbtString::text(
+                        args.first().copied().unwrap_or("entity"),
+                    ))],
+                );
+            } else if killed > 1 {
+                command_feedback_translate(
+                    "commands.kill.success.multiple",
+                    vec![ExecTag::String(NbtString::text(&killed.to_string()))],
+                );
+            }
             format!("Killed {}", killed)
         }
         "gamemode" => {
@@ -13891,6 +13990,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     summon_spawn_passengers(mob.eid, etype, dim, (x, y, z), passengers);
                 }
             }
+            command_feedback_translate(
+                "commands.summon.success",
+                vec![ExecTag::String(NbtString::text(raw_name))],
+            );
             format!("Summoned {}", raw_name)
         }
         "give" => {
@@ -14032,6 +14135,23 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             }
             for c in &resync { held_slot_resync(c); }
             record_command_result(done);
+            if done == 1 {
+                command_feedback_translate(
+                    "commands.enchant.success.single",
+                    vec![
+                        ExecTag::String(NbtString::text(en_name)),
+                        ExecTag::String(NbtString::text(&resync[0].name)),
+                    ],
+                );
+            } else if done > 1 {
+                command_feedback_translate(
+                    "commands.enchant.success.multiple",
+                    vec![
+                        ExecTag::String(NbtString::text(en_name)),
+                        ExecTag::String(NbtString::text(&done.to_string())),
+                    ],
+                );
+            }
             match done {
                 0 => "Nothing changed. The target doesn't hold an item or the enchantment could not be applied".into(),
                 1 => format!("Applied enchantment {en_name} to {}'s item", resync[0].name),
@@ -14590,6 +14710,18 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     }
                     // 0x0f clear_titles carries a single `reset` flag.
                     let n = send_to(0x0f, &[u8::from(mode == "reset")]);
+                    let base = if mode == "reset" { "reset" } else { "cleared" };
+                    if n == 1 {
+                        command_feedback_translate(
+                            &format!("commands.title.{base}.single"),
+                            vec![ExecTag::String(NbtString::text(sel))],
+                        );
+                    } else if n > 1 {
+                        command_feedback_translate(
+                            &format!("commands.title.{base}.multiple"),
+                            vec![ExecTag::String(NbtString::text(&n.to_string()))],
+                        );
+                    }
                     format!("{} title for {} player(s)",
                         if mode == "reset" { "Reset" } else { "Cleared" }, n)
                 }
@@ -14622,6 +14754,17 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         "actionbar" => "actionbar title",
                         _ => "title",
                     };
+                    if n == 1 {
+                        command_feedback_translate(
+                            &format!("commands.title.show.{mode}.single"),
+                            vec![ExecTag::String(NbtString::text(sel))],
+                        );
+                    } else if n > 1 {
+                        command_feedback_translate(
+                            &format!("commands.title.show.{mode}.multiple"),
+                            vec![ExecTag::String(NbtString::text(&n.to_string()))],
+                        );
+                    }
                     format!("Showing new {label} for {n} player(s)")
                 }
                 _ => "usage: /title <targets> title|subtitle|actionbar|times|clear|reset ...".into(),

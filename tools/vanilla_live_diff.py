@@ -3955,7 +3955,13 @@ def sc_clone_filtered_fill_replace_and_end_dim_wire(ctx):
                 end_respawn = True
                 break
             time.sleep(0.02)
+        b4 = client.baseline()
         client.command(f"execute in minecraft:overworld run tp {BOT_NAME} 0.5 80.0 0.5")
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == 0x47 for pid, _ in client.events_since(b4)):
+                break
+            time.sleep(0.02)
         time.sleep(ctx.command_delay)
     return {
         "fill_25": s25[-1] if s25 else None,
@@ -4261,11 +4267,14 @@ def sc_beacon_pyramid_level_and_loot_give_wire(ctx):
         screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
         if screen:
             client.close_container(screen["window"])
-        if ctx.settle >= 0.1 and not props.get(0):
-            time.sleep(2.5)
-            screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
-            if screen:
-                client.close_container(screen["window"])
+        for _ in range(2):
+            if ctx.settle >= 0.1 and not props.get(0):
+                time.sleep(2.5)
+                screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
+                if screen:
+                    client.close_container(screen["window"])
+            else:
+                break
 
         b = client.baseline()
         client.command(f"loot give {ctx.name} loot minecraft:blocks/diamond_block")
@@ -4462,16 +4471,235 @@ def sc_ender_pearl_throw_and_teleport_wire(ctx):
         client.command("fill 40 79 8 46 82 14 minecraft:air")
         client.command("fill 40 79 8 46 79 14 minecraft:stone")
         client.command(f"tp {ctx.name} 43.5 80.0 9.5 0 30")
+        b_give = client.baseline()
         client.command(f"give {ctx.name} minecraft:ender_pearl 1")
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == S2C_SYSTEM_CHAT for pid, _ in client.events_since(b_give)):
+                break
+            time.sleep(0.01)
+        client.send(0x2F, struct.pack(">h", 0))
         time.sleep(0.25 if ctx.settle >= 0.1 else 0.02)
         b_ep = client.baseline()
         client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 30.0))
-        time.sleep(wait)
-        ep_tp = any(
-            pid == S2C_PLAYER_POSITION for pid, _ in client.events_since(b_ep)
-        )
+        ep_tp = False
+        end = time.monotonic() + max(wait, min(ctx.per_wait, 2.0))
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == S2C_PLAYER_POSITION for pid, _ in client.events_since(b_ep)):
+                ep_tp = True
+                break
+            time.sleep(0.01)
         client.command(f"gamemode creative {ctx.name}")
     return {"ep_tp": ep_tp}
+
+
+def sc_extended_command_translate_keys_wire(ctx):
+    """22 extended Vanilla commands (xp, summon, kill, enchant, attribute, team,
+    bossbar, worldborder, spawnpoint, setworldspawn, title, scoreboard
+    objectives) emit Vanilla 1.21.1 `commands.*` translate keys over 0x6C."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+
+        def cmd_key(cmd):
+            b = client.baseline()
+            client.command(cmd)
+            end = time.monotonic() + min(ctx.per_wait, 2.0)
+            while time.monotonic() < end and client.disconnected is None:
+                keys = [
+                    _w8_extract_translate_key(parse_system_chat(body)["text"])
+                    for pid, body in client.events_since(b)
+                    if pid == S2C_SYSTEM_CHAT
+                ]
+                if keys:
+                    return keys[-1]
+                time.sleep(0.01)
+            return None
+
+        cmd_key(f"gamemode creative {ctx.name}")
+        cmd_key(f"clear {ctx.name}")
+        cmd_key("kill @e[type=minecraft:pig]")
+        cmd_key(f"give {ctx.name} minecraft:diamond_sword 1")
+        client.send(0x2F, struct.pack(">h", 0))
+
+        out = {
+            "xp_set": cmd_key(f"xp set {ctx.name} 10 levels"),
+            "xp_add": cmd_key(f"xp add {ctx.name} 5 points"),
+            "xp_query": cmd_key(f"xp query {ctx.name} levels"),
+            "summon": cmd_key("summon minecraft:pig ~ ~ ~"),
+            "kill": cmd_key("kill @e[type=minecraft:pig]"),
+            "enchant": cmd_key(f"enchant {ctx.name} minecraft:unbreaking 1"),
+            "attr_set": cmd_key(f"attribute {ctx.name} minecraft:generic.max_health base set 20"),
+            "attr_get": cmd_key(f"attribute {ctx.name} minecraft:generic.max_health base get"),
+            "team_add": cmd_key("team add w10t"),
+            "team_join": cmd_key(f"team join w10t {ctx.name}"),
+            "team_leave": cmd_key(f"team leave {ctx.name}"),
+            "team_remove": cmd_key("team remove w10t"),
+            "bb_add": cmd_key('bossbar add megu:w10 "W10"'),
+            "bb_remove": cmd_key("bossbar remove megu:w10"),
+            "wb_set": cmd_key("worldborder set 1000"),
+            "wb_center": cmd_key("worldborder center 0 0"),
+            "spawnpoint": cmd_key(f"spawnpoint {ctx.name} 0 80 0"),
+            "setworldspawn": cmd_key("setworldspawn 0 80 0"),
+            "title_show": cmd_key(f'title {ctx.name} title "Hi"'),
+            "title_clear": cmd_key(f"title {ctx.name} clear"),
+            "sb_obj_add": cmd_key("scoreboard objectives add w10o dummy"),
+            "sb_obj_rem": cmd_key("scoreboard objectives remove w10o"),
+        }
+        client.command("kill @e[type=minecraft:item]")
+        return out
+
+
+def sc_ender_chest_cross_block_persistence_wire(ctx):
+    """Items quick-moved into one ender chest persist when opening a second
+    ender chest at another block coordinate."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+
+    def open_ec(client, x, y, z):
+        b = client.baseline()
+        client.use_item_on(x, y, z, face=1)
+        screen = None
+        sid = 0
+        slots = []
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == S2C_OPEN_SCREEN:
+                    screen = parse_open_screen(body)
+                elif pid == S2C_CONTAINER_SET_CONTENT and screen:
+                    c = parse_container_set_content(body)
+                    if c["window"] == screen["window"]:
+                        sid = c["state_id"]
+                        slots = c["slots"]
+            if screen is not None and slots:
+                break
+            time.sleep(0.02)
+        return screen, sid, slots
+
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 48 79 0 54 82 6 minecraft:air")
+        client.command("fill 48 79 0 54 79 6 minecraft:stone")
+        client.command("setblock 50 80 2 minecraft:ender_chest")
+        client.command("setblock 52 80 2 minecraft:ender_chest")
+        client.command(f"tp {ctx.name} 51.0 80.0 4.0")
+        client.command(f"give {ctx.name} minecraft:diamond 3")
+        time.sleep(wait)
+
+        sc1, sid1, _ = open_ec(client, 50, 80, 2)
+        if sc1:
+            _w8_quick_move(client, sc1["window"], sid1, 54)
+            time.sleep(wait)
+            client.close_container(sc1["window"])
+            time.sleep(wait * 0.6)
+
+        sc2, _, slots2 = open_ec(client, 52, 80, 2)
+        slot0 = (slots2[0]["count"], slots2[0]["item"]) if slots2 else None
+        if sc2:
+            client.close_container(sc2["window"])
+    return {
+        "ec1_menu": sc1["menu"] if sc1 else None,
+        "ec2_menu": sc2["menu"] if sc2 else None,
+        "ec2_slot0_count": slot0[0] if slot0 else None,
+        "ec2_slot0_item": slot0[1] if slot0 else None,
+    }
+
+
+def sc_melee_attack_mob_damage_and_kill_wire(ctx):
+    """Melee attacking a summoned NoAI pig via C2S 0x16 emits S2C 0x1A
+    damage_event and 0x42 remove_entities upon kill."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    hit_wait = 0.6 if ctx.settle >= 0.1 else 0.03
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 56 79 0 62 83 6 minecraft:air")
+        client.command("fill 56 79 0 62 79 6 minecraft:stone")
+        client.command(f"tp {ctx.name} 59.0 80.0 2.0 0 0")
+        client.command(f"give {ctx.name} minecraft:diamond_sword 1")
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b_sum = client.baseline()
+        client.command("summon minecraft:pig 59.0 80.0 4.0 {NoAI:1b}")
+        pig_eid = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_sum):
+                if pid == S2C_ADD_ENTITY:
+                    e = parse_add_entity(body)
+                    if e["entity_type"] == 77:
+                        pig_eid = e["entity_id"]
+            if pig_eid is not None:
+                break
+            time.sleep(0.02)
+
+        damaged_event = False
+        pig_removed = False
+        if pig_eid is not None:
+            for _ in range(5):
+                b_hit = client.baseline()
+                client.send(0x16, vint(pig_eid) + vint(1) + b"\x00")
+                time.sleep(hit_wait)
+                for pid, body in client.events_since(b_hit):
+                    if pid == 0x1A:
+                        damaged_event = True
+                    elif pid == S2C_REMOVE_ENTITIES:
+                        if pig_eid in parse_remove_entities(body):
+                            pig_removed = True
+                if pig_removed:
+                    break
+        client.command(f"gamemode creative {ctx.name}")
+    return {
+        "pig_spawned": pig_eid is not None,
+        "damaged_event": damaged_event,
+        "pig_removed": pig_removed,
+    }
+
+
+def sc_splash_potion_swiftness_throw_wire(ctx):
+    """Throwing a splash_potion of swiftness at feet via C2S 0x39 applies
+    Speed (effect_id 0) via S2C 0x76 update_mob_effect."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    splash_wait = 0.6 if ctx.settle >= 0.1 else 0.04
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command(f"effect clear {ctx.name}")
+        client.command("fill 64 79 0 70 82 6 minecraft:air")
+        client.command("fill 64 79 0 70 79 6 minecraft:stone")
+        client.command(f"tp {ctx.name} 67.5 80.0 3.5 0 85")
+        b_give = client.baseline()
+        client.command(
+            f'give {ctx.name} minecraft:splash_potion[minecraft:potion_contents={{potion:"minecraft:swiftness"}}] 1'
+        )
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == S2C_SYSTEM_CHAT for pid, _ in client.events_since(b_give)):
+                break
+            time.sleep(0.01)
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b_sp = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 85.0))
+        speed_applied = False
+        end = time.monotonic() + max(splash_wait, min(ctx.per_wait, 2.0))
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_sp):
+                if pid == S2C_UPDATE_MOB_EFFECT:
+                    ef = parse_update_mob_effect(body)
+                    if ef["effect_id"] == 0:
+                        speed_applied = True
+            if speed_applied:
+                break
+            time.sleep(0.01)
+        client.command(f"effect clear {ctx.name}")
+        client.command(f"gamemode creative {ctx.name}")
+    return {"splash_speed_applied": speed_applied}
 
 
 SCENARIOS = [
@@ -4750,6 +4978,40 @@ SCENARIOS = [
     ("ender_pearl_throw_and_teleport_wire",
      sc_ender_pearl_throw_and_teleport_wire,
      {"ep_tp": True}),
+    ("extended_command_translate_keys_wire",
+     sc_extended_command_translate_keys_wire,
+     {"xp_set": "commands.experience.set.levels.success.single",
+      "xp_add": "commands.experience.add.points.success.single",
+      "xp_query": "commands.experience.query.levels",
+      "summon": "commands.summon.success",
+      "kill": "commands.kill.success.single",
+      "enchant": "commands.enchant.success.single",
+      "attr_set": "commands.attribute.base_value.set.success",
+      "attr_get": "commands.attribute.base_value.get.success",
+      "team_add": "commands.team.add.success",
+      "team_join": "commands.team.join.success.single",
+      "team_leave": "commands.team.leave.success.single",
+      "team_remove": "commands.team.remove.success",
+      "bb_add": "commands.bossbar.create.success",
+      "bb_remove": "commands.bossbar.remove.success",
+      "wb_set": "commands.worldborder.set.immediate",
+      "wb_center": "commands.worldborder.center.success",
+      "spawnpoint": "commands.spawnpoint.success.single",
+      "setworldspawn": "commands.setworldspawn.success",
+      "title_show": "commands.title.show.title.single",
+      "title_clear": "commands.title.cleared.single",
+      "sb_obj_add": "commands.scoreboard.objectives.add.success",
+      "sb_obj_rem": "commands.scoreboard.objectives.remove.success"}),
+    ("ender_chest_cross_block_persistence_wire",
+     sc_ender_chest_cross_block_persistence_wire,
+     {"ec1_menu": 2, "ec2_menu": 2, "ec2_slot0_count": 3,
+      "ec2_slot0_item": 805}),
+    ("melee_attack_mob_damage_and_kill_wire",
+     sc_melee_attack_mob_damage_and_kill_wire,
+     {"pig_spawned": True, "damaged_event": True, "pig_removed": True}),
+    ("splash_potion_swiftness_throw_wire",
+     sc_splash_potion_swiftness_throw_wire,
+     {"splash_speed_applied": True}),
 ]
 
 FLOAT_TOL = 1e-3
