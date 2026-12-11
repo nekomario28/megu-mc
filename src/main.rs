@@ -8010,6 +8010,26 @@ fn w1_explosion_drop_allowed() -> bool {
     eval_explosion_block_drop(explosion_drop_decay_enabled(kind), power, roll)
 }
 
+thread_local! {
+    /// Mirrors vanilla's `Clearable.tryClear(blockEntity)` before command-driven
+    /// non-`destroy` block replacements (`/setblock`, `/fill`, `/clone`): block
+    /// entities are still retired and open menus invalidated, but stored items
+    /// are cleared silently instead of spilling into world drops.
+    static SUPPRESS_BE_SPILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn suppress_block_entity_spill_scope<R>(work: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl std::ops::Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_BE_SPILL.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = SUPPRESS_BE_SPILL.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    work()
+}
+
 // ---------- W1 / P6c: canonical target-block projectile hits ----------
 
 fn w1_dominant_axis(velocity: [f64; 3]) -> RsAxis {
@@ -18977,6 +18997,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     if !spill.is_empty()
         && GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0
         && w1_explosion_drop_allowed()
+        && !SUPPRESS_BE_SPILL.with(std::cell::Cell::get)
     {
         let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
         for (item, cnt, comps) in spill {
@@ -34890,6 +34911,7 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
+    crate::pack_source::register_vanilla_jar_data_provider(vanilla_jar_worldgen_files);
     // `MEGU_STARTUP_PROFILE=1` prints one `[startup]` line per stage to stderr
     // (src/startup_bench.rs); unarmed it costs one `OnceLock` read per mark.
     let mut boot_prof = StartupProfiler::new();
@@ -46859,7 +46881,7 @@ mod wave49_phase7_parity_tests {
         *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (honeycomb, 4, Vec::new()));
 
-        let ok = try_tool_block_use(&c, dim, (bx, by, bz), 0, 1, &|pos, st| {
+        let ok = try_tool_block_use(&c, dim, (bx, by, bz), 1, 0, 1, &|pos, st| {
             set_block_dim(dim, pos.0, pos.1, pos.2, st);
             true
         });

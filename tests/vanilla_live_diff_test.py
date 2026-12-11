@@ -169,7 +169,13 @@ def command_responses(text, session):
     broken = session.broken
     flaws = session.flaws
     if text.startswith("time set"):
-        return [(0x64, struct.pack(">q", 0) + struct.pack(">q", 6000))]
+        out = [(0x64, struct.pack(">q", 0) + struct.pack(">q", 6000))]
+        if getattr(session, "has_daylight_detector", False):
+            if "18000" in text:
+                out.append((0x09, _pos_body(-10, 80, 10) + vld.vint(9207)))
+            elif "6000" in text:
+                out.append((0x09, _pos_body(-10, 80, 10) + vld.vint(9222)))
+        return out
     if text == "weather rain":
         # Live 1.21.1: game_event 1 (START_RAINING); the rain-level event-7
         # ramp is noise the scenario filters out.
@@ -192,12 +198,18 @@ def command_responses(text, session):
         return out
     if text == "difficulty hard":
         return [(0x0B, bytes([2 if broken else 3]) + b"\x00")]
-    if text == "gamemode creative":
+    if text.startswith("gamemode creative"):
         return [(0x22, b"\x03" + struct.pack(">f", 1.0)),
                 (0x38, b"\x0d" + struct.pack(">ff", 0.05, 0.1))]
-    if text == "gamemode survival":
+    if text.startswith("gamemode survival"):
         return [(0x22, b"\x03" + struct.pack(">f", 0.0)),
                 (0x38, b"\x00" + struct.pack(">ff", 0.05, 0.1))]
+    if text.startswith("gamemode adventure"):
+        return [(0x22, b"\x03" + struct.pack(">f", 2.0)),
+                (0x38, b"\x00" + struct.pack(">ff", 0.05, 0.1))]
+    if text.startswith("gamemode spectator"):
+        return [(0x22, b"\x03" + struct.pack(">f", 3.0)),
+                (0x38, b"\x07" + struct.pack(">ff", 0.05, 0.1))]
     if text.startswith("gamerule "):
         _, rule, *rest = text.split()
         key = "commands.gamerule.query" if not rest else "commands.gamerule.set"
@@ -453,6 +465,17 @@ def command_responses(text, session):
     if text.startswith("scoreboard players set ") and " w5obj 42" in text:
         return [(0x61, vld.mc_string(vld.BOT_NAME) + vld.mc_string("w5obj")
                  + vld.vint(42))]
+    if text.startswith("setblock 24 80 10 minecraft:"):
+        session.last_24_80_10 = text.split()[-1]
+        return []
+    if text == "setblock -10 80 10 minecraft:daylight_detector":
+        session.has_daylight_detector = True
+        return []
+    if text == f"kill {vld.BOT_NAME}":
+        return [(0x5D, struct.pack(">f", 0.0) + vld.vint(20)
+                 + struct.pack(">f", 5.0))]
+    if text.startswith("item replace entity @e[type=minecraft:zombie"):
+        return [(0x5B, vld.vint(1) + b"\x00" + _slot_body(811, 1))]
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
@@ -625,6 +648,46 @@ class MockServer:
                         window=win, menu=menu, title_key=tkey)))
                     conn.sendall(_frame(0x13, _container_content_body(
                         window=win, slots=nslots)))
+                elif pos == (24, 80, 10):
+                    blk = getattr(session, "last_24_80_10", "minecraft:chest")
+                    c_map = {
+                        "minecraft:chest": (11, 2, "container.chest"),
+                        "minecraft:barrel": (12, 2, "container.barrel"),
+                        "minecraft:shulker_box": (13, 20, "container.shulkerBox"),
+                    }
+                    win, menu, tkey = c_map.get(blk, (11, 2, "container.chest"))
+                    session.window = win
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=win, menu=menu, title_key=tkey)))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=win, slots=63, slot0=(805, 5))))
+                elif pos in ((26, 80, 10), (28, 80, 10), (30, 80, 10)):
+                    f_map = {
+                        (26, 80, 10): (14, 14, "container.furnace", 1600, 200),
+                        (28, 80, 10): (15, 10, "container.blast_furnace", 800, 100),
+                        (30, 80, 10): (16, 22, "container.smoker", 800, 100),
+                    }
+                    win, menu, tkey, burn_dur, cook_total = f_map[pos]
+                    session.window = win
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=win, menu=menu, title_key=tkey)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, burn_dur - 5)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 1, burn_dur)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 3, cook_total)))
+                elif pos == (-17, 80, -10):
+                    conn.sendall(_frame(0x09, _pos_body(-17, 80, -10) + vld.vint(7398)))
+                elif pos == (-15, 80, -10):
+                    conn.sendall(_frame(0x09, _pos_body(-15, 80, -10) + vld.vint(5815)))
+                elif pos == (-18, 80, -18):
+                    conn.sendall(_frame(0x09, _pos_body(-18, 80, -18) + vld.vint(19451)))
+                elif pos == (-12, 80, -18):
+                    conn.sendall(_frame(0x09, _pos_body(-12, 80, -18) + vld.vint(18518)))
+                elif pos == (-6, 80, -18):
+                    conn.sendall(_frame(0x09, _pos_body(-6, 80, -18) + vld.vint(181)))
+                elif pos == (-4, 79, -18):
+                    conn.sendall(_frame(0x09, _pos_body(-4, 79, -18) + vld.vint(4286)))
+                elif pos == (12, 80, -18):
+                    conn.sendall(_frame(0x09, _pos_body(12, 80, -18) + vld.vint(1913)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -634,6 +697,16 @@ class MockServer:
                     session.window = 1
                     conn.sendall(_frame(0x33, _open_screen_body()))
                     conn.sendall(_frame(0x13, _container_content_body(slot0=slot0)))
+            elif pid == 0x09:                        # client_command perform_respawn
+                conn.sendall(_frame(0x47, b"\x00"))
+                conn.sendall(_frame(0x40, _position_body(20.5, 80.1, -9.5, teleport_id=43)))
+                conn.sendall(_frame(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
+                                    + struct.pack(">f", 5.0)))
+            elif pid == 0x24:                        # player_action creative break
+                conn.sendall(_frame(0x09, _pos_body(6, 80, 6) + vld.vint(0)))
+                conn.sendall(_frame(0x05, vld.vint(1)))
+            elif pid == 0x39:                        # use_item snowball throw
+                conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
             elif pid == 0x0F:                        # container_close -> echo
                 if session.window is not None:
                     conn.sendall(_frame(0x12, bytes([session.window])))
@@ -874,7 +947,14 @@ class DifferentialTest(unittest.TestCase):
             "iron_door_redstone_and_hand_wire",
             "anvil_gravity_fall_wire",
             "scoreboard_sidebar_wire",
-            "tp_rotation_and_summon_types_wire"])
+            "tp_rotation_and_summon_types_wire",
+            "containers_item_replace_and_setblock_clear_wire",
+            "furnace_blast_smoker_smelt_wire",
+            "daylight_detector_noon_midnight_wire",
+            "gamemode_adventure_and_spectator_wire",
+            "spawnpoint_kill_and_respawn_wire",
+            "cauldron_jukebox_anchor_campfire_tools_wire",
+            "mob_equipment_creative_break_snowball_bed_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -883,12 +963,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 56)
-        self.assertEqual(report["total"], 56)
+        self.assertEqual(report["matched"], 63)
+        self.assertEqual(report["total"], 63)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 56, repr(report["results"]))
+        self.assertEqual(report["matched"], 63, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -906,7 +986,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 52)
+        self.assertEqual(report["matched"], 59)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

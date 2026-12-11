@@ -21344,6 +21344,7 @@ fn try_tool_block_use(
     me: &Arc<Client>,
     dim: DimId,
     pos: BlockPos,
+    face: i64,
     held_slot: i16,
     seq: i64,
     place: &dyn Fn(BlockPos, u32) -> bool,
@@ -21369,6 +21370,15 @@ fn try_tool_block_use(
     let Some(result) = tool_block_transform(item_name, reg.name_of(clicked)) else {
         return false;
     };
+    // Vanilla `ShovelItem.useOn` and `HoeItem.onlyIfAirAbove` reject `Direction.DOWN` (face 0).
+    if face == 0
+        && matches!(
+            result.action,
+            ToolAction::Flatten | ToolAction::ExtinguishCampfire | ToolAction::Till
+        )
+    {
+        return false;
+    }
     let sound = match result.action {
         ToolAction::Strip => "item.axe.strip",
         ToolAction::ScrapeCopper => "item.axe.scrape",
@@ -24451,7 +24461,7 @@ fn play_c2s_world_interaction_inner(
             // are the jar-extracted `tool_block_transform` table — the old
             // numeric-id hoe arm only covered three states.
             if let Some((item, _, _)) = held {
-                if try_tool_block_use(&me, dim, (x, y, z), held_slot, seq, &place) {
+                if try_tool_block_use(&me, dim, (x, y, z), face, held_slot, seq, &place) {
                     return PlayPacketControl::Skip;
                 }
                 // Farmland crop seeds (`#minecraft:crops`) on any farmland
@@ -35618,14 +35628,14 @@ mod p5c_live_tests {
         let log = reg.with_prop(reg.state_of("minecraft:oak_log", None), "axis", "x");
         cells.set(500, 90, 500, log);
         cells.set(500, 91, 500, reg.state_of("minecraft:air", None));
-        assert!(try_tool_block_use(&me, dim, (500, 90, 500), 0, 1, &place));
+        assert!(try_tool_block_use(&me, dim, (500, 90, 500), 1, 0, 1, &place));
         let stripped = block_at_dim(dim, 500, 90, 500);
         assert_eq!(reg.name_of(stripped), "minecraft:stripped_oak_log");
         assert_eq!(reg.get_prop(stripped, "axis").as_deref(), Some("x"));
         // Hoe: grass_block -> farmland with air above.
         cells.set(501, 90, 500, reg.state_of("minecraft:grass_block", None));
         cells.set(501, 91, 500, reg.state_of("minecraft:air", None));
-        assert!(try_tool_block_use(&me, dim, (501, 90, 500), 1, 2, &place));
+        assert!(try_tool_block_use(&me, dim, (501, 90, 500), 1, 1, 2, &place));
         assert_eq!(
             reg.name_of(block_at_dim(dim, 501, 90, 500)),
             "minecraft:farmland"
@@ -35633,14 +35643,14 @@ mod p5c_live_tests {
         // Shovel: grass_block -> dirt_path with air above.
         cells.set(502, 90, 500, reg.state_of("minecraft:grass_block", None));
         cells.set(502, 91, 500, reg.state_of("minecraft:air", None));
-        assert!(try_tool_block_use(&me, dim, (502, 90, 500), 2, 3, &place));
+        assert!(try_tool_block_use(&me, dim, (502, 90, 500), 1, 2, 3, &place));
         assert_eq!(
             reg.name_of(block_at_dim(dim, 502, 90, 500)),
             "minecraft:dirt_path"
         );
         // Honeycomb: copper_block -> waxed_copper_block.
         cells.set(503, 90, 500, reg.state_of("minecraft:copper_block", None));
-        assert!(try_tool_block_use(&me, dim, (503, 90, 500), 3, 4, &place));
+        assert!(try_tool_block_use(&me, dim, (503, 90, 500), 1, 3, 4, &place));
         assert_eq!(
             reg.name_of(block_at_dim(dim, 503, 90, 500)),
             "minecraft:waxed_copper_block"
@@ -35648,14 +35658,14 @@ mod p5c_live_tests {
         // Till's `onlyIfAirAbove`: a covered grass block does not transform.
         cells.set(505, 90, 500, reg.state_of("minecraft:grass_block", None));
         cells.set(505, 91, 500, reg.state_of("minecraft:stone", None));
-        assert!(try_tool_block_use(&me, dim, (505, 90, 500), 1, 5, &place));
+        assert!(try_tool_block_use(&me, dim, (505, 90, 500), 1, 1, 5, &place));
         assert_eq!(
             reg.name_of(block_at_dim(dim, 505, 90, 500)),
             "minecraft:grass_block"
         );
         // Non-pair: iron_axe on stone is not a transform and falls through.
         cells.set(504, 90, 500, reg.state_of("minecraft:stone", None));
-        assert!(!try_tool_block_use(&me, dim, (504, 90, 500), 0, 6, &place));
+        assert!(!try_tool_block_use(&me, dim, (504, 90, 500), 1, 0, 6, &place));
     }
 }
 

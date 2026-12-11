@@ -241,6 +241,20 @@ pub(crate) const DATAPACK_DIRECTORY: &str = "datapacks";
 
 static DISABLED_DATAPACKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+type VanillaJarDataProvider = fn(&str) -> Vec<(&'static str, &'static [u8])>;
+
+static VANILLA_JAR_DATA_PROVIDER: OnceLock<VanillaJarDataProvider> = OnceLock::new();
+
+pub(crate) fn register_vanilla_jar_data_provider(provider: VanillaJarDataProvider) {
+    let _ = VANILLA_JAR_DATA_PROVIDER.set(provider);
+}
+
+pub(crate) fn vanilla_jar_data_files(prefix: &str) -> Vec<(&'static str, &'static [u8])> {
+    VANILLA_JAR_DATA_PROVIDER
+        .get()
+        .map_or_else(Vec::new, |f| f(prefix))
+}
+
 pub(crate) fn disabled_datapacks() -> &'static Mutex<HashSet<String>> {
     DISABLED_DATAPACKS.get_or_init(|| Mutex::new(HashSet::new()))
 }

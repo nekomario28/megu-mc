@@ -6610,7 +6610,11 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     );
                 }
             }
-            set_block_dim(dim, x, y, z, state);
+            if destroyed.is_none() {
+                suppress_block_entity_spill_scope(|| set_block_dim(dim, x, y, z, state));
+            } else {
+                set_block_dim(dim, x, y, z, state);
+            }
             written.push(((x, y, z), state));
             record_live_block_audit(
                 dim,
@@ -13050,16 +13054,23 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     || reg.in_tag(st, "minecraft:doors")
                     || reg.in_tag(st, "minecraft:trapdoors")
             });
-            if preserve_self_redstone_state {
-                set_block_flight_dim(dim, x, y, z, st, None, false);
-                note_block_update_dim(dim, x, y, z, st);
-                if crate::block_registry::breg()
-                    .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector")
-                {
-                    schedule_daylight_detector_tick(dim, RsPos(x, y, z), st);
+            let write_setblock = || {
+                if preserve_self_redstone_state {
+                    set_block_flight_dim(dim, x, y, z, st, None, false);
+                    note_block_update_dim(dim, x, y, z, st);
+                    if crate::block_registry::breg()
+                        .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector")
+                    {
+                        schedule_daylight_detector_tick(dim, RsPos(x, y, z), st);
+                    }
+                } else {
+                    place_block_dim(dim, x, y, z, st);
                 }
+            };
+            if mode != "destroy" {
+                suppress_block_entity_spill_scope(write_setblock);
             } else {
-                place_block_dim(dim, x, y, z, st);
+                write_setblock();
             }
             // `BaseFireBlock.onPlace`: a fire write inside a complete obsidian
             // frame ignites the portal (spread/flint&steel take the same hook).

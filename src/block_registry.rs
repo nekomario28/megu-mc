@@ -3388,7 +3388,7 @@ fn dp_tag_files(sub: &str) -> HashMap<String, Vec<u8>> {
     // `datapacks/vanilla` directory is present (mirrors `datapack.rs` /
     // `worldgen.rs` / `commands_core.rs`); filesystem packs override below.
     let jar_prefix = format!("minecraft/tags/{sub}/");
-    for (rel, bytes) in crate::vanilla_jar_worldgen_files(&jar_prefix) {
+    for (rel, bytes) in crate::pack_source::vanilla_jar_data_files(&jar_prefix) {
         if let Some(stem) = rel.strip_suffix(".json") {
             m.insert(format!("minecraft:{stem}"), bytes.to_vec());
         }

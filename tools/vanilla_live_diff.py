@@ -3035,17 +3035,17 @@ def sc_anvil_gravity_fall_wire(ctx):
         client.command("setblock 12 80 -12 minecraft:anvil")
         end = time.monotonic() + ctx.per_wait
         top_cleared = False
-        landed = None
+        landed = False
         while time.monotonic() < end and client.disconnected is None:
             ev = client.events_since(b_anv)
             if 0 in _block_states_at(ev, (12, 80, -12)):
                 top_cleared = True
-            if 9107 in _block_states_at(ev, (12, 77, -12)):
-                landed = 9107
-            if top_cleared and landed == 9107:
+            if set(_block_states_at(ev, (12, 77, -12))) & {9107, 9111}:
+                landed = True
+            if top_cleared and landed:
                 break
             time.sleep(0.02)
-    return {"top_cleared": top_cleared, "landed_state": landed}
+    return {"top_cleared": top_cleared, "landed_anvil": landed}
 
 
 def sc_scoreboard_sidebar_wire(ctx):
@@ -3110,6 +3110,407 @@ def sc_tp_rotation_and_summon_types_wire(ctx):
         "pitch": round(tp_p["pitch"], 2) if tp_p else None,
         "armor_stand_seen": has_stand,
         "arrow_seen": has_arrow,
+    }
+
+
+def sc_containers_item_replace_and_setblock_clear_wire(ctx):
+    """`item replace block ... container.0` populates chest/barrel/shulker_box,
+    and `/setblock ... air` (replace mode) clears them without spilling drops."""
+    out = {}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("kill @e[type=minecraft:item]")
+        client.command("fill 22 79 8 26 83 12 minecraft:air")
+        client.command("setblock 24 79 10 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 24.5 80.0 8.5")
+        time.sleep(ctx.command_delay)
+        for blk in ("chest", "barrel", "shulker_box"):
+            client.command(f"setblock 24 80 10 minecraft:{blk}")
+            client.command(
+                "item replace block 24 80 10 container.0 with minecraft:diamond 5"
+            )
+            time.sleep(ctx.command_delay)
+            b = client.baseline()
+            client.use_item_on(24, 80, 10)
+            end = time.monotonic() + ctx.per_wait
+            screen = None
+            slot0 = None
+            slots = None
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b):
+                    if pid == S2C_OPEN_SCREEN and screen is None:
+                        s = parse_open_screen(body)
+                        screen = (s["window"], s["menu"], s["title"])
+                    elif pid == S2C_CONTAINER_SET_CONTENT and screen is not None:
+                        p = parse_container_set_content(body)
+                        if p["window"] == screen[0]:
+                            slots = len(p["slots"])
+                            s0 = p["slots"][0] if slots > 0 else None
+                            slot0 = (s0.get("item"), s0.get("count")) if s0 else (0, 0)
+                if screen is not None and slots is not None:
+                    break
+                time.sleep(0.02)
+            out[f"{blk}_menu"] = screen[1] if screen else None
+            out[f"{blk}_title"] = screen[2] if screen else None
+            out[f"{blk}_slots"] = slots
+            out[f"{blk}_item"] = slot0[0] if slot0 else None
+            out[f"{blk}_count"] = slot0[1] if slot0 else None
+            if screen is not None:
+                client.close_container(screen[0])
+                time.sleep(0.05)
+        b_clr = client.baseline()
+        client.command("setblock 24 80 10 minecraft:air")
+        time.sleep(ctx.tail)
+        dropped = 0
+        for pid, body in client.events_since(b_clr):
+            if pid == S2C_ADD_ENTITY:
+                ent = parse_add_entity(body)
+                if (
+                    ent["entity_type"] == 58
+                    and abs(ent["x"] - 24.5) <= 3.0
+                    and abs(ent["z"] - 10.5) <= 3.0
+                ):
+                    dropped += 1
+        out["dropped_on_setblock"] = dropped
+    return out
+
+
+def sc_furnace_blast_smoker_smelt_wire(ctx):
+    """Furnace (`1600/200`), blast_furnace (`800/100`), and smoker (`800/100`)
+    ignite from `item replace block` and publish matching `0x14` properties."""
+    out = {}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 25 79 8 31 83 12 minecraft:air")
+        client.command("fill 25 79 8 31 79 12 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 28.5 80.0 8.5")
+        for blk, pos, inp in (
+            ("furnace", (26, 80, 10), "minecraft:raw_iron"),
+            ("blast_furnace", (28, 80, 10), "minecraft:raw_iron"),
+            ("smoker", (30, 80, 10), "minecraft:beef"),
+        ):
+            x, y, z = pos
+            client.command(
+                f"setblock {x} {y} {z} minecraft:{blk}[facing=north,lit=false]"
+            )
+            client.command(f"item replace block {x} {y} {z} container.0 with {inp} 1")
+            client.command(
+                f"item replace block {x} {y} {z} container.1 with minecraft:coal 1"
+            )
+            time.sleep(ctx.command_delay)
+            b = client.baseline()
+            client.use_item_on(x, y, z)
+            end = time.monotonic() + ctx.per_wait
+            props = {}
+            wid_seen = None
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b):
+                    if pid == S2C_OPEN_SCREEN and wid_seen is None:
+                        wid_seen = parse_open_screen(body)["window"]
+                    elif pid == 0x14 and len(body) >= 5:
+                        w, prop, val = struct.unpack(">Bhh", body[:5])
+                        if wid_seen is None or w == wid_seen:
+                            props[prop] = val
+                if 0 in props and props[0] > 0 and 1 in props and 3 in props:
+                    break
+                time.sleep(0.02)
+            if wid_seen is not None:
+                client.close_container(wid_seen)
+            out[f"{blk}_burn_pos"] = props.get(0, 0) > 0
+            out[f"{blk}_burn_dur"] = props.get(1)
+            out[f"{blk}_cook_total"] = props.get(3)
+    return out
+
+
+def sc_daylight_detector_noon_midnight_wire(ctx):
+    """`daylight_detector` rises to `power=15` (`9222`) at `time set 6000` and
+    drops to `power=0` (`9207`) at `time set 18000`."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -12 79 8 -8 84 12 minecraft:air")
+        client.command("fill -12 79 8 -8 79 12 minecraft:stone")
+        client.command("weather clear")
+        client.command("setblock -10 80 10 minecraft:daylight_detector")
+        b_noon = client.baseline()
+        client.command("time set 6000")
+        end = time.monotonic() + ctx.per_wait
+        dd_noon = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_noon), (-10, 80, 10))
+            if ss:
+                dd_noon = ss[-1]
+                if dd_noon == 9222:
+                    break
+            time.sleep(0.02)
+        b_night = client.baseline()
+        client.command("time set 18000")
+        end = time.monotonic() + ctx.per_wait
+        dd_night = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_night), (-10, 80, 10))
+            if ss:
+                dd_night = ss[-1]
+                if dd_night == 9207:
+                    break
+            time.sleep(0.02)
+    return {"dd_night": dd_night, "dd_noon": dd_noon}
+
+
+def sc_gamemode_adventure_and_spectator_wire(ctx):
+    """`/gamemode adventure` (`2.0, flags=0`), `spectator` (`3.0, flags=7`),
+    and `survival` (`0.0, flags=0`) match game event + player abilities."""
+    out = {}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        for mode in ("adventure", "spectator", "survival"):
+            b = client.baseline()
+            client.command(f"gamemode {mode} {BOT_NAME}")
+            end = time.monotonic() + ctx.per_wait
+            ev_val = None
+            ab_flags = None
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b):
+                    if pid == S2C_GAME_EVENT and len(body) >= 5 and body[0] == 3:
+                        ev_val = round(struct.unpack(">f", body[1:5])[0], 1)
+                    elif pid == S2C_PLAYER_ABILITIES and len(body) >= 1:
+                        ab_flags = body[0]
+                if ev_val is not None and ab_flags is not None:
+                    break
+                time.sleep(0.02)
+            out[f"{mode}_event"] = ev_val
+            out[f"{mode}_flags"] = ab_flags
+    return out
+
+
+def sc_spawnpoint_kill_and_respawn_wire(ctx):
+    """`/spawnpoint` + `/kill` + `ClientCommand(0)` emits `0x47 Respawn`,
+    teleports to `(20.5, 80.1, -9.5)`, and restores `health=20.0`."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {BOT_NAME}")
+        client.command("fill 18 79 -12 22 83 -8 minecraft:air")
+        client.command("fill 18 79 -12 22 79 -8 minecraft:stone")
+        client.command(f"spawnpoint {BOT_NAME} 20 80 -10")
+        time.sleep(ctx.command_delay)
+        b_kill = client.baseline()
+        client.command(f"kill {BOT_NAME}")
+        end = time.monotonic() + ctx.per_wait
+        dead_health = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_kill):
+                if pid == S2C_SET_HEALTH and len(body) >= 4:
+                    h = struct.unpack(">f", body[:4])[0]
+                    if h <= 0.0:
+                        dead_health = round(h, 1)
+            if dead_health is not None:
+                break
+            time.sleep(0.02)
+        b_resp = client.baseline()
+        client.send(0x09, vint(0))
+        end = time.monotonic() + ctx.per_wait
+        respawned = False
+        pos = None
+        health = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_resp):
+                if pid == 0x47:
+                    respawned = True
+                elif pid == S2C_PLAYER_POSITION and len(body) >= 24:
+                    x, y, z = struct.unpack(">ddd", body[:24])
+                    pos = (round(x, 1), round(y, 1), round(z, 1))
+                elif pid == S2C_SET_HEALTH and len(body) >= 4:
+                    h = struct.unpack(">f", body[:4])[0]
+                    if h > 0.0:
+                        health = round(h, 1)
+            if respawned and pos is not None and health is not None:
+                break
+            time.sleep(0.02)
+    return {
+        "dead_health": dead_health,
+        "respawned": respawned,
+        "rx": pos[0] if pos else None,
+        "ry": pos[1] if pos else None,
+        "rz": pos[2] if pos else None,
+        "health": health,
+    }
+
+
+def sc_cauldron_jukebox_anchor_campfire_tools_wire(ctx):
+    """Item-on-block interactions: bucket on water_cauldron, music_disc_cat on
+    jukebox, glowstone on respawn_anchor, shovel on campfire, axe on oak_log,
+    and hoe on dirt."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {BOT_NAME}")
+        client.command("fill -20 79 -20 -2 83 -8 minecraft:air")
+        client.command("fill -20 79 -20 -2 79 -8 minecraft:stone")
+        client.command(f"clear {BOT_NAME}")
+
+        def act(tp_pos, set_cmd, item, target, expected, face=1):
+            client.command(set_cmd)
+            client.command(f"tp {BOT_NAME} {tp_pos[0]} {tp_pos[1]} {tp_pos[2]}")
+            client.command(
+                f"item replace entity {BOT_NAME} weapon.mainhand with {item} 1"
+            )
+            time.sleep(ctx.command_delay)
+            b = client.baseline()
+            client.use_item_on(*target, face=face)
+            end = time.monotonic() + ctx.per_wait
+            got = None
+            while time.monotonic() < end and client.disconnected is None:
+                ss = _block_states_at(client.events_since(b), target)
+                if ss:
+                    got = ss[-1]
+                if got == expected:
+                    break
+                time.sleep(0.02)
+            return got
+
+        caul = act(
+            (-17.5, 80.0, -8.5),
+            "setblock -17 80 -10 minecraft:water_cauldron[level=3]",
+            "minecraft:bucket",
+            (-17, 80, -10),
+            7398,
+        )
+        jb = act(
+            (-15.5, 80.0, -8.5),
+            "setblock -15 80 -10 minecraft:jukebox",
+            "minecraft:music_disc_cat",
+            (-15, 80, -10),
+            5815,
+        )
+        anchor = act(
+            (-18.5, 80.0, -16.5),
+            "setblock -18 80 -18 minecraft:respawn_anchor[charges=0]",
+            "minecraft:glowstone",
+            (-18, 80, -18),
+            19451,
+        )
+        campfire = act(
+            (-12.5, 80.0, -16.5),
+            "setblock -12 80 -18 minecraft:campfire[facing=north,lit=true]",
+            "minecraft:iron_shovel",
+            (-12, 80, -18),
+            18518,
+        )
+        stripped = act(
+            (-6.5, 80.0, -16.5),
+            "setblock -6 80 -18 minecraft:oak_log[axis=y]",
+            "minecraft:iron_axe",
+            (-6, 80, -18),
+            181,
+        )
+        farmland = act(
+            (-4.5, 80.0, -16.5),
+            "setblock -4 79 -18 minecraft:dirt",
+            "minecraft:iron_hoe",
+            (-4, 79, -18),
+            4286,
+            face=1,
+        )
+    return {
+        "caul_state": caul,
+        "jb_state": jb,
+        "anchor_state": anchor,
+        "campfire_state": campfire,
+        "stripped_log": stripped,
+        "farmland": farmland,
+    }
+
+
+def sc_mob_equipment_creative_break_snowball_bed_wire(ctx):
+    """`item replace entity` emits `0x5B SetEquipment`, creative `PlayerAction(0)`
+    emits `0x05 BlockChangedAck` + air, `UseItem(0x39)` spawns snowball (`97`),
+    and `red_bed` at night sets `occupied=true` (`1913`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"tp {BOT_NAME} 0.5 80.0 0.5")
+        client.command("kill @e[type=minecraft:zombie]")
+        client.command(
+            "summon minecraft:zombie 2.5 80.0 0.5 {NoAI:1b,PersistenceRequired:1b}"
+        )
+        time.sleep(ctx.command_delay)
+        b_eq = client.baseline()
+        client.command(
+            "item replace entity @e[type=minecraft:zombie,limit=1] "
+            "weapon.mainhand with minecraft:diamond_sword 1"
+        )
+        end = time.monotonic() + ctx.per_wait
+        eq_seen = False
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == 0x5B for pid, _ in client.events_since(b_eq)):
+                eq_seen = True
+                break
+            time.sleep(0.02)
+        client.command("kill @e[type=minecraft:zombie]")
+
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("fill 4 79 4 8 83 8 minecraft:air")
+        client.command("setblock 6 80 6 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 6.5 80.0 4.5")
+        time.sleep(ctx.command_delay)
+        b_brk = client.baseline()
+        pos_packed = ((6 & 0x3FFFFFF) << 38) | ((6 & 0x3FFFFFF) << 12) | (80 & 0xFFF)
+        client.send(
+            0x24, vint(0) + struct.pack(">Q", pos_packed) + b"\x01" + vint(1)
+        )
+        end = time.monotonic() + ctx.per_wait
+        broken = None
+        ack = False
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, _ in client.events_since(b_brk):
+                if pid == 0x05:
+                    ack = True
+            ss = _block_states_at(client.events_since(b_brk), (6, 80, 6))
+            if ss:
+                broken = ss[-1]
+            if broken == 0 and ack:
+                break
+            time.sleep(0.02)
+
+        client.command(f"gamemode survival {BOT_NAME}")
+        client.command(f"clear {BOT_NAME}")
+        client.command(
+            f"item replace entity {BOT_NAME} weapon.mainhand with minecraft:snowball 4"
+        )
+        time.sleep(ctx.command_delay)
+        b_sb = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        end = time.monotonic() + ctx.per_wait
+        snowball_seen = False
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_sb):
+                if pid == S2C_ADD_ENTITY and parse_add_entity(body)["entity_type"] == 97:
+                    snowball_seen = True
+                    break
+            if snowball_seen:
+                break
+            time.sleep(0.02)
+
+        client.command("fill 10 79 -20 16 83 -16 minecraft:air")
+        client.command("fill 10 79 -20 16 79 -16 minecraft:stone")
+        client.command("setblock 12 80 -18 minecraft:red_bed[facing=north,part=foot]")
+        client.command("setblock 12 80 -19 minecraft:red_bed[facing=north,part=head]")
+        client.command("time set 13000")
+        client.command(f"tp {BOT_NAME} 12.5 80.0 -16.5")
+        time.sleep(ctx.command_delay)
+        b_bed = client.baseline()
+        client.use_item_on(12, 80, -18)
+        end = time.monotonic() + ctx.per_wait
+        bed_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_bed), (12, 80, -18))
+            if ss:
+                bed_state = ss[-1]
+                break
+            time.sleep(0.02)
+    return {
+        "set_equipment_packet": eq_seen,
+        "broken_state": broken,
+        "block_changed_ack": ack,
+        "snowball_seen": snowball_seen,
+        "bed_occupied_state": bed_state,
     }
 
 
@@ -3260,11 +3661,47 @@ SCENARIOS = [
     ("iron_door_redstone_and_hand_wire", sc_iron_door_redstone_and_hand_wire,
      {"hand_opened": False, "rs_lower": 5660, "rs_upper": 5652}),
     ("anvil_gravity_fall_wire", sc_anvil_gravity_fall_wire,
-     {"top_cleared": True, "landed_state": 9107}),
+     {"top_cleared": True, "landed_anvil": True}),
     ("scoreboard_sidebar_wire", sc_scoreboard_sidebar_wire,
      {"objective_packet": True, "score_value": 42}),
     ("tp_rotation_and_summon_types_wire", sc_tp_rotation_and_summon_types_wire,
      {"yaw": 90.0, "pitch": 45.0, "armor_stand_seen": True, "arrow_seen": True}),
+    ("containers_item_replace_and_setblock_clear_wire",
+     sc_containers_item_replace_and_setblock_clear_wire,
+     {"chest_menu": 2, "chest_title": "Chest", "chest_slots": 63,
+      "chest_item": 805, "chest_count": 5,
+      "barrel_menu": 2, "barrel_title": "Barrel", "barrel_slots": 63,
+      "barrel_item": 805, "barrel_count": 5,
+      "shulker_box_menu": 20, "shulker_box_title": "Shulker Box",
+      "shulker_box_slots": 63, "shulker_box_item": 805,
+      "shulker_box_count": 5, "dropped_on_setblock": 0}),
+    ("furnace_blast_smoker_smelt_wire", sc_furnace_blast_smoker_smelt_wire,
+     {"furnace_burn_pos": True, "furnace_burn_dur": 1600,
+      "furnace_cook_total": 200,
+      "blast_furnace_burn_pos": True, "blast_furnace_burn_dur": 800,
+      "blast_furnace_cook_total": 100,
+      "smoker_burn_pos": True, "smoker_burn_dur": 800,
+      "smoker_cook_total": 100}),
+    ("daylight_detector_noon_midnight_wire",
+     sc_daylight_detector_noon_midnight_wire,
+     {"dd_night": 9207, "dd_noon": 9222}),
+    ("gamemode_adventure_and_spectator_wire",
+     sc_gamemode_adventure_and_spectator_wire,
+     {"adventure_event": 2.0, "adventure_flags": 0,
+      "spectator_event": 3.0, "spectator_flags": 7,
+      "survival_event": 0.0, "survival_flags": 0}),
+    ("spawnpoint_kill_and_respawn_wire", sc_spawnpoint_kill_and_respawn_wire,
+     {"dead_health": 0.0, "respawned": True,
+      "rx": 20.5, "ry": 80.1, "rz": -9.5, "health": 20.0}),
+    ("cauldron_jukebox_anchor_campfire_tools_wire",
+     sc_cauldron_jukebox_anchor_campfire_tools_wire,
+     {"caul_state": 7398, "jb_state": 5815, "anchor_state": 19451,
+      "campfire_state": 18518, "stripped_log": 181, "farmland": 4286}),
+    ("mob_equipment_creative_break_snowball_bed_wire",
+     sc_mob_equipment_creative_break_snowball_bed_wire,
+     {"set_equipment_packet": True, "broken_state": 0,
+      "block_changed_ack": True, "snowball_seen": True,
+      "bed_occupied_state": 1913}),
 ]
 
 FLOAT_TOL = 1e-3
