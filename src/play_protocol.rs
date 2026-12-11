@@ -18666,7 +18666,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
         [p.0, p.1, p.2]
     };
-    let seat = {
+    let (seat, prev_dismount) = {
         let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
         live.registry.register_vehicle(target, kind, at);
         let rider = {
@@ -18674,10 +18674,22 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
             [p.0, p.1, p.2]
         };
         live.registry.register_rider(me.eid, rider);
+        // Vanilla `Entity.startRiding` calls `stopRiding()` before boarding a
+        // different vehicle, emitting an empty `0x5f SetPassengers` for the
+        // vacated mount alongside the new mount's passenger list.
+        let prev = live.registry.vehicle_of.get(&me.eid).copied().filter(|&v| v != target);
+        if prev.is_some() {
+            let _ = live.registry.dismount(me.eid);
+        }
         if live.registry.mount(target, me.eid).is_err() {
+            if let Some(prev_v) = prev {
+                let _ = live.registry.mount(prev_v, me.eid);
+            }
             return false;
         }
-        live.registry.passengers_of(target).len().saturating_sub(1)
+        let seat = live.registry.passengers_of(target).len().saturating_sub(1);
+        let prev_pkt = prev.map(|v| (v, live.registry.encode_set_passengers(v)));
+        (seat, prev_pkt)
     };
     // `Entity.positionRider`: the passenger snaps to its attachment offset and
     // the carry is credited so anti-cheat does not flag the seat move.
@@ -18689,6 +18701,9 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     ac_note_carried_motion(me.eid, [off[0], off[1], off[2]]);
     let packet = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.encode_set_passengers(target);
     broadcast_seen_packet(target, 0x5f, &packet);
+    if let Some((prev_v, prev_pkt)) = prev_dismount {
+        broadcast_seen_packet(prev_v, 0x5f, &prev_pkt);
+    }
     true
 }
 

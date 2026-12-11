@@ -3514,6 +3514,460 @@ def sc_mob_equipment_creative_break_snowball_bed_wire(ctx):
     }
 
 
+def _open_container_snapshot(client, ctx, pos):
+    base = client.baseline()
+    client.use_item_on(*pos, face=1)
+    end = time.monotonic() + ctx.per_wait
+    screen = None
+    content = None
+    props = {}
+    while time.monotonic() < end and client.disconnected is None:
+        for pid, body in client.events_since(base):
+            if pid == S2C_OPEN_SCREEN:
+                screen = parse_open_screen(body)
+            elif pid == S2C_CONTAINER_SET_CONTENT:
+                content = parse_container_set_content(body)
+            elif pid == 0x14 and len(body) >= 5:
+                r = Reader(body)
+                r.number(">B")
+                prop = r.number(">h")
+                val = r.number(">h")
+                props[prop] = val
+        if screen is not None and content is not None:
+            break
+        time.sleep(0.02)
+    if screen is not None:
+        client.send(C2S_CONTAINER_CLOSE, struct.pack(">B", screen["window"]))
+    return screen, content, props
+
+
+def sc_hopper_and_dropper_transfer_wire(ctx):
+    """Chest -> hopper -> chest transfer and redstone-powered dropper -> chest."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("fill 16 79 -24 26 85 -16 minecraft:air")
+        client.command("fill 16 79 -24 26 79 -16 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 19.5 80.0 -18.5")
+        client.command("setblock 18 80 -20 minecraft:chest[facing=south]")
+        client.command("setblock 18 81 -20 minecraft:hopper[facing=down,enabled=true]")
+        client.command("setblock 18 82 -20 minecraft:chest[facing=south]")
+        client.command(
+            "item replace block 18 82 -20 container.0 with minecraft:diamond 5"
+        )
+        client.command("setblock 23 80 -20 minecraft:chest[facing=south]")
+        client.command("setblock 22 80 -20 minecraft:dropper[facing=east]")
+        client.command(
+            "item replace block 22 80 -20 container.0 with minecraft:stone 2"
+        )
+        time.sleep(ctx.command_delay)
+        client.command("setblock 21 80 -20 minecraft:redstone_block")
+        time.sleep(min(1.1, max(0.05, ctx.command_delay * 5.0)))
+        client.command(f"tp {BOT_NAME} 18.5 80.0 -18.5")
+        time.sleep(ctx.command_delay)
+        _, bot_c, _ = _open_container_snapshot(client, ctx, (18, 80, -20))
+        client.command(f"tp {BOT_NAME} 23.5 80.0 -18.5")
+        time.sleep(ctx.command_delay)
+        _, drp_c, _ = _open_container_snapshot(client, ctx, (23, 80, -20))
+        bot_s0 = bot_c["slots"][0] if bot_c and bot_c["slots"] else None
+        drp_s0 = drp_c["slots"][0] if drp_c and drp_c["slots"] else None
+    return {
+        "bottom_chest_has_item": bool(bot_s0 and bot_s0["count"] > 0),
+        "bottom_chest_item": bot_s0["item"] if bot_s0 and bot_s0["count"] > 0 else None,
+        "dropper_target_count": drp_s0["count"] if drp_s0 else None,
+        "dropper_target_item": drp_s0["item"] if drp_s0 and drp_s0["count"] > 0 else None,
+    }
+
+
+def sc_brewing_stand_and_screens_wire(ctx):
+    """Brewing stand active brew progress/fuel (`0x14`) plus anvil, enchanting,
+    and beacon `0x33` translate titles and slot counts."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("fill 16 79 -14 22 83 -10 minecraft:air")
+        client.command("fill 16 79 -14 22 79 -10 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 18.5 80.0 -10.5")
+        client.command("setblock 18 80 -12 minecraft:brewing_stand")
+        client.command(
+            "item replace block 18 80 -12 container.4 with minecraft:blaze_powder 1"
+        )
+        client.command(
+            "item replace block 18 80 -12 container.3 with minecraft:nether_wart 1"
+        )
+        client.command(
+            "item replace block 18 80 -12 container.0 with "
+            'minecraft:potion[minecraft:potion_contents={potion:"minecraft:water"}] 1'
+        )
+        time.sleep(min(0.4, max(0.05, ctx.command_delay * 2.0)))
+        b = client.baseline()
+        client.use_item_on(18, 80, -12, face=1)
+        end = time.monotonic() + ctx.per_wait
+        screen = None
+        content = None
+        props = {}
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == S2C_OPEN_SCREEN:
+                    screen = parse_open_screen(body)
+                elif pid == S2C_CONTAINER_SET_CONTENT:
+                    content = parse_container_set_content(body)
+                elif pid == 0x14 and len(body) >= 5:
+                    r = Reader(body)
+                    r.number(">B")
+                    prop = r.number(">h")
+                    val = r.number(">h")
+                    props[prop] = val
+            if screen and content and 0 in props and 1 in props:
+                break
+            time.sleep(0.02)
+        if screen:
+            client.send(C2S_CONTAINER_CLOSE, struct.pack(">B", screen["window"]))
+    return {
+        "brewing_menu": screen["menu"] if screen else None,
+        "brewing_title": screen["title"] if screen else None,
+        "brewing_slots": len(content["slots"]) if content else None,
+        "brew_time_pos": props.get(0, 0) > 0,
+        "brew_fuel": props.get(1),
+    }
+
+
+def sc_villager_merchant_screen_and_offers_wire(ctx):
+    """Summoned Librarian villager opens `menu=19` with Vanilla's profession
+    translate title (`entity.minecraft.villager.librarian`) and emits `0x2D`
+    MerchantOffers."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("kill @e[type=minecraft:villager]")
+        client.command(f"tp {BOT_NAME} 14.5 80.0 -12.5")
+        client.command("fill 12 79 -16 18 82 -10 minecraft:air")
+        client.command("fill 12 79 -16 18 79 -10 minecraft:stone")
+        time.sleep(ctx.command_delay)
+        b_s = client.baseline()
+        client.command(
+            "summon minecraft:villager 14.5 80.0 -14.5 "
+            '{NoAI:1b,VillagerData:{profession:"minecraft:librarian",level:2,type:"minecraft:plains"}}'
+        )
+        veid = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_s):
+                if pid == S2C_ADD_ENTITY:
+                    e = parse_add_entity(body)
+                    if e["entity_type"] == 113:
+                        veid = e["entity_id"]
+            if veid is not None:
+                break
+            time.sleep(0.02)
+        screen = None
+        offers_seen = False
+        if veid is not None:
+            b_i = client.baseline()
+            client.send(0x16, vint(veid) + vint(0) + vint(0) + b"\x00")
+            end = time.monotonic() + ctx.per_wait
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b_i):
+                    if pid == S2C_OPEN_SCREEN:
+                        screen = parse_open_screen(body)
+                    elif pid == 0x2D:
+                        offers_seen = True
+                if screen and offers_seen:
+                    break
+                time.sleep(0.02)
+            if screen:
+                client.send(C2S_CONTAINER_CLOSE, struct.pack(">B", screen["window"]))
+        client.command("kill @e[type=minecraft:villager]")
+    return {
+        "merchant_menu": screen["menu"] if screen else None,
+        "merchant_title": screen["title"] if screen else None,
+        "offers_packet_seen": offers_seen,
+    }
+
+
+def sc_vehicle_minecart_boat_switch_and_ride_wire(ctx):
+    """Mounting a minecart via `0x16`, switching directly to a boat while still
+    riding (vacating the minecart + boarding the boat via `0x5F`), and `/ride
+    dismount`."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("kill @e[type=minecraft:minecart]")
+        client.command("kill @e[type=minecraft:boat]")
+        client.command("fill 0 79 -24 6 82 -18 minecraft:air")
+        client.command("fill 0 79 -24 6 79 -18 minecraft:stone")
+        client.command("setblock 2 80 -21 minecraft:rail")
+        client.command(f"tp {BOT_NAME} 2.5 80.0 -19.5")
+        time.sleep(ctx.command_delay)
+        b_mc = client.baseline()
+        client.command("summon minecraft:minecart 2.5 80.1 -21.0")
+        mc_eid = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_mc):
+                if pid == S2C_ADD_ENTITY:
+                    e = parse_add_entity(body)
+                    if e["entity_type"] == 69:
+                        mc_eid = e["entity_id"]
+            if mc_eid is not None:
+                break
+            time.sleep(0.02)
+        b_bt = client.baseline()
+        client.command("summon minecraft:boat 3.5 80.1 -21.0")
+        bt_eid = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_bt):
+                if pid == S2C_ADD_ENTITY:
+                    e = parse_add_entity(body)
+                    if e["entity_type"] == 10:
+                        bt_eid = e["entity_id"]
+            if bt_eid is not None:
+                break
+            time.sleep(0.02)
+
+        def _passengers(events):
+            out = []
+            for pid, body in events:
+                if pid == 0x5F:
+                    r = Reader(body)
+                    vid = r.varint()
+                    cnt = r.varint()
+                    out.append((vid, cnt))
+            return out
+
+        mounted_mc = False
+        if mc_eid is not None:
+            b1 = client.baseline()
+            client.send(0x16, vint(mc_eid) + vint(0) + vint(0) + b"\x00")
+            end = time.monotonic() + ctx.per_wait
+            while time.monotonic() < end and client.disconnected is None:
+                if any(v == mc_eid and c > 0 for v, c in _passengers(client.events_since(b1))):
+                    mounted_mc = True
+                    break
+                time.sleep(0.02)
+        switched_boat = False
+        vacated_mc = False
+        if bt_eid is not None:
+            b2 = client.baseline()
+            client.send(0x16, vint(bt_eid) + vint(0) + vint(0) + b"\x00")
+            end = time.monotonic() + ctx.per_wait
+            while time.monotonic() < end and client.disconnected is None:
+                ps = _passengers(client.events_since(b2))
+                if any(v == bt_eid and c > 0 for v, c in ps):
+                    switched_boat = True
+                if any(v == mc_eid and c == 0 for v, c in ps):
+                    vacated_mc = True
+                if switched_boat and vacated_mc:
+                    break
+                time.sleep(0.02)
+        dismounted_boat = False
+        if bt_eid is not None:
+            b3 = client.baseline()
+            client.command(f"ride {BOT_NAME} dismount")
+            end = time.monotonic() + ctx.per_wait
+            while time.monotonic() < end and client.disconnected is None:
+                if any(v == bt_eid and c == 0 for v, c in _passengers(client.events_since(b3))):
+                    dismounted_boat = True
+                    break
+                time.sleep(0.02)
+        client.command("kill @e[type=minecraft:minecart]")
+        client.command("kill @e[type=minecraft:boat]")
+    return {
+        "mounted_minecart": mounted_mc,
+        "switched_to_boat": switched_boat,
+        "vacated_minecart": vacated_mc,
+        "dismounted_boat": dismounted_boat,
+    }
+
+
+def sc_armor_stand_equipment_and_item_frame_wire(ctx):
+    """`summon armor_stand` (`3`) + `/item replace entity` emits `0x5B`, and
+    `summon item_frame` (`60`) with NBT Item emits `0x58` metadata."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command("kill @e[type=minecraft:armor_stand]")
+        client.command("kill @e[type=minecraft:item_frame]")
+        client.command(f"tp {BOT_NAME} 10.5 80.0 -18.5")
+        client.command("setblock 10 80 -21 minecraft:stone")
+        time.sleep(ctx.command_delay)
+        b_as = client.baseline()
+        client.command("summon minecraft:armor_stand 12.5 80.0 -20.5")
+        as_seen = False
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_as):
+                if pid == S2C_ADD_ENTITY and parse_add_entity(body)["entity_type"] == 3:
+                    as_seen = True
+                    break
+            if as_seen:
+                break
+            time.sleep(0.02)
+        b_eq = client.baseline()
+        client.command(
+            "item replace entity @e[type=minecraft:armor_stand,limit=1] "
+            "armor.head with minecraft:diamond_helmet 1"
+        )
+        as_eq = False
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == 0x5B for pid, _ in client.events_since(b_eq)):
+                as_eq = True
+                break
+            time.sleep(0.02)
+        b_if = client.baseline()
+        client.command(
+            "summon minecraft:item_frame 10.5 80.5 -20.0 "
+            '{Facing:3b,Item:{id:"minecraft:diamond",count:1}}'
+        )
+        if_seen = False
+        if_meta = False
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_if):
+                if pid == S2C_ADD_ENTITY and parse_add_entity(body)["entity_type"] == 60:
+                    if_seen = True
+                elif pid == S2C_SET_ENTITY_DATA:
+                    if_meta = True
+            if if_seen and if_meta:
+                break
+            time.sleep(0.02)
+        client.command("kill @e[type=minecraft:armor_stand]")
+        client.command("kill @e[type=minecraft:item_frame]")
+    return {
+        "armor_stand_spawned": as_seen,
+        "armor_stand_eq": as_eq,
+        "item_frame_spawned": if_seen,
+        "item_frame_meta": if_meta,
+    }
+
+
+def sc_flower_pot_lectern_and_dragon_egg_wire(ctx):
+    """Flower pot + poppy (`8579`), lectern + writable_book (`18455`), and
+    dragon_egg right-click teleport (clears origin to air `0`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {BOT_NAME}")
+        client.command("fill -14 79 -26 -6 83 -20 minecraft:air")
+        client.command("fill -14 79 -26 -6 79 -20 minecraft:stone")
+        client.command(f"clear {BOT_NAME}")
+        client.command("setblock -12 80 -23 minecraft:flower_pot")
+        client.command(f"tp {BOT_NAME} -12.5 80.0 -21.5")
+        client.command(
+            f"item replace entity {BOT_NAME} weapon.mainhand with minecraft:poppy 1"
+        )
+        time.sleep(ctx.command_delay)
+        b1 = client.baseline()
+        client.use_item_on(-12, 80, -23, face=1)
+        pot_state = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b1), (-12, 80, -23))
+            if ss:
+                pot_state = ss[-1]
+                break
+            time.sleep(0.02)
+        client.command("setblock -8 80 -23 minecraft:lectern[facing=south,has_book=false]")
+        client.command(f"tp {BOT_NAME} -8.5 80.0 -21.5")
+        client.command(
+            f"item replace entity {BOT_NAME} weapon.mainhand with minecraft:writable_book 1"
+        )
+        time.sleep(ctx.command_delay)
+        b2 = client.baseline()
+        client.use_item_on(-8, 80, -23, face=1)
+        lectern_state = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b2), (-8, 80, -23))
+            if ss:
+                lectern_state = ss[-1]
+                break
+            time.sleep(0.02)
+        client.command("setblock -10 80 -23 minecraft:dragon_egg")
+        client.command(f"tp {BOT_NAME} -10.5 80.0 -21.5")
+        client.command(f"clear {BOT_NAME}")
+        time.sleep(ctx.command_delay)
+        b3 = client.baseline()
+        client.use_item_on(-10, 80, -23, face=1)
+        egg_cleared = False
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b3), (-10, 80, -23))
+            if ss and ss[-1] == 0:
+                egg_cleared = True
+                break
+            time.sleep(0.02)
+    return {
+        "pot_state": pot_state,
+        "lectern_state": lectern_state,
+        "dragon_egg_teleported": egg_cleared,
+    }
+
+
+def sc_clone_filtered_fill_replace_and_end_dim_wire(ctx):
+    """`fill ... replace`, `clone ... filtered`, and `/execute in
+    minecraft:the_end run tp` emitting `0x47 Respawn`."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {BOT_NAME}")
+        client.command(f"tp {BOT_NAME} 26.5 80.0 -10.5")
+        client.command("fill 24 79 -14 32 82 -8 minecraft:air")
+        client.command("fill 24 79 -14 32 79 -8 minecraft:stone")
+        client.command("setblock 25 80 -12 minecraft:stone")
+        client.command("setblock 26 80 -12 minecraft:dirt")
+        client.command("setblock 27 80 -12 minecraft:stone")
+        time.sleep(ctx.command_delay)
+        b1 = client.baseline()
+        client.command(
+            "fill 25 80 -12 27 80 -12 minecraft:gold_block replace minecraft:stone"
+        )
+        end = time.monotonic() + ctx.per_wait
+        s25 = s26 = s27 = []
+        while time.monotonic() < end and client.disconnected is None:
+            ev1 = client.events_since(b1)
+            s25 = _block_states_at(ev1, (25, 80, -12))
+            s26 = _block_states_at(ev1, (26, 80, -12))
+            s27 = _block_states_at(ev1, (27, 80, -12))
+            if s25 and s27:
+                break
+            time.sleep(0.02)
+        b2 = client.baseline()
+        client.command(
+            "clone 25 80 -12 27 80 -12 25 80 -10 filtered minecraft:gold_block"
+        )
+        end = time.monotonic() + ctx.per_wait
+        c25 = c26 = c27 = []
+        while time.monotonic() < end and client.disconnected is None:
+            ev2 = client.events_since(b2)
+            c25 = _block_states_at(ev2, (25, 80, -10))
+            c26 = _block_states_at(ev2, (26, 80, -10))
+            c27 = _block_states_at(ev2, (27, 80, -10))
+            if c25 and c27:
+                break
+            time.sleep(0.02)
+        b3 = client.baseline()
+        client.command(f"execute in minecraft:the_end run tp {BOT_NAME} 0.5 70.0 0.5")
+        end_respawn = False
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            if any(pid == 0x47 for pid, _ in client.events_since(b3)):
+                end_respawn = True
+                break
+            time.sleep(0.02)
+        client.command(f"execute in minecraft:overworld run tp {BOT_NAME} 0.5 80.0 0.5")
+        time.sleep(ctx.command_delay)
+    return {
+        "fill_25": s25[-1] if s25 else None,
+        "fill_26_unchanged": not bool(s26),
+        "fill_27": s27[-1] if s27 else None,
+        "clone_25": c25[-1] if c25 else None,
+        "clone_26_unchanged": not bool(c26),
+        "clone_27": c27[-1] if c27 else None,
+        "end_respawn_seen": end_respawn,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -3702,6 +4156,36 @@ SCENARIOS = [
      {"set_equipment_packet": True, "broken_state": 0,
       "block_changed_ack": True, "snowball_seen": True,
       "bed_occupied_state": 1913}),
+    ("hopper_and_dropper_transfer_wire",
+     sc_hopper_and_dropper_transfer_wire,
+     {"bottom_chest_has_item": True, "bottom_chest_item": 805,
+      "dropper_target_count": 1, "dropper_target_item": 1}),
+    ("brewing_stand_and_screens_wire",
+     sc_brewing_stand_and_screens_wire,
+     {"brewing_menu": 11, "brewing_title": "translate:container.brewing()",
+      "brewing_slots": 41, "brew_time_pos": True, "brew_fuel": 19}),
+    ("villager_merchant_screen_and_offers_wire",
+     sc_villager_merchant_screen_and_offers_wire,
+     {"merchant_menu": 19,
+      "merchant_title": "translate:entity.minecraft.villager.librarian()",
+      "offers_packet_seen": True}),
+    ("vehicle_minecart_boat_switch_and_ride_wire",
+     sc_vehicle_minecart_boat_switch_and_ride_wire,
+     {"mounted_minecart": True, "switched_to_boat": True,
+      "vacated_minecart": True, "dismounted_boat": True}),
+    ("armor_stand_equipment_and_item_frame_wire",
+     sc_armor_stand_equipment_and_item_frame_wire,
+     {"armor_stand_spawned": True, "armor_stand_eq": True,
+      "item_frame_spawned": True, "item_frame_meta": True}),
+    ("flower_pot_lectern_and_dragon_egg_wire",
+     sc_flower_pot_lectern_and_dragon_egg_wire,
+     {"pot_state": 8579, "lectern_state": 18455,
+      "dragon_egg_teleported": True}),
+    ("clone_filtered_fill_replace_and_end_dim_wire",
+     sc_clone_filtered_fill_replace_and_end_dim_wire,
+     {"fill_25": 2091, "fill_26_unchanged": True, "fill_27": 2091,
+      "clone_25": 2091, "clone_26_unchanged": True, "clone_27": 2091,
+      "end_respawn_seen": True}),
 ]
 
 FLOAT_TOL = 1e-3

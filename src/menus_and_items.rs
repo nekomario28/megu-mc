@@ -19732,30 +19732,60 @@ impl LiveMenu {
         }
     }
 
-    fn screen_title_key(&self, anchor: Option<DimBlockPos>) -> Option<&'static str> {
+    fn screen_title_key(&self, anchor: Option<DimBlockPos>) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
         match self {
-            Self::Anvil(_) => Some("container.repair"),
-            Self::Beacon(_) => Some("container.beacon"),
-            Self::Brewing => Some("container.brewing"),
-            Self::Crafter => Some("container.crafter"),
-            Self::Enchanting(_) => Some("container.enchant"),
-            Self::Smithing(_) => Some("container.upgrade"),
-            Self::Stonecutter(_) => Some("container.stonecutter"),
-            Self::Grindstone(_) => Some("container.grindstone_title"),
-            Self::Loom(_) => Some("container.loom"),
-            Self::Cartography(_) => Some("container.cartography_table"),
-            Self::Container(BlockMenu::Hopper) => Some("container.hopper"),
+            Self::Anvil(_) => Some(Cow::Borrowed("container.repair")),
+            Self::Beacon(_) => Some(Cow::Borrowed("container.beacon")),
+            Self::Brewing => Some(Cow::Borrowed("container.brewing")),
+            Self::Crafter => Some(Cow::Borrowed("container.crafter")),
+            Self::Enchanting(_) => Some(Cow::Borrowed("container.enchant")),
+            Self::Smithing(_) => Some(Cow::Borrowed("container.upgrade")),
+            Self::Stonecutter(_) => Some(Cow::Borrowed("container.stonecutter")),
+            Self::Grindstone(_) => Some(Cow::Borrowed("container.grindstone_title")),
+            Self::Loom(_) => Some(Cow::Borrowed("container.loom")),
+            Self::Cartography(_) => Some(Cow::Borrowed("container.cartography_table")),
+            Self::Merchant(eid, _) => {
+                let is_trader = live_wandering_traders()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(eid);
+                if is_trader {
+                    return Some(Cow::Borrowed("entity.minecraft.wandering_trader"));
+                }
+                let key = live_villagers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(eid)
+                    .map(|villager| match villager.profession_key() {
+                        VillagerProfessionKey::Vanilla(prof) => {
+                            format!("entity.minecraft.villager.{}", prof.id())
+                        }
+                        VillagerProfessionKey::Mod(id) => match id.split_once(':') {
+                            Some(("minecraft", path)) => {
+                                format!("entity.minecraft.villager.{path}")
+                            }
+                            Some((ns, path)) => {
+                                format!("entity.minecraft.villager.{ns}.{path}")
+                            }
+                            None => format!("entity.minecraft.villager.{id}"),
+                        },
+                    })
+                    .unwrap_or_else(|| "entity.minecraft.villager.none".to_string());
+                Some(Cow::Owned(key))
+            }
+            Self::Container(BlockMenu::Hopper) => Some(Cow::Borrowed("container.hopper")),
             Self::Container(BlockMenu::Dispenser) => {
                 let is_dropper = anchor
                     .zip(breg())
                     .is_some_and(|((dim, x, y, z), reg)| {
                         reg.name_of(block_at_dim(dim, x, y, z)) == "minecraft:dropper"
                     });
-                Some(if is_dropper {
+                Some(Cow::Borrowed(if is_dropper {
                     "container.dropper"
                 } else {
                     "container.dispenser"
-                })
+                }))
             }
             _ => None,
         }
@@ -20177,7 +20207,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
     write_varint(&mut packet, i64::from(id));
     write_varint(&mut packet, kind);
     if let Some(key) = session.menu.screen_title_key(session.anchor) {
-        packet.extend_from_slice(&translate_component_nbt(key));
+        packet.extend_from_slice(&translate_component_nbt(&key));
     } else {
         packet.extend_from_slice(&chat_nbt(title));
     }

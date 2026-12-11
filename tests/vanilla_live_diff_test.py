@@ -139,6 +139,14 @@ def _summon(text, session):
         etype = 3
     elif ":arrow" in text:
         etype = 4
+    elif ":villager" in text:
+        etype = 113
+    elif ":minecart" in text:
+        etype = 69
+    elif ":boat" in text:
+        etype = 10
+    elif ":item_frame" in text:
+        etype = 60
     else:
         return []
     name = None
@@ -155,6 +163,8 @@ def _summon(text, session):
     rel = text.split(" ", 2)[2].split(" ", 1)[0]
     x = 8.0 + (float(rel[1:]) if rel.startswith("~") and len(rel) > 1 else 0.0)
     out = [(0x01, _add_entity_body(eid, etype, x=x))]
+    if etype == 60:
+        out.append((0x58, vld.vint(eid) + b"\xff"))
     if name is not None and not (name == "jeb_" and "no_jeb" in session.flaws):
         out.append((0x58, _name_meta_body(eid, name, with_visible=with_visible,
                                           no_ai=no_ai)))
@@ -474,8 +484,26 @@ def command_responses(text, session):
     if text == f"kill {vld.BOT_NAME}":
         return [(0x5D, struct.pack(">f", 0.0) + vld.vint(20)
                  + struct.pack(">f", 5.0))]
-    if text.startswith("item replace entity @e[type=minecraft:zombie"):
+    if text.startswith("item replace entity @e[type=minecraft:zombie") or text.startswith("item replace entity @e[type=minecraft:armor_stand"):
         return [(0x5B, vld.vint(1) + b"\x00" + _slot_body(811, 1))]
+    if text == "fill 25 80 -12 27 80 -12 minecraft:gold_block replace minecraft:stone":
+        return [
+            (0x09, _pos_body(25, 80, -12) + vld.vint(2091)),
+            (0x09, _pos_body(27, 80, -12) + vld.vint(2091)),
+        ]
+    if text == "clone 25 80 -12 27 80 -12 25 80 -10 filtered minecraft:gold_block":
+        return [
+            (0x09, _pos_body(25, 80, -10) + vld.vint(2091)),
+            (0x09, _pos_body(27, 80, -10) + vld.vint(2091)),
+        ]
+    if text.startswith("execute in minecraft:the_end run tp "):
+        return [(0x47, b"\x00")]
+    if text == f"ride {vld.BOT_NAME} dismount":
+        mounted = getattr(session, "mounted_vehicle", None)
+        if mounted is not None:
+            session.mounted_vehicle = None
+            return [(0x5F, vld.vint(mounted) + vld.vint(0))]
+        return []
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
@@ -688,6 +716,32 @@ class MockServer:
                     conn.sendall(_frame(0x09, _pos_body(-4, 79, -18) + vld.vint(4286)))
                 elif pos == (12, 80, -18):
                     conn.sendall(_frame(0x09, _pos_body(12, 80, -18) + vld.vint(1913)))
+                elif pos == (18, 80, -20):
+                    session.window = 17
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=17, menu=2, title_key="container.chest")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=17, slots=63, slot0=(805, 1))))
+                elif pos == (23, 80, -20):
+                    session.window = 18
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=18, menu=2, title_key="container.chest")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=18, slots=63, slot0=(1, 1))))
+                elif pos == (18, 80, -12):
+                    session.window = 19
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=19, menu=11, title_key="container.brewing")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=19, slots=41)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", 19, 0, 395)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", 19, 1, 19)))
+                elif pos == (-12, 80, -23):
+                    conn.sendall(_frame(0x09, _pos_body(-12, 80, -23) + vld.vint(8579)))
+                elif pos == (-8, 80, -23):
+                    conn.sendall(_frame(0x09, _pos_body(-8, 80, -23) + vld.vint(18455)))
+                elif pos == (-10, 80, -23):
+                    conn.sendall(_frame(0x09, _pos_body(-10, 80, -23) + vld.vint(0)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -697,6 +751,22 @@ class MockServer:
                     session.window = 1
                     conn.sendall(_frame(0x33, _open_screen_body()))
                     conn.sendall(_frame(0x13, _container_content_body(slot0=slot0)))
+            elif pid == 0x16:                        # interact entity
+                rd = vld.Reader(body)
+                target = rd.varint()
+                info = session.alive.get(target, {})
+                if info.get("type") == 113:
+                    session.window = 20
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=20, menu=19,
+                        title_key="entity.minecraft.villager.librarian")))
+                    conn.sendall(_frame(0x2D, vld.vint(20) + b"\x00"))
+                elif info.get("type") in (69, 10):
+                    prev = getattr(session, "mounted_vehicle", None)
+                    session.mounted_vehicle = target
+                    conn.sendall(_frame(0x5F, vld.vint(target) + vld.vint(1) + vld.vint(1)))
+                    if prev is not None and prev != target:
+                        conn.sendall(_frame(0x5F, vld.vint(prev) + vld.vint(0)))
             elif pid == 0x09:                        # client_command perform_respawn
                 conn.sendall(_frame(0x47, b"\x00"))
                 conn.sendall(_frame(0x40, _position_body(20.5, 80.1, -9.5, teleport_id=43)))
@@ -954,7 +1024,14 @@ class DifferentialTest(unittest.TestCase):
             "gamemode_adventure_and_spectator_wire",
             "spawnpoint_kill_and_respawn_wire",
             "cauldron_jukebox_anchor_campfire_tools_wire",
-            "mob_equipment_creative_break_snowball_bed_wire"])
+            "mob_equipment_creative_break_snowball_bed_wire",
+            "hopper_and_dropper_transfer_wire",
+            "brewing_stand_and_screens_wire",
+            "villager_merchant_screen_and_offers_wire",
+            "vehicle_minecart_boat_switch_and_ride_wire",
+            "armor_stand_equipment_and_item_frame_wire",
+            "flower_pot_lectern_and_dragon_egg_wire",
+            "clone_filtered_fill_replace_and_end_dim_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -963,12 +1040,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 63)
-        self.assertEqual(report["total"], 63)
+        self.assertEqual(report["matched"], 70)
+        self.assertEqual(report["total"], 70)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 63, repr(report["results"]))
+        self.assertEqual(report["matched"], 70, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -986,7 +1063,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 59)
+        self.assertEqual(report["matched"], 66)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
