@@ -7074,6 +7074,27 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     touched += 1;
                 }
             }
+            if touched == 1 {
+                let single_target = targets
+                    .first()
+                    .and_then(|t| cls_snap.iter().find(|c| c.eid.to_string() == *t).map(|c| c.name.as_str()))
+                    .unwrap_or_else(|| args.get(1).copied().unwrap_or(""));
+                command_feedback_translate(
+                    "commands.effect.give.success.single",
+                    vec![
+                        ExecTag::String(NbtString::text(args.get(2).copied().unwrap_or(""))),
+                        ExecTag::String(NbtString::text(single_target)),
+                    ],
+                );
+            } else if touched > 1 {
+                command_feedback_translate(
+                    "commands.effect.give.success.multiple",
+                    vec![
+                        ExecTag::String(NbtString::text(args.get(2).copied().unwrap_or(""))),
+                        ExecTag::String(NbtString::text(&touched.to_string())),
+                    ],
+                );
+            }
             format!("Applied effect to {} target(s)", touched)
         }
         "clear" => {
@@ -7102,6 +7123,41 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                         rx.push(((*c).clone(), remove_effect_pkt(c.eid, id)));
                     }
                     touched += 1;
+                }
+            }
+            if touched == 1 {
+                let single_target = targets
+                    .first()
+                    .and_then(|t| cls_snap.iter().find(|c| c.eid.to_string() == *t).map(|c| c.name.as_str()))
+                    .unwrap_or_else(|| args.get(1).copied().unwrap_or(""));
+                if want.is_some() {
+                    command_feedback_translate(
+                        "commands.effect.clear.specific.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(ename)),
+                            ExecTag::String(NbtString::text(single_target)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.effect.clear.everything.success.single",
+                        vec![ExecTag::String(NbtString::text(single_target))],
+                    );
+                }
+            } else if touched > 1 {
+                if want.is_some() {
+                    command_feedback_translate(
+                        "commands.effect.clear.specific.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(ename)),
+                            ExecTag::String(NbtString::text(&touched.to_string())),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.effect.clear.everything.success.multiple",
+                        vec![ExecTag::String(NbtString::text(&touched.to_string()))],
+                    );
                 }
             }
             format!("Cleared effects from {} target(s)", touched)
@@ -7163,9 +7219,11 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
         None => None,
     };
     let mut removed = 0i64;
+    let mut matched_players: Vec<String> = Vec::new();
     let cls: Vec<Arc<Client>> = client_snapshot();
     for t in &targets {
         if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
+            matched_players.push(c.name.clone());
             let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<i16> = inv
                 .iter()
@@ -7216,6 +7274,23 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
         }
     }
     record_command_result(removed.min(i64::from(i32::MAX)) as i32);
+    if matched_players.len() == 1 {
+        command_feedback_translate(
+            "commands.clear.success.single",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players[0])),
+            ],
+        );
+    } else if matched_players.len() > 1 {
+        command_feedback_translate(
+            "commands.clear.success.multiple",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players.len().to_string())),
+            ],
+        );
+    }
     format!("Cleared {} item(s)", removed)
 }
 

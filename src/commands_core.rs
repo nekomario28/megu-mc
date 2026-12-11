@@ -2969,6 +2969,27 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
             }
             let applied_count = player_touched + touched;
             record_command_result(applied_count as i32);
+            if applied_count == 1 {
+                let single_target = targets
+                    .first()
+                    .and_then(|t| cls.iter().find(|c| c.eid.to_string() == *t).map(|c| c.name.as_str()))
+                    .unwrap_or_else(|| args.get(1).copied().unwrap_or(""));
+                command_feedback_translate(
+                    "commands.effect.give.success.single",
+                    vec![
+                        ExecTag::String(NbtString::text(args.get(2).copied().unwrap_or(""))),
+                        ExecTag::String(NbtString::text(single_target)),
+                    ],
+                );
+            } else if applied_count > 1 {
+                command_feedback_translate(
+                    "commands.effect.give.success.multiple",
+                    vec![
+                        ExecTag::String(NbtString::text(args.get(2).copied().unwrap_or(""))),
+                        ExecTag::String(NbtString::text(&applied_count.to_string())),
+                    ],
+                );
+            }
             format!("Applied effect to {} target(s)", applied_count)
         }
         "clear" => {
@@ -3019,6 +3040,41 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                 .count();
             let cleared_count = player_touched + touched;
             record_command_result(cleared_count as i32);
+            if cleared_count == 1 {
+                let single_target = targets
+                    .first()
+                    .and_then(|t| cls.iter().find(|c| c.eid.to_string() == *t).map(|c| c.name.as_str()))
+                    .unwrap_or_else(|| args.get(1).copied().unwrap_or(""));
+                if want.is_some() {
+                    command_feedback_translate(
+                        "commands.effect.clear.specific.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(ename)),
+                            ExecTag::String(NbtString::text(single_target)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.effect.clear.everything.success.single",
+                        vec![ExecTag::String(NbtString::text(single_target))],
+                    );
+                }
+            } else if cleared_count > 1 {
+                if want.is_some() {
+                    command_feedback_translate(
+                        "commands.effect.clear.specific.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(ename)),
+                            ExecTag::String(NbtString::text(&cleared_count.to_string())),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.effect.clear.everything.success.multiple",
+                        vec![ExecTag::String(NbtString::text(&cleared_count.to_string()))],
+                    );
+                }
+            }
             format!(
                 "Cleared effects from {} target(s)",
                 cleared_count
@@ -3634,9 +3690,11 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
         None => None,
     };
     let mut removed = 0i64;
+    let mut matched_players: Vec<String> = Vec::new();
     let cls: Vec<Arc<Client>> = client_snapshot();
     for t in &targets {
         if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
+            matched_players.push(c.name.clone());
             let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<i16> = inv
                 .iter()
@@ -3693,6 +3751,23 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
         }
     }
     record_command_result(removed.min(i64::from(i32::MAX)) as i32);
+    if matched_players.len() == 1 {
+        command_feedback_translate(
+            "commands.clear.success.single",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players[0])),
+            ],
+        );
+    } else if matched_players.len() > 1 {
+        command_feedback_translate(
+            "commands.clear.success.multiple",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players.len().to_string())),
+            ],
+        );
+    }
     format!("Cleared {} item(s)", removed)
 }
 
@@ -4846,6 +4921,7 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         return "No score holders found".into();
     }
     let mut replies = Vec::new();
+    let mut ok_count = 0usize;
     let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
     for holder in &holders {
         args[2] = holder;
@@ -4853,7 +4929,149 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
             if let Some(from) = from {
                 args[5] = from;
             }
-            replies.push(apply_scoreboard_command(&mut board, &args).unwrap_or_else(|err| err));
+            match apply_scoreboard_command(&mut board, &args) {
+                Ok(msg) => {
+                    ok_count += 1;
+                    replies.push(msg);
+                }
+                Err(err) => replies.push(err),
+            }
+        }
+    }
+    if ok_count > 0 {
+        let single = holders.len() == 1;
+        let first_holder = holders[0].as_str();
+        let count_str = holders.len().to_string();
+        match args.as_slice() {
+            ["players", "set", _, objective, value] => {
+                if single {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.set.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(first_holder)),
+                            ExecTag::String(NbtString::text(value)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.set.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(&count_str)),
+                            ExecTag::String(NbtString::text(value)),
+                        ],
+                    );
+                }
+            }
+            ["players", op @ ("add" | "remove"), _, objective, amount] => {
+                let verb = if *op == "add" { "add" } else { "remove" };
+                if single {
+                    let now = board.get(first_holder, objective).unwrap_or(0).to_string();
+                    command_feedback_translate(
+                        &format!("commands.scoreboard.players.{verb}.success.single"),
+                        vec![
+                            ExecTag::String(NbtString::text(amount)),
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(first_holder)),
+                            ExecTag::String(NbtString::text(&now)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        &format!("commands.scoreboard.players.{verb}.success.multiple"),
+                        vec![
+                            ExecTag::String(NbtString::text(amount)),
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(&count_str)),
+                        ],
+                    );
+                }
+            }
+            ["players", "get", _, objective] => {
+                let score = board.get(first_holder, objective).unwrap_or(0).to_string();
+                command_feedback_translate(
+                    "commands.scoreboard.players.get.success",
+                    vec![
+                        ExecTag::String(NbtString::text(first_holder)),
+                        ExecTag::String(NbtString::text(&score)),
+                        ExecTag::String(NbtString::text(objective)),
+                    ],
+                );
+            }
+            ["players", "reset", _, objective] => {
+                if single {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.reset.specific.single",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(first_holder)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.reset.specific.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(&count_str)),
+                        ],
+                    );
+                }
+            }
+            ["players", "reset", _] => {
+                if single {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.reset.all.single",
+                        vec![ExecTag::String(NbtString::text(first_holder))],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.reset.all.multiple",
+                        vec![ExecTag::String(NbtString::text(&count_str))],
+                    );
+                }
+            }
+            ["players", "enable", _, objective] => {
+                if single {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.enable.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(first_holder)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.enable.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(objective)),
+                            ExecTag::String(NbtString::text(&count_str)),
+                        ],
+                    );
+                }
+            }
+            ["players", "operation", _, target_obj, _, _, _] => {
+                if single {
+                    let now = board.get(first_holder, target_obj).unwrap_or(0).to_string();
+                    command_feedback_translate(
+                        "commands.scoreboard.players.operation.success.single",
+                        vec![
+                            ExecTag::String(NbtString::text(target_obj)),
+                            ExecTag::String(NbtString::text(first_holder)),
+                            ExecTag::String(NbtString::text(&now)),
+                        ],
+                    );
+                } else {
+                    command_feedback_translate(
+                        "commands.scoreboard.players.operation.success.multiple",
+                        vec![
+                            ExecTag::String(NbtString::text(target_obj)),
+                            ExecTag::String(NbtString::text(&count_str)),
+                        ],
+                    );
+                }
+            }
+            _ => {}
         }
     }
     replies.join("; ")
@@ -6726,6 +6944,15 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         // (`commands.clone.success`) report the number of blocks they changed;
         // that count is the command's result.
         record_command_result(count as i32);
+        let translate_key = if cmd == "fill" {
+            "commands.fill.success"
+        } else {
+            "commands.clone.success"
+        };
+        command_feedback_translate(
+            translate_key,
+            vec![ExecTag::String(NbtString::text(&count.to_string()))],
+        );
         Ok(format!("Successfully {action} {count} block(s)"))
     })
 }
@@ -10594,6 +10821,51 @@ fn run_teleport_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -
     }
     // `/tp` reports the number of entities it moved.
     record_command_result(n.min(i32::MAX as usize) as i32);
+    if n > 0 {
+        let mover_label = match movers.first() {
+            Some(TpMover::Player(c)) => c.name.as_str(),
+            _ => "entity",
+        };
+        if dest.len() == 1 {
+            if n == 1 {
+                command_feedback_translate(
+                    "commands.teleport.success.entity.single",
+                    vec![
+                        ExecTag::String(NbtString::text(mover_label)),
+                        ExecTag::String(NbtString::text(dest[0])),
+                    ],
+                );
+            } else {
+                command_feedback_translate(
+                    "commands.teleport.success.entity.multiple",
+                    vec![
+                        ExecTag::String(NbtString::text(&n.to_string())),
+                        ExecTag::String(NbtString::text(dest[0])),
+                    ],
+                );
+            }
+        } else if n == 1 {
+            command_feedback_translate(
+                "commands.teleport.success.location.single",
+                vec![
+                    ExecTag::String(NbtString::text(mover_label)),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[0]))),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[1]))),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[2]))),
+                ],
+            );
+        } else {
+            command_feedback_translate(
+                "commands.teleport.success.location.multiple",
+                vec![
+                    ExecTag::String(NbtString::text(&n.to_string())),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[0]))),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[1]))),
+                    ExecTag::String(NbtString::text(&format!("{:.6}", dest_pos[2]))),
+                ],
+            );
+        }
+    }
     format!("Teleported {} target(s)", n)
 }
 
@@ -12577,6 +12849,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 WORLD_TIME.store(v, Ordering::Relaxed);
                 broadcast_world_time();
                 record_command_result(v.min(i32::MAX as u64) as i32);
+                command_feedback_translate(
+                    "commands.time.set",
+                    vec![ExecTag::String(NbtString::text(&v.to_string()))],
+                );
                 format!("Set time to {}", v)
             } else if matches!(args.first().copied(), Some("query") | Some("get")) {
                 // Vanilla reports the queried value as the command's result, so
@@ -12607,6 +12883,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     };
                     set_difficulty(d);
                     record_command_result(i32::from(d));
+                    command_feedback_translate(
+                        "commands.difficulty.success",
+                        vec![ExecTag::String(NbtString::text(label))],
+                    );
                     format!("The difficulty has been set to {label}")
                 }
                 "" => {
@@ -12913,6 +13193,22 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     }
                 }
                 record_command_result(updated);
+                if updated == 1 {
+                    if me.is_some_and(|m| m.name == last_name) {
+                        command_feedback_translate(
+                            "commands.gamemode.success.self",
+                            vec![ExecTag::String(NbtString::text(gm))],
+                        );
+                    } else {
+                        command_feedback_translate(
+                            "commands.gamemode.success.other",
+                            vec![
+                                ExecTag::String(NbtString::text(&last_name)),
+                                ExecTag::String(NbtString::text(gm)),
+                            ],
+                        );
+                    }
+                }
                 return match updated {
                     0 => "No player found".into(),
                     1 => format!("Set {}'s gamemode to {}", last_name, gm),
@@ -12933,6 +13229,20 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 Some(c) => {
                     apply_player_gamemode(&c, mode);
                     record_command_result(1);
+                    if me.is_some_and(|m| m.eid == c.eid) {
+                        command_feedback_translate(
+                            "commands.gamemode.success.self",
+                            vec![ExecTag::String(NbtString::text(gm))],
+                        );
+                    } else {
+                        command_feedback_translate(
+                            "commands.gamemode.success.other",
+                            vec![
+                                ExecTag::String(NbtString::text(&c.name)),
+                                ExecTag::String(NbtString::text(gm)),
+                            ],
+                        );
+                    }
                     format!("Set {}'s gamemode to {}", c.name, gm)
                 }
                 None => "player only".into(),
@@ -13143,6 +13453,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     );
                 }
             }
+            command_feedback_translate(
+                "commands.setblock.success",
+                vec![
+                    ExecTag::String(NbtString::text(&x.to_string())),
+                    ExecTag::String(NbtString::text(&y.to_string())),
+                    ExecTag::String(NbtString::text(&z.to_string())),
+                ],
+            );
             format!("Set block at {} {} {} in {}", x, y, z, dim.dimension_id())
         }
         "summon" => {
@@ -13645,8 +13963,29 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             drop(cls);
             for n in &gave_names { adv_event(n, "inventory_changed", None); }
             record_command_result(gave);
-            format!("Gave {} x{} to {} target(s)", item_name,
-                args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1), gave)
+            let qty = args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1);
+            if gave == 1 {
+                command_feedback_translate(
+                    "commands.give.success.single",
+                    vec![
+                        ExecTag::String(NbtString::text(&qty.to_string())),
+                        ExecTag::String(NbtString::text(item_name)),
+                        ExecTag::String(NbtString::text(
+                            gave_names.first().map(String::as_str).unwrap_or(""),
+                        )),
+                    ],
+                );
+            } else if gave > 1 {
+                command_feedback_translate(
+                    "commands.give.success.multiple",
+                    vec![
+                        ExecTag::String(NbtString::text(&qty.to_string())),
+                        ExecTag::String(NbtString::text(item_name)),
+                        ExecTag::String(NbtString::text(&gave.to_string())),
+                    ],
+                );
+            }
+            format!("Gave {} x{} to {} target(s)", item_name, qty, gave)
             }
             }
         }
@@ -14205,6 +14544,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // the flags/timers, mirrors the persisted RAINING/THUNDERING timers
             // and sends the level + transition game events.
             weather_command_apply(w, dur);
+            let weather_key = match w {
+                "clear" => "commands.weather.set.clear",
+                "rain" => "commands.weather.set.rain",
+                _ => "commands.weather.set.thunder",
+            };
+            command_feedback_translate(weather_key, Vec::new());
             format!("Weather: {}", w)
         }
         "function" => {
@@ -14802,11 +15147,13 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         None => None,
     };
     let mut removed = 0i64;
+    let mut matched_players: Vec<String> = Vec::new();
     let cls = client_snapshot();
     for t in &targets {
         let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else {
             continue;
         };
+        matched_players.push(c.name.clone());
         let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<i16> = inv
             .iter()
@@ -14857,6 +15204,23 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         }
     }
     record_command_result(removed.min(i64::from(i32::MAX)) as i32);
+    if matched_players.len() == 1 {
+        command_feedback_translate(
+            "commands.clear.success.single",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players[0])),
+            ],
+        );
+    } else if matched_players.len() > 1 {
+        command_feedback_translate(
+            "commands.clear.success.multiple",
+            vec![
+                ExecTag::String(NbtString::text(&removed.to_string())),
+                ExecTag::String(NbtString::text(&matched_players.len().to_string())),
+            ],
+        );
+    }
     format!("Cleared {} item(s)", removed)
 }
 

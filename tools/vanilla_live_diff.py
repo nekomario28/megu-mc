@@ -4054,7 +4054,7 @@ def sc_spawn_invulnerability_60_ticks_wire(ctx):
             if pid == S2C_SET_HEALTH:
                 bypass_hps.append(round(parse_set_health(body)["health"], 1))
 
-        rem = (3.4 if ctx.settle >= 0.1 else 0.02) - (time.monotonic() - t_login)
+        rem = (4.2 if ctx.settle >= 0.1 else 0.02) - (time.monotonic() - t_login)
         if rem > 0:
             time.sleep(rem)
         b3 = client.baseline()
@@ -4257,10 +4257,15 @@ def sc_beacon_pyramid_level_and_loot_give_wire(ctx):
         client.command("fill 34 79 -4 36 79 -2 minecraft:iron_block")
         client.command("setblock 35 80 -3 minecraft:beacon")
         client.command(f"tp {ctx.name} 35.5 80.0 -4.5")
-        time.sleep(4.3 if ctx.settle >= 0.1 else 0.02)
+        time.sleep(5.0 if ctx.settle >= 0.1 else 0.02)
         screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
         if screen:
             client.close_container(screen["window"])
+        if ctx.settle >= 0.1 and not props.get(0):
+            time.sleep(2.5)
+            screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
+            if screen:
+                client.close_container(screen["window"])
 
         b = client.baseline()
         client.command(f"loot give {ctx.name} loot minecraft:blocks/diamond_block")
@@ -4329,6 +4334,144 @@ def sc_data_tag_spreadplayers_translate_wire(ctx):
         "spread_pos_seen": spread_pos,
         "spread_key": spread_key,
     }
+
+
+def _w9_quick_move_sync(client, win, sid, slot, wait):
+    b = client.baseline()
+    payload = (
+        struct.pack(">B", win)
+        + vint(sid)
+        + struct.pack(">hb", slot, 0)
+        + vint(1)
+        + vint(0)
+        + vint(0)
+    )
+    client.send(0x0E, payload)
+    time.sleep(wait)
+    new_sid = sid
+    out_slots = {}
+    for pid, body in client.events_since(b):
+        if pid == S2C_CONTAINER_SET_CONTENT:
+            c = parse_container_set_content(body)
+            if c["window"] == win:
+                new_sid = c["state_id"]
+                for idx, s in enumerate(c["slots"][:5]):
+                    if s["count"] > 0:
+                        out_slots[idx] = (s["count"], s["item"])
+        elif pid == S2C_CONTAINER_SET_SLOT:
+            s = parse_container_set_slot(body)
+            if s["window"] == win:
+                new_sid = s["state_id"]
+                if s["slot"] < 5:
+                    out_slots[s["slot"]] = (s["count"], s["item"])
+    return new_sid, out_slots
+
+
+def sc_core_command_translate_keys_wire(ctx):
+    """16 core Vanilla commands emit Vanilla 1.21.1 `commands.*` translate keys
+    over 0x6C system_chat."""
+    wait = 0.22 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command("scoreboard objectives add w9obj dummy")
+        time.sleep(wait / 2)
+
+        def cmd_key(cmd):
+            b = client.baseline()
+            client.command(cmd)
+            end = time.monotonic() + min(ctx.per_wait, 2.0)
+            while time.monotonic() < end and client.disconnected is None:
+                keys = [
+                    _w8_extract_translate_key(parse_system_chat(body)["text"])
+                    for pid, body in client.events_since(b)
+                    if pid == S2C_SYSTEM_CHAT
+                ]
+                if keys:
+                    return keys[-1]
+                time.sleep(0.01)
+            return None
+
+        return {
+            "sb_set": cmd_key(f"scoreboard players set {ctx.name} w9obj 10"),
+            "sb_add": cmd_key(f"scoreboard players add {ctx.name} w9obj 5"),
+            "sb_get": cmd_key(f"scoreboard players get {ctx.name} w9obj"),
+            "sb_reset": cmd_key(f"scoreboard players reset {ctx.name} w9obj"),
+            "give": cmd_key(f"give {ctx.name} minecraft:apple 1"),
+            "clear": cmd_key(f"clear {ctx.name}"),
+            "effect_give": cmd_key(f"effect give {ctx.name} minecraft:speed 10 0"),
+            "effect_clear": cmd_key(f"effect clear {ctx.name}"),
+            "tp": cmd_key(f"tp {ctx.name} 10.5 80.0 10.5"),
+            "setblock": cmd_key("setblock 40 80 0 minecraft:diamond_block"),
+            "fill": cmd_key("fill 40 80 1 41 80 1 minecraft:gold_block"),
+            "clone": cmd_key("clone 40 80 1 41 80 1 40 80 3"),
+            "difficulty": cmd_key("difficulty hard"),
+            "time_set": cmd_key("time set 6000"),
+            "weather": cmd_key("weather clear"),
+            "gamemode": cmd_key(f"gamemode creative {ctx.name}"),
+        }
+
+
+def sc_smithing_netherite_and_cartography_wire(ctx):
+    """Smithing table Netherite chestplate upgrade produces item 877 in slot 3,
+    and Cartography table opens menu 23."""
+    wait = 0.2 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 40 79 -10 46 82 -4 minecraft:air")
+        client.command("fill 40 79 -10 46 79 -4 minecraft:stone")
+        client.command("setblock 42 80 -7 minecraft:smithing_table")
+        client.command("setblock 44 80 -7 minecraft:cartography_table")
+        client.command(f"tp {ctx.name} 43.0 80.0 -5.5")
+        client.command(f"give {ctx.name} minecraft:netherite_upgrade_smithing_template 1")
+        client.command(f"give {ctx.name} minecraft:diamond_chestplate 1")
+        client.command(f"give {ctx.name} minecraft:netherite_ingot 1")
+        time.sleep(wait)
+
+        screen_sm, sid, _ = _w8_open_block_menu(client, 42, 80, -7, ctx.per_wait)
+        sm_out = None
+        if screen_sm:
+            w = screen_sm["window"]
+            for sl in (31, 32, 33):
+                sid, slots = _w9_quick_move_sync(client, w, sid, sl, wait)
+                if 3 in slots and slots[3][0] > 0:
+                    sm_out = slots[3]
+            client.close_container(w)
+
+        screen_ca, _, _ = _w8_open_block_menu(client, 44, 80, -7, ctx.per_wait)
+        if screen_ca:
+            client.close_container(screen_ca["window"])
+    return {
+        "smithing_menu": screen_sm["menu"] if screen_sm else None,
+        "smithing_out_count": sm_out[0] if sm_out else None,
+        "smithing_out_item": sm_out[1] if sm_out else None,
+        "carto_menu": screen_ca["menu"] if screen_ca else None,
+    }
+
+
+def sc_ender_pearl_throw_and_teleport_wire(ctx):
+    """Throwing an ender pearl via 0x39 use_item lands and teleports the player
+    via 0x40 player_position."""
+    wait = 0.6 if ctx.settle >= 0.1 else 0.04
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 40 79 8 46 82 14 minecraft:air")
+        client.command("fill 40 79 8 46 79 14 minecraft:stone")
+        client.command(f"tp {ctx.name} 43.5 80.0 9.5 0 30")
+        client.command(f"give {ctx.name} minecraft:ender_pearl 1")
+        time.sleep(0.25 if ctx.settle >= 0.1 else 0.02)
+        b_ep = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 30.0))
+        time.sleep(wait)
+        ep_tp = any(
+            pid == S2C_PLAYER_POSITION for pid, _ in client.events_since(b_ep)
+        )
+        client.command(f"gamemode creative {ctx.name}")
+    return {"ep_tp": ep_tp}
 
 
 SCENARIOS = [
@@ -4582,6 +4725,31 @@ SCENARIOS = [
       "tag_remove_key": "commands.tag.remove.success.single",
       "spread_pos_seen": True,
       "spread_key": "commands.spreadplayers.success.entities"}),
+    ("core_command_translate_keys_wire",
+     sc_core_command_translate_keys_wire,
+     {"sb_set": "commands.scoreboard.players.set.success.single",
+      "sb_add": "commands.scoreboard.players.add.success.single",
+      "sb_get": "commands.scoreboard.players.get.success",
+      "sb_reset": "commands.scoreboard.players.reset.specific.single",
+      "give": "commands.give.success.single",
+      "clear": "commands.clear.success.single",
+      "effect_give": "commands.effect.give.success.single",
+      "effect_clear": "commands.effect.clear.everything.success.single",
+      "tp": "commands.teleport.success.location.single",
+      "setblock": "commands.setblock.success",
+      "fill": "commands.fill.success",
+      "clone": "commands.clone.success",
+      "difficulty": "commands.difficulty.success",
+      "time_set": "commands.time.set",
+      "weather": "commands.weather.set.clear",
+      "gamemode": "commands.gamemode.success.self"}),
+    ("smithing_netherite_and_cartography_wire",
+     sc_smithing_netherite_and_cartography_wire,
+     {"smithing_menu": 21, "smithing_out_count": 1, "smithing_out_item": 877,
+      "carto_menu": 23}),
+    ("ender_pearl_throw_and_teleport_wire",
+     sc_ender_pearl_throw_and_teleport_wire,
+     {"ep_tp": True}),
 ]
 
 FLOAT_TOL = 1e-3

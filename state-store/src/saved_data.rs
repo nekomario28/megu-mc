@@ -1705,7 +1705,7 @@ impl SavedDataStore {
         for name in self.files.keys() {
             let staged = staging.0.join(format!("{name}.dat"));
             let canonical = dir.join(format!("{name}.dat"));
-            if let Err(error) = std::fs::rename(&staged, &canonical) {
+            if let Err(error) = retry_transient_fs_op(|| std::fs::rename(&staged, &canonical)) {
                 return Err(SavedDataError::Io {
                     path: canonical,
                     message: format!("cannot install the staged document: {error}"),
@@ -1766,12 +1766,33 @@ impl SavedDataStore {
     }
 }
 
+/// Retry brief filesystem sharing/permission collisions that Windows NTFS raises
+/// (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) when a reader opens or
+/// stats a file at the exact instant another thread replaces it via rename.
+fn retry_transient_fs_op<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_ATTEMPTS: usize = 16;
+    for attempt in 0..MAX_ATTEMPTS {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && (error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    op()
+}
+
 /// Read a sealed generation manifest bounded by
 /// [`MAX_SAVED_DATA_MANIFEST_BYTES`], refusing an over-cap file from its
 /// metadata *before* allocating it. `None` when the manifest is absent (a
 /// vanilla or legacy `data/` directory).
 fn read_manifest_bytes(path: &Path) -> Result<Option<Vec<u8>>, SavedDataError> {
-    let metadata = match std::fs::metadata(path) {
+    let metadata = match retry_transient_fs_op(|| std::fs::metadata(path)) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -1804,7 +1825,7 @@ fn read_manifest_bytes(path: &Path) -> Result<Option<Vec<u8>>, SavedDataError> {
 fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>, SavedDataError> {
     use std::io::Read;
 
-    let metadata = std::fs::metadata(path).map_err(|error| SavedDataError::Io {
+    let metadata = retry_transient_fs_op(|| std::fs::metadata(path)).map_err(|error| SavedDataError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -1820,7 +1841,7 @@ fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>, SavedDataError> {
             max: cap,
         });
     }
-    let file = std::fs::File::open(path).map_err(|error| SavedDataError::Io {
+    let file = retry_transient_fs_op(|| std::fs::File::open(path)).map_err(|error| SavedDataError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
