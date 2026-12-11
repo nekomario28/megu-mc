@@ -3384,6 +3384,15 @@ fn mod_block_tag_names(path: &str, shape: ModShape) -> Vec<&'static str> {
 /// reader cannot see, exactly like every other `datapacks/` scan at boot.
 fn dp_tag_files(sub: &str) -> HashMap<String, Vec<u8>> {
     let mut m = HashMap::new();
+    // Base vanilla tags from `MEGU_VANILLA_JAR` when no extracted
+    // `datapacks/vanilla` directory is present (mirrors `datapack.rs` /
+    // `worldgen.rs` / `commands_core.rs`); filesystem packs override below.
+    let jar_prefix = format!("minecraft/tags/{sub}/");
+    for (rel, bytes) in crate::vanilla_jar_worldgen_files(&jar_prefix) {
+        if let Some(stem) = rel.strip_suffix(".json") {
+            m.insert(format!("minecraft:{stem}"), bytes.to_vec());
+        }
+    }
     for pack in crate::pack_source::pack_dirs() {
         let root = pack.join("data");
         if let Ok(nss) = std::fs::read_dir(&root) {

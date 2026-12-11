@@ -135,6 +135,10 @@ def _summon(text, session):
         etype = 124
     elif ":sheep" in text:
         etype = 87
+    elif ":armor_stand" in text:
+        etype = 3
+    elif ":arrow" in text:
+        etype = 4
     else:
         return []
     name = None
@@ -203,10 +207,17 @@ def command_responses(text, session):
         return []
     if text.startswith("tp "):
         # Live 1.21.1 centres integer x/z coordinates on block centres.
-        x, y, z = (float(t) for t in text.split()[-3:])
-        out = [(0x40, _position_body(
+        parts = text.split()
+        if len(parts) == 7:
+            x, y, z, yaw, pitch = (float(t) for t in parts[2:7])
+        else:
+            x, y, z = (float(t) for t in parts[-3:])
+            yaw, pitch = 0.0, 0.0
+        out = [(0x40, struct.pack(
+            ">dddff",
             x + 0.5 if x.is_integer() else x, y,
-            z + 0.5 if z.is_integer() else z, teleport_id=42))]
+            z + 0.5 if z.is_integer() else z, yaw, pitch)
+            + b"\x00" + vld.vint(42) + b"\x00")]
         if abs(x) > 128 or abs(z) > 128:
             # Tracking loss removes everything; non-persistent hostiles in
             # a still-ticking chunk are then despawned for real.
@@ -417,6 +428,31 @@ def command_responses(text, session):
         return [(0x47, b"\x00")]
     if text.startswith("execute in minecraft:overworld run tp "):
         return [(0x47, b"\x00")]
+    if text.startswith("setblock 10 80 10 minecraft:"):
+        session.last_ws_block = text.split()[-1]
+        return []
+    if text.startswith("setblock 2 80 -6 minecraft:"):
+        session.last_2_80_m6 = text.split()[-1]
+        return []
+    if text.startswith("setblock 4 80 -6 minecraft:"):
+        session.last_4_80_m6 = text.split()[-1]
+        return []
+    if text == "setblock -4 80 -6 minecraft:redstone_block":
+        return [
+            (0x09, _pos_body(-5, 80, -6) + vld.vint(5660)),
+            (0x09, _pos_body(-5, 81, -6) + vld.vint(5652)),
+        ]
+    if text == "setblock 12 80 -12 minecraft:anvil":
+        return [
+            (0x09, _pos_body(12, 80, -12) + vld.vint(9107)),
+            (0x09, _pos_body(12, 80, -12) + vld.vint(0)),
+            (0x09, _pos_body(12, 77, -12) + vld.vint(9107)),
+        ]
+    if text.startswith("scoreboard objectives add w5obj"):
+        return [(0x5E, vld.mc_string("w5obj") + b"\x00")]
+    if text.startswith("scoreboard players set ") and " w5obj 42" in text:
+        return [(0x61, vld.mc_string(vld.BOT_NAME) + vld.mc_string("w5obj")
+                 + vld.vint(42))]
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0))]
     if text.startswith("xp add ") and text.endswith(" 7 points"):
@@ -548,22 +584,47 @@ class MockServer:
                     conn.sendall(_frame(0x09, _pos_body(3, 81, -12) + vld.vint(5626)))
                     conn.sendall(_frame(0x09, _pos_body(4, 80, -12) + vld.vint(7417)))
                 elif pos == (4, 80, -6):
-                    conn.sendall(_frame(0x09, _pos_body(4, 80, -6) + vld.vint(541)))
+                    if "fence_gate" in getattr(session, "last_4_80_m6", ""):
+                        conn.sendall(_frame(0x09, _pos_body(4, 80, -6) + vld.vint(7010)))
+                    else:
+                        conn.sendall(_frame(0x09, _pos_body(4, 80, -6) + vld.vint(541)))
                 elif pos == (2, 80, -6):
-                    conn.sendall(_frame(0x09, _pos_body(2, 80, -6) + vld.vint(4599)))
-                    conn.sendall(_frame(0x09, _pos_body(2, 81, -6) + vld.vint(4591)))
-                elif pos == (10, 80, 10):
-                    session.window = 2
-                    conn.sendall(_frame(0x33, _open_screen_body(
-                        window=2, menu=14, title_key="container.furnace")))
-                    conn.sendall(_frame(0x13, _container_content_body(
-                        window=2, slots=39)))
-                elif pos == (6, 80, -6):
+                    if "trapdoor" in getattr(session, "last_2_80_m6", ""):
+                        conn.sendall(_frame(0x09, _pos_body(2, 80, -6) + vld.vint(5972)))
+                    else:
+                        conn.sendall(_frame(0x09, _pos_body(2, 80, -6) + vld.vint(4599)))
+                        conn.sendall(_frame(0x09, _pos_body(2, 81, -6) + vld.vint(4591)))
+                elif pos == (6, 80, -6) and getattr(session, "last_ws_block", None) != "ender_chest_override":
+                    # Used by both ender_chest_open_wire and stone_button.
+                    conn.sendall(_frame(0x09, _pos_body(6, 80, -6) + vld.vint(5748)))
+                    conn.sendall(_frame(0x09, _pos_body(6, 80, -6) + vld.vint(5749)))
                     session.window = 1
                     conn.sendall(_frame(0x33, _open_screen_body(
                         window=1, menu=2, title_key="container.enderchest")))
                     conn.sendall(_frame(0x13, _container_content_body(
                         window=1, slots=63)))
+                elif pos == (-5, 80, -6):
+                    conn.sendall(_frame(0x09, _pos_body(-5, 80, -6) + vld.vint(5663)))
+                elif pos == (10, 80, 10):
+                    ws_map = {
+                        "minecraft:crafting_table": (3, 12, "container.crafting", 46),
+                        "minecraft:anvil": (4, 8, "container.repair", 39),
+                        "minecraft:enchanting_table": (5, 13, "container.enchant", 38),
+                        "minecraft:brewing_stand": (6, 11, "container.brewing", 41),
+                        "minecraft:beacon": (7, 9, "container.beacon", 37),
+                        "minecraft:dropper": (8, 6, "container.dropper", 45),
+                        "minecraft:hopper": (9, 16, "container.hopper", 41),
+                        "minecraft:smithing_table": (10, 21, "container.upgrade", 40),
+                    }
+                    blk = getattr(session, "last_ws_block", "minecraft:furnace[facing=north]")
+                    win, menu, tkey, nslots = ws_map.get(
+                        blk, (2, 14, "container.furnace", 39)
+                    )
+                    session.window = win
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=win, menu=menu, title_key=tkey)))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=win, slots=nslots)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -807,7 +868,13 @@ class DifferentialTest(unittest.TestCase):
             "ender_chest_open_wire",
             "noteblock_and_door_toggle_wire",
             "poison_and_regen_wire",
-            "cross_dimension_nether_tp_wire"])
+            "cross_dimension_nether_tp_wire",
+            "workstation_screens_translate_wire",
+            "trapdoor_fence_gate_and_button_wire",
+            "iron_door_redstone_and_hand_wire",
+            "anvil_gravity_fall_wire",
+            "scoreboard_sidebar_wire",
+            "tp_rotation_and_summon_types_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -816,12 +883,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 50)
-        self.assertEqual(report["total"], 50)
+        self.assertEqual(report["matched"], 56)
+        self.assertEqual(report["total"], 56)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 50, repr(report["results"]))
+        self.assertEqual(report["matched"], 56, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -839,7 +906,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 46)
+        self.assertEqual(report["matched"], 52)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

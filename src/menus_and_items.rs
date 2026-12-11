@@ -19732,6 +19732,35 @@ impl LiveMenu {
         }
     }
 
+    fn screen_title_key(&self, anchor: Option<DimBlockPos>) -> Option<&'static str> {
+        match self {
+            Self::Anvil(_) => Some("container.repair"),
+            Self::Beacon(_) => Some("container.beacon"),
+            Self::Brewing => Some("container.brewing"),
+            Self::Crafter => Some("container.crafter"),
+            Self::Enchanting(_) => Some("container.enchant"),
+            Self::Smithing(_) => Some("container.upgrade"),
+            Self::Stonecutter(_) => Some("container.stonecutter"),
+            Self::Grindstone(_) => Some("container.grindstone_title"),
+            Self::Loom(_) => Some("container.loom"),
+            Self::Cartography(_) => Some("container.cartography_table"),
+            Self::Container(BlockMenu::Hopper) => Some("container.hopper"),
+            Self::Container(BlockMenu::Dispenser) => {
+                let is_dropper = anchor
+                    .zip(breg())
+                    .is_some_and(|((dim, x, y, z), reg)| {
+                        reg.name_of(block_at_dim(dim, x, y, z)) == "minecraft:dropper"
+                    });
+                Some(if is_dropper {
+                    "container.dropper"
+                } else {
+                    "container.dispenser"
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn input_slots(&mut self) -> Vec<&mut Stack> {
         match self {
             Self::Anvil(menu) => vec![&mut menu.left, &mut menu.right],
@@ -20147,7 +20176,11 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
     let mut packet = Vec::new();
     write_varint(&mut packet, i64::from(id));
     write_varint(&mut packet, kind);
-    packet.extend_from_slice(&chat_nbt(title));
+    if let Some(key) = session.menu.screen_title_key(session.anchor) {
+        packet.extend_from_slice(&translate_component_nbt(key));
+    } else {
+        packet.extend_from_slice(&chat_nbt(title));
+    }
     let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x33, packet);
     sync_live_menu(c, session, true);
 }

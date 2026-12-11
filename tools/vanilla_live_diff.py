@@ -2896,6 +2896,223 @@ def sc_cross_dimension_nether_tp_wire(ctx):
     }
 
 
+def sc_workstation_screens_translate_wire(ctx):
+    """Opening vanilla workstations emits exact 1.21.1 menu IDs, `translate`
+    component titles (`container.*`), and container slot counts."""
+    specs = [
+        ("crafting_table", "minecraft:crafting_table"),
+        ("anvil", "minecraft:anvil"),
+        ("enchanting_table", "minecraft:enchanting_table"),
+        ("brewing_stand", "minecraft:brewing_stand"),
+        ("beacon", "minecraft:beacon"),
+        ("dropper", "minecraft:dropper"),
+        ("hopper", "minecraft:hopper"),
+        ("smithing_table", "minecraft:smithing_table"),
+    ]
+    out = {}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 8 79 8 12 82 12 minecraft:air")
+        client.command("fill 8 79 8 12 79 12 minecraft:stone")
+        client.command(f"tp {BOT_NAME} 10.5 80.0 11.5")
+        for key, blk in specs:
+            client.command(f"setblock 10 80 10 {blk}")
+            screen, parsed = _open_container_wire(client, (10, 80, 10), ctx.per_wait)
+            out[f"{key}_menu"] = screen["menu"] if screen else None
+            out[f"{key}_title"] = screen["title"] if screen else None
+            out[f"{key}_slots"] = len(parsed["slots"]) if parsed else None
+    return out
+
+
+def sc_trapdoor_fence_gate_and_button_wire(ctx):
+    """`use_item_on` toggles `oak_trapdoor` (`5972`), `oak_fence_gate` (`7010`),
+    and presses then auto-releases `stone_button` (`5748` -> `5749`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 1 79 -8 7 83 -4 minecraft:air")
+        client.command("fill 1 79 -8 7 79 -4 minecraft:stone")
+        client.command(
+            "setblock 2 80 -6 minecraft:oak_trapdoor[facing=north,half=bottom,open=false]"
+        )
+        client.command(
+            "setblock 4 80 -6 minecraft:oak_fence_gate[facing=north,open=false]"
+        )
+        client.command(
+            "setblock 6 80 -6 minecraft:stone_button[face=floor,facing=north,powered=false]"
+        )
+        client.command(f"tp {BOT_NAME} 4.0 80.0 -4.5")
+        b_td = client.baseline()
+        client.use_item_on(2, 80, -6)
+        end = time.monotonic() + ctx.per_wait
+        td_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_td), (2, 80, -6))
+            if 5972 in ss:
+                td_state = 5972
+                break
+            time.sleep(0.02)
+
+        b_fg = client.baseline()
+        client.use_item_on(4, 80, -6)
+        end = time.monotonic() + ctx.per_wait
+        fg_state = None
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_fg), (4, 80, -6))
+            if 7010 in ss:
+                fg_state = 7010
+                break
+            time.sleep(0.02)
+
+        b_btn = client.baseline()
+        client.use_item_on(6, 80, -6)
+        end = time.monotonic() + ctx.per_wait
+        btn_pressed = btn_released = False
+        while time.monotonic() < end and client.disconnected is None:
+            ss = _block_states_at(client.events_since(b_btn), (6, 80, -6))
+            if 5748 in ss:
+                btn_pressed = True
+            if btn_pressed and 5749 in ss:
+                btn_released = True
+                break
+            time.sleep(0.02)
+    return {
+        "trapdoor_state": td_state,
+        "fence_gate_state": fg_state,
+        "button_pressed": btn_pressed,
+        "button_released": btn_released,
+    }
+
+
+def sc_iron_door_redstone_and_hand_wire(ctx):
+    """`iron_door` ignores hand `use_item_on` (stays `5663`), and opens both
+    halves (`5660` lower, `5652` upper) when powered by an adjacent
+    `redstone_block`."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill -8 79 -8 -2 83 -4 minecraft:air")
+        client.command("fill -8 79 -8 -2 79 -4 minecraft:stone")
+        client.command(
+            "setblock -5 80 -6 minecraft:iron_door[facing=north,half=lower,open=false]"
+        )
+        client.command(
+            "setblock -5 81 -6 minecraft:iron_door[facing=north,half=upper,open=false]"
+        )
+        client.command(f"tp {BOT_NAME} -5.0 80.0 -4.5")
+        b_hand = client.baseline()
+        client.use_item_on(-5, 80, -6)
+        time.sleep(min(0.3, ctx.tail))
+        hand_ss = _block_states_at(client.events_since(b_hand), (-5, 80, -6))
+        hand_opened = 5660 in hand_ss or 5661 in hand_ss
+
+        b_rs = client.baseline()
+        client.command("setblock -4 80 -6 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        rs_lo = rs_hi = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_rs)
+            if 5660 in _block_states_at(ev, (-5, 80, -6)):
+                rs_lo = 5660
+            if 5652 in _block_states_at(ev, (-5, 81, -6)):
+                rs_hi = 5652
+            if rs_lo == 5660 and rs_hi == 5652:
+                break
+            time.sleep(0.02)
+    return {
+        "hand_opened": hand_opened,
+        "rs_lower": rs_lo,
+        "rs_upper": rs_hi,
+    }
+
+
+def sc_anvil_gravity_fall_wire(ctx):
+    """Unsupported `minecraft:anvil` at `(12, 80, -12)` falls via `#minecraft:anvil`
+    `B_FALLING` gravity and lands on stone at `(12, 77, -12)` (`9107`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("fill 10 75 -14 14 84 -10 minecraft:air")
+        client.command("setblock 12 76 -12 minecraft:stone")
+        b_anv = client.baseline()
+        client.command("setblock 12 80 -12 minecraft:anvil")
+        end = time.monotonic() + ctx.per_wait
+        top_cleared = False
+        landed = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(b_anv)
+            if 0 in _block_states_at(ev, (12, 80, -12)):
+                top_cleared = True
+            if 9107 in _block_states_at(ev, (12, 77, -12)):
+                landed = 9107
+            if top_cleared and landed == 9107:
+                break
+            time.sleep(0.02)
+    return {"top_cleared": top_cleared, "landed_state": landed}
+
+
+def sc_scoreboard_sidebar_wire(ctx):
+    """Creating an objective, binding `sidebar`, and setting a score emits
+    S2C `set_objective` (`0x5E`) and `set_score` (`0x61`) with value 42."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("scoreboard objectives remove w5obj")
+        b_sb = client.baseline()
+        client.command('scoreboard objectives add w5obj dummy "Wave5"')
+        client.command("scoreboard objectives setdisplay sidebar w5obj")
+        client.command(f"scoreboard players set {BOT_NAME} w5obj 42")
+        end = time.monotonic() + ctx.per_wait
+        obj_seen = False
+        score_val = None
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_sb):
+                if pid == 0x5E:
+                    obj_seen = True
+                elif pid == 0x61:
+                    sc = parse_set_score(body)
+                    if sc["objective"] == "w5obj" and sc["owner"] == BOT_NAME:
+                        score_val = sc["value"]
+            if obj_seen and score_val == 42:
+                break
+            time.sleep(0.02)
+        client.command("scoreboard objectives remove w5obj")
+    return {"objective_packet": obj_seen, "score_value": score_val}
+
+
+def sc_tp_rotation_and_summon_types_wire(ctx):
+    """`/tp <target> x y z yaw pitch` syncs exact rotation (`90.0`, `45.0`)
+    and `/summon` emits protocol-767 entity type IDs for `armor_stand` (`3`)
+    and `arrow` (`4`)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        b_tp = client.baseline()
+        client.command(f"tp {BOT_NAME} 1.5 85.0 2.5 90 45")
+        tp_ev = client.wait_event(
+            lambda pid, body: pid == S2C_PLAYER_POSITION, ctx.per_wait, b_tp
+        )
+        tp_p = parse_player_position(tp_ev[1]) if tp_ev else None
+
+        b_ent = client.baseline()
+        client.command("summon minecraft:armor_stand 2 85 2")
+        client.command("summon minecraft:arrow 3 86 2")
+        end = time.monotonic() + ctx.per_wait
+        has_stand = has_arrow = False
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_ent):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 3:
+                        has_stand = True
+                    elif et == 4:
+                        has_arrow = True
+            if has_stand and has_arrow:
+                break
+            time.sleep(0.02)
+    return {
+        "yaw": round(tp_p["yaw"], 2) if tp_p else None,
+        "pitch": round(tp_p["pitch"], 2) if tp_p else None,
+        "armor_stand_seen": has_stand,
+        "arrow_seen": has_arrow,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -3020,6 +3237,34 @@ SCENARIOS = [
      {"poison_dropped": True, "regen_healed": True}),
     ("cross_dimension_nether_tp_wire", sc_cross_dimension_nether_tp_wire,
      {"nether_respawn": True, "overworld_respawn": True, "alive": True}),
+    ("workstation_screens_translate_wire", sc_workstation_screens_translate_wire,
+     {"crafting_table_menu": 12, "crafting_table_title": "translate:container.crafting()",
+      "crafting_table_slots": 46,
+      "anvil_menu": 8, "anvil_title": "translate:container.repair()",
+      "anvil_slots": 39,
+      "enchanting_table_menu": 13, "enchanting_table_title": "translate:container.enchant()",
+      "enchanting_table_slots": 38,
+      "brewing_stand_menu": 11, "brewing_stand_title": "translate:container.brewing()",
+      "brewing_stand_slots": 41,
+      "beacon_menu": 9, "beacon_title": "translate:container.beacon()",
+      "beacon_slots": 37,
+      "dropper_menu": 6, "dropper_title": "translate:container.dropper()",
+      "dropper_slots": 45,
+      "hopper_menu": 16, "hopper_title": "translate:container.hopper()",
+      "hopper_slots": 41,
+      "smithing_table_menu": 21, "smithing_table_title": "translate:container.upgrade()",
+      "smithing_table_slots": 40}),
+    ("trapdoor_fence_gate_and_button_wire", sc_trapdoor_fence_gate_and_button_wire,
+     {"trapdoor_state": 5972, "fence_gate_state": 7010,
+      "button_pressed": True, "button_released": True}),
+    ("iron_door_redstone_and_hand_wire", sc_iron_door_redstone_and_hand_wire,
+     {"hand_opened": False, "rs_lower": 5660, "rs_upper": 5652}),
+    ("anvil_gravity_fall_wire", sc_anvil_gravity_fall_wire,
+     {"top_cleared": True, "landed_state": 9107}),
+    ("scoreboard_sidebar_wire", sc_scoreboard_sidebar_wire,
+     {"objective_packet": True, "score_value": 42}),
+    ("tp_rotation_and_summon_types_wire", sc_tp_rotation_and_summon_types_wire,
+     {"yaw": 90.0, "pitch": 45.0, "armor_stand_seen": True, "arrow_seen": True}),
 ]
 
 FLOAT_TOL = 1e-3

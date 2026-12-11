@@ -24294,7 +24294,7 @@ fn play_c2s_world_interaction_inner(
                 let mut p = Vec::new();
                 write_varint(&mut p, 3); // windowId 3
                 write_varint(&mut p, 12); // crafting menu
-                p.extend_from_slice(&chat_nbt("Crafting"));
+                p.extend_from_slice(&translate_component_nbt("container.crafting"));
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x33, p);
                 // Vanilla `ServerPlayer.openMenu` -> `initMenu` -> `sendAllDataToRemote`:
                 // send a single `S2C_CONTAINER_SET_CONTENT` (0x13) with the empty 3x3
