@@ -9877,7 +9877,7 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         cx,
         cz
     );
-    if piles.len() > 1 {
+    let avg_dist = if piles.len() > 1 {
         // Report the realised spacing like vanilla's average-distance line.
         let mut total = 0.0f64;
         for i in 0..placements.len() {
@@ -9891,13 +9891,30 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
             }
             total += best.sqrt();
         }
+        let avg = total / piles.len() as f64;
         out += &format!(
             " (average distance between {} is {:.2} blocks apart after {} iterations)",
             what,
-            total / piles.len() as f64,
+            avg,
             iterations
         );
-    }
+        avg
+    } else {
+        0.0
+    };
+    command_feedback_translate(
+        if respect_teams {
+            "commands.spreadplayers.success.teams"
+        } else {
+            "commands.spreadplayers.success.entities"
+        },
+        vec![
+            literal_text_component(&piles.len().to_string()),
+            literal_text_component(&format!("{cx}")),
+            literal_text_component(&format!("{cz}")),
+            literal_text_component(&format!("{avg_dist:.2}")),
+        ],
+    );
     out
 }
 

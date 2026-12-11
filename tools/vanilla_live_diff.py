@@ -3968,6 +3968,369 @@ def sc_clone_filtered_fill_replace_and_end_dim_wire(ctx):
     }
 
 
+def _w8_parse_container_set_data(body):
+    r = Reader(body)
+    return {"window": r.number("B"), "prop": r.number(">h"), "val": r.number(">h")}
+
+
+def _w8_quick_move(client, window, state_id, slot):
+    payload = (
+        struct.pack(">B", window)
+        + vint(state_id)
+        + struct.pack(">hb", slot, 0)
+        + vint(1)
+        + vint(0)
+        + vint(0)
+    )
+    client.send(0x0E, payload)
+
+
+def _w8_open_block_menu(client, x, y, z, per_wait):
+    b = client.baseline()
+    client.use_item_on(x, y, z, face=1)
+    screen = None
+    sid = 0
+    props = {}
+    end = time.monotonic() + per_wait
+    while time.monotonic() < end and client.disconnected is None:
+        for pid, body in client.events_since(b):
+            if pid == S2C_OPEN_SCREEN:
+                screen = parse_open_screen(body)
+            elif pid == S2C_CONTAINER_SET_CONTENT and screen:
+                c = parse_container_set_content(body)
+                if c["window"] == screen["window"]:
+                    sid = c["state_id"]
+            elif pid == 0x14 and screen:
+                d = _w8_parse_container_set_data(body)
+                if d["window"] == screen["window"]:
+                    props[d["prop"]] = d["val"]
+        if screen is not None:
+            time.sleep(0.15)
+            for pid, body in client.events_since(b):
+                if pid == S2C_CONTAINER_SET_CONTENT:
+                    c = parse_container_set_content(body)
+                    if c["window"] == screen["window"]:
+                        sid = c["state_id"]
+                elif pid == 0x14:
+                    d = _w8_parse_container_set_data(body)
+                    if d["window"] == screen["window"]:
+                        props[d["prop"]] = d["val"]
+            break
+        time.sleep(0.02)
+    return screen, sid, props
+
+
+def _w8_extract_translate_key(text):
+    if isinstance(text, str) and text.startswith("translate:"):
+        rest = text[len("translate:"):]
+        return rest.split("(", 1)[0]
+    return text
+
+
+def sc_spawn_invulnerability_60_ticks_wire(ctx):
+    """ServerPlayer.spawnInvulnerableTime = 60 ticks on login: rejects normal
+    /damage with commands.damage.invulnerable, allows bypasses_invulnerability
+    (out_of_world), and accepts normal /damage once 60 ticks elapse."""
+    t_login = time.monotonic()
+    with _play(ctx) as client:
+        client.command(f"gamemode survival {ctx.name}")
+        time.sleep(0.15)
+        b1 = client.baseline()
+        client.command(f"damage {ctx.name} 5 minecraft:magic")
+        time.sleep(0.35)
+        early_hps = []
+        early_chats = []
+        for pid, body in client.events_since(b1):
+            if pid == S2C_SET_HEALTH:
+                early_hps.append(round(parse_set_health(body)["health"], 1))
+            elif pid == S2C_SYSTEM_CHAT:
+                early_chats.append(parse_system_chat(body)["text"])
+
+        b2 = client.baseline()
+        client.command(f"damage {ctx.name} 2 minecraft:out_of_world")
+        time.sleep(0.35)
+        bypass_hps = []
+        for pid, body in client.events_since(b2):
+            if pid == S2C_SET_HEALTH:
+                bypass_hps.append(round(parse_set_health(body)["health"], 1))
+
+        rem = (3.4 if ctx.settle >= 0.1 else 0.02) - (time.monotonic() - t_login)
+        if rem > 0:
+            time.sleep(rem)
+        b3 = client.baseline()
+        client.command(f"damage {ctx.name} 5 minecraft:magic")
+        time.sleep(0.35)
+        late_hps = []
+        for pid, body in client.events_since(b3):
+            if pid == S2C_SET_HEALTH:
+                late_hps.append(round(parse_set_health(body)["health"], 1))
+        client.command(f"gamemode creative {ctx.name}")
+    return {
+        "early_magic_damaged": bool(early_hps and early_hps[-1] < 20.0),
+        "early_chat_invuln": any(
+            _w8_extract_translate_key(c) == "commands.damage.invulnerable"
+            for c in early_chats
+        ),
+        "bypass_oof_damaged": bool(bypass_hps and bypass_hps[-1] < 20.0),
+        "late_magic_damaged": bool(
+            late_hps and late_hps[-1] < (bypass_hps[-1] if bypass_hps else 20.0)
+        ),
+    }
+
+
+def sc_anvil_rename_and_grindstone_disenchant_wire(ctx):
+    """Anvil C2S 0x2A rename ('Excalibur') emits cost=1 + output iron_sword;
+    Grindstone disenchants a Sharpness III iron_sword into output slot 2."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 32 79 -24 38 82 -18 minecraft:air")
+        client.command("fill 32 79 -24 38 79 -18 minecraft:stone")
+        client.command("setblock 34 80 -21 minecraft:anvil")
+        client.command("setblock 36 80 -21 minecraft:grindstone")
+        client.command(f"tp {ctx.name} 35.0 80.0 -19.5")
+        client.command(f"give {ctx.name} minecraft:iron_sword 1")
+        time.sleep(0.2)
+
+        screen_a, sid_a, _ = _w8_open_block_menu(client, 34, 80, -21, ctx.per_wait)
+        anvil_cost = None
+        anvil_out = None
+        if screen_a:
+            w = screen_a["window"]
+            b = client.baseline()
+            _w8_quick_move(client, w, sid_a, 30)
+            time.sleep(0.2)
+            client.send(0x2A, mc_string("Excalibur"))
+            time.sleep(0.35)
+            for pid, body in client.events_since(b):
+                if pid == 0x14:
+                    d = _w8_parse_container_set_data(body)
+                    if d["window"] == w and d["prop"] == 0:
+                        anvil_cost = d["val"]
+                elif pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot(body)
+                    if s["window"] == w and s["slot"] == 2 and s["count"] > 0:
+                        anvil_out = (s["count"], s["item"])
+            client.close_container(w)
+
+        client.command(f"clear {ctx.name}")
+        client.command(f"give {ctx.name} minecraft:iron_sword 1")
+        time.sleep(0.15)
+        client.command(f"enchant {ctx.name} minecraft:sharpness 3")
+        time.sleep(0.2)
+        screen_g, sid_g, _ = _w8_open_block_menu(client, 36, 80, -21, ctx.per_wait)
+        grind_out = None
+        if screen_g:
+            w = screen_g["window"]
+            b = client.baseline()
+            _w8_quick_move(client, w, sid_g, 30)
+            time.sleep(0.3)
+            for pid, body in client.events_since(b):
+                if pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot(body)
+                    if s["window"] == w and s["slot"] == 2 and s["count"] > 0:
+                        grind_out = (s["count"], s["item"])
+            client.close_container(w)
+    return {
+        "anvil_menu": screen_a["menu"] if screen_a else None,
+        "anvil_cost": anvil_cost,
+        "anvil_out_count": anvil_out[0] if anvil_out else None,
+        "anvil_out_item": anvil_out[1] if anvil_out else None,
+        "grindstone_menu": screen_g["menu"] if screen_g else None,
+        "grindstone_out_count": grind_out[0] if grind_out else None,
+        "grindstone_out_item": grind_out[1] if grind_out else None,
+    }
+
+
+def sc_stonecutter_and_loom_button_click_wire(ctx):
+    """Stonecutter & Loom interactive C2S 0x0D Click Container Button updates
+    output slots (stonecutter button 0 -> stone_bricks/slab, loom button 1 -> banner)."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("setblock 34 80 -21 minecraft:stonecutter")
+        client.command("setblock 36 80 -21 minecraft:loom")
+        client.command(f"tp {ctx.name} 35.0 80.0 -19.5")
+        client.command(f"give {ctx.name} minecraft:stone 1")
+        time.sleep(0.2)
+
+        screen_s, sid_s, _ = _w8_open_block_menu(client, 34, 80, -21, ctx.per_wait)
+        sc_sel = None
+        sc_out = None
+        if screen_s:
+            w = screen_s["window"]
+            b = client.baseline()
+            _w8_quick_move(client, w, sid_s, 29)
+            time.sleep(0.2)
+            client.send(0x0D, struct.pack(">BB", w, 0))
+            time.sleep(0.3)
+            for pid, body in client.events_since(b):
+                if pid == 0x14:
+                    d = _w8_parse_container_set_data(body)
+                    if d["window"] == w and d["prop"] == 0:
+                        sc_sel = d["val"]
+                elif pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot(body)
+                    if s["window"] == w and s["slot"] == 1 and s["count"] > 0:
+                        sc_out = (s["count"], s["item"])
+            client.close_container(w)
+
+        client.command(f"clear {ctx.name}")
+        client.command(f"give {ctx.name} minecraft:white_banner 1")
+        client.command(f"give {ctx.name} minecraft:red_dye 1")
+        time.sleep(0.2)
+        screen_l, sid_l, _ = _w8_open_block_menu(client, 36, 80, -21, ctx.per_wait)
+        loom_out = None
+        if screen_l:
+            w = screen_l["window"]
+            b = client.baseline()
+            _w8_quick_move(client, w, sid_l, 31)
+            time.sleep(0.15)
+            _w8_quick_move(client, w, sid_l, 32)
+            time.sleep(0.15)
+            client.send(0x0D, struct.pack(">BB", w, 1))
+            time.sleep(0.3)
+            for pid, body in client.events_since(b):
+                if pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot(body)
+                    if s["window"] == w and s["slot"] == 3 and s["count"] > 0:
+                        loom_out = (s["count"], s["item"])
+            client.close_container(w)
+    return {
+        "stonecutter_menu": screen_s["menu"] if screen_s else None,
+        "stonecutter_selected": sc_sel,
+        "stonecutter_out_count": sc_out[0] if sc_out else None,
+        "stonecutter_out_item": sc_out[1] if sc_out else None,
+        "loom_menu": screen_l["menu"] if screen_l else None,
+        "loom_out_count": loom_out[0] if loom_out else None,
+        "loom_out_item": loom_out[1] if loom_out else None,
+    }
+
+
+def sc_enchanting_table_15_bookshelves_wire(ctx):
+    """Enchanting table surrounded by 15 bookshelves offers a level-30 slot 2."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 32 79 -14 38 83 -8 minecraft:air")
+        client.command("fill 32 79 -14 38 79 -8 minecraft:stone")
+        client.command("fill 33 80 -13 37 80 -9 minecraft:bookshelf")
+        client.command("fill 34 80 -12 36 80 -10 minecraft:air")
+        client.command("setblock 35 80 -13 minecraft:air")
+        client.command("setblock 35 80 -11 minecraft:enchanting_table")
+        client.command(f"tp {ctx.name} 35.5 80.0 -12.5")
+        client.command(f"give {ctx.name} minecraft:diamond_sword 1")
+        time.sleep(0.2)
+        screen, sid, _ = _w8_open_block_menu(client, 35, 80, -11, ctx.per_wait)
+        costs = {}
+        if screen:
+            w = screen["window"]
+            b = client.baseline()
+            _w8_quick_move(client, w, sid, 29)
+            time.sleep(0.35)
+            for pid, body in client.events_since(b):
+                if pid == 0x14:
+                    d = _w8_parse_container_set_data(body)
+                    if d["window"] == w and d["prop"] in (0, 1, 2):
+                        costs[d["prop"]] = d["val"]
+            client.close_container(w)
+    return {
+        "enchant_menu": screen["menu"] if screen else None,
+        "cost_0_pos": costs.get(0, 0) > 0,
+        "cost_1_pos": costs.get(1, 0) > 0,
+        "cost_2_is_30": costs.get(2) == 30,
+    }
+
+
+def sc_beacon_pyramid_level_and_loot_give_wire(ctx):
+    """3x3 iron_block pyramid sets Beacon level=1 (0x14 prop 0);
+    /loot give drops diamond_block (item 91) into inventory."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 32 78 -6 38 83 0 minecraft:air")
+        client.command("fill 35 81 -3 35 200 -3 minecraft:air")
+        client.command("fill 34 79 -4 36 79 -2 minecraft:iron_block")
+        client.command("setblock 35 80 -3 minecraft:beacon")
+        client.command(f"tp {ctx.name} 35.5 80.0 -4.5")
+        time.sleep(4.3 if ctx.settle >= 0.1 else 0.02)
+        screen, _, props = _w8_open_block_menu(client, 35, 80, -3, ctx.per_wait)
+        if screen:
+            client.close_container(screen["window"])
+
+        b = client.baseline()
+        client.command(f"loot give {ctx.name} loot minecraft:blocks/diamond_block")
+        time.sleep(0.35)
+        loot_item = None
+        for pid, body in client.events_since(b):
+            if pid == S2C_CONTAINER_SET_SLOT:
+                s = parse_container_set_slot(body)
+                if s["count"] > 0:
+                    loot_item = (s["count"], s["item"])
+    return {
+        "beacon_menu": screen["menu"] if screen else None,
+        "beacon_levels": props.get(0),
+        "loot_count": loot_item[0] if loot_item else None,
+        "loot_item": loot_item[1] if loot_item else None,
+    }
+
+
+def sc_data_tag_spreadplayers_translate_wire(ctx):
+    """/damage invulnerable, /data storage & block, /tag add/list/remove, and
+    /spreadplayers emit Vanilla 1.21.1 translate keys over 0x6C system_chat."""
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        time.sleep(0.1)
+
+        def cmd_key(cmd):
+            b = client.baseline()
+            client.command(cmd)
+            time.sleep(0.25)
+            keys = [
+                _w8_extract_translate_key(parse_system_chat(body)["text"])
+                for pid, body in client.events_since(b)
+                if pid == S2C_SYSTEM_CHAT
+            ]
+            return keys[-1] if keys else None
+
+        dmg_key = cmd_key(f"damage {ctx.name} 5 minecraft:magic")
+        st_mod_key = cmd_key("data modify storage megu:w8test foo set value 42")
+        st_get_key = cmd_key("data get storage megu:w8test foo")
+        client.command("setblock 34 80 -21 minecraft:chest")
+        time.sleep(0.1)
+        blk_get_key = cmd_key("data get block 34 80 -21 Items")
+        tag_add_key = cmd_key(f"tag {ctx.name} add w8tag")
+        tag_list_key = cmd_key(f"tag {ctx.name} list")
+        tag_rem_key = cmd_key(f"tag {ctx.name} remove w8tag")
+
+        b_sp = client.baseline()
+        client.command(f"spreadplayers 0 0 1 5 false {ctx.name}")
+        time.sleep(0.35)
+        spread_pos = False
+        spread_key = None
+        for pid, body in client.events_since(b_sp):
+            if pid == S2C_PLAYER_POSITION:
+                spread_pos = True
+            elif pid == S2C_SYSTEM_CHAT:
+                spread_key = _w8_extract_translate_key(parse_system_chat(body)["text"])
+    return {
+        "damage_invuln_key": dmg_key,
+        "data_storage_mod_key": st_mod_key,
+        "data_storage_get_key": st_get_key,
+        "data_block_get_key": blk_get_key,
+        "tag_add_key": tag_add_key,
+        "tag_list_key": tag_list_key,
+        "tag_remove_key": tag_rem_key,
+        "spread_pos_seen": spread_pos,
+        "spread_key": spread_key,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -4186,6 +4549,39 @@ SCENARIOS = [
      {"fill_25": 2091, "fill_26_unchanged": True, "fill_27": 2091,
       "clone_25": 2091, "clone_26_unchanged": True, "clone_27": 2091,
       "end_respawn_seen": True}),
+    ("spawn_invulnerability_60_ticks_wire",
+     sc_spawn_invulnerability_60_ticks_wire,
+     {"early_magic_damaged": False, "early_chat_invuln": True,
+      "bypass_oof_damaged": True, "late_magic_damaged": True}),
+    ("anvil_rename_and_grindstone_disenchant_wire",
+     sc_anvil_rename_and_grindstone_disenchant_wire,
+     {"anvil_menu": 8, "anvil_cost": 1, "anvil_out_count": 1,
+      "anvil_out_item": 833, "grindstone_menu": 15,
+      "grindstone_out_count": 1, "grindstone_out_item": 833}),
+    ("stonecutter_and_loom_button_click_wire",
+     sc_stonecutter_and_loom_button_click_wire,
+     {"stonecutter_menu": 24, "stonecutter_selected": 0,
+      "stonecutter_out_count": 1, "stonecutter_out_item": 343,
+      "loom_menu": 18, "loom_out_count": 1, "loom_out_item": 1133}),
+    ("enchanting_table_15_bookshelves_wire",
+     sc_enchanting_table_15_bookshelves_wire,
+     {"enchant_menu": 13, "cost_0_pos": True, "cost_1_pos": True,
+      "cost_2_is_30": True}),
+    ("beacon_pyramid_level_and_loot_give_wire",
+     sc_beacon_pyramid_level_and_loot_give_wire,
+     {"beacon_menu": 9, "beacon_levels": 1, "loot_count": 1,
+      "loot_item": 91}),
+    ("data_tag_spreadplayers_translate_wire",
+     sc_data_tag_spreadplayers_translate_wire,
+     {"damage_invuln_key": "commands.damage.invulnerable",
+      "data_storage_mod_key": "commands.data.storage.modified",
+      "data_storage_get_key": "commands.data.storage.query",
+      "data_block_get_key": "commands.data.block.query",
+      "tag_add_key": "commands.tag.add.success.single",
+      "tag_list_key": "commands.tag.list.single.success",
+      "tag_remove_key": "commands.tag.remove.success.single",
+      "spread_pos_seen": True,
+      "spread_key": "commands.spreadplayers.success.entities"}),
 ]
 
 FLOAT_TOL = 1e-3

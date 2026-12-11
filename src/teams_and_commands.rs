@@ -5217,9 +5217,38 @@ fn data_get(
         None => execute_tag_snbt(&values[0]),
     };
     let head = match target {
-        DataTarget::Block(..) => format!("{label} has the following block data"),
-        DataTarget::Entity(_) => format!("{label} has the following entity data"),
-        DataTarget::Storage(_) => format!("{label} has the following contents"),
+        DataTarget::Block(_, (bx, by, bz)) => {
+            command_feedback_translate(
+                "commands.data.block.query",
+                vec![
+                    literal_text_component(&bx.to_string()),
+                    literal_text_component(&by.to_string()),
+                    literal_text_component(&bz.to_string()),
+                    literal_text_component(&rendered),
+                ],
+            );
+            format!("{label} has the following block data")
+        }
+        DataTarget::Entity(_) => {
+            command_feedback_translate(
+                "commands.data.entity.query",
+                vec![
+                    literal_text_component(&label),
+                    literal_text_component(&rendered),
+                ],
+            );
+            format!("{label} has the following entity data")
+        }
+        DataTarget::Storage(id) => {
+            command_feedback_translate(
+                "commands.data.storage.query",
+                vec![
+                    literal_text_component(id),
+                    literal_text_component(&rendered),
+                ],
+            );
+            format!("{label} has the following contents")
+        }
     };
     Ok(format!("{head}: {rendered}"))
 }
@@ -5476,16 +5505,17 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => tag,
                 _ => return Err(format!("Expected a compound, got '{snbt}'")),
             };
-            let (_, previous) = match data_read_root(&source, &target) {
+            let (label, previous) = match data_read_root(&source, &target) {
                 Ok(read) => read,
                 Err(error) => match &target {
-                    DataTarget::Storage(_) => (String::new(), execute_nbt_compound([])),
+                    DataTarget::Storage(id) => (id.clone(), execute_nbt_compound([])),
                     _ => return Err(error),
                 },
             };
             let mut root = previous.clone();
             data_nbt_merge(&mut root, &patch);
             data_write_root(&source, &target, &previous, &root)?;
+            data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
         }),
         ["modify", rest @ ..] => data_parse_target(&source, rest).and_then(|(target, rest)| {
@@ -5505,10 +5535,10 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 _ => return Err("usage: /data modify <target> <path> <op> <source>".into()),
             };
             let values = data_modify_source(&source, rest)?;
-            let (_, previous) = match data_read_root(&source, &target) {
+            let (label, previous) = match data_read_root(&source, &target) {
                 Ok(read) => read,
                 Err(error) => match &target {
-                    DataTarget::Storage(_) => (String::new(), execute_nbt_compound([])),
+                    DataTarget::Storage(id) => (id.clone(), execute_nbt_compound([])),
                     _ => return Err(error),
                 },
             };
@@ -5519,6 +5549,7 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 }
             }
             data_write_root(&source, &target, &previous, &root)?;
+            data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
         }),
         ["remove", rest @ ..] => data_parse_target(&source, rest).and_then(|(target, rest)| {
@@ -5526,10 +5557,11 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 return Err("usage: /data remove <target> <path>".into());
             };
             let path = ExecuteNbtPath::parse(path)?;
-            let (_, previous) = data_read_root(&source, &target)?;
+            let (label, previous) = data_read_root(&source, &target)?;
             let mut root = previous.clone();
             data_nbt_remove(&mut root, &path.0);
             data_write_root(&source, &target, &previous, &root)?;
+            data_emit_modified_feedback(&target, &label);
             Ok("Removed data".to_owned())
         }),
         _ => Err(
@@ -5538,6 +5570,27 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
         ),
     };
     reply.unwrap_or_else(|error| error)
+}
+
+fn data_emit_modified_feedback(target: &DataTarget, label: &str) {
+    match target {
+        DataTarget::Block(_, (bx, by, bz)) => command_feedback_translate(
+            "commands.data.block.modified",
+            vec![
+                literal_text_component(&bx.to_string()),
+                literal_text_component(&by.to_string()),
+                literal_text_component(&bz.to_string()),
+            ],
+        ),
+        DataTarget::Entity(_) => command_feedback_translate(
+            "commands.data.entity.modified",
+            vec![literal_text_component(label)],
+        ),
+        DataTarget::Storage(id) => command_feedback_translate(
+            "commands.data.storage.modified",
+            vec![literal_text_component(id)],
+        ),
+    }
 }
 
 // -------------------------------------------------- /advancement query (#174)
@@ -7877,9 +7930,11 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         if let Some(e) = t.strip_prefix("m:").and_then(|e| e.parse::<i32>().ok()) {
             mob_hits.push((e, amt));
         } else if let Some(c) = cls_snap.iter().find(|c| c.eid.to_string() == *t) {
-            // Creative and Spectator immunity yields only to `bypasses_invulnerability`
-            // sources (`out_of_world`, `generic_kill`).
-            if matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3)
+            // Creative, Spectator, and post-login/respawn `spawnInvulnerableTime`
+            // immunity yields only to `bypasses_invulnerability` sources
+            // (`out_of_world`, `generic_kill`).
+            if (matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3)
+                || player_spawn_invulnerable(c, flags))
                 && !flags.bypasses_invulnerability
             {
                 continue;
@@ -7986,6 +8041,17 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             n += 1;
         }
     }
+    if n == 0 && !tgts.is_empty() {
+        command_feedback_translate("commands.damage.invulnerable", Vec::new());
+    } else if n > 0 {
+        command_feedback_translate(
+            "commands.damage.success",
+            vec![
+                literal_text_component(&format!("{amt}")),
+                literal_text_component(sel),
+            ],
+        );
+    }
     format!("Applied {} damage to {} target(s)", amt, n)
 }
 
@@ -8046,12 +8112,38 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 n += 1;
             }
             drop(tm);
-            for key in changed_keys {
+            for key in &changed_keys {
                 if sub == "add" {
-                    record_tag_order_add(&key, tg);
+                    record_tag_order_add(key, tg);
                 } else {
-                    record_tag_order_remove(&key, tg);
+                    record_tag_order_remove(key, tg);
                 }
+            }
+            if n == 1 {
+                let who = changed_keys
+                    .first()
+                    .and_then(|k| k.strip_prefix("p:"))
+                    .unwrap_or(sel);
+                command_feedback_translate(
+                    if sub == "add" {
+                        "commands.tag.add.success.single"
+                    } else {
+                        "commands.tag.remove.success.single"
+                    },
+                    vec![literal_text_component(tg), literal_text_component(who)],
+                );
+            } else if n > 1 {
+                command_feedback_translate(
+                    if sub == "add" {
+                        "commands.tag.add.success.multiple"
+                    } else {
+                        "commands.tag.remove.success.multiple"
+                    },
+                    vec![
+                        literal_text_component(tg),
+                        literal_text_component(&n.to_string()),
+                    ],
+                );
             }
             format!(
                 "{}ed {} target(s)",
@@ -8064,6 +8156,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             // answered only for the first one and named the selector
             // (`@a`) instead of the target it was reporting.
             let mut lines: Vec<String> = Vec::new();
+            let mut first_target: Option<(String, Vec<String>)> = None;
             for t in &tgts {
                 let key = if let Some(e) = t.strip_prefix("m:") {
                     format!("e:{}", e)
@@ -8084,12 +8177,34 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 let mut tags: Vec<String> =
                     st.map(|s| s.iter().cloned().collect()).unwrap_or_default();
                 tags.sort();
+                if first_target.is_none() {
+                    first_target = Some((who.clone(), tags.clone()));
+                }
                 lines.push(format!(
                     "{} has {} tag(s): {}",
                     who,
                     tags.len(),
                     tags.join(", ")
                 ));
+            }
+            if lines.len() == 1 {
+                if let Some((who, tags)) = first_target {
+                    if tags.is_empty() {
+                        command_feedback_translate(
+                            "commands.tag.list.single.empty",
+                            vec![literal_text_component(&who)],
+                        );
+                    } else {
+                        command_feedback_translate(
+                            "commands.tag.list.single.success",
+                            vec![
+                                literal_text_component(&who),
+                                literal_text_component(&tags.len().to_string()),
+                                literal_text_component(&tags.join(", ")),
+                            ],
+                        );
+                    }
+                }
             }
             if lines.is_empty() {
                 "no targets".into()

@@ -1632,6 +1632,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
         fall_fly: Mutex::new(false),
         invulnerable: Mutex::new(0),
+        spawn_invulnerable: AtomicI32::new(server_ticks(60) as i32),
         last_hurt: Mutex::new(0.0),
         shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),

@@ -209,9 +209,11 @@ def command_responses(text, session):
     if text == "difficulty hard":
         return [(0x0B, bytes([2 if broken else 3]) + b"\x00")]
     if text.startswith("gamemode creative"):
+        session.gamemode = "creative"
         return [(0x22, b"\x03" + struct.pack(">f", 1.0)),
                 (0x38, b"\x0d" + struct.pack(">ff", 0.05, 0.1))]
     if text.startswith("gamemode survival"):
+        session.gamemode = "survival"
         return [(0x22, b"\x03" + struct.pack(">f", 0.0)),
                 (0x38, b"\x00" + struct.pack(">ff", 0.05, 0.1))]
     if text.startswith("gamemode adventure"):
@@ -388,6 +390,19 @@ def command_responses(text, session):
         return [(0x76, vld.vint(1) + vld.vint(0) + b"\x01" + vld.vint(600)
                  + b"\x0e" + b"\x00")]
     if text.startswith("damage "):
+        if "minecraft:out_of_world" in text:
+            session.w8_hp = 18.0
+            return [(0x5D, struct.pack(">f", 18.0) + vld.vint(20)
+                     + struct.pack(">f", 5.0))]
+        if "minecraft:magic" in text and " 5 " in text:
+            if getattr(session, "gamemode", None) == "creative":
+                return [(0x6C, _translate_chat("commands.damage.invulnerable", []))]
+            if not getattr(session, "w8_magic_rejected", False):
+                session.w8_magic_rejected = True
+                return [(0x6C, _translate_chat("commands.damage.invulnerable", []))]
+            health = getattr(session, "w8_hp", 20.0) - 5.0
+            return [(0x5D, struct.pack(">f", health) + vld.vint(20)
+                     + struct.pack(">f", 5.0))]
         if "minecraft:magic" in text:
             health = 10.0
         elif "minecraft:mob_attack" in text:
@@ -512,6 +527,32 @@ def command_responses(text, session):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(7))]
     # Live 1.21.1 sends no scoreboard packets to a client with no display
     # slot, so the scoreboard commands intentionally fall through to [].
+    if text.startswith("setblock 34 80 -21 minecraft:"):
+        session.last_34_80_m21 = text.split()[-1]
+        return []
+    if text.startswith("setblock 36 80 -21 minecraft:"):
+        session.last_36_80_m21 = text.split()[-1]
+        return []
+    if text.startswith("loot give "):
+        return [(0x15, bytes([0]) + vld.vint(1) + struct.pack(">h", 36)
+                 + _slot_body(91, 1))]
+    if text.startswith("data modify storage "):
+        return [(0x6C, _translate_chat("commands.data.storage.modified", ["megu:w8test"]))]
+    if text.startswith("data get storage "):
+        return [(0x6C, _translate_chat("commands.data.storage.query", ["megu:w8test", "42"]))]
+    if text.startswith("data get block "):
+        return [(0x6C, _translate_chat("commands.data.block.query", ["34", "80", "-21", "[]"]))]
+    if text.startswith("tag ") and " add " in text:
+        return [(0x6C, _translate_chat("commands.tag.add.success.single", ["w8tag", vld.BOT_NAME]))]
+    if text.startswith("tag ") and text.endswith(" list"):
+        return [(0x6C, _translate_chat("commands.tag.list.single.success", [vld.BOT_NAME, "1", "w8tag"]))]
+    if text.startswith("tag ") and " remove " in text:
+        return [(0x6C, _translate_chat("commands.tag.remove.success.single", ["w8tag", vld.BOT_NAME]))]
+    if text.startswith("spreadplayers "):
+        return [
+            (0x40, _position_body(1.5, 80.0, 1.5, teleport_id=44)),
+            (0x6C, _translate_chat("commands.spreadplayers.success.entities", ["1", "0", "0", "0.00"])),
+        ]
     if text.startswith("summon "):
         return _summon(text, session)
     return []
@@ -742,6 +783,47 @@ class MockServer:
                     conn.sendall(_frame(0x09, _pos_body(-8, 80, -23) + vld.vint(18455)))
                 elif pos == (-10, 80, -23):
                     conn.sendall(_frame(0x09, _pos_body(-10, 80, -23) + vld.vint(0)))
+                elif pos == (34, 80, -21):
+                    blk = getattr(session, "last_34_80_m21", "minecraft:anvil")
+                    if blk == "minecraft:stonecutter":
+                        session.window = 21
+                        session.w8_menu = "stonecutter"
+                        conn.sendall(_frame(0x33, _open_screen_body(
+                            window=21, menu=24, title_key="container.stonecutter")))
+                        conn.sendall(_frame(0x13, _container_content_body(window=21, slots=38)))
+                    else:
+                        session.window = 22
+                        session.w8_menu = "anvil"
+                        conn.sendall(_frame(0x33, _open_screen_body(
+                            window=22, menu=8, title_key="container.repair")))
+                        conn.sendall(_frame(0x13, _container_content_body(window=22, slots=39)))
+                elif pos == (36, 80, -21):
+                    blk = getattr(session, "last_36_80_m21", "minecraft:grindstone")
+                    if blk == "minecraft:loom":
+                        session.window = 23
+                        session.w8_menu = "loom"
+                        conn.sendall(_frame(0x33, _open_screen_body(
+                            window=23, menu=18, title_key="container.loom")))
+                        conn.sendall(_frame(0x13, _container_content_body(window=23, slots=40)))
+                    else:
+                        session.window = 24
+                        session.w8_menu = "grindstone"
+                        conn.sendall(_frame(0x33, _open_screen_body(
+                            window=24, menu=15, title_key="container.grindstone_title")))
+                        conn.sendall(_frame(0x13, _container_content_body(window=24, slots=39)))
+                elif pos == (35, 80, -11):
+                    session.window = 25
+                    session.w8_menu = "enchant"
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=25, menu=13, title_key="container.enchant")))
+                    conn.sendall(_frame(0x13, _container_content_body(window=25, slots=38)))
+                elif pos == (35, 80, -3):
+                    session.window = 26
+                    session.w8_menu = "beacon"
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=26, menu=9, title_key="container.beacon")))
+                    conn.sendall(_frame(0x13, _container_content_body(window=26, slots=37)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", 26, 0, 1)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -777,6 +859,27 @@ class MockServer:
                 conn.sendall(_frame(0x05, vld.vint(1)))
             elif pid == 0x39:                        # use_item snowball throw
                 conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
+            elif pid == 0x0E:                        # container_click (quick_move)
+                menu = getattr(session, "w8_menu", None)
+                win = session.window or 0
+                if menu == "grindstone":
+                    conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 2) + _slot_body(833, 1)))
+                elif menu == "enchant":
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, 7)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 1, 15)))
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 2, 30)))
+            elif pid == 0x2A:                        # rename_item
+                win = session.window or 0
+                conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, 1)))
+                conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 2) + _slot_body(833, 1)))
+            elif pid == 0x0D:                        # container_button_click
+                menu = getattr(session, "w8_menu", None)
+                win = session.window or 0
+                if menu == "stonecutter":
+                    conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, 0)))
+                    conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 1) + _slot_body(343, 1)))
+                elif menu == "loom":
+                    conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 3) + _slot_body(1133, 1)))
             elif pid == 0x0F:                        # container_close -> echo
                 if session.window is not None:
                     conn.sendall(_frame(0x12, bytes([session.window])))
@@ -1031,7 +1134,13 @@ class DifferentialTest(unittest.TestCase):
             "vehicle_minecart_boat_switch_and_ride_wire",
             "armor_stand_equipment_and_item_frame_wire",
             "flower_pot_lectern_and_dragon_egg_wire",
-            "clone_filtered_fill_replace_and_end_dim_wire"])
+            "clone_filtered_fill_replace_and_end_dim_wire",
+            "spawn_invulnerability_60_ticks_wire",
+            "anvil_rename_and_grindstone_disenchant_wire",
+            "stonecutter_and_loom_button_click_wire",
+            "enchanting_table_15_bookshelves_wire",
+            "beacon_pyramid_level_and_loot_give_wire",
+            "data_tag_spreadplayers_translate_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1040,12 +1149,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 70)
-        self.assertEqual(report["total"], 70)
+        self.assertEqual(report["matched"], 76)
+        self.assertEqual(report["total"], 76)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 70, repr(report["results"]))
+        self.assertEqual(report["matched"], 76, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1063,7 +1172,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 66)
+        self.assertEqual(report["matched"], 72)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

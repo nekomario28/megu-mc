@@ -578,6 +578,10 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         reset_player_food(&me);
+        // Vanilla `PlayerList.respawn` constructs a fresh `ServerPlayer` with
+        // `spawnInvulnerableTime = 60` ticks (3 seconds).
+        me.spawn_invulnerable
+            .store(server_ticks(60) as i32, Ordering::Relaxed);
         switch_client_dimension_with_data_kept(&me, sdim, (rx, ry, rz, yaw, 0.0), view, 0x00);
         // `PlayerList.respawn`'s tail: the anchor deplete sound, for a stand cell
         // that is itself a respawn anchor.

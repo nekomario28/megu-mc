@@ -9719,6 +9719,12 @@ pub(crate) fn player_hurt_apply(
     player_hurt_apply_mitigated(c, taken, source, armor_basis)
 }
 
+/// Vanilla `ServerPlayer.hurt`: `if (this.spawnInvulnerableTime > 0 &&
+/// !source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) return false;`.
+pub(crate) fn player_spawn_invulnerable(c: &Client, flags: DamageTypeFlags) -> bool {
+    !flags.bypasses_invulnerability && c.spawn_invulnerable.load(Ordering::Relaxed) > 0
+}
+
 /// `player_hurt_apply` for callers that already computed post-mitigation
 /// `taken` damage (e.g. Breach mace hits).
 pub(crate) fn player_hurt_apply_mitigated(
@@ -9728,6 +9734,9 @@ pub(crate) fn player_hurt_apply_mitigated(
     armor_basis: Option<f32>,
 ) -> f32 {
     let flags = damage_source_flags(source);
+    if player_spawn_invulnerable(c, flags) {
+        return *lk(&c.hp);
+    }
     let mut h = lk(&c.hp);
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
     if exhaustion > 0.0 {
@@ -9779,6 +9788,9 @@ fn player_hurt_apply_locked(
 ) -> f32 {
     let taken = damage_source_mitigated(c, accepted, source);
     let flags = damage_source_flags(source);
+    if player_spawn_invulnerable(c, flags) {
+        return *hp;
+    }
     let (hh, exhaustion) = player_hurt_hp_write(c, hp, taken, source);
     // The caller's in-flight `FoodData` is the accumulator vanilla's
     // `causeFoodExhaustion` writes; `walk_acc` is already locked here.

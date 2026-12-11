@@ -156,6 +156,7 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         last_melee: Mutex::new(past),
         fall_fly: Mutex::new(false),
         invulnerable: Mutex::new(0),
+        spawn_invulnerable: AtomicI32::new(0),
         last_hurt: Mutex::new(0.0),
         shield_cd: Mutex::new(past),
         absorb: Mutex::new(0.0),

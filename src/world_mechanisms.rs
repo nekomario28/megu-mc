@@ -11620,6 +11620,7 @@ fn world_mechanism_test_client(name: &str, eid: i32, uuid: [u8; 16], game_mode: 
         last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
         fall_fly: Mutex::new(false),
         invulnerable: Mutex::new(0),
+        spawn_invulnerable: AtomicI32::new(0),
         last_hurt: Mutex::new(0.0),
         shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         absorb: Mutex::new(0.0),

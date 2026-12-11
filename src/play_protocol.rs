@@ -2455,6 +2455,7 @@ struct Client {
     last_melee: Mutex<Instant>,
     fall_fly: Mutex<bool>,
     invulnerable: Mutex<i32>, // vanilla LivingEntity.invulnerableTime, in server ticks
+    spawn_invulnerable: AtomicI32, // vanilla ServerPlayer.spawnInvulnerableTime (60 ticks on login/respawn)
     last_hurt: Mutex<f32>,    // vanilla LivingEntity.lastHurt: the last accepted damage
     shield_cd: Mutex<Instant>,
     absorb: Mutex<f32>,
@@ -31660,6 +31661,7 @@ mod p5c_live_tests {
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
             fall_fly: Mutex::new(false),
             invulnerable: Mutex::new(0),
+            spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
             shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             absorb: Mutex::new(0.0),
@@ -35872,6 +35874,7 @@ mod p8a_parity_protocol_tests {
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
             fall_fly: Mutex::new(false),
             invulnerable: Mutex::new(0),
+            spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
             shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             absorb: Mutex::new(0.0),
@@ -36535,6 +36538,7 @@ mod parity_58_c2s_tests {
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
             fall_fly: Mutex::new(false),
             invulnerable: Mutex::new(0),
+            spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
             shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             absorb: Mutex::new(0.0),

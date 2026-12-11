@@ -2328,6 +2328,13 @@ fn tick_environment_players(
             refresh_equip_attrs(c);
             sync_equip_attribute_rows(c);
             frost_walker_freeze(c);
+            // Vanilla `ServerPlayer.doTick` decrements `spawnInvulnerableTime`
+            // every tick regardless of game mode (Creative/Spectator included).
+            let _ = c.spawn_invulnerable.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |v| (v > 0).then_some(v - 1),
+            );
             if matches!(gm, 1 | 3) {
                 continue;
             }
