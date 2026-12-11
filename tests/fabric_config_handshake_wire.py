@@ -13,7 +13,7 @@ configuration phase it:
    Fabric/common channels (`c:version`, `c:register`, `fabric:registry/sync`,
    `fabric-networking-api-v1:early_registration`), `c:version`, `c:register`,
    and optional `fabric:*` payloads,
-3. Answers `pong(0)` (`0x04`) to clear the prologue barrier cleanly,
+3. Answers `pong(0)` (`0x05`) to clear the prologue barrier cleanly,
 4. Completes vanilla configuration (`select_known_packs` -> `registry_data` ->
    `update_tags` -> `finish_configuration`) and enters Play (`0x2B`).
 
@@ -59,7 +59,7 @@ CFG_S2C_SELECT_KNOWN_PACKS = 0x0E
 CFG_C2S_CLIENT_INFORMATION = 0x00
 CFG_C2S_CUSTOM_PAYLOAD = 0x02
 CFG_C2S_FINISH = 0x03
-CFG_C2S_PONG = 0x04
+CFG_C2S_PONG = 0x05
 CFG_C2S_SELECT_KNOWN_PACKS = 0x07
 PLAY_S2C_JOIN_GAME = 0x2B
 

@@ -193,7 +193,11 @@ def command_responses(text, session):
     if text == "weather rain":
         # Live 1.21.1: game_event 1 (START_RAINING); the rain-level event-7
         # ramp is noise the scenario filters out.
-        return [(0x22, b"\x01" + struct.pack(">f", 0.0))]
+        return [(0x22, b"\x01" + struct.pack(">f", 0.0)),
+                (0x6C, _translate_chat("commands.weather.set.rain", []))]
+    if text == "weather thunder":
+        return [(0x22, b"\x01" + struct.pack(">f", 0.0)),
+                (0x6C, _translate_chat("commands.weather.set.thunder", []))]
     if text == "weather clear":
         return [(0x22, b"\x02" + struct.pack(">f", 0.0)),
                 (0x6C, _translate_chat("commands.weather.set.clear", []))]
@@ -373,6 +377,8 @@ def command_responses(text, session):
             session.held_ender_pearl = True
         if "splash_potion" in text:
             session.held_splash_potion = True
+        if "golden_apple" in text:
+            session.held_golden_apple = True
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(838, 1)),
                 (0x6C, _translate_chat("commands.give.success.single",
@@ -381,6 +387,7 @@ def command_responses(text, session):
         session.armor_mode = "none"
         session.held_ender_pearl = False
         session.held_splash_potion = False
+        session.held_golden_apple = False
         return [(0x6C, _translate_chat("commands.clear.success.single",
                                        ["1", vld.BOT_NAME]))]
     if text.startswith("item replace ") and "diamond_chestplate" in text:
@@ -632,6 +639,42 @@ def command_responses(text, session):
         return [(0x6C, _translate_chat("commands.scoreboard.objectives.add.success", ["w10o"]))]
     if text == "scoreboard objectives remove w10o":
         return [(0x6C, _translate_chat("commands.scoreboard.objectives.remove.success", ["w10o"]))]
+    if text == "forceload add 0 0":
+        return [(0x6C, _translate_chat("commands.forceload.added.single", ["[0, 0]", "minecraft:overworld"]))]
+    if text == "forceload query 0 0":
+        return [(0x6C, _translate_chat("commands.forceload.query.success", ["[0, 0]", "minecraft:overworld"]))]
+    if text == "forceload remove 0 0":
+        return [(0x6C, _translate_chat("commands.forceload.removed.single", ["[0, 0]", "minecraft:overworld"]))]
+    if text == "tick query":
+        return [(0x6C, _translate_chat("commands.tick.query.percentiles", ["1.0", "1.0", "1.0", "1"]))]
+    if text == "tick rate 20":
+        return [(0x6C, _translate_chat("commands.tick.rate.success", ["20.0"]))]
+    if text == "tick freeze":
+        return [(0x6C, _translate_chat("commands.tick.status.frozen", []))]
+    if text == "tick unfreeze":
+        return [(0x6C, _translate_chat("commands.tick.status.running", []))]
+    if text.startswith("recipe give "):
+        return [(0x6C, _translate_chat("commands.recipe.give.success.single", ["1", vld.BOT_NAME]))]
+    if text.startswith("recipe take "):
+        return [(0x6C, _translate_chat("commands.recipe.take.success.single", ["1", vld.BOT_NAME]))]
+    if text.startswith("advancement grant "):
+        return [(0x6C, _translate_chat("commands.advancement.grant.one.to.one.success", ["minecraft:story/mine_stone", vld.BOT_NAME]))]
+    if text.startswith("advancement revoke "):
+        return [(0x6C, _translate_chat("commands.advancement.revoke.one.to.one.success", ["minecraft:story/mine_stone", vld.BOT_NAME]))]
+    if text.startswith("random value "):
+        return [(0x6C, _translate_chat("commands.random.sample.success", ["5"]))]
+    if text == "seed":
+        return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
+    if text == "list":
+        return [(0x6C, _translate_chat("commands.list.players", ["1", "20", vld.BOT_NAME]))]
+    if text == "time add 100":
+        return [(0x6C, _translate_chat("commands.time.set", ["100"]))]
+    if text == "time query daytime":
+        return [(0x6C, _translate_chat("commands.time.query", ["100"]))]
+    if text == "difficulty":
+        return [(0x6C, _translate_chat("commands.difficulty.query", ["Normal"]))]
+    if text.startswith("stopsound "):
+        return [(0x6C, _translate_chat("commands.stopsound.success.sourceless.any", []))]
     if text.startswith("summon "):
         return _summon(text, session)
     return []
@@ -963,10 +1006,15 @@ class MockServer:
                 conn.sendall(_frame(0x40, _position_body(20.5, 80.1, -9.5, teleport_id=43)))
                 conn.sendall(_frame(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
                                     + struct.pack(">f", 5.0)))
-            elif pid == 0x24:                        # player_action creative break
-                conn.sendall(_frame(0x09, _pos_body(6, 80, 6) + vld.vint(0)))
-                conn.sendall(_frame(0x05, vld.vint(1)))
-            elif pid == 0x39:                        # use_item snowball / ender pearl / splash potion
+            elif pid == 0x24:                        # player_action creative break / release bow
+                rd = vld.Reader(body)
+                status = rd.varint()
+                if status == 5:
+                    conn.sendall(_frame(0x01, _add_entity_body(998, 4)))
+                else:
+                    conn.sendall(_frame(0x09, _pos_body(6, 80, 6) + vld.vint(0)))
+                    conn.sendall(_frame(0x05, vld.vint(1)))
+            elif pid == 0x39:                        # use_item snowball / ender pearl / splash potion / golden apple
                 if getattr(session, "held_ender_pearl", False):
                     session.held_ender_pearl = False
                     conn.sendall(_frame(0x40, _position_body(43.5, 80.0, 12.5, teleport_id=45)))
@@ -974,8 +1022,18 @@ class MockServer:
                     session.held_splash_potion = False
                     conn.sendall(_frame(0x76, vld.vint(1) + vld.vint(0) + b"\x00"
                                         + vld.vint(1800) + b"\x0e" + b"\x00"))
+                elif getattr(session, "held_golden_apple", False):
+                    session.held_golden_apple = False
+                    conn.sendall(_frame(0x76, vld.vint(1) + vld.vint(9) + b"\x01"
+                                        + vld.vint(100) + b"\x0e" + b"\x00"))
+                    conn.sendall(_frame(0x76, vld.vint(1) + vld.vint(21) + b"\x00"
+                                        + vld.vint(2400) + b"\x0e" + b"\x00"))
                 else:
                     conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
+            elif pid == 0x2D:                        # select_trade
+                win = session.window or 20
+                conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2)
+                                    + struct.pack(">h", 2) + _slot_body(805, 1)))
             elif pid == 0x0E:                        # container_click (quick_move)
                 menu = getattr(session, "w8_menu", None)
                 win = session.window or 0
@@ -1268,7 +1326,11 @@ class DifferentialTest(unittest.TestCase):
             "extended_command_translate_keys_wire",
             "ender_chest_cross_block_persistence_wire",
             "melee_attack_mob_damage_and_kill_wire",
-            "splash_potion_swiftness_throw_wire"])
+            "splash_potion_swiftness_throw_wire",
+            "admin_and_tick_command_translates_wire",
+            "bow_draw_and_arrow_shoot_wire",
+            "golden_apple_eating_effects_wire",
+            "villager_select_trade_output_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1277,12 +1339,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 83)
-        self.assertEqual(report["total"], 83)
+        self.assertEqual(report["matched"], 87)
+        self.assertEqual(report["total"], 87)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 83, repr(report["results"]))
+        self.assertEqual(report["matched"], 87, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1300,7 +1362,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 79)
+        self.assertEqual(report["matched"], 83)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

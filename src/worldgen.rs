@@ -3233,16 +3233,66 @@ impl SC {
     }
 }
 
-// bound on the shared quart -> biome cache (scaled down on <= 2.5 GiB hosts)
-const BIO_CAP: usize = 1 << 15;
+// Per-chunk paletted section biome store (Vanilla `LevelChunkSection.biomes` equivalent).
+// Each Overworld chunk stores 24 sections of 4x4x4 quart cells; single-biome sections
+// take 16 bytes, so 2048 full chunks (~3.1M quarts) fit in ~1-2 MiB instead of the old
+// flat 32768-quart map (~21 chunks) that thrashed under natural spawning.
+const SEC_BIOME_CHUNKS_CAP: usize = 2048;
 const BIO_NONE_CAP: usize = 1 << 14;
 
 #[inline]
-fn bio_cap() -> usize {
+fn sec_biome_chunks_cap() -> usize {
     if crate::connection_limits::low_memory_mode() {
-        BIO_CAP / 2
+        SEC_BIOME_CHUNKS_CAP / 2
     } else {
-        BIO_CAP
+        SEC_BIOME_CHUNKS_CAP
+    }
+}
+
+#[derive(Clone)]
+struct SectionBiomePaletted {
+    palette: Box<[u16]>,
+    cells: [u8; 64],
+}
+
+#[derive(Clone)]
+enum SectionBiomePalette {
+    Single(u16),
+    Paletted(Box<SectionBiomePaletted>),
+}
+
+impl SectionBiomePalette {
+    #[inline]
+    fn get(&self, local_qx: i32, local_qy: i32, local_qz: i32) -> u16 {
+        match self {
+            Self::Single(leaf) => *leaf,
+            Self::Paletted(p) => {
+                let idx = (((local_qy & 3) << 4) | ((local_qz & 3) << 2) | (local_qx & 3)) as usize;
+                p.palette[p.cells[idx] as usize]
+            }
+        }
+    }
+
+    fn from_cells(raw: &[u16; 64]) -> Self {
+        let first = raw[0];
+        if raw.iter().all(|&v| v == first) {
+            return Self::Single(first);
+        }
+        let mut palette: Vec<u16> = Vec::with_capacity(4);
+        let mut cells = [0u8; 64];
+        for (i, &v) in raw.iter().enumerate() {
+            cells[i] = match palette.iter().position(|&p| p == v) {
+                Some(pos) => pos as u8,
+                None => {
+                    palette.push(v);
+                    (palette.len() - 1) as u8
+                }
+            };
+        }
+        Self::Paletted(Box::new(SectionBiomePaletted {
+            palette: palette.into_boxed_slice(),
+            cells,
+        }))
     }
 }
 
@@ -3737,9 +3787,9 @@ pub struct Gen {
     prelim_ord: std::collections::VecDeque<(i32, i32)>,
     clim_c: CoordMap<(i32, i32), ([i64; 5], f64)>,
     clim_ord: std::collections::VecDeque<(i32, i32)>,
-    // Paletted biome IDs by quart position for surface rules.
-    bioq: CoordMap<(i32, i32, i32), u16>,
-    bioq_ord: std::collections::VecDeque<(i32, i32, i32)>,
+    // Paletted biome IDs by chunk section (`LevelChunkSection.biomes` equivalent).
+    sec_biomes: CoordMap<(i32, i32), Box<[SectionBiomePalette]>>,
+    sec_biomes_ord: std::collections::VecDeque<(i32, i32)>,
     // Cached `biome_quart(qx, qy, qz, None)` answers (pure when `last` is None).
     bioq_none: CoordMap<(i32, i32, i32), u16>,
     bioq_none_ord: std::collections::VecDeque<(i32, i32, i32)>,
@@ -11601,13 +11651,14 @@ impl Gen {
         let min_qy = self.world_min_y >> 2;
         let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
         let qy = qy.clamp(min_qy, max_qy);
-        let key = (qx, qy, qz);
-        if let Some(&leaf) = self.bioq.get(&key) {
-            return leaf;
-        }
-        let (qx0, qz0) = (key.0 & !3, key.2 & !3);
         let sec_min_qy = min_qy & !3;
         let sec_max_qy = max_qy | 3;
+        let chunk_key = (qx >> 2, qz >> 2);
+        let sec_idx = ((qy - sec_min_qy) >> 2) as usize;
+        if let Some(secs) = self.sec_biomes.get(&chunk_key) {
+            return secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
+        }
+        let (qx0, qz0) = (qx & !3, qz & !3);
         let mut last = None;
         // `ChunkAccess.fillBiomesFromNoise` (`duy.a`) walks sections from
         // `minSection` to `maxSection`, calling `LevelChunkSection.fillBiomesFromNoise`
@@ -11616,24 +11667,29 @@ impl Gen {
         // same 16 `(qx, qz)` climate columns, so compute them once in `col4`.
         type ClimCol = Option<([i64; 5], f64)>;
         let mut col4: [[ClimCol; 4]; 4] = [[None; 4]; 4];
+        let num_secs = (((sec_max_qy - sec_min_qy) >> 2) + 1) as usize;
+        let mut secs = Vec::with_capacity(num_secs);
         for qy0 in (sec_min_qy..=sec_max_qy).step_by(4) {
-            for qx in qx0..qx0 + 4 {
-                for qy in qy0..qy0 + 4 {
-                    for qz in qz0..qz0 + 4 {
-                        let pos = (qx, qy, qz);
+            let mut raw = [u16::MAX; 64];
+            for lqx in 0..4 {
+                let cqx = qx0 + lqx;
+                for lqy in 0..4 {
+                    let cqy = qy0 + lqy;
+                    for lqz in 0..4 {
+                        let cqz = qz0 + lqz;
                         let leaf = if self.preset == NoisePreset::End {
-                            self.biome_quart_vanilla(qx, qy, qz, None)
+                            self.biome_quart_vanilla(cqx, cqy, cqz, None)
                                 .map(|(_, leaf)| leaf)
                         } else if let Some(target) = {
-                            let (cx4, cz4) = ((qx - qx0) as usize, (qz - qz0) as usize);
+                            let (cx4, cz4) = (lqx as usize, lqz as usize);
                             let col = match col4[cx4][cz4] {
                                 v @ Some(_) => v,
                                 None => {
-                                    col4[cx4][cz4] = self.climate_col(qx, qz);
+                                    col4[cx4][cz4] = self.climate_col(cqx, cqz);
                                     col4[cx4][cz4]
                                 }
                             };
-                            col.and_then(|(c5, off)| self.target7_with_col(c5, off, qx, qy, qz))
+                            col.and_then(|(c5, off)| self.target7_with_col(c5, off, cqx, cqy, cqz))
                         } {
                             self.btree.as_ref().map(|tree| {
                                 let mut best =
@@ -11648,20 +11704,28 @@ impl Gen {
                         } else {
                             None
                         };
-                        if self.bioq.insert(pos, leaf.unwrap_or(u16::MAX)).is_none() {
-                            self.bioq_ord.push_back(pos);
-                        }
+                        let idx = ((lqy << 4) | (lqz << 2) | lqx) as usize;
+                        raw[idx] = leaf.unwrap_or(u16::MAX);
                     }
                 }
             }
+            secs.push(SectionBiomePalette::from_cells(&raw));
         }
-        let bio_limit = bio_cap();
-        while self.bioq_ord.len() > bio_limit {
-            if let Some(old) = self.bioq_ord.pop_front() {
-                self.bioq.remove(&old);
+        let result = secs[sec_idx].get(qx & 3, qy & 3, qz & 3);
+        if self
+            .sec_biomes
+            .insert(chunk_key, secs.into_boxed_slice())
+            .is_none()
+        {
+            self.sec_biomes_ord.push_back(chunk_key);
+        }
+        let chunk_limit = sec_biome_chunks_cap();
+        while self.sec_biomes_ord.len() > chunk_limit {
+            if let Some(old) = self.sec_biomes_ord.pop_front() {
+                self.sec_biomes.remove(&old);
             }
         }
-        self.bioq[&key]
+        result
     }
 
     /// [`Gen::leaf_at`] without the per-cell memo: the biome leaf the quart at
@@ -13588,7 +13652,10 @@ impl Gen {
     /// Queue a generated fluid tick: same reasoning as the leaf queue above — the tick
     /// thread drains it every tick, so it must not be behind the worldgen lock.
     pub(crate) fn schedule_generated_fluid(&mut self, pos: (i32, i32, i32), fluid: u32) {
-        if self.suppress_generated_ticks {
+        if self.suppress_generated_ticks
+            || pos.1 < self.world_min_y
+            || pos.1 >= self.world_min_y + self.world_height
+        {
             return;
         }
         let mut q = self
@@ -13701,8 +13768,8 @@ impl Gen {
             prelim_ord: std::collections::VecDeque::new(),
             clim_c: HashMap::default(),
             clim_ord: std::collections::VecDeque::new(),
-            bioq: HashMap::default(),
-            bioq_ord: std::collections::VecDeque::new(),
+            sec_biomes: HashMap::default(),
+            sec_biomes_ord: std::collections::VecDeque::new(),
             bioq_none: HashMap::default(),
             bioq_none_ord: std::collections::VecDeque::new(),
             base_hm_c: HashMap::default(),
@@ -22786,7 +22853,14 @@ mod wg_tests {
             // Exercise the actual condition dispatch, with an explicit biome
             // leaf. This does not claim that the world biome lookup is correct.
             g.biome_weather[0] = weather;
-            g.bioq.insert(g.fiddled_biome_quart(x, y, z), 0);
+            let (qx, _, qz) = g.fiddled_biome_quart(x, y, z);
+            let min_qy = g.world_min_y >> 2;
+            let max_qy = (g.world_min_y + g.world_height - 1) >> 2;
+            let num_secs = ((((max_qy | 3) - (min_qy & !3)) >> 2) + 1) as usize;
+            g.sec_biomes.insert(
+                (qx >> 2, qz >> 2),
+                vec![SectionBiomePalette::Single(0); num_secs].into_boxed_slice(),
+            );
             let mut c = SC::new();
             (c.x, c.y, c.z) = (x, y, z);
             assert_eq!(g.test_cond(cid, &mut c, &[64; 256]), is_cold, "{id}");

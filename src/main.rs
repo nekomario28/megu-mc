@@ -16484,7 +16484,9 @@ impl flowing_fluid::Reader for DimFluidReader {
         }
         let dim = self.0;
         if pos.1 < dim.min_y() || pos.1 >= dim.min_y() + dim.height() {
-            return Err(format!("fluid read outside world at {pos:?}"));
+            // Vanilla `Level.isOutsideBuildHeight` prevents fluids from spreading
+            // below `min_y` or above `max_y` rather than throwing/deferring ticks.
+            return Ok(flowing_fluid::Cell::Solid);
         }
         let st = block_at_cached_dim(dim, pos.0, pos.1, pos.2);
         if let Some(f) = fluid_from_block(st) {

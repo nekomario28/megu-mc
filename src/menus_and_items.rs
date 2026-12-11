@@ -20843,9 +20843,10 @@ fn sync_live_menu_mode(
             // Grindstone/Cartography/Anvil slot 2, Stonecutter slot 1).
             let result_slot = match session.menu {
                 LiveMenu::Smithing(_) | LiveMenu::Loom(_) => Some(3usize),
-                LiveMenu::Grindstone(_) | LiveMenu::Cartography(_) | LiveMenu::Anvil(_) => {
-                    Some(2usize)
-                }
+                LiveMenu::Grindstone(_)
+                | LiveMenu::Cartography(_)
+                | LiveMenu::Anvil(_)
+                | LiveMenu::Merchant(..) => Some(2usize),
                 LiveMenu::Stonecutter(_) => Some(1usize),
                 _ => None,
             };

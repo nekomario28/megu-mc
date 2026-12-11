@@ -1494,6 +1494,9 @@ impl OverworldSpawnQueries for LiveNaturalSpawnQueries<'_> {
     }
 
     fn biome_id(&self, pos: NaturalSpawnPos) -> Option<String> {
+        if let Some(name) = anvil_section_biome_at(self.dim, pos.x, pos.y, pos.z) {
+            return Some(name);
+        }
         worldgen::try_with_gen_dim(self.dim, |gen| {
             let (_, leaf) = gen.biome_blended(pos.x, pos.y, pos.z)?;
             gen.biome_name_of_leaf(leaf)
@@ -1678,12 +1681,16 @@ fn spawn_source_at(
     pos: NaturalSpawnPos,
     category: &str,
 ) -> Option<(Option<&'static [feature::SpawnerData]>, Option<String>)> {
+    let imported_biome = anvil_section_biome_at(dim, pos.x, pos.y, pos.z);
     let query = |gen: &mut worldgen::Gen| {
         let override_list =
             feature::structure_spawn_override_at(gen, (pos.x, pos.y, pos.z), category);
-        let biome = match gen.biome_blended(pos.x, pos.y, pos.z) {
-            Some((_, leaf)) => gen.biome_name_of_leaf(leaf),
-            None => None,
+        let biome = match imported_biome {
+            Some(name) => Some(name),
+            None => match gen.biome_blended(pos.x, pos.y, pos.z) {
+                Some((_, leaf)) => gen.biome_name_of_leaf(leaf),
+                None => None,
+            },
         };
         (override_list, biome)
     };

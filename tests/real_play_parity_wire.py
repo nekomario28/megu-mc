@@ -754,7 +754,10 @@ def probe_spawn_protection_resync(binary: Path) -> dict:
                 # Move OP within reach of both targets and verify OP succeeds at both.
                 op.move(gx + 0.5, float(gy), gz + 0.5)
                 time.sleep(0.15)
-                seq_op_break = op.dig(break_target, status=0)
+                seq_op_start = op.dig(break_target, status=0)
+                op.wait_ack(seq_op_start, "op-break-start-ack")
+                time.sleep(0.15)
+                seq_op_break = op.dig(break_target, status=2)
                 op.wait_ack(seq_op_break, "op-break-ack")
                 op.until(
                     lambda *_: is_air(op.block(*break_target)),

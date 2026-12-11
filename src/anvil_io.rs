@@ -1293,6 +1293,54 @@ fn anvil_section_biomes() -> &'static LockedMap<DimChunkKey, HashMap<i8, AnvilSe
     ANVIL_SECTION_BIOMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Resolve a block position's biome from imported Anvil chunk section palettes
+/// using Vanilla `BiomeManager.getBiome` Voronoi quart lookup. Returns `None`
+/// when no imported biome section exists for that quart, allowing the caller
+/// to fall back to the generator's paletted section biome store.
+fn anvil_section_biome_at(dim: DimId, x: i32, y: i32, z: i32) -> Option<String> {
+    let map = ANVIL_SECTION_BIOMES.get()?;
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        return None;
+    }
+    let zoom = crate::generation_math::biome_zoom_seed(WORLD_SEED.load(Ordering::Relaxed));
+    let (x, y, z) = (x - 2, y - 2, z - 2);
+    let (bx, by, bz) = (x >> 2, y >> 2, z >> 2);
+    let (fx, fy, fz) = (
+        (x & 3) as f64 / 4.0,
+        (y & 3) as f64 / 4.0,
+        (z & 3) as f64 / 4.0,
+    );
+    let mut best = (0usize, f64::INFINITY);
+    for i in 0..8usize {
+        let (px, py, pz) = ((i & 4) == 0, (i & 2) == 0, (i & 1) == 0);
+        let (qx, qy, qz) = (
+            if px { bx } else { bx + 1 },
+            if py { by } else { by + 1 },
+            if pz { bz } else { bz + 1 },
+        );
+        let (ox, oy, oz) = (
+            if px { fx } else { fx - 1.0 },
+            if py { fy } else { fy - 1.0 },
+            if pz { fz } else { fz - 1.0 },
+        );
+        let d = crate::generation_math::fiddled_distance(zoom, qx, qy, qz, ox, oy, oz);
+        if d < best.1 {
+            best = (i, d);
+        }
+    }
+    let i = best.0;
+    let (qx, qy, qz) = (
+        bx + i32::from((i & 4) != 0),
+        by + i32::from((i & 2) != 0),
+        bz + i32::from((i & 1) != 0),
+    );
+    let sy = i8::try_from(qy >> 2).ok()?;
+    let sec = guard.get(&(dim, qx >> 2, qz >> 2))?.get(&sy)?;
+    let cell = (((qy & 3) << 4) | ((qz & 3) << 2) | (qx & 3)) as usize;
+    sec.palette.get(sec.cells[cell] as usize).cloned()
+}
+
 /// Unknown root-NBT entries of `playerdata/<uuid>.dat` records, keyed by the
 /// player's uuid: `neoforge:attachments`, `ForgeData`, `recipeBook`,
 /// `fabric:attachments` and friends merge back on write.

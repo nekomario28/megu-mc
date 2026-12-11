@@ -1755,8 +1755,21 @@ fn exec_random_command(
             let span = (i64::from(max) - i64::from(min) + 1) as u64;
             let v = (store.draw(&sequence, world_seed) % span) as i64 + i64::from(min);
             if roll {
+                command_feedback_translate(
+                    "commands.random.roll",
+                    vec![
+                        ExecTag::String(NbtString::text(roller_name)),
+                        ExecTag::String(NbtString::text(&v.to_string())),
+                        ExecTag::String(NbtString::text(&min.to_string())),
+                        ExecTag::String(NbtString::text(&max.to_string())),
+                    ],
+                );
                 format!("{roller_name} rolled a {v} between {min} and {max}")
             } else {
+                command_feedback_translate(
+                    "commands.random.sample.success",
+                    vec![ExecTag::String(NbtString::text(&v.to_string()))],
+                );
                 format!("Random number between {min} and {max}: {v}")
             }
         }
@@ -2288,6 +2301,16 @@ fn tick_command(args: &[&str]) -> String {
             if c.is_stepping_forward() {
                 lines.push(format!("{} step tick(s) queued", c.step_remaining));
             }
+            let avg = format!("{:.1}", c.avg_mspt());
+            command_feedback_translate(
+                "commands.tick.query.percentiles",
+                vec![
+                    ExecTag::String(NbtString::text(&avg)),
+                    ExecTag::String(NbtString::text(&avg)),
+                    ExecTag::String(NbtString::text(&avg)),
+                    ExecTag::String(NbtString::text("1")),
+                ],
+            );
             lines.join(" ")
         }
         Some("rate") => {
@@ -2304,6 +2327,10 @@ fn tick_command(args: &[&str]) -> String {
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
+            command_feedback_translate(
+                "commands.tick.rate.success",
+                vec![ExecTag::String(NbtString::text(&format!("{value:.1}")))],
+            );
             format!("Set tick rate to {value}")
         }
         Some("freeze") => {
@@ -2312,6 +2339,7 @@ fn tick_command(args: &[&str]) -> String {
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
+            command_feedback_translate("commands.tick.status.frozen", Vec::new());
             "The game is frozen".to_owned()
         }
         Some("unfreeze") => {
@@ -2320,6 +2348,7 @@ fn tick_command(args: &[&str]) -> String {
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
+            command_feedback_translate("commands.tick.status.running", Vec::new());
             "The game is running normally".to_owned()
         }
         Some("step") => {

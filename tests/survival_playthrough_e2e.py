@@ -203,16 +203,20 @@ def stage_mining_crafting(game, spawn):
         # in survival, so the stage measures real drops and pickup without a
         # long wall-clock bare-hand dig.
         c.command("effect give @s minecraft:haste 30 255 true")
+        time.sleep(0.15)
         # Break three deterministic logs in survival and observe both the empty
         # block updates and the server's item-entity metadata.
         for seq in range(1, 4):
             if seq > 1:
+                before_refill = len(c.updates)
                 c.command(f"setblock {target[0]} {target[1]} {target[2]} oak_log")
-                c.until(lambda *_, target=target: any(p == target and state != 0
-                                                      for p, state in c.updates),
+                c.until(lambda *_, target=target, br=before_refill:
+                        any(p == target and state != 0 for p, state in c.updates[br:]),
                         "mining-refill-fixture-block")
             before = len(c.updates)
-            c.send(0x24, dig_payload(target, 0, seq))
+            c.send(0x24, dig_payload(target, 0, seq * 2 - 1))
+            time.sleep(0.15)
+            c.send(0x24, dig_payload(target, 2, seq * 2))
             c.until(lambda *_, target=target, before=before:
                     any(p == target and state == 0 for p, state in c.updates[before:]),
                     f"survival-start-digging-block-update:{target}:"

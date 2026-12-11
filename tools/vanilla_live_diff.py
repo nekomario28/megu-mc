@@ -4618,19 +4618,33 @@ def sc_melee_attack_mob_damage_and_kill_wire(ctx):
         client.command("fill 56 79 0 62 83 6 minecraft:air")
         client.command("fill 56 79 0 62 79 6 minecraft:stone")
         client.command(f"tp {ctx.name} 59.0 80.0 2.0 0 0")
+        b_give = client.baseline()
         client.command(f"give {ctx.name} minecraft:diamond_sword 1")
+        if ctx.settle >= 0.1:
+            end = time.monotonic() + min(ctx.per_wait, 2.5)
+            while time.monotonic() < end and client.disconnected is None:
+                if any(
+                    (pid == S2C_CONTAINER_SET_SLOT and parse_container_set_slot(body)["item"] is not None)
+                    or (pid == S2C_CONTAINER_SET_CONTENT and any(s["item"] is not None for s in parse_container_set_content(body)["slots"]))
+                    for pid, body in client.events_since(b_give)
+                ):
+                    break
+                time.sleep(0.01)
         client.send(0x2F, struct.pack(">h", 0))
         time.sleep(wait)
 
         b_sum = client.baseline()
-        client.command("summon minecraft:pig 59.0 80.0 4.0 {NoAI:1b}")
+        client.command("summon minecraft:pig 59.0 80.0 3.0 {NoAI:1b}")
         pig_eid = None
         end = time.monotonic() + min(ctx.per_wait, 2.0)
         while time.monotonic() < end and client.disconnected is None:
             for pid, body in client.events_since(b_sum):
                 if pid == S2C_ADD_ENTITY:
                     e = parse_add_entity(body)
-                    if e["entity_type"] == 77:
+                    if e["entity_type"] == 77 and (
+                        ctx.settle < 0.1
+                        or (abs(e["x"] - 59.0) < 2.0 and abs(e["z"] - 3.0) < 2.0)
+                    ):
                         pig_eid = e["entity_id"]
             if pig_eid is not None:
                 break
@@ -4639,11 +4653,11 @@ def sc_melee_attack_mob_damage_and_kill_wire(ctx):
         damaged_event = False
         pig_removed = False
         if pig_eid is not None:
+            b_combat = client.baseline()
             for _ in range(5):
-                b_hit = client.baseline()
                 client.send(0x16, vint(pig_eid) + vint(1) + b"\x00")
                 time.sleep(hit_wait)
-                for pid, body in client.events_since(b_hit):
+                for pid, body in client.events_since(b_combat):
                     if pid == 0x1A:
                         damaged_event = True
                     elif pid == S2C_REMOVE_ENTITIES:
@@ -4651,6 +4665,16 @@ def sc_melee_attack_mob_damage_and_kill_wire(ctx):
                             pig_removed = True
                 if pig_removed:
                     break
+            if not pig_removed and ctx.settle >= 0.1:
+                end = time.monotonic() + 1.2
+                while time.monotonic() < end and client.disconnected is None:
+                    for pid, body in client.events_since(b_combat):
+                        if pid == S2C_REMOVE_ENTITIES:
+                            if pig_eid in parse_remove_entities(body):
+                                pig_removed = True
+                    if pig_removed:
+                        break
+                    time.sleep(0.02)
         client.command(f"gamemode creative {ctx.name}")
     return {
         "pig_spawned": pig_eid is not None,
@@ -4700,6 +4724,226 @@ def sc_splash_potion_swiftness_throw_wire(ctx):
         client.command(f"effect clear {ctx.name}")
         client.command(f"gamemode creative {ctx.name}")
     return {"splash_speed_applied": speed_applied}
+
+
+def sc_admin_and_tick_command_translates_wire(ctx):
+    """Admin/tick/world commands (/forceload, /tick, /recipe, /advancement,
+    /random, /seed, /list, /time add|query, /difficulty query, /weather,
+    /stopsound) emit Vanilla 1.21.1 translate keys in S2C 0x6C."""
+    def _cmd_key(client, cmd):
+        b = client.baseline()
+        client.command(cmd)
+        end = time.monotonic() + min(ctx.per_wait, 1.5)
+        while time.monotonic() < end and client.disconnected is None:
+            keys = [
+                _w8_extract_translate_key(parse_system_chat(body)["text"])
+                for pid, body in client.events_since(b)
+                if pid == S2C_SYSTEM_CHAT
+            ]
+            if keys:
+                return keys[-1]
+            time.sleep(0.01)
+        return None
+
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        _cmd_key(client, f"gamemode creative {ctx.name}")
+        return {
+            "forceload_add": _cmd_key(client, "forceload add 0 0"),
+            "forceload_query": _cmd_key(client, "forceload query 0 0"),
+            "forceload_remove": _cmd_key(client, "forceload remove 0 0"),
+            "tick_query": _cmd_key(client, "tick query"),
+            "tick_rate": _cmd_key(client, "tick rate 20"),
+            "tick_freeze": _cmd_key(client, "tick freeze"),
+            "tick_unfreeze": _cmd_key(client, "tick unfreeze"),
+            "recipe_give": _cmd_key(client, f"recipe give {ctx.name} minecraft:oak_planks"),
+            "recipe_take": _cmd_key(client, f"recipe take {ctx.name} minecraft:oak_planks"),
+            "adv_grant": _cmd_key(client, f"advancement grant {ctx.name} only minecraft:story/mine_stone"),
+            "adv_revoke": _cmd_key(client, f"advancement revoke {ctx.name} only minecraft:story/mine_stone"),
+            "random_value": _cmd_key(client, "random value 1..10"),
+            "seed": _cmd_key(client, "seed"),
+            "list": _cmd_key(client, "list"),
+            "time_add": _cmd_key(client, "time add 100"),
+            "time_query": _cmd_key(client, "time query daytime"),
+            "difficulty_query": _cmd_key(client, "difficulty"),
+            "weather_rain": _cmd_key(client, "weather rain"),
+            "weather_thunder": _cmd_key(client, "weather thunder"),
+            "weather_clear": _cmd_key(client, "weather clear"),
+            "stopsound": _cmd_key(client, f"stopsound {ctx.name}"),
+        }
+
+
+def sc_bow_draw_and_arrow_shoot_wire(ctx):
+    """Drawing a bow via C2S 0x39 and releasing via C2S 0x24 status=5 spawns
+    an arrow entity (entity_type 4) via S2C 0x01 add_entity."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    draw_time = 0.6 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 72 79 0 78 82 6 minecraft:air")
+        client.command("fill 72 79 0 78 79 6 minecraft:stone")
+        client.command(f"tp {ctx.name} 75.5 80.0 3.5 0 0")
+        b_give = client.baseline()
+        client.command(f"give {ctx.name} minecraft:bow 1")
+        client.command(f"give {ctx.name} minecraft:arrow 5")
+        if ctx.settle >= 0.1:
+            end = time.monotonic() + min(ctx.per_wait, 2.5)
+            while time.monotonic() < end and client.disconnected is None:
+                slots_seen = sum(
+                    1 for pid, body in client.events_since(b_give)
+                    if (pid == S2C_CONTAINER_SET_SLOT and parse_container_set_slot(body)["item"] is not None)
+                    or (pid == S2C_CONTAINER_SET_CONTENT and any(s["item"] is not None for s in parse_container_set_content(body)["slots"]))
+                )
+                if slots_seen >= 2:
+                    break
+                time.sleep(0.01)
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        time.sleep(draw_time)
+        client.send(0x24, vint(5) + struct.pack(">Q", 0) + b"\x00" + vint(2))
+        arrow_spawned = False
+        end = time.monotonic() + min(ctx.per_wait, 1.5)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == S2C_ADD_ENTITY:
+                    if parse_add_entity(body)["entity_type"] == 4:
+                        arrow_spawned = True
+            if arrow_spawned:
+                break
+            time.sleep(0.02)
+        client.command("kill @e[type=minecraft:arrow]")
+        client.command(f"gamemode creative {ctx.name}")
+    return {"arrow_spawned": arrow_spawned}
+
+
+def sc_golden_apple_eating_effects_wire(ctx):
+    """Eating a golden_apple via C2S 0x39 applies Regeneration (effect_id 9)
+    and Absorption (effect_id 21) via S2C 0x76 update_mob_effect."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    eat_wait = 2.8 if ctx.settle >= 0.1 else 0.2
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command(f"effect clear {ctx.name}")
+        b_give = client.baseline()
+        client.command(f"give {ctx.name} minecraft:golden_apple 1")
+        if ctx.settle >= 0.1:
+            end = time.monotonic() + min(ctx.per_wait, 2.5)
+            while time.monotonic() < end and client.disconnected is None:
+                if any(
+                    (pid == S2C_CONTAINER_SET_SLOT and parse_container_set_slot(body)["item"] is not None)
+                    or (pid == S2C_CONTAINER_SET_CONTENT and any(s["item"] is not None for s in parse_container_set_content(body)["slots"]))
+                    for pid, body in client.events_since(b_give)
+                ):
+                    break
+                time.sleep(0.01)
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        regen = False
+        absorption = False
+        end = time.monotonic() + max(eat_wait, min(ctx.per_wait, 3.5))
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == S2C_UPDATE_MOB_EFFECT:
+                    ef = parse_update_mob_effect(body)
+                    if ef["effect_id"] == 9:
+                        regen = True
+                    elif ef["effect_id"] == 21:
+                        absorption = True
+            if regen and absorption:
+                break
+            time.sleep(0.02)
+        client.command(f"effect clear {ctx.name}")
+        client.command(f"gamemode creative {ctx.name}")
+    return {"regen_applied": regen, "absorption_applied": absorption}
+
+
+def sc_villager_select_trade_output_wire(ctx):
+    """Interacting with a custom-offer villager opens merchant menu 19 with
+    S2C 0x2D offers, and C2S 0x2D select_trade(0) populates output slot 2
+    with the offered diamond (count=1, item=805) via S2C 0x15."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("kill @e[type=minecraft:villager]")
+        client.command("fill 80 79 0 86 82 6 minecraft:air")
+        client.command("fill 80 79 0 86 79 6 minecraft:stone")
+        client.command(f"tp {ctx.name} 83.0 80.0 2.0 0 0")
+        client.command(f"give {ctx.name} minecraft:emerald 4")
+        time.sleep(wait)
+
+        b_sum = client.baseline()
+        client.command(
+            'summon minecraft:villager 83.0 80.0 4.0 '
+            '{NoAI:1b,VillagerData:{profession:"minecraft:librarian",level:2,type:"minecraft:plains"},'
+            'Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:diamond",count:1},maxUses:10}]}}'
+        )
+        vil_eid = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_sum):
+                if pid == S2C_ADD_ENTITY:
+                    e = parse_add_entity(body)
+                    if e["entity_type"] == 113:
+                        vil_eid = e["entity_id"]
+            if vil_eid is not None:
+                break
+            time.sleep(0.02)
+
+        merchant_menu = None
+        offers_seen = False
+        trade_out_count = None
+        trade_out_item = None
+        if vil_eid is not None:
+            b_open = client.baseline()
+            client.send(0x16, vint(vil_eid) + vint(0) + vint(0) + b"\x00")
+            win = None
+            end = time.monotonic() + min(ctx.per_wait, 2.0)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b_open):
+                    if pid == S2C_OPEN_SCREEN:
+                        sc = parse_open_screen(body)
+                        win = sc["window"]
+                        merchant_menu = sc["menu"]
+                    elif pid == 0x2D:
+                        offers_seen = True
+                if win is not None and offers_seen:
+                    break
+                time.sleep(0.02)
+            if win is not None:
+                b_tr = client.baseline()
+                client.send(0x2D, vint(0))
+                end = time.monotonic() + max(wait, min(ctx.per_wait, 1.0))
+                while time.monotonic() < end and client.disconnected is None:
+                    for pid, body in client.events_since(b_tr):
+                        if pid == S2C_CONTAINER_SET_SLOT:
+                            s = parse_container_set_slot(body)
+                            if s["window"] == win and s["slot"] == 2 and s["count"] > 0:
+                                trade_out_count = s["count"]
+                                trade_out_item = s["item"]
+                    if trade_out_item is not None:
+                        break
+                    time.sleep(0.02)
+                client.close_container(win)
+        client.command("kill @e[type=minecraft:villager]")
+        client.command(f"gamemode creative {ctx.name}")
+    return {
+        "merchant_menu": merchant_menu,
+        "offers_seen": offers_seen,
+        "trade_out_count": trade_out_count,
+        "trade_out_item": trade_out_item,
+    }
 
 
 SCENARIOS = [
@@ -5012,6 +5256,39 @@ SCENARIOS = [
     ("splash_potion_swiftness_throw_wire",
      sc_splash_potion_swiftness_throw_wire,
      {"splash_speed_applied": True}),
+    ("admin_and_tick_command_translates_wire",
+     sc_admin_and_tick_command_translates_wire,
+     {"forceload_add": "commands.forceload.added.single",
+      "forceload_query": "commands.forceload.query.success",
+      "forceload_remove": "commands.forceload.removed.single",
+      "tick_query": "commands.tick.query.percentiles",
+      "tick_rate": "commands.tick.rate.success",
+      "tick_freeze": "commands.tick.status.frozen",
+      "tick_unfreeze": "commands.tick.status.running",
+      "recipe_give": "commands.recipe.give.success.single",
+      "recipe_take": "commands.recipe.take.success.single",
+      "adv_grant": "commands.advancement.grant.one.to.one.success",
+      "adv_revoke": "commands.advancement.revoke.one.to.one.success",
+      "random_value": "commands.random.sample.success",
+      "seed": "commands.seed.success",
+      "list": "commands.list.players",
+      "time_add": "commands.time.set",
+      "time_query": "commands.time.query",
+      "difficulty_query": "commands.difficulty.query",
+      "weather_rain": "commands.weather.set.rain",
+      "weather_thunder": "commands.weather.set.thunder",
+      "weather_clear": "commands.weather.set.clear",
+      "stopsound": "commands.stopsound.success.sourceless.any"}),
+    ("bow_draw_and_arrow_shoot_wire",
+     sc_bow_draw_and_arrow_shoot_wire,
+     {"arrow_spawned": True}),
+    ("golden_apple_eating_effects_wire",
+     sc_golden_apple_eating_effects_wire,
+     {"regen_applied": True, "absorption_applied": True}),
+    ("villager_select_trade_output_wire",
+     sc_villager_select_trade_output_wire,
+     {"merchant_menu": 19, "offers_seen": True,
+      "trade_out_count": 1, "trade_out_item": 805}),
 ]
 
 FLOAT_TOL = 1e-3

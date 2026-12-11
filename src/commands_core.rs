@@ -5588,10 +5588,12 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
     }
     let now = advancement_time_ms();
     let mut replies = Vec::new();
+    let mut succeeded = 0usize;
     let mut resolved = args.to_vec();
     for c in targets.iter() {
         resolved[1] = &c.name;
         let reply = execute_advancement_command(&mut tracker, &resolved, now);
+        let ok_for_target = reply.is_ok();
         let datapack_ids = match scope {
             ["everything"] => advancements()
                 .lock()
@@ -5647,10 +5649,43 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
             }
         }
         send_advancement_delta(&mut tracker, c, false);
+        if ok_for_target || !datapack_ids.is_empty() {
+            succeeded += 1;
+        }
         replies.push(match reply {
             Err(_) if !datapack_ids.is_empty() => format!("{action} applied for {}", c.name),
             Ok(text) | Err(text) => text,
         });
+    }
+    if succeeded > 0 {
+        let single_adv = matches!(scope, ["only", _] | ["only", _, _]);
+        let single_target = targets.len() == 1;
+        let key = match (*action, single_adv, single_target) {
+            ("grant", true, true) => "commands.advancement.grant.one.to.one.success",
+            ("grant", true, false) => "commands.advancement.grant.one.to.many.success",
+            ("grant", false, true) => "commands.advancement.grant.many.to.one.success",
+            ("grant", false, false) => "commands.advancement.grant.many.to.many.success",
+            (_, true, true) => "commands.advancement.revoke.one.to.one.success",
+            (_, true, false) => "commands.advancement.revoke.one.to.many.success",
+            (_, false, true) => "commands.advancement.revoke.many.to.one.success",
+            (_, false, false) => "commands.advancement.revoke.many.to.many.success",
+        };
+        let first_arg = match scope {
+            ["only", id] | ["only", id, _] => (*id).to_owned(),
+            _ => succeeded.to_string(),
+        };
+        let second_arg = if single_target {
+            targets[0].name.clone()
+        } else {
+            targets.len().to_string()
+        };
+        command_feedback_translate(
+            key,
+            vec![
+                ExecTag::String(NbtString::text(&first_arg)),
+                ExecTag::String(NbtString::text(&second_arg)),
+            ],
+        );
     }
     replies.join("; ")
 }
@@ -12903,6 +12938,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     WORLD_TIME.store(updated, Ordering::Relaxed);
                     broadcast_world_time();
                     record_command_result(updated.min(i32::MAX as u64) as i32);
+                    command_feedback_translate(
+                        "commands.time.set",
+                        vec![ExecTag::String(NbtString::text(&updated.to_string()))],
+                    );
                     format!("Set the time to {}", updated)
                 } else {
                     "usage: /time add <ticks>".into()
@@ -12931,6 +12970,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     _ => now,
                 };
                 record_command_result(value.min(i32::MAX as u64) as i32);
+                command_feedback_translate(
+                    "commands.time.query",
+                    vec![ExecTag::String(NbtString::text(&value.to_string()))],
+                );
                 match unit {
                     "daytime" => format!("The time is {}", value),
                     "day" => format!("The day is {}", value),
@@ -12958,7 +13001,15 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 "" => {
                     let cur = DIFFICULTY.load(Ordering::Relaxed);
                     record_command_result(i32::from(cur));
-                    format!("The difficulty is {}", ["Peaceful","Easy","Normal","Hard"].get(cur as usize).copied().unwrap_or("Peaceful"))
+                    let label = ["Peaceful", "Easy", "Normal", "Hard"]
+                        .get(cur as usize)
+                        .copied()
+                        .unwrap_or("Peaceful");
+                    command_feedback_translate(
+                        "commands.difficulty.query",
+                        vec![ExecTag::String(NbtString::text(label))],
+                    );
+                    format!("The difficulty is {label}")
                 }
                 _ => "usage: /difficulty [peaceful|easy|normal|hard]".into(),
             }
@@ -14826,6 +14877,27 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 }
             }
             record_command_result(n);
+            match (source_id.is_some(), !snd.is_empty()) {
+                (false, false) => command_feedback_translate(
+                    "commands.stopsound.success.sourceless.any",
+                    Vec::new(),
+                ),
+                (false, true) => command_feedback_translate(
+                    "commands.stopsound.success.sourceless.sound",
+                    vec![ExecTag::String(NbtString::text(snd))],
+                ),
+                (true, false) => command_feedback_translate(
+                    "commands.stopsound.success.source.any",
+                    vec![ExecTag::String(NbtString::text(src))],
+                ),
+                (true, true) => command_feedback_translate(
+                    "commands.stopsound.success.source.sound",
+                    vec![
+                        ExecTag::String(NbtString::text(snd)),
+                        ExecTag::String(NbtString::text(src)),
+                    ],
+                ),
+            }
             format!("Stopped sound for {} player(s)", n)
         }
         "bossbar" => run_bossbar_command(&args, me),
@@ -14841,7 +14913,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let mut forced = forceloaded().lock().unwrap_or_else(|e| e.into_inner());
                     let removed = forced.len();
                     forced.clear();
+                    let dim_id = cmd_dim(ctx).dimension_id();
                     record_command_result(removed as i32);
+                    command_feedback_translate(
+                        "commands.forceload.removed.all",
+                        vec![ExecTag::String(NbtString::text(dim_id))],
+                    );
                     format!("Removed {} forceloaded chunk(s)", removed)
                 }
                 "add" | "remove" if args.len() >= 3 => {
@@ -14855,18 +14932,63 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     for cx in cx1..=cx2 { for cz in cz1..=cz2 {
                         if add { n += f.insert((cx, cz)) as usize } else { n += f.remove(&(cx, cz)) as usize }
                     }}
+                    let dim_id = cmd_dim(ctx).dimension_id();
                     record_command_result(n as i32);
+                    if n == 1 {
+                        let key = if add {
+                            "commands.forceload.added.single"
+                        } else {
+                            "commands.forceload.removed.single"
+                        };
+                        command_feedback_translate(
+                            key,
+                            vec![
+                                ExecTag::String(NbtString::text(&format!("[{cx1}, {cz1}]"))),
+                                ExecTag::String(NbtString::text(dim_id)),
+                            ],
+                        );
+                    } else if n > 1 {
+                        let key = if add {
+                            "commands.forceload.added.multiple"
+                        } else {
+                            "commands.forceload.removed.multiple"
+                        };
+                        command_feedback_translate(
+                            key,
+                            vec![
+                                ExecTag::String(NbtString::text(&n.to_string())),
+                                ExecTag::String(NbtString::text(dim_id)),
+                                ExecTag::String(NbtString::text(&format!("[{cx1}, {cz1}]"))),
+                                ExecTag::String(NbtString::text(&format!("[{cx2}, {cz2}]"))),
+                            ],
+                        );
+                    }
                     format!("Marked chunk for forceload ({} chunks)", n)
                 }
                 "query" if args.len() >= 3 => {
                     let (x, z) = (coord(args[1], ctx.x) as i32, coord(args[2], ctx.z) as i32);
                     let chunk = (x.div_euclid(16), z.div_euclid(16));
                     let dim_id = cmd_dim(ctx).dimension_id();
+                    let pos_text = format!("[{}, {}]", chunk.0, chunk.1);
                     if forceloaded().lock().unwrap_or_else(|e| e.into_inner()).contains(&chunk) {
                         record_command_result(1);
+                        command_feedback_translate(
+                            "commands.forceload.query.success",
+                            vec![
+                                ExecTag::String(NbtString::text(&pos_text)),
+                                ExecTag::String(NbtString::text(dim_id)),
+                            ],
+                        );
                         format!("Chunk [{}, {}] in {dim_id} is marked for force loading", chunk.0, chunk.1)
                     } else {
                         record_command_result(0);
+                        command_feedback_translate(
+                            "commands.forceload.query.failure",
+                            vec![
+                                ExecTag::String(NbtString::text(&pos_text)),
+                                ExecTag::String(NbtString::text(dim_id)),
+                            ],
+                        );
                         format!("Chunk [{}, {}] in {dim_id} is not marked for force loading", chunk.0, chunk.1)
                     }
                 }
@@ -15090,8 +15212,18 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     }
                 })
                 .collect();
+            let max_players = live_max_players();
+            let joined = names.join(", ");
             record_command_result(names.len() as i32);
-            format!("{} players: {}", names.len(), names.join(", "))
+            command_feedback_translate(
+                "commands.list.players",
+                vec![
+                    ExecTag::String(NbtString::text(&names.len().to_string())),
+                    ExecTag::String(NbtString::text(&max_players.to_string())),
+                    ExecTag::String(NbtString::text(&joined)),
+                ],
+            );
+            format!("{} players: {}", names.len(), joined)
         }
         "ban" | "ban-ip" | "banlist" | "pardon" | "pardon-ip" | "whitelist" => {
             run_server_ops_command(ctx, cmd, &args)
@@ -15930,11 +16062,47 @@ fn run_recipe_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let name = targets[0].name.as_str();
     match (verb, total_changed, single) {
         (RecipeCommandVerb::Give, 0, _) => "No new recipes could be given".into(),
-        (RecipeCommandVerb::Give, n, true) => format!("Unlocked {n} recipes for {name}"),
-        (RecipeCommandVerb::Give, n, false) => format!("Unlocked {n} recipes for {players_changed} players"),
+        (RecipeCommandVerb::Give, n, true) => {
+            command_feedback_translate(
+                "commands.recipe.give.success.single",
+                vec![
+                    ExecTag::String(NbtString::text(&n.to_string())),
+                    ExecTag::String(NbtString::text(name)),
+                ],
+            );
+            format!("Unlocked {n} recipes for {name}")
+        }
+        (RecipeCommandVerb::Give, n, false) => {
+            command_feedback_translate(
+                "commands.recipe.give.success.multiple",
+                vec![
+                    ExecTag::String(NbtString::text(&n.to_string())),
+                    ExecTag::String(NbtString::text(&players_changed.to_string())),
+                ],
+            );
+            format!("Unlocked {n} recipes for {players_changed} players")
+        }
         (RecipeCommandVerb::Take, 0, _) => "No recipes could be taken".into(),
-        (RecipeCommandVerb::Take, n, true) => format!("Took {n} recipes from {name}"),
-        (RecipeCommandVerb::Take, n, false) => format!("Took {n} recipes from {players_changed} players"),
+        (RecipeCommandVerb::Take, n, true) => {
+            command_feedback_translate(
+                "commands.recipe.take.success.single",
+                vec![
+                    ExecTag::String(NbtString::text(&n.to_string())),
+                    ExecTag::String(NbtString::text(name)),
+                ],
+            );
+            format!("Took {n} recipes from {name}")
+        }
+        (RecipeCommandVerb::Take, n, false) => {
+            command_feedback_translate(
+                "commands.recipe.take.success.multiple",
+                vec![
+                    ExecTag::String(NbtString::text(&n.to_string())),
+                    ExecTag::String(NbtString::text(&players_changed.to_string())),
+                ],
+            );
+            format!("Took {n} recipes from {players_changed} players")
+        }
     }
 }
 

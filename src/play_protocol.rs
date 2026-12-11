@@ -2526,6 +2526,7 @@ struct Client {
 /// `ChunkPacketCache` eviction can never outlive the re-validation that
 /// would notice it.
 struct ChunkWarmEntry {
+    dim: DimId,
     attempted: u64,
     ticket: Option<async_chunk_delivery::Ticket<FrameOutcome>>,
     /// Already-framed `0x27` wire bytes built by a background worker (or
@@ -12405,11 +12406,17 @@ fn resend_loaded_chunks(me: &Client, occluded: bool) {
     // the connection's own pump/sends interleave between chunks instead of
     // waiting behind the whole resend.
     for (cx, cz) in ordered {
+        if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            return;
+        }
         let frame = {
             let mut gen = me.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
             cached_chunk_frame(compression, &mut gen, dim, cx, cz, occluded)
         };
         let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+        if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            return;
+        }
         if write_shared_frame_arc(&mut sock, frame).is_err() {
             return;
         }
@@ -12598,6 +12605,13 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // interest sweep holds `seen → chunks`.
     let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
     let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check `dim` under `seen -> ack` (same lock order as `switch_client_dimension`,
+    // before acquiring `chunks`/`gen`): if a dimension switch (`0x47` Respawn) completed
+    // while `warm_chunk_frames` ran unlocked, abort this pass so old-dimension chunks
+    // (with the previous dimension's section count) are never written after `0x47`.
+    if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        return true;
+    }
     let mut chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
     let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
     let __t1 = __t.elapsed();
@@ -12680,6 +12694,9 @@ fn warm_chunk_frames(
     }
     drop(sent);
     let mut warm_state = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+    // Discard any warm tickets or ready frames left over from a previous
+    // dimension so a `0x47` Respawn can never leak old-dimension section counts.
+    warm_state.retain(|_, e| e.dim == dim);
     /// One warm column's resolved build: `((cx, cz), the frame the ticket
     /// produced)`.
     type WarmResolution = ((i32, i32), Option<Arc<FrameOutcome>>);
@@ -12701,7 +12718,7 @@ fn warm_chunk_frames(
     for (c, outcome) in resolved {
         warm_state.remove(&c);
         if let Some(outcome) = outcome {
-            harvest_warm_outcome(&mut warm_state, &mut gen, c, &outcome, tick);
+            harvest_warm_outcome(&mut warm_state, &mut gen, dim, c, &outcome, tick);
             let ready_frame = match outcome.as_ref() {
                 FrameOutcome::Cached { frame, .. } => Some(Arc::clone(frame)),
                 FrameOutcome::Uncached { packet, .. } => Some(
@@ -12711,8 +12728,12 @@ fn warm_chunk_frames(
             if let Some(frame) = ready_frame {
                 warm_state
                     .entry(c)
-                    .and_modify(|e| e.ready = Some(Arc::clone(&frame)))
+                    .and_modify(|e| {
+                        e.dim = dim;
+                        e.ready = Some(Arc::clone(&frame));
+                    })
                     .or_insert(ChunkWarmEntry {
+                        dim,
                         attempted: tick,
                         ticket: None,
                         ready: Some(frame),
@@ -12753,7 +12774,7 @@ fn warm_chunk_frames(
         }
         match chunk_frame_lookup(compression, &mut gen, dim, cx, cz, occluded) {
             ChunkFrameLookup::Hit(frame) => {
-                rearm_warm_recheck(&mut warm_state, (cx, cz), tick);
+                rearm_warm_recheck(&mut warm_state, dim, (cx, cz), tick);
                 if let Some(entry) = warm_state.get_mut(&(cx, cz)) {
                     entry.ready = Some(frame);
                 }
@@ -12785,6 +12806,7 @@ fn warm_chunk_frames(
                 warm_state.insert(
                     (cx, cz),
                     ChunkWarmEntry {
+                        dim,
                         attempted: tick,
                         ticket,
                         ready: prev_ready,
@@ -12826,13 +12848,18 @@ fn warm_probe_due(entry: Option<&ChunkWarmEntry>, tick: u64) -> bool {
 /// `warm_probe_due` reopen the probe.
 fn rearm_warm_recheck(
     warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
+    dim: DimId,
     c: (i32, i32),
     tick: u64,
 ) {
-    let prev_ready = warm_state.get(&c).and_then(|e| e.ready.clone());
+    let prev_ready = warm_state
+        .get(&c)
+        .filter(|e| e.dim == dim)
+        .and_then(|e| e.ready.clone());
     warm_state.insert(
         c,
         ChunkWarmEntry {
+            dim,
             attempted: tick,
             ticket: None,
             ready: prev_ready,
@@ -12849,6 +12876,7 @@ fn rearm_warm_recheck(
 fn harvest_warm_outcome(
     warm_state: &mut HashMap<(i32, i32), ChunkWarmEntry>,
     gen: &mut GenSources,
+    dim: DimId,
     c: (i32, i32),
     outcome: &FrameOutcome,
     tick: u64,
@@ -12859,7 +12887,7 @@ fn harvest_warm_outcome(
         }
         FrameOutcome::Uncached { own_emitters, .. } => {
             gen.insert(c, own_emitters.clone());
-            rearm_warm_recheck(warm_state, c, tick);
+            rearm_warm_recheck(warm_state, dim, c, tick);
         }
     }
 }
@@ -12881,7 +12909,7 @@ mod chunk_warm_delivery_tests {
             packet: vec![0x27],
             own_emitters: emitters.clone(),
         };
-        harvest_warm_outcome(&mut warm_state, &mut gen, c, &outcome, 100);
+        harvest_warm_outcome(&mut warm_state, &mut gen, DimId::Overworld, c, &outcome, 100);
         assert_eq!(gen.get(&c), Some(&emitters));
         let entry = warm_state
             .get(&c)
@@ -12902,6 +12930,7 @@ mod chunk_warm_delivery_tests {
         harvest_warm_outcome(
             &mut warm_state,
             &mut gen,
+            DimId::Overworld,
             (1, 2),
             &FrameOutcome::Cached {
                 frame: Arc::from([]),
@@ -12933,7 +12962,7 @@ mod chunk_warm_delivery_tests {
         // eviction.
         let mut warm_state = HashMap::new();
         let c = (3, -9);
-        rearm_warm_recheck(&mut warm_state, c, 100);
+        rearm_warm_recheck(&mut warm_state, DimId::Overworld, c, 100);
         let entry = warm_state.get(&c).expect("a hit still owes re-validation");
         assert!(entry.ticket.is_none());
         assert!(!warm_probe_due(Some(entry), 100 + WARM_RETRY_TICKS - 1));
@@ -12945,6 +12974,7 @@ mod chunk_warm_delivery_tests {
         warm_state.insert(
             c,
             ChunkWarmEntry {
+                dim: DimId::Overworld,
                 attempted: 110,
                 ticket: None,
                 ready: None,
@@ -12980,6 +13010,7 @@ mod chunk_warm_delivery_tests {
             )
             .expect("the delivery pool accepts within its cap");
         let inflight = ChunkWarmEntry {
+            dim: DimId::Overworld,
             attempted: 0,
             ticket: Some(ticket),
             ready: None,
@@ -13751,6 +13782,7 @@ fn switch_client_dimension_with_data_kept(
     // Respawn even within the same dimension, so always clear cached chunks.
     me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
     me.gen_sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    me.chunk_warm.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let teleport_id = {
         let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
         let id = teleport.begin();
