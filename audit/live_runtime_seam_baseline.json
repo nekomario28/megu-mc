@@ -1,45 +1,17 @@
 {
   "ceilings": {
     "hardcoded_entity_in_generic_dispatcher": {},
-    "magic_numeric_etype_literal": {
-      "src/combat_and_health.rs": 2,
-      "src/commands_core.rs": 1,
-      "src/landing.rs": 1,
-      "src/live_mod_bridge.rs": 1,
-      "src/mob_ai.rs": 1,
-      "src/play_protocol.rs": 7,
-      "src/play_protocol_combat.rs": 1
-    },
+    "magic_numeric_etype_literal": {},
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs": 1,
       "src/main.rs": 6,
-      "src/play_protocol.rs": 1,
       "src/wasm_host_bridge.rs": 1
     },
-    "overworld_helper_in_dim_fn": {
-      "src/combat_and_health.rs": 1,
-      "src/main.rs": 2,
-      "src/natural_spawner.rs": 1,
-      "src/save_v2.rs": 1
-    }
+    "overworld_helper_in_dim_fn": {}
   },
   "findings": {
     "hardcoded_entity_in_generic_dispatcher": {},
-    "magic_numeric_etype_literal": {
-      "src/combat_and_health.rs::arrow_strike_mob": 1,
-      "src/combat_and_health.rs::live_mob_hit_allowed": 1,
-      "src/commands_core.rs::set_difficulty": 1,
-      "src/landing.rs::cow_land": 1,
-      "src/live_mod_bridge.rs::live_colossal_attack_scale": 1,
-      "src/mob_ai.rs::stride": 1,
-      "src/play_protocol.rs::apply_end_dragon_fight_events": 1,
-      "src/play_protocol.rs::live_end_dragon_fight_tick": 1,
-      "src/play_protocol.rs::persist_end_dragon_fight": 1,
-      "src/play_protocol.rs::pet_collar_or_parrot_interact": 2,
-      "src/play_protocol.rs::play_c2s_world_interaction": 1,
-      "src/play_protocol.rs::spawn_end_crystal_entity": 1,
-      "src/play_protocol_combat.rs::creeper_flint_ignite_interact": 1
-    },
+    "magic_numeric_etype_literal": {},
     "overworld_hardcode_in_live_tick": {
       "src/live_mod_bridge.rs::live_mod_tick": 1,
       "src/main.rs::actor_tick": 2,
@@ -47,14 +19,8 @@
       "src/main.rs::dim_fluid_hopper_tick": 1,
       "src/main.rs::falling_tick": 1,
       "src/main.rs::plugin_tick": 1,
-      "src/play_protocol.rs::interest_tick": 1,
       "src/wasm_host_bridge.rs::tick": 1
     },
-    "overworld_helper_in_dim_fn": {
-      "src/combat_and_health.rs::live_sky_height": 1,
-      "src/main.rs::main": 2,
-      "src/natural_spawner.rs::try_nightly_monster_at": 1,
-      "src/save_v2.rs::decode_world_payload_into": 1
-    }
+    "overworld_helper_in_dim_fn": {}
   }
 }

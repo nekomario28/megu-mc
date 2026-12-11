@@ -2542,6 +2542,13 @@ fn ride_mount(target: &ExecuteEntity, vehicle: &ExecuteEntity) -> String {
     }
     let packet = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.encode_set_passengers(v);
     broadcast_seen(v, |_c| (0x5f, packet.clone()));
+    command_feedback_translate(
+        "commands.ride.mount.success",
+        vec![
+            ExecTag::String(NbtString::text(&target.score_holder())),
+            ExecTag::String(NbtString::text(vehicle.kind())),
+        ],
+    );
     format!("Now riding {}", vehicle.kind())
 }
 
@@ -2552,6 +2559,13 @@ fn ride_dismount(target: &ExecuteEntity) -> String {
     if let ExecuteEntity::Player(player) = target {
         // The C2S-dismount path already re-seats + broadcasts to trackers.
         player_dismount(player, true);
+        command_feedback_translate(
+            "commands.ride.dismount.success",
+            vec![
+                ExecTag::String(NbtString::text(&target.score_holder())),
+                ExecTag::String(NbtString::text(&vehicle.to_string())),
+            ],
+        );
         return format!("{} stopped riding", target.score_holder());
     }
     let Some(at) = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.dismount(target.id()) else {
@@ -2567,6 +2581,13 @@ fn ride_dismount(target: &ExecuteEntity) -> String {
         .registry
         .encode_set_passengers(vehicle);
     broadcast_seen(vehicle, |_c| (0x5f, packet.clone()));
+    command_feedback_translate(
+        "commands.ride.dismount.success",
+        vec![
+            ExecTag::String(NbtString::text(&target.score_holder())),
+            ExecTag::String(NbtString::text(&vehicle.to_string())),
+        ],
+    );
     format!("{} stopped riding", target.score_holder())
 }
 
@@ -8620,6 +8641,14 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             mods.insert((*id).to_owned(), (value, op));
             drop(store);
             broadcast_attr(target, attr_effective_of(&key, &attr));
+            command_feedback_translate(
+                "commands.attribute.modifier.add.success",
+                vec![
+                    ExecTag::String(NbtString::text(id)),
+                    ExecTag::String(NbtString::text(aname)),
+                    ExecTag::String(NbtString::text(&who)),
+                ],
+            );
             format!("Added modifier {id} to attribute {aname} for entity {who}")
         }
         ["modifier", "remove", id] => {
@@ -8634,6 +8663,14 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             }
             drop(store);
             broadcast_attr(target, attr_effective_of(&key, &attr));
+            command_feedback_translate(
+                "commands.attribute.modifier.remove.success",
+                vec![
+                    ExecTag::String(NbtString::text(id)),
+                    ExecTag::String(NbtString::text(aname)),
+                    ExecTag::String(NbtString::text(&who)),
+                ],
+            );
             format!("Removed modifier {id} from attribute {aname} for entity {who}")
         }
         ["modifier", "value", "get", id, rest @ ..] => {

@@ -10054,7 +10054,7 @@ fn live_colossal_attack_scale(
     max_dist: f64,
     m: &Mob,
 ) -> f32 {
-    if m.etype != 31 {
+    if !etype_is(m.etype, "ender_dragon") {
         return 1.0;
     }
     let curve = GrowthStageCurve::default();

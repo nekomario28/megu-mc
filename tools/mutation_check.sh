@@ -1120,8 +1120,8 @@ check "the noise-value cache returns the value it computed" \
             } else {' \
   feature_population_output_matches_the_pre_refactor_capture
 check "the shared biome cache returns the value it computed" \
-  src/worldgen.rs '                        if self.bioq.insert(pos, leaf.unwrap_or(u16::MAX)).is_none() {' \
-  '                        if self.bioq.insert(pos, leaf.unwrap_or(u16::MAX).wrapping_add(1)).is_none() {' \
+  src/worldgen.rs '                        raw[idx] = leaf.unwrap_or(u16::MAX);' \
+  '                        raw[idx] = leaf.unwrap_or(u16::MAX).wrapping_add(1);' \
   worldgen::wg_tests::surface_biomes_follow_fuzzy_palettes_and_preserve_climate_ties
 
 check "the queue cap cannot visit a cell before its real backoff" \

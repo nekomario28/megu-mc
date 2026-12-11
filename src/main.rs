@@ -35692,7 +35692,7 @@ fn main() {
                             .map(|v| v.parse().expect("fluid seed coordinate"))
                             .collect();
                         assert_eq!(p.len(), 3, "fluid seed requires x y z");
-                        let state = block_at(p[0], p[1], p[2]);
+                        let state = block_at_dim(DimId::Overworld, p[0], p[1], p[2]);
                         assert!(
                             (80..=111).contains(&state),
                             "fluid seed must be a liquid block"
@@ -35703,7 +35703,7 @@ fn main() {
                             };
                             fluid_diagnostic.schedule((p[0], p[1], p[2]), kind, 1, true);
                         } else {
-                            set_block(p[0], p[1], p[2], state);
+                            set_block_dim(DimId::Overworld, p[0], p[1], p[2], state);
                         }
                     }
                 }

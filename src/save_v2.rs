@@ -7861,7 +7861,7 @@ fn decode_world_payload_into(payload: &[u8]) -> Result<(), &'static str> {
             p += 4;
             let fz = i32::from_be_bytes(payload[p..p + 4].try_into().unwrap_or_default());
             p += 4;
-            let st = block_at(fx, fy, fz);
+            let st = block_at_dim(DimId::Overworld, fx, fy, fz);
             if st == 0 {
                 continue;
             }

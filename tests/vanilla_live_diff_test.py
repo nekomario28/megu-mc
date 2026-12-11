@@ -149,6 +149,8 @@ def _summon(text, session):
         etype = 60
     elif ":pig" in text:
         etype = 77
+    elif ":breeze" in text:
+        etype = 12
     else:
         return []
     name = None
@@ -379,6 +381,8 @@ def command_responses(text, session):
             session.held_splash_potion = True
         if "golden_apple" in text:
             session.held_golden_apple = True
+        if "wind_charge" in text:
+            session.held_wind_charge = True
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(838, 1)),
                 (0x6C, _translate_chat("commands.give.success.single",
@@ -388,8 +392,13 @@ def command_responses(text, session):
         session.held_ender_pearl = False
         session.held_splash_potion = False
         session.held_golden_apple = False
+        session.held_wind_charge = False
+        session.has_totem = False
         return [(0x6C, _translate_chat("commands.clear.success.single",
                                        ["1", vld.BOT_NAME]))]
+    if text.startswith("item replace ") and "totem_of_undying" in text:
+        session.has_totem = True
+        return []
     if text.startswith("item replace ") and "diamond_chestplate" in text:
         session.armor_mode = "prot4" if "protection" in text else "diamond"
         return []
@@ -420,6 +429,15 @@ def command_responses(text, session):
                 (0x6C, _translate_chat("commands.effect.give.success.single",
                                        ["minecraft:speed", vld.BOT_NAME]))]
     if text.startswith("damage "):
+        if "100 minecraft:generic" in text and getattr(session, "has_totem", False):
+            session.has_totem = False
+            return [
+                (0x1F, struct.pack(">ib", 1, 35)),
+                (0x76, vld.vint(1) + vld.vint(9) + b"\x01" + vld.vint(900) + b"\x0e" + b"\x00"),
+                (0x76, vld.vint(1) + vld.vint(21) + b"\x01" + vld.vint(100) + b"\x0e" + b"\x00"),
+                (0x76, vld.vint(1) + vld.vint(11) + b"\x00" + vld.vint(800) + b"\x0e" + b"\x00"),
+                (0x5D, struct.pack(">f", 2.0) + vld.vint(20) + struct.pack(">f", 5.0)),
+            ]
         if "minecraft:out_of_world" in text:
             session.w8_hp = 18.0
             return [(0x5D, struct.pack(">f", 18.0) + vld.vint(20)
@@ -545,10 +563,31 @@ def command_responses(text, session):
         return [(0x47, b"\x00")]
     if text == f"ride {vld.BOT_NAME} dismount":
         mounted = getattr(session, "mounted_vehicle", None)
+        out = []
         if mounted is not None:
             session.mounted_vehicle = None
-            return [(0x5F, vld.vint(mounted) + vld.vint(0))]
+            out.append((0x5F, vld.vint(mounted) + vld.vint(0)))
+        out.append((0x6C, _translate_chat("commands.ride.dismount.success", [vld.BOT_NAME, "Boat"])))
+        return out
+    if text.startswith(f"ride {vld.BOT_NAME} mount "):
+        return [(0x6C, _translate_chat("commands.ride.mount.success", [vld.BOT_NAME, "Boat"]))]
+    if text == "setblock 98 80 4 minecraft:copper_bulb":
+        session.bulb_lit = False
         return []
+    if text == "setblock 97 80 4 minecraft:redstone_block":
+        lit = not getattr(session, "bulb_lit", False)
+        session.bulb_lit = lit
+        st = 24692 if lit else 24694
+        return [(0x09, _pos_body(98, 80, 4) + vld.vint(st))]
+    if text == "setblock 97 80 4 minecraft:air":
+        st = 24693 if getattr(session, "bulb_lit", False) else 24695
+        return [(0x09, _pos_body(98, 80, 4) + vld.vint(st))]
+    if text.startswith("execute ") and text.endswith(" run seed"):
+        return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
+    if text.startswith("attribute ") and " modifier add " in text:
+        return [(0x6C, _translate_chat("commands.attribute.modifier.add.success", ["megu:w12mod", "Max Health", vld.BOT_NAME]))]
+    if text.startswith("attribute ") and " modifier remove " in text:
+        return [(0x6C, _translate_chat("commands.attribute.modifier.remove.success", ["megu:w12mod", "Max Health", vld.BOT_NAME]))]
     if text.startswith("xp set "):
         return [(0x5C, struct.pack(">f", 0.0) + vld.vint(0) + vld.vint(0)),
                 (0x6C, _translate_chat("commands.experience.set.levels.success.single",
@@ -972,6 +1011,13 @@ class MockServer:
                         window=30, menu=2, title_key="container.enderchest")))
                     conn.sendall(_frame(0x13, _container_content_body(
                         window=30, slots=63, slot0=slot0)))
+                elif pos == (96, 80, 4):
+                    session.window = 31
+                    session.w8_menu = "crafter"
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=31, menu=7, title_key="container.crafter")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=31, slots=46)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -1028,6 +1074,9 @@ class MockServer:
                                         + vld.vint(100) + b"\x0e" + b"\x00"))
                     conn.sendall(_frame(0x76, vld.vint(1) + vld.vint(21) + b"\x00"
                                         + vld.vint(2400) + b"\x0e" + b"\x00"))
+                elif getattr(session, "held_wind_charge", False):
+                    session.held_wind_charge = False
+                    conn.sendall(_frame(0x01, _add_entity_body(997, 117)))
                 else:
                     conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
             elif pid == 0x2D:                        # select_trade
@@ -1330,7 +1379,11 @@ class DifferentialTest(unittest.TestCase):
             "admin_and_tick_command_translates_wire",
             "bow_draw_and_arrow_shoot_wire",
             "golden_apple_eating_effects_wire",
-            "villager_select_trade_output_wire"])
+            "villager_select_trade_output_wire",
+            "wind_charge_and_breeze_1211_wire",
+            "copper_bulb_and_crafter_1211_wire",
+            "totem_of_undying_resurrection_wire",
+            "execute_ride_and_attribute_modifier_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1339,12 +1392,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 87)
-        self.assertEqual(report["total"], 87)
+        self.assertEqual(report["matched"], 91)
+        self.assertEqual(report["total"], 91)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 87, repr(report["results"]))
+        self.assertEqual(report["matched"], 91, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1362,7 +1415,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 83)
+        self.assertEqual(report["matched"], 87)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

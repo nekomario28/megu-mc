@@ -1811,7 +1811,7 @@ fn try_nightly_monster_at(
         let (x, y, z) = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
         let (width, height) = mob_dimensions(etype);
         let bounds = EntityAabb::from_dimensions(x, y, z, width, height);
-        if aabb_collides_blocks(bounds.min(), bounds.max()) {
+        if aabb_collides_blocks_dim(dim, bounds.min(), bounds.max()) {
             return NightlySpawnAttempt::Rejected;
         }
         // Vanilla moves the new mob into place and rolls yaw before instance
@@ -1967,7 +1967,10 @@ fn spawn_nightly_hostile(tick: u64) {
 /// monster attempt cadence without stalling the 50 ms tick budget. Skips the
 /// phase tick that `tick_environment_spawns` already runs.
 fn live_hostile_spawn_tick_dim(tick: u64, dim: DimId) {
-    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 || DIFFICULTY.load(Ordering::Relaxed) == 0 {
+    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1
+        || DIFFICULTY.load(Ordering::Relaxed) == 0
+        || !vanilla_properties().spawn_monsters
+    {
         return;
     }
     let cycle = server_ticks(SPAWN_CYCLE_GT);
@@ -2993,7 +2996,7 @@ pub(crate) fn live_overworld_passive_spawn_tick(tick: u64) {
     // vanilla's per-tick Monster cadence instead of waiting 200 ticks).
     live_hostile_spawn_tick_dim(tick, DimId::Overworld);
     let clients = client_snapshot();
-    if clients.is_empty() {
+    if clients.is_empty() || !vanilla_properties().spawn_animals {
         return;
     }
     // Rotate the 5 non-Creature passive categories across ticks (1 category per

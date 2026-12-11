@@ -7846,7 +7846,7 @@ fn set_difficulty(difficulty: u8) {
                 .iter()
                 .filter(|mob| {
                     entity_category_1211(mob.etype) == EntityMobCategory::Monster
-                        && !matches!(mob.etype, 31 | 119) // Ender Dragon and Wither persist in Peaceful.
+                        && !etype_any(mob.etype, &["ender_dragon", "wither"]) // Ender Dragon and Wither persist in Peaceful.
                         && !mob_is_persistent(mob.eid) // `PersistenceRequired` mobs persist too.
                 })
                 .map(|mob| mob.eid)
@@ -15253,7 +15253,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
     // (`commands.seed.success`, `commands.gamerule.*`); the String reply stays
     // the console and `/execute store` view either way.
     let wire_component = COMMAND_CHAT_COMPONENT.with(|cell| cell.take());
-    if !reply.is_empty() {
+    // Vanilla `/execute ... run <subcmd>` emits only the subcommand's own
+    // feedback on the wire, never a synthetic "executed N command(s)" wrapper.
+    let suppress_execute_summary =
+        cmd == "execute" && wire_component.is_none() && reply.starts_with("executed ");
+    if !reply.is_empty() && !suppress_execute_summary {
         if let Some(client) = s {
             // sendCommandFeedback suppresses success output to the executor —
             // errors still surface so a mistyped command is never silently eaten.

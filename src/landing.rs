@@ -598,7 +598,9 @@ fn commit(trample: Trample) -> Result<bool, String> {
 /// Adult cow dimensions are pinned from 1.21.1 bsx static initializer, offsets 948..968.
 /// Other mobs are not advertised as supported until their dimensions and landing are validated.
 pub fn cow_land(mob: &Arc<Mob>, position: (i32, i32, i32), distance: f32) -> bool {
-    if mob.etype != 22 || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if !crate::etype_is(mob.etype, "cow")
+        || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+    {
         return false;
     }
     let dim = DimId::Overworld;

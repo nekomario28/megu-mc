@@ -220,6 +220,13 @@ pub(crate) struct LiveWorldPathAdapter<'a> {
     min_y: i32,
     max_y: i32,
     block_getter: Box<dyn Fn(i32, i32, i32) -> u32 + 'a>,
+    // Vanilla `PathNavigationRegion` + `WalkNodeEvaluator.pathTypesByPosCache`:
+    // memoize per-cell block states and derived path types for the duration of
+    // this single-tick read-only adapter so 24-neighbor hazard scans and A*
+    // node expansions never re-evaluate the same block state repeatedly.
+    state_cache: std::cell::RefCell<std::collections::HashMap<(i32, i32, i32), u32>>,
+    raw_cache: std::cell::RefCell<std::collections::HashMap<(i32, i32, i32), BlockPathType>>,
+    path_cache: std::cell::RefCell<std::collections::HashMap<(i32, i32, i32), BlockPathType>>,
 }
 
 impl<'a> LiveWorldPathAdapter<'a> {
@@ -254,15 +261,24 @@ impl<'a> LiveWorldPathAdapter<'a> {
             min_y,
             max_y,
             block_getter: Box::new(getter),
+            state_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            raw_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            path_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 
     fn state_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         // The world supplies air outside its build height. Keep the dimension
         // reader inside its overlay index bounds.
-        (self.min_y..=self.max_y)
-            .contains(&y)
-            .then(|| (self.block_getter)(x, y, z))
+        if !(self.min_y..=self.max_y).contains(&y) {
+            return None;
+        }
+        if let Some(&cached) = self.state_cache.borrow().get(&(x, y, z)) {
+            return Some(cached);
+        }
+        let state = (self.block_getter)(x, y, z);
+        self.state_cache.borrow_mut().insert((x, y, z), state);
+        Some(state)
     }
 
     fn collision_top(&self, state: u32) -> f64 {
@@ -274,9 +290,14 @@ impl<'a> LiveWorldPathAdapter<'a> {
     }
 
     fn raw_path_type(&self, x: i32, y: i32, z: i32) -> BlockPathType {
-        self.state_at(x, y, z).map_or(BlockPathType::Open, |state| {
+        if let Some(&cached) = self.raw_cache.borrow().get(&(x, y, z)) {
+            return cached;
+        }
+        let ty = self.state_at(x, y, z).map_or(BlockPathType::Open, |state| {
             classify_block_state_path_type(self.reg, state)
-        })
+        });
+        self.raw_cache.borrow_mut().insert((x, y, z), ty);
+        ty
     }
 
     // Vanilla returns the first matching neighbor in X/Y/Z order and skips
@@ -314,20 +335,26 @@ impl PathWorld for LiveWorldPathAdapter<'_> {
     /// off that cell is `findAcceptedNode`'s floor test, not this type.
     fn path_type(&self, x: i32, y: i32, z: i32) -> BlockPathType {
         use BlockPathType::*;
+        if let Some(&cached) = self.path_cache.borrow().get(&(x, y, z)) {
+            return cached;
+        }
         let here = self.raw_path_type(x, y, z);
-        if here != Open || y <= self.min_y {
-            return here;
-        }
-        match self.raw_path_type(x, y - 1, z) {
-            Open | Water | Lava | Walkable => Open,
-            DamageFire => DamageFire,
-            DamageOther => DamageOther,
-            StickyHoney => StickyHoney,
-            PowderSnow => DangerPowdersnow,
-            DamageCautious => DamageCautious,
-            Trapdoor => DangerTrapdoor,
-            _ => self.walking_hazard(x, y, z),
-        }
+        let ty = if here != Open || y <= self.min_y {
+            here
+        } else {
+            match self.raw_path_type(x, y - 1, z) {
+                Open | Water | Lava | Walkable => Open,
+                DamageFire => DamageFire,
+                DamageOther => DamageOther,
+                StickyHoney => StickyHoney,
+                PowderSnow => DangerPowdersnow,
+                DamageCautious => DamageCautious,
+                Trapdoor => DangerTrapdoor,
+                _ => self.walking_hazard(x, y, z),
+            }
+        };
+        self.path_cache.borrow_mut().insert((x, y, z), ty);
+        ty
     }
 
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -4322,7 +4349,7 @@ fn stride(
         movement_delta = (dx, 0.0, dz);
     }
     // minecraft:drowned — DrownedSwimGoal chases through the water column.
-    if profile.etype == 27 && ctx.in_water {
+    if etype_is(profile.etype, "drowned") && ctx.in_water {
         if let Some(point) = goal.move_target {
             let swim = drowned_swim_chase_velocity(
                 [ctx.position.0, ctx.position.1, ctx.position.2],

@@ -4037,8 +4037,8 @@ def sc_spawn_invulnerability_60_ticks_wire(ctx):
     """ServerPlayer.spawnInvulnerableTime = 60 ticks on login: rejects normal
     /damage with commands.damage.invulnerable, allows bypasses_invulnerability
     (out_of_world), and accepts normal /damage once 60 ticks elapse."""
-    t_login = time.monotonic()
     with _play(ctx) as client:
+        t_login = time.monotonic()
         client.command(f"gamemode survival {ctx.name}")
         time.sleep(0.15)
         b1 = client.baseline()
@@ -4614,6 +4614,7 @@ def sc_melee_attack_mob_damage_and_kill_wire(ctx):
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode survival {ctx.name}")
+        client.command("kill @e[type=minecraft:item]")
         client.command(f"clear {ctx.name}")
         client.command("fill 56 79 0 62 83 6 minecraft:air")
         client.command("fill 56 79 0 62 79 6 minecraft:stone")
@@ -4691,6 +4692,7 @@ def sc_splash_potion_swiftness_throw_wire(ctx):
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode survival {ctx.name}")
+        client.command("kill @e[type=minecraft:item]")
         client.command(f"clear {ctx.name}")
         client.command(f"effect clear {ctx.name}")
         client.command("fill 64 79 0 70 82 6 minecraft:air")
@@ -4781,6 +4783,7 @@ def sc_bow_draw_and_arrow_shoot_wire(ctx):
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode survival {ctx.name}")
+        client.command("kill @e[type=minecraft:item]")
         client.command(f"clear {ctx.name}")
         client.command("fill 72 79 0 78 82 6 minecraft:air")
         client.command("fill 72 79 0 78 79 6 minecraft:stone")
@@ -4829,6 +4832,7 @@ def sc_golden_apple_eating_effects_wire(ctx):
     with _play(ctx) as client:
         client.settled_baseline(ctx.settle)
         client.command(f"gamemode survival {ctx.name}")
+        client.command("kill @e[type=minecraft:item]")
         client.command(f"clear {ctx.name}")
         client.command(f"effect clear {ctx.name}")
         b_give = client.baseline()
@@ -4943,6 +4947,231 @@ def sc_villager_select_trade_output_wire(ctx):
         "offers_seen": offers_seen,
         "trade_out_count": trade_out_count,
         "trade_out_item": trade_out_item,
+    }
+
+
+def sc_wind_charge_and_breeze_1211_wire(ctx):
+    """1.21.1 wind_charge throw spawns entity type 117 and summoning a breeze
+    spawns entity type 12 over S2C 0x01."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("kill @e[type=minecraft:breeze]")
+        client.command(f"tp {ctx.name} 92.0 80.0 2.0 0 0")
+        client.command(f"give {ctx.name} minecraft:wind_charge 4")
+        time.sleep(wait)
+
+        b_wc = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        wind_charge_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_wc):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 117:
+                        wind_charge_etype = et
+            if wind_charge_etype is not None:
+                break
+            time.sleep(0.02)
+
+        b_br = client.baseline()
+        client.command("summon minecraft:breeze 92.0 80.0 5.0 {NoAI:1b}")
+        breeze_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_br):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 12:
+                        breeze_etype = et
+            if breeze_etype is not None:
+                break
+            time.sleep(0.02)
+
+        client.command("kill @e[type=minecraft:breeze]")
+    return {
+        "wind_charge_etype": wind_charge_etype,
+        "breeze_etype": breeze_etype,
+    }
+
+
+def sc_copper_bulb_and_crafter_1211_wire(ctx):
+    """1.21.1 copper_bulb T-flip-flop toggles lit/powered states (24692 -> 24693
+    -> 24694) on rising redstone edges, and interacting with a crafter opens
+    menu type 7."""
+    wait = 0.4 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 95.5 80.0 4.5")
+        time.sleep(wait)
+        client.command("fill 96 79 2 100 82 6 minecraft:air")
+        client.command("setblock 98 79 4 minecraft:stone")
+        client.command("setblock 97 79 4 minecraft:stone")
+        client.command("setblock 98 80 4 minecraft:copper_bulb")
+        time.sleep(wait)
+
+        def collect_bulb_state(base):
+            st = None
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_BLOCK_UPDATE:
+                        u = parse_block_update(body)
+                        if (u["x"], u["y"], u["z"]) == (98, 80, 4):
+                            st = u["state"]
+                    elif pid == S2C_SECTION_BLOCKS_UPDATE:
+                        for u in parse_section_blocks_update(body):
+                            if (u["x"], u["y"], u["z"]) == (98, 80, 4):
+                                st = u["state"]
+                if st is not None:
+                    break
+                time.sleep(0.02)
+            return st
+
+        b1 = client.baseline()
+        client.command("setblock 97 80 4 minecraft:redstone_block")
+        bulb_on = collect_bulb_state(b1)
+
+        b2 = client.baseline()
+        client.command("setblock 97 80 4 minecraft:air")
+        bulb_after_off = collect_bulb_state(b2)
+
+        b3 = client.baseline()
+        client.command("setblock 97 80 4 minecraft:redstone_block")
+        bulb_toggled_off = collect_bulb_state(b3)
+
+        client.command("setblock 96 80 4 minecraft:crafter")
+        time.sleep(wait)
+        b4 = client.baseline()
+        client.use_item_on(96, 80, 4, face=1)
+        crafter_menu = None
+        end = time.monotonic() + min(ctx.per_wait, 1.5)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b4):
+                if pid == S2C_OPEN_SCREEN:
+                    sc = parse_open_screen(body)
+                    crafter_menu = sc["menu"]
+                    client.close_container(sc["window"])
+            if crafter_menu is not None:
+                break
+            time.sleep(0.02)
+    return {
+        "bulb_on": bulb_on,
+        "bulb_after_off": bulb_after_off,
+        "bulb_toggled_off": bulb_toggled_off,
+        "crafter_menu": crafter_menu,
+    }
+
+
+def sc_totem_of_undying_resurrection_wire(ctx):
+    """Lethal damage while holding a totem_of_undying in offhand triggers entity
+    event 35, grants regeneration(9) + absorption(21) + fire_resistance(11),
+    and leaves the player alive."""
+    invuln_wait = 3.8 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"tp {ctx.name} 95.5 80.0 4.5")
+        client.command(
+            f"item replace entity {ctx.name} weapon.offhand with minecraft:totem_of_undying 1"
+        )
+        time.sleep(invuln_wait)
+        b = client.baseline()
+        client.command(f"damage {ctx.name} 100 minecraft:generic")
+        totem_event = False
+        regen = False
+        absorption = False
+        fire_res = False
+        final_hp = None
+        end = time.monotonic() + min(ctx.per_wait, 2.5)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == 0x1F and len(body) >= 5:
+                    _eid, status = struct.unpack(">ib", body[:5])
+                    if status == 35:
+                        totem_event = True
+                elif pid == S2C_UPDATE_MOB_EFFECT:
+                    eff = parse_update_mob_effect(body)["effect_id"]
+                    if eff == 9:
+                        regen = True
+                    elif eff == 21:
+                        absorption = True
+                    elif eff == 11:
+                        fire_res = True
+                elif pid == S2C_SET_HEALTH:
+                    final_hp = parse_set_health(body)["health"]
+            if (totem_event and regen and absorption and fire_res
+                    and final_hp is not None and final_hp > 0):
+                break
+            time.sleep(0.03)
+        client.command(f"gamemode creative {ctx.name}")
+    return {
+        "totem_event": totem_event,
+        "regen": regen,
+        "absorption": absorption,
+        "fire_res": fire_res,
+        "survived": final_hp is not None and final_hp > 0,
+    }
+
+
+def sc_execute_ride_and_attribute_modifier_wire(ctx):
+    """`/execute if/unless ... run <subcmd>` relays only the subcommand's
+    translation key, while `/attribute ... modifier add/remove` and `/ride
+    mount/dismount` emit exact Vanilla translation keys."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+
+    def run_for_key(client, cmd):
+        base = client.baseline()
+        client.command(cmd)
+        end = time.monotonic() + min(ctx.per_wait, 1.5)
+        while time.monotonic() < end and client.disconnected is None:
+            keys = [
+                _w8_extract_translate_key(parse_system_chat(body)["text"])
+                for pid, body in client.events_since(base)
+                if pid == S2C_SYSTEM_CHAT
+            ]
+            if keys:
+                return keys[-1]
+            time.sleep(0.01)
+        return None
+
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command("kill @e[type=minecraft:boat]")
+        client.command(f"tp {ctx.name} 92.0 80.0 2.0")
+        client.command("setblock 92 79 2 minecraft:stone")
+        time.sleep(wait)
+
+        exec_if = run_for_key(
+            client, "execute if block 92 79 2 minecraft:stone run seed")
+        exec_unless = run_for_key(
+            client, "execute unless block 92 79 2 minecraft:air run seed")
+        attr_add = run_for_key(
+            client,
+            f"attribute {ctx.name} minecraft:generic.max_health modifier add "
+            "megu:w12mod 2.0 add_value")
+        attr_rem = run_for_key(
+            client,
+            f"attribute {ctx.name} minecraft:generic.max_health modifier remove "
+            "megu:w12mod")
+
+        run_for_key(client, "summon minecraft:boat 92.0 80.0 4.0")
+        ride_mount = run_for_key(
+            client, f"ride {ctx.name} mount @e[type=minecraft:boat,limit=1]")
+        ride_dismount = run_for_key(client, f"ride {ctx.name} dismount")
+        client.command("kill @e[type=minecraft:boat]")
+    return {
+        "exec_if": exec_if,
+        "exec_unless": exec_unless,
+        "attr_add": attr_add,
+        "attr_rem": attr_rem,
+        "ride_mount": ride_mount,
+        "ride_dismount": ride_dismount,
     }
 
 
@@ -5289,6 +5518,25 @@ SCENARIOS = [
      sc_villager_select_trade_output_wire,
      {"merchant_menu": 19, "offers_seen": True,
       "trade_out_count": 1, "trade_out_item": 805}),
+    ("wind_charge_and_breeze_1211_wire",
+     sc_wind_charge_and_breeze_1211_wire,
+     {"wind_charge_etype": 117, "breeze_etype": 12}),
+    ("copper_bulb_and_crafter_1211_wire",
+     sc_copper_bulb_and_crafter_1211_wire,
+     {"bulb_on": 24692, "bulb_after_off": 24693, "bulb_toggled_off": 24694,
+      "crafter_menu": 7}),
+    ("totem_of_undying_resurrection_wire",
+     sc_totem_of_undying_resurrection_wire,
+     {"totem_event": True, "regen": True, "absorption": True,
+      "fire_res": True, "survived": True}),
+    ("execute_ride_and_attribute_modifier_wire",
+     sc_execute_ride_and_attribute_modifier_wire,
+     {"exec_if": "commands.seed.success",
+      "exec_unless": "commands.seed.success",
+      "attr_add": "commands.attribute.modifier.add.success",
+      "attr_rem": "commands.attribute.modifier.remove.success",
+      "ride_mount": "commands.ride.mount.success",
+      "ride_dismount": "commands.ride.dismount.success"}),
 ]
 
 FLOAT_TOL = 1e-3

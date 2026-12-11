@@ -5371,7 +5371,7 @@ fn live_sky_height(dim: DimId, bx: i32, bz: i32) -> Option<i32> {
         return None;
     }
     if !worldgen::enabled() {
-        return Some(height_at(bx, bz));
+        return Some(height_at_dim(dim, bx, bz));
     }
     match worldgen::peek_cols_dim(dim, bx >> 4, bz >> 4) {
         worldgen::PeekCols::Ready(cols) => {
@@ -5998,7 +5998,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // `bsx.H` is `EntityType.ENDERMAN` (registry 33): `onHitEntity` returns
     // right after `hurt`, skipping knockback, the ignite guard, punch, post-hit
     // enchants and the discard/damp tail — the projectile flies on.
-    let is_enderman = m.etype == 33;
+    let is_enderman = etype_is(m.etype, "enderman");
     // Vanilla `LivingEntity.hurt`: every accepted projectile hit (even without
     // Punch) applies base knockback `0.4 * (1 - knockback_resistance)` and
     // marks velocity dirty (`S2C_SET_ENTITY_MOTION` / `0x5a`), except Endermen
@@ -8355,7 +8355,7 @@ fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDir
         && matches!(hit, BossHit::Arrow | BossHit::Trident | BossHit::WindCharge)
     {
         false
-    } else if !matches!(mob.etype, 31 | 88 | 116 | 119) {
+    } else if !etype_any(mob.etype, &["ender_dragon", "shulker", "warden", "wither"]) {
         true
     } else {
         let mut states = lk(live_mob_states());

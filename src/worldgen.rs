@@ -12865,6 +12865,12 @@ fn install(dimension: DimId, seed: u64, res: fn(&str) -> Option<u32>, activate: 
             <= MAX_DIMENSION_EFFECT_QUEUES
     );
     *gen_lock_dim(dimension) = Some(g);
+    if dimension.index() < 64 {
+        DIM_GEN_READY.fetch_or(
+            1u64 << dimension.index(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
     if activate {
         ACTIVE_DIM.store(
             dimension.index() as u8,
@@ -12939,6 +12945,16 @@ pub fn dfdump(spec: &str) {
 /// behind whatever generation is in flight. `init_preset` is the only writer, and the
 /// generator is never dropped once loaded (tests that re-init only replace it).
 static GEN_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per-dimension installed-generator bitmask (slots `0..64`) so hot block/biome
+/// reads skip `PER_DIM.gens` + `gen_lock_dim` when a dimension has no generator
+/// installed (e.g. `MEGU_WG=old` or flat/void presets).
+static DIM_GEN_READY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn dim_gen_installed(dimension: DimId) -> bool {
+    let slot = dimension.index();
+    slot >= 64 || (DIM_GEN_READY.load(std::sync::atomic::Ordering::Acquire) & (1u64 << slot)) != 0
+}
 
 pub fn enabled() -> bool {
     GEN_READY.load(std::sync::atomic::Ordering::Relaxed)
@@ -13162,6 +13178,9 @@ pub(crate) fn parse_population_order(
 /// installed answers `None`, exactly as an uninitialised world answered before.
 pub fn with_gen_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
     ensure_dim_generator(dimension);
+    if !dim_gen_installed(dimension) {
+        return None;
+    }
     gen_lock_dim(dimension).as_mut().map(f)
 }
 
@@ -13170,6 +13189,9 @@ pub fn with_gen_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> R) -> Optio
 /// holds the generator lock, returns `None` immediately instead of stalling
 /// the server tick loop behind chunk population.
 pub fn try_with_gen_dim<R>(dimension: DimId, f: impl FnOnce(&mut Gen) -> R) -> Option<R> {
+    if !dim_gen_installed(dimension) {
+        return None;
+    }
     let slot = dimension.index();
     let arc = PER_DIM
         .gens
@@ -18356,6 +18378,9 @@ pub fn block_state(
     // active — answers without a `Gen`; `Noise` and vanilla dims fall through.
     if let Some(st) = custom_dim_state(active_dim(), x, y, z) {
         return Some(st);
+    }
+    if !dim_gen_installed(active_dim()) {
+        return None;
     }
     let mut guard = gen_lock();
     Some(guard.as_mut()?.block_state_at(x, y, z, populate))

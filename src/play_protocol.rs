@@ -4387,7 +4387,11 @@ fn entity_tracking_range(etype: i64) -> u32 {
 }
 
 fn entity_in_tracking_range(player: (f64, f64), target: (f64, f64), range: u32, view: i32) -> bool {
-    let distance = f64::from(range.min(view as u32)) * 16.0;
+    let pct = vanilla_properties()
+        .entity_broadcast_range_percentage
+        .clamp(10, 1000) as f64
+        / 100.0;
+    let distance = f64::from(range.min(view as u32)) * 16.0 * pct;
     let dx = player.0 - target.0;
     let dz = player.1 - target.1;
     range > 0 && dx * dx + dz * dz <= distance * distance
@@ -4551,7 +4555,7 @@ fn interest_tick() {
                 drop_dim_index
                     .get(&eid)
                     .copied()
-                    .unwrap_or(DimId::Overworld),
+                    .unwrap_or_else(|| entity_dim_of(eid)),
                 name_to_etype("item").unwrap(),
                 eid,
                 x,
@@ -15890,6 +15894,9 @@ fn enter_portal(
         let Some((ndim, nx, ny, nz)) = nether_portal_target(dim, bx, by, bz) else {
             return;
         };
+        if (dim == DimId::Nether || ndim == DimId::Nether) && !vanilla_properties().allow_nether {
+            return;
+        }
         let portal_policy = portal_search_policy(dim, ndim);
         let source_frame = portal_frame_at(dim, bx, by, bz, link.portal_block, link.frame_block);
         let (landing, yaw) =
@@ -20135,7 +20142,7 @@ fn persist_end_dragon_fight(fight: &EndDragonFightController) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|mob| mob.dim == DimId::End && mob.etype == 31)
+        .find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"))
         .map(|mob| mob.uuid)
         .or(old.as_ref().and_then(|save| save.dragon_uuid));
     let previously_killed = old.as_ref().is_some_and(|save| save.previously_killed)
@@ -20170,7 +20177,7 @@ fn live_end_dragon_fight_controller(
 
 fn spawn_end_crystal_entity(dim: DimId, position: [f64; 3]) -> bool {
     let exists = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-        if mob.dim != dim || mob.etype != 30 {
+        if mob.dim != dim || !etype_is(mob.etype, "end_crystal") {
             return false;
         }
         let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -20184,7 +20191,7 @@ fn apply_end_dragon_fight_events(events: Vec<EndDragonFightEvent>) {
         match event {
             EndDragonFightEvent::SpawnDragon { position, .. } => {
                 let exists = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
-                    mob.dim == DimId::End && mob.etype == 31
+                    mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon")
                         && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
                 });
                 if !exists {
@@ -20245,7 +20252,7 @@ fn live_end_dragon_fight_tick() {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|mob| {
-            mob.dim == DimId::End && mob.etype == 31
+            mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon")
                 && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
         })
         .cloned();
@@ -27216,7 +27223,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|m| m.eid == target && matches!(m.etype, 15 | 75 | 122))
+        .find(|m| m.eid == target && etype_any(m.etype, &["cat", "parrot", "wolf"]))
         .cloned();
     let Some(mob) = mob else { return false };
     let item = client
@@ -27229,7 +27236,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
     let mut effect = None;
     let mut consume = false;
     let mut poisoned = false;
-    if mob.etype == 75 {
+    if etype_is(mob.etype, "parrot") {
         // `Parrot.mobInteract`, decided by `ParrotState::mob_interact`: the six
         // `#minecraft:parrot_food` members feed and roll `nextInt(10) == 0`, a
         // cookie is `#minecraft:parrot_poisonous_food` and is fatal, and any

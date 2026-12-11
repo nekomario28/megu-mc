@@ -159,8 +159,8 @@ def use_on_payload(
     )
 
 
-def use_item_payload(sequence: int, hand: int = 0) -> bytes:
-    return vint(hand) + vint(sequence)
+def use_item_payload(sequence: int, hand: int = 0, yaw: float = 0.0, pitch: float = 0.0) -> bytes:
+    return vint(hand) + vint(sequence) + struct.pack(">ff", yaw, pitch)
 
 
 def click_payload(
@@ -304,9 +304,9 @@ class ProbeClient(Client):
         self.send(C2S_USE_ITEM_ON, use_on_payload(pos, seq, face=face, hand=hand, cursor=cursor))
         return seq
 
-    def use_item(self, hand: int = 0) -> int:
+    def use_item(self, hand: int = 0, yaw: float = 0.0, pitch: float = 0.0) -> int:
         seq = self.next_seq()
-        self.send(C2S_USE_ITEM, use_item_payload(seq, hand=hand))
+        self.send(C2S_USE_ITEM, use_item_payload(seq, hand=hand, yaw=yaw, pitch=pitch))
         return seq
 
     def click(self, window: int, slot: int, button: int = 0, mode: int = 0):
@@ -385,16 +385,18 @@ def probe_kelp_water_source(binary: Path) -> dict:
 
             # Enclosed stone basin within reach of this client's own position.
             kelp_pos = (x + 2, y, z)
+            feed_pos = (x + 3, y, z)
             support_pos = (x + 2, y - 1, z)
             slab_pos = (x + 2, y, z + 1)
 
-            for dx in range(1, 4):
+            for dx in range(1, 5):
                 for dz in range(-1, 3):
                     c.command(f"setblock {x + dx} {y - 1} {z + dz} stone", settle=0.02)
             for bx, bz in (
                 (x + 1, z),
-                (x + 3, z),
+                (x + 4, z),
                 (x + 2, z - 1),
+                (x + 3, z - 1),
                 (x + 1, z + 1),
                 (x + 3, z + 1),
                 (x + 2, z + 2),
@@ -408,10 +410,15 @@ def probe_kelp_water_source(binary: Path) -> dict:
                 predicate=lambda st: block_state_info(st)[0] == "stone",
             )
             c.setblock_wait(
-                kelp_pos,
-                "water[level=3]",
-                "kelp-flowing-water",
-                predicate=lambda st: state_has_prop(st, "water", "level", "3"),
+                feed_pos,
+                "water[level=0]",
+                "kelp-water-feed",
+                predicate=is_water_source,
+            )
+            c.until(
+                lambda *_: block_state_info(c.block(*kelp_pos))[0] == "water"
+                and block_state_info(c.block(*kelp_pos))[1].get("level") not in (None, "0"),
+                f"kelp-flowing-water:got={block_state_info(c.block(*kelp_pos))}",
             )
 
             # Place kelp into water[level=3] by clicking top of stone support.
@@ -439,6 +446,9 @@ def probe_kelp_water_source(binary: Path) -> dict:
                 predicate=lambda st: state_has_prop(st, "oak_slab", "waterlogged", "true"),
             )
             seq = c.dig(slab_pos, status=0)
+            c.wait_ack(seq, "waterlogged-slab-break-start-ack")
+            time.sleep(0.15)
+            seq = c.dig(slab_pos, status=2)
             c.wait_ack(seq, "waterlogged-slab-break-ack")
             c.until(
                 lambda *_: is_water_source(c.block(*slab_pos)),
@@ -476,7 +486,8 @@ def probe_nether_bucket_evaporate(binary: Path) -> dict:
                 expected_item_id=ITEM_WATER_BUCKET,
                 label="ow-give-water-bucket",
             )
-            seq = c.use_on(ow_floor, face=1)
+            c.command(f"tp @s {x + 0.5} {y} {z + 0.5} -90 40", settle=0.1)
+            seq = c.use_item(hand=0, yaw=-90.0, pitch=40.0)
             c.wait_ack(seq, "ow-water-place-ack")
             c.until(
                 lambda *_: is_water_source(c.block(*ow_water)),
@@ -488,7 +499,7 @@ def probe_nether_bucket_evaporate(binary: Path) -> dict:
             )
 
             # Scoop water source back with empty bucket.
-            seq = c.use_on(ow_water, face=1)
+            seq = c.use_item(hand=0, yaw=-90.0, pitch=40.0)
             c.wait_ack(seq, "ow-water-scoop-ack")
             c.until(
                 lambda *_: is_air(c.block(*ow_water)),
@@ -529,7 +540,8 @@ def probe_nether_bucket_evaporate(binary: Path) -> dict:
                 expected_item_id=ITEM_WATER_BUCKET,
                 label="nether-give-water-bucket",
             )
-            seq = c.use_on(n_floor, face=1)
+            c.command(f"tp @s {nx + 0.5} {ny} {nz + 0.5} -90 40", settle=0.1)
+            seq = c.use_item(hand=0, yaw=-90.0, pitch=40.0)
             c.wait_ack(seq, "nether-water-bucket-ack")
             c.drain(0.35)
             nether_after = block_state_info(c.block(*n_target))
