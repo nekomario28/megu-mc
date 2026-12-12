@@ -17,10 +17,14 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluids;
 import net.neoforged.neoforge.capabilities.BlockCapability;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.capabilities.IBlockCapabilityProvider;
 import net.neoforged.neoforge.capabilities.ICapabilityProvider;
+import net.neoforged.neoforge.energy.IEnergyStorage;
+import net.neoforged.neoforge.fluids.FluidStack;
+import net.neoforged.neoforge.fluids.capability.IFluidHandler;
 
 /** Resolves providers on the owner from a copied container and returns proposed slot replacements. */
 public final class S4CapabilityBridge {
@@ -33,7 +37,8 @@ public final class S4CapabilityBridge {
     private static final Map<ResourceLocation, Integer> BLOCK_IDS = new HashMap<>();
     private static final Map<Integer, Item> ITEMS = new HashMap<>();
     private static final Map<Item, Integer> ITEM_IDS = new IdentityHashMap<>();
-    private static final Map<Block, List<IBlockCapabilityProvider<?, ?>>> PROVIDERS = new IdentityHashMap<>();
+    private static final Map<BlockCapability<?, ?>, Map<Block, List<IBlockCapabilityProvider<?, ?>>>> PROVIDERS =
+        new IdentityHashMap<>();
     private static final ThreadLocal<Snapshot> ACTIVE = new ThreadLocal<>();
     private static volatile Thread owner;
     private static boolean registering;
@@ -76,8 +81,20 @@ public final class S4CapabilityBridge {
     /** Frozen provider count for the host's zero-callback fast path. */
     static synchronized int registeredProviderCount() {
         long count = 0;
-        for (var providers : PROVIDERS.values()) count += providers.size();
+        for (var byBlock : PROVIDERS.values()) {
+            for (var providers : byBlock.values()) count += providers.size();
+        }
         return (int) Math.min(count, Integer.MAX_VALUE);
+    }
+
+    private static boolean isSupportedCapability(BlockCapability<?, ?> capability) {
+        return capability == Capabilities.ItemHandler.BLOCK
+            || capability == Capabilities.FluidHandler.BLOCK
+            || capability == Capabilities.EnergyStorage.BLOCK;
+    }
+
+    private static Map<Block, List<IBlockCapabilityProvider<?, ?>>> providersFor(BlockCapability<?, ?> capability) {
+        return PROVIDERS.computeIfAbsent(capability, ignored -> new IdentityHashMap<>());
     }
 
     public static <T, C> void register(BlockCapability<T, C> capability,
@@ -85,9 +102,10 @@ public final class S4CapabilityBridge {
         checkRegistration(capability);
         try {
             Objects.requireNonNull(provider);
+            var byBlock = providersFor(capability);
             for (Block block : blocks) {
                 if (BLOCKS.values().stream().noneMatch(registered -> registered == block)) throw fail("S4 provider block is absent from the S2 registry");
-                PROVIDERS.computeIfAbsent(block, ignored -> new ArrayList<>()).add(provider);
+                byBlock.computeIfAbsent(block, ignored -> new ArrayList<>()).add(provider);
             }
         } catch (RuntimeException error) {
             registrationFailure = error;
@@ -107,7 +125,7 @@ public final class S4CapabilityBridge {
             // S2 aliases can share one Block instance, so match the snapshot's exact registered ID.
             IBlockCapabilityProvider<T, C> adapted = (level, pos, state, be, context) ->
                 state.stateId() == id ? provider.getCapability((BE) be, context) : null;
-            PROVIDERS.computeIfAbsent(blockForState(id), ignored -> new ArrayList<>()).add(adapted);
+            providersFor(capability).computeIfAbsent(blockForState(id), ignored -> new ArrayList<>()).add(adapted);
         } catch (RuntimeException error) {
             registrationFailure = error;
             throw error;
@@ -116,14 +134,15 @@ public final class S4CapabilityBridge {
 
     public static boolean isRegistered(BlockCapability<?, ?> capability, Block block) {
         checkRegistration(capability);
-        return PROVIDERS.containsKey(block);
+        var byBlock = PROVIDERS.get(capability);
+        return byBlock != null && byBlock.containsKey(block);
     }
 
     private static void checkRegistration(BlockCapability<?, ?> capability) {
         if (Thread.currentThread() != owner || !registering || registrationFailure != null) {
             throw fail("S4 capability registration is closed");
         }
-        if (capability != Capabilities.ItemHandler.BLOCK) throw fail("Unsupported S4 block capability");
+        if (!isSupportedCapability(capability)) throw fail("Unsupported S4 block capability");
     }
 
     static void requireOutsideQuery() {
@@ -142,12 +161,13 @@ public final class S4CapabilityBridge {
         var snapshot = ACTIVE.get();
         if (snapshot == null || snapshot.level != level) throw fail("S4 capability lookup requires an active level snapshot");
         snapshot.check();
-        if (capability != Capabilities.ItemHandler.BLOCK) throw fail("Unsupported S4 block capability");
+        if (!isSupportedCapability(capability)) throw fail("Unsupported S4 block capability");
         if (!snapshot.pos.equals(pos)) return null;
         if (state != null && !snapshot.state.equals(state) || blockEntity != null && blockEntity != snapshot) {
             throw fail("S4 capability lookup has inconsistent snapshot input");
         }
-        var providers = PROVIDERS.get(blockForState(snapshot.state.stateId()));
+        var byBlock = PROVIDERS.get(capability);
+        var providers = byBlock == null ? null : byBlock.get(blockForState(snapshot.state.stateId()));
         if (providers == null) return null;
         if (snapshot.depth == 4) throw fail("S4 capability dispatch depth exceeds 4");
         snapshot.depth++;
@@ -287,6 +307,121 @@ public final class S4CapabilityBridge {
             for (int slot = 0; slot < count; slot++) {
                 result[1 + 3 * operations + 2 * slot] = id(slots[slot]);
                 result[2 + 3 * operations + 2 * slot] = slots[slot].getCount();
+            }
+            snapshot.check();
+            return result;
+        } finally {
+            ACTIVE.remove();
+        }
+    }
+
+    public static int[] queryEnergy(int[] frame) {
+        if (Thread.currentThread() != owner || registering || ACTIVE.get() != null) {
+            throw fail("S4 energy query requires the frozen JVM owner");
+        }
+        // dim, x, y, z, state, side (-1 for unsided), opCount, then [tag, amount] * opCount
+        if (frame.length < 7) throw fail("Truncated S4 energy frame");
+        int dim = frame[0], side = frame[5], operations = frame[6];
+        if (dim < 0 || dim > 2 || side < -1 || side >= DIRECTIONS.length
+                || operations < 0 || operations > MAX_OPERATIONS
+                || frame.length != 7 + 2 * operations) {
+            throw fail("Invalid S4 energy frame");
+        }
+        var snapshot = new Snapshot(dim, new BlockPos(frame[1], frame[2], frame[3]),
+            new BlockState(frame[4]), 64, new ItemStack[0]);
+        ACTIVE.set(snapshot);
+        try {
+            IEnergyStorage storage = snapshot.level.getCapability(
+                Capabilities.EnergyStorage.BLOCK, snapshot.pos, snapshot.state,
+                snapshot, side == -1 ? null : DIRECTIONS[side]);
+            snapshot.check();
+            if (storage == null) return new int[0];
+            var result = new int[2 + operations];
+            for (int op = 0; op < operations; op++) {
+                int offset = 7 + 2 * op;
+                int tag = frame[offset], amount = frame[offset + 1];
+                result[2 + op] = switch (tag) {
+                    case 0 -> storage.getEnergyStored();
+                    case 1 -> storage.getMaxEnergyStored();
+                    case 2 -> storage.canReceive() ? 1 : 0;
+                    case 3 -> storage.canExtract() ? 1 : 0;
+                    case 4 -> storage.receiveEnergy(amount, false);
+                    case 5 -> storage.receiveEnergy(amount, true);
+                    case 6 -> storage.extractEnergy(amount, false);
+                    case 7 -> storage.extractEnergy(amount, true);
+                    default -> throw fail("Unknown S4 energy operation: " + tag);
+                };
+            }
+            result[0] = storage.getEnergyStored();
+            result[1] = storage.getMaxEnergyStored();
+            snapshot.check();
+            return result;
+        } finally {
+            ACTIVE.remove();
+        }
+    }
+
+    public static int[] queryFluid(int[] frame) {
+        if (Thread.currentThread() != owner || registering || ACTIVE.get() != null) {
+            throw fail("S4 fluid query requires the frozen JVM owner");
+        }
+        // dim, x, y, z, state, side (-1 for unsided), opCount, then [tag, arg1, arg2] * opCount
+        if (frame.length < 7) throw fail("Truncated S4 fluid frame");
+        int dim = frame[0], side = frame[5], operations = frame[6];
+        if (dim < 0 || dim > 2 || side < -1 || side >= DIRECTIONS.length
+                || operations < 0 || operations > MAX_OPERATIONS
+                || frame.length != 7 + 3 * operations) {
+            throw fail("Invalid S4 fluid frame");
+        }
+        var snapshot = new Snapshot(dim, new BlockPos(frame[1], frame[2], frame[3]),
+            new BlockState(frame[4]), 64, new ItemStack[0]);
+        ACTIVE.set(snapshot);
+        try {
+            IFluidHandler handler = snapshot.level.getCapability(
+                Capabilities.FluidHandler.BLOCK, snapshot.pos, snapshot.state,
+                snapshot, side == -1 ? null : DIRECTIONS[side]);
+            snapshot.check();
+            if (handler == null) return new int[0];
+            int tanks = handler.getTanks();
+            if (tanks < 0 || tanks > MAX_SLOTS) throw fail("Invalid S4 fluid tank count");
+            var result = new int[1 + 2 * operations];
+            result[0] = tanks;
+            for (int op = 0; op < operations; op++) {
+                int offset = 7 + 3 * op;
+                int tag = frame[offset], arg1 = frame[offset + 1], arg2 = frame[offset + 2];
+                int resFluid = 0;
+                int resAmount = 0;
+                switch (tag) {
+                    case 0 -> {
+                        if (arg1 < 0 || arg1 >= tanks) throw fail("Invalid S4 fluid tank index");
+                        FluidStack fs = handler.getFluidInTank(arg1);
+                        resFluid = Fluids.idOf(fs.getFluid());
+                        resAmount = fs.getAmount();
+                    }
+                    case 1 -> {
+                        if (arg1 < 0 || arg1 >= tanks) throw fail("Invalid S4 fluid tank index");
+                        resAmount = handler.getTankCapacity(arg1);
+                    }
+                    case 2, 3 -> {
+                        FluidStack in = new FluidStack(Fluids.byId(arg1), arg2);
+                        resFluid = arg1;
+                        resAmount = handler.fill(in, tag == 2 ? IFluidHandler.FluidAction.EXECUTE : IFluidHandler.FluidAction.SIMULATE);
+                    }
+                    case 4, 5 -> {
+                        FluidStack out = handler.drain(arg2, tag == 4 ? IFluidHandler.FluidAction.EXECUTE : IFluidHandler.FluidAction.SIMULATE);
+                        resFluid = Fluids.idOf(out.getFluid());
+                        resAmount = out.getAmount();
+                    }
+                    case 6, 7 -> {
+                        FluidStack req = new FluidStack(Fluids.byId(arg1), arg2);
+                        FluidStack out = handler.drain(req, tag == 6 ? IFluidHandler.FluidAction.EXECUTE : IFluidHandler.FluidAction.SIMULATE);
+                        resFluid = Fluids.idOf(out.getFluid());
+                        resAmount = out.getAmount();
+                    }
+                    default -> throw fail("Unknown S4 fluid operation: " + tag);
+                }
+                result[1 + 2 * op] = resFluid;
+                result[2 + 2 * op] = resAmount;
             }
             snapshot.check();
             return result;

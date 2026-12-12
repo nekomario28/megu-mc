@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import net.megu.neoforge.DirectBatchBridge;
 import net.megu.neoforge.MutationBuffer;
+import net.megu.neoforge.S1MixinRuntime;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
@@ -64,8 +65,17 @@ public class Level implements LevelAccessor {
     }
 
     public boolean setBlock(BlockPos pos, BlockState state, int flags) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/level/Level", "setBlock",
+                this, new Object[] {pos, state, flags});
+            if (ci != null && ci.isCancelled()) return ci.getReturnValueZ();
+        }
         MutationBuffer.append(new MutationBuffer.SetBlockIf(dim, pos.x(), pos.y(), pos.z(),
             state.stateId(), getBlockState(pos).stateId()));
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/minecraft/world/level/Level", "setBlock",
+                this, new Object[] {pos, state, flags});
+        }
         return true;
     }
 

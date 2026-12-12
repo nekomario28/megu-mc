@@ -38,6 +38,14 @@ public final class ShimCheck {
     private static final String MOD = "Lnet/neoforged/fml/common/Mod;";
     private static final String SUBSCRIBER = "Lnet/neoforged/fml/common/EventBusSubscriber;";
     private static final String ONLY_IN = "Lnet/neoforged/api/distmarker/OnlyIn;";
+    private static final String MIXIN_ANNO = "Lorg/spongepowered/asm/mixin/Mixin;";
+    private static final String INJECT_ANNO = "Lorg/spongepowered/asm/mixin/injection/Inject;";
+    private static final Set<String> ALLOWED_MIXIN_AT = Set.of("HEAD", "RETURN", "TAIL");
+    private static final Set<String> S1_MIXIN_HOOKS = Set.of(
+        "net/minecraft/world/level/Level#setBlock",
+        "net/minecraft/world/entity/player/Player#sendSystemMessage",
+        "net/minecraft/server/level/ServerPlayer#sendSystemMessage",
+        "net/minecraft/world/level/block/entity/BlockEntity#setChanged");
     private static final Set<String> REJECTED_INJECTIONS = Set.of(
         "Redirect", "Overwrite", "ModifyVariable", "ModifyArg", "ModifyConstant", "ModifyExpressionValue",
         "WrapOperation", "ModifyReturnValue", "WrapWithCondition");
@@ -45,6 +53,8 @@ public final class ShimCheck {
     private static final String S3_BRIDGE = "net/megu/neoforge/DirectBatchBridge";
     private static final String S4_NETWORK = "net/megu/neoforge/S4NetworkBridge";
     private static final String S4_CAPABILITY = "net/megu/neoforge/S4CapabilityBridge";
+    private static final String S1_MIXIN_RUNTIME = "net/megu/neoforge/S1MixinRuntime";
+    private static final String S1_MIXIN_TRANSFORMER = "net/megu/neoforge/S1MixinTransformer";
     private static final String LEGACY_HOST = "net/megu/probe/Host";
 
     private static boolean auditedClass(String owner) {
@@ -55,7 +65,9 @@ public final class ShimCheck {
     private static boolean internalBridge(String owner) {
         return owner.equals(LEGACY_HOST)
             || owner.equals(S4_NETWORK) || owner.startsWith(S4_NETWORK + "$")
-            || owner.equals(S4_CAPABILITY) || owner.startsWith(S4_CAPABILITY + "$");
+            || owner.equals(S4_CAPABILITY) || owner.startsWith(S4_CAPABILITY + "$")
+            || owner.equals(S1_MIXIN_RUNTIME) || owner.startsWith(S1_MIXIN_RUNTIME + "$")
+            || owner.equals(S1_MIXIN_TRANSFORMER) || owner.startsWith(S1_MIXIN_TRANSFORMER + "$");
     }
     private static final int MAX_CLASS_BYTES = 16 * 1024 * 1024;
     private static final int MAX_METADATA_BYTES = 1024 * 1024;
@@ -66,10 +78,16 @@ public final class ShimCheck {
     public record ModEntry(String modId, String className) { }
     public record Subscriber(String modId, String className, String bus) { }
     public record VerifiedJar(Path path, List<String> modIds, List<ModEntry> entries,
-                              List<Subscriber> subscribers, List<Rejection> rejections) { }
+                              List<Subscriber> subscribers, List<Rejection> rejections,
+                              List<S1MixinRuntime.Plan> mixinPlans) { }
     public record Discovery(List<VerifiedJar> jars) {
         public boolean compatible() {
             return jars.stream().allMatch(jar -> jar.rejections().isEmpty());
+        }
+        public List<S1MixinRuntime.Plan> mixinPlans() {
+            List<S1MixinRuntime.Plan> all = new ArrayList<>();
+            for (VerifiedJar jar : jars) all.addAll(jar.mixinPlans());
+            return List.copyOf(all);
         }
         public String rejectionDetails() {
             List<String> details = new ArrayList<>();
@@ -115,7 +133,8 @@ public final class ShimCheck {
             }
             verified.add(new VerifiedJar(jars.get(i), List.copyOf(report.mods.keySet()),
                 List.copyOf(entries), List.copyOf(subscribers),
-                report.reasons.stream().map(r -> new Rejection(r.code, r.symbol, r.detail)).toList()));
+                report.reasons.stream().map(r -> new Rejection(r.code, r.symbol, r.detail)).toList(),
+                List.copyOf(report.mixinPlans)));
         }
         return new Discovery(List.copyOf(verified));
     }
@@ -461,6 +480,8 @@ public final class ShimCheck {
             try {
                 Map<String, Object> doc = Json.object(Json.parse(new String(read(zip, entry, MAX_METADATA_BYTES), StandardCharsets.UTF_8)));
                 String pkg = doc.get("package") instanceof String value ? value : "";
+                List<String> serverMixins = new ArrayList<>();
+                boolean hasMissingClass = false;
                 for (String section : List.of("mixins", "server", "client")) {
                     Object classes = doc.get(section);
                     if (classes == null) continue;
@@ -469,15 +490,73 @@ public final class ShimCheck {
                         String internal = (pkg.isBlank() ? name : pkg + "." + name).replace('.', '/');
                         if (!result.classes.containsKey(internal)) {
                             result.reject("MISSING_MIXIN_CLASS", internal, "Referenced by " + config);
+                            hasMissingClass = true;
+                        } else if (!"client".equals(section)) {
+                            serverMixins.add(internal);
                         }
                     }
                 }
-                // There is no Mixin transformer in NF-0; even HEAD/RETURN/TAIL cannot execute yet.
-                result.reject("UNSUPPORTED_MIXIN_CONFIG", config, "No mixin transformer in S0");
+                List<S1MixinRuntime.Plan> admitted = new ArrayList<>();
+                String unsupportedReason = validateS1MixinConfig(serverMixins, hasMissingClass, result, admitted);
+                if (unsupportedReason != null) {
+                    result.reject("UNSUPPORTED_MIXIN_CONFIG", config, unsupportedReason);
+                } else {
+                    result.mixinPlans.addAll(admitted);
+                }
             } catch (IllegalArgumentException error) {
                 result.reject("INVALID_MIXIN_CONFIG", config, error.getMessage());
             }
         }
+    }
+
+    private static String validateS1MixinConfig(List<String> serverMixins, boolean hasMissingClass,
+                                                JarReport result, List<S1MixinRuntime.Plan> outPlans) {
+        if (hasMissingClass) return "Mixin config references missing class";
+        if (serverMixins.isEmpty()) return "No S1-Mixin server/common classes declared";
+        for (String internal : serverMixins) {
+            ClassInfo info = result.classes.get(internal);
+            if (info == null) return "Missing mixin class " + internal;
+            for (String injection : info.injections) {
+                if (REJECTED_INJECTIONS.contains(injection)) {
+                    return "Unsupported injection @" + injection + " in " + internal;
+                }
+            }
+            for (String at : info.atValues) {
+                if (!ALLOWED_MIXIN_AT.contains(at)) {
+                    return "Unsupported @At(" + at + ") in " + internal;
+                }
+            }
+            if (info.mixinTargets.isEmpty()) {
+                return "Mixin " + internal + " has no @Mixin target";
+            }
+            if (info.injectEntries.isEmpty()) {
+                return "Mixin " + internal + " has no S1 @Inject(HEAD/RETURN/TAIL) methods";
+            }
+            for (String target : info.mixinTargets) {
+                ClassInfo ownTarget = result.classes.get(target);
+                for (InjectEntry inj : info.injectEntries) {
+                    if (inj.targetMethods().isEmpty() || inj.atPoints().isEmpty()) {
+                        return "Incomplete @Inject on " + internal + "#" + inj.injectorMethod();
+                    }
+                    for (String method : inj.targetMethods()) {
+                        String key = target + "#" + method;
+                        boolean supportedFacade = S1_MIXIN_HOOKS.contains(key);
+                        boolean supportedOwnMod = ownTarget != null && ownTarget.declaredMethods.contains(method);
+                        if (!supportedFacade && !supportedOwnMod) {
+                            return "Mixin target " + key + " is not in S1-Mixin hookable surface";
+                        }
+                        for (String at : inj.atPoints()) {
+                            if (!ALLOWED_MIXIN_AT.contains(at)) {
+                                return "Unsupported @At(" + at + ") in " + internal;
+                            }
+                            outPlans.add(new S1MixinRuntime.Plan(
+                                target, method, at, internal, inj.injectorMethod(), inj.injectorDesc(), inj.cancellable()));
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static void manifestTransformers(ZipFile zip, Attributes attributes, Set<String> transformers) {
@@ -516,6 +595,7 @@ public final class ShimCheck {
         final TreeSet<String> unsupported = new TreeSet<>();
         final TreeSet<String> clientClasses = new TreeSet<>();
         final TreeSet<Reason> reasons = new TreeSet<>();
+        final List<S1MixinRuntime.Plan> mixinPlans = new ArrayList<>();
         Metadata metadata;
         boolean clientSideOnly;
         JarReport(String path) { this.path = path; }
@@ -549,6 +629,9 @@ public final class ShimCheck {
         }
     }
 
+    private record InjectEntry(String injectorMethod, String injectorDesc,
+                               List<String> targetMethods, List<String> atPoints, boolean cancellable) { }
+
     private static final class ClassInfo {
         String name;
         String modId;
@@ -565,6 +648,9 @@ public final class ShimCheck {
         final Set<String> injections = new TreeSet<>();
         final Set<String> atValues = new TreeSet<>();
         final Set<String> annotations = new TreeSet<>();
+        final Set<String> mixinTargets = new TreeSet<>();
+        final Set<String> declaredMethods = new TreeSet<>();
+        final List<InjectEntry> injectEntries = new ArrayList<>();
         void ref(String owner) {
             if (owner == null) return;
             if (owner.startsWith("[")) {
@@ -653,6 +739,12 @@ public final class ShimCheck {
                     if (MOD.equals(desc) && "value".equals(key) && value instanceof String id) info.modId = id;
                     if (SUBSCRIBER.equals(desc) && "modid".equals(key) && value instanceof String id) info.subscriberModId = id;
                     if (desc.endsWith("/At;") && "value".equals(key) && value instanceof String at) info.atValues.add(at);
+                    if (MIXIN_ANNO.equals(desc) && "value".equals(key) && value instanceof Type t && t.getSort() == Type.OBJECT) {
+                        info.mixinTargets.add(t.getInternalName());
+                    }
+                    if (MIXIN_ANNO.equals(desc) && "targets".equals(key) && value instanceof String targetName && !targetName.isBlank()) {
+                        info.mixinTargets.add(targetName.trim().replace('.', '/'));
+                    }
                 }
                 @Override public void visitEnum(String key, String enumDesc, String value) {
                     info.descriptor(enumDesc);
@@ -664,7 +756,15 @@ public final class ShimCheck {
                 @Override public AnnotationVisitor visitArray(String key) {
                     if (MOD.equals(desc) && "dist".equals(key)) info.modDistExplicit = true;
                     return new AnnotationVisitor(Opcodes.ASM9) {
-                        @Override public void visit(String ignored, Object value) { info.constant(value); }
+                        @Override public void visit(String ignored, Object value) {
+                            info.constant(value);
+                            if (MIXIN_ANNO.equals(desc) && "value".equals(key) && value instanceof Type t && t.getSort() == Type.OBJECT) {
+                                info.mixinTargets.add(t.getInternalName());
+                            }
+                            if (MIXIN_ANNO.equals(desc) && "targets".equals(key) && value instanceof String targetName && !targetName.isBlank()) {
+                                info.mixinTargets.add(targetName.trim().replace('.', '/'));
+                            }
+                        }
                         @Override public AnnotationVisitor visitAnnotation(String ignored, String nested) {
                             return annotation(nested);
                         }
@@ -705,11 +805,17 @@ public final class ShimCheck {
             };
         }
         @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+            info.declaredMethods.add(name);
             info.descriptor(desc);
             signature(signature);
             if (exceptions != null) for (String exception : exceptions) info.ref(exception);
             return new MethodVisitor(Opcodes.ASM9) {
-                @Override public AnnotationVisitor visitAnnotation(String desc, boolean visible) { return annotation(desc); }
+                @Override public AnnotationVisitor visitAnnotation(String annoDesc, boolean visible) {
+                    if (INJECT_ANNO.equals(annoDesc)) {
+                        return injectAnnotation(name, desc);
+                    }
+                    return annotation(annoDesc);
+                }
                 @Override public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) { return annotation(desc); }
                 @Override public void visitTypeInsn(int opcode, String type) { info.ref(type); }
                 @Override public void visitFieldInsn(int opcode, String owner, String name, String desc) { info.member(owner, name, desc, false); }
@@ -730,6 +836,52 @@ public final class ShimCheck {
                     return annotation(desc);
                 }
             };
+        }
+        private AnnotationVisitor injectAnnotation(String injectorMethod, String injectorDesc) {
+            info.descriptor(INJECT_ANNO);
+            info.injections.add("Inject");
+            List<String> targetMethods = new ArrayList<>();
+            List<String> atPoints = new ArrayList<>();
+            boolean[] cancellable = new boolean[1];
+            return new AnnotationVisitor(Opcodes.ASM9) {
+                @Override public void visit(String key, Object value) {
+                    info.constant(value);
+                    if ("method".equals(key) && value instanceof String m) targetMethods.add(stripDesc(m));
+                    if ("cancellable".equals(key) && value instanceof Boolean b) cancellable[0] = b;
+                }
+                @Override public AnnotationVisitor visitAnnotation(String key, String nested) {
+                    return captureAt(nested, atPoints);
+                }
+                @Override public AnnotationVisitor visitArray(String key) {
+                    return new AnnotationVisitor(Opcodes.ASM9) {
+                        @Override public void visit(String ignored, Object value) {
+                            info.constant(value);
+                            if ("method".equals(key) && value instanceof String m) targetMethods.add(stripDesc(m));
+                        }
+                        @Override public AnnotationVisitor visitAnnotation(String ignored, String nested) {
+                            return captureAt(nested, atPoints);
+                        }
+                    };
+                }
+                @Override public void visitEnd() {
+                    info.injectEntries.add(new InjectEntry(injectorMethod, injectorDesc,
+                        List.copyOf(targetMethods), List.copyOf(atPoints), cancellable[0]));
+                }
+            };
+        }
+        private AnnotationVisitor captureAt(String nested, List<String> atPoints) {
+            AnnotationVisitor delegate = annotation(nested);
+            if (!nested.endsWith("/At;")) return delegate;
+            return new AnnotationVisitor(Opcodes.ASM9, delegate) {
+                @Override public void visit(String key, Object value) {
+                    super.visit(key, value);
+                    if ("value".equals(key) && value instanceof String at) atPoints.add(at);
+                }
+            };
+        }
+        private static String stripDesc(String raw) {
+            int paren = raw.indexOf('(');
+            return paren >= 0 ? raw.substring(0, paren) : raw;
         }
     }
 

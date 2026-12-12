@@ -46,10 +46,14 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluids;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
+import net.neoforged.neoforge.capabilities.Capabilities;
+import net.neoforged.neoforge.capabilities.RegisterCapabilitiesEvent;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.energy.EnergyStorage;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
@@ -57,24 +61,39 @@ import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.fluids.FluidStack;
+import net.neoforged.neoforge.fluids.capability.IFluidHandler;
+import net.neoforged.neoforge.fluids.capability.templates.FluidTank;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+import net.neoforged.neoforge.registries.DeferredBlock;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
 @Mod("neoforge_diff_probe")
 public final class DiffProbeMod {
     private static final CustomPacketPayload.Type<Ping> PING = new CustomPacketPayload.Type<>(
         ResourceLocation.fromNamespaceAndPath("neoforge_diff_probe", "ping"));
+    private final DeferredBlock<?> guarded;
+    private final EnergyStorage battery = new EnergyStorage(4000, 1000, 500);
+    private final FluidTank tank = new FluidTank(2000);
 
     public DiffProbeMod(IEventBus bus) {
         var blocks = DeferredRegister.createBlocks("neoforge_diff_probe");
-        blocks.registerSimpleBlock("guarded");
+        this.guarded = blocks.registerSimpleBlock("guarded");
         blocks.register(bus);
         var items = DeferredRegister.createItems("neoforge_diff_probe");
         items.registerSimpleItem("badge");
         items.register(bus);
         bus.addListener(RegisterPayloadHandlersEvent.class, DiffProbeMod::registerPayloads);
+        bus.addListener(RegisterCapabilitiesEvent.class, this::registerCaps);
         NeoForge.EVENT_BUS.register(this);
+    }
+
+    private void registerCaps(RegisterCapabilitiesEvent event) {
+        event.registerBlock(Capabilities.EnergyStorage.BLOCK,
+            (level, pos, state, be, side) -> battery, guarded.get());
+        event.registerBlock(Capabilities.FluidHandler.BLOCK,
+            (level, pos, state, be, side) -> tank, guarded.get());
     }
 
     @SubscribeEvent
@@ -90,10 +109,18 @@ public final class DiffProbeMod {
             src.sendSuccess(Component.literal("nfprobe ok"), false);
             return 1;
         }));
+        event.getDispatcher().register(Commands.literal("nfcap").executes(ctx -> {
+            int received = battery.receiveEnergy(1200, false);
+            int filled = tank.fill(new FluidStack(Fluids.WATER, 750), IFluidHandler.FluidAction.EXECUTE);
+            ctx.getSource().sendSuccess(
+                Component.literal("nfcap fe=" + received + " mb=" + filled), false);
+            return 1;
+        }));
     }
 
     @SubscribeEvent
     public void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        event.getEntity().sendSystemMessage(Component.literal("nfprobe-mixin-drop"));
         event.getEntity().sendSystemMessage(Component.literal("nfprobe login"));
     }
 
@@ -159,6 +186,8 @@ license="MIT"
 modId="neoforge_diff_probe"
 version="1.0.0"
 displayName="NeoForge Diff Probe"
+[[mixins]]
+config="nfprobe.mixins.json"
 [[dependencies.neoforge_diff_probe]]
 modId="neoforge"
 type="required"
@@ -173,6 +202,29 @@ ordering="NONE"
 side="BOTH"
 """
 
+MIXIN_JSON = '{"package":"diffprobe","mixins":["DiffProbeMixin"]}'
+
+MIXIN_SRC = """
+package diffprobe;
+
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(ServerPlayer.class)
+public class DiffProbeMixin {
+    @Inject(method = "sendSystemMessage", at = @At("HEAD"), cancellable = true)
+    private void onSendMsg(Component msg, CallbackInfo ci) {
+        if (msg.getString().equals("nfprobe-mixin-drop")) {
+            ci.cancel();
+        }
+    }
+}
+"""
+
 
 def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
     cp = CLASSPATH.read_text().strip()
@@ -182,6 +234,8 @@ def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
     cls_dir.mkdir(parents=True, exist_ok=True)
     src_file = src_dir / "DiffProbeMod.java"
     src_file.write_text(PURE_NEOFORGE_MOD_SRC)
+    mixin_file = src_dir / "DiffProbeMixin.java"
+    mixin_file.write_text(MIXIN_SRC)
     subprocess.run(
         [
             str(tool_path(java_home, "javac")),
@@ -194,12 +248,14 @@ def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
             "-d",
             str(cls_dir),
             str(src_file),
+            str(mixin_file),
         ],
         check=True,
     )
     jar_path = work_dir / f"{MOD_ID}.jar"
     with zipfile.ZipFile(jar_path, "w") as zf:
         zf.writestr("META-INF/neoforge.mods.toml", TOML)
+        zf.writestr("nfprobe.mixins.json", MIXIN_JSON)
         for p in sorted(cls_dir.rglob("*.class")):
             zf.write(p, str(p.relative_to(cls_dir)))
     return jar_path
@@ -258,12 +314,22 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
                 results["login_event"] = {
                     "got_login_msg": _await_msg(client, "nfprobe login")
                 }
+                results["s1_mixin_head_return"] = {
+                    "mixin_dropped_msg": not any("nfprobe-mixin-drop" in m for m in client.messages),
+                    "normal_msg_preserved": any("nfprobe login" in m for m in client.messages),
+                }
 
                 # Command execution (mod commands require op permission)
                 rcon_command(rcon_port, "op NfDiffUser")
                 client.send(0x04, string("nfprobe"))
                 results["command_event"] = {
                     "got_cmd_msg": _await_msg(client, "nfprobe ok")
+                }
+
+                # Fluid & Energy capability registration + live operation (NF-9)
+                client.send(0x04, string("nfcap"))
+                results["fluid_energy_capabilities"] = {
+                    "got_cap_msg": _await_msg(client, "nfcap fe=1000 mb=750")
                 }
 
                 # Chat rewrite & cancel
@@ -330,7 +396,9 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
 EXPECTED = {
     "shimcheck_admission": {"exit_code": 0, "status": "COMPATIBLE", "rejections": []},
     "login_event": {"got_login_msg": True},
+    "s1_mixin_head_return": {"mixin_dropped_msg": True, "normal_msg_preserved": True},
     "command_event": {"got_cmd_msg": True},
+    "fluid_energy_capabilities": {"got_cap_msg": True},
     "chat_event": {"dropped_not_echoed": True, "rewritten_seen": True},
     "right_click_block_event": {"allowed_msg_seen": True, "canceled_resync_seen": True},
     "custom_payload_echo": {"values": [42, 43]},

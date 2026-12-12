@@ -79,11 +79,18 @@ public final class Bootstrap {
         }
 
         // The entire mod set has passed bytecode and metadata inspection before class loading.
-        modLoader = new URLClassLoader(jars.stream().map(path -> {
+        URL[] urls = jars.stream().map(path -> {
             try { return path.toUri().toURL(); }
             catch (java.net.MalformedURLException error) { throw new IllegalArgumentException(error); }
-        }).toArray(URL[]::new), Bootstrap.class.getClassLoader());
+        }).toArray(URL[]::new);
+        List<S1MixinRuntime.Plan> mixinPlans = discovery.mixinPlans();
+        modLoader = mixinPlans.isEmpty()
+            ? new URLClassLoader(urls, Bootstrap.class.getClassLoader())
+            : new S1MixinRuntime.S1MixinClassLoader(urls, Bootstrap.class.getClassLoader(), mixinPlans);
         try {
+            if (!mixinPlans.isEmpty()) {
+                S1MixinRuntime.registerPlans(mixinPlans, modLoader);
+            }
             DirectBatchBridge.beginRegistration();
             for (ShimCheck.VerifiedJar jar : discovery.jars()) {
                 for (String id : jar.modIds()) {
@@ -212,7 +219,8 @@ public final class Bootstrap {
         long count = gameBusListeners()
             + DirectBatchBridge.callbackCount()
             + S4NetworkBridge.registeredChannelCount()
-            + S4CapabilityBridge.registeredProviderCount();
+            + S4CapabilityBridge.registeredProviderCount()
+            + S1MixinRuntime.activeHookCount();
         return (int) Math.min(count, Integer.MAX_VALUE);
     }
 
@@ -287,6 +295,7 @@ public final class Bootstrap {
         CommandDispatcher.clearRegisteredCommands();
         S4NetworkBridge.clearRegistration();
         S4CapabilityBridge.clearRegistration();
+        S1MixinRuntime.clear();
         for (Class<?> subscriber : gameSubscribers) NeoForge.EVENT_BUS.unregister(subscriber);
         gameSubscribers.clear();
         for (Object mod : instances.values()) NeoForge.EVENT_BUS.unregister(mod);
