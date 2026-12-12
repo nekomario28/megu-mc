@@ -6723,6 +6723,7 @@ fn check_modification_bounds(dim: DimId, (x, y, z): BlockPos) -> Result<(), Stri
     {
         Ok(())
     } else {
+        command_feedback_translate("argument.pos.outofworld", vec![]);
         Err("Block position is outside the world".into())
     }
 }
@@ -13441,14 +13442,14 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
         "clear" => run_clear_command_v26(ctx, &args, me),
         "effect" => run_effect_command_parity(&args, me),
         "xp" | "experience" => run_experience_command_v26(&args, me),
-        "setblock" => {
+        "setblock" => 'setblock: {
             if args.len() < 4 {
-                return "usage: /setblock x y z <block>[states][{nbt}] [destroy|keep|replace]".into();
+                break 'setblock "usage: /setblock x y z <block>[states][{nbt}] [destroy|keep|replace]".into();
             }
             let (x, y, z) = (coord(args[0], ctx.x) as i32, coord(args[1], ctx.y) as i32, coord(args[2], ctx.z) as i32);
             let dim = cmd_dim(ctx);
             if let Err(e) = check_modification_bounds(dim, (x, y, z)) {
-                return e;
+                break 'setblock e;
             }
             // #97/#167 — the block arg may carry [states] plus a glued {snbt}
             // block-entity payload; a bare `{...}` token works the same way.

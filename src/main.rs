@@ -10842,6 +10842,11 @@ fn commit_live_mob_dimension(
             mate: mate.map(|(_, p)| p),
             world: Some(&world),
         };
+        // Populate mob-vs-mob perception from the per-dimension spatial grid
+        // so inter-mob goals (IronGolem/SnowGolem/Wolf/Fox targeting, Creeper
+        // fleeing Cat/Ocelot, Skeleton fleeing Wolf, Spider fleeing Armadillo)
+        // observe live nearby mobs.
+        grid.query_radius_xz_into(pos[0], pos[2], 16.0, m.eid, &mut breed_scratch, breed_cands);
         let (result, waypoint_y) = LIVE_MOB_AI.with(|ai| {
             let mut ai = ai.borrow_mut();
             let profile = ai.entry(m.eid).or_insert_with(|| new_live_mob_profile(m));
@@ -10853,6 +10858,39 @@ fn commit_live_mob_dimension(
                     .perception
                     .nearby_players
                     .extend_from_slice(observed_players);
+            }
+            profile.perception.nearby_mobs.clear();
+            for &slot in breed_cands.iter() {
+                let entity = &grid.entities[slot as usize];
+                if !entity.is_mob || dead_by_cramming[entity.idx] {
+                    continue;
+                }
+                let other = &mobs_snap[entity.idx];
+                if other.eid == m.eid
+                    || *other.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                {
+                    continue;
+                }
+                let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let scared = etype_is(other.etype, "armadillo")
+                    && live_mob_states()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&other.eid)
+                        .is_some_and(|st| {
+                            matches!(
+                                &st.behavior,
+                                Some(MobBehaviorState::Armadillo(a)) if a.state != 0
+                            )
+                        });
+                profile.perception.nearby_mobs.push(NearbyMob {
+                    entity_id: other.eid,
+                    etype: other.etype,
+                    position: (ox, oy, oz),
+                    line_of_sight: true,
+                    scared,
+                    baby: false,
+                });
             }
             let result = tick_mob_ai_step(profile, &goal_ctx);
             (
@@ -10950,6 +10988,46 @@ fn commit_live_mob_dimension(
                     3.0
                 };
                 live_mob_melee(m, player.client, pos, dmg, 0.35);
+            }
+        } else if let Some(victim_eid) = result.attack_target {
+            if let Some(victim) = mobs_snap.iter().find(|other| {
+                other.eid == victim_eid
+                    && other.dim == dim
+                    && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+            }) {
+                let attr_key = format!("e:{}", m.eid);
+                let has_attack_damage = attrs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&attr_key)
+                    .and_then(|map| map.get("generic.attack_damage"))
+                    .is_some();
+                let dmg = if has_attack_damage {
+                    attr_effective_of(&attr_key, "generic.attack_damage") as f32
+                } else if etype_is(m.etype, "iron_golem") {
+                    15.0
+                } else if etype_is(m.etype, "wolf") {
+                    4.0
+                } else if etype_is(m.etype, "fox") {
+                    2.0
+                } else {
+                    3.0
+                };
+                if etype_is(m.etype, "iron_golem") {
+                    // Vanilla IronGolem.doHurtTarget: broadcast entity event 4
+                    // (arm swing) and fling target upward.
+                    let mut ev = Vec::with_capacity(5);
+                    ev.extend_from_slice(&m.eid.to_be_bytes());
+                    ev.push(4);
+                    broadcast_seen(m.eid, |_| (0x1f, ev.clone()));
+                }
+                let _ = apply_mob_damage_mitigated(
+                    victim,
+                    dmg,
+                    &DamageSource::new("mob_attack").with_cause(m.eid),
+                    None,
+                    MobDeathMode::Env { in_lava: false },
+                );
             }
         }
         if etype_any(m.etype, &["zombie", "husk", "drowned", "zombie_villager"]) {

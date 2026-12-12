@@ -173,6 +173,12 @@ def _summon(text, session):
         etype = 105
     elif ":interaction" in text:
         etype = 56
+    elif ":slime" in text:
+        etype = 93
+    elif ":cat" in text:
+        etype = 15
+    elif ":creeper" in text:
+        etype = 23
     else:
         return []
     name = None
@@ -492,6 +498,11 @@ def command_responses(text, session):
                 (0x6C, _translate_chat("commands.effect.give.success.single",
                                        ["minecraft:speed", vld.BOT_NAME]))]
     if text.startswith("damage "):
+        if "@e[type=minecraft:slime,limit=1]" in text:
+            return [
+                (0x01, _add_entity_body(701, 93)),
+                (0x01, _add_entity_body(702, 93)),
+            ]
         if "100 minecraft:generic" in text and getattr(session, "has_totem", False):
             session.has_totem = False
             return [
@@ -791,6 +802,37 @@ def command_responses(text, session):
         return [(0x6C, _translate_chat("commands.difficulty.query", ["Normal"]))]
     if text.startswith("stopsound "):
         return [(0x6C, _translate_chat("commands.stopsound.success.sourceless.any", []))]
+    if text == "setblock 30 80 -29 minecraft:stone":
+        return [(0x09, _pos_body(32, 80, -30) + vld.vint(1))]
+    if text == "setblock 29 80 -24 minecraft:redstone_block":
+        return [(0x09, _pos_body(43, 80, -24) + vld.vint(1))]
+    if text == "setblock 14 80 -40 minecraft:redstone_block":
+        return [(0x09, _pos_body(17, 80, -40) + vld.vint(7417))]
+    if text == "setblock 15 80 -36 minecraft:water":
+        return [
+            (0x09, _pos_body(16, 80, -36) + vld.vint(81)),
+            (0x09, _pos_body(17, 80, -36) + vld.vint(82)),
+        ]
+    if text in (
+        "setblock 20 -64 -50 minecraft:bedrock",
+        "setblock 20 -64 -50 minecraft:stone",
+        "setblock 20 319 -50 minecraft:stone",
+        "execute in minecraft:the_nether run setblock 20 0 -50 minecraft:stone",
+        "execute in minecraft:the_nether run setblock 20 255 -50 minecraft:stone",
+    ):
+        return [(0x6C, _translate_chat("commands.setblock.success", ["20", "0", "-50"]))]
+    if text in (
+        "setblock 20 -65 -50 minecraft:stone",
+        "setblock 20 320 -50 minecraft:stone",
+        "execute in minecraft:the_nether run setblock 20 -1 -50 minecraft:stone",
+        "execute in minecraft:the_nether run setblock 20 256 -50 minecraft:stone",
+    ):
+        return [(0x6C, _translate_chat("argument.pos.outofworld", []))]
+    if text.startswith("summon minecraft:iron_golem 52.5 80.0 -31.5"):
+        zids = [eid for eid, info in session.alive.items() if info.get("type") == 124]
+        return [(0x42, _remove_body(zids))] if zids else []
+    if text.startswith("execute if ") and text.endswith(" run seed"):
+        return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
     if text.startswith("summon "):
         return _summon(text, session)
     return []
@@ -1511,7 +1553,14 @@ class DifferentialTest(unittest.TestCase):
             "shulker_box_open_and_persist_wire",
             "archaeology_and_sculk_blocks_wire",
             "armadillo_sniffer_camel_allay_wire",
-            "display_and_interaction_entities_wire"])
+            "display_and_interaction_entities_wire",
+            "piston_quasi_connectivity_bud_wire",
+            "piston_push_limit_12_and_immovable_wire",
+            "repeater_lock_and_observer_chain_wire",
+            "slime_split_and_armor_stand_fall_wire",
+            "iron_golem_zombie_aggro_and_creeper_cat_flee_wire",
+            "chunk_boundary_redstone_and_fluid_wire",
+            "world_height_bounds_and_nether_bounds_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1520,12 +1569,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 103)
-        self.assertEqual(report["total"], 103)
+        self.assertEqual(report["matched"], 110)
+        self.assertEqual(report["total"], 110)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 103, repr(report["results"]))
+        self.assertEqual(report["matched"], 110, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1543,7 +1592,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 99)
+        self.assertEqual(report["matched"], 106)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

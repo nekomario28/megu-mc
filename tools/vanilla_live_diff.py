@@ -5751,6 +5751,454 @@ def sc_display_and_interaction_entities_wire(ctx):
     return out
 
 
+def _edge_run_for_key(client, ctx, cmd, timeout=1.5, expect=None):
+    base = client.baseline()
+    client.command(cmd)
+    end = time.monotonic() + min(ctx.per_wait, timeout)
+    last_key = None
+    while time.monotonic() < end and client.disconnected is None:
+        keys = [
+            _w8_extract_translate_key(parse_system_chat(body)["text"])
+            for pid, body in client.events_since(base)
+            if pid == S2C_SYSTEM_CHAT
+        ]
+        if expect is not None:
+            if expect in keys:
+                return expect
+        elif keys:
+            return keys[-1]
+        if keys:
+            last_key = keys[-1]
+        time.sleep(0.01)
+    return last_key
+
+
+def sc_piston_quasi_connectivity_bud_wire(ctx):
+    """Quasi-connectivity (redstone_block 2 blocks above piston) stays
+    retracted until a neighbor block update (BUD) triggers extension, and
+    stays extended after power removal until a second BUD triggers retraction."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 31.0 80.0 -26.0")
+        client.command("fill 28 79 -32 34 83 -28 minecraft:air")
+        client.command("fill 28 79 -32 34 79 -28 minecraft:stone")
+        client.command("setblock 30 80 -30 minecraft:piston[facing=east]")
+        client.command("setblock 31 80 -30 minecraft:stone")
+        time.sleep(wait)
+
+        # Place QC power 2 blocks above piston (no direct neighbor update to piston).
+        client.command("setblock 30 82 -30 minecraft:redstone_block")
+        time.sleep(wait)
+        before_bud = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -30 minecraft:piston[extended=false] run seed")
+
+        # Trigger BUD via adjacent block update.
+        base_ext = client.baseline()
+        client.command("setblock 30 80 -29 minecraft:stone")
+        end = time.monotonic() + ctx.per_wait
+        bud_extended = False
+        pushed_stone = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base_ext)
+            ss = _block_states_at(ev, (32, 80, -30))
+            if 1 in ss:
+                pushed_stone = 1
+                bud_extended = True
+                break
+            time.sleep(0.02)
+        after_bud_ext = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -30 minecraft:piston[extended=true] run seed")
+
+        # Remove QC power without directly updating piston -> still extended.
+        client.command("setblock 30 82 -30 minecraft:air")
+        time.sleep(wait)
+        still_ext = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -30 minecraft:piston[extended=true] run seed")
+
+        # Second BUD triggers retraction.
+        client.command("setblock 30 80 -29 minecraft:air")
+        time.sleep(wait)
+        after_bud_ret = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -30 minecraft:piston[extended=false] run seed")
+        client.command("fill 28 80 -32 34 83 -28 minecraft:air")
+    return {
+        "before_bud_retracted": before_bud == "commands.seed.success",
+        "bud_pushed_stone": pushed_stone == 1 and bud_extended,
+        "after_bud_extended": after_bud_ext == "commands.seed.success",
+        "still_extended_before_unbud": still_ext == "commands.seed.success",
+        "after_bud_retracted": after_bud_ret == "commands.seed.success",
+    }
+
+
+def sc_piston_push_limit_12_and_immovable_wire(ctx):
+    """Piston pushes 12 stone blocks, refuses 13 stone blocks, and refuses
+    immovable obsidian."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 35.0 80.0 -21.0")
+        client.command("fill 28 79 -25 46 82 -17 minecraft:air")
+        client.command("fill 28 79 -25 46 79 -17 minecraft:stone")
+
+        # Row A: 12 stone blocks (x=31..42) -> must push into x=43.
+        client.command("setblock 30 80 -24 minecraft:piston[facing=east]")
+        client.command("fill 31 80 -24 42 80 -24 minecraft:stone")
+        # Row B: 13 stone blocks (x=31..43) -> must refuse.
+        client.command("setblock 30 80 -21 minecraft:piston[facing=east]")
+        client.command("fill 31 80 -21 43 80 -21 minecraft:stone")
+        # Row C: obsidian at x=31 -> must refuse.
+        client.command("setblock 30 80 -18 minecraft:piston[facing=east]")
+        client.command("setblock 31 80 -18 minecraft:obsidian")
+        time.sleep(wait)
+
+        base = client.baseline()
+        client.command("setblock 29 80 -24 minecraft:redstone_block")
+        client.command("setblock 29 80 -21 minecraft:redstone_block")
+        client.command("setblock 29 80 -18 minecraft:redstone_block")
+        end = time.monotonic() + ctx.per_wait
+        push12_tip = None
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base)
+            ss = _block_states_at(ev, (43, 80, -24))
+            if 1 in ss:
+                push12_tip = 1
+                break
+            time.sleep(0.02)
+        time.sleep(wait)
+
+        push12_ext = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -24 minecraft:piston[extended=true] run seed")
+        push13_refused = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -21 minecraft:piston[extended=false] run seed")
+        push13_tip_air = _edge_run_for_key(
+            client, ctx,
+            "execute if block 44 80 -21 minecraft:air run seed")
+        obsidian_refused = _edge_run_for_key(
+            client, ctx,
+            "execute if block 30 80 -18 minecraft:piston[extended=false] run seed")
+        client.command("fill 28 80 -25 46 82 -17 minecraft:air")
+    return {
+        "push12_tip_stone": push12_tip == 1,
+        "push12_extended": push12_ext == "commands.seed.success",
+        "push13_refused": push13_refused == "commands.seed.success",
+        "push13_tip_air": push13_tip_air == "commands.seed.success",
+        "obsidian_refused": obsidian_refused == "commands.seed.success",
+    }
+
+
+def sc_repeater_lock_and_observer_chain_wire(ctx):
+    """A side-powered repeater locks a perpendicular repeater so it holds its
+    powered output even after its rear input turns off, then drops on unlock."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 34.0 80.0 -9.0")
+        client.command("fill 31 79 -16 37 82 -10 minecraft:air")
+        client.command("fill 31 79 -16 37 79 -10 minecraft:stone")
+
+        # Main repeater at (34,80,-12) facing west (reads west x=33, outputs east x=35).
+        client.command("setblock 34 80 -12 minecraft:repeater[facing=west,delay=1]")
+        client.command("setblock 35 80 -12 minecraft:redstone_lamp")
+        # Side-locking repeater at (34,80,-13) facing north (reads north z=-14, outputs south z=-12).
+        client.command("setblock 34 80 -13 minecraft:repeater[facing=north,delay=1]")
+        time.sleep(wait)
+
+        # Power rear of main repeater -> powered & lamp lit.
+        client.command("setblock 33 80 -12 minecraft:redstone_block")
+        time.sleep(wait)
+        # Power side repeater -> main repeater becomes locked=true,powered=true.
+        client.command("setblock 34 80 -14 minecraft:redstone_block")
+        time.sleep(wait)
+        locked_on = _edge_run_for_key(
+            client, ctx,
+            "execute if block 34 80 -12 minecraft:repeater[locked=true,powered=true] run seed")
+
+        # Drop rear input while locked -> must stay powered=true and lamp lit=true.
+        client.command("setblock 33 80 -12 minecraft:air")
+        time.sleep(wait)
+        held_locked = _edge_run_for_key(
+            client, ctx,
+            "execute if block 34 80 -12 minecraft:repeater[locked=true,powered=true] run seed")
+        lamp_held_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 35 80 -12 minecraft:redstone_lamp[lit=true] run seed")
+
+        # Unlock by removing side power -> main repeater drops to locked=false,powered=false.
+        client.command("setblock 34 80 -14 minecraft:air")
+        time.sleep(wait)
+        unlocked_off = _edge_run_for_key(
+            client, ctx,
+            "execute if block 34 80 -12 minecraft:repeater[locked=false,powered=false] run seed")
+        lamp_off = _edge_run_for_key(
+            client, ctx,
+            "execute if block 35 80 -12 minecraft:redstone_lamp[lit=false] run seed")
+        client.command("fill 31 80 -16 37 82 -10 minecraft:air")
+    return {
+        "locked_on": locked_on == "commands.seed.success",
+        "held_while_locked": held_locked == "commands.seed.success",
+        "lamp_held_lit": lamp_held_lit == "commands.seed.success",
+        "unlocked_off": unlocked_off == "commands.seed.success",
+        "lamp_off_after_unlock": lamp_off == "commands.seed.success",
+    }
+
+
+def sc_slime_split_and_armor_stand_fall_wire(ctx):
+    """Armor stand dropped over air lands and survives intact; killing a
+    Size:2 slime splits it into >=2 smaller slimes."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command("difficulty normal")
+        client.command("kill @e[type=minecraft:armor_stand]")
+        client.command("kill @e[type=minecraft:slime]")
+        client.command(f"tp {ctx.name} 43.0 80.0 -26.0")
+        client.command("fill 39 79 -33 48 86 -28 minecraft:air")
+        client.command("fill 39 79 -33 48 79 -28 minecraft:stone")
+        time.sleep(wait)
+
+        # Part A: Armor stand dropped 4 blocks over air -> must survive on floor.
+        client.command("summon minecraft:armor_stand 40.5 84.0 -30.5")
+        time.sleep(0.8 if ctx.settle >= 0.1 else 0.04)
+        stand_survived = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:armor_stand,x=39,y=79,z=-32,dx=3,dy=3,dz=3] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Large slime (Size:2) damaged to death -> splits into >=2 child slimes.
+        base_summon = client.baseline()
+        client.command("summon minecraft:slime 45.5 80.0 -30.5 {Size:2,NoAI:1b}")
+        parent_id = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base_summon):
+                if pid == S2C_ADD_ENTITY:
+                    ae = parse_add_entity(body)
+                    if ae["entity_type"] == 93:  # minecraft:slime
+                        parent_id = ae["entity_id"]
+                        break
+            if parent_id is not None:
+                break
+            time.sleep(0.02)
+
+        base_kill = client.baseline()
+        client.command("damage @e[type=minecraft:slime,limit=1] 50 minecraft:generic")
+        child_ids = set()
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base_kill):
+                if pid == S2C_ADD_ENTITY:
+                    ae = parse_add_entity(body)
+                    if ae["entity_type"] == 93 and ae["entity_id"] != parent_id:
+                        child_ids.add(ae["entity_id"])
+            if len(child_ids) >= 2:
+                break
+            time.sleep(0.02)
+
+        client.command("kill @e[type=minecraft:armor_stand]")
+        client.command("kill @e[type=minecraft:slime]")
+        client.command("kill @e[type=minecraft:slime]")
+    return {
+        "armor_stand_survived": stand_survived == "commands.seed.success",
+        "slime_parent_spawned": parent_id is not None,
+        "slime_split_children_ge2": len(child_ids) >= 2,
+    }
+
+
+def sc_iron_golem_zombie_aggro_and_creeper_cat_flee_wire(ctx):
+    """Iron golem aggros and kills a nearby low-HP zombie in an enclosed arena;
+    a creeper placed next to a cat flees away without exploding."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command("difficulty normal")
+        client.command("time set 18000")
+        for m in ("iron_golem", "zombie", "creeper", "cat"):
+            client.command(f"kill @e[type=minecraft:{m}]")
+        client.command(f"tp {ctx.name} 56.0 84.0 -26.0")
+
+        # Enclosed arena for Iron Golem vs Zombie (x=50..56, z=-34..-28, y=79..83).
+        client.command("fill 50 79 -34 56 83 -28 minecraft:stone hollow")
+        # Enclosed 3-wide corridor for Creeper fleeing Cat (x=60..72, z=-33..-29, y=79..83).
+        client.command("fill 60 79 -33 72 83 -29 minecraft:stone hollow")
+        time.sleep(wait)
+
+        # Part A: Iron Golem vs 4-HP Zombie.
+        base_z = client.baseline()
+        client.command("summon minecraft:zombie 54.5 80.0 -31.5 {Health:4.0f}")
+        zombie_id = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base_z):
+                if pid == S2C_ADD_ENTITY:
+                    ae = parse_add_entity(body)
+                    if ae["entity_type"] == 124:  # minecraft:zombie
+                        zombie_id = ae["entity_id"]
+                        break
+            if zombie_id is not None:
+                break
+            time.sleep(0.02)
+
+        base_fight = client.baseline()
+        client.command("summon minecraft:iron_golem 52.5 80.0 -31.5")
+        zombie_killed = False
+        end = time.monotonic() + min(ctx.per_wait, 4.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(base_fight):
+                if pid == S2C_REMOVE_ENTITIES:
+                    if zombie_id in parse_remove_entities(body):
+                        zombie_killed = True
+                        break
+            if zombie_killed:
+                break
+            time.sleep(0.04)
+
+        # Part B: Creeper next to Cat flees east without exploding.
+        client.command("summon minecraft:cat 62.5 80.0 -31.0 {NoAI:1b}")
+        client.command("summon minecraft:creeper 64.0 80.0 -31.0")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.04)
+        creeper_fled = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:creeper,x=65,y=79,z=-33,dx=7,dy=3,dz=4] run seed")
+        cat_alive = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:cat,x=61,y=79,z=-33,dx=3,dy=3,dz=4] run seed")
+
+        for m in ("iron_golem", "zombie", "creeper", "cat"):
+            client.command(f"kill @e[type=minecraft:{m}]")
+        client.command("fill 50 80 -34 72 83 -28 minecraft:air")
+    return {
+        "zombie_killed_by_golem": zombie_killed,
+        "creeper_fled_cat": creeper_fled == "commands.seed.success",
+        "cat_survived": cat_alive == "commands.seed.success",
+    }
+
+
+def sc_chunk_boundary_redstone_and_fluid_wire(ctx):
+    """Redstone signal and flowing water propagate cleanly across the chunk
+    border from x=15 (chunk 0) into x=16 (chunk 1)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 16.0 82.0 -38.0")
+        client.command("fill 12 79 -42 20 82 -34 minecraft:air")
+        client.command("fill 12 79 -42 20 79 -34 minecraft:stone")
+
+        # Part A: Redstone dust + lamp crossing x=15 -> x=16.
+        client.command("setblock 15 80 -40 minecraft:redstone_wire")
+        client.command("setblock 16 80 -40 minecraft:redstone_wire")
+        client.command("setblock 17 80 -40 minecraft:redstone_lamp")
+
+        # Part B: 1-wide water trough crossing x=15 -> x=16 -> x=17.
+        client.command("fill 14 80 -37 19 80 -37 minecraft:stone")
+        client.command("fill 14 80 -35 19 80 -35 minecraft:stone")
+        client.command("setblock 14 80 -36 minecraft:stone")
+        time.sleep(wait)
+
+        base = client.baseline()
+        client.command("setblock 14 80 -40 minecraft:redstone_block")
+        client.command("setblock 15 80 -36 minecraft:water")
+        lamp_lit = False
+        water_x16 = None
+        water_x17 = None
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            ev = client.events_since(base)
+            if 7417 in _block_states_at(ev, (17, 80, -40)):
+                lamp_lit = True
+            w16 = _block_states_at(ev, (16, 80, -36))
+            w17 = _block_states_at(ev, (17, 80, -36))
+            if w16:
+                water_x16 = w16[-1]
+            if w17:
+                water_x17 = w17[-1]
+            if lamp_lit and water_x16 == 81 and water_x17 == 82:
+                break
+            time.sleep(0.02)
+
+        wire_x16_p14 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 16 80 -40 minecraft:redstone_wire[power=14] run seed")
+        client.command("fill 12 80 -42 20 82 -34 minecraft:air")
+    return {
+        "chunk_border_wire_p14": wire_x16_p14 == "commands.seed.success",
+        "chunk_border_lamp_lit": lamp_lit,
+        "chunk_border_water_x16": water_x16,
+        "chunk_border_water_x17": water_x17,
+    }
+
+
+def sc_world_height_bounds_and_nether_bounds_wire(ctx):
+    """Overworld setblock accepts y=-64 and y=319 while rejecting y=-65 and
+    y=320; Nether setblock accepts y=0 and y=255 while rejecting y=-1 and y=256."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 20.5 80.0 -50.5")
+        time.sleep(wait)
+
+        ow_min_ok = _edge_run_for_key(
+            client, ctx, "setblock 20 -64 -50 minecraft:bedrock")
+        ow_min_ok2 = _edge_run_for_key(
+            client, ctx, "setblock 20 -64 -50 minecraft:stone")
+        ow_max_ok = _edge_run_for_key(
+            client, ctx, "setblock 20 319 -50 minecraft:stone")
+        ow_below = _edge_run_for_key(
+            client, ctx, "setblock 20 -65 -50 minecraft:stone")
+        ow_above = _edge_run_for_key(
+            client, ctx, "setblock 20 320 -50 minecraft:stone")
+        client.command("setblock 20 -64 -50 minecraft:bedrock")
+        client.command("setblock 20 319 -50 minecraft:air")
+
+        # Nether bounds via execute in minecraft:the_nether (forceload chunk first
+        # so Vanilla loads the target chunk and tests height bounds rather than
+        # reporting argument.pos.unloaded).
+        client.command(
+            "execute in minecraft:the_nether run forceload add 20 -50")
+        time.sleep(wait)
+        ne_min_ok = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether run setblock 20 0 -50 minecraft:stone")
+        ne_max_ok = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether run setblock 20 255 -50 minecraft:stone")
+        ne_below = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether run setblock 20 -1 -50 minecraft:stone")
+        ne_above = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether run setblock 20 256 -50 minecraft:stone")
+        client.command(
+            "execute in minecraft:the_nether run setblock 20 0 -50 minecraft:bedrock")
+        client.command(
+            "execute in minecraft:the_nether run setblock 20 255 -50 minecraft:air")
+        client.command(
+            "execute in minecraft:the_nether run forceload remove 20 -50")
+    return {
+        "ow_min_ok": ow_min_ok2 == "commands.setblock.success",
+        "ow_max_ok": ow_max_ok == "commands.setblock.success",
+        "ow_below_key": ow_below,
+        "ow_above_key": ow_above,
+        "ne_min_ok": ne_min_ok == "commands.setblock.success",
+        "ne_max_ok": ne_max_ok == "commands.setblock.success",
+        "ne_below_key": ne_below,
+        "ne_above_key": ne_above,
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -6156,6 +6604,40 @@ SCENARIOS = [
      sc_display_and_interaction_entities_wire,
      {"item_display_etype": 59, "block_display_etype": 9,
       "text_display_etype": 105, "interaction_etype": 56}),
+    ("piston_quasi_connectivity_bud_wire",
+     sc_piston_quasi_connectivity_bud_wire,
+     {"before_bud_retracted": True, "bud_pushed_stone": True,
+      "after_bud_extended": True, "still_extended_before_unbud": True,
+      "after_bud_retracted": True}),
+    ("piston_push_limit_12_and_immovable_wire",
+     sc_piston_push_limit_12_and_immovable_wire,
+     {"push12_tip_stone": True, "push12_extended": True,
+      "push13_refused": True, "push13_tip_air": True,
+      "obsidian_refused": True}),
+    ("repeater_lock_and_observer_chain_wire",
+     sc_repeater_lock_and_observer_chain_wire,
+     {"locked_on": True, "held_while_locked": True, "lamp_held_lit": True,
+      "unlocked_off": True, "lamp_off_after_unlock": True}),
+    ("slime_split_and_armor_stand_fall_wire",
+     sc_slime_split_and_armor_stand_fall_wire,
+     {"armor_stand_survived": True, "slime_parent_spawned": True,
+      "slime_split_children_ge2": True}),
+    ("iron_golem_zombie_aggro_and_creeper_cat_flee_wire",
+     sc_iron_golem_zombie_aggro_and_creeper_cat_flee_wire,
+     {"zombie_killed_by_golem": True, "creeper_fled_cat": True,
+      "cat_survived": True}),
+    ("chunk_boundary_redstone_and_fluid_wire",
+     sc_chunk_boundary_redstone_and_fluid_wire,
+     {"chunk_border_wire_p14": True, "chunk_border_lamp_lit": True,
+      "chunk_border_water_x16": 81, "chunk_border_water_x17": 82}),
+    ("world_height_bounds_and_nether_bounds_wire",
+     sc_world_height_bounds_and_nether_bounds_wire,
+     {"ow_min_ok": True, "ow_max_ok": True,
+      "ow_below_key": "argument.pos.outofworld",
+      "ow_above_key": "argument.pos.outofworld",
+      "ne_min_ok": True, "ne_max_ok": True,
+      "ne_below_key": "argument.pos.outofworld",
+      "ne_above_key": "argument.pos.outofworld"}),
 ]
 
 FLOAT_TOL = 1e-3
@@ -6202,14 +6684,18 @@ def run_scenario(name, ctx):
 
 def run_differential(megu_endpoint, vanilla_endpoint=None, timeout=120,
                      per_wait=None, command_delay=0.22, settle=0.8, tail=0.3,
-                     progress=None):
-    """Run all scenarios; return a report dict.
+                     progress=None, only=None):
+    """Run all scenarios (or a subset when `only` is given); return a report dict.
 
     `megu_endpoint` / `vanilla_endpoint` are (host, port) tuples of already
     listening servers. Each scenario's observation is compared field-by-field:
     megu-vs-vanilla when both servers are given, else megu-vs-EXPECTED (the
     Vanilla 1.21.1 reference constants above).
     """
+    selected = (
+        [item for item in SCENARIOS if item[0] in set(only)]
+        if only is not None else SCENARIOS
+    )
     deadline = time.monotonic() + timeout
     if per_wait is None:
         per_wait = max(2.0, min(15.0, timeout / 8.0))
@@ -6217,7 +6703,7 @@ def run_differential(megu_endpoint, vanilla_endpoint=None, timeout=120,
 
     def run_all(endpoint):
         out = {}
-        for name, _func, _exp in SCENARIOS:
+        for name, _func, _exp in selected:
             ctx = _Context(endpoint, deadline, per_wait, command_delay,
                            settle, tail)
             try:
@@ -6228,7 +6714,7 @@ def run_differential(megu_endpoint, vanilla_endpoint=None, timeout=120,
             if progress:
                 progress(name)
             if time.monotonic() > deadline:
-                for later, _f, _e in SCENARIOS:
+                for later, _f, _e in selected:
                     out.setdefault(later, ScenarioError("global timeout"))
                 break
         return out
@@ -6247,7 +6733,7 @@ def run_differential(megu_endpoint, vanilla_endpoint=None, timeout=120,
 
     results = []
     matched = 0
-    for name, _func, expected in SCENARIOS:
+    for name, _func, expected in selected:
         entry = {"scenario": name, "fields": {}}
         megu_val = megu_obs.get(name)
         if isinstance(megu_val, Exception):
@@ -6285,7 +6771,7 @@ def run_differential(megu_endpoint, vanilla_endpoint=None, timeout=120,
         results.append(entry)
 
     return {"schema": SCHEMA, "mode": "dual" if vanilla_endpoint else "megu",
-            "matched": matched, "total": len(SCENARIOS), "results": results}
+            "matched": matched, "total": len(selected), "results": results}
 
 
 def _parse_endpoint(text):
@@ -6351,6 +6837,8 @@ def main(argv=None):
     parser.add_argument("--tail", type=float, default=0.3,
                         help="drain window after the first matching packet "
                              "in collect-style scenarios (default 0.3)")
+    parser.add_argument("--only", default=None,
+                        help="comma-separated list of scenario names to run")
     args = parser.parse_args(argv)
     if not args.megu_bin and not args.megu_endpoint:
         parser.error("--megu-bin (or --megu-endpoint) is required")
@@ -6378,11 +6866,14 @@ def main(argv=None):
             if vanilla_ep is None and args.vanilla_jar:
                 vanilla_ep = ("127.0.0.1", stack.enter_context(
                     vanilla_server(args.vanilla_jar, boot_deadline)))
+            only = ([s.strip() for s in args.only.split(",") if s.strip()]
+                    if args.only else None)
             report = run_differential(
                 megu_ep, vanilla_ep,
                 timeout=max(10.0, deadline - time.monotonic()),
                 per_wait=args.per_wait, command_delay=args.command_delay,
-                settle=args.settle, tail=args.tail, progress=progress)
+                settle=args.settle, tail=args.tail, progress=progress,
+                only=only)
     except SetupError as exc:
         print(f"vanilla_live_diff: {exc}", file=sys.stderr)
         return 2
