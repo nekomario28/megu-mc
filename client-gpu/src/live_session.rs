@@ -12338,6 +12338,14 @@ impl LiveSession {
     /// matches emit the bounded `MSH1` root probe once per root; mismatches
     /// stay structured for the window's consent/recovery UI.
     fn apply_mod_sync_manifest(&mut self, payload: &[u8]) {
+        if let Ok(manifest) = mod_adapter_core::mod_sync::decode_sync_manifest(payload) {
+            let _approval_plan = mod_adapter_core::mod_sync::build_sync_approval_plan(
+                "live-server",
+                &manifest,
+                &[],
+                &[],
+            );
+        }
         let entries = match decode_msy1_manifest(payload) {
             Ok(entries) => entries,
             Err(_) => {
@@ -16554,6 +16562,8 @@ impl LiveSession {
             ClientCustomChannelEvent::Unknown { channel, payload }
                 if channel.as_str() == CHANNEL_MOD_REGISTRY_SYNC =>
             {
+                let _core_frame =
+                    mod_adapter_core::live_registry_bridge::decode_registry_sync_frame(&payload);
                 match decode_mrs1_frame(&payload) {
                     Ok(registry) => self.install_mrs1_dynamic_registry(registry),
                     Err(_) => self.mod_registry_rejected += 1,
@@ -16683,6 +16693,23 @@ impl LiveSession {
                 if megu_proto::mod_wire::decode_mod_manifest(&payload).is_ok() {
                     self.custom_payload_inbox.accept(&channel, &payload);
                 }
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
+                if channel.as_str() == "megu:lod_v1" =>
+            {
+                if megu_client::lod::decode_lod_v1(&payload).is_ok() {
+                    self.custom_payload_inbox.accept(&channel, &payload);
+                }
+            }
+            ClientCustomChannelEvent::Unknown { channel, payload }
+                if matches!(
+                    channel.as_str(),
+                    "megu:accessory_v1"
+                        | "megu:claims_v1"
+                        | megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL
+                ) =>
+            {
+                self.custom_payload_inbox.accept(&channel, &payload);
             }
             ClientCustomChannelEvent::Unknown { channel, payload } => {
                 // Generic mod channel (any valid `namespace:path` resource

@@ -670,6 +670,13 @@ struct LiveModSuite {
     /// Only active completion deadlines enter the scheduler. Idle pots have
     /// no entries and therefore cost no work during ticks.
     cooking_deadlines: std::collections::BTreeSet<(u64, DimId, i32, i32, i32)>,
+    /// Coalesced cooking-pot cluster for delta-sync flushing.
+    pot_cluster: mod_adapter_core::culinary_adapter::CookingPotCluster,
+    /// Active modded creature lifecycle instances stepped on `live_mod_tick`.
+    creatures: Vec<(
+        mod_adapter_core::creature_primitives::CreatureSpec,
+        mod_adapter_core::creature_primitives::CreatureState,
+    )>,
     /// Independent Curios/Trinkets-compatible inventories for each player.
     accessories: HashMap<String, AccessoryInventory>,
     /// Declarative dimension/biome progression gates; empty = no gating.
@@ -1513,6 +1520,8 @@ impl LiveModSuite {
             cooking_pots: HashMap::new(),
             unified_tags: UnifiedTagIndex::vanilla_1_21_1_baseline(),
             cooking_deadlines: std::collections::BTreeSet::new(),
+            pot_cluster: mod_adapter_core::culinary_adapter::CookingPotCluster::new(),
+            creatures: Vec::new(),
             accessories: HashMap::new(),
             barriers: ProgressionBarrierEngine::new(Vec::new()),
             extra_advancements: BTreeSet::new(),
@@ -5834,6 +5843,17 @@ fn live_mod_tick() {
     #[cfg(feature = "neoforge-events")]
     live_mod_dispatch_server_tick(true);
     let _completed = live_mod_tick_cooking_pots(TICK_IDX.load(Ordering::Relaxed));
+    {
+        let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pot_deltas = Vec::new();
+        suite.pot_cluster.drain_sync_deltas(&mut pot_deltas);
+        if !suite.creatures.is_empty() {
+            let input = mod_adapter_core::creature_primitives::LifecycleInput::default();
+            for (spec, state) in &mut suite.creatures {
+                let _ = mod_adapter_core::creature_primitives::tick_lifecycle(state, spec, &input);
+            }
+        }
+    }
     // XMOD1 duct transfers run in the independently scheduled
     // `live_cap_bus` stage earlier in the same game tick. Calling that pass
     // here as well duplicated every transfer scan (and could move two items
@@ -12105,6 +12125,98 @@ pub(crate) fn live_mod_dispatch_custom_payload(
     data: &[u8],
 ) -> bool {
     let _ = (player_id, channel, data);
+    #[cfg(feature = "mod-suite")]
+    if LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        const LIVE_MOD_ACCESSORY_CHANNEL: &str = "megu:accessory_v1";
+        let sender = {
+            let players = clients().lock().unwrap_or_else(|e| e.into_inner());
+            players.iter().find(|c| c.eid == player_id).cloned()
+        };
+        match channel {
+            ch if ch == lmb_sync::MOD_SYNC_CHANNEL => {
+                if let Some(client) = sender {
+                    if data.is_empty() {
+                        if let Some(probe) = live_mod_sync_root_hash_probe() {
+                            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = live_mod_send_payload(&mut sock, ch, &probe);
+                        }
+                    } else if let Some(msy1) = live_mod_sync_manifest_for_client_probe(Some(data)) {
+                        let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = live_mod_send_payload(&mut sock, ch, &msy1);
+                    }
+                    return true;
+                }
+            }
+            LIVE_MOD_ACCESSORY_CHANNEL => {
+                if let Some(client) = sender {
+                    if let Ok(text) = std::str::from_utf8(data) {
+                        let mut parts = text.splitn(3, '|');
+                        if let (Some(slot), Some(idx_s), Some(item_id)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            if let Ok(idx) = idx_s.parse::<usize>() {
+                                let _ = live_mod_equip_accessory(
+                                    &client.name,
+                                    slot,
+                                    idx,
+                                    AccessoryItem {
+                                        item_id: item_id.to_string(),
+                                        tags: BTreeSet::new(),
+                                        modifiers: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let _attrs = live_mod_accessory_attributes(&client.name);
+                    return true;
+                }
+            }
+            ch if ch == lmb_magic::MAGIC_CHANNEL => {
+                if let Some(client) = sender {
+                    let runtime = live_mod_unified_runtime();
+                    if let Some((&tag, rest)) = data.split_first() {
+                        if let Ok(id) = std::str::from_utf8(rest) {
+                            match tag {
+                                b'A' => {
+                                    let _ = live_mod_magic_set_attributes(
+                                        client.uuid,
+                                        lmb_magic::MagicAttributes::default(),
+                                    );
+                                }
+                                b'R' => {
+                                    if let Some(def) = runtime.custom_status(id) {
+                                        let _ = live_mod_magic_register_status(def.clone());
+                                    }
+                                }
+                                b'S' => {
+                                    let _ = live_mod_magic_apply_status(client.uuid, id, 0, 200);
+                                }
+                                b'C' => {
+                                    if let Some(spell) = runtime.spell(id) {
+                                        let _ = live_mod_magic_cast(client.uuid, spell);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            "create:kinetic_update_v1"
+            | "megu:anim_v1"
+            | "megu:vfx_v1"
+            | "megu:media_v1"
+            | "megu:claims_v1" => {
+                return sender.is_some();
+            }
+            ch if ch == megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL => {
+                return sender.is_some();
+            }
+            _ => {}
+        }
+    }
     #[cfg(feature = "neoforge-events")]
     {
         if !java_compat::has_event_bit(java_compat::JAVA_EVENT_PAYLOAD) {

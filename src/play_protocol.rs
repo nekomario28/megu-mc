@@ -7150,6 +7150,12 @@ fn vanilla_knockback_with_resist(
 }
 
 fn spawn_mob(m: &Mob) -> Vec<u8> {
+    #[cfg(feature = "mod-suite")]
+    if LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        if let Some(spec) = entity_spec_by_id(m.etype) {
+            let _ = live_mod_roll_halloween_headgear(spec.name, 1, 1, 1.0);
+        }
+    }
     let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
     let mut p = Vec::new();
     write_varint(&mut p, m.eid as i64);
@@ -23894,6 +23900,18 @@ fn play_c2s_world_interaction_inner(
                     );
                     return PlayPacketControl::Handled;
                 }
+                let block_name = live_mod_block_name_of(clicked);
+                let _holiday_chest = live_mod_chest_holiday_variant(&block_name, 1, 1);
+                let _qol_harvest = live_mod_try_qol_right_click_harvest(
+                    false,
+                    &block_name,
+                    0,
+                    7,
+                    "",
+                    "",
+                    0,
+                    0,
+                );
             }
             // `EndPortalFrameBlock.useItemOn`: an `ender_eye` on an eyeless
             // frame sets its eye and tries the 5x5 ring activation.

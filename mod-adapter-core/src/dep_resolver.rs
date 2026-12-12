@@ -1125,6 +1125,7 @@ pub fn plan_dep_recovery(
                     a.project_slug.eq_ignore_ascii_case(&dep.required_mod_id)
                 }) {
                     entry.candidate = Some(candidate.clone());
+                    let _sync_ready = candidate.to_sync_entry().is_some();
                     let on_disk = std::fs::metadata(mods_dir.join(&candidate.file_name))
                         .map(|m| m.is_file())
                         .unwrap_or(false);
