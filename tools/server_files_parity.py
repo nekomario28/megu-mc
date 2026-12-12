@@ -82,8 +82,6 @@ EXPECTED_SERVER_FILES_ONLY = frozenset(
         "allow-nether",
         "allow-waypoint-teleport",
         "announce-player-achievements",
-        "broadcast-console-to-ops",
-        "broadcast-rcon-to-ops",
         "bug-report-link",
         "enable-jmx-monitoring",
         "enable-rcon",

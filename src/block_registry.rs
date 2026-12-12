@@ -1788,6 +1788,25 @@ impl BReg {
             reg.tag_bits.push(bits);
         }
         reg.tag_ids = tag_ids;
+        const CORE_VANILLA_TAGS: &[&str] = &["minecraft:anvil", "minecraft:doors"];
+        let missing_core: Vec<&str> = CORE_VANILLA_TAGS
+            .iter()
+            .copied()
+            .filter(|tag| {
+                reg.tag_ids
+                    .get(*tag)
+                    .map(|&tid| reg.tag_bits[tid as usize].iter().all(|&w| w == 0))
+                    .unwrap_or(true)
+            })
+            .collect();
+        if !missing_core.is_empty() {
+            eprintln!(
+                "[breg] WARN: core vanilla block tags missing or empty ({}); \
+                 tag-driven mechanics (e.g. falling anvils, redstone doors) will be degraded. \
+                 Provision Vanilla 1.21.1 data via MEGU_VANILLA_JAR or datapacks/vanilla.",
+                missing_core.join(", ")
+            );
+        }
         // Vanilla `#minecraft:anvil` (`anvil`, `chipped_anvil`, `damaged_anvil`)
         // extends `FallingBlock`: classify every block in the datapack tag as
         // `B_FALLING` so gravity scheduling and landing stay data-driven.

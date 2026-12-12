@@ -1133,7 +1133,7 @@ def _wait_listener(endpoint, proc, deadline, ready_check=None):
 
 
 @contextlib.contextmanager
-def megu_server(binary, repo_root, deadline):
+def megu_server(binary, repo_root, deadline, vanilla_jar=None):
     """Boot megu on a loopback port inside a disposable dir; yields port."""
     binary = Path(binary).resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -1145,6 +1145,11 @@ def megu_server(binary, repo_root, deadline):
             target = repo_root / name
             if target.exists():
                 (root / name).symlink_to(target, target_is_directory=target.is_dir())
+        vanilla_dp = repo_root / "datapacks" / "vanilla"
+        if vanilla_dp.is_dir():
+            (root / "datapacks").mkdir(exist_ok=True)
+            (root / "datapacks" / "vanilla").symlink_to(
+                vanilla_dp, target_is_directory=True)
         uuid = dashed_uuid(offline_uuid(BOT_NAME))
         (root / "ops.json").write_text(
             f'[{{"uuid":"{uuid}","name":"{BOT_NAME}","level":4,'
@@ -1152,6 +1157,10 @@ def megu_server(binary, repo_root, deadline):
         env = dict(os.environ, MEGU_PORT=str(port),
                    MEGU_BIND_ADDR="127.0.0.1", MEGU_ONLINE_MODE="false",
                    MEGU_RESOURCE_PACK_URL="", MEGU_ANTICHEAT="off")
+        if vanilla_jar:
+            jar_path = Path(vanilla_jar).resolve()
+            if jar_path.is_file():
+                env.setdefault("MEGU_VANILLA_JAR", str(jar_path))
         for key in ("MEGU_RCON_PORT", "MEGU_RCON_PASS",
                     "MEGU_ENABLE_QUERY"):
             env.pop(key, None)
@@ -5754,7 +5763,8 @@ def main(argv=None):
             boot_deadline = time.monotonic() + min(90.0, args.timeout / 2)
             if megu_ep is None:
                 megu_ep = ("127.0.0.1", stack.enter_context(
-                    megu_server(args.megu_bin, repo_root, boot_deadline)))
+                    megu_server(args.megu_bin, repo_root, boot_deadline,
+                                vanilla_jar=args.vanilla_jar)))
             if vanilla_ep is None and args.vanilla_jar:
                 vanilla_ep = ("127.0.0.1", stack.enter_context(
                     vanilla_server(args.vanilla_jar, boot_deadline)))

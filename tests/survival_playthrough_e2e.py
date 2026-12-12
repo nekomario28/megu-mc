@@ -215,7 +215,7 @@ def stage_mining_crafting(game, spawn):
                         "mining-refill-fixture-block")
             before = len(c.updates)
             c.send(0x24, dig_payload(target, 0, seq * 2 - 1))
-            time.sleep(0.15)
+            time.sleep(0.2)
             c.send(0x24, dig_payload(target, 2, seq * 2))
             c.until(lambda *_, target=target, before=before:
                     any(p == target and state == 0 for p, state in c.updates[before:]),
