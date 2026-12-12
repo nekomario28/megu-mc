@@ -1764,7 +1764,7 @@ mod entity_fluid_tests {
         set_block(6, 60, 0, 80); // 1-deep water over stone at y=59
         {
             let mut mp = cow_water.pos.lock().unwrap_or_else(|e| e.into_inner());
-            mob_snap_y(&cow_water, &mut mp);
+            crate::sky_tower_parity_tests::mob_snap_y(&cow_water, &mut mp);
             assert!(
                 (mp.1 - 60.0).abs() < 1e-6,
                 "cow falling into water pool must descend to riverbed 60.0, got {mp:?}"
@@ -1795,7 +1795,7 @@ mod entity_fluid_tests {
         });
         {
             let mut mp = cow_dry.pos.lock().unwrap_or_else(|e| e.into_inner());
-            mob_snap_y(&cow_dry, &mut mp);
+            crate::sky_tower_parity_tests::mob_snap_y(&cow_dry, &mut mp);
             assert!((mp.1 - 60.0).abs() < 1e-6);
         }
         assert_eq!(*cow_dry.hp.lock().unwrap_or_else(|e| e.into_inner()), 5.0, "8-block dry fall deals 5 dmg");

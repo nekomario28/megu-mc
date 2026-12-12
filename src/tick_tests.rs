@@ -10378,7 +10378,7 @@ fn travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage() {
     // same guard answers first and the assertion would pass without the lava arm existing.
     let mut water_snap = *spider.pos.lock().unwrap_or_else(|e| e.into_inner());
     let before = water_snap.1;
-    mob_snap_y(&spider, &mut water_snap);
+    crate::sky_tower_parity_tests::mob_snap_y(&spider, &mut water_snap);
     assert_eq!(
         water_snap.1, before,
         "mob_snap_y must defer water to travel"
@@ -10394,7 +10394,7 @@ fn travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage() {
         "the lava pocket must have no floor, or the support arm hides the lava arm"
     );
     let mut lava_snap = *blaze.pos.lock().unwrap_or_else(|e| e.into_inner());
-    mob_snap_y(&blaze, &mut lava_snap);
+    crate::sky_tower_parity_tests::mob_snap_y(&blaze, &mut lava_snap);
     assert_eq!(
         lava_snap.1, by,
         "mob_snap_y must defer a lava mob to travel instead of lifting it out of the pocket"

@@ -1033,7 +1033,7 @@ mod entity_collision_tests {
         let sheep = make_mob(9002, 87, 1.5, 64.5, 0.5);
         {
             let mut mp = sheep.pos.lock().unwrap_or_else(|e| e.into_inner());
-            mob_snap_y(&sheep, &mut mp);
+            crate::sky_tower_parity_tests::mob_snap_y(&sheep, &mut mp);
             assert!((mp.1 - 64.5).abs() < 1e-6, "sheep on slab must stay at 64.5: {mp:?}");
         }
 

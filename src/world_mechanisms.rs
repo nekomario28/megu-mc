@@ -12015,7 +12015,7 @@ mod p1a_random_tick_and_gamerule_tests {
         }
         let safe = new_mob(9601, 22, 48.5, ground as f64 + 12.0, 0.5, 20.0, 300);
         let mut pos = *safe.pos.lock().unwrap_or_else(|e| e.into_inner());
-        mob_snap_y(&safe, &mut pos);
+        crate::sky_tower_parity_tests::mob_snap_y(&safe, &mut pos);
         assert_eq!(
             *safe.hp.lock().unwrap_or_else(|e| e.into_inner()),
             20.0,
@@ -12024,7 +12024,7 @@ mod p1a_random_tick_and_gamerule_tests {
         gamerule(&mut sink, "fallDamage true");
         let hurt = new_mob(9602, 22, 48.5, ground as f64 + 12.0, 0.5, 20.0, 300);
         let mut pos = *hurt.pos.lock().unwrap_or_else(|e| e.into_inner());
-        mob_snap_y(&hurt, &mut pos);
+        crate::sky_tower_parity_tests::mob_snap_y(&hurt, &mut pos);
         assert!(
             *hurt.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
             "fallDamage=true must let the same fall hurt: {}",

@@ -36993,7 +36993,7 @@ mod sky_tower_parity_tests {
     }
 
     #[cfg(megu_vanilla_data)]
-    fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
+    pub(crate) fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
         let dim = m.dim;
         let min_y = dim.min_y();
         if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)

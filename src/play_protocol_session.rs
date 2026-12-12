@@ -3307,14 +3307,17 @@ mod config_neo_handshake_tests {
         assert!(frames[3].1.is_empty());
     }
 
-    /// A build with no JVM declares exactly the trio, so the handshake runs on a
+    /// A build with no JVM declares the frozen-registry trio plus the NeoForge
+    /// 21.1.172 built-in Configuration channels, so the handshake runs on a
     /// plain server too.
     #[cfg(not(feature = "mod-suite"))]
     #[test]
     fn local_table_is_the_frozen_registry_trio_without_a_jvm() {
         let mut table = config_neo_local_table();
-        assert_eq!(table.len(), 3);
-        let expected = megu_proto::neoforge_negotiation::frozen_registry_sync_registrations();
+        let mut expected = megu_proto::neoforge_negotiation::frozen_registry_sync_registrations();
+        expected.extend(megu_proto::neoforge_negotiation::neoforge_builtin_config_registrations());
+        assert_eq!(table.len(), expected.len());
+        assert_eq!(table.len(), 10);
         assert_eq!(std::mem::take(&mut table), expected);
         assert!(config_neo_begin().is_some());
     }
