@@ -539,6 +539,21 @@ public @interface Redirect { String method(); At at(); }
         self.assertEqual(proc.returncode, 1)
         self.assertIsNone(result)
 
+    def test_shim_surface_has_zero_missing_runtime_classes(self):
+        adapter = Path(__file__).resolve().parent.parent / "compat/neoforge-events"
+        surface = json.loads((adapter / "shim-surface.json").read_text(encoding="utf-8"))["classes"]
+        cp_entries = (adapter / ".build/classpath.txt").read_text(encoding="utf-8").strip().split(os.pathsep)
+        present = set()
+        for entry in cp_entries:
+            p = Path(entry)
+            if p.suffix == ".jar" and p.is_file():
+                with zipfile.ZipFile(p) as zf:
+                    for name in zf.namelist():
+                        if name.endswith(".class"):
+                            present.add(name[:-6])
+        missing = sorted(cls for cls in surface if cls not in present)
+        self.assertEqual(missing, [], f"shim-surface.json classes missing from runtime classpath: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

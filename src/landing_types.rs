@@ -245,7 +245,7 @@ impl ModRegistrySnapshot {
 
     /// Encode the dynamic block-state portion of a palette. Each S2 block has
     /// one state, so its canonical resource location fully identifies it.
-    #[cfg(any(test, feature = "neoforge-events"))]
+    #[cfg(test)]
     pub(crate) fn encode_block_palette(&self, states: &[u32]) -> Result<Vec<&str>, String> {
         states
             .iter()
@@ -261,7 +261,7 @@ impl ModRegistrySnapshot {
 
     /// Resolve names against this boot's snapshot. A missing block or an
     /// invalid name fails the whole palette before the caller can use it.
-    #[cfg(any(test, feature = "neoforge-events"))]
+    #[cfg(test)]
     pub(crate) fn decode_block_palette(
         &self,
         names: &[impl AsRef<str>],

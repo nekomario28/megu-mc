@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from command_brigadier_ops_wire import CommandClient, rcon_command, server
+from command_brigadier_ops_wire import CommandClient, rcon_command, rcon_frame, rcon_response, server
 from java_toolchain import require_java_home, tool_path
 from neoforge_live_server_wire import link_inputs
 from protocol767 import Reader, position, string, vint
@@ -451,8 +452,129 @@ def _payload_value(body: bytes, channel: str) -> int:
     return val
 
 
-def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
+def _rcon_exec(port_number: int, text: str, password: str | None = None) -> str:
+    if password is None:
+        return rcon_command(port_number, text)
+    with socket.create_connection(("127.0.0.1", port_number), timeout=5) as connection:
+        connection.sendall(rcon_frame(1, 3, password))
+        assert rcon_response(connection) == struct.pack("<ii", 1, 2) + b"\0\0"
+        connection.sendall(rcon_frame(2, 2, text))
+        reply = rcon_response(connection)
+        assert reply[:8] == struct.pack("<ii", 2, 0) and reply.endswith(b"\0\0"), reply
+        return reply[8:-2].decode()
+
+
+def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str | None = None) -> dict:
     results: dict[str, dict] = {}
+    with CommandClient(mc_port, "NfDiffUser") as client:
+        client.login()
+        results["login_event"] = {
+            "got_login_msg": _await_msg(client, "nfprobe login")
+        }
+        results["s1_mixin_head_return"] = {
+            "mixin_dropped_msg": not any("nfprobe-mixin-drop" in m for m in client.messages),
+            "normal_msg_preserved": any("nfprobe login" in m for m in client.messages),
+        }
+
+        # Command execution (mod commands require op permission)
+        _rcon_exec(rcon_port, "op NfDiffUser", rcon_pass)
+        client.send(0x04, string("nfprobe"))
+        results["command_event"] = {
+            "got_cmd_msg": _await_msg(client, "nfprobe ok")
+        }
+
+        # Fluid & Energy capability registration + live operation (NF-9)
+        client.send(0x04, string("nfcap"))
+        results["fluid_energy_capabilities"] = {
+            "got_cap_msg": _await_msg(client, "nfcap fe=1000 mb=750")
+        }
+
+        # Access Transformer live ASM widening/de-finalizing (NF-10)
+        client.send(0x04, string("nfat"))
+        results["access_transformer"] = {
+            "got_at_msg": _await_msg(client, "nfat ok=true val=30")
+        }
+
+        # Extended S1-Mixin facade hook on EnergyStorage#receiveEnergy (NF-10)
+        client.send(0x04, string("nfmx"))
+        results["s1_mixin_extended_facades"] = {
+            "got_mx_msg": _await_msg(client, "nfmx blocked=0 allowed=200")
+        }
+
+        # LivingEntity + AbstractContainerMenu facades (NF-11)
+        client.send(0x04, string("nfliving"))
+        results["living_and_menu_surface"] = {
+            "got_living_msg": _await_msg(client, "nfliving hp=17 eff=true slots=37")
+        }
+
+        # RecipeManager + LootTable facades (NF-11)
+        client.send(0x04, string("nfloot"))
+        results["recipe_and_loot_surface"] = {
+            "got_loot_msg": _await_msg(client, "nfloot crafted=2 drop=5")
+        }
+
+        # Chat rewrite & cancel
+        client.chat("nfprobe-drop")
+        client.chat("hello world")
+        rw_seen = _await_msg(client, "nfprobe rewritten")
+        results["chat_event"] = {
+            "dropped_not_echoed": not any("nfprobe-drop" in m for m in client.messages),
+            "rewritten_seen": rw_seen,
+        }
+
+        # Place guarded + stone blocks adjacent to player and right-click both (NF-8 RightClickBlock)
+        px, py, pz = (math.floor(a) for a in client.pos)
+        gx, gy, gz = px + 1, py, pz
+        sx, sy, sz = px + 2, py, pz
+        _rcon_exec(rcon_port, f"setblock {gx} {gy} {gz} {MOD_ID}:guarded", rcon_pass)
+        _rcon_exec(rcon_port, f"setblock {sx} {sy} {sz} stone", rcon_pass)
+        client.until(lambda *_: ((gx, gy, gz), GUARDED_STATE) in client.updates, "guarded setblock")
+        client.until(lambda *_: ((sx, sy, sz), 1) in client.updates, "stone setblock")
+        # 0x38 Use Item On: hand(varint 0), pos(u64), face(varint 1=UP), cursor(3xf32), inside(bool), seq(varint)
+        use_stone = (
+            vint(0)
+            + position(sx, sy, sz)
+            + vint(1)
+            + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
+            + vint(1)
+        )
+        client.send(0x38, use_stone)
+        allowed_seen = _await_msg(client, "nfprobe rclick allowed")
+        seen_updates = len(client.updates)
+        use_guarded = (
+            vint(0)
+            + position(gx, gy, gz)
+            + vint(1)
+            + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
+            + vint(2)
+        )
+        client.send(0x38, use_guarded)
+        # Canceled RightClickBlock resyncs the target block (0x09)
+        canceled_resync = False
+        try:
+            client.until(
+                lambda pid, *_: pid == 0x09 and ((gx, gy, gz), GUARDED_STATE) in client.updates[seen_updates:],
+                "guarded rclick cancel resync",
+            )
+            canceled_resync = True
+        except Exception:
+            pass
+        results["right_click_block_event"] = {
+            "allowed_msg_seen": allowed_seen,
+            "canceled_resync_seen": canceled_resync,
+        }
+
+        # Custom payload bidirectional echo
+        client.send(0x12, string(CHANNEL) + vint(41))
+        v1 = _payload_value(client.until_id(0x19, "S4 targeted reply"), CHANNEL)
+        v2 = _payload_value(client.until_id(0x19, "S4 broadcast reply"), CHANNEL)
+        results["custom_payload_echo"] = {
+            "values": sorted([v1, v2]),
+        }
+    return results
+
+
+def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
     java_home = require_java_home()
     with tempfile.TemporaryDirectory(prefix="nf-diff-srv-", dir=os.environ.get("TMPDIR")) as td:
         world = Path(td) / "live"
@@ -463,112 +585,7 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
         os.environ["MEGU_NEOFORGE_MODS"] = str(jar_path.resolve())
         os.environ["MEGU_MOD_RUNTIME"] = "auto"
         with server(megu_bin, world) as (mc_port, rcon_port):
-            with CommandClient(mc_port, "NfDiffUser") as client:
-                client.login()
-                results["login_event"] = {
-                    "got_login_msg": _await_msg(client, "nfprobe login")
-                }
-                results["s1_mixin_head_return"] = {
-                    "mixin_dropped_msg": not any("nfprobe-mixin-drop" in m for m in client.messages),
-                    "normal_msg_preserved": any("nfprobe login" in m for m in client.messages),
-                }
-
-                # Command execution (mod commands require op permission)
-                rcon_command(rcon_port, "op NfDiffUser")
-                client.send(0x04, string("nfprobe"))
-                results["command_event"] = {
-                    "got_cmd_msg": _await_msg(client, "nfprobe ok")
-                }
-
-                # Fluid & Energy capability registration + live operation (NF-9)
-                client.send(0x04, string("nfcap"))
-                results["fluid_energy_capabilities"] = {
-                    "got_cap_msg": _await_msg(client, "nfcap fe=1000 mb=750")
-                }
-
-                # Access Transformer live ASM widening/de-finalizing (NF-10)
-                client.send(0x04, string("nfat"))
-                results["access_transformer"] = {
-                    "got_at_msg": _await_msg(client, "nfat ok=true val=30")
-                }
-
-                # Extended S1-Mixin facade hook on EnergyStorage#receiveEnergy (NF-10)
-                client.send(0x04, string("nfmx"))
-                results["s1_mixin_extended_facades"] = {
-                    "got_mx_msg": _await_msg(client, "nfmx blocked=0 allowed=200")
-                }
-
-                # LivingEntity + AbstractContainerMenu facades (NF-11)
-                client.send(0x04, string("nfliving"))
-                results["living_and_menu_surface"] = {
-                    "got_living_msg": _await_msg(client, "nfliving hp=17 eff=true slots=37")
-                }
-
-                # RecipeManager + LootTable facades (NF-11)
-                client.send(0x04, string("nfloot"))
-                results["recipe_and_loot_surface"] = {
-                    "got_loot_msg": _await_msg(client, "nfloot crafted=2 drop=5")
-                }
-
-                # Chat rewrite & cancel
-                client.chat("nfprobe-drop")
-                client.chat("hello world")
-                rw_seen = _await_msg(client, "nfprobe rewritten")
-                results["chat_event"] = {
-                    "dropped_not_echoed": not any("nfprobe-drop" in m for m in client.messages),
-                    "rewritten_seen": rw_seen,
-                }
-
-                # Place guarded + stone blocks adjacent to player and right-click both (NF-8 RightClickBlock)
-                px, py, pz = (math.floor(a) for a in client.pos)
-                gx, gy, gz = px + 1, py, pz
-                sx, sy, sz = px + 2, py, pz
-                rcon_command(rcon_port, f"setblock {gx} {gy} {gz} {MOD_ID}:guarded")
-                rcon_command(rcon_port, f"setblock {sx} {sy} {sz} stone")
-                client.until(lambda *_: ((gx, gy, gz), GUARDED_STATE) in client.updates, "guarded setblock")
-                client.until(lambda *_: ((sx, sy, sz), 1) in client.updates, "stone setblock")
-                # 0x38 Use Item On: hand(varint 0), pos(u64), face(varint 1=UP), cursor(3xf32), inside(bool), seq(varint)
-                use_stone = (
-                    vint(0)
-                    + position(sx, sy, sz)
-                    + vint(1)
-                    + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
-                    + vint(1)
-                )
-                client.send(0x38, use_stone)
-                allowed_seen = _await_msg(client, "nfprobe rclick allowed")
-                seen_updates = len(client.updates)
-                use_guarded = (
-                    vint(0)
-                    + position(gx, gy, gz)
-                    + vint(1)
-                    + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
-                    + vint(2)
-                )
-                client.send(0x38, use_guarded)
-                # Canceled RightClickBlock resyncs the target block (0x09)
-                canceled_resync = False
-                try:
-                    client.until(
-                        lambda pid, *_: pid == 0x09 and ((gx, gy, gz), GUARDED_STATE) in client.updates[seen_updates:],
-                        "guarded rclick cancel resync",
-                    )
-                    canceled_resync = True
-                except Exception:
-                    pass
-                results["right_click_block_event"] = {
-                    "allowed_msg_seen": allowed_seen,
-                    "canceled_resync_seen": canceled_resync,
-                }
-
-                # Custom payload bidirectional echo
-                client.send(0x12, string(CHANNEL) + vint(41))
-                v1 = _payload_value(client.until_id(0x19, "S4 targeted reply"), CHANNEL)
-                v2 = _payload_value(client.until_id(0x19, "S4 broadcast reply"), CHANNEL)
-                results["custom_payload_echo"] = {
-                    "values": sorted([v1, v2]),
-                }
-    return results
+            return run_scenarios_against_endpoint(mc_port, rcon_port)
 
 
 EXPECTED = {
@@ -590,6 +607,9 @@ EXPECTED = {
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--megu-bin", type=Path, required=True, help="megu binary built with --features neoforge-events")
+    parser.add_argument("--neoforge-endpoint", help="Optional live reference NeoForge 1.21.1 server PORT (or 127.0.0.1:PORT)")
+    parser.add_argument("--neoforge-rcon", help="Optional reference NeoForge RCON PORT:PASS when --neoforge-endpoint is set")
+    parser.add_argument("--emit-probe-jar", type=Path, help="Optional path to copy the compiled pure NeoForge probe mod JAR")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
@@ -601,12 +621,28 @@ def main() -> int:
     java_home = require_java_home()
     with tempfile.TemporaryDirectory(prefix="nf-diff-mod-", dir=os.environ.get("TMPDIR")) as td:
         jar_path = build_probe_mod_jar(Path(td), java_home)
+        if args.emit_probe_jar:
+            args.emit_probe_jar.parent.mkdir(parents=True, exist_ok=True)
+            args.emit_probe_jar.write_bytes(jar_path.read_bytes())
         actual = {"shimcheck_admission": run_shimcheck(jar_path)}
         actual.update(run_live_scenarios(args.megu_bin.resolve(), jar_path))
 
+    expected = dict(EXPECTED)
+    oracle_label = "NeoForge 1.21.1 upstream mod contract"
+    if args.neoforge_endpoint:
+        ep_port = int(args.neoforge_endpoint.rsplit(":", 1)[-1])
+        if not args.neoforge_rcon or ":" not in args.neoforge_rcon:
+            print("--neoforge-rcon PORT:PASS is required with --neoforge-endpoint", file=sys.stderr)
+            return 2
+        rcon_port_s, rcon_pass = args.neoforge_rcon.rsplit(":", 1)
+        ref = {"shimcheck_admission": EXPECTED["shimcheck_admission"]}
+        ref.update(run_scenarios_against_endpoint(ep_port, int(rcon_port_s), rcon_pass))
+        expected = ref
+        oracle_label = f"live NeoForge reference :{ep_port}"
+
     matches = 0
     rows = {}
-    for name, exp in EXPECTED.items():
+    for name, exp in expected.items():
         got = actual.get(name)
         ok = got == exp
         if ok:
@@ -614,17 +650,17 @@ def main() -> int:
         rows[name] = {"match": ok, "actual": got, "expected": exp}
 
     if args.format == "json":
-        print(json.dumps({"score": f"{matches}/{len(EXPECTED)}", "scenarios": rows}, indent=2))
+        print(json.dumps({"oracle": oracle_label, "score": f"{matches}/{len(expected)}", "scenarios": rows}, indent=2))
     else:
-        print("neoforge_live_diff (NeoForge 1.21.1 upstream mod contract)")
+        print(f"neoforge_live_diff ({oracle_label})")
         for name, row in rows.items():
             tag = "MATCH" if row["match"] else "DIFF"
             print(f"  {name:26s} {tag}")
             if not row["match"]:
                 print(f"      actual={row['actual']} expected={row['expected']}")
-        print(f"score: {matches}/{len(EXPECTED)} scenarios MATCH")
+        print(f"score: {matches}/{len(expected)} scenarios MATCH")
 
-    if args.strict and matches != len(EXPECTED):
+    if args.strict and matches != len(expected):
         return 1
     return 0
 

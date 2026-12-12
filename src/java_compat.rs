@@ -1648,6 +1648,7 @@ pub(crate) struct NeoForgeRuntime {
     /// Frozen SR1 census: the serviced registries in canonical order and every
     /// name each one registered. The live bridge decodes it with the same
     /// roster, so a divergent adapter fails closed at startup.
+    #[cfg(feature = "mod-suite")]
     registration_census: String,
 }
 
@@ -2471,6 +2472,7 @@ fn serve_neoforge(
             event_mask: AtomicU32::new(event_mask),
             jobs: send,
             staged: std::sync::Mutex::new(staged),
+            #[cfg(feature = "mod-suite")]
             registration_census,
         })
         .map_err(|_| "NeoForge runtime already initialized")?;
@@ -3578,6 +3580,7 @@ mod tests {
             event_mask: AtomicU32::new(0),
             jobs: send,
             staged: std::sync::Mutex::new(None),
+            #[cfg(feature = "mod-suite")]
             registration_census: "SR1\nend".to_string(),
         };
         let baseline = jni_dispatch_count();
@@ -3694,6 +3697,7 @@ mod tests {
             event_mask: AtomicU32::new(u32::MAX),
             jobs: dead_send,
             staged: std::sync::Mutex::new(None),
+            #[cfg(feature = "mod-suite")]
             registration_census: "SR1\nend".to_string(),
         };
         for result in [

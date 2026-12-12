@@ -624,7 +624,7 @@ fn mob_gravity_step(
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, megu_vanilla_data))]
 fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
     let dim = m.dim;
     let min_y = dim.min_y();
