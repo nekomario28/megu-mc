@@ -30666,6 +30666,53 @@ fn prefetch_terrain_group_dim(
 // ---------- RCON (parity-fixture control plane) ----------
 static RCON_AUTH: connection_limits::AuthThrottle = connection_limits::AuthThrottle::new();
 
+fn broadcast_console_to_ops() -> bool {
+    std::env::var("MEGU_BROADCAST_CONSOLE_TO_OPS")
+        .ok()
+        .as_deref()
+        .and_then(ops_bool_str)
+        .unwrap_or(true)
+}
+
+fn broadcast_rcon_to_ops() -> bool {
+    std::env::var("MEGU_BROADCAST_RCON_TO_OPS")
+        .ok()
+        .as_deref()
+        .and_then(ops_bool_str)
+        .unwrap_or(true)
+}
+
+/// Mirror console or RCON command feedback to connected operators when
+/// `sendCommandFeedback` is enabled (Vanilla `broadcast-console-to-ops` /
+/// `broadcast-rcon-to-ops`).
+fn broadcast_admin_feedback(source: &str, message: &str) {
+    if message.is_empty() || GR_SEND_COMMAND_FEEDBACK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let connected: Vec<Arc<Client>> = clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if connected.is_empty() {
+        return;
+    }
+    let formatted = format!("[{source}: {message}]");
+    let payload = system_chat(&formatted);
+    for client in connected {
+        let is_op = ops_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_op(&client.name);
+        if is_op {
+            let _ = send_packet(
+                &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                0x6c,
+                payload.clone(),
+            );
+        }
+    }
+}
+
 fn rcon_conn(mut s: TcpStream, pass: String) {
     use std::io::Write;
     let peer_ip = s.peer_addr().ok().map(|a| a.ip());
@@ -30727,7 +30774,7 @@ fn rcon_conn(mut s: TcpStream, pass: String) {
                     // audit trail: who ran what (Debug-escaped so a command
                     // cannot forge log lines)
                     eprintln!("[rcon] {peer} exec: {cmd:?}");
-                    run_command_ctx(
+                    let reply = run_command_ctx(
                         &CmdCtx {
                             me: None,
                             x: 0.5,
@@ -30736,7 +30783,11 @@ fn rcon_conn(mut s: TcpStream, pass: String) {
                         },
                         &format!("/{}", cmd.trim_start_matches('/')),
                         &mut None,
-                    )
+                    );
+                    if broadcast_rcon_to_ops() {
+                        broadcast_admin_feedback("Rcon", &reply);
+                    }
+                    reply
                 }),
                 _ => (id, 0i32, String::new()),
             }
@@ -36451,7 +36502,19 @@ fn main() {
             let stdin = std::io::stdin();
             let _ = run_stdin_console_loop(stdin.lock(), |line| {
                 let mut none: Option<&Client> = None;
-                run_command(None, &format!("/{line}"), &mut none);
+                let reply = run_command_ctx(
+                    &CmdCtx {
+                        me: None,
+                        x: 0.5,
+                        y: 16.0,
+                        z: 0.5,
+                    },
+                    &format!("/{line}"),
+                    &mut none,
+                );
+                if broadcast_console_to_ops() {
+                    broadcast_admin_feedback("Server", &reply);
+                }
                 String::new()
             });
         });

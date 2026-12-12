@@ -60,6 +60,9 @@ pub struct VanillaFontLoad {
     pub ascii_loaded: bool,
     /// At least one Unifont `.hex` pack loaded on this probe.
     pub unifont_loaded: bool,
+    /// True when this probe fell back to the legacy index-key Unifont scan
+    /// instead of loading from a readable `unihex` provider in the font chain.
+    pub unifont_used_fallback: bool,
     /// Global font revision after this probe's component updates.
     pub font_revision: u64,
 }
@@ -1721,6 +1724,7 @@ fn try_load_fonts_from_detailed(
         .map(|definition| compute_vanilla_font_metrics(definition, &chain));
     let mut atlas = GlyphAtlas::default();
     let mut unifont_loaded = load_unihex_fonts(&chain, definition.as_ref(), metrics.as_ref(), &mut atlas);
+    let mut unifont_used_fallback = false;
     if !unifont_loaded {
         // Vanilla has no such path: this only runs when the install carries no
         // readable `unihex` provider (a stripped JAR with a bare object-store
@@ -1728,6 +1732,7 @@ fn try_load_fonts_from_detailed(
         // never become the silent normal path for a complete install.
         unifont_loaded = load_unifont_packs(paths, assets_roots, &mut atlas);
         if unifont_loaded {
+            unifont_used_fallback = true;
             record_unifont_fallback();
             record_font_component(FONT_READY_UNIFONT);
         }
@@ -1764,6 +1769,7 @@ fn try_load_fonts_from_detailed(
         atlas,
         ascii_loaded,
         unifont_loaded,
+        unifont_used_fallback,
         font_revision: font_revision(),
     })
 }
@@ -2420,13 +2426,11 @@ mod tests {
         )
         .unwrap();
 
-        let fallbacks_before = unifont_fallback_count();
         let load = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[], None)
             .expect("the provider chain supplies the art");
         assert!(load.unifont_loaded);
-        assert_eq!(
-            unifont_fallback_count(),
-            fallbacks_before,
+        assert!(
+            !load.unifont_used_fallback,
             "a readable unihex provider must not fall back to the index-key scan"
         );
         let atlas = load.atlas;

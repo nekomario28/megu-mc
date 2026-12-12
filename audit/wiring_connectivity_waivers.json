@@ -40,15 +40,6 @@
     },
     {
       "check": "dead_tick_or_bridge",
-      "symbol": "live_format_romaji_chat",
-      "file": "src/live_mod_bridge.rs",
-      "line": 3968,
-      "reason": "Romaji chat formatting staged for a chat-mod lane; the chat path never consults it.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
       "symbol": "live_mod_accessory_attributes",
       "file": "src/live_mod_bridge.rs",
       "line": 1491,
@@ -433,24 +424,6 @@
       "file": "server-files/src/properties.rs",
       "line": 1404,
       "reason": "Vanilla 1.21.1 removed announce-player-achievements; the accessor returns Option<bool> only so diagnostics() can report a legacy file, and the boot path already prints that diagnostic.",
-      "lane": "LT-WIRE-SERVER-PROPERTIES",
-      "date": "2026-12-02"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.broadcast_console_to_ops",
-      "file": "server-files/src/properties.rs",
-      "line": 1371,
-      "reason": "Mirroring console command output to operators is not implemented; the accessor pair only round-trips the file.",
-      "lane": "LT-WIRE-SERVER-PROPERTIES",
-      "date": "2026-12-02"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "ServerProperties.broadcast_rcon_to_ops",
-      "file": "server-files/src/properties.rs",
-      "line": 1365,
-      "reason": "Mirroring RCON command output to operators is not implemented; the accessor pair only round-trips the file.",
       "lane": "LT-WIRE-SERVER-PROPERTIES",
       "date": "2026-12-02"
     },

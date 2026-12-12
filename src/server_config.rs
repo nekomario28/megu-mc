@@ -593,6 +593,8 @@ const SERVER_PROPERTIES_KEYS: &[(&str, &str)] = &[
     ("resource-pack", "MEGU_RESOURCE_PACK_URL"),
     ("require-resource-pack", "MEGU_RESOURCE_PACK_REQUIRED"),
     ("enforce-secure-profile", "MEGU_ENFORCE_SECURE_PROFILE"),
+    ("broadcast-console-to-ops", "MEGU_BROADCAST_CONSOLE_TO_OPS"),
+    ("broadcast-rcon-to-ops", "MEGU_BROADCAST_RCON_TO_OPS"),
 ];
 
 /// Java `.properties` escape sequences. `\n`, `\t`, `\r`, `\f` and `\uXXXX` produce
@@ -738,6 +740,8 @@ fn server_properties_key_value(
         "enable-query" => Some(typed.enable_query().to_string()),
         "query.port" => Some(typed.query_port().to_string()),
         "enforce-secure-profile" => Some(typed.enforce_secure_profile().to_string()),
+        "broadcast-console-to-ops" => Some(typed.broadcast_console_to_ops().to_string()),
+        "broadcast-rcon-to-ops" => Some(typed.broadcast_rcon_to_ops().to_string()),
         _ => Some(raw.to_owned()),
     }
 }

@@ -210,7 +210,7 @@ count_prod_unwraps() {
 }
 
 report "production .unwrap()/.expect() calls in src/" \
-  "$(count_prod_unwraps)" 212 \
+  "$(count_prod_unwraps)" 205 \
   "Production paths should handle None/Err gracefully rather than panicking; lower this ceiling as sites are retired."
 
 # Workspace-wide ratchets. These count every .rs in the repo — root src/ plus

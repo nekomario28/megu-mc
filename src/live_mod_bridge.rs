@@ -10611,15 +10611,6 @@ fn live_mod_orbital_step() {
 fn live_mod_orbital_step() {}
 
 #[cfg(feature = "mod-suite")]
-pub fn live_format_romaji_chat(raw: &str, mode: megu_core::romaji_ime::RomajiChatMode) -> String {
-    let cfg = megu_core::romaji_ime::RomajiChatConfig {
-        mode,
-        ..megu_core::romaji_ime::RomajiChatConfig::default()
-    };
-    megu_core::romaji_ime::format_romaji_chat(raw, &cfg)
-}
-
-#[cfg(feature = "mod-suite")]
 struct ServerMathOptRuntime {
     plan: megu_core::hw_adaptive_engine::UnifiedOptimizationPlan,
     roofline: megu_core::math_opt_engine::RooflineModel,
