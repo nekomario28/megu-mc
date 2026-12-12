@@ -41,12 +41,18 @@ _WIRE_DATA = None
 def _wire_data():
     global _WIRE_DATA
     if _WIRE_DATA is None:
-        blocks = json.loads((ROOT / "assets/blocks_1211.json").read_text())
-        state_count = max(b["maxStateId"] for b in blocks) + 1
-        air_states = {st for b in blocks
-                      if b["name"] in ("air", "cave_air", "void_air")
-                      for st in range(b["minStateId"], b["maxStateId"] + 1)}
-        _WIRE_DATA = (blocks, state_count, air_states)
+        blocks_path = ROOT / "assets/blocks_1211.json"
+        if blocks_path.is_file():
+            blocks = json.loads(blocks_path.read_text())
+            state_count = max(b["maxStateId"] for b in blocks) + 1
+            air_states = {st for b in blocks
+                          if b["name"] in ("air", "cave_air", "void_air")
+                          for st in range(b["minStateId"], b["maxStateId"] + 1)}
+            _WIRE_DATA = (blocks, state_count, air_states)
+        else:
+            # Clean-room checkout without generated assets/blocks_1211.json:
+            # Protocol 767 has 26685 block states (15-bit global palette) and state 0 is air.
+            _WIRE_DATA = ([], 26685, {0})
     return _WIRE_DATA
 
 

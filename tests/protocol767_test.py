@@ -330,6 +330,10 @@ class DecoderTests(unittest.TestCase):
             self.assertEqual(len(client.chunks[(0, 0)]), 16)
             self.assertEqual(client.block(3, 10 * 16 + 2, 4), 88)
 
+    @unittest.skipUnless(
+        (ROOT / "config_packets.bin").is_file(),
+        "requires generated config_packets.bin (absent on clean-room checkouts)",
+    )
     def test_config_packets_bin_dimension_registry(self):
         blob = (ROOT / "config_packets.bin").read_bytes()
         reader = Reader(blob)
