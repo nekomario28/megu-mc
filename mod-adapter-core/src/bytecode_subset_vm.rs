@@ -12458,6 +12458,7 @@ mod tests {
             "net/neoforged/neoforge/event/ServerChatEvent",
             "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
             "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+            "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
         ] {
             assert!(event_is_cancellable(class), "{class} must be cancellable");
         }
@@ -12469,7 +12470,6 @@ mod tests {
             "net/neoforged/neoforge/event/entity/living/LivingDamageEvent",
             "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre",
             "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Post",
-            "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
         ] {
             assert!(
                 !event_is_cancellable(class),

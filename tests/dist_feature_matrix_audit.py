@@ -25,7 +25,7 @@ def cargo_feature_sets(
     verbs = r"build" if build_only else r"(?:build|test|check)"
     found = set()
     for line in text.splitlines():
-        if not re.search(rf"\bcargo\s+{verbs}\b", line):
+        if not re.search(rf'(?:\bcargo|"\$\{{CARGO_BIN\[@\]\}}")\s+{verbs}\b', line):
             continue
         if require_bin and "--bin megu" not in line:
             continue

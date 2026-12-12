@@ -169,6 +169,7 @@ python3 tests/feature_candidate_audit_test.py
 python3 tests/p0_2_audit_test.py
 python3 tests/public_export_test.py
 python3 tests/shimcheck_test.py
+python3 tests/neoforge_s1_mixin_and_caps_test.py
 python3 tests/neoforge_bootstrap_test.py
 python3 tests/neoforge_s1_events_test.py
 python3 tests/neoforge_s2_registry_test.py

@@ -518,7 +518,7 @@ class ModTierClassifierTest(unittest.TestCase):
         owners = mod_tier_classifier.default_tier2_policy().safe_owners
         for unblessed in (
             "net/minecraft/world/entity/Mob",  # never a host family, absent from both surfaces
-            "net/neoforged/neoforge/fluids/capability/IFluidHandler",  # surface has FluidStack, not this
+            "net/neoforged/neoforge/fluids/capability/IFluidHandlerItem",  # absent from both surfaces
             "java/lang/StrictMath",
             "java/lang/Object",  # no `Object` host row; `invokespecial` is not decodable
             "java/util/Objects",

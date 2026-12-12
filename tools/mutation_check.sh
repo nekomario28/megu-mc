@@ -3900,10 +3900,10 @@ check "travel_contract_4d_mob_tick_applies_the_vertical_travel_delta" \
 # `mob_snap_y` must defer a mob in lava to the travel branch: `surface_y` would otherwise lift it
 # to the first non-air column above the lava pocket.
 check "travel_contract_4d_mob_snap_y_defers_lava_to_travel" \
-  src/main.rs '        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)' \
-  '        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || (false && mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2))' \
+  src/main.rs '            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+            || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)' \
+  '            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+            || (false && mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2))' \
   tick_tests::travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage
 
 # P2-3-S2a: the block overlay's key carries a dimension. With the key cut back to the chunk, one
