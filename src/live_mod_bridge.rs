@@ -5916,11 +5916,7 @@ fn live_mod_tick() {
 /// manifest validates — vanilla joins send nothing new.
 #[cfg(feature = "mod-suite")]
 fn live_mod_sync_on_join(s: &mut TcpStream) {
-    let body = live_mod_suite()
-        .lock()
-        .ok()
-        .and_then(|suite| suite.mod_sync_body.clone());
-    if let Some(msy1) = body {
+    if let Some(msy1) = live_mod_sync_manifest_for_client_probe(None) {
         let _ = live_mod_send_payload(s, lmb_sync::MOD_SYNC_CHANNEL, &msy1);
     }
 }

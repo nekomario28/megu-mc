@@ -112,15 +112,6 @@
     },
     {
       "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_sync_manifest_for_client_probe",
-      "file": "src/live_mod_bridge.rs",
-      "line": 1517,
-      "reason": "Per-client sync manifest probe staged beside the root-hash probe; never queried.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
       "symbol": "live_mod_sync_root_hash_probe",
       "file": "src/live_mod_bridge.rs",
       "line": 1504,
