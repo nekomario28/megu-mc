@@ -310,8 +310,19 @@ is normally one-way data loss. Megu keeps the bytes:
 ## 6. Known limits
 
 - Pre-flight exit code `0` means the JARs were classified, **not** that the
-  modpack runs. Unsupported Mixins, `@Redirect`/`@Overwrite` and access
-  transformers are reported as Tier 3, not emulated.
+  modpack runs. Bounded S1-Mixin `@Inject` hooks (`HEAD`/`RETURN`/`TAIL` on
+  supported facade targets) and bounded `META-INF/accesstransformer.cfg`
+  `public`/`public-f` widenings on supported facade targets are admitted; all
+  other Mixins (`@Redirect`/`@Overwrite`/`@ModifyArg`, arbitrary targets) and
+  unsupported access transformers fail closed as Tier 3 rather than being
+  silently approximated.
+- **NeoForge 1.21.1 facade & live parity (NF-8–NF-11):** The NeoForge 1.21.1
+  `shim-surface.json` covers 155 runtime classes (including Fluid/Energy
+  capabilities `IFluidHandler`/`IEnergyStorage`/`FluidStack`, `LivingEntity`,
+  `AbstractContainerMenu`, `Recipe`/`LootTable` facades, and NeoForge 21.1.172
+  Configuration negotiation + S4 PLAY channels), verified 10/10 MATCH on
+  Protocol 767 side-by-side against an official NeoForge 21.1.172 dedicated
+  server using one identical compiled pure-NeoForge JAR (`tools/neoforge_live_diff.py`).
 - Embedded JARs are reported and bounded; they are not executed natively.
 - Tag aliasing covers `c:` ↔ `forge:` / `neoforge:`; an arbitrary third-party
   namespace is only resolved when a datapack declares the alias.

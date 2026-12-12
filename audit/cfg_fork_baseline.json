@@ -58,7 +58,6 @@
     "src/region.rs": 5,
     "src/save_v2.rs": 5,
     "src/scheduled_ticks.rs": 2,
-    "src/server_config.rs": 1,
     "src/server_ops.rs": 6,
     "src/server_reliability.rs": 40,
     "src/stream_gen.rs": 1,
