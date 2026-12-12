@@ -13602,10 +13602,18 @@ fn dim_type_wire_id(dim: DimId) -> i32 {
 /// 0x2b Join Game. Every dimension type the client can be moved into is declared so a
 /// later 0x47 Respawn can name one the client already knows; the spawn info carries the
 /// dimension the player actually starts in.
+fn hardcore_enabled() -> bool {
+    std::env::var("MEGU_HARDCORE")
+        .ok()
+        .as_deref()
+        .and_then(ops_bool_str)
+        .unwrap_or(false)
+}
+
 fn join_game(dim: DimId, gm: u8, eid: i32) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&eid.to_be_bytes());
-    p.push(0);
+    p.push(u8::from(hardcore_enabled()));
     let dimensions = DimId::all_registered();
     write_varint(&mut p, dimensions.len() as i64);
     for d in dimensions {

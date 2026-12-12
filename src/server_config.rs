@@ -595,6 +595,7 @@ const SERVER_PROPERTIES_KEYS: &[(&str, &str)] = &[
     ("enforce-secure-profile", "MEGU_ENFORCE_SECURE_PROFILE"),
     ("broadcast-console-to-ops", "MEGU_BROADCAST_CONSOLE_TO_OPS"),
     ("broadcast-rcon-to-ops", "MEGU_BROADCAST_RCON_TO_OPS"),
+    ("hardcore", "MEGU_HARDCORE"),
 ];
 
 /// Java `.properties` escape sequences. `\n`, `\t`, `\r`, `\f` and `\uXXXX` produce
@@ -742,6 +743,7 @@ fn server_properties_key_value(
         "enforce-secure-profile" => Some(typed.enforce_secure_profile().to_string()),
         "broadcast-console-to-ops" => Some(typed.broadcast_console_to_ops().to_string()),
         "broadcast-rcon-to-ops" => Some(typed.broadcast_rcon_to_ops().to_string()),
+        "hardcore" => Some(typed.hardcore().to_string()),
         _ => Some(raw.to_owned()),
     }
 }
@@ -1026,6 +1028,7 @@ fn server_config_boot() -> ServerConfigDoc {
     // sees the same values the env-reading consumers do. Reported once, like
     // the unknown-key warnings above.
     let ops = RuntimeOpsConfig::from_doc(&doc, |name| std::env::var(name).ok());
+    let _ = RUNTIME_OPS.set(ops.clone());
     for note in &ops.notes {
         eprintln!("[config] {note}");
     }
@@ -1618,7 +1621,6 @@ impl RuntimeOpsConfig {
 
     /// The forwarding secret for the handshake code — the only place the raw
     /// value leaves this struct. `None` means forwarding cannot be verified.
-    #[cfg(test)]
     pub(crate) fn velocity_forwarding_secret(&self) -> Option<&str> {
         self.velocity_forwarding_secret.as_deref()
     }
@@ -1643,6 +1645,13 @@ impl RuntimeOpsConfig {
             self.version_pack_dir.as_deref().unwrap_or("<bundled>"),
         )
     }
+}
+
+static RUNTIME_OPS: OnceLock<RuntimeOpsConfig> = OnceLock::new();
+
+/// The resolved boot-time [`RuntimeOpsConfig`] installed by `server_config_boot`.
+pub(crate) fn runtime_ops() -> Option<&'static RuntimeOpsConfig> {
+    RUNTIME_OPS.get()
 }
 
 // ---------- opt-in directional shadow gameplay ----------

@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "comment": "Currently-known unwired subsystems tolerated by tools/wiring_connectivity_audit.py. Every entry is a real 'implemented but never wired into live runtime' gap found at baseline; the audit FAILS on any NEW unwired tick/bridge/channel/save-tag/entrypoint. A landing wire makes its entry stale (warn by default, hard-fail under --fail-on-stale) \u2014 prune, never add silently. fn/bridge entries match on check+symbol+file; channel entries match on check+symbol (sites are documentation).",
+  "comment": "Currently-known unwired subsystems tolerated by tools/wiring_connectivity_audit.py. Every entry is a real 'implemented but never wired into live runtime' gap found at baseline; the audit FAILS on any NEW unwired tick/bridge/channel/save-tag/entrypoint. A landing wire makes its entry stale (warn by default, hard-fail under --fail-on-stale) — prune, never add silently. fn/bridge entries match on check+symbol+file; channel entries match on check+symbol (sites are documentation).",
   "waivers": [
     {
       "check": "asymmetric_save_tag",
       "symbol": "FAL1",
       "file": "src/save_v2.rs",
       "line": 5072,
-      "reason": "Legacy falling-block section tag decoded for backward compatibility; superseded by FAL2 writes \u2014 intentionally read-only.",
+      "reason": "Legacy falling-block section tag decoded for backward compatibility; superseded by FAL2 writes — intentionally read-only.",
       "lane": "SAVE-LEGACY",
       "date": "2026-11-24"
     },
@@ -16,7 +16,7 @@
       "symbol": "MET2",
       "file": "src/save_v2.rs",
       "line": 4244,
-      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written \u2014 intentionally decode-only.",
+      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written — intentionally decode-only.",
       "lane": "SAVE-LEGACY",
       "date": "2026-11-24"
     },
@@ -25,7 +25,7 @@
       "symbol": "MET3",
       "file": "src/save_v2.rs",
       "line": 4244,
-      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written \u2014 intentionally decode-only.",
+      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written — intentionally decode-only.",
       "lane": "SAVE-LEGACY",
       "date": "2026-11-24"
     },
@@ -207,7 +207,7 @@
       "sites": [
         "proto/src/channel_router.rs:156"
       ],
-      "reason": "Router-classified accessory sync channel; exists only in the shared channel table \u2014 no server emitter, no client handler.",
+      "reason": "Router-classified accessory sync channel; exists only in the shared channel table — no server emitter, no client handler.",
       "lane": "MOD-SYNC",
       "date": "2026-11-24"
     },
@@ -218,7 +218,7 @@
         "client-app/src/protocol.rs:25",
         "client-kernel/src/skeletal_anim.rs:17"
       ],
-      "reason": "Client-side skeletal-animation channel decoder exists; the server emitter lives only in live_mod_bridge test code \u2014 the channel is never sent.",
+      "reason": "Client-side skeletal-animation channel decoder exists; the server emitter lives only in live_mod_bridge test code — the channel is never sent.",
       "lane": "ANIM-WIRE",
       "date": "2026-11-24"
     },
@@ -249,7 +249,7 @@
       "sites": [
         "src/lod_protocol.rs:12"
       ],
-      "reason": "Server LOD opt-in channel is live; client-app has the LOD codec (encode_lod_v1/decode_lod_v1) but never binds it to the channel name \u2014 the client can never opt in.",
+      "reason": "Server LOD opt-in channel is live; client-app has the LOD codec (encode_lod_v1/decode_lod_v1) but never binds it to the channel name — the client can never opt in.",
       "lane": "LOD-CLIENT",
       "date": "2026-11-24"
     },
@@ -308,96 +308,6 @@
       "line": 840,
       "reason": "MSY1 manifest decode staged for the mod-sync download path; only fuzz/test callers exist.",
       "lane": "MOD-SYNC",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.online_mode",
-      "file": "src/server_config.rs",
-      "line": 655,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.velocity_forwarding",
-      "file": "src/server_config.rs",
-      "line": 659,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.velocity_forwarding_secret",
-      "file": "src/server_config.rs",
-      "line": 664,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.autosave_interval_secs",
-      "file": "src/server_config.rs",
-      "line": 668,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.backup_max_keep",
-      "file": "src/server_config.rs",
-      "line": 670,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.lan_broadcast",
-      "file": "src/server_config.rs",
-      "line": 673,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.auto_load_balance",
-      "file": "src/server_config.rs",
-      "line": 676,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.target_version",
-      "file": "src/server_config.rs",
-      "line": 680,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.version_pack_dir",
-      "file": "src/server_config.rs",
-      "line": 683,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_server_config_field",
-      "symbol": "RuntimeOpsConfig.notes",
-      "file": "src/server_config.rs",
-      "line": 686,
-      "reason": "RuntimeOpsConfig field resolved in from_doc and installed into RUNTIME_OPS, but runtime_ops() is #[allow(dead_code)] with zero callers \u2014 typed view never reaches a consumer.",
-      "lane": "SERVER-CONFIG",
       "date": "2026-11-24"
     },
     {

@@ -1183,9 +1183,13 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             (DimId::Overworld, x, y, z, yaw, 0.0)
         });
     let player_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    let initial_gm = saved_player
-        .as_ref()
-        .map_or_else(default_game_mode, |save| save.gamemode);
+    let initial_gm = if vanilla_properties().force_gamemode {
+        default_game_mode()
+    } else {
+        saved_player
+            .as_ref()
+            .map_or_else(default_game_mode, |save| save.gamemode)
+    };
     let initial_held = saved_player
         .as_ref()
         .map_or(0, |save| save.held.clamp(0, 8));

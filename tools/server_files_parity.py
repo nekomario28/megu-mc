@@ -90,7 +90,6 @@ EXPECTED_SERVER_FILES_ONLY = frozenset(
         "force-gamemode",
         "function-permission-level",
         "generate-structures",
-        "hardcore",
         "hide-online-players",
         "initial-disabled-packs",
         "initial-enabled-packs",

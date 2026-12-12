@@ -31318,6 +31318,7 @@ fn backup_max_keep() -> usize {
     std::env::var("MEGU_BACKUP_MAX_KEEP")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| runtime_ops().map(|o| o.backup_max_keep))
         .unwrap_or(0)
 }
 
@@ -31924,7 +31925,11 @@ fn mob_spawn_permitted(slot: usize, scale: f64) -> bool {
 static LAN_ANNOUNCER: Mutex<Option<LanAnnouncer>> = Mutex::new(None);
 
 fn start_lan_announcer(port: u16) {
-    if std::env::var("MEGU_LAN_BROADCAST").as_deref() != Ok("1") {
+    let lan_enabled = std::env::var("MEGU_LAN_BROADCAST")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|| runtime_ops().map(|o| o.lan_broadcast).unwrap_or(false));
+    if !lan_enabled {
         return;
     }
     let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".into());
@@ -33954,6 +33959,7 @@ fn live_anvil_save_tick_if_enabled() {
             std::env::var("MEGU_AUTOSAVE_SECS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| runtime_ops().map(|o| o.autosave_interval_secs))
                 .unwrap_or(300)
         })
     };
@@ -34992,6 +34998,21 @@ fn main() {
         megu_startup_banner();
         let doc = server_config_boot();
         ac_install(AcConfig::from_doc(&doc, |name| std::env::var(name).ok()));
+        if let Some(ops) = runtime_ops() {
+            if ops.velocity_forwarding && ops.velocity_forwarding_secret().is_none() {
+                eprintln!("[config] velocity forwarding requested without secret");
+            }
+            if !ops.notes.is_empty() {
+                eprintln!(
+                    "[config] boot ops active: online={} lb={} target={} pack_dir={} ({} note(s))",
+                    ops.online_mode,
+                    ops.auto_load_balance,
+                    ops.target_version,
+                    ops.version_pack_dir.as_deref().unwrap_or("<bundled>"),
+                    ops.notes.len()
+                );
+            }
+        }
         boot_prof.mark("server-config");
         // Vanilla reads `difficulty=` from server.properties for a new world;
         // `MEGU_DIFFICULTY` is the explicit override. A persisted level.dat
