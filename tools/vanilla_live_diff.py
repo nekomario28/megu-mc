@@ -5545,7 +5545,6 @@ def sc_trial_keys_and_wolf_armor_items_1211_wire(ctx):
     """1.20.5/1.21.1 items (breeze_rod, wolf_armor, armadillo_scute,
     trial_key, ominous_trial_key) deliver their exact registry item IDs via
     `/give`."""
-    wait = 0.25 if ctx.settle >= 0.1 else 0.02
     items = [
         "breeze_rod",
         "wolf_armor",
