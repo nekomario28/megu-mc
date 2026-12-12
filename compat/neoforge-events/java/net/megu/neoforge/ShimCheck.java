@@ -43,9 +43,18 @@ public final class ShimCheck {
     private static final Set<String> ALLOWED_MIXIN_AT = Set.of("HEAD", "RETURN", "TAIL");
     private static final Set<String> S1_MIXIN_HOOKS = Set.of(
         "net/minecraft/world/level/Level#setBlock",
+        "net/minecraft/world/level/Level#getBlockState",
+        "net/minecraft/world/level/Level#scheduleTick",
         "net/minecraft/world/entity/player/Player#sendSystemMessage",
         "net/minecraft/server/level/ServerPlayer#sendSystemMessage",
-        "net/minecraft/world/level/block/entity/BlockEntity#setChanged");
+        "net/minecraft/world/level/block/entity/BlockEntity#setChanged",
+        "net/minecraft/commands/CommandSourceStack#sendSuccess",
+        "net/minecraft/world/item/ItemStack#grow",
+        "net/minecraft/world/item/ItemStack#shrink",
+        "net/neoforged/neoforge/energy/EnergyStorage#receiveEnergy",
+        "net/neoforged/neoforge/energy/EnergyStorage#extractEnergy",
+        "net/neoforged/neoforge/fluids/capability/templates/FluidTank#fill",
+        "net/neoforged/neoforge/fluids/capability/templates/FluidTank#drain");
     private static final Set<String> REJECTED_INJECTIONS = Set.of(
         "Redirect", "Overwrite", "ModifyVariable", "ModifyArg", "ModifyConstant", "ModifyExpressionValue",
         "WrapOperation", "ModifyReturnValue", "WrapWithCondition");
@@ -55,6 +64,7 @@ public final class ShimCheck {
     private static final String S4_CAPABILITY = "net/megu/neoforge/S4CapabilityBridge";
     private static final String S1_MIXIN_RUNTIME = "net/megu/neoforge/S1MixinRuntime";
     private static final String S1_MIXIN_TRANSFORMER = "net/megu/neoforge/S1MixinTransformer";
+    private static final String S1_ACCESS_TRANSFORMER = "net/megu/neoforge/S1AccessTransformer";
     private static final String LEGACY_HOST = "net/megu/probe/Host";
 
     private static boolean auditedClass(String owner) {
@@ -67,7 +77,8 @@ public final class ShimCheck {
             || owner.equals(S4_NETWORK) || owner.startsWith(S4_NETWORK + "$")
             || owner.equals(S4_CAPABILITY) || owner.startsWith(S4_CAPABILITY + "$")
             || owner.equals(S1_MIXIN_RUNTIME) || owner.startsWith(S1_MIXIN_RUNTIME + "$")
-            || owner.equals(S1_MIXIN_TRANSFORMER) || owner.startsWith(S1_MIXIN_TRANSFORMER + "$");
+            || owner.equals(S1_MIXIN_TRANSFORMER) || owner.startsWith(S1_MIXIN_TRANSFORMER + "$")
+            || owner.equals(S1_ACCESS_TRANSFORMER) || owner.startsWith(S1_ACCESS_TRANSFORMER + "$");
     }
     private static final int MAX_CLASS_BYTES = 16 * 1024 * 1024;
     private static final int MAX_METADATA_BYTES = 1024 * 1024;
@@ -79,7 +90,8 @@ public final class ShimCheck {
     public record Subscriber(String modId, String className, String bus) { }
     public record VerifiedJar(Path path, List<String> modIds, List<ModEntry> entries,
                               List<Subscriber> subscribers, List<Rejection> rejections,
-                              List<S1MixinRuntime.Plan> mixinPlans) { }
+                              List<S1MixinRuntime.Plan> mixinPlans,
+                              List<S1AccessTransformer.Rule> accessTransformerRules) { }
     public record Discovery(List<VerifiedJar> jars) {
         public boolean compatible() {
             return jars.stream().allMatch(jar -> jar.rejections().isEmpty());
@@ -87,6 +99,11 @@ public final class ShimCheck {
         public List<S1MixinRuntime.Plan> mixinPlans() {
             List<S1MixinRuntime.Plan> all = new ArrayList<>();
             for (VerifiedJar jar : jars) all.addAll(jar.mixinPlans());
+            return List.copyOf(all);
+        }
+        public List<S1AccessTransformer.Rule> accessTransformerRules() {
+            List<S1AccessTransformer.Rule> all = new ArrayList<>();
+            for (VerifiedJar jar : jars) all.addAll(jar.accessTransformerRules());
             return List.copyOf(all);
         }
         public String rejectionDetails() {
@@ -134,7 +151,8 @@ public final class ShimCheck {
             verified.add(new VerifiedJar(jars.get(i), List.copyOf(report.mods.keySet()),
                 List.copyOf(entries), List.copyOf(subscribers),
                 report.reasons.stream().map(r -> new Rejection(r.code, r.symbol, r.detail)).toList(),
-                List.copyOf(report.mixinPlans)));
+                List.copyOf(report.mixinPlans),
+                List.copyOf(report.accessTransformerRules)));
         }
         return new Discovery(List.copyOf(verified));
     }
@@ -213,7 +231,7 @@ public final class ShimCheck {
                     result.reject("MALFORMED_CLASS", entry.getName(), error.getMessage());
                 }
             }
-            checkTransformations(zip, entries, result);
+            checkTransformations(zip, entries, result, surface);
             if (result.metadata != null) validateMetadata(result);
             Set<String> ownClasses = result.classes.keySet();
             for (ClassInfo info : result.classes.values()) {
@@ -423,8 +441,9 @@ public final class ShimCheck {
     }
 
     private static void checkTransformations(ZipFile zip, List<? extends ZipEntry> entries,
-                                             JarReport result) throws IOException {
+                                             JarReport result, Surface surface) throws IOException {
         Set<String> configs = new TreeSet<>();
+        Set<String> declaredTransformers = new TreeSet<>();
         Set<String> transformers = new TreeSet<>();
         if (result.metadata != null) {
             for (Map<String, Object> declaration : result.metadata.mixins) {
@@ -434,7 +453,9 @@ public final class ShimCheck {
             }
             for (Map<String, Object> declaration : result.metadata.accessTransformers) {
                 String file = string(declaration, "file");
-                transformers.add(file == null || file.isBlank() ? "[[accessTransformers]]" : file.trim());
+                String path = file == null || file.isBlank() ? "[[accessTransformers]]" : file.trim();
+                declaredTransformers.add(path);
+                transformers.add(path);
             }
         }
         for (ZipEntry entry : entries) {
@@ -453,7 +474,36 @@ public final class ShimCheck {
             for (Attributes section : manifest.getEntries().values()) manifestTransformers(zip, section, transformers);
         }
         for (String transformer : transformers) {
-            result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, "Access transformers are unsupported in S0");
+            if (!declaredTransformers.contains(transformer)) {
+                result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer,
+                    "Undeclared or manifest-only access transformer is unsupported");
+                continue;
+            }
+            if (transformer.startsWith("/") || transformer.contains("..") || !transformer.endsWith(".cfg")) {
+                result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, "Invalid access transformer path");
+                continue;
+            }
+            ZipEntry atEntry = zip.getEntry(transformer);
+            if (atEntry == null) {
+                result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, "Declared access transformer not in JAR");
+                continue;
+            }
+            try {
+                String text = new String(read(zip, atEntry, MAX_METADATA_BYTES), StandardCharsets.UTF_8);
+                List<S1AccessTransformer.Rule> parsed = S1AccessTransformer.parseConfig(text);
+                if (parsed.isEmpty()) {
+                    result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, "Empty access transformer config");
+                    continue;
+                }
+                String failure = validateAccessTransformerRules(parsed, result, surface);
+                if (failure != null) {
+                    result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, failure);
+                } else {
+                    result.accessTransformerRules.addAll(parsed);
+                }
+            } catch (IllegalArgumentException error) {
+                result.reject("UNSUPPORTED_ACCESS_TRANSFORMER", transformer, error.getMessage());
+            }
         }
         for (ClassInfo info : result.classes.values()) {
             for (String injection : info.injections) {
@@ -559,6 +609,32 @@ public final class ShimCheck {
         return null;
     }
 
+    private static String validateAccessTransformerRules(List<S1AccessTransformer.Rule> rules,
+                                                         JarReport result, Surface surface) {
+        for (S1AccessTransformer.Rule rule : rules) {
+            String target = rule.targetInternal();
+            ClassInfo ownTarget = result.classes.get(target);
+            if (ownTarget != null) {
+                boolean ok = rule.isMethod()
+                    ? ownTarget.declaredMethodDescs.contains(rule.memberName() + rule.memberDesc())
+                    : ownTarget.declaredFields.contains(rule.memberName());
+                if (!ok) {
+                    return "AT target member not found in mod class " + target + "#" + rule.memberName()
+                        + (rule.isMethod() ? rule.memberDesc() : "");
+                }
+                continue;
+            }
+            boolean supportedFacade = rule.isMethod()
+                ? surface.supports(target + "#" + rule.memberName() + rule.memberDesc())
+                : surface.supportsFieldName(target, rule.memberName());
+            if (!supportedFacade) {
+                return "AT target " + target + "#" + rule.memberName()
+                    + (rule.isMethod() ? rule.memberDesc() : "") + " is not in NF-10 supported surface";
+            }
+        }
+        return null;
+    }
+
     private static void manifestTransformers(ZipFile zip, Attributes attributes, Set<String> transformers) {
         attributes.forEach((key, value) -> {
             String name = key.toString().toLowerCase(Locale.ROOT).replace("-", "");
@@ -596,6 +672,7 @@ public final class ShimCheck {
         final TreeSet<String> clientClasses = new TreeSet<>();
         final TreeSet<Reason> reasons = new TreeSet<>();
         final List<S1MixinRuntime.Plan> mixinPlans = new ArrayList<>();
+        final List<S1AccessTransformer.Rule> accessTransformerRules = new ArrayList<>();
         Metadata metadata;
         boolean clientSideOnly;
         JarReport(String path) { this.path = path; }
@@ -650,6 +727,8 @@ public final class ShimCheck {
         final Set<String> annotations = new TreeSet<>();
         final Set<String> mixinTargets = new TreeSet<>();
         final Set<String> declaredMethods = new TreeSet<>();
+        final Set<String> declaredMethodDescs = new TreeSet<>();
+        final Set<String> declaredFields = new TreeSet<>();
         final List<InjectEntry> injectEntries = new ArrayList<>();
         void ref(String owner) {
             if (owner == null) return;
@@ -797,6 +876,7 @@ public final class ShimCheck {
                 || (info.modId != null && info.modDistExplicit && !info.modDist.contains("DEDICATED_SERVER"));
         }
         @Override public FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {
+            info.declaredFields.add(name);
             info.descriptor(desc);
             signature(signature);
             info.constant(value);
@@ -806,6 +886,7 @@ public final class ShimCheck {
         }
         @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
             info.declaredMethods.add(name);
+            info.declaredMethodDescs.add(name + desc);
             info.descriptor(desc);
             signature(signature);
             if (exceptions != null) for (String exception : exceptions) info.ref(exception);
@@ -932,6 +1013,10 @@ public final class ShimCheck {
             int fieldSep = member.indexOf(':');
             return fieldSep >= 0 ? fields.getOrDefault(owner, Set.of()).contains(member)
                 : methods.getOrDefault(owner, Set.of()).contains(member);
+        }
+        boolean supportsFieldName(String owner, String fieldName) {
+            String prefix = fieldName + ":";
+            return fields.getOrDefault(owner, Set.of()).stream().anyMatch(f -> f.startsWith(prefix));
         }
     }
 

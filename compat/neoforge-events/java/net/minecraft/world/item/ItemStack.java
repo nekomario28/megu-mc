@@ -1,6 +1,7 @@
 package net.minecraft.world.item;
 
 import java.util.Objects;
+import net.megu.neoforge.S1MixinRuntime;
 import net.minecraft.world.level.ItemLike;
 
 /** Component-free item stack. Counts and registry membership are validated on the bridge. */
@@ -24,6 +25,30 @@ public final class ItemStack {
             throw new IllegalArgumentException("Invalid S4 item count");
         }
         this.count = count;
+    }
+    public void grow(int delta) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/item/ItemStack", "grow",
+                this, new Object[] {delta});
+            if (ci != null && ci.isCancelled()) return;
+        }
+        setCount(this.count + delta);
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/minecraft/world/item/ItemStack", "grow",
+                this, new Object[] {delta});
+        }
+    }
+    public void shrink(int delta) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/item/ItemStack", "shrink",
+                this, new Object[] {delta});
+            if (ci != null && ci.isCancelled()) return;
+        }
+        setCount(Math.max(0, this.count - delta));
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/minecraft/world/item/ItemStack", "shrink",
+                this, new Object[] {delta});
+        }
     }
     public ItemStack copy() { return copyWithCount(count); }
     public ItemStack copyWithCount(int count) { return count == 0 ? EMPTY : new ItemStack(item, count); }

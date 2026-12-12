@@ -2,14 +2,15 @@ package net.neoforged.neoforge.fluids.capability.templates;
 
 import java.util.Objects;
 import java.util.function.Predicate;
+import net.megu.neoforge.S1MixinRuntime;
 import net.neoforged.neoforge.fluids.FluidStack;
 import net.neoforged.neoforge.fluids.IFluidTank;
 import net.neoforged.neoforge.fluids.capability.IFluidHandler;
 
 public class FluidTank implements IFluidHandler, IFluidTank {
-    protected Predicate<FluidStack> validator;
-    protected FluidStack fluid = FluidStack.EMPTY;
-    protected int capacity;
+    public Predicate<FluidStack> validator;
+    public FluidStack fluid = FluidStack.EMPTY;
+    public int capacity;
 
     public FluidTank(int capacity) {
         this(capacity, e -> true);
@@ -72,6 +73,20 @@ public class FluidTank implements IFluidHandler, IFluidTank {
 
     @Override
     public int fill(FluidStack resource, FluidAction action) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/neoforged/neoforge/fluids/capability/templates/FluidTank", "fill",
+                this, new Object[] {resource, action});
+            if (ci != null && ci.isCancelled()) return ci.getReturnValueI();
+        }
+        int filled = fillInternal(resource, action);
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/neoforged/neoforge/fluids/capability/templates/FluidTank", "fill",
+                this, new Object[] {resource, action});
+        }
+        return filled;
+    }
+
+    private int fillInternal(FluidStack resource, FluidAction action) {
         if (resource == null || resource.isEmpty() || !isFluidValid(resource)) {
             return 0;
         }
@@ -115,6 +130,22 @@ public class FluidTank implements IFluidHandler, IFluidTank {
 
     @Override
     public FluidStack drain(int maxDrain, FluidAction action) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/neoforged/neoforge/fluids/capability/templates/FluidTank", "drain",
+                this, new Object[] {maxDrain, action});
+            if (ci != null && ci.isCancelled()) {
+                return ci.getReturnValue() instanceof FluidStack override ? override : FluidStack.EMPTY;
+            }
+        }
+        FluidStack out = drainInternal(maxDrain, action);
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/neoforged/neoforge/fluids/capability/templates/FluidTank", "drain",
+                this, new Object[] {maxDrain, action});
+        }
+        return out;
+    }
+
+    private FluidStack drainInternal(int maxDrain, FluidAction action) {
         if (maxDrain <= 0 || fluid.isEmpty()) {
             return FluidStack.EMPTY;
         }

@@ -377,6 +377,256 @@ class NeoForgeS1MixinAndCapsTests(unittest.TestCase):
         # [tanks=1, (0,4000), (1,1500), (1,1500), (1,1500), (3,0), (1,500), (1,1000)]
         self.assertEqual(out["FLUID"], "[1, 0, 4000, 1, 1500, 1, 1500, 1, 1500, 3, 0, 1, 500, 1, 1000]")
 
+    def test_access_transformer_widening_and_facade_admission(self):
+        at_mod_src = """package nf10;
+import net.neoforged.fml.common.Mod;
+@Mod("nf10at")
+public final class Nf10AtMod {
+    public Nf10AtMod() { }
+}
+"""
+        secret_box_src = """package nf10;
+public final class SecretBox {
+    private final int secretValue;
+    public SecretBox() { this.secretValue = 7; }
+    private int secretDouble(int x) { return x * 2; }
+    public int readValue() { return secretValue; }
+}
+"""
+        at_toml = """modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="nf10at"
+version="1.0.0"
+displayName="NF10 AT"
+[[accessTransformers]]
+file="META-INF/accesstransformer.cfg"
+[[dependencies.nf10at]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.nf10at]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1,1.22)"
+ordering="NONE"
+side="BOTH"
+"""
+        at_cfg = "\n".join([
+            "# NF-10 bounded AT rules",
+            "public-f nf10.SecretBox secretValue",
+            "public nf10.SecretBox secretDouble(I)I",
+            "public-f net.neoforged.neoforge.energy.EnergyStorage energy",
+        ]) + "\n"
+        at_jar = build_jar(
+            self.root,
+            "nf10_at",
+            self.cp,
+            {"nf10/Nf10AtMod.java": at_mod_src, "nf10/SecretBox.java": secret_box_src},
+            {"META-INF/neoforge.mods.toml": at_toml, "META-INF/accesstransformer.cfg": at_cfg},
+        )
+        proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", self.cp, "net.megu.neoforge.ShimCheck",
+             "--json", "--surface", str(SURFACE), str(at_jar)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["status"], "COMPATIBLE")
+        self.assertEqual(report["jars"][0]["reasons"], [])
+
+        # Also verify unsupported AT target fails closed
+        bad_jar = build_jar(
+            self.root,
+            "nf10_at_bad",
+            self.cp,
+            {"nf10/Nf10AtMod.java": at_mod_src},
+            {
+                "META-INF/neoforge.mods.toml": at_toml,
+                "META-INF/accesstransformer.cfg": "public net.minecraft.world.level.Level nonExistentField\n",
+            },
+        )
+        bad_proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", self.cp, "net.megu.neoforge.ShimCheck",
+             "--json", "--surface", str(SURFACE), str(bad_jar)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(bad_proc.returncode, 2)
+        bad_report = json.loads(bad_proc.stdout)
+        self.assertEqual(bad_report["status"], "REJECTED")
+        self.assertTrue(any(r["code"] == "UNSUPPORTED_ACCESS_TRANSFORMER" for r in bad_report["jars"][0]["reasons"]))
+
+        # Live runtime reflection test without setAccessible(true)
+        at_runner_src = """package net.megu.neoforge;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+public final class Nf10AtRunner {
+    public static void main(String[] args) throws Exception {
+        Bootstrap.initialize(args[0]);
+        try {
+            ClassLoader cl = Bootstrap.instances().get("nf10at").getClass().getClassLoader();
+            Class<?> boxCls = Class.forName("nf10.SecretBox", true, cl);
+            Object box = boxCls.getDeclaredConstructor().newInstance();
+            Field f = boxCls.getField("secretValue");
+            int mods = f.getModifiers();
+            boolean isPublic = Modifier.isPublic(mods);
+            boolean isFinal = Modifier.isFinal(mods);
+            f.setInt(box, 42);
+            Method m = boxCls.getMethod("secretDouble", int.class);
+            int doubled = (int) m.invoke(box, 21);
+            int read = (int) boxCls.getMethod("readValue").invoke(box);
+            System.out.println("AT_RESULT=" + isPublic + "," + isFinal + "," + read + "," + doubled);
+        } finally {
+            Bootstrap.close();
+        }
+    }
+}
+"""
+        r_src = self.root / "at_runner/net/megu/neoforge/Nf10AtRunner.java"
+        r_src.parent.mkdir(parents=True, exist_ok=True)
+        r_src.write_text(at_runner_src)
+        r_cls = self.root / "at_runner_cls"
+        r_cls.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [str(tool_path(JAVA, "javac")), "-J-Xmx128m", "--release", "21", "-proc:none",
+             "-cp", self.cp, "-d", str(r_cls), str(r_src)],
+            check=True,
+        )
+        game = self.root / "game_at"
+        mods = game / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        (mods / at_jar.name).write_bytes(at_jar.read_bytes())
+        run_proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", os.pathsep.join([str(r_cls), self.cp]),
+             "net.megu.neoforge.Nf10AtRunner", str(game)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_proc.returncode, 0, run_proc.stdout + run_proc.stderr)
+        self.assertIn("AT_RESULT=true,false,42,42", run_proc.stdout)
+
+    def test_extended_s1_mixin_facades(self):
+        mx_mod_src = """package nf10mx;
+import net.neoforged.fml.common.Mod;
+@Mod("nf10mx")
+public final class Nf10MxMod {
+    public Nf10MxMod() { }
+}
+"""
+        energy_mx_src = """package nf10mx;
+import net.neoforged.neoforge.energy.EnergyStorage;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(EnergyStorage.class)
+public class EnergyGuardMixin {
+    @Inject(method = "receiveEnergy", at = @At("HEAD"), cancellable = true)
+    private void guardReceive(int maxReceive, boolean simulate, CallbackInfoReturnable<Integer> cir) {
+        if (maxReceive == 777) {
+            cir.setReturnValue(0);
+        }
+    }
+}
+"""
+        stack_mx_src = """package nf10mx;
+import net.minecraft.world.item.ItemStack;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ItemStack.class)
+public class StackGuardMixin {
+    @Inject(method = "shrink", at = @At("HEAD"), cancellable = true)
+    private void guardShrink(int decrement, CallbackInfo ci) {
+        if (decrement == 9) {
+            ci.cancel();
+        }
+    }
+}
+"""
+        mx_toml = """modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="nf10mx"
+version="1.0.0"
+displayName="NF10 Mixin"
+[[mixins]]
+config="nf10mx.mixins.json"
+[[dependencies.nf10mx]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.nf10mx]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1,1.22)"
+ordering="NONE"
+side="BOTH"
+"""
+        mx_cfg = json.dumps({"package": "nf10mx", "mixins": ["EnergyGuardMixin", "StackGuardMixin"]})
+        mx_jar = build_jar(
+            self.root,
+            "nf10_mx",
+            self.cp,
+            {
+                "nf10mx/Nf10MxMod.java": mx_mod_src,
+                "nf10mx/EnergyGuardMixin.java": energy_mx_src,
+                "nf10mx/StackGuardMixin.java": stack_mx_src,
+            },
+            {"META-INF/neoforge.mods.toml": mx_toml, "nf10mx.mixins.json": mx_cfg},
+        )
+        mx_runner_src = """package net.megu.neoforge;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.energy.EnergyStorage;
+public final class Nf10MxRunner {
+    public static void main(String[] args) throws Exception {
+        Bootstrap.initialize(args[0]);
+        try {
+            EnergyStorage es = new EnergyStorage(1000, 1000, 1000);
+            int blocked = es.receiveEnergy(777, false);
+            int allowed = es.receiveEnergy(100, false);
+            ItemStack st = new ItemStack(new Item(new Item.Properties()), 10);
+            st.shrink(9);
+            int afterBlocked = st.getCount();
+            st.shrink(2);
+            int afterAllowed = st.getCount();
+            System.out.println("MX_RESULT=" + blocked + "," + allowed + "," + afterBlocked + "," + afterAllowed);
+        } finally {
+            Bootstrap.close();
+        }
+    }
+}
+"""
+        r_src = self.root / "mx_runner/net/megu/neoforge/Nf10MxRunner.java"
+        r_src.parent.mkdir(parents=True, exist_ok=True)
+        r_src.write_text(mx_runner_src)
+        r_cls = self.root / "mx_runner_cls"
+        r_cls.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [str(tool_path(JAVA, "javac")), "-J-Xmx128m", "--release", "21", "-proc:none",
+             "-cp", self.cp, "-d", str(r_cls), str(r_src)],
+            check=True,
+        )
+        game = self.root / "game_mx"
+        mods = game / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        (mods / mx_jar.name).write_bytes(mx_jar.read_bytes())
+        run_proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", os.pathsep.join([str(r_cls), self.cp]),
+             "net.megu.neoforge.Nf10MxRunner", str(game)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_proc.returncode, 0, run_proc.stdout + run_proc.stderr)
+        self.assertIn("MX_RESULT=0,100,10,8", run_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

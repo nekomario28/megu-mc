@@ -157,15 +157,21 @@ public final class S1MixinRuntime {
             + mixinClass.getName() + "#" + name + desc);
     }
 
-    /** URLClassLoader that applies S1MixinTransformer to mod classes targeted by verified S1-Mixins. */
+    /** URLClassLoader that applies S1AccessTransformer and S1MixinTransformer to mod classes. */
     public static final class S1MixinClassLoader extends URLClassLoader {
         private final Map<String, List<Plan>> targetPlans;
+        private final Map<String, List<S1AccessTransformer.Rule>> targetAtRules;
 
-        public S1MixinClassLoader(URL[] urls, ClassLoader parent, List<Plan> plans) {
+        public S1MixinClassLoader(URL[] urls, ClassLoader parent, List<Plan> plans,
+                                  List<S1AccessTransformer.Rule> atRules) {
             super(urls, parent);
             this.targetPlans = new HashMap<>();
             for (Plan plan : plans) {
                 this.targetPlans.computeIfAbsent(plan.targetInternal(), ignored -> new ArrayList<>()).add(plan);
+            }
+            this.targetAtRules = new HashMap<>();
+            for (S1AccessTransformer.Rule rule : atRules) {
+                this.targetAtRules.computeIfAbsent(rule.targetInternal(), ignored -> new ArrayList<>()).add(rule);
             }
         }
 
@@ -173,15 +179,21 @@ public final class S1MixinRuntime {
         protected Class<?> findClass(String name) throws ClassNotFoundException {
             String internal = name.replace('.', '/');
             List<Plan> plans = targetPlans.get(internal);
-            if (plans == null || plans.isEmpty()) {
+            List<S1AccessTransformer.Rule> atRules = targetAtRules.get(internal);
+            if ((plans == null || plans.isEmpty()) && (atRules == null || atRules.isEmpty())) {
                 return super.findClass(name);
             }
             String resource = internal + ".class";
             try (InputStream stream = getResourceAsStream(resource)) {
                 if (stream == null) throw new ClassNotFoundException(name);
-                byte[] original = stream.readAllBytes();
-                byte[] transformed = S1MixinTransformer.transform(original, plans);
-                return defineClass(name, transformed, 0, transformed.length);
+                byte[] bytes = stream.readAllBytes();
+                if (atRules != null && !atRules.isEmpty()) {
+                    bytes = S1AccessTransformer.transform(bytes, atRules);
+                }
+                if (plans != null && !plans.isEmpty()) {
+                    bytes = S1MixinTransformer.transform(bytes, plans);
+                }
+                return defineClass(name, bytes, 0, bytes.length);
             } catch (IOException error) {
                 throw new ClassNotFoundException(name, error);
             }

@@ -84,9 +84,10 @@ public final class Bootstrap {
             catch (java.net.MalformedURLException error) { throw new IllegalArgumentException(error); }
         }).toArray(URL[]::new);
         List<S1MixinRuntime.Plan> mixinPlans = discovery.mixinPlans();
-        modLoader = mixinPlans.isEmpty()
+        List<S1AccessTransformer.Rule> atRules = discovery.accessTransformerRules();
+        modLoader = (mixinPlans.isEmpty() && atRules.isEmpty())
             ? new URLClassLoader(urls, Bootstrap.class.getClassLoader())
-            : new S1MixinRuntime.S1MixinClassLoader(urls, Bootstrap.class.getClassLoader(), mixinPlans);
+            : new S1MixinRuntime.S1MixinClassLoader(urls, Bootstrap.class.getClassLoader(), mixinPlans, atRules);
         try {
             if (!mixinPlans.isEmpty()) {
                 S1MixinRuntime.registerPlans(mixinPlans, modLoader);

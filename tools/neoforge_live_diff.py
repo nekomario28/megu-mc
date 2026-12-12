@@ -76,8 +76,14 @@ public final class DiffProbeMod {
     private final DeferredBlock<?> guarded;
     private final EnergyStorage battery = new EnergyStorage(4000, 1000, 500);
     private final FluidTank tank = new FluidTank(2000);
+    private final int secretFactor;
+
+    private int hiddenCalc(int x) {
+        return x * secretFactor;
+    }
 
     public DiffProbeMod(IEventBus bus) {
+        this.secretFactor = 3;
         var blocks = DeferredRegister.createBlocks("neoforge_diff_probe");
         this.guarded = blocks.registerSimpleBlock("guarded");
         blocks.register(bus);
@@ -114,6 +120,28 @@ public final class DiffProbeMod {
             int filled = tank.fill(new FluidStack(Fluids.WATER, 750), IFluidHandler.FluidAction.EXECUTE);
             ctx.getSource().sendSuccess(
                 Component.literal("nfcap fe=" + received + " mb=" + filled), false);
+            return 1;
+        }));
+        event.getDispatcher().register(Commands.literal("nfat").executes(ctx -> {
+            try {
+                var f = DiffProbeMod.class.getField("secretFactor");
+                var m = DiffProbeMod.class.getMethod("hiddenCalc", int.class);
+                boolean okMods = java.lang.reflect.Modifier.isPublic(f.getModifiers())
+                    && !java.lang.reflect.Modifier.isFinal(f.getModifiers());
+                f.setInt(this, 5);
+                int val = (int) m.invoke(this, 6);
+                ctx.getSource().sendSuccess(
+                    Component.literal("nfat ok=" + okMods + " val=" + val), false);
+            } catch (Exception e) {
+                ctx.getSource().sendSuccess(Component.literal("nfat err=" + e), false);
+            }
+            return 1;
+        }));
+        event.getDispatcher().register(Commands.literal("nfmx").executes(ctx -> {
+            int blocked = battery.receiveEnergy(777, false);
+            int allowed = battery.receiveEnergy(200, false);
+            ctx.getSource().sendSuccess(
+                Component.literal("nfmx blocked=" + blocked + " allowed=" + allowed), false);
             return 1;
         }));
     }
@@ -188,6 +216,8 @@ version="1.0.0"
 displayName="NeoForge Diff Probe"
 [[mixins]]
 config="nfprobe.mixins.json"
+[[accessTransformers]]
+file="META-INF/accesstransformer.cfg"
 [[dependencies.neoforge_diff_probe]]
 modId="neoforge"
 type="required"
@@ -202,7 +232,33 @@ ordering="NONE"
 side="BOTH"
 """
 
-MIXIN_JSON = '{"package":"diffprobe","mixins":["DiffProbeMixin"]}'
+MIXIN_JSON = '{"package":"diffprobe","mixins":["DiffProbeMixin","DiffProbeEnergyMixin"]}'
+
+AT_CFG = """# NF-10 live diff Access Transformer rules
+public-f diffprobe.DiffProbeMod secretFactor
+public diffprobe.DiffProbeMod hiddenCalc(I)I
+public-f net.neoforged.neoforge.energy.EnergyStorage energy
+"""
+
+ENERGY_MIXIN_SRC = """
+package diffprobe;
+
+import net.neoforged.neoforge.energy.EnergyStorage;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+@Mixin(EnergyStorage.class)
+public class DiffProbeEnergyMixin {
+    @Inject(method = "receiveEnergy", at = @At("HEAD"), cancellable = true)
+    private void onReceiveEnergy(int maxReceive, boolean simulate, CallbackInfoReturnable<Integer> cir) {
+        if (maxReceive == 777) {
+            cir.setReturnValue(0);
+        }
+    }
+}
+"""
 
 MIXIN_SRC = """
 package diffprobe;
@@ -236,6 +292,8 @@ def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
     src_file.write_text(PURE_NEOFORGE_MOD_SRC)
     mixin_file = src_dir / "DiffProbeMixin.java"
     mixin_file.write_text(MIXIN_SRC)
+    energy_mixin_file = src_dir / "DiffProbeEnergyMixin.java"
+    energy_mixin_file.write_text(ENERGY_MIXIN_SRC)
     subprocess.run(
         [
             str(tool_path(java_home, "javac")),
@@ -249,12 +307,14 @@ def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
             str(cls_dir),
             str(src_file),
             str(mixin_file),
+            str(energy_mixin_file),
         ],
         check=True,
     )
     jar_path = work_dir / f"{MOD_ID}.jar"
     with zipfile.ZipFile(jar_path, "w") as zf:
         zf.writestr("META-INF/neoforge.mods.toml", TOML)
+        zf.writestr("META-INF/accesstransformer.cfg", AT_CFG)
         zf.writestr("nfprobe.mixins.json", MIXIN_JSON)
         for p in sorted(cls_dir.rglob("*.class")):
             zf.write(p, str(p.relative_to(cls_dir)))
@@ -332,6 +392,18 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
                     "got_cap_msg": _await_msg(client, "nfcap fe=1000 mb=750")
                 }
 
+                # Access Transformer live ASM widening/de-finalizing (NF-10)
+                client.send(0x04, string("nfat"))
+                results["access_transformer"] = {
+                    "got_at_msg": _await_msg(client, "nfat ok=true val=30")
+                }
+
+                # Extended S1-Mixin facade hook on EnergyStorage#receiveEnergy (NF-10)
+                client.send(0x04, string("nfmx"))
+                results["s1_mixin_extended_facades"] = {
+                    "got_mx_msg": _await_msg(client, "nfmx blocked=0 allowed=200")
+                }
+
                 # Chat rewrite & cancel
                 client.chat("nfprobe-drop")
                 client.chat("hello world")
@@ -399,6 +471,8 @@ EXPECTED = {
     "s1_mixin_head_return": {"mixin_dropped_msg": True, "normal_msg_preserved": True},
     "command_event": {"got_cmd_msg": True},
     "fluid_energy_capabilities": {"got_cap_msg": True},
+    "access_transformer": {"got_at_msg": True},
+    "s1_mixin_extended_facades": {"got_mx_msg": True},
     "chat_event": {"dropped_not_echoed": True, "rewritten_seen": True},
     "right_click_block_event": {"allowed_msg_seen": True, "canceled_resync_seen": True},
     "custom_payload_echo": {"values": [42, 43]},

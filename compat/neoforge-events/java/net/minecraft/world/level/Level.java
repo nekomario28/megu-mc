@@ -49,7 +49,19 @@ public class Level implements LevelAccessor {
     }
 
     public BlockState getBlockState(BlockPos pos) {
-        return blocks.getOrDefault(pos, new BlockState());
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/level/Level", "getBlockState",
+                this, new Object[] {pos});
+            if (ci != null && ci.isCancelled() && ci.getReturnValue() instanceof BlockState override) {
+                return override;
+            }
+        }
+        BlockState state = blocks.getOrDefault(pos, new BlockState());
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/minecraft/world/level/Level", "getBlockState",
+                this, new Object[] {pos});
+        }
+        return state;
     }
 
     /** Populate an input snapshot from the Rust owner before dispatch. */
@@ -80,6 +92,15 @@ public class Level implements LevelAccessor {
     }
 
     @Override public void scheduleTick(BlockPos pos, Block block, int delay) {
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/level/Level", "scheduleTick",
+                this, new Object[] {pos, block, delay});
+            if (ci != null && ci.isCancelled()) return;
+        }
         DirectBatchBridge.scheduleBlockTick(tickContext, this, pos, block, delay);
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/minecraft/world/level/Level", "scheduleTick",
+                this, new Object[] {pos, block, delay});
+        }
     }
 }

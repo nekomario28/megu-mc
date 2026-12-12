@@ -1,10 +1,12 @@
 package net.neoforged.neoforge.energy;
 
+import net.megu.neoforge.S1MixinRuntime;
+
 public class EnergyStorage implements IEnergyStorage {
-    protected int energy;
-    protected int capacity;
-    protected int maxReceive;
-    protected int maxExtract;
+    public int energy;
+    public int capacity;
+    public int maxReceive;
+    public int maxExtract;
 
     public EnergyStorage(int capacity) {
         this(capacity, capacity, capacity, 0);
@@ -27,17 +29,39 @@ public class EnergyStorage implements IEnergyStorage {
 
     @Override
     public int receiveEnergy(int toReceive, boolean simulate) {
-        if (!canReceive() || toReceive <= 0) return 0;
-        int accepted = Math.min(capacity - energy, Math.min(maxReceive, toReceive));
-        if (!simulate) energy += accepted;
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/neoforged/neoforge/energy/EnergyStorage", "receiveEnergy",
+                this, new Object[] {toReceive, simulate});
+            if (ci != null && ci.isCancelled()) return ci.getReturnValueI();
+        }
+        int accepted = 0;
+        if (canReceive() && toReceive > 0) {
+            accepted = Math.min(capacity - energy, Math.min(maxReceive, toReceive));
+            if (!simulate) energy += accepted;
+        }
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/neoforged/neoforge/energy/EnergyStorage", "receiveEnergy",
+                this, new Object[] {toReceive, simulate});
+        }
         return accepted;
     }
 
     @Override
     public int extractEnergy(int toExtract, boolean simulate) {
-        if (!canExtract() || toExtract <= 0) return 0;
-        int extracted = Math.min(energy, Math.min(maxExtract, toExtract));
-        if (!simulate) energy -= extracted;
+        if (S1MixinRuntime.isActive()) {
+            var ci = S1MixinRuntime.dispatchHead("net/neoforged/neoforge/energy/EnergyStorage", "extractEnergy",
+                this, new Object[] {toExtract, simulate});
+            if (ci != null && ci.isCancelled()) return ci.getReturnValueI();
+        }
+        int extracted = 0;
+        if (canExtract() && toExtract > 0) {
+            extracted = Math.min(energy, Math.min(maxExtract, toExtract));
+            if (!simulate) energy -= extracted;
+        }
+        if (S1MixinRuntime.isActive()) {
+            S1MixinRuntime.dispatchReturn("net/neoforged/neoforge/energy/EnergyStorage", "extractEnergy",
+                this, new Object[] {toExtract, simulate});
+        }
         return extracted;
     }
 
