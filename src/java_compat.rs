@@ -754,6 +754,36 @@ fn fetch_java_event_mask(env: &mut JNIEnv, java_callbacks: bool) -> u32 {
         });
     if s4_active {
         mask |= JAVA_EVENT_PAYLOAD;
+        let wire = env
+            .with_local_frame(4, |env| -> jni::errors::Result<String> {
+                let obj = env
+                    .call_static_method(
+                        "net/megu/neoforge/S4NetworkBridge",
+                        "registeredPlayChannelsWire",
+                        "()Ljava/lang/String;",
+                        &[],
+                    )?
+                    .l()?;
+                if obj.is_null() {
+                    return Ok(String::new());
+                }
+                Ok(env.get_string(&JString::from(obj))?.into())
+            })
+            .unwrap_or_else(|_| {
+                let _ = env.exception_clear();
+                String::new()
+            });
+        let parsed: Vec<(String, String)> = wire
+            .lines()
+            .filter_map(|line| {
+                let (ch, ver) = line.split_once('\t')?;
+                if ch.is_empty() || ver.is_empty() {
+                    return None;
+                }
+                Some((ch.to_owned(), ver.to_owned()))
+            })
+            .collect();
+        let _ = NEOFORGE_S4_PLAY_CHANNELS.set(parsed);
     }
 
     mask
@@ -1666,6 +1696,15 @@ static NEOFORGE_EVENT_MASK: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "neoforge-events")]
 static NEOFORGE_HAS_REGISTRY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "neoforge-events")]
+static NEOFORGE_S4_PLAY_CHANNELS: std::sync::OnceLock<Vec<(String, String)>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "neoforge-events")]
+pub(crate) fn s4_play_channels() -> &'static [(String, String)] {
+    NEOFORGE_S4_PLAY_CHANNELS.get().map_or(&[], Vec::as_slice)
+}
 
 /// Single relaxed atomic check: `true` only when a NeoForge runtime is mounted
 /// with at least one subscribed callback bit.

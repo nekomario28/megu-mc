@@ -50,7 +50,13 @@ public final class S4CapabilityBridge {
         BLOCKS.put(id, block);
         BLOCK_IDS.put(name, id);
     }
-    static Block blockForState(int state) { return BLOCKS.get(state); }
+    public static Block blockForState(int state) { return BLOCKS.get(state); }
+    public static int stateForBlock(Block block) {
+        for (var e : BLOCKS.entrySet()) {
+            if (e.getValue() == block) return e.getKey();
+        }
+        return 0;
+    }
     static void bindItem(int id, Item item) {
         // S2 allows aliases; a stack cannot represent their distinct numeric IDs.
         ITEM_IDS.merge(item, id, (first, second) -> -1);

@@ -1272,6 +1272,57 @@ pub fn frozen_registry_sync_registrations() -> Vec<LocalPayloadRegistration> {
     ]
 }
 
+/// Built-in NeoForge 21.1.172 Configuration-phase channels that official
+/// NeoForge clients advertise as required during `neoforge:register` query.
+/// Marked optional on the server side so vanilla or stripped clients are never
+/// rejected while official NeoForge 21.1.172 clients negotiate cleanly.
+pub fn neoforge_builtin_config_registrations() -> Vec<LocalPayloadRegistration> {
+    vec![
+        LocalPayloadRegistration::optional(
+            "neoforge:config_file",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:extensible_enum_data",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:extensible_enum_ack",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Serverbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:feature_flags",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:feature_flags_ack",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Serverbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:known_registry_data_maps",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Clientbound),
+        LocalPayloadRegistration::optional(
+            "neoforge:known_registry_data_maps_reply",
+            "1",
+            ConnectionProtocol::Configuration,
+        )
+        .with_flow(PacketFlow::Serverbound),
+    ]
+}
+
 /// `neoforge:frozen_registry` — `registryName:RL` immediately followed by the
 /// raw `RegistrySnapshot` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]

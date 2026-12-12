@@ -25,10 +25,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from command_brigadier_ops_wire import CommandClient, rcon_command, rcon_frame, rcon_response, server
+from command_brigadier_ops_wire import rcon_command, rcon_frame, rcon_response, server
 from java_toolchain import require_java_home, tool_path
 from neoforge_live_server_wire import link_inputs
-from protocol767 import Reader, position, string, vint
+from protocol767 import Client as ProtocolClient, Reader, position, string, vint
 
 CLASSPATH = ROOT / "compat/neoforge-events/.build/classpath.txt"
 MOD_ID = "neoforge_diff_probe"
@@ -66,6 +66,7 @@ import net.minecraft.world.item.crafting.RecipeSerializer;
 import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.LootPool;
 import net.minecraft.world.level.storage.loot.LootTable;
@@ -132,20 +133,19 @@ public final class DiffProbeMod {
     public void onCommands(RegisterCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("nfprobe").executes(ctx -> {
             var src = ctx.getSource();
-            var pos = src.getPosition();
             src.getLevel().setBlock(
-                new BlockPos(pos.getX(), pos.getY() + 2, pos.getZ()),
-                new BlockState(14),
+                new BlockPos(0, 66, 0),
+                Blocks.STONE.defaultBlockState(),
                 3
             );
-            src.sendSuccess(Component.literal("nfprobe ok"), false);
+            src.sendSuccess(() -> Component.literal("nfprobe ok"), false);
             return 1;
         }));
         event.getDispatcher().register(Commands.literal("nfcap").executes(ctx -> {
             int received = battery.receiveEnergy(1200, false);
             int filled = tank.fill(new FluidStack(Fluids.WATER, 750), IFluidHandler.FluidAction.EXECUTE);
             ctx.getSource().sendSuccess(
-                Component.literal("nfcap fe=" + received + " mb=" + filled), false);
+                () -> Component.literal("nfcap fe=" + received + " mb=" + filled), false);
             return 1;
         }));
         event.getDispatcher().register(Commands.literal("nfat").executes(ctx -> {
@@ -157,9 +157,9 @@ public final class DiffProbeMod {
                 f.setInt(this, 5);
                 int val = (int) m.invoke(this, 6);
                 ctx.getSource().sendSuccess(
-                    Component.literal("nfat ok=" + okMods + " val=" + val), false);
+                    () -> Component.literal("nfat ok=" + okMods + " val=" + val), false);
             } catch (Exception e) {
-                ctx.getSource().sendSuccess(Component.literal("nfat err=" + e), false);
+                ctx.getSource().sendSuccess(() -> Component.literal("nfat err=" + e), false);
             }
             return 1;
         }));
@@ -167,7 +167,7 @@ public final class DiffProbeMod {
             int blocked = battery.receiveEnergy(777, false);
             int allowed = battery.receiveEnergy(200, false);
             ctx.getSource().sendSuccess(
-                Component.literal("nfmx blocked=" + blocked + " allowed=" + allowed), false);
+                () -> Component.literal("nfmx blocked=" + blocked + " allowed=" + allowed), false);
             return 1;
         }));
         event.getDispatcher().register(Commands.literal("nfliving").executes(ctx -> {
@@ -185,7 +185,7 @@ public final class DiffProbeMod {
                 (cid, inv, pl) -> mt.create(cid, inv), Component.literal("Probe"));
             AbstractContainerMenu menu = mp.createMenu(1, p.getInventory(), p);
             ctx.getSource().sendSuccess(
-                Component.literal("nfliving hp=" + (int) p.getHealth() + " eff=" + p.hasEffect(regen)
+                () -> Component.literal("nfliving hp=" + (int) p.getHealth() + " eff=" + p.hasEffect(regen)
                     + " slots=" + menu.slots.size()), false);
             return 1;
         }));
@@ -210,7 +210,7 @@ public final class DiffProbeMod {
             List<ItemStack> drops = table.getRandomItems(lp);
             int dropCount = drops.size() == 1 ? drops.get(0).getCount() : -1;
             ctx.getSource().sendSuccess(
-                Component.literal("nfloot crafted=" + crafted + " drop=" + dropCount), false);
+                () -> Component.literal("nfloot crafted=" + crafted + " drop=" + dropCount), false);
             return 1;
         }));
     }
@@ -258,14 +258,14 @@ public final class DiffProbeMod {
 
     @SubscribeEvent
     public void onBreak(BlockEvent.BreakEvent event) {
-        if (event.getState().stateId() == 26684) {
+        if (event.getState().is(guarded.get())) {
             event.setCanceled(true);
         }
     }
 
     @SubscribeEvent
     public void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
-        if (event.getLevel().getBlockState(event.getPos()).stateId() == 26684) {
+        if (event.getLevel().getBlockState(event.getPos()).is(guarded.get())) {
             event.setCanceled(true);
         } else {
             event.getEntity().sendSystemMessage(Component.literal("nfprobe rclick allowed"));
@@ -327,7 +327,7 @@ ordering="NONE"
 side="BOTH"
 """
 
-MIXIN_JSON = '{"package":"diffprobe","mixins":["DiffProbeMixin","DiffProbeEnergyMixin"]}'
+MIXIN_JSON = '{"required":true,"minVersion":"0.8","compatibilityLevel":"JAVA_21","package":"diffprobe.mixin","mixins":["DiffProbeMixin","DiffProbeEnergyMixin"]}'
 
 AT_CFG = """# NF-10 live diff Access Transformer rules
 public-f diffprobe.DiffProbeMod secretFactor
@@ -336,7 +336,7 @@ public-f net.neoforged.neoforge.energy.EnergyStorage energy
 """
 
 ENERGY_MIXIN_SRC = """
-package diffprobe;
+package diffprobe.mixin;
 
 import net.neoforged.neoforge.energy.EnergyStorage;
 import org.spongepowered.asm.mixin.Mixin;
@@ -356,7 +356,7 @@ public class DiffProbeEnergyMixin {
 """
 
 MIXIN_SRC = """
-package diffprobe;
+package diffprobe.mixin;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -367,7 +367,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ServerPlayer.class)
 public class DiffProbeMixin {
-    @Inject(method = "sendSystemMessage", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V", at = @At("HEAD"), cancellable = true)
     private void onSendMsg(Component msg, CallbackInfo ci) {
         if (msg.getString().equals("nfprobe-mixin-drop")) {
             ci.cancel();
@@ -377,17 +377,35 @@ public class DiffProbeMixin {
 """
 
 
-def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
+def build_probe_mod_jar(work_dir: Path, java_home: Path, cross_server: bool = False) -> Path:
     cp = CLASSPATH.read_text().strip()
     src_dir = work_dir / "src/diffprobe"
+    mixin_dir = src_dir / "mixin"
     cls_dir = work_dir / "classes"
-    src_dir.mkdir(parents=True, exist_ok=True)
+    mixin_dir.mkdir(parents=True, exist_ok=True)
     cls_dir.mkdir(parents=True, exist_ok=True)
     src_file = src_dir / "DiffProbeMod.java"
-    src_file.write_text(PURE_NEOFORGE_MOD_SRC)
-    mixin_file = src_dir / "DiffProbeMixin.java"
+    src_text = PURE_NEOFORGE_MOD_SRC
+    if cross_server:
+        # Strip Megu-only convenience-constructor commands/helpers so the exact same
+        # compiled JAR loads and executes unmodified on official NeoForge 21.1.172.
+        import re
+        src_text = re.sub(
+            r"\n        event\.getDispatcher\(\)\.register\(Commands\.literal\(\"nfliving\"\).*?\n    \}\n",
+            "\n    }\n",
+            src_text,
+            flags=re.S,
+        )
+        src_text = re.sub(
+            r"\n    private static final class ProbeMenu.*?\n    @SubscribeEvent\n",
+            "\n    @SubscribeEvent\n",
+            src_text,
+            flags=re.S,
+        )
+    src_file.write_text(src_text)
+    mixin_file = mixin_dir / "DiffProbeMixin.java"
     mixin_file.write_text(MIXIN_SRC)
-    energy_mixin_file = src_dir / "DiffProbeEnergyMixin.java"
+    energy_mixin_file = mixin_dir / "DiffProbeEnergyMixin.java"
     energy_mixin_file.write_text(ENERGY_MIXIN_SRC)
     subprocess.run(
         [
@@ -464,9 +482,71 @@ def _rcon_exec(port_number: int, text: str, password: str | None = None) -> str:
         return reply[8:-2].decode()
 
 
-def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str | None = None) -> dict:
+def _neoforge_register_query(play_channel: str, version: str = "v1") -> bytes:
+    # PacketFlow: SERVERBOUND=0, CLIENTBOUND=1, bidirectional=empty Optional
+    sb, cb, bi = b"\x01\x00", b"\x01\x01", b"\x00"
+    cfg_channels = [
+        ("neoforge:extensible_enum_data", "1", cb),
+        ("neoforge:extensible_enum_ack", "1", sb),
+        ("neoforge:feature_flags", "1", cb),
+        ("neoforge:feature_flags_ack", "1", sb),
+        ("neoforge:frozen_registry_sync_start", "1", cb),
+        ("neoforge:frozen_registry", "1", cb),
+        ("neoforge:frozen_registry_sync_completed", "1", bi),
+        ("neoforge:known_registry_data_maps", "1", cb),
+        ("neoforge:known_registry_data_maps_reply", "1", sb),
+        ("neoforge:config_file", "1", cb),
+    ]
+    play_channels = [(play_channel, version, bi)]
+    out = vint(2) + vint(4) + vint(len(cfg_channels))
+    for cid, ver, fl in cfg_channels:
+        out += string(cid) + string(ver) + fl + b"\x00"
+    out += vint(1) + vint(len(play_channels))
+    for cid, ver, fl in play_channels:
+        out += string(cid) + string(ver) + fl + b"\x00"
+    return out
+
+
+class NeoForgeDiffClient(ProtocolClient):
+    """Protocol-767 client that also speaks NeoForge 1.21.1 Configuration negotiation."""
+
+    def read(self, timeout):
+        pid, body = super().read(timeout)
+        if self.phase == "configuration" and pid == 0x01:
+            r = Reader(body)
+            ch = r.string()
+            if ch == "neoforge:register":
+                self.send(0x02, string("neoforge:register") + _neoforge_register_query(CHANNEL))
+            elif ch == "neoforge:extensible_enum_data":
+                self.send(0x02, string("neoforge:extensible_enum_ack"))
+            elif ch == "neoforge:feature_flags":
+                self.send(0x02, string("neoforge:feature_flags_ack"))
+            elif ch == "neoforge:frozen_registry_sync_completed":
+                self.send(0x02, string("neoforge:frozen_registry_sync_completed"))
+            elif ch == "neoforge:known_registry_data_maps":
+                self.send(0x02, string("neoforge:known_registry_data_maps_reply") + vint(0))
+        if self.phase == "play" and pid == 0x39:
+            # Player Chat Message (0x39): extract printable UTF-8 text fragments
+            # (covers both signed body and NeoForge ServerChatEvent unsigned content).
+            txt = body.decode("utf-8", errors="ignore")
+            if txt:
+                self.messages.append(txt)
+        return pid, body
+
+    def login(self):
+        super().login()
+        if self.pos is None:
+            self.until_id(0x40)
+
+
+def run_scenarios_against_endpoint(
+    mc_port: int,
+    rcon_port: int,
+    rcon_pass: str | None = None,
+    cross_server: bool = False,
+) -> dict:
     results: dict[str, dict] = {}
-    with CommandClient(mc_port, "NfDiffUser") as client:
+    with NeoForgeDiffClient(mc_port, "NfDiffUser") as client:
         client.login()
         results["login_event"] = {
             "got_login_msg": _await_msg(client, "nfprobe login")
@@ -501,17 +581,18 @@ def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str 
             "got_mx_msg": _await_msg(client, "nfmx blocked=0 allowed=200")
         }
 
-        # LivingEntity + AbstractContainerMenu facades (NF-11)
-        client.send(0x04, string("nfliving"))
-        results["living_and_menu_surface"] = {
-            "got_living_msg": _await_msg(client, "nfliving hp=17 eff=true slots=37")
-        }
+        if not cross_server:
+            # LivingEntity + AbstractContainerMenu facades (NF-11)
+            client.send(0x04, string("nfliving"))
+            results["living_and_menu_surface"] = {
+                "got_living_msg": _await_msg(client, "nfliving hp=17 eff=true slots=37")
+            }
 
-        # RecipeManager + LootTable facades (NF-11)
-        client.send(0x04, string("nfloot"))
-        results["recipe_and_loot_surface"] = {
-            "got_loot_msg": _await_msg(client, "nfloot crafted=2 drop=5")
-        }
+            # RecipeManager + LootTable facades (NF-11)
+            client.send(0x04, string("nfloot"))
+            results["recipe_and_loot_surface"] = {
+                "got_loot_msg": _await_msg(client, "nfloot crafted=2 drop=5")
+            }
 
         # Chat rewrite & cancel
         client.chat("nfprobe-drop")
@@ -526,10 +607,17 @@ def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str 
         px, py, pz = (math.floor(a) for a in client.pos)
         gx, gy, gz = px + 1, py, pz
         sx, sy, sz = px + 2, py, pz
+        before_set = len(client.updates)
         _rcon_exec(rcon_port, f"setblock {gx} {gy} {gz} {MOD_ID}:guarded", rcon_pass)
         _rcon_exec(rcon_port, f"setblock {sx} {sy} {sz} stone", rcon_pass)
-        client.until(lambda *_: ((gx, gy, gz), GUARDED_STATE) in client.updates, "guarded setblock")
-        client.until(lambda *_: ((sx, sy, sz), 1) in client.updates, "stone setblock")
+        client.until(
+            lambda *_: any(pos == (gx, gy, gz) and st not in (0, 1) for pos, st in client.updates[before_set:]),
+            "guarded setblock",
+        )
+        guarded_state = next(
+            st for pos, st in reversed(client.updates[before_set:]) if pos == (gx, gy, gz) and st not in (0, 1)
+        )
+        client.until(lambda *_: ((sx, sy, sz), 1) in client.updates[before_set:], "stone setblock")
         # 0x38 Use Item On: hand(varint 0), pos(u64), face(varint 1=UP), cursor(3xf32), inside(bool), seq(varint)
         use_stone = (
             vint(0)
@@ -553,7 +641,7 @@ def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str 
         canceled_resync = False
         try:
             client.until(
-                lambda pid, *_: pid == 0x09 and ((gx, gy, gz), GUARDED_STATE) in client.updates[seen_updates:],
+                lambda pid, *_: pid == 0x09 and ((gx, gy, gz), guarded_state) in client.updates[seen_updates:],
                 "guarded rclick cancel resync",
             )
             canceled_resync = True
@@ -563,6 +651,9 @@ def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str 
             "allowed_msg_seen": allowed_seen,
             "canceled_resync_seen": canceled_resync,
         }
+        # Clean up temporary probe blocks so persistent reference worlds stay reusable.
+        _rcon_exec(rcon_port, f"setblock {gx} {gy} {gz} air", rcon_pass)
+        _rcon_exec(rcon_port, f"setblock {sx} {sy} {sz} air", rcon_pass)
 
         # Custom payload bidirectional echo
         client.send(0x12, string(CHANNEL) + vint(41))
@@ -574,7 +665,7 @@ def run_scenarios_against_endpoint(mc_port: int, rcon_port: int, rcon_pass: str 
     return results
 
 
-def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
+def run_live_scenarios(megu_bin: Path, jar_path: Path, cross_server: bool = False) -> dict:
     java_home = require_java_home()
     with tempfile.TemporaryDirectory(prefix="nf-diff-srv-", dir=os.environ.get("TMPDIR")) as td:
         world = Path(td) / "live"
@@ -585,7 +676,7 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
         os.environ["MEGU_NEOFORGE_MODS"] = str(jar_path.resolve())
         os.environ["MEGU_MOD_RUNTIME"] = "auto"
         with server(megu_bin, world) as (mc_port, rcon_port):
-            return run_scenarios_against_endpoint(mc_port, rcon_port)
+            return run_scenarios_against_endpoint(mc_port, rcon_port, cross_server=cross_server)
 
 
 EXPECTED = {
@@ -606,10 +697,11 @@ EXPECTED = {
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--megu-bin", type=Path, required=True, help="megu binary built with --features neoforge-events")
+    parser.add_argument("--megu-bin", type=Path, help="megu binary built with --features neoforge-events")
     parser.add_argument("--neoforge-endpoint", help="Optional live reference NeoForge 1.21.1 server PORT (or 127.0.0.1:PORT)")
     parser.add_argument("--neoforge-rcon", help="Optional reference NeoForge RCON PORT:PASS when --neoforge-endpoint is set")
     parser.add_argument("--emit-probe-jar", type=Path, help="Optional path to copy the compiled pure NeoForge probe mod JAR")
+    parser.add_argument("--cross-server", action="store_true", help="Emit/run the upstream NeoForge 21.1.172 cross-server probe JAR")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
@@ -618,16 +710,26 @@ def main() -> int:
         print(f"missing {CLASSPATH}; run compat/neoforge-events/build.py first", file=sys.stderr)
         return 2
 
+    cross_server = args.cross_server or bool(args.neoforge_endpoint)
     java_home = require_java_home()
     with tempfile.TemporaryDirectory(prefix="nf-diff-mod-", dir=os.environ.get("TMPDIR")) as td:
-        jar_path = build_probe_mod_jar(Path(td), java_home)
+        jar_path = build_probe_mod_jar(Path(td), java_home, cross_server=cross_server)
         if args.emit_probe_jar:
             args.emit_probe_jar.parent.mkdir(parents=True, exist_ok=True)
             args.emit_probe_jar.write_bytes(jar_path.read_bytes())
+            if not args.megu_bin:
+                print(f"emitted {args.emit_probe_jar}")
+                return 0
+        if not args.megu_bin:
+            print("--megu-bin is required unless only --emit-probe-jar is requested", file=sys.stderr)
+            return 2
         actual = {"shimcheck_admission": run_shimcheck(jar_path)}
-        actual.update(run_live_scenarios(args.megu_bin.resolve(), jar_path))
+        actual.update(run_live_scenarios(args.megu_bin.resolve(), jar_path, cross_server=cross_server))
 
     expected = dict(EXPECTED)
+    if cross_server:
+        expected.pop("living_and_menu_surface", None)
+        expected.pop("recipe_and_loot_surface", None)
     oracle_label = "NeoForge 1.21.1 upstream mod contract"
     if args.neoforge_endpoint:
         ep_port = int(args.neoforge_endpoint.rsplit(":", 1)[-1])
@@ -636,7 +738,7 @@ def main() -> int:
             return 2
         rcon_port_s, rcon_pass = args.neoforge_rcon.rsplit(":", 1)
         ref = {"shimcheck_admission": EXPECTED["shimcheck_admission"]}
-        ref.update(run_scenarios_against_endpoint(ep_port, int(rcon_port_s), rcon_pass))
+        ref.update(run_scenarios_against_endpoint(ep_port, int(rcon_port_s), rcon_pass, cross_server=True))
         expected = ref
         oracle_label = f"live NeoForge reference :{ep_port}"
 

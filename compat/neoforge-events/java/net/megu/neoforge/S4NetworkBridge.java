@@ -76,6 +76,17 @@ public final class S4NetworkBridge {
         registering = true;
     }
 
+    public static String registeredPlayChannelsWire() {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<Channel, Registration<?, ?>> entry : CHANNELS.entrySet()) {
+            if (entry.getKey().phase() == Phase.PLAY) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(entry.getKey().id().toString()).append('\t').append(entry.getValue().version());
+            }
+        }
+        return sb.toString();
+    }
+
     public static <T extends CustomPacketPayload> void register(CustomPacketPayload.Type<T> type, String version,
             StreamCodec<? super RegistryFriendlyByteBuf, T> codec, IPayloadHandler<T> handler,
             boolean inbound, boolean outbound) {

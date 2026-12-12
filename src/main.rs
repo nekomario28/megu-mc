@@ -624,93 +624,6 @@ fn mob_gravity_step(
     None
 }
 
-#[cfg(all(test, megu_vanilla_data))]
-fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
-    let dim = m.dim;
-    let min_y = dim.min_y();
-    // A mob in water or lava has its vertical motion owned by `LivingEntity.travel`
-    // (`mob_fluid_travel_tick`), so the surface snap must not teleport it to the bed.
-    if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
-    {
-        mob_reset_fall_distance(m.eid);
-        return None;
-    }
-    // snap to ground surface; while buried only allow snaps within step height
-    // so a fully enclosed mob cannot teleport out through solid blocks
-    let (land_x, land_z) = (mp.0.floor() as i32, mp.2.floor() as i32);
-    let mut sy = world_surface_dim(dim, land_x, land_z) as f64 + 1.0;
-    // WORLD_SURFACE is a column-wide heightmap: in a roofed farm it names the
-    // roof, not the platform under the mob. Never use it to snap a mob upward
-    // through the building; when it is above the mob, scan the live column for
-    // the first body-blocking support below the current position instead.
-    if sy > mp.1 + 1.2 {
-        let mut by = mp.1.floor() as i32 - 1;
-        let mut found_support = false;
-        while by >= min_y {
-            if !mob_passable(block_at_dim(dim, land_x, by, land_z)) {
-                sy = by as f64 + 1.0;
-                found_support = true;
-                break;
-            }
-            by -= 1;
-        }
-        if !found_support {
-            return None;
-        }
-    }
-    let mut landed_in_water = false;
-    while sy > min_y as f64 {
-        let below = block_at_dim(dim, land_x, sy as i32 - 1, land_z);
-        if !fluid_blocks_motion(below)
-            && entity_fluid_state_of(below).is_some_and(|fs| fs.kind == EntityFluidKind::Water)
-        {
-            landed_in_water = true;
-            sy -= 1.0;
-        } else {
-            break;
-        }
-    }
-    if (4286..=4293).contains(&block_at_dim(dim, land_x, sy as i32 - 1, land_z)) {
-        sy -= 1.0 / 16.0;
-    }
-    if !mob_cell_solid_dim(dim, mp.0, mp.1, mp.2) || sy - mp.1 <= 1.2 {
-        // refuse snaps that phase through solid blocks (e.g. sealed under a cap)
-        let (fx, fz) = (land_x, land_z);
-        let mut yy = mp.1.floor() as i32 + 1;
-        while yy < sy.floor() as i32 {
-            if !mob_passable(block_at_dim(dim, fx, yy, fz)) {
-                return None;
-            }
-            yy += 1;
-        }
-        landed_in_water |= mob_in_water_dim(dim, m.etype, mp.0, sy, mp.2);
-        let mut reset_in_path = landed_in_water;
-        if !reset_in_path {
-            let scan_top = mp.1.floor() as i32;
-            let scan_bottom = (sy.floor() as i32).max(min_y);
-            let mut yy = scan_bottom;
-            while yy <= scan_top {
-                if mob_block_resets_fall_distance(block_at_dim(dim, fx, yy, fz)) {
-                    reset_in_path = true;
-                    break;
-                }
-                yy += 1;
-            }
-        }
-        let resets_fall = landed_in_water || reset_in_path;
-        let landing = (!resets_fall).then_some((
-            (land_x, (sy - 0.2).floor() as i32, land_z),
-            (mp.1 - sy) as f32,
-        ));
-        let descent = (mp.1 - sy) as f32;
-        mob_apply_fall_landing(m, m.dim, mp.0, sy, mp.2, descent, resets_fall);
-        mp.1 = sy;
-        return landing;
-    }
-    None
-}
 // ---------- mobs ----------
 struct Mob {
     dim: DimId,
@@ -37077,6 +36990,85 @@ mod sky_tower_parity_tests {
             chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| s.0),
             Some(water_bucket)
         );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
+        let dim = m.dim;
+        let min_y = dim.min_y();
+        if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)
+            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+            || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        {
+            mob_reset_fall_distance(m.eid);
+            return None;
+        }
+        let (land_x, land_z) = (mp.0.floor() as i32, mp.2.floor() as i32);
+        let mut sy = world_surface_dim(dim, land_x, land_z) as f64 + 1.0;
+        if sy > mp.1 + 1.2 {
+            let mut by = mp.1.floor() as i32 - 1;
+            let mut found_support = false;
+            while by >= min_y {
+                if !mob_passable(block_at_dim(dim, land_x, by, land_z)) {
+                    sy = by as f64 + 1.0;
+                    found_support = true;
+                    break;
+                }
+                by -= 1;
+            }
+            if !found_support {
+                return None;
+            }
+        }
+        let mut landed_in_water = false;
+        while sy > min_y as f64 {
+            let below = block_at_dim(dim, land_x, sy as i32 - 1, land_z);
+            if !fluid_blocks_motion(below)
+                && entity_fluid_state_of(below).is_some_and(|fs| fs.kind == EntityFluidKind::Water)
+            {
+                landed_in_water = true;
+                sy -= 1.0;
+            } else {
+                break;
+            }
+        }
+        if (4286..=4293).contains(&block_at_dim(dim, land_x, sy as i32 - 1, land_z)) {
+            sy -= 1.0 / 16.0;
+        }
+        if !mob_cell_solid_dim(dim, mp.0, mp.1, mp.2) || sy - mp.1 <= 1.2 {
+            let (fx, fz) = (land_x, land_z);
+            let mut yy = mp.1.floor() as i32 + 1;
+            while yy < sy.floor() as i32 {
+                if !mob_passable(block_at_dim(dim, fx, yy, fz)) {
+                    return None;
+                }
+                yy += 1;
+            }
+            landed_in_water |= mob_in_water_dim(dim, m.etype, mp.0, sy, mp.2);
+            let mut reset_in_path = landed_in_water;
+            if !reset_in_path {
+                let scan_top = mp.1.floor() as i32;
+                let scan_bottom = (sy.floor() as i32).max(min_y);
+                let mut yy = scan_bottom;
+                while yy <= scan_top {
+                    if mob_block_resets_fall_distance(block_at_dim(dim, fx, yy, fz)) {
+                        reset_in_path = true;
+                        break;
+                    }
+                    yy += 1;
+                }
+            }
+            let resets_fall = landed_in_water || reset_in_path;
+            let landing = (!resets_fall).then_some((
+                (land_x, (sy - 0.2).floor() as i32, land_z),
+                (mp.1 - sy) as f32,
+            ));
+            let descent = (mp.1 - sy) as f32;
+            mob_apply_fall_landing(m, m.dim, mp.0, sy, mp.2, descent, resets_fall);
+            mp.1 = sy;
+            return landing;
+        }
+        None
     }
 
     #[test]

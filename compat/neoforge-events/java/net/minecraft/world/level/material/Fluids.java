@@ -4,10 +4,10 @@ import net.minecraft.resources.ResourceLocation;
 
 public final class Fluids {
     public static final Fluid EMPTY = new Fluid(ResourceLocation.fromNamespaceAndPath("minecraft", "empty"), 0);
-    public static final Fluid WATER = new Fluid(ResourceLocation.fromNamespaceAndPath("minecraft", "water"), 1);
-    public static final Fluid FLOWING_WATER = new Fluid(ResourceLocation.fromNamespaceAndPath("minecraft", "flowing_water"), 2);
-    public static final Fluid LAVA = new Fluid(ResourceLocation.fromNamespaceAndPath("minecraft", "lava"), 3);
-    public static final Fluid FLOWING_LAVA = new Fluid(ResourceLocation.fromNamespaceAndPath("minecraft", "flowing_lava"), 4);
+    public static final FlowingFluid WATER = new FlowingFluid(ResourceLocation.fromNamespaceAndPath("minecraft", "water"), 1);
+    public static final FlowingFluid FLOWING_WATER = new FlowingFluid(ResourceLocation.fromNamespaceAndPath("minecraft", "flowing_water"), 2);
+    public static final FlowingFluid LAVA = new FlowingFluid(ResourceLocation.fromNamespaceAndPath("minecraft", "lava"), 3);
+    public static final FlowingFluid FLOWING_LAVA = new FlowingFluid(ResourceLocation.fromNamespaceAndPath("minecraft", "flowing_lava"), 4);
 
     private static final Fluid[] BY_ID = {EMPTY, WATER, FLOWING_WATER, LAVA, FLOWING_LAVA};
 

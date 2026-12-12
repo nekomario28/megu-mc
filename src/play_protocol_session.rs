@@ -217,7 +217,20 @@ struct ConfigNeoHandshake {
 /// default build registers no mod channels at all, so the trio is the table.
 fn config_neo_local_table() -> Vec<megu_proto::neoforge_negotiation::LocalPayloadRegistration> {
     let mut local = live_mod_loader_payload_registrations();
+    #[cfg(feature = "neoforge-events")]
+    {
+        for (channel, version) in crate::java_compat::s4_play_channels() {
+            local.push(
+                megu_proto::neoforge_negotiation::LocalPayloadRegistration::optional(
+                    channel.as_str(),
+                    version.as_str(),
+                    megu_proto::neoforge_negotiation::ConnectionProtocol::Play,
+                ),
+            );
+        }
+    }
     local.extend(megu_proto::neoforge_negotiation::frozen_registry_sync_registrations());
+    local.extend(megu_proto::neoforge_negotiation::neoforge_builtin_config_registrations());
     local
 }
 
