@@ -2289,7 +2289,7 @@ fn rects_cover(rects: &[[f64; 4]], test: [f64; 4]) -> bool {
 }
 
 /// Full vanilla `WallBlock.updateShape`.
-fn wall_update_shape<W: TemplateWorld>(
+pub(crate) fn wall_update_shape<W: TemplateWorld>(
     reg: &BReg,
     state: u32,
     direction: u8,

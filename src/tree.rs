@@ -34,7 +34,8 @@ struct TreeTables {
     edge_leaf_dist: Box<[u8]>,
     edge_leaf_default: Box<[u32]>,
     /// Block IDs whose `updateShape` can respond to an adjacent tree voxel in
-    /// `StructureTemplate.updateShapeAtEdge` (double plants, walls, fences, stairs, panes/bars).
+    /// `StructureTemplate.updateShapeAtEdge` (double plants, crops, walls, fences, stairs,
+    /// panes/bars).
     edge_shape_blocks: [u64; BLOCK_BITSET_WORDS],
 }
 
@@ -103,6 +104,7 @@ impl TreeTables {
                 if idx < BLOCK_BITSET_WORDS {
                     let name = reg.name_of(st);
                     if reg.is_double_plant(st)
+                        || (reg.in_tag(st, "minecraft:crops") && !name.ends_with("_stem"))
                         || name.ends_with("_pane")
                         || name == "minecraft:iron_bars"
                     {
@@ -2972,6 +2974,15 @@ fn update_tree_edge_outside(
         return None;
     }
     let name = reg.name_of(state);
+    if reg.in_tag(state, "minecraft:crops") && !name.ends_with("_stem") {
+        let below = ctx.get(pos.0, pos.1 - 1, pos.2);
+        if ctx.feature_brightness(pos.0, pos.1, pos.2) < 8
+            || reg.name_of(below) != "minecraft:farmland"
+        {
+            return Some(reg.state_of("minecraft:air", None));
+        }
+        return None;
+    }
     if name.ends_with("_stairs") && matches!(direction, 2..=5) {
         if let Some(next) = reg.stair_after_neighbors(state, pos, |cell| {
             ctx.get(cell.0, cell.1, cell.2)
@@ -2979,12 +2990,13 @@ fn update_tree_edge_outside(
             return Some(next);
         }
     }
-    let above = if name.ends_with("_wall") {
-        ctx.get(pos.0, pos.1 + 1, pos.2)
-    } else {
-        0
-    };
-    reg.connection_after_neighbor(state, neighbor, above, direction)
+    if name.ends_with("_wall") || reg.in_tag(state, "minecraft:walls") {
+        let next = crate::structure_template::wall_update_shape(
+            reg, state, direction, neighbor, ctx, pos,
+        );
+        return (next != state).then_some(next);
+    }
+    reg.connection_after_neighbor(state, neighbor, 0, direction)
 }
 
 /// `StructureTemplate.updateShapeAtEdge`'s face walk over `shape`'s filled bitmap: the three
@@ -3132,6 +3144,17 @@ fn apply_edge_shape_updates(ctx: &mut FC, shape: &LeafShape) {
         }
         if let Some(st) = vine_edge_state(ctx, reg, q, outside, direction ^ 1) {
             ctx.set(q.0, q.1, q.2, st);
+        } else if reg
+            .block_id_of(outside)
+            .is_some_and(|bi| bitset_has(&tables.edge_shape_blocks, bi))
+        {
+            if let Some(st) =
+                update_tree_edge_outside(reg, outside, direction ^ 1, inside, ctx, q)
+            {
+                if st != outside {
+                    ctx.set(q.0, q.1, q.2, st);
+                }
+            }
         }
     }
 }
@@ -3901,6 +3924,88 @@ mod tests {
             vine(&["east"]),
             "the DOWN edge short circuits and leaves the neighbour alone"
         );
+    }
+
+    #[test]
+    fn the_tree_edge_pass_applies_crop_can_survive() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let leaves = reg.state_of("minecraft:birch_leaves", None);
+        let wheat = reg.state_of("minecraft:wheat", None);
+        let farmland = reg.state_of("minecraft:farmland", None);
+        let melon_stem = reg.state_of("minecraft:melon_stem", None);
+        let air = reg.state_of("minecraft:air", None);
+        let shape = LeafShape {
+            min: (1, 106, 1),
+            filled: vec![true],
+            ys: 1,
+            zs: 1,
+        };
+        let run = |crop: u32, with_init_halo: bool| -> u32 {
+            let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+            if with_init_halo {
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        g.pop_done.insert((-1 + dx, -2 + dz));
+                    }
+                }
+            }
+            g.feat_write(1, 106, 1, leaves);
+            g.feat_write(1, 105, 0, farmland);
+            g.feat_write(1, 106, 0, crop);
+            let mut ctx = FC::new(&mut g);
+            ctx.test_default_air = true;
+            apply_edge_shape_updates(&mut ctx, &shape);
+            ctx.get(1, 106, 0)
+        };
+        assert_eq!(
+            run(wheat, true),
+            air,
+            "wheat adjacent to tree edge pops when feature_brightness < 8"
+        );
+        assert_eq!(
+            run(wheat, false),
+            wheat,
+            "wheat on farmland survives in a cold sky column (feature_brightness == 15)"
+        );
+        assert_eq!(
+            run(melon_stem, true),
+            melon_stem,
+            "melon_stem (StemBlock) does not check light in updateShape"
+        );
+    }
+
+    #[test]
+    fn the_tree_edge_pass_raises_wall_under_leaves() {
+        let _guard = crate::world_guard();
+        let reg = breg().expect("the block registry must load from assets/");
+        let leaves = reg.state_of("minecraft:dark_oak_leaves", None);
+        let wall_low = reg.state_of(
+            "minecraft:cobblestone_wall",
+            Some(&mkprops(&[
+                ("east", "low"),
+                ("north", "low"),
+                ("south", "none"),
+                ("west", "none"),
+                ("up", "true"),
+                ("waterlogged", "false"),
+            ])),
+        );
+        let shape = LeafShape {
+            min: (1, 73, 1),
+            filled: vec![true],
+            ys: 1,
+            zs: 1,
+        };
+        let mut g = crate::worldgen::Gen::load(0, crate::name_to_state).unwrap();
+        g.feat_write(1, 73, 1, leaves);
+        g.feat_write(1, 72, 1, wall_low);
+        let mut ctx = FC::new(&mut g);
+        ctx.test_default_air = true;
+        apply_edge_shape_updates(&mut ctx, &shape);
+        let after = ctx.get(1, 72, 1);
+        assert_eq!(reg.get_prop(after, "east").as_deref(), Some("tall"));
+        assert_eq!(reg.get_prop(after, "north").as_deref(), Some("tall"));
     }
 
     #[test]
