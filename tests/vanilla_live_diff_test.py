@@ -151,6 +151,12 @@ def _summon(text, session):
         etype = 77
     elif ":breeze" in text:
         etype = 12
+    elif ":bogged" in text:
+        etype = 11
+    elif ":warden" in text:
+        etype = 116
+    elif ":wither" in text:
+        etype = 119
     else:
         return []
     name = None
@@ -167,6 +173,10 @@ def _summon(text, session):
     rel = text.split(" ", 2)[2].split(" ", 1)[0]
     x = 8.0 + (float(rel[1:]) if rel.startswith("~") and len(rel) > 1 else 0.0)
     out = [(0x01, _add_entity_body(eid, etype, x=x))]
+    if etype == 119:
+        out.append((0x0A, b"\x00" * 16 + vld.vint(0)
+                    + b"\x08\x00\x06Wither" + struct.pack(">f", 1.0)
+                    + vld.vint(5) + vld.vint(0) + b"\x00"))
     if etype == 60:
         out.append((0x58, vld.vint(eid) + b"\xff"))
     if name is not None and not (name == "jeb_" and "no_jeb" in session.flaws):
@@ -383,8 +393,14 @@ def command_responses(text, session):
             session.held_golden_apple = True
         if "wind_charge" in text:
             session.held_wind_charge = True
+        if "trident" in text:
+            session.held_trident = True
+        if "crossbow" in text:
+            session.held_crossbow = True
+            session.crossbow_charged = False
+        give_item_id = 1093 if "mace" in text else 838
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
-                 + _slot_body(838, 1)),
+                 + _slot_body(give_item_id, 1)),
                 (0x6C, _translate_chat("commands.give.success.single",
                                        ["1", "apple", vld.BOT_NAME]))]
     if text.startswith("clear "):
@@ -393,6 +409,9 @@ def command_responses(text, session):
         session.held_splash_potion = False
         session.held_golden_apple = False
         session.held_wind_charge = False
+        session.held_trident = False
+        session.held_crossbow = False
+        session.crossbow_charged = False
         session.has_totem = False
         return [(0x6C, _translate_chat("commands.clear.success.single",
                                        ["1", vld.BOT_NAME]))]
@@ -408,6 +427,17 @@ def command_responses(text, session):
             "commands.effect.clear.everything.success.single",
             [vld.BOT_NAME]))]
     if text.startswith("effect give"):
+        for eff_name, eff_id in (
+            ("bad_omen", 30),
+            ("trial_omen", 33),
+            ("wind_charged", 35),
+            ("weaving", 36),
+            ("oozing", 37),
+            ("infested", 38),
+        ):
+            if eff_name in text:
+                return [(0x76, vld.vint(1) + vld.vint(eff_id) + b"\x00"
+                         + vld.vint(600) + b"\x0e" + b"\x00")]
         if "instant_health" in text:
             return [(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
                      + struct.pack(">f", 5.0))]
@@ -582,6 +612,12 @@ def command_responses(text, session):
     if text == "setblock 97 80 4 minecraft:air":
         st = 24693 if getattr(session, "bulb_lit", False) else 24695
         return [(0x09, _pos_body(98, 80, 4) + vld.vint(st))]
+    if text == "setblock 96 80 4 minecraft:trial_spawner[trial_spawner_state=active,ominous=false]":
+        return [(0x09, _pos_body(96, 80, 4) + vld.vint(26646))]
+    if text == "setblock 97 80 4 minecraft:vault[vault_state=active,ominous=true]":
+        return [(0x09, _pos_body(97, 80, 4) + vld.vint(26651))]
+    if text == "setblock 98 80 4 minecraft:heavy_core":
+        return [(0x09, _pos_body(98, 80, 4) + vld.vint(26683))]
     if text.startswith("execute ") and text.endswith(" run seed"):
         return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
     if text.startswith("attribute ") and " modifier add " in text:
@@ -1052,14 +1088,28 @@ class MockServer:
                 conn.sendall(_frame(0x40, _position_body(20.5, 80.1, -9.5, teleport_id=43)))
                 conn.sendall(_frame(0x5D, struct.pack(">f", 20.0) + vld.vint(20)
                                     + struct.pack(">f", 5.0)))
-            elif pid == 0x24:                        # player_action creative break / release bow
+            elif pid == 0x24:                        # player_action creative break / release bow/trident/crossbow
                 rd = vld.Reader(body)
                 status = rd.varint()
                 if status == 5:
-                    conn.sendall(_frame(0x01, _add_entity_body(998, 4)))
+                    if getattr(session, "held_trident", False):
+                        session.held_trident = False
+                        conn.sendall(_frame(0x01, _add_entity_body(996, 109)))
+                    elif getattr(session, "held_crossbow", False):
+                        session.crossbow_charged = True
+                    else:
+                        conn.sendall(_frame(0x01, _add_entity_body(998, 4)))
                 else:
                     conn.sendall(_frame(0x09, _pos_body(6, 80, 6) + vld.vint(0)))
                     conn.sendall(_frame(0x05, vld.vint(1)))
+            elif pid == 0x10:                        # container_slot_state_changed (crafter)
+                rd = vld.Reader(body)
+                slot_id = rd.varint()
+                win_id = rd.varint()
+                new_state = rd.take(1)[0]
+                disabled = 0 if new_state else 1
+                conn.sendall(_frame(0x14, bytes([win_id & 0xFF])
+                                    + struct.pack(">hh", slot_id, disabled)))
             elif pid == 0x39:                        # use_item snowball / ender pearl / splash potion / golden apple
                 if getattr(session, "held_ender_pearl", False):
                     session.held_ender_pearl = False
@@ -1077,6 +1127,13 @@ class MockServer:
                 elif getattr(session, "held_wind_charge", False):
                     session.held_wind_charge = False
                     conn.sendall(_frame(0x01, _add_entity_body(997, 117)))
+                elif getattr(session, "held_crossbow", False):
+                    if getattr(session, "crossbow_charged", False):
+                        session.crossbow_charged = False
+                        session.held_crossbow = False
+                        conn.sendall(_frame(0x01, _add_entity_body(995, 4)))
+                elif getattr(session, "held_trident", False):
+                    pass
                 else:
                     conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
             elif pid == 0x2D:                        # select_trade
@@ -1383,7 +1440,13 @@ class DifferentialTest(unittest.TestCase):
             "wind_charge_and_breeze_1211_wire",
             "copper_bulb_and_crafter_1211_wire",
             "totem_of_undying_resurrection_wire",
-            "execute_ride_and_attribute_modifier_wire"])
+            "execute_ride_and_attribute_modifier_wire",
+            "trident_throw_and_bogged_1211_wire",
+            "crossbow_charge_and_shoot_wire",
+            "trial_spawner_vault_heavy_core_1211_wire",
+            "wither_and_warden_boss_summon_wire",
+            "crafter_slot_toggle_1211_wire",
+            "ominous_and_trial_effects_1211_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1392,12 +1455,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 91)
-        self.assertEqual(report["total"], 91)
+        self.assertEqual(report["matched"], 97)
+        self.assertEqual(report["total"], 97)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 91, repr(report["results"]))
+        self.assertEqual(report["matched"], 97, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1415,7 +1478,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 87)
+        self.assertEqual(report["matched"], 93)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

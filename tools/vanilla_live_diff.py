@@ -5184,6 +5184,315 @@ def sc_execute_ride_and_attribute_modifier_wire(ctx):
     }
 
 
+def sc_trident_throw_and_bogged_1211_wire(ctx):
+    """Drawing and releasing a trident via C2S 0x39/0x24 spawns a trident
+    projectile (entity_type 109), and summoning a 1.21.1 bogged spawns
+    entity_type 11 over S2C 0x01."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    draw_time = 0.7 if ctx.settle >= 0.1 else 0.03
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("kill @e[type=minecraft:trident]")
+        client.command("kill @e[type=minecraft:bogged]")
+        client.command(f"tp {ctx.name} 92.0 80.0 2.0 0 0")
+        client.command(f"give {ctx.name} minecraft:trident 1")
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b_tr = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        time.sleep(draw_time)
+        client.send(0x24, vint(5) + struct.pack(">Q", 0) + b"\x00" + vint(2))
+        trident_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_tr):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 109:
+                        trident_etype = et
+            if trident_etype is not None:
+                break
+            time.sleep(0.02)
+
+        b_bg = client.baseline()
+        client.command("summon minecraft:bogged 92.0 80.0 5.0 {NoAI:1b}")
+        bogged_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_bg):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 11:
+                        bogged_etype = et
+            if bogged_etype is not None:
+                break
+            time.sleep(0.02)
+
+        client.command("kill @e[type=minecraft:trident]")
+        client.command("kill @e[type=minecraft:bogged]")
+    return {
+        "trident_etype": trident_etype,
+        "bogged_etype": bogged_etype,
+    }
+
+
+def sc_crossbow_charge_and_shoot_wire(ctx):
+    """Charging a crossbow for >=25 ticks (C2S 0x39 + 0x24 release) and
+    firing it with a second C2S 0x39 spawns an arrow (entity_type 4)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    draw_time = 1.45 if ctx.settle >= 0.1 else 0.03
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode survival {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("kill @e[type=minecraft:arrow]")
+        client.command(f"tp {ctx.name} 92.0 80.0 2.0 0 0")
+        client.command(f"give {ctx.name} minecraft:crossbow 1")
+        client.command(f"give {ctx.name} minecraft:arrow 4")
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        time.sleep(draw_time)
+        client.send(0x24, vint(5) + struct.pack(">Q", 0) + b"\x00" + vint(2))
+        time.sleep(wait)
+
+        b_fire = client.baseline()
+        client.send(0x39, vint(0) + vint(2) + struct.pack(">ff", 0.0, 0.0))
+        arrow_spawned = False
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_fire):
+                if pid == S2C_ADD_ENTITY:
+                    if parse_add_entity(body)["entity_type"] == 4:
+                        arrow_spawned = True
+            if arrow_spawned:
+                break
+            time.sleep(0.02)
+        client.command("kill @e[type=minecraft:arrow]")
+        client.command(f"gamemode creative {ctx.name}")
+    return {"arrow_spawned": arrow_spawned}
+
+
+def sc_trial_spawner_vault_heavy_core_1211_wire(ctx):
+    """1.21.1 Trial Chambers blocks (trial_spawner, vault, heavy_core)
+    emit exact state IDs via S2C 0x09 and `/give ... minecraft:mace` delivers
+    the exact 1.21.1 mace item ID."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command(f"tp {ctx.name} 95.5 80.0 4.5")
+        client.command("fill 96 79 4 98 81 4 minecraft:air")
+        client.command("fill 96 79 4 98 79 4 minecraft:stone")
+        time.sleep(wait)
+
+        def set_and_read(x, y, z, spec):
+            base = client.baseline()
+            client.command(f"setblock {x} {y} {z} {spec}")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_BLOCK_UPDATE:
+                        u = parse_block_update(body)
+                        if (u["x"], u["y"], u["z"]) == (x, y, z):
+                            return u["state"]
+                    elif pid == S2C_SECTION_BLOCKS_UPDATE:
+                        for u in parse_section_blocks_update(body):
+                            if (u["x"], u["y"], u["z"]) == (x, y, z):
+                                return u["state"]
+                time.sleep(0.02)
+            return None
+
+        trial_spawner_state = set_and_read(
+            96, 80, 4,
+            "minecraft:trial_spawner[trial_spawner_state=active,ominous=false]")
+        vault_state = set_and_read(
+            97, 80, 4,
+            "minecraft:vault[vault_state=active,ominous=true]")
+        heavy_core_state = set_and_read(98, 80, 4, "minecraft:heavy_core")
+
+        b_give = client.baseline()
+        client.command(f"give {ctx.name} minecraft:mace 1")
+        mace_item = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_give):
+                if pid == S2C_CONTAINER_SET_SLOT:
+                    s = parse_container_set_slot(body)
+                    if s["item"] is not None:
+                        mace_item = s["item"]
+                elif pid == S2C_CONTAINER_SET_CONTENT:
+                    for s in parse_container_set_content(body)["slots"]:
+                        if s["item"] is not None:
+                            mace_item = s["item"]
+            if mace_item is not None:
+                break
+            time.sleep(0.02)
+        client.command("fill 96 80 4 98 80 4 minecraft:air")
+    return {
+        "trial_spawner_state": trial_spawner_state,
+        "vault_state": vault_state,
+        "heavy_core_state": heavy_core_state,
+        "mace_item": mace_item,
+    }
+
+
+def sc_wither_and_warden_boss_summon_wire(ctx):
+    """Summoning a Warden and a Wither emits their exact S2C 0x01 entity types,
+    and the Wither registers a S2C 0x0A bossbar add event."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command("kill @e[type=minecraft:warden]")
+        client.command("kill @e[type=minecraft:wither]")
+        client.command(f"tp {ctx.name} 92.0 80.0 2.0 0 0")
+        time.sleep(wait)
+
+        b_wd = client.baseline()
+        client.command("summon minecraft:warden 92.0 80.0 6.0 {NoAI:1b}")
+        warden_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_wd):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 116:
+                        warden_etype = et
+            if warden_etype is not None:
+                break
+            time.sleep(0.02)
+
+        b_wi = client.baseline()
+        client.command("summon minecraft:wither 94.0 80.0 6.0 {NoAI:1b}")
+        wither_etype = None
+        wither_bossbar = False
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_wi):
+                if pid == S2C_ADD_ENTITY:
+                    et = parse_add_entity(body)["entity_type"]
+                    if et == 119:
+                        wither_etype = et
+                elif pid == S2C_BOSS_EVENT:
+                    ev = parse_boss_event(body)
+                    if ev["action"] == 0:
+                        wither_bossbar = True
+            if wither_etype is not None and wither_bossbar:
+                break
+            time.sleep(0.02)
+
+        client.command("kill @e[type=minecraft:warden]")
+        client.command("kill @e[type=minecraft:wither]")
+    return {
+        "warden_etype": warden_etype,
+        "wither_etype": wither_etype,
+        "wither_bossbar": wither_bossbar,
+    }
+
+
+def sc_crafter_slot_toggle_1211_wire(ctx):
+    """Opening a 1.21.1 crafter and toggling grid slot 0 via C2S 0x10
+    container_slot_state_changed emits S2C 0x14 container_set_data (prop 0:
+    1 when disabled, 0 when re-enabled)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 95.5 80.0 4.5")
+        client.command("setblock 96 79 4 minecraft:stone")
+        client.command("setblock 96 80 4 minecraft:crafter")
+        time.sleep(wait)
+
+        b_open = client.baseline()
+        client.use_item_on(96, 80, 4, face=1)
+        win = None
+        crafter_menu = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_open):
+                if pid == S2C_OPEN_SCREEN:
+                    sc = parse_open_screen(body)
+                    win = sc["window"]
+                    crafter_menu = sc["menu"]
+            if win is not None:
+                break
+            time.sleep(0.02)
+
+        slot0_disabled = None
+        slot0_reenabled = None
+        if win is not None:
+            b_dis = client.baseline()
+            client.send(0x10, vint(0) + vint(win) + b"\x00")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b_dis):
+                    if pid == 0x14 and len(body) >= 5 and body[0] == win:
+                        prop, val = struct.unpack(">hh", body[1:5])
+                        if prop == 0 and val == 1:
+                            slot0_disabled = val
+                if slot0_disabled is not None:
+                    break
+                time.sleep(0.02)
+
+            b_en = client.baseline()
+            client.send(0x10, vint(0) + vint(win) + b"\x01")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b_en):
+                    if pid == 0x14 and len(body) >= 5 and body[0] == win:
+                        prop, val = struct.unpack(">hh", body[1:5])
+                        if prop == 0 and val == 0:
+                            slot0_reenabled = val
+                if slot0_reenabled is not None:
+                    break
+                time.sleep(0.02)
+            client.close_container(win)
+        client.command("setblock 96 80 4 minecraft:air")
+    return {
+        "crafter_menu": crafter_menu,
+        "slot0_disabled": slot0_disabled,
+        "slot0_reenabled": slot0_reenabled,
+    }
+
+
+def sc_ominous_and_trial_effects_1211_wire(ctx):
+    """Applying the 1.21.1 Trial Chambers / Ominous status effects emits their
+    exact registry effect IDs over S2C 0x76 update_mob_effect."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    names = [
+        "bad_omen",
+        "trial_omen",
+        "wind_charged",
+        "weaving",
+        "oozing",
+        "infested",
+    ]
+    out = {n: None for n in names}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"effect clear {ctx.name}")
+        time.sleep(wait)
+        for name in names:
+            base = client.baseline()
+            client.command(f"effect give {ctx.name} minecraft:{name} 30 0")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_UPDATE_MOB_EFFECT:
+                        out[name] = parse_update_mob_effect(body)["effect_id"]
+                if out[name] is not None:
+                    break
+                time.sleep(0.02)
+        client.command(f"effect clear {ctx.name}")
+    return out
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -5546,6 +5855,26 @@ SCENARIOS = [
       "attr_rem": "commands.attribute.modifier.remove.success",
       "ride_mount": "commands.ride.mount.success",
       "ride_dismount": "commands.ride.dismount.success"}),
+    ("trident_throw_and_bogged_1211_wire",
+     sc_trident_throw_and_bogged_1211_wire,
+     {"trident_etype": 109, "bogged_etype": 11}),
+    ("crossbow_charge_and_shoot_wire",
+     sc_crossbow_charge_and_shoot_wire,
+     {"arrow_spawned": True}),
+    ("trial_spawner_vault_heavy_core_1211_wire",
+     sc_trial_spawner_vault_heavy_core_1211_wire,
+     {"trial_spawner_state": 26646, "vault_state": 26651,
+      "heavy_core_state": 26683, "mace_item": 1093}),
+    ("wither_and_warden_boss_summon_wire",
+     sc_wither_and_warden_boss_summon_wire,
+     {"warden_etype": 116, "wither_etype": 119, "wither_bossbar": True}),
+    ("crafter_slot_toggle_1211_wire",
+     sc_crafter_slot_toggle_1211_wire,
+     {"crafter_menu": 7, "slot0_disabled": 1, "slot0_reenabled": 0}),
+    ("ominous_and_trial_effects_1211_wire",
+     sc_ominous_and_trial_effects_1211_wire,
+     {"bad_omen": 30, "trial_omen": 33, "wind_charged": 35,
+      "weaving": 36, "oozing": 37, "infested": 38}),
 ]
 
 FLOAT_TOL = 1e-3
