@@ -9737,6 +9737,12 @@ pub(crate) fn player_hurt_apply_mitigated(
     if player_spawn_invulnerable(c, flags) {
         return *lk(&c.hp);
     }
+    #[cfg(feature = "mod-suite")]
+    let taken = if live_mod_gate_active(&LIVE_MOD_TICK_ACTIVE) {
+        live_mod_magic_absorb_damage(c.uuid, taken)
+    } else {
+        taken
+    };
     let mut h = lk(&c.hp);
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
     if exhaustion > 0.0 {

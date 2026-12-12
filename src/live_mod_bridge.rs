@@ -3228,7 +3228,7 @@ pub fn live_mod_remove_cooking_pot(dim: u32, x: i32, y: i32, z: i32) {
         }
         // The pot's shared-bus endpoint dies with it — a Create duct can
         // never feed a phantom inventory.
-        live_cap_bus_guard().unregister_item_handler(&live_cap_coord(dim, x, y, z));
+        live_cap_unregister(dim, x, y, z);
     }
 }
 
@@ -9781,64 +9781,60 @@ fn live_mod_sync_cooking_pots(
     // A pot one cell above heats from the written block.
     let above_key = (dim, x, y + 1, z);
     let above_is_pot = live_mod_cooking_pot_name(block_at_dim(dim, x, y + 1, z));
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
-    if !suite.active {
-        return;
-    }
-    let heat_below = |suite: &LiveModSuite, px: i32, py: i32, pz: i32| {
-        let below = live_mod_block_name_of(block_at_dim(dim, px, py - 1, pz));
-        let below2 = live_mod_block_name_of(block_at_dim(dim, px, py - 2, pz));
-        is_heated(&below, Some(&below2), &suite.culinary.tags)
-    };
-    let key = (dim, x, y, z);
-    if is_pot {
-        let heated = heat_below(&suite, x, y, z);
-        let updated = suite
-            .cooking_pots
-            .get(&key)
-            .and_then(|adapter| {
+    let (pot_set, pot_remove, above_set) = {
+        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        if !suite.active {
+            return;
+        }
+        let heat_below = |px: i32, py: i32, pz: i32| {
+            let below = live_mod_block_name_of(block_at_dim(dim, px, py - 1, pz));
+            let below2 = live_mod_block_name_of(block_at_dim(dim, px, py - 2, pz));
+            is_heated(&below, Some(&below2), &suite.culinary.tags)
+        };
+        let key = (dim, x, y, z);
+        let pot_set = if is_pot {
+            let heated = heat_below(x, y, z);
+            match suite.cooking_pots.get(&key) {
+                Some(adapter) => {
+                    let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pot = guard.pot().clone();
+                    (pot.heated != heated).then(|| {
+                        pot.heated = heated;
+                        pot
+                    })
+                }
+                None => {
+                    let mut pot = CookingPotState::new();
+                    pot.heated = heated;
+                    Some(pot)
+                }
+            }
+        } else {
+            None
+        };
+        let pot_remove = !is_pot && was_pot && suite.cooking_pots.contains_key(&key);
+        let above_set = if above_is_pot && suite.cooking_pots.contains_key(&above_key) {
+            let heated = heat_below(x, y + 1, z);
+            suite.cooking_pots.get(&above_key).and_then(|adapter| {
                 let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
                 let mut pot = guard.pot().clone();
                 (pot.heated != heated).then(|| {
                     pot.heated = heated;
                     pot
                 })
-            });
-        match updated {
-            Some(pot) => suite.set_cooking_pot(key, pot, tick),
-            None if !suite.cooking_pots.contains_key(&key) => {
-                let mut pot = CookingPotState::new();
-                pot.heated = heated;
-                suite.set_cooking_pot(key, pot, tick);
-            }
-            None => {}
-        }
-    } else if was_pot {
-        if let Some(adapter) = suite.cooking_pots.remove(&key) {
-            if let Some(deadline) = adapter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pot()
-                .next_completion_tick
-            {
-                suite.cooking_deadlines.remove(&(deadline, dim, x, y, z));
-            }
-            live_cap_unregister(dim, x, y, z);
-        }
-    }
-    if above_is_pot && suite.cooking_pots.contains_key(&above_key) {
-        let heated = heat_below(&suite, x, y + 1, z);
-        let updated = suite.cooking_pots.get(&above_key).and_then(|adapter| {
-            let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
-            let mut pot = guard.pot().clone();
-            (pot.heated != heated).then(|| {
-                pot.heated = heated;
-                pot
             })
-        });
-        if let Some(pot) = updated {
-            suite.set_cooking_pot(above_key, pot, tick);
-        }
+        } else {
+            None
+        };
+        (pot_set, pot_remove, above_set)
+    };
+    if let Some(pot) = pot_set {
+        live_mod_set_cooking_pot(dim.raw(), x, y, z, pot, tick);
+    } else if pot_remove {
+        live_mod_remove_cooking_pot(dim.raw(), x, y, z);
+    }
+    if let Some(pot) = above_set {
+        live_mod_set_cooking_pot(dim.raw(), x, y + 1, z, pot, tick);
     }
 }
 

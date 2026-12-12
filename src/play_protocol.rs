@@ -23877,6 +23877,24 @@ fn play_c2s_world_interaction_inner(
                 }
                 _ => {}
             }
+            #[cfg(feature = "mod-suite")]
+            if block_use && LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+                let held_name = if held_hook_item == 0 {
+                    String::new()
+                } else {
+                    live_cap_item_name(held_hook_item)
+                };
+                let seed = TICK_IDX.load(Ordering::Relaxed) ^ u64::try_from(me.eid).unwrap_or(0);
+                if live_mod_block_on_use(dim.raw(), x, y, z, &held_name, &held_name, seed).is_some()
+                {
+                    let _ = send_packet(
+                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        0x05,
+                        ack(seq),
+                    );
+                    return PlayPacketControl::Handled;
+                }
+            }
             // `EndPortalFrameBlock.useItemOn`: an `ender_eye` on an eyeless
             // frame sets its eye and tries the 5x5 ring activation.
             if block_use && try_insert_ender_eye(&me, dim, x, y, z, clicked, held_slot, seq) {

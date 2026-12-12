@@ -5643,6 +5643,8 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
             for id in &datapack_ids {
                 if *action == "grant" {
                     earned.insert(id.clone());
+                    #[cfg(feature = "mod-suite")]
+                    let _ = live_progression_grant(&c.name, id);
                 } else {
                     earned.remove(id);
                 }
@@ -11825,7 +11827,7 @@ fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     .as_ref()
                     .map(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()))
                     .unwrap_or(DimId::Overworld);
-                match live_place_nbt_schematic_in_dim(dim, (x, y, z), &bytes) {
+                match live_place_nbt_schematic(dim.raw(), (x, y, z), &bytes) {
                     Ok(report) => format!(
                         "Placed {} schematic blocks; {} kinetic nodes armed, {} skipped, {} palette entries unresolved",
                         report.placed_blocks,

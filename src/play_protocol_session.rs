@@ -1781,6 +1781,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             cls.push(me.clone());
             cls.iter().map(|c| c.name.clone()).collect()
         };
+        #[cfg(feature = "mod-suite")]
+        if let Ok(cid) = u64::try_from(me.eid) {
+            let _ = live_mod_emit_season_sync(cid, TICK_IDX.load(Ordering::Relaxed), 0.8);
+        }
         let (_, all_names) = encode_play_custom_chat_completions(0, &names);
         let _ = send_packet(
             &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),

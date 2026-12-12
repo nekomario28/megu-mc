@@ -58,28 +58,10 @@
     },
     {
       "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_emit_season_sync",
-      "file": "src/live_mod_bridge.rs",
-      "line": 3722,
-      "reason": "SSN1 season emitter (both cfg variants) staged for the megu:season(+season_v1) channel; never driven on join or season change.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
       "symbol": "live_mod_equip_accessory",
       "file": "src/live_mod_bridge.rs",
       "line": 1474,
       "reason": "Accessory equip entrypoint staged for accessory_v1; no inventory/container path calls it.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_magic_absorb_damage",
-      "file": "src/live_mod_bridge.rs",
-      "line": 3788,
-      "reason": "Magic damage absorb staged for combat; damage path never consults it.",
       "lane": "MOD-SUITE-WIRE",
       "date": "2026-11-24"
     },
@@ -121,28 +103,10 @@
     },
     {
       "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_remove_cooking_pot",
-      "file": "src/live_mod_bridge.rs",
-      "line": 1438,
-      "reason": "Cooking-pot removal staged beside set_cooking_pot; no block-break path reaches it.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
       "symbol": "live_mod_roll_halloween_headgear",
       "file": "src/live_mod_bridge.rs",
       "line": 3729,
       "reason": "Holiday headgear roll staged for the seasonal mob-spawn hook; never consulted.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_set_cooking_pot",
-      "file": "src/live_mod_bridge.rs",
-      "line": 1428,
-      "reason": "Culinary cooking-pot registration staged for the mod-suite block-entity tap; never called.",
       "lane": "MOD-SUITE-WIRE",
       "date": "2026-11-24"
     },
@@ -179,15 +143,6 @@
       "file": "src/live_mod_bridge.rs",
       "line": 1282,
       "reason": "Unified mod runtime singleton accessor staged for the mod-suite bridge; no live init path reaches it.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_progression_grant",
-      "file": "src/live_mod_bridge.rs",
-      "line": 2283,
-      "reason": "Progression grant staged for advancement/criteria mod hooks; never invoked.",
       "lane": "MOD-SUITE-WIRE",
       "date": "2026-11-24"
     },
@@ -390,22 +345,6 @@
       "reason": "Legacy v1 entity/rules footer retained read-only for backward-compatible loading of older saves; new writes emit SVX2/SVX3.",
       "lane": "ALPHA5-SAVE-COMPAT",
       "date": "2026-11-26"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_mod_block_on_use",
-      "file": "src/live_mod_bridge.rs",
-      "reason": "Generic mod-block on_use dispatch exported for the play_protocol use-event lane; no use/interact call site reaches it yet.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-28"
-    },
-    {
-      "check": "dead_tick_or_bridge",
-      "symbol": "live_place_nbt_schematic",
-      "file": "src/live_mod_bridge.rs",
-      "reason": "Wire-facing raw-dim schematic placement wrapper staged for the structure-block/command lane; the DimId variant serves commands_core under create-offload.",
-      "lane": "MOD-SUITE-WIRE",
-      "date": "2026-11-28"
     }
   ]
 }
