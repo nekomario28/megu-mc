@@ -44,7 +44,7 @@ launcher profile; it is **not** required before opening
 `megu-client-gpu`, because the GPU client bootstraps its own Vanilla
 1.21.1 assets (see below).
 
-## Verified v0.1.0-beta.4 feature scope
+## Verified v0.1.0-beta.5 feature scope
 
 - **Server:** Vanilla 1.21.1, default TCP port **25565**, 58/58 C2S Play packets, 51/51 GameRules, 92/92 Brigadier command roots, 42/42 Enchantments, 39/39 Effects, Vanilla fuels and death messages, backed by 4 automated 1.21.1 bytecode specification gates (redstone/fluid/portal, entity physics, combat/survival, spawning/village). The built-in pure-Rust console auto-detects a TTY for its TUI; `--cli` selects plain CLI. `systemd` `sd_notify`, Hub `/server`/`/hub`/`/world`, Survival Moderator `/megu mod`, hardened auth/DDoS/zero-unwrap ingress, NeoForge/Fabric configuration negotiation, and `.mmod` / `.jar` recognition are wired. Public binding still requires the security steps below.
 - **Native client:** Pure `wgpu` with a strictly vanilla default render path, first-launch hardware auto-tune, unified keyboard/mouse/container/mod keybinding, per-part lit entities/mobs/block entities, mob cascade/contact shadows, data-driven dynamic lights for Vanilla, redstone and modded sources, and 3D enchantment glint (2D item icons await the icon foil pass). First-launch audio defaults to 50% master / 45% music; `Loud Sound Limiter` displays dB. The Installed / `[+ Browse]` Mod Menu supports in-process Soft Reload; Tier-2 `megu:gui_v1` overlays, E2EE Friends and isolated `127.0.0.1:0` LAN hosting are wired. OS locale, clipboard, Japanese IME and four-line sign editing are supported. No JVM or OpenGL is needed; Settings → Video offers an optional RAM budget with memory-pressure cache eviction instead of Java `-Xmx` tuning.

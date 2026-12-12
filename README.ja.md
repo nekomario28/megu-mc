@@ -17,7 +17,7 @@
 
 Megu は、**Minecraft: Java Edition 1.21.1** のオープンソース・クリーンルーム再実装です。専用サーバー（`megu`）と純 `wgpu` ネイティブ GPU クライアント（`megu-client-gpu`）を Rust で構築し、低 CPU / 省メモリ・高速起動・JVM / OpenGL 依存ゼロを実現しています。
 
-> **Beta（`v0.1.0-beta.4`）**: 1.21.1 の基本サバイバル、純 Vulkan / DX12 / Metal 描画、データ駆動 Mod が動作します。全シードでの完全ワールド生成一致や任意の Java Mixin 実行は開発進行中です（[ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
+> **Beta（`v0.1.0-beta.5`）**: 1.21.1 の基本サバイバル、純 Vulkan / DX12 / Metal 描画、データ駆動 Mod が動作します。全シードでの完全ワールド生成一致や任意の Java Mixin 実行は開発進行中です（[ロードマップ](specs/ROADMAP.md) · [運用ガイド](docs/operator-guide.md)）。
 
 ## 主な特長
 
@@ -47,16 +47,16 @@ Megu は、**Minecraft: Java Edition 1.21.1** のオープンソース・クリ�
 
 | プラットフォーム | インストーラ / コマンド | ユニバーサルバンドル |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-installer-windows-x64.exe)（`gui` で GUI） | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-windows-x64.zip) |
-| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-macos-universal.tar.gz) |
-| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-linux-x64.tar.gz) |
-| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-linux-arm64.tar.gz) |
-| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-prism-1.21.1.zip) | ブリッジ Mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.4/megu-integrated.jar) |
+| **Windows (x64)** | [`megu-installer-windows-x64.exe`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-installer-windows-x64.exe)（`gui` で GUI） | [`megu-windows-x64.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-windows-x64.zip) |
+| **macOS (Universal)** | [`megu-installer-macos-universal`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-installer-macos-universal) | [`megu-macos-universal.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-macos-universal.tar.gz) |
+| **Linux (x64, glibc)** | `curl -fsSL https://raw.githubusercontent.com/nekomario28/megu-mc/main/tools/install_linux.sh \| sh` | [`megu-linux-x64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-linux-x64.tar.gz) |
+| **Linux (ARM64, glibc)** | [`megu-installer-linux-arm64`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-installer-linux-arm64) | [`megu-linux-arm64.tar.gz`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-linux-arm64.tar.gz) |
+| **Prism Launcher** | [`megu-prism-1.21.1.zip`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-prism-1.21.1.zip) | ブリッジ Mod: [`megu-integrated.jar`](https://github.com/nekomario28/megu-mc/releases/download/v0.1.0-beta.5/megu-integrated.jar) |
 
 追加ターゲット（`musl`・FreeBSD・RISC-V 64・Windows ARM64）は [対応プラットフォーム一覧](docs/PLATFORMS.md) を参照してください。実行前に `SHA256SUMS-all.txt` でアーカイブを検証できます：
 
 ```sh
-TAG=v0.1.0-beta.4; TARGET=linux-x64; ARCHIVE="megu-${TARGET}.tar.gz"
+TAG=v0.1.0-beta.5; TARGET=linux-x64; ARCHIVE="megu-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/nekomario28/megu-mc/releases/download/${TAG}/SHA256SUMS-all.txt"
 grep "  ${ARCHIVE}$" SHA256SUMS-all.txt | sha256sum -c - && tar -xzf "${ARCHIVE}" && "./megu-${TAG}-${TARGET}/megu-installer"
