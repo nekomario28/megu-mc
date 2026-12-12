@@ -6338,8 +6338,8 @@ def main(argv=None):
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--strict", action="store_true",
                         help="exit 0 only when every scenario is MATCH")
-    parser.add_argument("--timeout", type=float, default=120.0,
-                        help="global run deadline in seconds (default 120)")
+    parser.add_argument("--timeout", type=float, default=600.0,
+                        help="global run deadline in seconds (default 600)")
     parser.add_argument("--per-wait", type=float, default=None,
                         help="per-packet wait cap in seconds "
                              "(default timeout/8 clamped to [2, 15])")

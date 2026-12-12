@@ -9651,6 +9651,55 @@ pub(crate) fn apply_mob_damage_mitigated(
     apply_mob_damage(mob, damage, source, kb, death_mode)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmorStandDamage {
+    Immune,
+    Ignite,
+    Damage,
+    Kill,
+}
+
+/// Vanilla 1.21.1 `ArmorStand.hurt` (`cma.a(brk,F)`): armor stands are immune
+/// to fall, drown, cactus, mob melee, and other generic sources. Eligibility is
+/// driven by the vanilla `minecraft:damage_type` tags
+/// (`bypasses_invulnerability`, `is_explosion`, `always_kills_armor_stands`,
+/// `can_break_armor_stand`, `ignites_armor_stands`, `burns_armor_stands`).
+fn armor_stand_damage_disposition(source: &DamageSource<'_>) -> ArmorStandDamage {
+    let flags = damage_source_flags(source);
+    if flags.bypasses_invulnerability || flags.is_explosion {
+        return ArmorStandDamage::Kill;
+    }
+    let ty = dt_legacy_id(source.damage_type.trim_start_matches("minecraft:"));
+    let norm_ty = dp_norm_id(ty);
+    let dp_loaded = vanilla_datapack_loaded();
+    let in_tag = |tag: &str, fallback: &[&str]| -> bool {
+        if dp_loaded {
+            datapack_tag_contains("damage_type", tag, &norm_ty)
+        } else {
+            fallback.contains(&ty)
+        }
+    };
+    if in_tag(
+        "minecraft:always_kills_armor_stands",
+        &["arrow", "trident", "fireball", "wither_skull", "wind_charge"],
+    ) {
+        return ArmorStandDamage::Kill;
+    }
+    if in_tag(
+        "minecraft:can_break_armor_stand",
+        &["player_attack", "player_explosion"],
+    ) {
+        return ArmorStandDamage::Damage;
+    }
+    if in_tag("minecraft:ignites_armor_stands", &["in_fire", "campfire"]) {
+        return ArmorStandDamage::Ignite;
+    }
+    if in_tag("minecraft:burns_armor_stands", &["on_fire"]) {
+        return ArmorStandDamage::Damage;
+    }
+    ArmorStandDamage::Immune
+}
+
 pub(crate) fn apply_mob_damage(
     mob: &Mob,
     damage: f32,
@@ -9661,6 +9710,23 @@ pub(crate) fn apply_mob_damage(
     if damage <= 0.0 {
         return None;
     }
+    let damage = if etype_is(mob.etype, "armor_stand") {
+        match armor_stand_damage_disposition(source) {
+            ArmorStandDamage::Immune => return None,
+            ArmorStandDamage::Ignite => {
+                let mut fire = lk(&mob.fire_ticks);
+                if *fire <= 0 {
+                    *fire = 100; // Vanilla ArmorStand.hurt: igniteForSeconds(5)
+                    return None;
+                }
+                0.15
+            }
+            ArmorStandDamage::Damage => damage,
+            ArmorStandDamage::Kill => (*lk(&mob.hp)).max(damage),
+        }
+    } else {
+        damage
+    };
     let next_hp = {
         let mut h = lk(&mob.hp);
         if *h <= 0.0 {
@@ -15245,6 +15311,79 @@ mod audit1_mace_tests {
 
         lk(mobs()).retain(|mob| ![4300, 4301].contains(&mob.eid));
         lk(clients()).retain(|client| ![4242, 4244].contains(&client.eid));
+    }
+
+    #[test]
+    fn armor_stand_damage_filter_and_fall_immunity_follow_vanilla_tags() {
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("fall")),
+            ArmorStandDamage::Immune
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("mob_attack")),
+            ArmorStandDamage::Immune
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("drown")),
+            ArmorStandDamage::Immune
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("arrow")),
+            ArmorStandDamage::Kill
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("out_of_world")),
+            ArmorStandDamage::Kill
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("player_attack")),
+            ArmorStandDamage::Damage
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("in_fire")),
+            ArmorStandDamage::Ignite
+        );
+        assert_eq!(
+            armor_stand_damage_disposition(&DamageSource::new("on_fire")),
+            ArmorStandDamage::Damage
+        );
+
+        let stand = audit_mob(99101, 3, 0.0);
+        // Fall damage must leave armor stand untouched.
+        assert_eq!(
+            apply_mob_damage(
+                &stand,
+                50.0,
+                &DamageSource::new("fall"),
+                None,
+                MobDeathMode::Defer,
+            ),
+            None
+        );
+        assert_eq!(*lk(&stand.hp), 20.0);
+        // in_fire ignites for 5s without instant kill.
+        assert_eq!(
+            apply_mob_damage(
+                &stand,
+                1.0,
+                &DamageSource::new("in_fire"),
+                None,
+                MobDeathMode::Defer,
+            ),
+            None
+        );
+        assert_eq!(*lk(&stand.fire_ticks), 100);
+        // Arrow kills in one hit.
+        assert_eq!(
+            apply_mob_damage(
+                &stand,
+                2.0,
+                &DamageSource::new("arrow"),
+                None,
+                MobDeathMode::Defer,
+            ),
+            Some(0.0)
+        );
     }
 
     #[test]

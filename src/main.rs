@@ -369,15 +369,41 @@ fn mob_fall_distances() -> &'static Mutex<HashMap<i32, f32>> {
 }
 
 /// Vanilla `LivingEntity` types whose `causeFallDamage` is disabled either by
-/// a type override or by flight/controlled descent semantics. Numeric ids are
-/// the protocol ids in `ENTITY_REGISTRY_1211`.
+/// `#minecraft:fall_damage_immune` or by `EnderDragon`'s type override.
+/// Driven by the vanilla datapack tag when loaded, with a name-based fallback
+/// for unit tests that run without `datapacks/vanilla`.
 fn mob_fall_damage_immune(etype: i64) -> bool {
     if mod_entity_in_tag(etype, "minecraft:fall_damage_immune") {
         return true;
     }
+    let Some(spec) = entity_spec_by_id(etype) else {
+        return false;
+    };
+    let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
+    if short == "ender_dragon" {
+        return true;
+    }
+    if vanilla_datapack_loaded() {
+        return false;
+    }
     matches!(
-        etype,
-        0 | 6 | 7 | 8 | 12 | 15 | 19 | 31 | 45 | 57 | 67 | 72 | 75 | 76 | 88 | 96 | 119
+        short,
+        "allay"
+            | "bat"
+            | "bee"
+            | "blaze"
+            | "breeze"
+            | "cat"
+            | "chicken"
+            | "ghast"
+            | "iron_golem"
+            | "magma_cube"
+            | "ocelot"
+            | "parrot"
+            | "phantom"
+            | "shulker"
+            | "snow_golem"
+            | "wither"
     )
 }
 
@@ -498,6 +524,107 @@ fn mob_apply_fall_landing(
     }
 }
 
+/// Vanilla 1.21.1 `LivingEntity.travel` continuous per-tick gravity step:
+/// integrates downward velocity (`vy = (vy - 0.08) * 0.98`, clamped at terminal
+/// `-3.92` blocks/tick), collides via AABB `step_entity_move_dim`, accumulates
+/// fall distance in `mob_fall_distances()`, resets on fall-cancelling blocks or
+/// fluids, and routes landing damage through `mob_apply_fall_landing`.
+fn mob_gravity_step(
+    dim: DimId,
+    m: &Arc<Mob>,
+    mp: &mut (f64, f64, f64, f32, f32),
+) -> Option<((i32, i32, i32), f32)> {
+    // A mob in water or lava has its vertical motion owned by `LivingEntity.travel`
+    // (`mob_fluid_travel_tick`), so dry gravity does not run while submerged.
+    if mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
+    {
+        lk(&m.vel)[1] = 0.0;
+        mob_reset_fall_distance(m.eid);
+        return None;
+    }
+    let min_y = dim.min_y() as f64;
+    if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2) {
+        lk(&m.vel)[1] = 0.0;
+        let accumulated = {
+            let falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+            falls.get(&m.eid).copied().unwrap_or(0.0)
+        };
+        if accumulated > 0.0 {
+            let landing_pos = (mp.0.floor() as i32, (mp.1 - 0.2).floor() as i32, mp.2.floor() as i32);
+            mob_apply_fall_landing(m, dim, mp.0, mp.1, mp.2, 0.0, false);
+            return Some((landing_pos, accumulated));
+        }
+        mob_reset_fall_distance(m.eid);
+        return None;
+    }
+    // Never pull an entity out of the void indefinitely once below world floor - 64.
+    if mp.1 < min_y - 64.0 {
+        return None;
+    }
+    let (w, h) = mob_dimensions(m.etype);
+    let vy = {
+        let mut vel = lk(&m.vel);
+        let next_vy = ((vel[1] - 0.08) * 0.98).max(-3.92);
+        vel[1] = next_vy;
+        next_vy
+    };
+    let start_y = mp.1;
+    let (next_pos, res) = step_entity_move_dim(
+        dim,
+        [mp.0, mp.1, mp.2],
+        w,
+        h,
+        [0.0, vy, 0.0],
+        false,
+        0.0,
+    );
+    mp.1 = next_pos[1];
+    let descent = (start_y - mp.1).max(0.0) as f32;
+
+    // Check if the mob entered a fall-resetting block or fluid during this tick's step.
+    let bx = mp.0.floor() as i32;
+    let bz = mp.2.floor() as i32;
+    let scan_top = start_y.floor() as i32;
+    let scan_bottom = mp.1.floor() as i32;
+    let mut resets_fall = mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2);
+    if !resets_fall {
+        for yy in scan_bottom..=scan_top {
+            if mob_block_resets_fall_distance(block_at_dim(dim, bx, yy, bz)) {
+                resets_fall = true;
+                break;
+            }
+        }
+    }
+    if resets_fall {
+        lk(&m.vel)[1] = 0.0;
+        mob_reset_fall_distance(m.eid);
+        return None;
+    }
+
+    let landed = (res.delta[1] - vy).abs() > 1e-6
+        || mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2);
+    if landed {
+        lk(&m.vel)[1] = 0.0;
+        let prior = {
+            let falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+            falls.get(&m.eid).copied().unwrap_or(0.0)
+        };
+        let total_fall = prior + descent;
+        let landing_pos = (bx, (mp.1 - 0.2).floor() as i32, bz);
+        mob_apply_fall_landing(m, dim, mp.0, mp.1, mp.2, descent, false);
+        return Some((landing_pos, total_fall));
+    }
+
+    if descent > 0.0 {
+        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+        *falls.entry(m.eid).or_insert(0.0) += descent;
+    }
+    None
+}
+
+#[cfg(test)]
 fn mob_snap_y(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) -> Option<((i32, i32, i32), f32)> {
     let dim = m.dim;
     let min_y = dim.min_y();
@@ -6745,8 +6872,8 @@ fn live_mob_move(
                     mob_collide_move_dim(dim, mob, &mut pos, dx, dz);
                 }
             } else if !no_gravity {
-                if dim == DimId::Overworld {
-                    if let Some((landing_pos, fall)) = mob_snap_y(mob, &mut pos) {
+                if let Some((landing_pos, fall)) = mob_gravity_step(dim, mob, &mut pos) {
+                    if dim == DimId::Overworld {
                         drop(pos);
                         let landed = landing::cow_land(mob, landing_pos, fall);
                         pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -6754,8 +6881,6 @@ fn live_mob_move(
                             pos.1 += 1.0 / 16.0;
                         }
                     }
-                } else {
-                    mob_snap_y_dim(dim, mob, &mut pos);
                 }
             }
         }
@@ -9863,42 +9988,6 @@ fn mob_has_support_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     entity_collide_world_dim(dim, aabb, [0.0, -1e-4, 0.0], false, 0.0, &[]).vertical_collision_below
 }
 
-/// The non-Overworld `mob_snap_y`: sink the entity in quarter-block probes
-/// until its AABB rests on the dimension's own collision. Open descents move
-/// in bounded probes per tick while the fall accumulator carries the distance
-/// forward to the eventual landing.
-fn mob_snap_y_dim(dim: DimId, m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32)) {
-    let feet_state = block_at_dim(
-        dim,
-        mp.0.floor() as i32,
-        mp.1.floor() as i32,
-        mp.2.floor() as i32,
-    );
-    if mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
-        || mob_block_resets_fall_distance(feet_state)
-    {
-        mob_reset_fall_distance(m.eid);
-        return;
-    }
-    let start_y = mp.1;
-    let mut y = mp.1;
-    let limit = (dim.min_y() as f64).max(mp.1 - 8.0);
-    while y > limit && !mob_has_support_dim(dim, m.etype, mp.0, y, mp.2) {
-        y -= 0.25;
-    }
-    if mob_has_support_dim(dim, m.etype, mp.0, y, mp.2) {
-        let in_water = mob_in_water_dim(dim, m.etype, mp.0, y, mp.2)
-            || mob_in_lava_dim(dim, m.etype, mp.0, y, mp.2);
-        mob_apply_fall_landing(m, dim, mp.0, y, mp.2, (start_y - y) as f32, in_water);
-        mp.1 = y;
-    } else if y < start_y {
-        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
-        *falls.entry(m.eid).or_insert(0.0) += (start_y - y) as f32;
-        mp.1 = y;
-    }
-}
-
 fn mob_collide_move_dim(
     dim: DimId,
     m: &Arc<Mob>,
@@ -9914,7 +10003,7 @@ fn mob_collide_move_dim(
     mp.1 = next_pos[1];
     mp.2 = next_pos[2];
     if !res.stepped_up && !mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2) {
-        mob_snap_y_dim(dim, m, mp);
+        mob_gravity_step(dim, m, mp);
     }
 }
 

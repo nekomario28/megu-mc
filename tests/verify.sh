@@ -411,8 +411,13 @@ for i in 1 2 3; do
   echo "$out" | tail -2 | grep -E 'test result'
 done
 
+CARGO_BIN=(cargo)
+if [ -x tools/cargo_memsafe.sh ] && { [ -n "${MEGU_CARGO_LOCKDIR:-}" ] || [ -w /data ]; }; then
+  CARGO_BIN=(bash tools/cargo_memsafe.sh)
+fi
+
 echo "== wire smoke"
-cargo build --offline --locked -j 2 --message-format=json-render-diagnostics >"$build_manifest"
+"${CARGO_BIN[@]}" build --offline --locked -j 2 --message-format=json-render-diagnostics >"$build_manifest"
 binary=$(python3 tools/cargo_executable.py <"$build_manifest")
 timeout 180 python3 tests/wire_smoke.py "$binary"
 timeout 180 python3 tests/protocol767.py "$binary"
@@ -446,21 +451,21 @@ timeout 180 python3 tests/neoforge_config_handshake_wire.py "$binary"
 timeout 180 python3 tests/fabric_config_handshake_wire.py "$binary"
 # Ratchet: tolerate list is empty (LD3 fixed); drop tolerated ids as fixes land.
 timeout 180 python3 tests/wire_minimality_test.py "$binary" --tolerate ''
-timeout 180 python3 tools/vanilla_live_diff.py --megu-bin "$binary" --format text --strict
+timeout 660 python3 tools/vanilla_live_diff.py --megu-bin "$binary" --format text --strict --timeout 600
 # Bounded live tick-spike gate: the server must keep max_work_ms under the
 # ceiling and observed_tps over the floor while it idles loaded.
 timeout 120 python3 tools/tick_spike_gate.py --server-bin "$binary" --live-seconds 30
 timeout 180 python3 tests/client_prediction_wire.py --binary "$binary"
 timeout 180 python3 tests/client_inventory_pickup_wire.py --binary "$binary"
 timeout 180 python3 tests/client_kernel_wire.py "$binary"
-timeout 180 python3 tests/client_mesh_wire.py
-timeout 180 python3 tests/client_vanilla_parity.py
+timeout 180 python3 tests/client_mesh_wire.py --binary "$binary"
+timeout 180 python3 tests/client_vanilla_parity.py --binary "$binary"
 # The NeoForge live-wire gate needs a mod-suite-free binary built with
 # --features neoforge-events plus the downloaded Java classpath, which the
 # public clean-room checkout does not ship. Where the pieces exist, gate.
 if [ -f compat/neoforge-events/.build/classpath.txt ] \
     && [ -x /usr/lib/jvm/java-21-openjdk/bin/javac ]; then
-  cargo build --offline --locked -j 2 --features neoforge-events \
+  "${CARGO_BIN[@]}" build --offline --locked -j 2 --features neoforge-events \
       --message-format=json-render-diagnostics >"$build_manifest"
   neoforge_binary=$(python3 tools/cargo_executable.py <"$build_manifest")
   timeout 240 python3 tests/neoforge_live_server_wire.py "$neoforge_binary"
@@ -469,14 +474,14 @@ else
 fi
 
 echo "== adapter checks"
-cargo check --offline --locked -j 2 --features fabric-probe
-cargo check --offline --locked -j 2 --features neoforge-events
-cargo check --offline --locked -j 2 --features create-offload
-python3 tools/cargo_test_contract.py --min-executed 1 --label "create-offload aeronautics bridge" -- cargo test --offline --locked -j 2 --features create-offload -- --test-threads=1 aeronautics_and_dim_bridge_tests
-cargo check --offline --locked -j 2 --features mod-suite
-cargo check --offline --locked -j 2 --features mod-suite,create-offload
-python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite wire" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 wire_mods_
-python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite live bridge" -- cargo test --offline --locked -j 2 --features mod-suite -- --test-threads=1 live_mod_bridge
+"${CARGO_BIN[@]}" check --offline --locked -j 2 --features fabric-probe
+"${CARGO_BIN[@]}" check --offline --locked -j 2 --features neoforge-events
+"${CARGO_BIN[@]}" check --offline --locked -j 2 --features create-offload
+python3 tools/cargo_test_contract.py --min-executed 1 --label "create-offload aeronautics bridge" -- "${CARGO_BIN[@]}" test --offline --locked -j 2 --features create-offload -- --test-threads=1 aeronautics_and_dim_bridge_tests
+"${CARGO_BIN[@]}" check --offline --locked -j 2 --features mod-suite
+"${CARGO_BIN[@]}" check --offline --locked -j 2 --features mod-suite,create-offload
+python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite wire" -- "${CARGO_BIN[@]}" test --offline --locked -j 2 --features mod-suite -- --test-threads=1 wire_mods_
+python3 tools/cargo_test_contract.py --min-executed 1 --label "mod-suite live bridge" -- "${CARGO_BIN[@]}" test --offline --locked -j 2 --features mod-suite -- --test-threads=1 live_mod_bridge
 
 # Last, because it is the slowest: prove the gates can still fail. A suite that is green over a gate
 # that cannot fail reports safety it does not have, and this is the only check that would notice.

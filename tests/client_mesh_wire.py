@@ -192,9 +192,9 @@ class SkyAwareMeshWireClient(MeshWireClient):
         return pid, body
 
 
-def live_wire_e2e(lib):
-    binary=ROOT/"target/debug/megu"
-    check(binary.is_file(), "built target/debug/megu")
+def live_wire_e2e(lib, binary=None):
+    binary=Path(binary) if binary is not None else ROOT/"target/debug/megu"
+    check(binary.is_file(), f"built {binary}")
     with local_server(binary) as game:
         with SkyAwareMeshWireClient(game) as client:
             client.login(view=2)
@@ -312,12 +312,18 @@ def live_wire_e2e(lib):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Client mesh wire contract")
+    parser.add_argument("--binary", type=Path, default=None, help="path to megu server binary")
+    parser.add_argument("binary_pos", nargs="?", type=Path, default=None)
+    args = parser.parse_args()
+    binary = args.binary or args.binary_pos
     (ROOT/"target/tmp").mkdir(parents=True,exist_ok=True)
     lib=load_library()
     catalog=BlockCatalog()
     offline=offline_contract(lib,catalog)
     offline_light_update_contract(catalog)
-    live=live_wire_e2e(lib)
+    live=live_wire_e2e(lib, binary=binary)
     print("client_mesh_wire: PASS")
     print(f"offline: {offline}")
     print(f"live: {live}")

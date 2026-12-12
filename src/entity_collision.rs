@@ -552,7 +552,7 @@ fn mob_collide_move(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32), dx: f64, d
     mp.1 = next_pos[1];
     mp.2 = next_pos[2];
     if !res.stepped_up && !mob_has_support_dim(m.dim, m.etype, mp.0, mp.1, mp.2) {
-        mob_snap_y(m, mp);
+        mob_gravity_step(m.dim, m, mp);
     }
 }
 
