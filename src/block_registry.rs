@@ -2840,6 +2840,172 @@ impl BReg {
             .then(|| self.with_prop(state, "shape", shape))
     }
 
+    /// `!Shapes.joinIsNotEmpty(testBox, faceShape, BooleanOp.ONLY_FIRST)`:
+    /// every sub-cell of `test` (`[tx0, tz0, tx1, tz1]`) is inside at least one rect.
+    pub(crate) fn rects_cover(rects: &[[f64; 4]], test: [f64; 4]) -> bool {
+        if rects.is_empty() {
+            return false;
+        }
+        let [tx0, tz0, tx1, tz1] = test;
+        let mut xs = Vec::with_capacity(rects.len() * 2 + 2);
+        let mut zs = Vec::with_capacity(rects.len() * 2 + 2);
+        xs.push(tx0);
+        xs.push(tx1);
+        zs.push(tz0);
+        zs.push(tz1);
+        for &[bx0, bz0, bx1, bz1] in rects {
+            if bx1 > tx0 + 1.0e-9 && bx0 < tx1 - 1.0e-9 && bz1 > tz0 + 1.0e-9 && bz0 < tz1 - 1.0e-9
+            {
+                xs.push(bx0.clamp(tx0, tx1));
+                xs.push(bx1.clamp(tx0, tx1));
+                zs.push(bz0.clamp(tz0, tz1));
+                zs.push(bz1.clamp(tz0, tz1));
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        zs.sort_by(|a, b| a.total_cmp(b));
+        for xw in xs.windows(2) {
+            if xw[1] - xw[0] <= 1.0e-9 {
+                continue;
+            }
+            let mx = 0.5 * (xw[0] + xw[1]);
+            for zw in zs.windows(2) {
+                if zw[1] - zw[0] <= 1.0e-9 {
+                    continue;
+                }
+                let mz = 0.5 * (zw[0] + zw[1]);
+                if !rects
+                    .iter()
+                    .any(|&[bx0, bz0, bx1, bz1]| bx0 <= mx && mx <= bx1 && bz0 <= mz && mz <= bz1)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn wall_exception_for_connection(&self, state: u32) -> bool {
+        let name = self.name_of(state);
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        name.ends_with("_leaves")
+            || matches!(
+                bare,
+                "barrier" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "pumpkin"
+            )
+            || self.in_tag(state, "minecraft:shulker_boxes")
+    }
+
+    fn wall_connects_to(&self, neighbor: u32, direction_toward_neighbor: u8) -> bool {
+        let opposite = direction_toward_neighbor ^ 1;
+        let sturdy = self.is_face_sturdy(neighbor, opposite, Support::Full);
+        let name = self.name_of(neighbor);
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        let fence_gate = bare.ends_with("_fence_gate")
+            && match self.get_prop(neighbor, "facing").as_deref() {
+                Some("north" | "south") => matches!(opposite, 4 | 5),
+                Some("west" | "east") => matches!(opposite, 2 | 3),
+                _ => false,
+            };
+        self.in_tag(neighbor, "minecraft:walls")
+            || (!self.wall_exception_for_connection(neighbor) && sturdy)
+            || bare.ends_with("_pane")
+            || bare == "iron_bars"
+            || fence_gate
+    }
+
+    /// Full vanilla `WallBlock.updateShape`.
+    pub(crate) fn wall_after_neighbor(
+        &self,
+        state: u32,
+        direction: u8,
+        neighbor: u32,
+        above_fn: impl FnOnce() -> u32,
+    ) -> u32 {
+        if direction == 0 {
+            return state;
+        }
+        let connected = |key: &str| self.get_prop(state, key).as_deref() != Some("none");
+        let (north, south, west, east, above) = if direction == 1 {
+            (
+                connected("north"),
+                connected("south"),
+                connected("west"),
+                connected("east"),
+                neighbor,
+            )
+        } else {
+            let north = if direction == 2 {
+                self.wall_connects_to(neighbor, 2)
+            } else {
+                connected("north")
+            };
+            let south = if direction == 3 {
+                self.wall_connects_to(neighbor, 3)
+            } else {
+                connected("south")
+            };
+            let west = if direction == 4 {
+                self.wall_connects_to(neighbor, 4)
+            } else {
+                connected("west")
+            };
+            let east = if direction == 5 {
+                self.wall_connects_to(neighbor, 5)
+            } else {
+                connected("east")
+            };
+            (north, south, west, east, above_fn())
+        };
+        let rects: Vec<[f64; 4]> = self
+            .collision_boxes(above)
+            .filter(|(min, max)| min[1] <= 1.0e-7 && max[1] > 1.0e-7)
+            .map(|(min, max)| [min[0], min[2], max[0], max[2]])
+            .collect();
+        let side_val = |want: bool, t: [f64; 4]| -> &'static str {
+            if !want {
+                "none"
+            } else if Self::rects_cover(&rects, t) {
+                "tall"
+            } else {
+                "low"
+            }
+        };
+        let n_val = side_val(north, [7.0 / 16.0, 0.0, 9.0 / 16.0, 9.0 / 16.0]);
+        let s_val = side_val(south, [7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 1.0]);
+        let w_val = side_val(west, [0.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0]);
+        let e_val = side_val(east, [7.0 / 16.0, 7.0 / 16.0, 1.0, 9.0 / 16.0]);
+
+        let above_wall_up = (self.name_of(above).ends_with("_wall")
+            || self.in_tag(above, "minecraft:walls"))
+            && self.get_prop(above, "up").as_deref() == Some("true");
+        let up_val = if above_wall_up {
+            true
+        } else {
+            let n_none = n_val == "none";
+            let s_none = s_val == "none";
+            let w_none = w_val == "none";
+            let e_none = e_val == "none";
+            let raise = (n_none && s_none && w_none && e_none)
+                || (n_none != s_none)
+                || (w_none != e_none);
+            if raise {
+                true
+            } else if (n_val == "tall" && s_val == "tall") || (w_val == "tall" && e_val == "tall")
+            {
+                false
+            } else {
+                self.in_tag(above, "minecraft:wall_post_override")
+                    || Self::rects_cover(&rects, [7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0])
+            }
+        };
+        let mut next = self.with_prop(state, "north", n_val);
+        next = self.with_prop(next, "south", s_val);
+        next = self.with_prop(next, "west", w_val);
+        next = self.with_prop(next, "east", e_val);
+        self.with_prop(next, "up", if up_val { "true" } else { "false" })
+    }
+
     /// `StructurePiece.SHAPE_CHECK_BLOCKS`: the blocks whose `placeBlock` marks the
     /// cell with `ChunkAccess.markPosForPostprocessing`, so the owning chunk's
     /// `LevelChunk.postProcessGeneration` recomputes the connection shape when it is

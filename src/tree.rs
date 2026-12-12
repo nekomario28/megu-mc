@@ -2991,9 +2991,9 @@ fn update_tree_edge_outside(
         }
     }
     if name.ends_with("_wall") || reg.in_tag(state, "minecraft:walls") {
-        let next = crate::structure_template::wall_update_shape(
-            reg, state, direction, neighbor, ctx, pos,
-        );
+        let next = reg.wall_after_neighbor(state, direction, neighbor, || {
+            ctx.get(pos.0, pos.1.wrapping_add(1), pos.2)
+        });
         return (next != state).then_some(next);
     }
     reg.connection_after_neighbor(state, neighbor, 0, direction)
