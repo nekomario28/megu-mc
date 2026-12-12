@@ -54,7 +54,10 @@ public final class ShimCheck {
         "net/neoforged/neoforge/energy/EnergyStorage#receiveEnergy",
         "net/neoforged/neoforge/energy/EnergyStorage#extractEnergy",
         "net/neoforged/neoforge/fluids/capability/templates/FluidTank#fill",
-        "net/neoforged/neoforge/fluids/capability/templates/FluidTank#drain");
+        "net/neoforged/neoforge/fluids/capability/templates/FluidTank#drain",
+        "net/minecraft/world/entity/LivingEntity#heal",
+        "net/minecraft/world/entity/LivingEntity#hurt",
+        "net/minecraft/world/inventory/AbstractContainerMenu#broadcastChanges");
     private static final Set<String> REJECTED_INJECTIONS = Set.of(
         "Redirect", "Overwrite", "ModifyVariable", "ModifyArg", "ModifyConstant", "ModifyExpressionValue",
         "WrapOperation", "ModifyReturnValue", "WrapWithCondition");

@@ -627,6 +627,214 @@ public final class Nf10MxRunner {
         self.assertEqual(run_proc.returncode, 0, run_proc.stdout + run_proc.stderr)
         self.assertIn("MX_RESULT=0,100,10,8", run_proc.stdout)
 
+    def test_nf11_living_menu_recipe_loot_facades(self):
+        nf11_mod_src = """package nf11;
+import java.util.List;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.SimpleContainerData;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.RecipeSerializer;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.LootPool;
+import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.neoforged.fml.common.Mod;
+
+@Mod("nf11probe")
+public final class Nf11Mod {
+    public static final RecipeType<GrindRecipe> GRIND_TYPE =
+        RecipeType.simple(ResourceLocation.fromNamespaceAndPath("nf11probe", "grind"));
+    public static final RecipeSerializer<GrindRecipe> GRIND_SER = new RecipeSerializer<>() { };
+
+    public Nf11Mod() { }
+
+    public static final class TestMenu extends AbstractContainerMenu {
+        private final SimpleContainer box;
+        public TestMenu(MenuType<?> type, int id, Inventory inv, SimpleContainer box) {
+            super(type, id);
+            this.box = box;
+            addSlot(new Slot(box, 0, 8, 8));
+            addStandardInventorySlots(inv, 8, 84);
+            addDataSlots(new SimpleContainerData(2));
+        }
+        @Override public boolean stillValid(Player p) { return true; }
+        @Override public ItemStack quickMoveStack(Player p, int idx) { return getSlot(idx).getItem(); }
+    }
+
+    public static final class GrindRecipe implements Recipe<SingleRecipeInput> {
+        private final Ingredient in;
+        private final ItemStack out;
+        public GrindRecipe(Ingredient in, ItemStack out) { this.in = in; this.out = out; }
+        @Override public boolean matches(SingleRecipeInput input, Level level) { return in.test(input.item()); }
+        @Override public ItemStack assemble(SingleRecipeInput input) { return out.copy(); }
+        @Override public boolean canCraftInDimensions(int w, int h) { return true; }
+        @Override public ItemStack getResultItem() { return out.copy(); }
+        @Override public RecipeSerializer<?> getSerializer() { return GRIND_SER; }
+        @Override public RecipeType<?> getType() { return GRIND_TYPE; }
+        @Override public List<Ingredient> getIngredients() { return List.of(in); }
+    }
+
+    public static String runChecks() {
+        // 1. LivingEntity health, hurt (with S1-Mixin cancel on "immune"), heal, effects
+        Player p = new Player(1, "Steve");
+        boolean blocked = p.hurt(new DamageSource("immune"), 10.0F);
+        boolean hurtOk = p.hurt(new DamageSource("generic"), 6.0F);
+        p.heal(2.0F);
+        MobEffect speed = new MobEffect(true, 0x00FF00);
+        p.addEffect(new MobEffectInstance(speed, 200, 1));
+        boolean hasEff = p.hasEffect(speed);
+
+        // 2. AbstractContainerMenu + MenuType + SimpleMenuProvider + Inventory
+        Item ore = new Item(new Item.Properties());
+        Item dust = new Item(new Item.Properties());
+        SimpleContainer box = new SimpleContainer(1);
+        box.setItem(0, new ItemStack(ore, 4));
+        MenuType<TestMenu> menuType = new MenuType<>(
+            (cid, inv) -> new TestMenu(null, cid, inv, box), FeatureFlags.VANILLA_SET);
+        SimpleMenuProvider provider = new SimpleMenuProvider(
+            (cid, inv, pl) -> menuType.create(cid, inv), Component.literal("Grinder"));
+        AbstractContainerMenu menu = provider.createMenu(5, p.getInventory(), p);
+        int slotCount = menu.slots.size();
+        int boxCount = menu.getSlot(0).getItem().getCount();
+
+        // 3. RecipeManager + Ingredient + SingleRecipeInput
+        Level level = new Level(0);
+        GrindRecipe rec = new GrindRecipe(Ingredient.of(ore), new ItemStack(dust, 2));
+        level.getRecipeManager().addRecipe(
+            new RecipeHolder<>(ResourceLocation.fromNamespaceAndPath("nf11probe", "ore_to_dust"), rec));
+        var found = level.getRecipeManager().getRecipeFor(GRIND_TYPE, new SingleRecipeInput(new ItemStack(ore, 1)), level);
+        int recipeOut = found.map(h -> h.value().assemble(new SingleRecipeInput(new ItemStack(ore, 1))).getCount()).orElse(0);
+
+        // 4. LootTable + LootParams + LootPool
+        LootTable table = LootTable.of(LootPool.of(new ItemStack(dust, 3)));
+        LootParams params = new LootParams.Builder(level)
+            .withParameter(LootContextParams.THIS_ENTITY, p)
+            .withLuck(1.0F)
+            .create(LootContextParamSet.EMPTY);
+        List<ItemStack> drops = table.getRandomItems(params);
+        int dropCount = drops.size() == 1 ? drops.get(0).getCount() : -1;
+
+        return "NF11=" + blocked + "," + hurtOk + "," + (int) p.getHealth() + "," + hasEff
+            + "," + slotCount + "," + boxCount + "," + recipeOut + "," + dropCount;
+    }
+}
+"""
+        living_mx_src = """package nf11;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.LivingEntity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+@Mixin(LivingEntity.class)
+public class LivingHurtMixin {
+    @Inject(method = "hurt", at = @At("HEAD"), cancellable = true)
+    private void guardImmune(DamageSource src, float amount, CallbackInfoReturnable<Boolean> cir) {
+        if ("immune".equals(src.getMsgId())) {
+            cir.setReturnValue(false);
+        }
+    }
+}
+"""
+        nf11_toml = """modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="nf11probe"
+version="1.0.0"
+displayName="NF11 Probe"
+[[mixins]]
+config="nf11.mixins.json"
+[[dependencies.nf11probe]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.nf11probe]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1,1.22)"
+ordering="NONE"
+side="BOTH"
+"""
+        nf11_cfg = json.dumps({"package": "nf11", "mixins": ["LivingHurtMixin"]})
+        nf11_jar = build_jar(
+            self.root,
+            "nf11_probe",
+            self.cp,
+            {"nf11/Nf11Mod.java": nf11_mod_src, "nf11/LivingHurtMixin.java": living_mx_src},
+            {"META-INF/neoforge.mods.toml": nf11_toml, "nf11.mixins.json": nf11_cfg},
+        )
+        proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", self.cp, "net.megu.neoforge.ShimCheck",
+             "--json", "--surface", str(SURFACE), str(nf11_jar)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["status"], "COMPATIBLE")
+        self.assertEqual(report["jars"][0]["unsupportedSymbols"], [])
+        self.assertEqual(report["jars"][0]["reasons"], [])
+
+        runner_src = """package net.megu.neoforge;
+public final class Nf11Runner {
+    public static void main(String[] args) throws Exception {
+        Bootstrap.initialize(args[0]);
+        try {
+            ClassLoader cl = Bootstrap.instances().get("nf11probe").getClass().getClassLoader();
+            Class<?> modCls = Class.forName("nf11.Nf11Mod", true, cl);
+            System.out.println(modCls.getMethod("runChecks").invoke(null));
+        } finally {
+            Bootstrap.close();
+        }
+    }
+}
+"""
+        r_src = self.root / "nf11_runner/net/megu/neoforge/Nf11Runner.java"
+        r_src.parent.mkdir(parents=True, exist_ok=True)
+        r_src.write_text(runner_src)
+        r_cls = self.root / "nf11_runner_cls"
+        r_cls.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [str(tool_path(JAVA, "javac")), "-J-Xmx128m", "--release", "21", "-proc:none",
+             "-cp", self.cp, "-d", str(r_cls), str(r_src)],
+            check=True,
+        )
+        game = self.root / "game_nf11"
+        mods = game / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        (mods / nf11_jar.name).write_bytes(nf11_jar.read_bytes())
+        run_proc = subprocess.run(
+            [str(tool_path(JAVA, "java")), "-cp", os.pathsep.join([str(r_cls), self.cp]),
+             "net.megu.neoforge.Nf11Runner", str(game)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_proc.returncode, 0, run_proc.stdout + run_proc.stderr)
+        # blocked=false, hurtOk=true, health=20-6+2=16, hasEff=true, slots=1+36=37, boxCount=4, recipeOut=2, dropCount=3
+        self.assertIn("NF11=false,true,16,true,37,4,2,3", run_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

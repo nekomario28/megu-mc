@@ -112,7 +112,8 @@
         "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/BlockPos;)V",
         "getLevel()Lnet/minecraft/world/level/Level;",
         "getPosition()Lnet/minecraft/core/BlockPos;",
-        "sendSuccess(Lnet/minecraft/network/chat/Component;Z)V"
+        "sendSuccess(Lnet/minecraft/network/chat/Component;Z)V",
+        "getPlayer()Lnet/minecraft/server/level/ServerPlayer;"
       ],
       "fields": []
     },
@@ -306,7 +307,25 @@
         "getEid()I",
         "getName()Lnet/minecraft/network/chat/Component;",
         "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V",
-        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"
+        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;",
+        "getHealth()F",
+        "setHealth(F)V",
+        "getMaxHealth()F",
+        "setMaxHealth(F)V",
+        "heal(F)V",
+        "hurt(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+        "isAlive()Z",
+        "isDeadOrDying()Z",
+        "getMainHandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getOffhandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getItemInHand(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+        "setItemInHand(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;)Z",
+        "removeEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "hasEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "getEffect(Lnet/minecraft/world/effect/MobEffect;)Lnet/minecraft/world/effect/MobEffectInstance;",
+        "getActiveEffects()Ljava/util/Collection;",
+        "getInventory()Lnet/minecraft/world/entity/player/Inventory;"
       ],
       "fields": []
     },
@@ -330,7 +349,69 @@
     "net/minecraft/world/MenuProvider": {
       "methods": [
         "createMenu(IILnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;",
-        "getDisplayName()Lnet/minecraft/network/chat/Component;"
+        "getDisplayName()Lnet/minecraft/network/chat/Component;",
+        "createMenu(ILnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/SimpleContainer": {
+      "methods": [
+        "<init>(I)V",
+        "<init>([Lnet/minecraft/world/item/ItemStack;)V",
+        "getContainerSize()I",
+        "getMaxStackSize()I",
+        "getItem(I)Lnet/minecraft/world/item/ItemStack;",
+        "setItem(ILnet/minecraft/world/item/ItemStack;)V",
+        "canPlaceItem(ILnet/minecraft/world/item/ItemStack;)Z",
+        "removeItem(II)Lnet/minecraft/world/item/ItemStack;",
+        "clearContent()V",
+        "isEmpty()Z"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/SimpleMenuProvider": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/SimpleMenuProvider$MenuConstructor;Lnet/minecraft/network/chat/Component;)V",
+        "getDisplayName()Lnet/minecraft/network/chat/Component;",
+        "createMenu(ILnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/SimpleMenuProvider$MenuConstructor": {
+      "methods": [
+        "createMenu(ILnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/damagesource/DamageSource": {
+      "methods": [
+        "<init>(Ljava/lang/String;)V",
+        "<init>(Ljava/lang/String;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity;)V",
+        "getMsgId()Ljava/lang/String;",
+        "getDirectEntity()Lnet/minecraft/world/entity/Entity;",
+        "getEntity()Lnet/minecraft/world/entity/Entity;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/effect/MobEffect": {
+      "methods": [
+        "<init>()V",
+        "<init>(ZI)V",
+        "isBeneficial()Z",
+        "getColor()I"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/effect/MobEffectInstance": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/effect/MobEffect;I)V",
+        "<init>(Lnet/minecraft/world/effect/MobEffect;II)V",
+        "<init>(Lnet/minecraft/world/effect/MobEffect;IIZZ)V",
+        "getEffect()Lnet/minecraft/world/effect/MobEffect;",
+        "getDuration()I",
+        "getAmplifier()I",
+        "isAmbient()Z",
+        "isVisible()Z"
       ],
       "fields": []
     },
@@ -341,7 +422,25 @@
       "fields": []
     },
     "net/minecraft/world/entity/LivingEntity": {
-      "methods": [],
+      "methods": [
+        "getHealth()F",
+        "setHealth(F)V",
+        "getMaxHealth()F",
+        "setMaxHealth(F)V",
+        "heal(F)V",
+        "hurt(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+        "isAlive()Z",
+        "isDeadOrDying()Z",
+        "getMainHandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getOffhandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getItemInHand(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+        "setItemInHand(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;)Z",
+        "removeEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "hasEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "getEffect(Lnet/minecraft/world/effect/MobEffect;)Lnet/minecraft/world/effect/MobEffectInstance;",
+        "getActiveEffects()Ljava/util/Collection;"
+      ],
       "fields": []
     },
     "net/minecraft/world/entity/player/Inventory": {
@@ -351,9 +450,17 @@
         "setItem(ILnet/minecraft/world/item/ItemStack;)V",
         "getSelected()Lnet/minecraft/world/item/ItemStack;",
         "getSelectedSlot()I",
-        "getFreeSlot()I"
+        "getFreeSlot()I",
+        "<init>(Lnet/minecraft/world/entity/player/Player;)V",
+        "getPlayer()Lnet/minecraft/world/entity/player/Player;",
+        "getMaxStackSize()I",
+        "canPlaceItem(ILnet/minecraft/world/item/ItemStack;)Z",
+        "add(Lnet/minecraft/world/item/ItemStack;)Z"
       ],
-      "fields": []
+      "fields": [
+        "INVENTORY_SIZE:I",
+        "selected:I"
+      ]
     },
     "net/minecraft/world/entity/player/Player": {
       "methods": [
@@ -361,24 +468,48 @@
         "getEid()I",
         "getName()Lnet/minecraft/network/chat/Component;",
         "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V",
-        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"
+        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;",
+        "getInventory()Lnet/minecraft/world/entity/player/Inventory;",
+        "getHealth()F",
+        "setHealth(F)V",
+        "getMaxHealth()F",
+        "setMaxHealth(F)V",
+        "heal(F)V",
+        "hurt(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+        "isAlive()Z",
+        "isDeadOrDying()Z",
+        "getMainHandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getOffhandItem()Lnet/minecraft/world/item/ItemStack;",
+        "getItemInHand(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+        "setItemInHand(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;)Z",
+        "removeEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "hasEffect(Lnet/minecraft/world/effect/MobEffect;)Z",
+        "getEffect(Lnet/minecraft/world/effect/MobEffect;)Lnet/minecraft/world/effect/MobEffectInstance;",
+        "getActiveEffects()Ljava/util/Collection;"
       ],
       "fields": []
     },
     "net/minecraft/world/flag/FeatureFlag": {
-      "methods": [],
+      "methods": [
+        "name()Ljava/lang/String;"
+      ],
       "fields": []
     },
     "net/minecraft/world/flag/FeatureFlagSet": {
       "methods": [
-        "of(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;"
+        "of(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;",
+        "of([Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;",
+        "contains(Lnet/minecraft/world/flag/FeatureFlag;)Z",
+        "isEmpty()Z"
       ],
       "fields": []
     },
     "net/minecraft/world/flag/FeatureFlags": {
       "methods": [],
       "fields": [
-        "VANILLA_SET:Lnet/minecraft/world/flag/FeatureFlagSet;"
+        "VANILLA_SET:Lnet/minecraft/world/flag/FeatureFlagSet;",
+        "VANILLA:Lnet/minecraft/world/flag/FeatureFlag;"
       ]
     },
     "net/minecraft/world/inventory/AbstractContainerMenu": {
@@ -394,10 +525,13 @@
         "getCarried()Lnet/minecraft/world/item/ItemStack;",
         "setCarried(Lnet/minecraft/world/item/ItemStack;)V",
         "stillValid(Lnet/minecraft/world/entity/player/Player;)Z",
-        "quickMoveStack(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;"
+        "quickMoveStack(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;",
+        "getType()Lnet/minecraft/world/inventory/MenuType;",
+        "getItems()Ljava/util/List;"
       ],
       "fields": [
-        "containerId:I"
+        "containerId:I",
+        "slots:Ljava/util/List;"
       ]
     },
     "net/minecraft/world/inventory/ContainerData": {
@@ -413,13 +547,16 @@
         "get()I",
         "set(I)V",
         "forContainer(Lnet/minecraft/world/Container;I)Lnet/minecraft/world/inventory/DataSlot;",
-        "forContainerData(ILnet/minecraft/world/inventory/ContainerData;)Lnet/minecraft/world/inventory/DataSlot;"
+        "forContainerData(ILnet/minecraft/world/inventory/ContainerData;)Lnet/minecraft/world/inventory/DataSlot;",
+        "standalone()Lnet/minecraft/world/inventory/DataSlot;"
       ],
       "fields": []
     },
     "net/minecraft/world/inventory/MenuType": {
       "methods": [
-        "<init>(Lnet/minecraft/world/inventory/MenuType$MenuSupplier;Lnet/minecraft/world/flag/FeatureFlagSet;)V"
+        "<init>(Lnet/minecraft/world/inventory/MenuType$MenuSupplier;Lnet/minecraft/world/flag/FeatureFlagSet;)V",
+        "create(ILnet/minecraft/world/entity/player/Inventory;)Lnet/minecraft/world/inventory/AbstractContainerMenu;",
+        "requiredFeatures()Lnet/minecraft/world/flag/FeatureFlagSet;"
       ],
       "fields": []
     },
@@ -429,9 +566,24 @@
       ],
       "fields": []
     },
+    "net/minecraft/world/inventory/SimpleContainerData": {
+      "methods": [
+        "<init>(I)V",
+        "get(I)I",
+        "set(II)V",
+        "getCount()I"
+      ],
+      "fields": []
+    },
     "net/minecraft/world/inventory/Slot": {
       "methods": [
-        "<init>(Lnet/minecraft/world/Container;III)V"
+        "<init>(Lnet/minecraft/world/Container;III)V",
+        "getItem()Lnet/minecraft/world/item/ItemStack;",
+        "set(Lnet/minecraft/world/item/ItemStack;)V",
+        "hasItem()Z",
+        "mayPlace(Lnet/minecraft/world/item/ItemStack;)Z",
+        "getMaxStackSize()I",
+        "setChanged()V"
       ],
       "fields": [
         "container:Lnet/minecraft/world/Container;",
@@ -479,6 +631,77 @@
         "EMPTY:Lnet/minecraft/world/item/ItemStack;"
       ]
     },
+    "net/minecraft/world/item/crafting/Ingredient": {
+      "methods": [
+        "of()Lnet/minecraft/world/item/crafting/Ingredient;",
+        "of([Lnet/minecraft/world/level/ItemLike;)Lnet/minecraft/world/item/crafting/Ingredient;",
+        "of([Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/crafting/Ingredient;",
+        "getItems()[Lnet/minecraft/world/item/ItemStack;",
+        "isEmpty()Z",
+        "test(Lnet/minecraft/world/item/ItemStack;)Z"
+      ],
+      "fields": [
+        "EMPTY:Lnet/minecraft/world/item/crafting/Ingredient;"
+      ]
+    },
+    "net/minecraft/world/item/crafting/Recipe": {
+      "methods": [
+        "matches(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z",
+        "assemble(Lnet/minecraft/world/item/crafting/RecipeInput;)Lnet/minecraft/world/item/ItemStack;",
+        "canCraftInDimensions(II)Z",
+        "getResultItem()Lnet/minecraft/world/item/ItemStack;",
+        "getSerializer()Lnet/minecraft/world/item/crafting/RecipeSerializer;",
+        "getType()Lnet/minecraft/world/item/crafting/RecipeType;",
+        "getIngredients()Ljava/util/List;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/RecipeHolder": {
+      "methods": [
+        "<init>(Lnet/minecraft/resources/ResourceLocation;Lnet/minecraft/world/item/crafting/Recipe;)V",
+        "id()Lnet/minecraft/resources/ResourceLocation;",
+        "value()Lnet/minecraft/world/item/crafting/Recipe;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/RecipeInput": {
+      "methods": [
+        "getItem(I)Lnet/minecraft/world/item/ItemStack;",
+        "size()I",
+        "isEmpty()Z"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/RecipeManager": {
+      "methods": [
+        "<init>()V",
+        "addRecipe(Lnet/minecraft/world/item/crafting/RecipeHolder;)V",
+        "byKey(Lnet/minecraft/resources/ResourceLocation;)Ljava/util/Optional;",
+        "getRecipes()Ljava/util/Collection;",
+        "getAllRecipesFor(Lnet/minecraft/world/item/crafting/RecipeType;)Ljava/util/List;",
+        "getRecipeFor(Lnet/minecraft/world/item/crafting/RecipeType;Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Ljava/util/Optional;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/RecipeSerializer": {
+      "methods": [],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/RecipeType": {
+      "methods": [
+        "simple(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/world/item/crafting/RecipeType;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/crafting/SingleRecipeInput": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/item/ItemStack;)V",
+        "item()Lnet/minecraft/world/item/ItemStack;",
+        "getItem(I)Lnet/minecraft/world/item/ItemStack;",
+        "size()I"
+      ],
+      "fields": []
+    },
     "net/minecraft/world/level/ItemLike": {
       "methods": [
         "asItem()Lnet/minecraft/world/item/Item;"
@@ -494,7 +717,8 @@
         "dimension()Lnet/minecraft/resources/ResourceKey;",
         "getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
         "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z",
-        "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V"
+        "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V",
+        "getRecipeManager()Lnet/minecraft/world/item/crafting/RecipeManager;"
       ],
       "fields": [
         "OVERWORLD:Lnet/minecraft/resources/ResourceKey;",
@@ -571,6 +795,85 @@
         "FLOWING_WATER:Lnet/minecraft/world/level/material/Fluid;",
         "LAVA:Lnet/minecraft/world/level/material/Fluid;",
         "FLOWING_LAVA:Lnet/minecraft/world/level/material/Fluid;"
+      ]
+    },
+    "net/minecraft/world/level/storage/loot/LootContext": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/storage/loot/LootParams;)V",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getLuck()F",
+        "hasParam(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Z",
+        "getParam(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;",
+        "getParamOrNull(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/storage/loot/LootParams": {
+      "methods": [
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getLuck()F",
+        "hasParam(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Z",
+        "getParameter(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;",
+        "getOptionalParameter(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/storage/loot/LootParams$Builder": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/Level;)V",
+        "withParameter(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;",
+        "withOptionalParameter(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;",
+        "withLuck(F)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;",
+        "create(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParamSet;)Lnet/minecraft/world/level/storage/loot/LootParams;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/storage/loot/LootPool": {
+      "methods": [
+        "<init>(Ljava/util/List;)V",
+        "of([Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/level/storage/loot/LootPool;",
+        "addRandomItems(Ljava/util/function/Consumer;Lnet/minecraft/world/level/storage/loot/LootContext;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/storage/loot/LootTable": {
+      "methods": [
+        "<init>(Ljava/util/List;)V",
+        "<init>(Lnet/minecraft/resources/ResourceLocation;Ljava/util/List;)V",
+        "of([Lnet/minecraft/world/level/storage/loot/LootPool;)Lnet/minecraft/world/level/storage/loot/LootTable;",
+        "getLootTableId()Lnet/minecraft/resources/ResourceLocation;",
+        "getRandomItems(Lnet/minecraft/world/level/storage/loot/LootParams;)Ljava/util/List;",
+        "getRandomItems(Lnet/minecraft/world/level/storage/loot/LootParams;Ljava/util/function/Consumer;)V"
+      ],
+      "fields": [
+        "EMPTY:Lnet/minecraft/world/level/storage/loot/LootTable;"
+      ]
+    },
+    "net/minecraft/world/level/storage/loot/parameters/LootContextParam": {
+      "methods": [
+        "<init>(Lnet/minecraft/resources/ResourceLocation;)V",
+        "getName()Lnet/minecraft/resources/ResourceLocation;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/storage/loot/parameters/LootContextParamSet": {
+      "methods": [
+        "<init>(Ljava/util/Set;Ljava/util/Set;)V",
+        "getRequired()Ljava/util/Set;",
+        "getAllowed()Ljava/util/Set;"
+      ],
+      "fields": [
+        "EMPTY:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParamSet;"
+      ]
+    },
+    "net/minecraft/world/level/storage/loot/parameters/LootContextParams": {
+      "methods": [],
+      "fields": [
+        "THIS_ENTITY:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;",
+        "ORIGIN:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;",
+        "BLOCK_STATE:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;",
+        "TOOL:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;",
+        "DAMAGE_SOURCE:Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;"
       ]
     },
     "net/neoforged/api/distmarker/Dist": {

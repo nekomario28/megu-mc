@@ -8,6 +8,7 @@ import net.minecraft.world.entity.LivingEntity;
 public class Player extends LivingEntity {
     private final int eid;
     private final Component name;
+    private final Inventory inventory = new Inventory(this);
 
     public Player(int eid, String name) {
         this.eid = eid;
@@ -16,6 +17,7 @@ public class Player extends LivingEntity {
 
     public int getEid() { return eid; }
     public Component getName() { return name; }
+    public Inventory getInventory() { return inventory; }
     public void sendSystemMessage(Component message) {
         if (S1MixinRuntime.isActive()) {
             var ci = S1MixinRuntime.dispatchHead("net/minecraft/world/entity/player/Player",

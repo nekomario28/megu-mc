@@ -44,7 +44,32 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
+import java.util.List;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.RecipeSerializer;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.LootPool;
+import net.minecraft.world.level.storage.loot.LootTable;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSet;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluids;
 import net.neoforged.bus.api.IEventBus;
@@ -144,6 +169,75 @@ public final class DiffProbeMod {
                 Component.literal("nfmx blocked=" + blocked + " allowed=" + allowed), false);
             return 1;
         }));
+        event.getDispatcher().register(Commands.literal("nfliving").executes(ctx -> {
+            Player p = ctx.getSource().getPlayer();
+            p.hurt(new DamageSource("generic"), 4.0F);
+            p.heal(1.0F);
+            MobEffect regen = new MobEffect(true, 0xFF00AA);
+            p.addEffect(new MobEffectInstance(regen, 100, 0));
+            SimpleContainer box = new SimpleContainer(1);
+            Item token = new Item(new Item.Properties());
+            box.setItem(0, new ItemStack(token, 3));
+            MenuType<ProbeMenu> mt = new MenuType<>(
+                (cid, inv) -> new ProbeMenu(null, cid, inv, box), FeatureFlags.VANILLA_SET);
+            SimpleMenuProvider mp = new SimpleMenuProvider(
+                (cid, inv, pl) -> mt.create(cid, inv), Component.literal("Probe"));
+            AbstractContainerMenu menu = mp.createMenu(1, p.getInventory(), p);
+            ctx.getSource().sendSuccess(
+                Component.literal("nfliving hp=" + (int) p.getHealth() + " eff=" + p.hasEffect(regen)
+                    + " slots=" + menu.slots.size()), false);
+            return 1;
+        }));
+        event.getDispatcher().register(Commands.literal("nfloot").executes(ctx -> {
+            Item inItem = new Item(new Item.Properties());
+            Item outItem = new Item(new Item.Properties());
+            RecipeType<ProbeRecipe> rt = RecipeType.simple(
+                ResourceLocation.fromNamespaceAndPath("neoforge_diff_probe", "crush"));
+            RecipeSerializer<ProbeRecipe> rs = new RecipeSerializer<>() { };
+            ProbeRecipe recipe = new ProbeRecipe(Ingredient.of(inItem), new ItemStack(outItem, 2), rt, rs);
+            Level lvl = ctx.getSource().getLevel();
+            lvl.getRecipeManager().addRecipe(new RecipeHolder<>(
+                ResourceLocation.fromNamespaceAndPath("neoforge_diff_probe", "r1"), recipe));
+            int crafted = lvl.getRecipeManager()
+                .getRecipeFor(rt, new SingleRecipeInput(new ItemStack(inItem, 1)), lvl)
+                .map(h -> h.value().assemble(new SingleRecipeInput(new ItemStack(inItem, 1))).getCount())
+                .orElse(0);
+            LootTable table = LootTable.of(LootPool.of(new ItemStack(outItem, 5)));
+            LootParams lp = new LootParams.Builder(lvl)
+                .withParameter(LootContextParams.THIS_ENTITY, ctx.getSource().getPlayer())
+                .create(LootContextParamSet.EMPTY);
+            List<ItemStack> drops = table.getRandomItems(lp);
+            int dropCount = drops.size() == 1 ? drops.get(0).getCount() : -1;
+            ctx.getSource().sendSuccess(
+                Component.literal("nfloot crafted=" + crafted + " drop=" + dropCount), false);
+            return 1;
+        }));
+    }
+
+    private static final class ProbeMenu extends AbstractContainerMenu {
+        ProbeMenu(MenuType<?> type, int id, Inventory inv, SimpleContainer box) {
+            super(type, id);
+            addSlot(new Slot(box, 0, 8, 8));
+            addStandardInventorySlots(inv, 8, 84);
+        }
+        @Override public boolean stillValid(Player p) { return true; }
+        @Override public ItemStack quickMoveStack(Player p, int i) { return getSlot(i).getItem(); }
+    }
+
+    private static final class ProbeRecipe implements Recipe<SingleRecipeInput> {
+        private final Ingredient in;
+        private final ItemStack out;
+        private final RecipeType<ProbeRecipe> type;
+        private final RecipeSerializer<ProbeRecipe> ser;
+        ProbeRecipe(Ingredient in, ItemStack out, RecipeType<ProbeRecipe> type, RecipeSerializer<ProbeRecipe> ser) {
+            this.in = in; this.out = out; this.type = type; this.ser = ser;
+        }
+        @Override public boolean matches(SingleRecipeInput input, Level level) { return in.test(input.item()); }
+        @Override public ItemStack assemble(SingleRecipeInput input) { return out.copy(); }
+        @Override public boolean canCraftInDimensions(int w, int h) { return true; }
+        @Override public ItemStack getResultItem() { return out.copy(); }
+        @Override public RecipeSerializer<?> getSerializer() { return ser; }
+        @Override public RecipeType<?> getType() { return type; }
     }
 
     @SubscribeEvent
@@ -404,6 +498,18 @@ def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
                     "got_mx_msg": _await_msg(client, "nfmx blocked=0 allowed=200")
                 }
 
+                # LivingEntity + AbstractContainerMenu facades (NF-11)
+                client.send(0x04, string("nfliving"))
+                results["living_and_menu_surface"] = {
+                    "got_living_msg": _await_msg(client, "nfliving hp=17 eff=true slots=37")
+                }
+
+                # RecipeManager + LootTable facades (NF-11)
+                client.send(0x04, string("nfloot"))
+                results["recipe_and_loot_surface"] = {
+                    "got_loot_msg": _await_msg(client, "nfloot crafted=2 drop=5")
+                }
+
                 # Chat rewrite & cancel
                 client.chat("nfprobe-drop")
                 client.chat("hello world")
@@ -473,6 +579,8 @@ EXPECTED = {
     "fluid_energy_capabilities": {"got_cap_msg": True},
     "access_transformer": {"got_at_msg": True},
     "s1_mixin_extended_facades": {"got_mx_msg": True},
+    "living_and_menu_surface": {"got_living_msg": True},
+    "recipe_and_loot_surface": {"got_loot_msg": True},
     "chat_event": {"dropped_not_echoed": True, "rewritten_seen": True},
     "right_click_block_event": {"allowed_msg_seen": True, "canceled_resync_seen": True},
     "custom_payload_echo": {"values": [42, 43]},
