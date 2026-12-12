@@ -2775,6 +2775,12 @@ enum TextSurface {
     WorldSeedField,
     /// Multiplayer direct-connect field.
     ServerAddressField,
+    /// Command block editor command input field.
+    CommandBlockField,
+    /// Structure block editor name or seed field.
+    StructureBlockField,
+    /// Jigsaw block editor active text field.
+    JigsawBlockField,
 }
 
 /// The `ApplicationHandler` `EventLoop::run_app` drives.
@@ -8795,6 +8801,18 @@ impl GpuApp {
         if self.ui.screen == Screen::ModManager && self.ui.mod_manager.search_focused() {
             return Some(S::ModSearch);
         }
+        if self.ui.screen == Screen::CommandBlock && self.ui.command_block.command_field_active() {
+            return Some(S::CommandBlockField);
+        }
+        if self.ui.screen == Screen::StructureBlock
+            && (self.ui.structure_block.name_field_active()
+                || self.ui.structure_block.seed_field_active())
+        {
+            return Some(S::StructureBlockField);
+        }
+        if self.ui.screen == Screen::JigsawBlock && self.ui.jigsaw_block.focused_field().is_some() {
+            return Some(S::JigsawBlockField);
+        }
         None
     }
 
@@ -9221,6 +9239,25 @@ impl GpuApp {
             S::WorldNameField => self.ui.singleplayer.new_name.clone(),
             S::WorldSeedField => self.ui.singleplayer.seed_text.clone(),
             S::ServerAddressField => self.ui.multiplayer.address_text.clone(),
+            S::CommandBlockField => self.ui.command_block.command.clone(),
+            S::StructureBlockField => {
+                if self.ui.structure_block.seed_field_active() {
+                    self.ui.structure_block.seed.clone()
+                } else {
+                    self.ui.structure_block.name.clone()
+                }
+            }
+            S::JigsawBlockField => match self.ui.jigsaw_block.focused_field() {
+                Some(megu_ui::state::JigsawField::TargetPool) => {
+                    self.ui.jigsaw_block.target_pool.clone()
+                }
+                Some(megu_ui::state::JigsawField::Name) => self.ui.jigsaw_block.name.clone(),
+                Some(megu_ui::state::JigsawField::Target) => self.ui.jigsaw_block.target.clone(),
+                Some(megu_ui::state::JigsawField::FinalState) => {
+                    self.ui.jigsaw_block.final_state.clone()
+                }
+                None => String::new(),
+            },
         };
         (!text.is_empty()).then_some(text)
     }
@@ -9272,13 +9309,42 @@ impl GpuApp {
             S::RecipeOverlaySearch | S::RecipeSearch | S::ModSearch => {
                 self.clear_delegated_search(surface);
             }
-            S::FpsField | S::JoinField | S::WorldNameField | S::WorldSeedField
-            | S::ServerAddressField => {
+            S::FpsField
+            | S::JoinField
+            | S::WorldNameField
+            | S::WorldSeedField
+            | S::ServerAddressField
+            | S::CommandBlockField
+            | S::StructureBlockField
+            | S::JigsawBlockField => {
                 let len = match surface {
                     S::FpsField => self.ui.fps_field_text().chars().count(),
                     S::JoinField => self.ui.join_code_text.chars().count(),
                     S::WorldNameField => self.ui.singleplayer.new_name.chars().count(),
                     S::WorldSeedField => self.ui.singleplayer.seed_text.chars().count(),
+                    S::CommandBlockField => self.ui.command_block.command.chars().count(),
+                    S::StructureBlockField => {
+                        if self.ui.structure_block.seed_field_active() {
+                            self.ui.structure_block.seed.chars().count()
+                        } else {
+                            self.ui.structure_block.name.chars().count()
+                        }
+                    }
+                    S::JigsawBlockField => match self.ui.jigsaw_block.focused_field() {
+                        Some(megu_ui::state::JigsawField::TargetPool) => {
+                            self.ui.jigsaw_block.target_pool.chars().count()
+                        }
+                        Some(megu_ui::state::JigsawField::Name) => {
+                            self.ui.jigsaw_block.name.chars().count()
+                        }
+                        Some(megu_ui::state::JigsawField::Target) => {
+                            self.ui.jigsaw_block.target.chars().count()
+                        }
+                        Some(megu_ui::state::JigsawField::FinalState) => {
+                            self.ui.jigsaw_block.final_state.chars().count()
+                        }
+                        None => 0,
+                    },
                     _ => self.ui.multiplayer.address_text.chars().count(),
                 };
                 for _ in 0..len {
@@ -11126,26 +11192,23 @@ impl GpuApp {
         false
     }
 
-    /// `L` toggles the advancements overlay; vanilla announces the screen
+    /// `L` toggles the advancements screen; vanilla announces the screen
     /// through `seen_advancements` on open (`Some(tab)`) and close (`None`).
     fn toggle_advancements(&mut self) {
-        if self.advancements_open {
+        if self.ui.screen == Screen::Advancements {
+            self.ui.navigate(Screen::InGameHud);
+            if let Some(live) = &mut self.live {
+                live.seen_advancements(None);
+            }
+            self.maybe_regrab();
+        } else if self.advancements_open {
             self.advancements_open = false;
             if let Some(live) = &mut self.live {
                 live.seen_advancements(None);
             }
             self.maybe_regrab();
         } else {
-            self.advancements_open = true;
-            let tab = self.live.as_ref().and_then(|live| {
-                live.advancements_tab
-                    .clone()
-                    .or_else(|| live.advancements.keys().next().cloned())
-            });
-            if let Some(live) = &mut self.live {
-                live.seen_advancements(tab.as_deref());
-            }
-            self.set_cursor_grab(false);
+            self.dispatch_ui_action(&UiAction::ShowAdvancements);
         }
     }
 
@@ -12152,9 +12215,62 @@ impl GpuApp {
                     hit.cursor_in_block,
                     hit.inside,
                 );
-                // Starts (and swings) the held-item use for this hand.
-                live.begin_item_use(hand, true);
-                self.viewmodel_item_use_hand = hand;
+                // Vanilla opens client-side editor screens directly when right-clicking
+                // operator technical blocks (Command/Structure/Jigsaw) without sneaking.
+                let opened_block_editor = if !self.keys.down {
+                    let raw_name = live.block_name_at(hit.block_pos);
+                    let base_name = raw_name
+                        .split('[')
+                        .next()
+                        .unwrap_or(raw_name.as_str())
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(raw_name.as_str());
+                    match base_name {
+                        "command_block" => {
+                            let mut state = megu_ui::state::CommandBlockState::default();
+                            state.block_pos = hit.block_pos;
+                            state.mode = megu_ui::state::CommandBlockMode::Impulse;
+                            self.ui.open_command_block(state);
+                            true
+                        }
+                        "repeating_command_block" => {
+                            let mut state = megu_ui::state::CommandBlockState::default();
+                            state.block_pos = hit.block_pos;
+                            state.mode = megu_ui::state::CommandBlockMode::Repeat;
+                            self.ui.open_command_block(state);
+                            true
+                        }
+                        "chain_command_block" => {
+                            let mut state = megu_ui::state::CommandBlockState::default();
+                            state.block_pos = hit.block_pos;
+                            state.mode = megu_ui::state::CommandBlockMode::Chain;
+                            self.ui.open_command_block(state);
+                            true
+                        }
+                        "structure_block" => {
+                            let mut state = megu_ui::state::StructureBlockState::default();
+                            state.block_pos = hit.block_pos;
+                            self.ui.open_structure_block(state);
+                            true
+                        }
+                        "jigsaw" => {
+                            let mut state = megu_ui::state::JigsawBlockState::default();
+                            state.block_pos = hit.block_pos;
+                            self.ui.open_jigsaw_block(state);
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if opened_block_editor {
+                    self.set_cursor_grab(false);
+                } else {
+                    // Starts (and swings) the held-item use for this hand.
+                    live.begin_item_use(hand, true);
+                    self.viewmodel_item_use_hand = hand;
+                }
             }
             None => {
                 live.begin_item_use(hand, false);
@@ -16553,7 +16669,7 @@ impl GpuApp {
                 if self.close_container_surface() {
                     return;
                 }
-                if self.advancements_open {
+                if self.advancements_open || self.ui.screen == Screen::Advancements {
                     self.toggle_advancements();
                     return;
                 }

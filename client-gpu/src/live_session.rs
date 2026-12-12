@@ -11332,7 +11332,7 @@ impl LiveSession {
     /// falling back to the raw state id when the pack registry is absent.
     /// Dynamic mod state ids resolve their real `namespace:block` through
     /// the synced `MRS1` registry.
-    fn block_name_at(&self, pos: [i32; 3]) -> String {
+    pub(crate) fn block_name_at(&self, pos: [i32; 3]) -> String {
         self.world
             .get_block_state(pos[0], pos[1], pos[2])
             .map(|state| {
