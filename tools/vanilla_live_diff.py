@@ -5493,6 +5493,265 @@ def sc_ominous_and_trial_effects_1211_wire(ctx):
     return out
 
 
+def sc_fishing_bobber_cast_and_reel_wire(ctx):
+    """Casting a fishing_rod via C2S 0x39 spawns a fishing_bobber entity over
+    S2C 0x01 and reeling back in removes it over S2C 0x42."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command(f"tp {ctx.name} 102.0 80.0 4.0 0 0")
+        client.command(f"give {ctx.name} minecraft:fishing_rod 1")
+        client.send(0x2F, struct.pack(">h", 0))
+        time.sleep(wait)
+
+        b_fb = client.baseline()
+        client.send(0x39, vint(0) + vint(1) + struct.pack(">ff", 0.0, 0.0))
+        bobber_eid = None
+        bobber_etype = None
+        end = time.monotonic() + min(ctx.per_wait, 2.0)
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b_fb):
+                if pid == S2C_ADD_ENTITY:
+                    ae = parse_add_entity(body)
+                    if ae["entity_type"] == 129:
+                        bobber_eid = ae["entity_id"]
+                        bobber_etype = ae["entity_type"]
+            if bobber_etype is not None:
+                break
+            time.sleep(0.02)
+
+        bobber_removed = False
+        if bobber_eid is not None:
+            b_rm = client.baseline()
+            client.send(0x39, vint(0) + vint(2) + struct.pack(">ff", 0.0, 0.0))
+            end = time.monotonic() + min(ctx.per_wait, 2.0)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(b_rm):
+                    if pid == S2C_REMOVE_ENTITIES:
+                        if bobber_eid in parse_remove_entities(body):
+                            bobber_removed = True
+                if bobber_removed:
+                    break
+                time.sleep(0.02)
+    return {
+        "bobber_etype": bobber_etype,
+        "bobber_removed": bobber_removed,
+    }
+
+
+def sc_trial_keys_and_wolf_armor_items_1211_wire(ctx):
+    """1.20.5/1.21.1 items (breeze_rod, wolf_armor, armadillo_scute,
+    trial_key, ominous_trial_key) deliver their exact registry item IDs via
+    `/give`."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    items = [
+        "breeze_rod",
+        "wolf_armor",
+        "armadillo_scute",
+        "trial_key",
+        "ominous_trial_key",
+    ]
+    out = {f"{k}_item": None for k in items}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        for k in items:
+            client.command(f"clear {ctx.name}")
+            time.sleep(0.08 if ctx.settle >= 0.1 else 0.01)
+            base = client.baseline()
+            client.command(f"give {ctx.name} minecraft:{k} 1")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_CONTAINER_SET_SLOT:
+                        s = parse_container_set_slot(body)
+                        if s["item"] is not None:
+                            out[f"{k}_item"] = s["item"]
+                    elif pid == S2C_CONTAINER_SET_CONTENT:
+                        for s in parse_container_set_content(body)["slots"]:
+                            if s["item"] is not None:
+                                out[f"{k}_item"] = s["item"]
+                if out[f"{k}_item"] is not None:
+                    break
+                time.sleep(0.02)
+        client.command(f"clear {ctx.name}")
+    return out
+
+
+def sc_shulker_box_open_and_persist_wire(ctx):
+    """Quick-moving emeralds into a shulker_box (menu 20) persists across
+    close and reopen."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+
+    def open_sb(client, x, y, z):
+        b = client.baseline()
+        client.use_item_on(x, y, z, face=1)
+        screen = None
+        sid = 0
+        slots = []
+        end = time.monotonic() + ctx.per_wait
+        while time.monotonic() < end and client.disconnected is None:
+            for pid, body in client.events_since(b):
+                if pid == S2C_OPEN_SCREEN:
+                    screen = parse_open_screen(body)
+                elif pid == S2C_CONTAINER_SET_CONTENT and screen:
+                    c = parse_container_set_content(body)
+                    if c["window"] == screen["window"]:
+                        sid = c["state_id"]
+                        slots = c["slots"]
+            if screen is not None and slots:
+                break
+            time.sleep(0.02)
+        return screen, sid, slots
+
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"clear {ctx.name}")
+        client.command("fill 100 79 2 104 82 6 minecraft:air")
+        client.command("fill 100 79 2 104 79 6 minecraft:stone")
+        client.command("setblock 102 80 4 minecraft:shulker_box")
+        client.command(f"tp {ctx.name} 102.5 80.0 6.0")
+        client.command(f"give {ctx.name} minecraft:emerald 4")
+        time.sleep(wait)
+
+        sc1, sid1, _ = open_sb(client, 102, 80, 4)
+        if sc1:
+            _w8_quick_move(client, sc1["window"], sid1, 54)
+            time.sleep(wait)
+            client.close_container(sc1["window"])
+            time.sleep(wait * 0.6)
+
+        sc2, _, slots2 = open_sb(client, 102, 80, 4)
+        slot0 = (slots2[0]["count"], slots2[0]["item"]) if slots2 else None
+        if sc2:
+            client.close_container(sc2["window"])
+        client.command("setblock 102 80 4 minecraft:air")
+    return {
+        "shulker_menu": sc1["menu"] if sc1 else None,
+        "shulker_slot0_count": slot0[0] if slot0 else None,
+        "shulker_slot0_item": slot0[1] if slot0 else None,
+    }
+
+
+def sc_archaeology_and_sculk_blocks_wire(ctx):
+    """1.20/1.21 blocks (decorated_pot, chiseled_bookshelf, suspicious_sand,
+    calibrated_sculk_sensor) emit exact block-state IDs over S2C 0x09."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 104.5 80.0 6.5")
+        client.command("fill 103 79 4 106 81 4 minecraft:air")
+        client.command("fill 103 79 4 106 79 4 minecraft:stone")
+        time.sleep(wait)
+
+        def set_and_read(x, y, z, spec):
+            base = client.baseline()
+            client.command(f"setblock {x} {y} {z} {spec}")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_BLOCK_UPDATE:
+                        u = parse_block_update(body)
+                        if (u["x"], u["y"], u["z"]) == (x, y, z):
+                            return u["state"]
+                    elif pid == S2C_SECTION_BLOCKS_UPDATE:
+                        for u in parse_section_blocks_update(body):
+                            if (u["x"], u["y"], u["z"]) == (x, y, z):
+                                return u["state"]
+                time.sleep(0.02)
+            return None
+
+        pot_state = set_and_read(103, 80, 4, "minecraft:decorated_pot")
+        shelf_state = set_and_read(
+            104, 80, 4,
+            "minecraft:chiseled_bookshelf[facing=north,slot_0_occupied=true]")
+        sus_sand_state = set_and_read(
+            105, 80, 4, "minecraft:suspicious_sand[dusted=2]")
+        cal_sculk_state = set_and_read(
+            106, 80, 4,
+            "minecraft:calibrated_sculk_sensor[facing=north,sculk_sensor_phase=active]")
+        client.command("fill 103 80 4 106 80 4 minecraft:air")
+    return {
+        "pot_state": pot_state,
+        "shelf_state": shelf_state,
+        "sus_sand_state": sus_sand_state,
+        "cal_sculk_state": cal_sculk_state,
+    }
+
+
+def sc_armadillo_sniffer_camel_allay_wire(ctx):
+    """Summoning 1.19-1.21 mobs (armadillo, sniffer, camel, allay) emits their
+    exact Vanilla 1.21.1 entity-type IDs over S2C 0x01."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    mobs = [("armadillo", 2), ("sniffer", 95), ("camel", 14), ("allay", 0)]
+    out = {f"{m}_etype": None for m, _ in mobs}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 106.0 80.0 6.0")
+        for m, _ in mobs:
+            client.command(f"kill @e[type=minecraft:{m}]")
+        time.sleep(wait)
+
+        for i, (m, want_et) in enumerate(mobs):
+            base = client.baseline()
+            client.command(f"summon minecraft:{m} {106 + i}.0 80.0 8.0 {{NoAI:1b}}")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_ADD_ENTITY:
+                        et = parse_add_entity(body)["entity_type"]
+                        if et == want_et:
+                            out[f"{m}_etype"] = et
+                if out[f"{m}_etype"] is not None:
+                    break
+                time.sleep(0.02)
+        for m, _ in mobs:
+            client.command(f"kill @e[type=minecraft:{m}]")
+    return out
+
+
+def sc_display_and_interaction_entities_wire(ctx):
+    """Summoning display & interaction entities (item_display, block_display,
+    text_display, interaction) emits exact Vanilla 1.21.1 entity-type IDs."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    kinds = [
+        ("item_display", 59),
+        ("block_display", 9),
+        ("text_display", 105),
+        ("interaction", 56),
+    ]
+    out = {f"{k}_etype": None for k, _ in kinds}
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 108.0 80.0 6.0")
+        for k, _ in kinds:
+            client.command(f"kill @e[type=minecraft:{k}]")
+        time.sleep(wait)
+
+        for i, (k, want_et) in enumerate(kinds):
+            base = client.baseline()
+            client.command(f"summon minecraft:{k} {108 + i}.0 80.0 8.0")
+            end = time.monotonic() + min(ctx.per_wait, 1.5)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_ADD_ENTITY:
+                        et = parse_add_entity(body)["entity_type"]
+                        if et == want_et:
+                            out[f"{k}_etype"] = et
+                if out[f"{k}_etype"] is not None:
+                    break
+                time.sleep(0.02)
+        for k, _ in kinds:
+            client.command(f"kill @e[type=minecraft:{k}]")
+    return out
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -5875,6 +6134,29 @@ SCENARIOS = [
      sc_ominous_and_trial_effects_1211_wire,
      {"bad_omen": 30, "trial_omen": 33, "wind_charged": 35,
       "weaving": 36, "oozing": 37, "infested": 38}),
+    ("fishing_bobber_cast_and_reel_wire",
+     sc_fishing_bobber_cast_and_reel_wire,
+     {"bobber_etype": 129, "bobber_removed": True}),
+    ("trial_keys_and_wolf_armor_items_1211_wire",
+     sc_trial_keys_and_wolf_armor_items_1211_wire,
+     {"breeze_rod_item": 1332, "wolf_armor_item": 797,
+      "armadillo_scute_item": 796, "trial_key_item": 1328,
+      "ominous_trial_key_item": 1329}),
+    ("shulker_box_open_and_persist_wire",
+     sc_shulker_box_open_and_persist_wire,
+     {"shulker_menu": 20, "shulker_slot0_count": 4, "shulker_slot0_item": 806}),
+    ("archaeology_and_sculk_blocks_wire",
+     sc_archaeology_and_sculk_blocks_wire,
+     {"pot_state": 26583, "shelf_state": 2128,
+      "sus_sand_state": 115, "cal_sculk_state": 22418}),
+    ("armadillo_sniffer_camel_allay_wire",
+     sc_armadillo_sniffer_camel_allay_wire,
+     {"armadillo_etype": 2, "sniffer_etype": 95,
+      "camel_etype": 14, "allay_etype": 0}),
+    ("display_and_interaction_entities_wire",
+     sc_display_and_interaction_entities_wire,
+     {"item_display_etype": 59, "block_display_etype": 9,
+      "text_display_etype": 105, "interaction_etype": 56}),
 ]
 
 FLOAT_TOL = 1e-3

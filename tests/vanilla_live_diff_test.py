@@ -157,6 +157,22 @@ def _summon(text, session):
         etype = 116
     elif ":wither" in text:
         etype = 119
+    elif ":armadillo" in text:
+        etype = 2
+    elif ":sniffer" in text:
+        etype = 95
+    elif ":camel" in text:
+        etype = 14
+    elif ":allay" in text:
+        etype = 0
+    elif ":item_display" in text:
+        etype = 59
+    elif ":block_display" in text:
+        etype = 9
+    elif ":text_display" in text:
+        etype = 105
+    elif ":interaction" in text:
+        etype = 56
     else:
         return []
     name = None
@@ -398,7 +414,22 @@ def command_responses(text, session):
         if "crossbow" in text:
             session.held_crossbow = True
             session.crossbow_charged = False
-        give_item_id = 1093 if "mace" in text else 838
+        if "fishing_rod" in text:
+            session.held_fishing_rod = True
+            session.bobber_eid = None
+        give_item_id = 838
+        for item_tok, item_pid in (
+            ("mace", 1093),
+            ("breeze_rod", 1332),
+            ("wolf_armor", 797),
+            ("armadillo_scute", 796),
+            ("ominous_trial_key", 1329),
+            ("trial_key", 1328),
+            ("emerald", 806),
+        ):
+            if item_tok in text:
+                give_item_id = item_pid
+                break
         return [(0x15, b"\x00" + vld.vint(1) + struct.pack(">h", 36)
                  + _slot_body(give_item_id, 1)),
                 (0x6C, _translate_chat("commands.give.success.single",
@@ -412,6 +443,8 @@ def command_responses(text, session):
         session.held_trident = False
         session.held_crossbow = False
         session.crossbow_charged = False
+        session.held_fishing_rod = False
+        session.bobber_eid = None
         session.has_totem = False
         return [(0x6C, _translate_chat("commands.clear.success.single",
                                        ["1", vld.BOT_NAME]))]
@@ -618,6 +651,14 @@ def command_responses(text, session):
         return [(0x09, _pos_body(97, 80, 4) + vld.vint(26651))]
     if text == "setblock 98 80 4 minecraft:heavy_core":
         return [(0x09, _pos_body(98, 80, 4) + vld.vint(26683))]
+    if text == "setblock 103 80 4 minecraft:decorated_pot":
+        return [(0x09, _pos_body(103, 80, 4) + vld.vint(26583))]
+    if text == "setblock 104 80 4 minecraft:chiseled_bookshelf[facing=north,slot_0_occupied=true]":
+        return [(0x09, _pos_body(104, 80, 4) + vld.vint(2128))]
+    if text == "setblock 105 80 4 minecraft:suspicious_sand[dusted=2]":
+        return [(0x09, _pos_body(105, 80, 4) + vld.vint(115))]
+    if text == "setblock 106 80 4 minecraft:calibrated_sculk_sensor[facing=north,sculk_sensor_phase=active]":
+        return [(0x09, _pos_body(106, 80, 4) + vld.vint(22418))]
     if text.startswith("execute ") and text.endswith(" run seed"):
         return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
     if text.startswith("attribute ") and " modifier add " in text:
@@ -1054,6 +1095,14 @@ class MockServer:
                         window=31, menu=7, title_key="container.crafter")))
                     conn.sendall(_frame(0x13, _container_content_body(
                         window=31, slots=46)))
+                elif pos == (102, 80, 4):
+                    session.window = 32
+                    session.w8_menu = "shulker_box"
+                    slot0 = (806, 4) if getattr(session, "shulker_stored", False) else None
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=32, menu=20, title_key="container.shulkerBox")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=32, slots=63, slot0=slot0)))
                 else:
                     slot0 = None
                     if pos == (10, 80, -10):
@@ -1134,6 +1183,14 @@ class MockServer:
                         conn.sendall(_frame(0x01, _add_entity_body(995, 4)))
                 elif getattr(session, "held_trident", False):
                     pass
+                elif getattr(session, "held_fishing_rod", False):
+                    if getattr(session, "bobber_eid", None) is None:
+                        session.bobber_eid = 994
+                        conn.sendall(_frame(0x01, _add_entity_body(994, 129)))
+                    else:
+                        eid = session.bobber_eid
+                        session.bobber_eid = None
+                        conn.sendall(_frame(0x42, vld.vint(1) + vld.vint(eid)))
                 else:
                     conn.sendall(_frame(0x01, _add_entity_body(999, 97)))
             elif pid == 0x2D:                        # select_trade
@@ -1149,6 +1206,8 @@ class MockServer:
                     conn.sendall(_frame(0x15, bytes([win]) + vld.vint(2) + struct.pack(">h", 3) + _slot_body(877, 1)))
                 elif menu == "ender_chest_1":
                     session.ec_stored = True
+                elif menu == "shulker_box":
+                    session.shulker_stored = True
                 elif menu == "enchant":
                     conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 0, 7)))
                     conn.sendall(_frame(0x14, struct.pack(">Bhh", win, 1, 15)))
@@ -1446,7 +1505,13 @@ class DifferentialTest(unittest.TestCase):
             "trial_spawner_vault_heavy_core_1211_wire",
             "wither_and_warden_boss_summon_wire",
             "crafter_slot_toggle_1211_wire",
-            "ominous_and_trial_effects_1211_wire"])
+            "ominous_and_trial_effects_1211_wire",
+            "fishing_bobber_cast_and_reel_wire",
+            "trial_keys_and_wolf_armor_items_1211_wire",
+            "shulker_box_open_and_persist_wire",
+            "archaeology_and_sculk_blocks_wire",
+            "armadillo_sniffer_camel_allay_wire",
+            "display_and_interaction_entities_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1455,12 +1520,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 97)
-        self.assertEqual(report["total"], 97)
+        self.assertEqual(report["matched"], 103)
+        self.assertEqual(report["total"], 103)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 97, repr(report["results"]))
+        self.assertEqual(report["matched"], 103, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1478,7 +1543,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 93)
+        self.assertEqual(report["matched"], 99)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
