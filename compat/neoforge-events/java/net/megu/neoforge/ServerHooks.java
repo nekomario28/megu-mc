@@ -26,9 +26,15 @@ import net.neoforged.neoforge.common.damagesource.DamageContainer;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDamageEvent;
+import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
 /** Dispatches events against Java snapshots and returns mutations for the Rust host. */
 public final class ServerHooks {
     public static void land(int x, int y, int z, float distance) {
@@ -283,5 +289,30 @@ public final class ServerHooks {
 
     public static String dispatchRegisterCommandsEncoded() {
         return registerCommands().encode();
+    }
+
+    public static String dispatchRightClickBlockEncoded(int dim, int x, int y, int z, int state,
+                                                        int faceOrd, int handOrd,
+                                                        int playerEid, String playerName) {
+        requireHostDispatch();
+        Level level = new Level(MutationBuffer.requireDimension(dim));
+        BlockPos pos = new BlockPos(x, y, z);
+        level.snapshotBlock(pos, new BlockState(state));
+        Direction[] dirs = Direction.values();
+        Direction face = (faceOrd >= 0 && faceOrd < dirs.length) ? dirs[faceOrd] : Direction.UP;
+        InteractionHand hand = handOrd == 1 ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        return dispatch(new PlayerInteractEvent.RightClickBlock(
+            new ServerPlayer(playerEid, playerName), hand, pos, face, level, ItemStack.EMPTY)).encode();
+    }
+
+    public static String dispatchLivingDeathEncoded() {
+        requireHostDispatch();
+        return dispatch(new LivingDeathEvent(new HostLivingEntity())).encode();
+    }
+
+    public static String dispatchEntityJoinLevelEncoded(int dim, boolean loadedFromDisk) {
+        requireHostDispatch();
+        Level level = new Level(MutationBuffer.requireDimension(dim));
+        return dispatch(new EntityJoinLevelEvent(new Entity(), level, loadedFromDisk)).encode();
     }
 }

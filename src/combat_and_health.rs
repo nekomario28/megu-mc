@@ -9754,6 +9754,17 @@ pub(crate) fn apply_mob_damage(
     }
     mob_hurt_sound(mob);
     if next_hp <= 0.0 {
+        #[cfg(feature = "neoforge-events")]
+        if let Some(runtime) = crate::java_compat::NEOFORGE.get() {
+            if let Ok(outcome) = runtime.event(crate::java_compat::S1Event::LivingDeath) {
+                if outcome.canceled {
+                    *lk(&mob.hp) = 1.0;
+                    let health_meta = mob_health_metadata(mob.eid, 1.0);
+                    broadcast_seen_packet(mob.eid, 0x58, &health_meta);
+                    return Some(1.0);
+                }
+            }
+        }
         match death_mode {
             MobDeathMode::Kill(credit) => {
                 let (mx, my, mz, ..) = *lk(&mob.pos);

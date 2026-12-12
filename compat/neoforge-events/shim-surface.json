@@ -1,117 +1,1044 @@
 {
   "schema": "megu-neoforge-s0",
-  "target": {"minecraft": "1.21.1", "neoforge": "21.1.172", "fml": "4.0.39", "bus": "8.0.2"},
+  "target": {
+    "minecraft": "1.21.1",
+    "neoforge": "21.1.172",
+    "fml": "4.0.39",
+    "bus": "8.0.2"
+  },
   "classes": {
-    "net/minecraft/network/FriendlyByteBuf": {"methods": ["readVarInt()I", "writeVarInt(I)Lnet/minecraft/network/FriendlyByteBuf;", "readInt()I", "readBoolean()Z", "readUtf()Ljava/lang/String;", "readUtf(I)Ljava/lang/String;", "writeUtf(Ljava/lang/String;)Lnet/minecraft/network/FriendlyByteBuf;", "writeUtf(Ljava/lang/String;I)Lnet/minecraft/network/FriendlyByteBuf;", "readByteArray()[B", "readByteArray(I)[B", "writeByteArray([B)Lnet/minecraft/network/FriendlyByteBuf;", "readResourceKey(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;", "writeResourceLocation(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/network/FriendlyByteBuf;"], "fields": []},
-    "net/minecraft/network/RegistryFriendlyByteBuf": {"methods": ["readVarInt()I", "writeVarInt(I)Lnet/minecraft/network/FriendlyByteBuf;", "readInt()I", "readBoolean()Z", "readUtf()Ljava/lang/String;", "readUtf(I)Ljava/lang/String;", "writeUtf(Ljava/lang/String;)Lnet/minecraft/network/FriendlyByteBuf;", "writeUtf(Ljava/lang/String;I)Lnet/minecraft/network/FriendlyByteBuf;", "readByteArray()[B", "readByteArray(I)[B", "writeByteArray([B)Lnet/minecraft/network/FriendlyByteBuf;", "readResourceKey(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;", "writeResourceLocation(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/network/FriendlyByteBuf;"], "fields": []},
-    "net/minecraft/network/protocol/PacketFlow": {"methods": [], "fields": ["SERVERBOUND:Lnet/minecraft/network/protocol/PacketFlow;", "CLIENTBOUND:Lnet/minecraft/network/protocol/PacketFlow;"]},
-    "net/minecraft/network/codec/StreamCodec": {"methods": ["decode(Ljava/lang/Object;)Ljava/lang/Object;", "encode(Ljava/lang/Object;Ljava/lang/Object;)V", "of(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;", "ofMember(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;"], "fields": []},
-    "net/minecraft/network/codec/StreamDecoder": {"methods": ["decode(Ljava/lang/Object;)Ljava/lang/Object;"], "fields": []},
-    "net/minecraft/network/codec/StreamEncoder": {"methods": ["encode(Ljava/lang/Object;Ljava/lang/Object;)V"], "fields": []},
-    "net/minecraft/network/codec/StreamMemberEncoder": {"methods": ["encode(Ljava/lang/Object;Ljava/lang/Object;)V"], "fields": []},
-    "net/minecraft/network/protocol/common/custom/CustomPacketPayload": {"methods": ["type()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;", "codec(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;"], "fields": []},
-    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type": {"methods": ["<init>(Lnet/minecraft/resources/ResourceLocation;)V", "id()Lnet/minecraft/resources/ResourceLocation;"], "fields": []},
-    "net/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent": {"methods": ["registrar(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"], "fields": []},
-    "net/neoforged/neoforge/network/registration/PayloadRegistrar": {"methods": ["playToServer(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;", "playToClient(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;", "playBidirectional(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;", "versioned(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;", "configurationToClient(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;", "configurationToServer(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"], "fields": []},
-    "net/neoforged/neoforge/network/handling/IPayloadContext": {"methods": ["player()Lnet/minecraft/world/entity/player/Player;", "reply(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V", "handle(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V", "flow()Lnet/minecraft/network/protocol/PacketFlow;", "enqueueWork(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;", "enqueueWork(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;"], "fields": []},
-    "net/neoforged/neoforge/network/handling/IPayloadHandler": {"methods": ["handle(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;Lnet/neoforged/neoforge/network/handling/IPayloadContext;)V"], "fields": []},
-    "net/neoforged/neoforge/network/PacketDistributor": {"methods": ["sendToPlayer(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V", "sendToAllPlayers(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V"], "fields": []},
-    "net/minecraft/core/Direction": {"methods": [], "fields": ["DOWN:Lnet/minecraft/core/Direction;", "UP:Lnet/minecraft/core/Direction;", "NORTH:Lnet/minecraft/core/Direction;", "SOUTH:Lnet/minecraft/core/Direction;", "WEST:Lnet/minecraft/core/Direction;", "EAST:Lnet/minecraft/core/Direction;"]},
-    "net/neoforged/neoforge/capabilities/Capabilities": {"methods": [], "fields": []},
-    "net/neoforged/neoforge/capabilities/Capabilities$ItemHandler": {"methods": [], "fields": ["BLOCK:Lnet/neoforged/neoforge/capabilities/BlockCapability;"]},
-    "net/neoforged/neoforge/capabilities/BlockCapability": {"methods": ["getCapability(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;"], "fields": []},
-    "net/neoforged/neoforge/capabilities/IBlockCapabilityProvider": {"methods": ["getCapability(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;"], "fields": []},
-    "net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent": {"methods": ["registerBlock(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/neoforged/neoforge/capabilities/IBlockCapabilityProvider;[Lnet/minecraft/world/level/block/Block;)V", "isBlockRegistered(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/world/level/block/Block;)Z", "registerBlockEntity(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/neoforged/neoforge/capabilities/ICapabilityProvider;)V"], "fields": []},
-    "net/minecraft/world/level/block/entity/BlockEntity": {"methods": ["getLevel()Lnet/minecraft/world/level/Level;", "setChanged()V"], "fields": []},
-    "net/minecraft/world/level/block/entity/BlockEntityTicker": {"methods": ["tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;)V"], "fields": []},
-    "net/minecraft/world/level/block/entity/BlockEntityType": {"methods": ["<init>(Lnet/minecraft/resources/ResourceLocation;)V", "id()Lnet/minecraft/resources/ResourceLocation;"], "fields": []},
-    "net/neoforged/neoforge/capabilities/ICapabilityProvider": {"methods": ["getCapability(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"], "fields": []},
-    "net/minecraft/world/level/ItemLike": {"methods": ["asItem()Lnet/minecraft/world/item/Item;"], "fields": []},
-    "net/minecraft/world/item/ItemStack": {"methods": ["<init>(Lnet/minecraft/world/level/ItemLike;)V", "<init>(Lnet/minecraft/world/level/ItemLike;I)V", "isEmpty()Z", "getItem()Lnet/minecraft/world/item/Item;", "getCount()I", "setCount(I)V", "copy()Lnet/minecraft/world/item/ItemStack;", "copyWithCount(I)Lnet/minecraft/world/item/ItemStack;", "is(Lnet/minecraft/world/item/Item;)Z", "isSameItemSameComponents(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z"], "fields": ["EMPTY:Lnet/minecraft/world/item/ItemStack;"]},
-    "net/minecraft/world/Container": {"methods": ["getContainerSize()I", "getMaxStackSize()I", "getItem(I)Lnet/minecraft/world/item/ItemStack;", "setItem(ILnet/minecraft/world/item/ItemStack;)V", "canPlaceItem(ILnet/minecraft/world/item/ItemStack;)Z"], "fields": []},
-    "net/neoforged/neoforge/items/IItemHandler": {"methods": ["getSlots()I", "getStackInSlot(I)Lnet/minecraft/world/item/ItemStack;", "insertItem(ILnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;", "extractItem(IIZ)Lnet/minecraft/world/item/ItemStack;", "getSlotLimit(I)I", "isItemValid(ILnet/minecraft/world/item/ItemStack;)Z"], "fields": []},
-    "net/neoforged/neoforge/items/wrapper/InvWrapper": {"methods": ["<init>(Lnet/minecraft/world/Container;)V", "getSlots()I", "getStackInSlot(I)Lnet/minecraft/world/item/ItemStack;", "insertItem(ILnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;", "extractItem(IIZ)Lnet/minecraft/world/item/ItemStack;", "getSlotLimit(I)I", "isItemValid(ILnet/minecraft/world/item/ItemStack;)Z"], "fields": []},
-    "net/megu/neoforge/DirectBatchBridge": {"methods": ["register(Lnet/megu/neoforge/DirectBatchBridge$Activation;ILnet/megu/neoforge/DirectBatchBridge$Callback;)V", "registerBlockEntityTicker(ILnet/minecraft/world/level/block/entity/BlockEntityTicker;)V"], "fields": []},
-    "net/megu/neoforge/DirectBatchBridge$Activation": {"methods": [], "fields": ["ENTITY_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;", "BLOCK_ENTITY_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;", "CONTAINER:Lnet/megu/neoforge/DirectBatchBridge$Activation;", "SCHEDULED_BLOCK_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;"]},
-    "net/megu/neoforge/DirectBatchBridge$Callback": {"methods": ["tick(Lnet/megu/neoforge/DirectBatchBridge$TickContext;)V"], "fields": []},
-    "net/megu/neoforge/DirectBatchBridge$TickContext": {"methods": ["activation()Lnet/megu/neoforge/DirectBatchBridge$Activation;", "x()I", "y()I", "z()I", "state()I", "level()Lnet/minecraft/world/level/Level;", "entity()Lnet/megu/neoforge/DirectBatchBridge$EntityHandle;", "blockEntity()Lnet/megu/neoforge/DirectBatchBridge$BlockEntityHandle;", "redispatch()V", "setBlockIf(IIIII)V", "scheduleTick(IIIII)V", "containerSlotDelta(IIIIII)V", "sendSystemMessage(ILjava/lang/String;)V"], "fields": []},
-    "net/megu/neoforge/DirectBatchBridge$EntityHandle": {"methods": ["dim()I", "kind()I", "id()I", "generation()I"], "fields": []},
-    "net/megu/neoforge/DirectBatchBridge$BlockEntityHandle": {"methods": ["dim()I", "kind()I", "id()I", "generation()I", "getLevel()Lnet/minecraft/world/level/Level;", "setChanged()V", "dirty()Z"], "fields": []},
-    "net/minecraft/core/Holder": {"methods": ["value()Ljava/lang/Object;", "isBound()Z", "unwrapKey()Ljava/util/Optional;"], "fields": []},
-    "net/minecraft/core/Registry": {"methods": [], "fields": []},
-    "net/minecraft/core/registries/Registries": {"methods": [], "fields": ["BLOCK:Lnet/minecraft/resources/ResourceKey;", "BLOCK_ENTITY_TYPE:Lnet/minecraft/resources/ResourceKey;", "CREATIVE_MODE_TAB:Lnet/minecraft/resources/ResourceKey;", "DATA_COMPONENT_TYPE:Lnet/minecraft/resources/ResourceKey;", "DIMENSION:Lnet/minecraft/resources/ResourceKey;", "ENTITY_TYPE:Lnet/minecraft/resources/ResourceKey;", "FLUID:Lnet/minecraft/resources/ResourceKey;", "ITEM:Lnet/minecraft/resources/ResourceKey;", "MENU:Lnet/minecraft/resources/ResourceKey;", "MOB_EFFECT:Lnet/minecraft/resources/ResourceKey;", "PARTICLE_TYPE:Lnet/minecraft/resources/ResourceKey;", "POTION:Lnet/minecraft/resources/ResourceKey;", "RECIPE_SERIALIZER:Lnet/minecraft/resources/ResourceKey;", "RECIPE_TYPE:Lnet/minecraft/resources/ResourceKey;", "SOUND_EVENT:Lnet/minecraft/resources/ResourceKey;"]},
-    "net/minecraft/resources/ResourceLocation": {"methods": ["fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "parse(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "withDefaultNamespace(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "getNamespace()Ljava/lang/String;", "getPath()Ljava/lang/String;", "equals(Ljava/lang/Object;)Z", "hashCode()I", "toString()Ljava/lang/String;"], "fields": []},
-    "net/minecraft/resources/ResourceKey": {"methods": ["create(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;", "createRegistryKey(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;", "location()Lnet/minecraft/resources/ResourceLocation;", "registry()Lnet/minecraft/resources/ResourceLocation;", "toString()Ljava/lang/String;"], "fields": []},
-    "net/minecraft/world/level/block/Block": {"methods": ["<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"], "fields": []},
-    "net/minecraft/world/level/block/state/BlockBehaviour": {"methods": [], "fields": []},
-    "net/minecraft/world/level/block/state/BlockBehaviour$Properties": {"methods": ["of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"], "fields": []},
-    "net/minecraft/world/item/Item": {"methods": ["<init>(Lnet/minecraft/world/item/Item$Properties;)V", "asItem()Lnet/minecraft/world/item/Item;"], "fields": []},
-    "net/minecraft/world/item/Item$Properties": {"methods": ["<init>()V"], "fields": []},
-    "net/minecraft/world/item/BlockItem": {"methods": ["<init>(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", "getBlock()Lnet/minecraft/world/level/block/Block;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredRegister": {"methods": ["create(Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", "create(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", "createBlocks(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Blocks;", "createItems(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Items;", "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Lnet/neoforged/bus/api/IEventBus;)V", "getEntries()Ljava/util/Collection;", "getRegistryKey()Lnet/minecraft/resources/ResourceKey;", "getRegistryName()Lnet/minecraft/resources/ResourceLocation;", "getNamespace()Ljava/lang/String;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredRegister$Blocks": {"methods": ["register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "registerBlock(Ljava/lang/String;Ljava/util/function/Function;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "registerBlock(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "registerSimpleBlock(Ljava/lang/String;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "registerSimpleBlock(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredBlock;", "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Lnet/neoforged/bus/api/IEventBus;)V", "getEntries()Ljava/util/Collection;", "getRegistryKey()Lnet/minecraft/resources/ResourceKey;", "getRegistryName()Lnet/minecraft/resources/ResourceLocation;", "getNamespace()Ljava/lang/String;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredRegister$Items": {"methods": ["register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredItem;", "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerItem(Ljava/lang/String;Ljava/util/function/Function;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerItem(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleItem(Ljava/lang/String;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleItem(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleBlockItem(Ljava/lang/String;Ljava/util/function/Supplier;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleBlockItem(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleBlockItem(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;", "registerSimpleBlockItem(Lnet/minecraft/core/Holder;)Lnet/neoforged/neoforge/registries/DeferredItem;", "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;", "register(Lnet/neoforged/bus/api/IEventBus;)V", "getEntries()Ljava/util/Collection;", "getRegistryKey()Lnet/minecraft/resources/ResourceKey;", "getRegistryName()Lnet/minecraft/resources/ResourceLocation;", "getNamespace()Ljava/lang/String;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredHolder": {"methods": ["get()Ljava/lang/Object;", "value()Ljava/lang/Object;", "isBound()Z", "unwrapKey()Ljava/util/Optional;", "asOptional()Ljava/util/Optional;", "getId()Lnet/minecraft/resources/ResourceLocation;", "getKey()Lnet/minecraft/resources/ResourceKey;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredBlock": {"methods": ["get()Ljava/lang/Object;", "value()Ljava/lang/Object;", "isBound()Z", "unwrapKey()Ljava/util/Optional;", "asOptional()Ljava/util/Optional;", "getId()Lnet/minecraft/resources/ResourceLocation;", "getKey()Lnet/minecraft/resources/ResourceKey;"], "fields": []},
-    "net/neoforged/neoforge/registries/DeferredItem": {"methods": ["asItem()Lnet/minecraft/world/item/Item;", "get()Ljava/lang/Object;", "value()Ljava/lang/Object;", "isBound()Z", "unwrapKey()Ljava/util/Optional;", "asOptional()Ljava/util/Optional;", "getId()Lnet/minecraft/resources/ResourceLocation;", "getKey()Lnet/minecraft/resources/ResourceKey;"], "fields": []},
-    "net/neoforged/neoforge/registries/RegisterEvent": {"methods": ["getRegistryKey()Lnet/minecraft/resources/ResourceKey;", "register(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;Ljava/util/function/Supplier;)V", "register(Lnet/minecraft/resources/ResourceKey;Ljava/util/function/Consumer;)V"], "fields": []},
-    "net/neoforged/neoforge/registries/RegisterEvent$RegisterHelper": {"methods": ["register(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)V", "register(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)V"], "fields": []},
-    "net/minecraft/core/BlockPos": {"methods": ["<init>(III)V", "x()I", "y()I", "z()I", "getX()I", "getY()I", "getZ()I"], "fields": []},
-    "net/minecraft/world/entity/Entity": {"methods": ["<init>()V"], "fields": []},
-    "net/minecraft/world/entity/LivingEntity": {"methods": [], "fields": []},
-    "net/minecraft/network/chat/Component": {"methods": ["literal(Ljava/lang/String;)Lnet/minecraft/network/chat/Component;", "getString()Ljava/lang/String;", "<init>(Ljava/lang/String;)V"], "fields": []},
-    "net/minecraft/world/entity/player/Player": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V", "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"], "fields": []},
-    "net/minecraft/server/level/ServerPlayer": {"methods": ["<init>(ILjava/lang/String;)V", "getEid()I", "getName()Lnet/minecraft/network/chat/Component;", "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V", "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"], "fields": []},
-    "net/minecraft/commands/CommandSourceStack": {"methods": ["<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/BlockPos;)V", "getLevel()Lnet/minecraft/world/level/Level;", "getPosition()Lnet/minecraft/core/BlockPos;", "sendSuccess(Lnet/minecraft/network/chat/Component;Z)V"], "fields": []},
-    "net/minecraft/commands/CommandBuildContext": {"methods": ["<init>()V"], "fields": []},
-    "net/minecraft/commands/Commands": {"methods": ["literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;"], "fields": []},
-    "net/minecraft/commands/Commands$CommandSelection": {"methods": [], "fields": ["ALL:Lnet/minecraft/commands/Commands$CommandSelection;", "DEDICATED:Lnet/minecraft/commands/Commands$CommandSelection;", "INTEGRATED:Lnet/minecraft/commands/Commands$CommandSelection;"]},
-    "com/mojang/brigadier/Command": {"methods": ["run(Lcom/mojang/brigadier/context/CommandContext;)I"], "fields": []},
-    "com/mojang/brigadier/CommandDispatcher": {"methods": ["<init>()V", "register(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)Lcom/mojang/brigadier/tree/LiteralCommandNode;"], "fields": []},
-    "com/mojang/brigadier/builder/LiteralArgumentBuilder": {"methods": ["literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;", "getLiteral()Ljava/lang/String;", "executes(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;"], "fields": []},
-    "com/mojang/brigadier/context/CommandContext": {"methods": ["getSource()Ljava/lang/Object;"], "fields": []},
-    "com/mojang/brigadier/tree/LiteralCommandNode": {"methods": ["getLiteral()Ljava/lang/String;"], "fields": []},
-    "net/minecraft/world/level/Level": {"methods": ["getCapability(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Ljava/lang/Object;", "getCapability(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;", "<init>()V", "<init>(I)V", "dimension()Lnet/minecraft/resources/ResourceKey;", "getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;", "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z", "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V"], "fields": ["OVERWORLD:Lnet/minecraft/resources/ResourceKey;", "NETHER:Lnet/minecraft/resources/ResourceKey;", "END:Lnet/minecraft/resources/ResourceKey;"]},
-    "net/minecraft/world/level/LevelAccessor": {"methods": ["scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V"], "fields": []},
-    "net/minecraft/world/level/block/state/BlockState": {"methods": ["<init>()V", "<init>(I)V", "stateId()I"], "fields": []},
-    "net/neoforged/fml/common/Mod": {"methods": ["value()Ljava/lang/String;", "dist()[Lnet/neoforged/api/distmarker/Dist;"], "fields": []},
-    "net/neoforged/fml/common/EventBusSubscriber": {"methods": ["value()[Lnet/neoforged/api/distmarker/Dist;", "bus()Lnet/neoforged/fml/common/EventBusSubscriber$Bus;", "modid()Ljava/lang/String;"], "fields": []},
-    "net/neoforged/fml/common/EventBusSubscriber$Bus": {"methods": [], "fields": ["GAME:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;", "MOD:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;"]},
-    "net/neoforged/fml/ModContainer": {"methods": ["getModId()Ljava/lang/String;", "getNamespace()Ljava/lang/String;", "getEventBus()Lnet/neoforged/bus/api/IEventBus;"], "fields": []},
-    "net/neoforged/api/distmarker/Dist": {"methods": ["isClient()Z", "isDedicatedServer()Z"], "fields": ["CLIENT:Lnet/neoforged/api/distmarker/Dist;", "DEDICATED_SERVER:Lnet/neoforged/api/distmarker/Dist;"]},
-    "net/neoforged/api/distmarker/OnlyIn": {"methods": ["value()Lnet/neoforged/api/distmarker/Dist;", "_interface()Ljava/lang/Class;"], "fields": []},
-    "net/neoforged/neoforge/common/NeoForge": {"methods": [], "fields": ["EVENT_BUS:Lnet/neoforged/bus/api/IEventBus;"]},
-    "net/neoforged/neoforge/event/level/BlockEvent": {"methods": ["<init>(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V", "getPos()Lnet/minecraft/core/BlockPos;", "getState()Lnet/minecraft/world/level/block/state/BlockState;", "getLevel()Lnet/minecraft/world/level/LevelAccessor;"], "fields": []},
-    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent": {"methods": ["setCanceled(Z)V", "isCanceled()Z", "getPos()Lnet/minecraft/core/BlockPos;", "getState()Lnet/minecraft/world/level/block/state/BlockState;", "getLevel()Lnet/minecraft/world/level/LevelAccessor;", "getEntity()Lnet/minecraft/world/entity/Entity;", "getFallDistance()F", "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;FLnet/minecraft/world/entity/Entity;)V"], "fields": []},
-    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent": {"methods": ["<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/player/Player;)V", "getPlayer()Lnet/minecraft/world/entity/player/Player;", "getPos()Lnet/minecraft/core/BlockPos;", "getState()Lnet/minecraft/world/level/block/state/BlockState;", "getLevel()Lnet/minecraft/world/level/LevelAccessor;", "getExpToDrop()I", "setExpToDrop(I)V", "setCanceled(Z)V", "isCanceled()Z"], "fields": []},
-    "net/neoforged/neoforge/common/util/BlockSnapshot": {"methods": ["<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V", "getPos()Lnet/minecraft/core/BlockPos;", "getLevel()Lnet/minecraft/world/level/Level;", "getState()Lnet/minecraft/world/level/block/state/BlockState;", "getCurrentState()Lnet/minecraft/world/level/block/state/BlockState;"], "fields": []},
-    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent": {"methods": ["<init>(Lnet/neoforged/neoforge/common/util/BlockSnapshot;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V", "getPos()Lnet/minecraft/core/BlockPos;", "getState()Lnet/minecraft/world/level/block/state/BlockState;", "getLevel()Lnet/minecraft/world/level/LevelAccessor;", "getPlacedBlock()Lnet/minecraft/world/level/block/state/BlockState;", "getPlacedAgainst()Lnet/minecraft/world/level/block/state/BlockState;", "getBlockSnapshot()Lnet/neoforged/neoforge/common/util/BlockSnapshot;", "getEntity()Lnet/minecraft/world/entity/Entity;", "setCanceled(Z)V", "isCanceled()Z"], "fields": []},
-    "net/neoforged/neoforge/event/entity/player/PlayerEvent": {"methods": ["<init>(Lnet/minecraft/world/entity/player/Player;)V", "getEntity()Lnet/minecraft/world/entity/player/Player;"], "fields": []},
-    "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedInEvent": {"methods": ["<init>(Lnet/minecraft/world/entity/player/Player;)V", "getEntity()Lnet/minecraft/world/entity/player/Player;"], "fields": []},
-    "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedOutEvent": {"methods": ["<init>(Lnet/minecraft/world/entity/player/Player;)V", "getEntity()Lnet/minecraft/world/entity/player/Player;"], "fields": []},
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent": {"methods": ["getEntity()Lnet/minecraft/world/entity/LivingEntity;"], "fields": []},
-    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre": {"methods": ["getEntity()Lnet/minecraft/world/entity/LivingEntity;", "getOriginalDamage()F", "getNewDamage()F", "setNewDamage(F)V", "getContainer()Lnet/neoforged/neoforge/common/damagesource/DamageContainer;"], "fields": []},
-    "net/neoforged/neoforge/common/damagesource/DamageContainer": {"methods": ["getOriginalDamage()F", "getNewDamage()F", "setNewDamage(F)V"], "fields": []},
-    "net/neoforged/neoforge/event/tick/ServerTickEvent": {"methods": ["hasTime()Z"], "fields": []},
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre": {"methods": ["hasTime()Z"], "fields": []},
-    "net/neoforged/neoforge/event/tick/ServerTickEvent$Post": {"methods": ["hasTime()Z"], "fields": []},
-    "net/neoforged/neoforge/event/ServerChatEvent": {"methods": ["<init>(Lnet/minecraft/server/level/ServerPlayer;Ljava/lang/String;Lnet/minecraft/network/chat/Component;)V", "getPlayer()Lnet/minecraft/server/level/ServerPlayer;", "getUsername()Ljava/lang/String;", "getRawText()Ljava/lang/String;", "getMessage()Lnet/minecraft/network/chat/Component;", "setMessage(Lnet/minecraft/network/chat/Component;)V", "setCanceled(Z)V", "isCanceled()Z"], "fields": []},
-    "net/neoforged/neoforge/event/RegisterCommandsEvent": {"methods": ["<init>(Lcom/mojang/brigadier/CommandDispatcher;Lnet/minecraft/commands/Commands$CommandSelection;Lnet/minecraft/commands/CommandBuildContext;)V", "getDispatcher()Lcom/mojang/brigadier/CommandDispatcher;", "getCommandSelection()Lnet/minecraft/commands/Commands$CommandSelection;", "getBuildContext()Lnet/minecraft/commands/CommandBuildContext;"], "fields": []},
-    "net/neoforged/bus/api/IEventBus": {"methods": ["register(Ljava/lang/Object;)V", "unregister(Ljava/lang/Object;)V", "post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", "addListener(Ljava/util/function/Consumer;)V", "addListener(Ljava/lang/Class;Ljava/util/function/Consumer;)V", "addListener(Lnet/neoforged/bus/api/EventPriority;ZLjava/lang/Class;Ljava/util/function/Consumer;)V"], "fields": []},
-    "net/neoforged/bus/api/Event": {"methods": ["<init>()V"], "fields": []},
-    "net/neoforged/bus/api/SubscribeEvent": {"methods": ["priority()Lnet/neoforged/bus/api/EventPriority;", "receiveCanceled()Z"], "fields": []},
-    "net/neoforged/bus/api/EventPriority": {"methods": [], "fields": ["HIGHEST:Lnet/neoforged/bus/api/EventPriority;", "HIGH:Lnet/neoforged/bus/api/EventPriority;", "NORMAL:Lnet/neoforged/bus/api/EventPriority;", "LOW:Lnet/neoforged/bus/api/EventPriority;", "LOWEST:Lnet/neoforged/bus/api/EventPriority;"]},
-    "net/neoforged/bus/api/ICancellableEvent": {"methods": ["setCanceled(Z)V", "isCanceled()Z"], "fields": []},
-    "net/minecraft/world/inventory/AbstractContainerMenu": {"methods": ["<init>(Lnet/minecraft/world/inventory/MenuType;I)V", "addSlot(Lnet/minecraft/world/inventory/Slot;)Lnet/minecraft/world/inventory/Slot;", "addDataSlot(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;", "addDataSlots(Lnet/minecraft/world/inventory/ContainerData;)V", "addStandardInventorySlots(Lnet/minecraft/world/Container;II)V", "setData(II)V", "broadcastChanges()V", "getSlot(I)Lnet/minecraft/world/inventory/Slot;", "getCarried()Lnet/minecraft/world/item/ItemStack;", "setCarried(Lnet/minecraft/world/item/ItemStack;)V", "stillValid(Lnet/minecraft/world/entity/player/Player;)Z", "quickMoveStack(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;"], "fields": ["containerId:I"]},
-    "net/minecraft/world/inventory/MenuType": {"methods": ["<init>(Lnet/minecraft/world/inventory/MenuType$MenuSupplier;Lnet/minecraft/world/flag/FeatureFlagSet;)V"], "fields": []},
-    "net/minecraft/world/inventory/MenuType$MenuSupplier": {"methods": ["create(ILnet/minecraft/world/entity/player/Inventory;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"], "fields": []},
-    "net/minecraft/world/inventory/Slot": {"methods": ["<init>(Lnet/minecraft/world/Container;III)V"], "fields": ["container:Lnet/minecraft/world/Container;", "index:I", "x:I", "y:I"]},
-    "net/minecraft/world/inventory/DataSlot": {"methods": ["get()I", "set(I)V", "forContainer(Lnet/minecraft/world/Container;I)Lnet/minecraft/world/inventory/DataSlot;", "forContainerData(ILnet/minecraft/world/inventory/ContainerData;)Lnet/minecraft/world/inventory/DataSlot;"], "fields": []},
-    "net/minecraft/world/inventory/ContainerData": {"methods": ["get(I)I", "set(II)V", "getCount()I"], "fields": []},
-    "net/minecraft/world/MenuProvider": {"methods": ["createMenu(IILnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;", "getDisplayName()Lnet/minecraft/network/chat/Component;"], "fields": []},
-    "net/minecraft/world/entity/player/Inventory": {"methods": ["getContainerSize()I", "getItem(I)Lnet/minecraft/world/item/ItemStack;", "setItem(ILnet/minecraft/world/item/ItemStack;)V", "getSelected()Lnet/minecraft/world/item/ItemStack;", "getSelectedSlot()I", "getFreeSlot()I"], "fields": []},
-    "net/minecraft/world/flag/FeatureFlagSet": {"methods": ["of(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;"], "fields": []},
-    "net/minecraft/world/flag/FeatureFlags": {"methods": [], "fields": ["VANILLA_SET:Lnet/minecraft/world/flag/FeatureFlagSet;"]},
-    "net/minecraft/world/flag/FeatureFlag": {"methods": [], "fields": []}
+    "net/minecraft/network/FriendlyByteBuf": {
+      "methods": [
+        "readVarInt()I",
+        "writeVarInt(I)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readInt()I",
+        "readBoolean()Z",
+        "readUtf()Ljava/lang/String;",
+        "readUtf(I)Ljava/lang/String;",
+        "writeUtf(Ljava/lang/String;)Lnet/minecraft/network/FriendlyByteBuf;",
+        "writeUtf(Ljava/lang/String;I)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readByteArray()[B",
+        "readByteArray(I)[B",
+        "writeByteArray([B)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readResourceKey(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;",
+        "writeResourceLocation(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/network/FriendlyByteBuf;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/RegistryFriendlyByteBuf": {
+      "methods": [
+        "readVarInt()I",
+        "writeVarInt(I)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readInt()I",
+        "readBoolean()Z",
+        "readUtf()Ljava/lang/String;",
+        "readUtf(I)Ljava/lang/String;",
+        "writeUtf(Ljava/lang/String;)Lnet/minecraft/network/FriendlyByteBuf;",
+        "writeUtf(Ljava/lang/String;I)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readByteArray()[B",
+        "readByteArray(I)[B",
+        "writeByteArray([B)Lnet/minecraft/network/FriendlyByteBuf;",
+        "readResourceKey(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;",
+        "writeResourceLocation(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/network/FriendlyByteBuf;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/protocol/PacketFlow": {
+      "methods": [],
+      "fields": [
+        "SERVERBOUND:Lnet/minecraft/network/protocol/PacketFlow;",
+        "CLIENTBOUND:Lnet/minecraft/network/protocol/PacketFlow;"
+      ]
+    },
+    "net/minecraft/network/codec/StreamCodec": {
+      "methods": [
+        "decode(Ljava/lang/Object;)Ljava/lang/Object;",
+        "encode(Ljava/lang/Object;Ljava/lang/Object;)V",
+        "of(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;",
+        "ofMember(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/codec/StreamDecoder": {
+      "methods": [
+        "decode(Ljava/lang/Object;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/codec/StreamEncoder": {
+      "methods": [
+        "encode(Ljava/lang/Object;Ljava/lang/Object;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/codec/StreamMemberEncoder": {
+      "methods": [
+        "encode(Ljava/lang/Object;Ljava/lang/Object;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/protocol/common/custom/CustomPacketPayload": {
+      "methods": [
+        "type()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;",
+        "codec(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type": {
+      "methods": [
+        "<init>(Lnet/minecraft/resources/ResourceLocation;)V",
+        "id()Lnet/minecraft/resources/ResourceLocation;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent": {
+      "methods": [
+        "registrar(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/network/registration/PayloadRegistrar": {
+      "methods": [
+        "playToServer(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+        "playToClient(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+        "playBidirectional(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+        "versioned(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+        "configurationToClient(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+        "configurationToServer(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/network/handling/IPayloadContext": {
+      "methods": [
+        "player()Lnet/minecraft/world/entity/player/Player;",
+        "reply(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V",
+        "handle(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V",
+        "flow()Lnet/minecraft/network/protocol/PacketFlow;",
+        "enqueueWork(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+        "enqueueWork(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/network/handling/IPayloadHandler": {
+      "methods": [
+        "handle(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;Lnet/neoforged/neoforge/network/handling/IPayloadContext;)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/network/PacketDistributor": {
+      "methods": [
+        "sendToPlayer(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V",
+        "sendToAllPlayers(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/core/Direction": {
+      "methods": [],
+      "fields": [
+        "DOWN:Lnet/minecraft/core/Direction;",
+        "UP:Lnet/minecraft/core/Direction;",
+        "NORTH:Lnet/minecraft/core/Direction;",
+        "SOUTH:Lnet/minecraft/core/Direction;",
+        "WEST:Lnet/minecraft/core/Direction;",
+        "EAST:Lnet/minecraft/core/Direction;"
+      ]
+    },
+    "net/neoforged/neoforge/capabilities/Capabilities": {
+      "methods": [],
+      "fields": []
+    },
+    "net/neoforged/neoforge/capabilities/Capabilities$ItemHandler": {
+      "methods": [],
+      "fields": [
+        "BLOCK:Lnet/neoforged/neoforge/capabilities/BlockCapability;"
+      ]
+    },
+    "net/neoforged/neoforge/capabilities/BlockCapability": {
+      "methods": [
+        "getCapability(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/capabilities/IBlockCapabilityProvider": {
+      "methods": [
+        "getCapability(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent": {
+      "methods": [
+        "registerBlock(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/neoforged/neoforge/capabilities/IBlockCapabilityProvider;[Lnet/minecraft/world/level/block/Block;)V",
+        "isBlockRegistered(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/world/level/block/Block;)Z",
+        "registerBlockEntity(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/neoforged/neoforge/capabilities/ICapabilityProvider;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/entity/BlockEntity": {
+      "methods": [
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "setChanged()V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/entity/BlockEntityTicker": {
+      "methods": [
+        "tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/entity/BlockEntityType": {
+      "methods": [
+        "<init>(Lnet/minecraft/resources/ResourceLocation;)V",
+        "id()Lnet/minecraft/resources/ResourceLocation;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/capabilities/ICapabilityProvider": {
+      "methods": [
+        "getCapability(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/ItemLike": {
+      "methods": [
+        "asItem()Lnet/minecraft/world/item/Item;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/ItemStack": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/ItemLike;)V",
+        "<init>(Lnet/minecraft/world/level/ItemLike;I)V",
+        "isEmpty()Z",
+        "getItem()Lnet/minecraft/world/item/Item;",
+        "getCount()I",
+        "setCount(I)V",
+        "copy()Lnet/minecraft/world/item/ItemStack;",
+        "copyWithCount(I)Lnet/minecraft/world/item/ItemStack;",
+        "is(Lnet/minecraft/world/item/Item;)Z",
+        "isSameItemSameComponents(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z"
+      ],
+      "fields": [
+        "EMPTY:Lnet/minecraft/world/item/ItemStack;"
+      ]
+    },
+    "net/minecraft/world/Container": {
+      "methods": [
+        "getContainerSize()I",
+        "getMaxStackSize()I",
+        "getItem(I)Lnet/minecraft/world/item/ItemStack;",
+        "setItem(ILnet/minecraft/world/item/ItemStack;)V",
+        "canPlaceItem(ILnet/minecraft/world/item/ItemStack;)Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/items/IItemHandler": {
+      "methods": [
+        "getSlots()I",
+        "getStackInSlot(I)Lnet/minecraft/world/item/ItemStack;",
+        "insertItem(ILnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;",
+        "extractItem(IIZ)Lnet/minecraft/world/item/ItemStack;",
+        "getSlotLimit(I)I",
+        "isItemValid(ILnet/minecraft/world/item/ItemStack;)Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/items/wrapper/InvWrapper": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/Container;)V",
+        "getSlots()I",
+        "getStackInSlot(I)Lnet/minecraft/world/item/ItemStack;",
+        "insertItem(ILnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;",
+        "extractItem(IIZ)Lnet/minecraft/world/item/ItemStack;",
+        "getSlotLimit(I)I",
+        "isItemValid(ILnet/minecraft/world/item/ItemStack;)Z"
+      ],
+      "fields": []
+    },
+    "net/megu/neoforge/DirectBatchBridge": {
+      "methods": [
+        "register(Lnet/megu/neoforge/DirectBatchBridge$Activation;ILnet/megu/neoforge/DirectBatchBridge$Callback;)V",
+        "registerBlockEntityTicker(ILnet/minecraft/world/level/block/entity/BlockEntityTicker;)V"
+      ],
+      "fields": []
+    },
+    "net/megu/neoforge/DirectBatchBridge$Activation": {
+      "methods": [],
+      "fields": [
+        "ENTITY_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;",
+        "BLOCK_ENTITY_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;",
+        "CONTAINER:Lnet/megu/neoforge/DirectBatchBridge$Activation;",
+        "SCHEDULED_BLOCK_TICK:Lnet/megu/neoforge/DirectBatchBridge$Activation;"
+      ]
+    },
+    "net/megu/neoforge/DirectBatchBridge$Callback": {
+      "methods": [
+        "tick(Lnet/megu/neoforge/DirectBatchBridge$TickContext;)V"
+      ],
+      "fields": []
+    },
+    "net/megu/neoforge/DirectBatchBridge$TickContext": {
+      "methods": [
+        "activation()Lnet/megu/neoforge/DirectBatchBridge$Activation;",
+        "x()I",
+        "y()I",
+        "z()I",
+        "state()I",
+        "level()Lnet/minecraft/world/level/Level;",
+        "entity()Lnet/megu/neoforge/DirectBatchBridge$EntityHandle;",
+        "blockEntity()Lnet/megu/neoforge/DirectBatchBridge$BlockEntityHandle;",
+        "redispatch()V",
+        "setBlockIf(IIIII)V",
+        "scheduleTick(IIIII)V",
+        "containerSlotDelta(IIIIII)V",
+        "sendSystemMessage(ILjava/lang/String;)V"
+      ],
+      "fields": []
+    },
+    "net/megu/neoforge/DirectBatchBridge$EntityHandle": {
+      "methods": [
+        "dim()I",
+        "kind()I",
+        "id()I",
+        "generation()I"
+      ],
+      "fields": []
+    },
+    "net/megu/neoforge/DirectBatchBridge$BlockEntityHandle": {
+      "methods": [
+        "dim()I",
+        "kind()I",
+        "id()I",
+        "generation()I",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "setChanged()V",
+        "dirty()Z"
+      ],
+      "fields": []
+    },
+    "net/minecraft/core/Holder": {
+      "methods": [
+        "value()Ljava/lang/Object;",
+        "isBound()Z",
+        "unwrapKey()Ljava/util/Optional;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/core/Registry": {
+      "methods": [],
+      "fields": []
+    },
+    "net/minecraft/core/registries/Registries": {
+      "methods": [],
+      "fields": [
+        "BLOCK:Lnet/minecraft/resources/ResourceKey;",
+        "BLOCK_ENTITY_TYPE:Lnet/minecraft/resources/ResourceKey;",
+        "CREATIVE_MODE_TAB:Lnet/minecraft/resources/ResourceKey;",
+        "DATA_COMPONENT_TYPE:Lnet/minecraft/resources/ResourceKey;",
+        "DIMENSION:Lnet/minecraft/resources/ResourceKey;",
+        "ENTITY_TYPE:Lnet/minecraft/resources/ResourceKey;",
+        "FLUID:Lnet/minecraft/resources/ResourceKey;",
+        "ITEM:Lnet/minecraft/resources/ResourceKey;",
+        "MENU:Lnet/minecraft/resources/ResourceKey;",
+        "MOB_EFFECT:Lnet/minecraft/resources/ResourceKey;",
+        "PARTICLE_TYPE:Lnet/minecraft/resources/ResourceKey;",
+        "POTION:Lnet/minecraft/resources/ResourceKey;",
+        "RECIPE_SERIALIZER:Lnet/minecraft/resources/ResourceKey;",
+        "RECIPE_TYPE:Lnet/minecraft/resources/ResourceKey;",
+        "SOUND_EVENT:Lnet/minecraft/resources/ResourceKey;"
+      ]
+    },
+    "net/minecraft/resources/ResourceLocation": {
+      "methods": [
+        "fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+        "parse(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+        "withDefaultNamespace(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+        "getNamespace()Ljava/lang/String;",
+        "getPath()Ljava/lang/String;",
+        "equals(Ljava/lang/Object;)Z",
+        "hashCode()I",
+        "toString()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/resources/ResourceKey": {
+      "methods": [
+        "create(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        "createRegistryKey(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        "location()Lnet/minecraft/resources/ResourceLocation;",
+        "registry()Lnet/minecraft/resources/ResourceLocation;",
+        "toString()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/Block": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/state/BlockBehaviour": {
+      "methods": [],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/state/BlockBehaviour$Properties": {
+      "methods": [
+        "of()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/Item": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/item/Item$Properties;)V",
+        "asItem()Lnet/minecraft/world/item/Item;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/Item$Properties": {
+      "methods": [
+        "<init>()V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/item/BlockItem": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+        "getBlock()Lnet/minecraft/world/level/block/Block;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredRegister": {
+      "methods": [
+        "create(Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;",
+        "create(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;",
+        "createBlocks(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Blocks;",
+        "createItems(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Items;",
+        "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Lnet/neoforged/bus/api/IEventBus;)V",
+        "getEntries()Ljava/util/Collection;",
+        "getRegistryKey()Lnet/minecraft/resources/ResourceKey;",
+        "getRegistryName()Lnet/minecraft/resources/ResourceLocation;",
+        "getNamespace()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredRegister$Blocks": {
+      "methods": [
+        "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "registerBlock(Ljava/lang/String;Ljava/util/function/Function;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "registerBlock(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "registerSimpleBlock(Ljava/lang/String;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "registerSimpleBlock(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Lnet/neoforged/bus/api/IEventBus;)V",
+        "getEntries()Ljava/util/Collection;",
+        "getRegistryKey()Lnet/minecraft/resources/ResourceKey;",
+        "getRegistryName()Lnet/minecraft/resources/ResourceLocation;",
+        "getNamespace()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredRegister$Items": {
+      "methods": [
+        "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerItem(Ljava/lang/String;Ljava/util/function/Function;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerItem(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleItem(Ljava/lang/String;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleItem(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleBlockItem(Ljava/lang/String;Ljava/util/function/Supplier;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleBlockItem(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleBlockItem(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "registerSimpleBlockItem(Lnet/minecraft/core/Holder;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        "register(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        "register(Lnet/neoforged/bus/api/IEventBus;)V",
+        "getEntries()Ljava/util/Collection;",
+        "getRegistryKey()Lnet/minecraft/resources/ResourceKey;",
+        "getRegistryName()Lnet/minecraft/resources/ResourceLocation;",
+        "getNamespace()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredHolder": {
+      "methods": [
+        "get()Ljava/lang/Object;",
+        "value()Ljava/lang/Object;",
+        "isBound()Z",
+        "unwrapKey()Ljava/util/Optional;",
+        "asOptional()Ljava/util/Optional;",
+        "getId()Lnet/minecraft/resources/ResourceLocation;",
+        "getKey()Lnet/minecraft/resources/ResourceKey;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredBlock": {
+      "methods": [
+        "get()Ljava/lang/Object;",
+        "value()Ljava/lang/Object;",
+        "isBound()Z",
+        "unwrapKey()Ljava/util/Optional;",
+        "asOptional()Ljava/util/Optional;",
+        "getId()Lnet/minecraft/resources/ResourceLocation;",
+        "getKey()Lnet/minecraft/resources/ResourceKey;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/DeferredItem": {
+      "methods": [
+        "asItem()Lnet/minecraft/world/item/Item;",
+        "get()Ljava/lang/Object;",
+        "value()Ljava/lang/Object;",
+        "isBound()Z",
+        "unwrapKey()Ljava/util/Optional;",
+        "asOptional()Ljava/util/Optional;",
+        "getId()Lnet/minecraft/resources/ResourceLocation;",
+        "getKey()Lnet/minecraft/resources/ResourceKey;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/RegisterEvent": {
+      "methods": [
+        "getRegistryKey()Lnet/minecraft/resources/ResourceKey;",
+        "register(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;Ljava/util/function/Supplier;)V",
+        "register(Lnet/minecraft/resources/ResourceKey;Ljava/util/function/Consumer;)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/registries/RegisterEvent$RegisterHelper": {
+      "methods": [
+        "register(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)V",
+        "register(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/core/BlockPos": {
+      "methods": [
+        "<init>(III)V",
+        "x()I",
+        "y()I",
+        "z()I",
+        "getX()I",
+        "getY()I",
+        "getZ()I"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/entity/Entity": {
+      "methods": [
+        "<init>()V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/entity/LivingEntity": {
+      "methods": [],
+      "fields": []
+    },
+    "net/minecraft/network/chat/Component": {
+      "methods": [
+        "literal(Ljava/lang/String;)Lnet/minecraft/network/chat/Component;",
+        "getString()Ljava/lang/String;",
+        "<init>(Ljava/lang/String;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/entity/player/Player": {
+      "methods": [
+        "<init>(ILjava/lang/String;)V",
+        "getEid()I",
+        "getName()Lnet/minecraft/network/chat/Component;",
+        "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V",
+        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/server/level/ServerPlayer": {
+      "methods": [
+        "<init>(ILjava/lang/String;)V",
+        "getEid()I",
+        "getName()Lnet/minecraft/network/chat/Component;",
+        "sendSystemMessage(Lnet/minecraft/network/chat/Component;)V",
+        "openMenu(Lnet/minecraft/world/MenuProvider;)Ljava/util/OptionalInt;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/commands/CommandSourceStack": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/BlockPos;)V",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getPosition()Lnet/minecraft/core/BlockPos;",
+        "sendSuccess(Lnet/minecraft/network/chat/Component;Z)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/commands/CommandBuildContext": {
+      "methods": [
+        "<init>()V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/commands/Commands": {
+      "methods": [
+        "literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/commands/Commands$CommandSelection": {
+      "methods": [],
+      "fields": [
+        "ALL:Lnet/minecraft/commands/Commands$CommandSelection;",
+        "DEDICATED:Lnet/minecraft/commands/Commands$CommandSelection;",
+        "INTEGRATED:Lnet/minecraft/commands/Commands$CommandSelection;"
+      ]
+    },
+    "com/mojang/brigadier/Command": {
+      "methods": [
+        "run(Lcom/mojang/brigadier/context/CommandContext;)I"
+      ],
+      "fields": []
+    },
+    "com/mojang/brigadier/CommandDispatcher": {
+      "methods": [
+        "<init>()V",
+        "register(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)Lcom/mojang/brigadier/tree/LiteralCommandNode;"
+      ],
+      "fields": []
+    },
+    "com/mojang/brigadier/builder/LiteralArgumentBuilder": {
+      "methods": [
+        "literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        "getLiteral()Ljava/lang/String;",
+        "executes(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;"
+      ],
+      "fields": []
+    },
+    "com/mojang/brigadier/context/CommandContext": {
+      "methods": [
+        "getSource()Ljava/lang/Object;"
+      ],
+      "fields": []
+    },
+    "com/mojang/brigadier/tree/LiteralCommandNode": {
+      "methods": [
+        "getLiteral()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/Level": {
+      "methods": [
+        "getCapability(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Ljava/lang/Object;",
+        "getCapability(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/lang/Object;)Ljava/lang/Object;",
+        "<init>()V",
+        "<init>(I)V",
+        "dimension()Lnet/minecraft/resources/ResourceKey;",
+        "getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z",
+        "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V"
+      ],
+      "fields": [
+        "OVERWORLD:Lnet/minecraft/resources/ResourceKey;",
+        "NETHER:Lnet/minecraft/resources/ResourceKey;",
+        "END:Lnet/minecraft/resources/ResourceKey;"
+      ]
+    },
+    "net/minecraft/world/level/LevelAccessor": {
+      "methods": [
+        "scheduleTick(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;I)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/level/block/state/BlockState": {
+      "methods": [
+        "<init>()V",
+        "<init>(I)V",
+        "stateId()I"
+      ],
+      "fields": []
+    },
+    "net/neoforged/fml/common/Mod": {
+      "methods": [
+        "value()Ljava/lang/String;",
+        "dist()[Lnet/neoforged/api/distmarker/Dist;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/fml/common/EventBusSubscriber": {
+      "methods": [
+        "value()[Lnet/neoforged/api/distmarker/Dist;",
+        "bus()Lnet/neoforged/fml/common/EventBusSubscriber$Bus;",
+        "modid()Ljava/lang/String;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/fml/common/EventBusSubscriber$Bus": {
+      "methods": [],
+      "fields": [
+        "GAME:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;",
+        "MOD:Lnet/neoforged/fml/common/EventBusSubscriber$Bus;"
+      ]
+    },
+    "net/neoforged/fml/ModContainer": {
+      "methods": [
+        "getModId()Ljava/lang/String;",
+        "getNamespace()Ljava/lang/String;",
+        "getEventBus()Lnet/neoforged/bus/api/IEventBus;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/api/distmarker/Dist": {
+      "methods": [
+        "isClient()Z",
+        "isDedicatedServer()Z"
+      ],
+      "fields": [
+        "CLIENT:Lnet/neoforged/api/distmarker/Dist;",
+        "DEDICATED_SERVER:Lnet/neoforged/api/distmarker/Dist;"
+      ]
+    },
+    "net/neoforged/api/distmarker/OnlyIn": {
+      "methods": [
+        "value()Lnet/neoforged/api/distmarker/Dist;",
+        "_interface()Ljava/lang/Class;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/common/NeoForge": {
+      "methods": [],
+      "fields": [
+        "EVENT_BUS:Lnet/neoforged/bus/api/IEventBus;"
+      ]
+    },
+    "net/neoforged/neoforge/event/level/BlockEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getState()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getLevel()Lnet/minecraft/world/level/LevelAccessor;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent": {
+      "methods": [
+        "setCanceled(Z)V",
+        "isCanceled()Z",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getState()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getLevel()Lnet/minecraft/world/level/LevelAccessor;",
+        "getEntity()Lnet/minecraft/world/entity/Entity;",
+        "getFallDistance()F",
+        "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;FLnet/minecraft/world/entity/Entity;)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/level/BlockEvent$BreakEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/player/Player;)V",
+        "getPlayer()Lnet/minecraft/world/entity/player/Player;",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getState()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getLevel()Lnet/minecraft/world/level/LevelAccessor;",
+        "getExpToDrop()I",
+        "setExpToDrop(I)V",
+        "setCanceled(Z)V",
+        "isCanceled()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/common/util/BlockSnapshot": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getState()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getCurrentState()Lnet/minecraft/world/level/block/state/BlockState;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/level/BlockEvent$EntityPlaceEvent": {
+      "methods": [
+        "<init>(Lnet/neoforged/neoforge/common/util/BlockSnapshot;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getState()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getLevel()Lnet/minecraft/world/level/LevelAccessor;",
+        "getPlacedBlock()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getPlacedAgainst()Lnet/minecraft/world/level/block/state/BlockState;",
+        "getBlockSnapshot()Lnet/neoforged/neoforge/common/util/BlockSnapshot;",
+        "getEntity()Lnet/minecraft/world/entity/Entity;",
+        "setCanceled(Z)V",
+        "isCanceled()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/player/PlayerEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/entity/player/Player;)V",
+        "getEntity()Lnet/minecraft/world/entity/player/Player;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedInEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/entity/player/Player;)V",
+        "getEntity()Lnet/minecraft/world/entity/player/Player;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/player/PlayerEvent$PlayerLoggedOutEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/entity/player/Player;)V",
+        "getEntity()Lnet/minecraft/world/entity/player/Player;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/LivingEntity;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/living/LivingDamageEvent$Pre": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/LivingEntity;",
+        "getOriginalDamage()F",
+        "getNewDamage()F",
+        "setNewDamage(F)V",
+        "getContainer()Lnet/neoforged/neoforge/common/damagesource/DamageContainer;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/common/damagesource/DamageContainer": {
+      "methods": [
+        "getOriginalDamage()F",
+        "getNewDamage()F",
+        "setNewDamage(F)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/tick/ServerTickEvent": {
+      "methods": [
+        "hasTime()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre": {
+      "methods": [
+        "hasTime()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/tick/ServerTickEvent$Post": {
+      "methods": [
+        "hasTime()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/ServerChatEvent": {
+      "methods": [
+        "<init>(Lnet/minecraft/server/level/ServerPlayer;Ljava/lang/String;Lnet/minecraft/network/chat/Component;)V",
+        "getPlayer()Lnet/minecraft/server/level/ServerPlayer;",
+        "getUsername()Ljava/lang/String;",
+        "getRawText()Ljava/lang/String;",
+        "getMessage()Lnet/minecraft/network/chat/Component;",
+        "setMessage(Lnet/minecraft/network/chat/Component;)V",
+        "setCanceled(Z)V",
+        "isCanceled()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/RegisterCommandsEvent": {
+      "methods": [
+        "<init>(Lcom/mojang/brigadier/CommandDispatcher;Lnet/minecraft/commands/Commands$CommandSelection;Lnet/minecraft/commands/CommandBuildContext;)V",
+        "getDispatcher()Lcom/mojang/brigadier/CommandDispatcher;",
+        "getCommandSelection()Lnet/minecraft/commands/Commands$CommandSelection;",
+        "getBuildContext()Lnet/minecraft/commands/CommandBuildContext;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/bus/api/IEventBus": {
+      "methods": [
+        "register(Ljava/lang/Object;)V",
+        "unregister(Ljava/lang/Object;)V",
+        "post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;",
+        "addListener(Ljava/util/function/Consumer;)V",
+        "addListener(Ljava/lang/Class;Ljava/util/function/Consumer;)V",
+        "addListener(Lnet/neoforged/bus/api/EventPriority;ZLjava/lang/Class;Ljava/util/function/Consumer;)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/bus/api/Event": {
+      "methods": [
+        "<init>()V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/bus/api/SubscribeEvent": {
+      "methods": [
+        "priority()Lnet/neoforged/bus/api/EventPriority;",
+        "receiveCanceled()Z"
+      ],
+      "fields": []
+    },
+    "net/neoforged/bus/api/EventPriority": {
+      "methods": [],
+      "fields": [
+        "HIGHEST:Lnet/neoforged/bus/api/EventPriority;",
+        "HIGH:Lnet/neoforged/bus/api/EventPriority;",
+        "NORMAL:Lnet/neoforged/bus/api/EventPriority;",
+        "LOW:Lnet/neoforged/bus/api/EventPriority;",
+        "LOWEST:Lnet/neoforged/bus/api/EventPriority;"
+      ]
+    },
+    "net/neoforged/bus/api/ICancellableEvent": {
+      "methods": [
+        "setCanceled(Z)V",
+        "isCanceled()Z"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/inventory/AbstractContainerMenu": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/inventory/MenuType;I)V",
+        "addSlot(Lnet/minecraft/world/inventory/Slot;)Lnet/minecraft/world/inventory/Slot;",
+        "addDataSlot(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;",
+        "addDataSlots(Lnet/minecraft/world/inventory/ContainerData;)V",
+        "addStandardInventorySlots(Lnet/minecraft/world/Container;II)V",
+        "setData(II)V",
+        "broadcastChanges()V",
+        "getSlot(I)Lnet/minecraft/world/inventory/Slot;",
+        "getCarried()Lnet/minecraft/world/item/ItemStack;",
+        "setCarried(Lnet/minecraft/world/item/ItemStack;)V",
+        "stillValid(Lnet/minecraft/world/entity/player/Player;)Z",
+        "quickMoveStack(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;"
+      ],
+      "fields": [
+        "containerId:I"
+      ]
+    },
+    "net/minecraft/world/inventory/MenuType": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/inventory/MenuType$MenuSupplier;Lnet/minecraft/world/flag/FeatureFlagSet;)V"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/inventory/MenuType$MenuSupplier": {
+      "methods": [
+        "create(ILnet/minecraft/world/entity/player/Inventory;)Lnet/minecraft/world/inventory/AbstractContainerMenu;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/inventory/Slot": {
+      "methods": [
+        "<init>(Lnet/minecraft/world/Container;III)V"
+      ],
+      "fields": [
+        "container:Lnet/minecraft/world/Container;",
+        "index:I",
+        "x:I",
+        "y:I"
+      ]
+    },
+    "net/minecraft/world/inventory/DataSlot": {
+      "methods": [
+        "get()I",
+        "set(I)V",
+        "forContainer(Lnet/minecraft/world/Container;I)Lnet/minecraft/world/inventory/DataSlot;",
+        "forContainerData(ILnet/minecraft/world/inventory/ContainerData;)Lnet/minecraft/world/inventory/DataSlot;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/inventory/ContainerData": {
+      "methods": [
+        "get(I)I",
+        "set(II)V",
+        "getCount()I"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/MenuProvider": {
+      "methods": [
+        "createMenu(IILnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/inventory/AbstractContainerMenu;",
+        "getDisplayName()Lnet/minecraft/network/chat/Component;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/entity/player/Inventory": {
+      "methods": [
+        "getContainerSize()I",
+        "getItem(I)Lnet/minecraft/world/item/ItemStack;",
+        "setItem(ILnet/minecraft/world/item/ItemStack;)V",
+        "getSelected()Lnet/minecraft/world/item/ItemStack;",
+        "getSelectedSlot()I",
+        "getFreeSlot()I"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/flag/FeatureFlagSet": {
+      "methods": [
+        "of(Lnet/minecraft/world/flag/FeatureFlag;)Lnet/minecraft/world/flag/FeatureFlagSet;"
+      ],
+      "fields": []
+    },
+    "net/minecraft/world/flag/FeatureFlags": {
+      "methods": [],
+      "fields": [
+        "VANILLA_SET:Lnet/minecraft/world/flag/FeatureFlagSet;"
+      ]
+    },
+    "net/minecraft/world/flag/FeatureFlag": {
+      "methods": [],
+      "fields": []
+    },
+    "net/minecraft/world/InteractionHand": {
+      "methods": [],
+      "fields": [
+        "MAIN_HAND:Lnet/minecraft/world/InteractionHand;",
+        "OFF_HAND:Lnet/minecraft/world/InteractionHand;"
+      ]
+    },
+    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/player/Player;",
+        "getHand()Lnet/minecraft/world/InteractionHand;",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getFace()Lnet/minecraft/core/Direction;",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getItemStack()Lnet/minecraft/world/item/ItemStack;"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/player/Player;",
+        "getHand()Lnet/minecraft/world/InteractionHand;",
+        "getPos()Lnet/minecraft/core/BlockPos;",
+        "getFace()Lnet/minecraft/core/Direction;",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "getItemStack()Lnet/minecraft/world/item/ItemStack;",
+        "isCanceled()Z",
+        "setCanceled(Z)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/living/LivingDeathEvent": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/LivingEntity;",
+        "isCanceled()Z",
+        "setCanceled(Z)V"
+      ],
+      "fields": []
+    },
+    "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent": {
+      "methods": [
+        "getEntity()Lnet/minecraft/world/entity/Entity;",
+        "getLevel()Lnet/minecraft/world/level/Level;",
+        "loadedFromDisk()Z",
+        "isCanceled()Z",
+        "setCanceled(Z)V"
+      ],
+      "fields": []
+    }
   }
 }

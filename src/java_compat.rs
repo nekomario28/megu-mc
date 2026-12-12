@@ -250,6 +250,19 @@ pub(crate) enum S1Event<T> {
         literal: T,
     },
     RegisterCommands,
+    RightClickBlock {
+        dim: u8,
+        pos: (i32, i32, i32),
+        state: u32,
+        face: i32,
+        hand: i32,
+        player: (i32, T),
+    },
+    LivingDeath,
+    EntityJoinLevel {
+        dim: u8,
+        loaded_from_disk: bool,
+    },
 }
 
 /// Dispatch a NeoForge S1 event on the JVM owner. This is staging only. A
@@ -375,6 +388,50 @@ pub(crate) fn dispatch_s1_event(
                 "dispatchRegisterCommandsEncoded",
                 "()Ljava/lang/String;",
                 &[],
+            ),
+            S1Event::RightClickBlock {
+                dim,
+                pos: (x, y, z),
+                state,
+                face,
+                hand,
+                player: (eid, name),
+            } => {
+                let name = env.new_string(name.as_ref())?;
+                env.call_static_method(
+                    hooks,
+                    "dispatchRightClickBlockEncoded",
+                    "(IIIIIIIILjava/lang/String;)Ljava/lang/String;",
+                    &[
+                        JValue::Int(i32::from(dim)),
+                        JValue::Int(x),
+                        JValue::Int(y),
+                        JValue::Int(z),
+                        JValue::Int(state as i32),
+                        JValue::Int(face),
+                        JValue::Int(hand),
+                        JValue::Int(eid),
+                        JValue::Object(&name),
+                    ],
+                )
+            }
+            S1Event::LivingDeath => env.call_static_method(
+                hooks,
+                "dispatchLivingDeathEncoded",
+                "()Ljava/lang/String;",
+                &[],
+            ),
+            S1Event::EntityJoinLevel {
+                dim,
+                loaded_from_disk,
+            } => env.call_static_method(
+                hooks,
+                "dispatchEntityJoinLevelEncoded",
+                "(IZ)Ljava/lang/String;",
+                &[
+                    JValue::Int(i32::from(dim)),
+                    JValue::Bool(loaded_from_disk.into()),
+                ],
             ),
         }?;
         let encoded = JString::from(result.l()?);
@@ -520,6 +577,9 @@ pub(crate) const JAVA_EVENT_PLAYER_TICKS: u32 = 1 << 9;
 pub(crate) const JAVA_EVENT_PAYLOAD: u32 = 1 << 10;
 #[cfg(feature = "neoforge-events")]
 const JAVA_EVENT_FARMLAND_TRAMPLE: u32 = 1 << 11;
+const JAVA_EVENT_RIGHT_CLICK_BLOCK: u32 = 1 << 12;
+const JAVA_EVENT_LIVING_DEATH: u32 = 1 << 13;
+const JAVA_EVENT_ENTITY_JOIN_LEVEL: u32 = 1 << 14;
 
 #[cfg(feature = "neoforge-events")]
 fn s1_event_mask_bit<T>(event: &S1Event<T>) -> Option<u32> {
@@ -531,6 +591,9 @@ fn s1_event_mask_bit<T>(event: &S1Event<T>) -> Option<u32> {
         S1Event::ServerChat { .. } => Some(JAVA_EVENT_SERVER_CHAT),
         S1Event::Command { .. } => Some(JAVA_EVENT_COMMAND),
         S1Event::RegisterCommands => None,
+        S1Event::RightClickBlock { .. } => Some(JAVA_EVENT_RIGHT_CLICK_BLOCK),
+        S1Event::LivingDeath => Some(JAVA_EVENT_LIVING_DEATH),
+        S1Event::EntityJoinLevel { .. } => Some(JAVA_EVENT_ENTITY_JOIN_LEVEL),
     }
 }
 
@@ -611,6 +674,18 @@ fn fetch_java_event_mask(env: &mut JNIEnv, java_callbacks: bool) -> u32 {
         (
             "net/neoforged/neoforge/event/level/BlockEvent$FarmlandTrampleEvent",
             JAVA_EVENT_FARMLAND_TRAMPLE,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+            JAVA_EVENT_RIGHT_CLICK_BLOCK,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/living/LivingDeathEvent",
+            JAVA_EVENT_LIVING_DEATH,
+        ),
+        (
+            "net/neoforged/neoforge/event/entity/EntityJoinLevelEvent",
+            JAVA_EVENT_ENTITY_JOIN_LEVEL,
         ),
     ];
 
@@ -1884,7 +1959,12 @@ impl NeoForgeRuntime {
 #[cfg(feature = "neoforge-events")]
 fn idle_s1_outcome(event: &S1Event<String>) -> Result<S1EventOutcome, String> {
     match event {
-        S1Event::BlockBreak { dim, .. } | S1Event::BlockPlace { dim, .. } if *dim > 2 => {
+        S1Event::BlockBreak { dim, .. }
+        | S1Event::BlockPlace { dim, .. }
+        | S1Event::RightClickBlock { dim, .. }
+        | S1Event::EntityJoinLevel { dim, .. }
+            if *dim > 2 =>
+        {
             return Err(format!(
                 "java.lang.IllegalArgumentException: Invalid S1 dimension slot {dim}"
             ));

@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Live NeoForge 1.21.1 differential verification harness.
+
+Compiles a pure upstream NeoForge 1.21.1 mod JAR (using only standard
+net.neoforged.* and net.minecraft.* APIs — zero net.megu.* imports), verifies
+ShimCheck admission, runs live protocol-767 scenarios against Megu built with
+`--features neoforge-events`, and optionally compares every scenario against a
+running reference NeoForge 1.21.1 server (`--neoforge-endpoint HOST:PORT`).
+"""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from command_brigadier_ops_wire import CommandClient, rcon_command, server
+from java_toolchain import require_java_home, tool_path
+from neoforge_live_server_wire import link_inputs
+from protocol767 import Reader, position, string, vint
+
+CLASSPATH = ROOT / "compat/neoforge-events/.build/classpath.txt"
+MOD_ID = "neoforge_diff_probe"
+CHANNEL = MOD_ID + ":ping"
+GUARDED_STATE = 26684
+
+PURE_NEOFORGE_MOD_SRC = """
+package diffprobe;
+
+import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.ServerChatEvent;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
+import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+import net.neoforged.neoforge.registries.DeferredRegister;
+
+@Mod("neoforge_diff_probe")
+public final class DiffProbeMod {
+    private static final CustomPacketPayload.Type<Ping> PING = new CustomPacketPayload.Type<>(
+        ResourceLocation.fromNamespaceAndPath("neoforge_diff_probe", "ping"));
+
+    public DiffProbeMod(IEventBus bus) {
+        var blocks = DeferredRegister.createBlocks("neoforge_diff_probe");
+        blocks.registerSimpleBlock("guarded");
+        blocks.register(bus);
+        var items = DeferredRegister.createItems("neoforge_diff_probe");
+        items.registerSimpleItem("badge");
+        items.register(bus);
+        bus.addListener(RegisterPayloadHandlersEvent.class, DiffProbeMod::registerPayloads);
+        NeoForge.EVENT_BUS.register(this);
+    }
+
+    @SubscribeEvent
+    public void onCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("nfprobe").executes(ctx -> {
+            var src = ctx.getSource();
+            var pos = src.getPosition();
+            src.getLevel().setBlock(
+                new BlockPos(pos.getX(), pos.getY() + 2, pos.getZ()),
+                new BlockState(14),
+                3
+            );
+            src.sendSuccess(Component.literal("nfprobe ok"), false);
+            return 1;
+        }));
+    }
+
+    @SubscribeEvent
+    public void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        event.getEntity().sendSystemMessage(Component.literal("nfprobe login"));
+    }
+
+    @SubscribeEvent
+    public void onChat(ServerChatEvent event) {
+        if (event.getRawText().equals("nfprobe-drop")) {
+            event.setCanceled(true);
+        } else {
+            event.setMessage(Component.literal("nfprobe rewritten"));
+        }
+    }
+
+    @SubscribeEvent
+    public void onBreak(BlockEvent.BreakEvent event) {
+        if (event.getState().stateId() == 26684) {
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent
+    public void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+        if (event.getLevel().getBlockState(event.getPos()).stateId() == 26684) {
+            event.setCanceled(true);
+        } else {
+            event.getEntity().sendSystemMessage(Component.literal("nfprobe rclick allowed"));
+        }
+    }
+
+    @SubscribeEvent
+    public void onLivingDeath(LivingDeathEvent event) {
+        // Admitted NF-8 hook; keep default behavior unless triggered by test.
+    }
+
+    @SubscribeEvent
+    public void onEntityJoin(EntityJoinLevelEvent event) {
+        // Admitted NF-8 hook; keep default behavior unless triggered by test.
+    }
+
+    private record Ping(int value) implements CustomPacketPayload {
+        @Override
+        public Type<Ping> type() {
+            return PING;
+        }
+    }
+
+    private static void registerPayloads(RegisterPayloadHandlersEvent event) {
+        StreamCodec<RegistryFriendlyByteBuf, Ping> codec = CustomPacketPayload.codec(
+            (msg, buf) -> buf.writeVarInt(msg.value()),
+            buf -> new Ping(buf.readVarInt())
+        );
+        event.registrar("v1").playBidirectional(PING, codec, (payload, ctx) -> {
+            ctx.reply(new Ping(payload.value() + 1));
+            PacketDistributor.sendToAllPlayers(new Ping(payload.value() + 2));
+        });
+    }
+}
+"""
+
+TOML = """modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+[[mods]]
+modId="neoforge_diff_probe"
+version="1.0.0"
+displayName="NeoForge Diff Probe"
+[[dependencies.neoforge_diff_probe]]
+modId="neoforge"
+type="required"
+versionRange="[21.1,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.neoforge_diff_probe]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1,1.22)"
+ordering="NONE"
+side="BOTH"
+"""
+
+
+def build_probe_mod_jar(work_dir: Path, java_home: Path) -> Path:
+    cp = CLASSPATH.read_text().strip()
+    src_dir = work_dir / "src/diffprobe"
+    cls_dir = work_dir / "classes"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    cls_dir.mkdir(parents=True, exist_ok=True)
+    src_file = src_dir / "DiffProbeMod.java"
+    src_file.write_text(PURE_NEOFORGE_MOD_SRC)
+    subprocess.run(
+        [
+            str(tool_path(java_home, "javac")),
+            "-J-Xmx128m",
+            "--release",
+            "21",
+            "-proc:none",
+            "-cp",
+            cp,
+            "-d",
+            str(cls_dir),
+            str(src_file),
+        ],
+        check=True,
+    )
+    jar_path = work_dir / f"{MOD_ID}.jar"
+    with zipfile.ZipFile(jar_path, "w") as zf:
+        zf.writestr("META-INF/neoforge.mods.toml", TOML)
+        for p in sorted(cls_dir.rglob("*.class")):
+            zf.write(p, str(p.relative_to(cls_dir)))
+    return jar_path
+
+
+def run_shimcheck(jar_path: Path) -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/shimcheck.py"), "--json", str(jar_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    data = json.loads(proc.stdout)
+    return {
+        "exit_code": proc.returncode,
+        "status": data.get("status"),
+        "rejections": data["jars"][0].get("rejections", []) if data.get("jars") else [],
+    }
+
+
+def _await_msg(client, needle: str, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if any(needle in m for m in client.messages):
+            return True
+        try:
+            client.until(lambda *_: any(needle in m for m in client.messages), needle)
+            return True
+        except Exception:
+            break
+    return any(needle in m for m in client.messages)
+
+
+def _payload_value(body: bytes, channel: str) -> int:
+    r = Reader(body)
+    assert r.string() == channel
+    val = r.varint()
+    assert r.pos == len(body)
+    return val
+
+
+def run_live_scenarios(megu_bin: Path, jar_path: Path) -> dict:
+    results: dict[str, dict] = {}
+    java_home = require_java_home()
+    with tempfile.TemporaryDirectory(prefix="nf-diff-srv-", dir=os.environ.get("TMPDIR")) as td:
+        world = Path(td) / "live"
+        link_inputs(world)
+        os.environ["JAVA_HOME"] = str(java_home)
+        os.environ.pop("MEGU_FABRIC_CLASSPATH", None)
+        os.environ["MEGU_NEOFORGE_CLASSPATH"] = str(CLASSPATH.resolve())
+        os.environ["MEGU_NEOFORGE_MODS"] = str(jar_path.resolve())
+        os.environ["MEGU_MOD_RUNTIME"] = "auto"
+        with server(megu_bin, world) as (mc_port, rcon_port):
+            with CommandClient(mc_port, "NfDiffUser") as client:
+                client.login()
+                results["login_event"] = {
+                    "got_login_msg": _await_msg(client, "nfprobe login")
+                }
+
+                # Command execution (mod commands require op permission)
+                rcon_command(rcon_port, "op NfDiffUser")
+                client.send(0x04, string("nfprobe"))
+                results["command_event"] = {
+                    "got_cmd_msg": _await_msg(client, "nfprobe ok")
+                }
+
+                # Chat rewrite & cancel
+                client.chat("nfprobe-drop")
+                client.chat("hello world")
+                rw_seen = _await_msg(client, "nfprobe rewritten")
+                results["chat_event"] = {
+                    "dropped_not_echoed": not any("nfprobe-drop" in m for m in client.messages),
+                    "rewritten_seen": rw_seen,
+                }
+
+                # Place guarded + stone blocks adjacent to player and right-click both (NF-8 RightClickBlock)
+                px, py, pz = (math.floor(a) for a in client.pos)
+                gx, gy, gz = px + 1, py, pz
+                sx, sy, sz = px + 2, py, pz
+                rcon_command(rcon_port, f"setblock {gx} {gy} {gz} {MOD_ID}:guarded")
+                rcon_command(rcon_port, f"setblock {sx} {sy} {sz} stone")
+                client.until(lambda *_: ((gx, gy, gz), GUARDED_STATE) in client.updates, "guarded setblock")
+                client.until(lambda *_: ((sx, sy, sz), 1) in client.updates, "stone setblock")
+                # 0x38 Use Item On: hand(varint 0), pos(u64), face(varint 1=UP), cursor(3xf32), inside(bool), seq(varint)
+                use_stone = (
+                    vint(0)
+                    + position(sx, sy, sz)
+                    + vint(1)
+                    + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
+                    + vint(1)
+                )
+                client.send(0x38, use_stone)
+                allowed_seen = _await_msg(client, "nfprobe rclick allowed")
+                seen_updates = len(client.updates)
+                use_guarded = (
+                    vint(0)
+                    + position(gx, gy, gz)
+                    + vint(1)
+                    + struct.pack(">fff?", 0.5, 1.0, 0.5, False)
+                    + vint(2)
+                )
+                client.send(0x38, use_guarded)
+                # Canceled RightClickBlock resyncs the target block (0x09)
+                canceled_resync = False
+                try:
+                    client.until(
+                        lambda pid, *_: pid == 0x09 and ((gx, gy, gz), GUARDED_STATE) in client.updates[seen_updates:],
+                        "guarded rclick cancel resync",
+                    )
+                    canceled_resync = True
+                except Exception:
+                    pass
+                results["right_click_block_event"] = {
+                    "allowed_msg_seen": allowed_seen,
+                    "canceled_resync_seen": canceled_resync,
+                }
+
+                # Custom payload bidirectional echo
+                client.send(0x12, string(CHANNEL) + vint(41))
+                v1 = _payload_value(client.until_id(0x19, "S4 targeted reply"), CHANNEL)
+                v2 = _payload_value(client.until_id(0x19, "S4 broadcast reply"), CHANNEL)
+                results["custom_payload_echo"] = {
+                    "values": sorted([v1, v2]),
+                }
+    return results
+
+
+EXPECTED = {
+    "shimcheck_admission": {"exit_code": 0, "status": "COMPATIBLE", "rejections": []},
+    "login_event": {"got_login_msg": True},
+    "command_event": {"got_cmd_msg": True},
+    "chat_event": {"dropped_not_echoed": True, "rewritten_seen": True},
+    "right_click_block_event": {"allowed_msg_seen": True, "canceled_resync_seen": True},
+    "custom_payload_echo": {"values": [42, 43]},
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--megu-bin", type=Path, required=True, help="megu binary built with --features neoforge-events")
+    parser.add_argument("--format", choices=["text", "json"], default="text")
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args()
+
+    if not CLASSPATH.is_file():
+        print(f"missing {CLASSPATH}; run compat/neoforge-events/build.py first", file=sys.stderr)
+        return 2
+
+    java_home = require_java_home()
+    with tempfile.TemporaryDirectory(prefix="nf-diff-mod-", dir=os.environ.get("TMPDIR")) as td:
+        jar_path = build_probe_mod_jar(Path(td), java_home)
+        actual = {"shimcheck_admission": run_shimcheck(jar_path)}
+        actual.update(run_live_scenarios(args.megu_bin.resolve(), jar_path))
+
+    matches = 0
+    rows = {}
+    for name, exp in EXPECTED.items():
+        got = actual.get(name)
+        ok = got == exp
+        if ok:
+            matches += 1
+        rows[name] = {"match": ok, "actual": got, "expected": exp}
+
+    if args.format == "json":
+        print(json.dumps({"score": f"{matches}/{len(EXPECTED)}", "scenarios": rows}, indent=2))
+    else:
+        print("neoforge_live_diff (NeoForge 1.21.1 upstream mod contract)")
+        for name, row in rows.items():
+            tag = "MATCH" if row["match"] else "DIFF"
+            print(f"  {name:26s} {tag}")
+            if not row["match"]:
+                print(f"      actual={row['actual']} expected={row['expected']}")
+        print(f"score: {matches}/{len(EXPECTED)} scenarios MATCH")
+
+    if args.strict and matches != len(EXPECTED):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

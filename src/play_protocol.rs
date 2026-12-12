@@ -7150,6 +7150,10 @@ fn vanilla_knockback_with_resist(
 }
 
 fn spawn_mob(m: &Mob) -> Vec<u8> {
+    #[cfg(feature = "neoforge-events")]
+    {
+        let _ = neoforge_entity_join_level(m.dim, false);
+    }
     #[cfg(feature = "mod-suite")]
     if LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
         if let Some(spec) = entity_spec_by_id(m.etype) {
@@ -17808,6 +17812,53 @@ fn neoforge_place_allowed(
     true
 }
 
+#[cfg(feature = "neoforge-events")]
+fn neoforge_right_click_block(
+    client: &Client,
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    face: i32,
+    hand: i32,
+) -> bool {
+    if java_compat::NEOFORGE.get().is_none() {
+        return true;
+    }
+    if neoforge_event(
+        client,
+        java_compat::S1Event::RightClickBlock {
+            dim: dim.index() as u8,
+            pos: (x, y, z),
+            state,
+            face,
+            hand,
+            player: (client.eid, client.name.clone()),
+        },
+    )
+    .is_err()
+    {
+        neoforge_resync_block(client, dim, (x, y, z));
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "neoforge-events")]
+fn neoforge_entity_join_level(dim: DimId, loaded_from_disk: bool) -> bool {
+    let Some(runtime) = java_compat::NEOFORGE.get() else {
+        return true;
+    };
+    match runtime.event(java_compat::S1Event::EntityJoinLevel {
+        dim: dim.index() as u8,
+        loaded_from_disk,
+    }) {
+        Ok(outcome) => !outcome.canceled,
+        Err(_) => true,
+    }
+}
+
 // 1.21.1 GameProtocols registers Custom Payload at 0x12 C2S and 0x19 S2C.
 #[cfg(feature = "neoforge-events")]
 fn neoforge_payload(client: &Client, mut body: &[u8]) {
@@ -23882,6 +23933,15 @@ fn play_c2s_world_interaction_inner(
                     return PlayPacketControl::Handled;
                 }
                 _ => {}
+            }
+            #[cfg(feature = "neoforge-events")]
+            if !neoforge_right_click_block(&me, dim, x, y, z, clicked, face as i32, hand as i32) {
+                let _ = send_packet(
+                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    0x05,
+                    ack(seq),
+                );
+                return PlayPacketControl::Handled;
             }
             #[cfg(feature = "mod-suite")]
             if block_use && LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {

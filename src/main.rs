@@ -36239,6 +36239,19 @@ fn main() {
         std::process::exit(2);
     }
     boot_prof.mark("vanilla-content");
+    // The Java owner boots only when the runtime selection gives it the mods:
+    // `MEGU_MOD_RUNTIME=wasm` keeps the embedded JVM down even with a classpath
+    // armed, and a selection that answers `jvm` always has one, because
+    // `announce_mod_runtime` refuses a `jvm` request without it.
+    // Run admission/ShimCheck *before* binding the port or touching the world
+    // save so rejected mods fail closed with zero listening banner or overlay.
+    if mod_runtime_wants_jvm() {
+        if let Err(error) = landing::initialize() {
+            eprintln!("[mod-compatibility] {error}");
+            std::process::exit(1);
+        }
+    }
+    boot_prof.mark("landing");
     let port: u16 = std::env::var("MEGU_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -36478,17 +36491,6 @@ fn main() {
         }
     }
     boot_prof.mark("spawn-prewarm");
-    // The Java owner boots only when the runtime selection gives it the mods:
-    // `MEGU_MOD_RUNTIME=wasm` keeps the embedded JVM down even with a classpath
-    // armed, and a selection that answers `jvm` always has one, because
-    // `announce_mod_runtime` refuses a `jvm` request without it.
-    if mod_runtime_wants_jvm() {
-        if let Err(error) = landing::initialize() {
-            eprintln!("[mod-compatibility] {error}");
-            std::process::exit(1);
-        }
-    }
-    boot_prof.mark("landing");
     if let Some(keygen) = online_auth {
         // One RSA keypair serves the process lifetime, before accepting any
         // connection whose identity must be verified by Mojang. The keygen was
