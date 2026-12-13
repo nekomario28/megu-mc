@@ -488,11 +488,17 @@ fn mob_apply_fall_landing(
     let feet = block_at_dim(dim, bx, y.floor() as i32, bz);
     let support_y = (y - 0.2).floor() as i32;
     let support = block_at_dim(dim, bx, support_y, bz);
+    let has_slow_falling = name_to_effect("slow_falling").is_some_and(|sf_id| {
+        lk(mob_effects())
+            .get(&m.eid)
+            .is_some_and(|rows| rows.iter().any(|e| e.id == sf_id && e.left > 0))
+    });
     if resets_fall
         || GR_FALL_DAMAGE.load(Ordering::Relaxed) == 0
         || mob_block_resets_fall_distance(feet)
         || mob_block_resets_fall_distance(support)
         || mob_fall_damage_immune(m.etype)
+        || has_slow_falling
     {
         mob_reset_fall_distance(m.eid);
         return;
@@ -10623,9 +10629,19 @@ fn commit_live_mob_dimension(
                 "frog",
             ],
         ) {
+            let wb_id = name_to_effect("water_breathing");
+            let cp_id = name_to_effect("conduit_power");
+            let has_water_breathing = (wb_id.is_some() || cp_id.is_some())
+                && lk(mob_effects()).get(&m.eid).is_some_and(|rows| {
+                    rows.iter()
+                        .any(|e| e.left > 0 && (Some(e.id) == wb_id || Some(e.id) == cp_id))
+                });
             let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
             if !submerged {
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;
+            } else if has_water_breathing {
+                // Vanilla `LivingEntity.baseTick`: `canBreatheUnderwater` / `hasWaterBreathing`
+                // keeps air supply intact and prevents drowning damage.
             } else if *air > 0 {
                 *air -= 1;
             } else if tick.is_multiple_of(server_ticks(20))
@@ -10767,7 +10783,14 @@ fn commit_live_mob_dimension(
             && !wears_leather
             && reg.name_of(feet_state) == "minecraft:powder_snow"
         {
-            damage += 1.0;
+            // Vanilla `LivingEntity.aiStep`: `#minecraft:freeze_hurts_extra_types`
+            // (blaze, magma_cube, strider) take 5.0 freeze damage per tick instead of 1.0.
+            let freeze_dmg = if etype_any(m.etype, &["blaze", "magma_cube", "strider"]) {
+                5.0
+            } else {
+                1.0
+            };
+            damage += freeze_dmg;
         }
         // Vanilla `SweetBerryBushBlock.entityInside`: damages non-fox/non-bee
         // living mobs moving horizontally inside a sweet berry bush (1.0 dmg).

@@ -1837,7 +1837,31 @@ class DifferentialTest(unittest.TestCase):
             "cod_suffocates_out_of_water_vs_survives_in_water_wire",
             "strider_takes_damage_in_water_wire",
             "bee_and_parrot_fall_damage_immunity_wire",
-            "skeleton_wearing_helmet_protected_from_sunlight_wire"])
+            "skeleton_wearing_helmet_protected_from_sunlight_wire",
+            "dispenser_firework_rocket_launches_entity_wire",
+            "dispenser_spawn_egg_spawns_mob_wire",
+            "dispenser_water_bucket_waterlogs_and_drains_slab_wire",
+            "dispenser_equips_saddle_on_tamed_horse_wire",
+            "dispenser_equips_saddle_on_strider_wire",
+            "hopper_cannot_insert_shulker_box_into_shulker_box_wire",
+            "dispenser_flint_and_steel_lights_nether_portal_wire",
+            "dispenser_launches_egg_and_arrow_wire",
+            "dispenser_splash_potion_and_xp_bottle_launch_projectiles_wire",
+            "dispenser_launches_wind_charge_and_snowball_wire",
+            "hopper_inserts_book_and_rejects_diamond_in_chiseled_bookshelf_wire",
+            "comparator_reads_command_block_success_count_wire",
+            "mob_with_fire_resistance_immune_to_lava_wire",
+            "mob_with_slow_falling_takes_zero_fall_damage_wire",
+            "mob_with_water_breathing_does_not_drown_wire",
+            "snow_golem_takes_damage_in_water_wire",
+            "wither_skeleton_and_warden_fire_lava_immunity_wire",
+            "magma_cube_and_ghast_fire_lava_immunity_wire",
+            "magma_cube_splits_on_death_when_size_gt_0_wire",
+            "squid_suffocates_out_of_water_vs_survives_in_water_wire",
+            "allay_and_blaze_fall_damage_immunity_wire",
+            "phantom_and_drowned_burn_in_sunlight_vs_cave_spider_wire",
+            "wither_immune_to_poison_and_wither_effects_wire",
+            "snow_golem_immune_and_blaze_extra_freeze_damage_in_powder_snow_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1846,12 +1870,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 332)
-        self.assertEqual(report["total"], 332)
+        self.assertEqual(report["matched"], 356)
+        self.assertEqual(report["total"], 356)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 332, repr(report["results"]))
+        self.assertEqual(report["matched"], 356, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1869,7 +1893,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 328)
+        self.assertEqual(report["matched"], 352)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

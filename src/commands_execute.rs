@@ -2996,6 +2996,24 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                         }
                     }
                 }
+                "minecraft:slime" | "minecraft:magma_cube" => {
+                    if let Some(edge) = live_mob_states()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&mob.eid)
+                        .and_then(|st| match st.behavior.as_ref() {
+                            Some(MobBehaviorState::Slime { behavior, .. }) => {
+                                Some(behavior.size as i32)
+                            }
+                            _ => None,
+                        })
+                    {
+                        fields.insert(
+                            NbtString::text("Size"),
+                            ExecTag::Int((edge - 1).max(0)),
+                        );
+                    }
+                }
                 _ => {}
             }
         }

@@ -3735,6 +3735,49 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 inserted
             });
         }
+        // Vanilla `ChiseledBookShelfBlockEntity`: hoppers insert any `#minecraft:bookshelf_books`
+        // item into the lowest empty slot 0..6 and update `slot_N_occupied=true`.
+        if dst_name == "minecraft:chiseled_bookshelf" {
+            return hopper_push_from_own_slots(source_pos, |stack| {
+                let mut single = BlockEntityItem::from_stack(&(stack.0, 1, stack.2.clone()));
+                let inserted_slot = {
+                    let mut store = live_block_entities()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match store.at(reg, (dim, dst.0, dst.1, dst.2), dst_state) {
+                        Some(LiveBlockEntity::ChiseledBookshelf(shelf)) => {
+                            let mut placed = None;
+                            for idx in 0..6 {
+                                if shelf.slots[idx].is_none()
+                                    && shelf.insert_book(idx, &mut single)
+                                {
+                                    placed = Some(idx);
+                                    break;
+                                }
+                            }
+                            placed
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(idx) = inserted_slot {
+                    if let Some(name) = item_to_name(stack.0) {
+                        let mut wbe = lock_world_block_entities();
+                        if let Some(VanillaBlockEntity::ChiseledBookshelf(be)) =
+                            wbe.get_mut(&(dim, dst.0, dst.1, dst.2))
+                        {
+                            be.insert_book(idx, &format!("minecraft:{name}"));
+                        }
+                    }
+                    let next = reg.with_prop(dst_state, &format!("slot_{idx}_occupied"), "true");
+                    set_block_dim(dim, dst.0, dst.1, dst.2, next);
+                    note_block_update_dim(dim, dst.0, dst.1, dst.2, next);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         // Vanilla `BrewingStandBlockEntity`: top hopper feeds brewing ingredients
         // into slot 3 (`SLOTS_FOR_UP`); side hoppers feed `blaze_powder` into
         // fuel slot 4 and potion/glass bottles into empty bottle slots 0..3
@@ -4044,6 +4087,66 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             };
             if hopper_insert_own_one(own_pos, taken.0, taken.2) {
                 let cleared = reg.with_prop(src_state, "has_record", "false");
+                set_block_dim(dim, src.0, src.1, src.2, cleared);
+                note_block_update_dim(dim, src.0, src.1, src.2, cleared);
+                return true;
+            }
+            return false;
+        }
+        // Vanilla `ChiseledBookShelfBlockEntity`: a hopper below extracts from
+        // the lowest occupied slot 0..6 and clears `slot_N_occupied=false`.
+        if src_name == "minecraft:chiseled_bookshelf" {
+            let peek = {
+                let store = live_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store.entries.get(&(dim, src.0, src.1, src.2)).and_then(
+                    |(_, entity)| match entity {
+                        LiveBlockEntity::ChiseledBookshelf(shelf) => shelf
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .find_map(|(idx, slot)| {
+                                slot.as_ref()
+                                    .and_then(BlockEntityItem::to_stack)
+                                    .map(|s| (idx, s))
+                            }),
+                        _ => None,
+                    },
+                )
+            };
+            let Some((idx, (item, _, comps))) = peek else {
+                return false;
+            };
+            if !hopper_can_accept_own(own_pos, item, &comps) {
+                return false;
+            }
+            let taken = {
+                let mut store = live_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store
+                    .entries
+                    .get_mut(&(dim, src.0, src.1, src.2))
+                    .and_then(|(_, entity)| match entity {
+                        LiveBlockEntity::ChiseledBookshelf(shelf) => shelf.remove_book(idx),
+                        _ => None,
+                    })
+                    .and_then(|b| b.to_stack())
+            };
+            let Some(taken) = taken else {
+                return false;
+            };
+            if hopper_insert_own_one(own_pos, taken.0, taken.2) {
+                {
+                    let mut wbe = lock_world_block_entities();
+                    if let Some(VanillaBlockEntity::ChiseledBookshelf(be)) =
+                        wbe.get_mut(&(dim, src.0, src.1, src.2))
+                    {
+                        be.remove_book(idx);
+                    }
+                }
+                let cleared = reg.with_prop(src_state, &format!("slot_{idx}_occupied"), "false");
                 set_block_dim(dim, src.0, src.1, src.2, cleared);
                 note_block_update_dim(dim, src.0, src.1, src.2, cleared);
                 return true;
@@ -4439,6 +4542,9 @@ pub(crate) enum DispenseKind {
     /// Wool carpet dispense (`OptionalDispenseItemBehavior`): equip onto an
     /// alive, adult, tamed `minecraft:llama` or `minecraft:trader_llama`, else eject.
     Carpet,
+    /// `SpawnEggItem` dispense (`kx$8`): spawn the mob type encoded by the
+    /// `*_spawn_egg` item in the front cell and consume one egg.
+    SpawnEgg,
 }
 
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
@@ -4452,6 +4558,8 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         "tipped_arrow" => DispenseKind::Projectile("arrow"),
         "snowball" => DispenseKind::Projectile("snowball"),
         "egg" => DispenseKind::Projectile("egg"),
+        "experience_bottle" => DispenseKind::Projectile("experience_bottle"),
+        "firework_rocket" => DispenseKind::Projectile("firework_rocket"),
         "fire_charge" => DispenseKind::Projectile("small_fireball"),
         "wind_charge" => DispenseKind::Projectile("wind_charge"),
         "splash_potion" | "lingering_potion" => DispenseKind::Projectile("potion"),
@@ -4479,6 +4587,11 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         | "hopper_minecart"
         | "command_block_minecart" => DispenseKind::Minecart,
         "carved_pumpkin" => DispenseKind::CarvedPumpkin,
+        name if name.ends_with("_spawn_egg")
+            && entity_spec_by_name(name.strip_suffix("_spawn_egg").unwrap_or("")).is_some() =>
+        {
+            DispenseKind::SpawnEgg
+        }
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
         name if name_to_item(name).is_some_and(|id| item_in_tag(id, "boats")) => {
             DispenseKind::Boat
@@ -4736,7 +4849,7 @@ fn dispense_launch_projectile(
                     pickup: 1,
                 });
         }
-        "snowball" | "egg" => {
+        "snowball" | "egg" | "experience_bottle" => {
             snowballs()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4750,10 +4863,10 @@ fn dispense_launch_projectile(
                     dy: velocity[1],
                     dz: velocity[2],
                     ttl: server_ticks(SNOWBALL_TTL_GT) as i32,
-                    kind: if entity == "egg" {
-                        ThrownKind::Egg
-                    } else {
-                        ThrownKind::Snowball
+                    kind: match entity {
+                        "egg" => ThrownKind::Egg,
+                        "experience_bottle" => ThrownKind::ExperienceBottle,
+                        _ => ThrownKind::Snowball,
                     },
                 });
         }
@@ -4774,30 +4887,90 @@ fn dispense_launch_projectile(
                 });
         }
         "potion" => {
-            if let Some(contents) = live_potion_contents(stack) {
-                let projectile = LivePotionProjectile {
+            let form = if item_to_name(stack.0) == Some("lingering_potion") {
+                PotionForm::Lingering
+            } else {
+                PotionForm::Splash
+            };
+            let contents = live_potion_contents(stack).unwrap_or(LivePotionContents {
+                form,
+                kind: Some(PotionKind::Water),
+                custom_color: None,
+                custom_effects: Vec::new(),
+            });
+            let projectile = LivePotionProjectile {
+                eid,
+                owner: -1,
+                dim,
+                lingering: contents.form == PotionForm::Lingering,
+                contents,
+                x,
+                y,
+                z,
+                dx: velocity[0],
+                dy: velocity[1],
+                dz: velocity[2],
+                age: 0,
+            };
+            live_potion_projectiles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(projectile);
+            broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
+        }
+        "wind_charge" => {
+            if let Some(etype) = name_to_etype("wind_charge") {
+                if let Some(mob) = spawn_item_entity(dim, pos, etype, stack) {
+                    *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0);
+                    *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = velocity;
+                }
+            } else {
+                broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
+            }
+        }
+        "firework_rocket" => {
+            let (flight, explosions) = comp_get(&stack.2, COMP_FIREWORKS)
+                .and_then(decode_fireworks)
+                .unwrap_or((1, 0));
+            let ttl = server_ticks(firework_lifetime_game_ticks(
+                flight.max(1),
+                world_rng::next_u64(),
+                world_rng::next_u64(),
+            )) as i32;
+            fireworks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Firework {
                     eid,
                     owner: -1,
-                    dim,
-                    lingering: contents.form == PotionForm::Lingering,
-                    contents,
                     x,
                     y,
                     z,
-                    dx: velocity[0],
-                    dy: velocity[1],
-                    dz: velocity[2],
-                    age: 0,
-                };
-                live_potion_projectiles()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(projectile);
-            }
-            broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
+                    dx: velocity[0] * 0.5,
+                    dy: velocity[1] * 0.5,
+                    dz: velocity[2] * 0.5,
+                    ttl,
+                    explosions,
+                });
+            broadcast_simple_entity_spawn(
+                dim,
+                eid,
+                "firework_rocket",
+                [x, y, z],
+                [velocity[0] * 0.5, velocity[1] * 0.5, velocity[2] * 0.5],
+                0,
+            );
+            play_world_sound(
+                dim,
+                "entity.firework_rocket.launch",
+                SOUND_SOURCE_AMBIENT,
+                x,
+                y,
+                z,
+                3.0,
+                1.0,
+            );
         }
-        // `wind_charge` has no server-side flight model in this port; the
-        // spawn packet still streams the entity to clients.
         _ => {
             broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
         }
@@ -4805,13 +4978,17 @@ fn dispense_launch_projectile(
 }
 
 /// `IgniteBehavior` (`kx$17`): the three vanilla ignition targets in order —
-/// `BaseFireBlock.canBePlacedAt` fire placement, `CampfireBlock`/`CandleBlock`/
-/// `CandleCakeBlock.canLight` `lit` flip, then `TntBlock` priming.
+/// `BaseFireBlock.canBePlacedAt` fire placement (including Nether portal
+/// ignition), `CampfireBlock`/`CandleBlock`/`CandleCakeBlock.canLight` `lit`
+/// flip, then `TntBlock` priming.
 fn dispense_ignite(dim: DimId, pos: BlockPos) -> bool {
     let Some(reg) = breg() else { return false };
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
     let name = reg.name_of(state);
     if reg.is_air(state) || reg.is_replaceable(state) {
+        if try_ignite_nether_portal(reg, dim, pos.0, pos.1, pos.2) {
+            return true;
+        }
         let below = block_at_dim(dim, pos.0, pos.1 - 1, pos.2);
         if below != 0 {
             let fire_name = if matches!(
@@ -6170,6 +6347,30 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
             }
             changed.push((dx, dy, dz));
+        }
+        DispenseKind::SpawnEgg => {
+            let mob_name = item_name.strip_suffix("_spawn_egg").unwrap_or("");
+            if let Some(spec) = entity_spec_by_name(mob_name) {
+                let pos = (
+                    f64::from(front.0) + 0.5,
+                    f64::from(front.1),
+                    f64::from(front.2) + 0.5,
+                    0.0,
+                    0.0,
+                );
+                spawn_live_mob_canonical(CanonicalMobSpawn {
+                    etype: spec.id,
+                    dim,
+                    pos,
+                    hp: None,
+                    slime_size: None,
+                    nbt: None,
+                    register_despawn: false,
+                    broadcast: true,
+                });
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
+            }
         }
         DispenseKind::WaterPotion => {
             if let Some(remainder) = dispense_water_potion(dim, front, &stack) {

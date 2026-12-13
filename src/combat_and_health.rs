@@ -5275,7 +5275,14 @@ fn mob_damage_source_mitigated(
         {
             return 0.0;
         }
-        if flags.is_fall && mob_fall_damage_immune(mob.etype) {
+        if flags.is_fall
+            && (mob_fall_damage_immune(mob.etype)
+                || name_to_effect("slow_falling").is_some_and(|slow_fall_id| {
+                    lk(mob_effects())
+                        .get(&mob.eid)
+                        .is_some_and(|rows| rows.iter().any(|e| e.id == slow_fall_id && e.left > 0))
+                }))
+        {
             return 0.0;
         }
         if flags.is_projectile && etype_is(mob.etype, "enderman") {

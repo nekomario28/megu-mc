@@ -7450,6 +7450,31 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
         }
         return;
     }
+    if block_name.as_deref().is_some_and(command_block_name) {
+        let mut rec = live_command_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(dim, x, y, z))
+            .cloned()
+            .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
+        if let Some(ExecTag::String(cmd)) = fields.get(&NbtString::text("Command")) {
+            if let Ok(text) = cmd.to_utf8() {
+                rec.command = text;
+            }
+        }
+        if let Some(sc) = fields.get(&NbtString::text("SuccessCount")).and_then(data_nbt_f64) {
+            rec.success_count = sc as i32;
+        }
+        if let Some(auto) = fields.get(&NbtString::text("auto")).and_then(data_nbt_f64) {
+            rec.automatic = auto != 0.0;
+        }
+        if let Some(track) = fields.get(&NbtString::text("TrackOutput")).and_then(data_nbt_f64) {
+            rec.track_output = track != 0.0;
+        }
+        upsert_command_block(rec);
+        wake_comparator_output_signals(dim, &[(x, y, z)]);
+        return;
+    }
     let Some(reg) = breg() else { return };
     if let Some(id) = live_block_entity_id(reg.name_of(state)) {
         block_entity_put(&mut fields, "id", block_entity_string(id));
