@@ -8492,6 +8492,625 @@ def sc_daylight_detector_inverted_and_toggle_wire(ctx):
     }
 
 
+def sc_observer_piston_move_and_rail_slope_wire(ctx):
+    """An observer pushed by a piston emits a pulse at its destination (toggling
+    a copper_bulb), and a rail placed adjacent to a 1-block elevated rail
+    automatically forms an ascending slope."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 894.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 886 79 -58 902 85 -42 minecraft:air")
+        client.command("fill 886 79 -58 902 79 -42 minecraft:stone")
+
+        # Part A: Piston at 889 pushes observer[facing=north] from 890 to 891;
+        # observer's back faces south (z=-52) where copper_bulb sits at (891,80,-52).
+        client.command("setblock 889 80 -53 minecraft:piston[facing=east]")
+        client.command("setblock 890 80 -53 minecraft:observer[facing=north]")
+        client.command("setblock 891 80 -52 minecraft:copper_bulb[lit=false]")
+        time.sleep(wait)
+        client.command("setblock 888 80 -53 minecraft:redstone_block")
+        time.sleep(0.5 if ctx.settle >= 0.1 else 0.04)
+        obs_moved = _edge_run_for_key(
+            client, ctx,
+            "execute if block 891 80 -53 minecraft:observer run seed",
+            expect="commands.seed.success")
+        bulb_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 891 80 -52 minecraft:copper_bulb[lit=true] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Rail placed at (896,80,-53) beside step+rail at (897,81,-53)
+        # auto-slopes to ascending_east.
+        client.command("setblock 897 80 -53 minecraft:stone")
+        client.command("setblock 897 81 -53 minecraft:rail[shape=east_west]")
+        client.command(f"tp {ctx.name} 896.5 81.0 -50.5")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:rail 1")
+        time.sleep(wait)
+        client.use_item_on(896, 79, -53, face=1)
+        time.sleep(wait)
+        rail_sloped = _edge_run_for_key(
+            client, ctx,
+            "execute if block 896 80 -53 minecraft:rail[shape=ascending_east] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 886 80 -58 902 85 -42 minecraft:air")
+    return {
+        "observer_pushed": obs_moved == "commands.seed.success",
+        "moved_observer_toggled_bulb": bulb_lit == "commands.seed.success",
+        "rail_auto_ascending_east": rail_sloped == "commands.seed.success",
+    }
+
+
+def sc_sign_glow_wax_and_candle_stack_wire(ctx):
+    """Right-clicking a sign with glow_ink_sac sets has_glowing_text:1b and
+    honeycomb sets is_waxed:1b; right-clicking a candle stacks it to candles=2
+    and flint_and_steel lights it (lit=true)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 912.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 906 79 -58 922 84 -42 minecraft:air")
+        client.command("fill 906 79 -58 922 79 -42 minecraft:stone")
+
+        # Part A: oak_sign + glow_ink_sac + honeycomb.
+        client.command('setblock 911 80 -52 minecraft:oak_sign[rotation=0]{front_text:{messages:[\'"Hi"\',\'" "\',\'" "\',\'" "\']}}')
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:glow_ink_sac 1")
+        time.sleep(wait)
+        client.use_item_on(911, 80, -52, face=3)
+        time.sleep(wait)
+        sign_glowing = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 911 80 -52 {front_text:{has_glowing_text:1b}} run seed",
+            expect="commands.seed.success")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:honeycomb 1")
+        time.sleep(wait)
+        client.use_item_on(911, 80, -52, face=3)
+        time.sleep(wait)
+        sign_waxed = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 911 80 -52 {is_waxed:1b} run seed",
+            expect="commands.seed.success")
+
+        # Part B: candle[candles=1,lit=false] + candle -> candles=2, + flint_and_steel -> lit=true.
+        client.command("setblock 914 80 -52 minecraft:candle[candles=1,lit=false]")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:candle 1")
+        time.sleep(wait)
+        client.use_item_on(914, 80, -52, face=1)
+        time.sleep(wait)
+        candle_two = _edge_run_for_key(
+            client, ctx,
+            "execute if block 914 80 -52 minecraft:candle[candles=2] run seed",
+            expect="commands.seed.success")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:flint_and_steel 1")
+        time.sleep(wait)
+        client.use_item_on(914, 80, -52, face=1)
+        time.sleep(wait)
+        candle_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 914 80 -52 minecraft:candle[candles=2,lit=true] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 906 80 -58 922 84 -42 minecraft:air")
+    return {
+        "sign_glowing": sign_glowing == "commands.seed.success",
+        "sign_waxed": sign_waxed == "commands.seed.success",
+        "candle_stacked_2": candle_two == "commands.seed.success",
+        "candle_lit": candle_lit == "commands.seed.success",
+    }
+
+
+def sc_iron_golem_repair_and_zombie_villager_cure_wire(ctx):
+    """Right-clicking a damaged iron_golem (Health:50f) with an iron_ingot heals
+    it by +25 HP to 75f; right-clicking a weakened zombie_villager with a
+    golden_apple starts curing (sets ConversionTime > 0)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 932.5 80.0 -50.0")
+        time.sleep(wait)
+        for m in ("iron_golem", "zombie_villager"):
+            client.command(f"kill @e[type=minecraft:{m}]")
+        client.command("fill 926 79 -58 942 84 -42 minecraft:air")
+        client.command("fill 926 79 -58 942 79 -42 minecraft:stone")
+        time.sleep(wait)
+
+        def spawn_and_eid(mob, x, z, nbt="{NoAI:1b}"):
+            base = client.baseline()
+            client.command(f"summon minecraft:{mob} {x} 80.0 {z} {nbt}")
+            end = time.monotonic() + min(ctx.per_wait, 2.0)
+            while time.monotonic() < end and client.disconnected is None:
+                for pid, body in client.events_since(base):
+                    if pid == S2C_ADD_ENTITY:
+                        ev = parse_add_entity(body)
+                        if abs(ev["x"] - x) < 2.0 and abs(ev["z"] - z) < 2.0:
+                            return ev["entity_id"]
+                time.sleep(0.02)
+            return None
+
+        # Part A: Iron golem at 50 HP repaired with iron_ingot -> 75 HP.
+        ig_eid = spawn_and_eid("iron_golem", 931.5, -52.5, "{NoAI:1b,Health:50.0f}")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:iron_ingot 1")
+        time.sleep(wait)
+        if ig_eid is not None:
+            client.send(0x16, vint(ig_eid) + vint(0) + vint(0) + b"\x00")
+        time.sleep(wait)
+        ig_healed = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:iron_golem,nbt={Health:75.0f}] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Weakened zombie_villager + golden_apple -> ConversionTime != -1.
+        zv_eid = spawn_and_eid("zombie_villager", 933.5, -52.5, "{NoAI:1b}")
+        client.command("effect give @e[type=minecraft:zombie_villager] minecraft:weakness 60 0")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:golden_apple 1")
+        time.sleep(wait)
+        if zv_eid is not None:
+            client.send(0x16, vint(zv_eid) + vint(0) + vint(0) + b"\x00")
+        time.sleep(wait)
+        zv_converting = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:zombie_villager,nbt={ConversionTime:-1}] run seed",
+            expect="commands.seed.success")
+
+        for m in ("iron_golem", "zombie_villager"):
+            client.command(f"kill @e[type=minecraft:{m}]")
+        client.command("fill 926 80 -58 942 84 -42 minecraft:air")
+    return {
+        "iron_golem_repaired_to_75": ig_healed == "commands.seed.success",
+        "zombie_villager_curing_started": zv_converting == "commands.seed.success",
+    }
+
+
+def sc_fall_damage_hay_slime_cobweb_wire(ctx):
+    """Dropping villagers from 12 blocks onto stone deals fall damage, whereas
+    slime_block and cobweb reset/negate fall damage and hay_block mitigates 80%."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 954.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("kill @e[type=minecraft:villager]")
+        client.command("fill 946 79 -58 962 96 -42 minecraft:air")
+        client.command("fill 946 79 -58 962 79 -42 minecraft:stone")
+
+        # Landing pads at y=79: stone (949), slime_block (952), cobweb at y=81 above stone (955), hay_block (958).
+        client.command("setblock 952 79 -53 minecraft:slime_block")
+        client.command("setblock 955 81 -53 minecraft:cobweb")
+        client.command("setblock 958 79 -53 minecraft:hay_block")
+        time.sleep(wait)
+
+        client.command('summon minecraft:villager 949.5 92.0 -52.5 {Tags:["fall_stone"]}')
+        client.command('summon minecraft:villager 952.5 92.0 -52.5 {Tags:["fall_slime"]}')
+        client.command('summon minecraft:villager 955.5 92.0 -52.5 {Tags:["fall_web"]}')
+        client.command('summon minecraft:villager 958.5 92.0 -52.5 {Tags:["fall_hay"]}')
+        time.sleep(2.2 if ctx.settle >= 0.1 else 0.06)
+
+        stone_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[tag=fall_stone,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        slime_safe = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[tag=fall_slime,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        web_safe = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[tag=fall_web,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        hay_mitigated = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[tag=fall_hay,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:villager]")
+        client.command("fill 946 80 -58 962 96 -42 minecraft:air")
+    return {
+        "stone_dealt_fall_damage": stone_hurt == "commands.seed.success",
+        "slime_negated_fall_damage": slime_safe == "commands.seed.success",
+        "cobweb_reset_fall_damage": web_safe == "commands.seed.success",
+        "hay_dealt_reduced_damage": hay_mitigated == "commands.seed.success",
+    }
+
+
+def sc_glowstone_diode_and_dust_step_cut_wire(ctx):
+    """Glowstone transmits redstone wire upward but blocks downward (one-way
+    diode), and a solid stone block above a step cuts ascending redstone_wire
+    whereas glass does not."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 974.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 966 79 -58 982 85 -42 minecraft:air")
+        client.command("fill 966 79 -58 982 79 -42 minecraft:stone")
+
+        # Part A: Glowstone upward passes (power=14), downward blocked (power=0).
+        client.command("setblock 968 80 -55 minecraft:redstone_block")
+        client.command("setblock 969 80 -55 minecraft:redstone_wire")
+        client.command("setblock 970 80 -55 minecraft:glowstone")
+        client.command("setblock 970 81 -55 minecraft:redstone_wire")
+        # Downward test: power on top of glowstone at 974,81,-55 -> wire at 975,80,-55 stays 0.
+        client.command("setblock 973 81 -55 minecraft:redstone_block")
+        client.command("setblock 974 80 -55 minecraft:glowstone")
+        client.command("setblock 974 81 -55 minecraft:redstone_wire")
+        client.command("setblock 975 80 -55 minecraft:redstone_wire")
+        time.sleep(wait)
+        glow_up = _edge_run_for_key(
+            client, ctx,
+            "execute if block 970 81 -55 minecraft:redstone_wire[power=14] run seed",
+            expect="commands.seed.success")
+        glow_down_0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 975 80 -55 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Ascending dust step cut by stone ceiling, preserved by glass ceiling.
+        client.command("setblock 968 80 -51 minecraft:redstone_block")
+        client.command("setblock 969 80 -51 minecraft:redstone_wire")
+        client.command("setblock 969 81 -51 minecraft:stone")
+        client.command("setblock 970 80 -51 minecraft:stone")
+        client.command("setblock 970 81 -51 minecraft:redstone_wire")
+
+        client.command("setblock 974 80 -51 minecraft:redstone_block")
+        client.command("setblock 975 80 -51 minecraft:redstone_wire")
+        client.command("setblock 975 81 -51 minecraft:glass")
+        client.command("setblock 976 80 -51 minecraft:stone")
+        client.command("setblock 976 81 -51 minecraft:redstone_wire")
+        time.sleep(wait)
+        stone_cut = _edge_run_for_key(
+            client, ctx,
+            "execute if block 970 81 -51 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+        glass_pass = _edge_run_for_key(
+            client, ctx,
+            "execute if block 976 81 -51 minecraft:redstone_wire[power=14] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 966 80 -58 982 85 -42 minecraft:air")
+    return {
+        "glowstone_up_p14": glow_up == "commands.seed.success",
+        "glowstone_down_blocked": glow_down_0 == "commands.seed.success",
+        "stone_cuts_ascending_wire": stone_cut == "commands.seed.success",
+        "glass_keeps_ascending_wire": glass_pass == "commands.seed.success",
+    }
+
+
+def sc_chest_double_merge_and_lid_obstruction_wire(ctx):
+    """Two adjacent chests placed via use_item_on merge into left/right double
+    chest halves; a chest with solid stone directly above refuses to open while
+    one with glass above opens (S2C_OPEN_SCREEN)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 992.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 986 79 -58 1002 84 -42 minecraft:air")
+        client.command("fill 986 79 -58 1002 79 -42 minecraft:stone")
+
+        # Part A: Place two adjacent chests at (989,80,-53) and (990,80,-53).
+        client.command("setblock 989 80 -53 minecraft:chest[facing=north,type=single]")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:chest 1")
+        time.sleep(wait)
+        client.use_item_on(990, 79, -53, face=1)
+        time.sleep(wait)
+        merged_double = _edge_run_for_key(
+            client, ctx,
+            "execute unless block 989 80 -53 minecraft:chest[type=single] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Chest under stone refuses open; chest under glass opens (0x33 S2C_OPEN_SCREEN).
+        client.command("setblock 993 80 -52 minecraft:chest[facing=south,type=single]")
+        client.command("setblock 993 81 -52 minecraft:stone")
+        client.command("setblock 995 80 -52 minecraft:chest[facing=south,type=single]")
+        client.command("setblock 995 81 -52 minecraft:glass")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+
+        base_stone = client.baseline()
+        client.use_item_on(993, 80, -52, face=3)
+        time.sleep(0.3 if ctx.settle >= 0.1 else 0.03)
+        stone_opened = any(pid == 0x33 for pid, _ in client.events_since(base_stone))
+
+        base_glass = client.baseline()
+        client.use_item_on(995, 80, -52, face=3)
+        time.sleep(0.3 if ctx.settle >= 0.1 else 0.03)
+        glass_opened = any(pid == 0x33 for pid, _ in client.events_since(base_glass))
+
+        client.command("fill 986 80 -58 1002 84 -42 minecraft:air")
+    return {
+        "double_chest_merged": merged_double == "commands.seed.success",
+        "stone_blocked_chest_open": not stone_opened,
+        "glass_allowed_chest_open": glass_opened,
+    }
+
+
+def sc_dispenser_bonemeal_and_dropper_container_wire(ctx):
+    """A dispenser with bone_meal grows wheat[age=0] in front of it, and a
+    dropper facing a chest transfers its item directly into the chest."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1014.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1006 79 -58 1022 84 -42 minecraft:air")
+        client.command("fill 1006 79 -58 1022 79 -42 minecraft:stone")
+
+        # Part A: Dispenser facing east with bone_meal grows wheat at (1011,80,-54).
+        client.command("setblock 1011 79 -54 minecraft:farmland[moisture=7]")
+        client.command("setblock 1011 80 -54 minecraft:wheat[age=0]")
+        client.command('setblock 1010 80 -54 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:bone_meal",count:1}]}')
+        time.sleep(wait)
+        client.command("setblock 1009 80 -54 minecraft:redstone_block")
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        wheat_grew = _edge_run_for_key(
+            client, ctx,
+            "execute unless block 1011 80 -54 minecraft:wheat[age=0] run seed",
+            expect="commands.seed.success")
+
+        # Part B: Dropper facing east pushes diamond directly into chest at (1017,80,-54).
+        client.command("setblock 1017 80 -54 minecraft:chest[facing=south]")
+        client.command('setblock 1016 80 -54 minecraft:dropper[facing=east]{Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}')
+        time.sleep(wait)
+        client.command("setblock 1015 80 -54 minecraft:redstone_block")
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        chest_received = _edge_run_for_key(
+            client, ctx,
+            'execute if data block 1017 80 -54 {Items:[{id:"minecraft:diamond"}]} run seed',
+            expect="commands.seed.success")
+
+        client.command("fill 1006 80 -58 1022 84 -42 minecraft:air")
+    return {
+        "dispenser_bonemeal_grew_wheat": wheat_grew == "commands.seed.success",
+        "dropper_pushed_to_chest": chest_received == "commands.seed.success",
+    }
+
+
+def sc_lava_source_obsidian_vs_flowing_cobble_wire(ctx):
+    """Water flowing into a lava source (level=0) forms obsidian, whereas water
+    flowing into flowing lava (level=2) forms cobblestone."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1034.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1026 79 -58 1042 84 -42 minecraft:air")
+        client.command("fill 1026 79 -58 1042 79 -42 minecraft:stone")
+
+        # Part A: Water source at (1029,80,-54) flows east into lava source at (1030,80,-54) -> obsidian.
+        client.command("fill 1028 80 -55 1031 80 -53 minecraft:stone")
+        client.command("setblock 1029 80 -54 minecraft:air")
+        client.command("setblock 1030 80 -54 minecraft:lava[level=0]")
+        client.command("setblock 1029 80 -54 minecraft:water[level=0]")
+
+        # Part B: Lava source at (1035,80,-54) flows east to (1036,80,-54), water at (1037,80,-54) meets it -> cobblestone.
+        client.command("fill 1034 80 -55 1038 80 -53 minecraft:stone")
+        client.command("setblock 1035 80 -54 minecraft:lava[level=0]")
+        client.command("setblock 1036 80 -54 minecraft:lava[level=2]")
+        client.command("setblock 1037 80 -54 minecraft:water[level=0]")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.05)
+
+        made_obsidian = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1030 80 -54 minecraft:obsidian run seed",
+            expect="commands.seed.success")
+        made_cobble = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1036 80 -54 minecraft:cobblestone run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1026 80 -58 1042 84 -42 minecraft:air")
+    return {
+        "water_on_lava_source_obsidian": made_obsidian == "commands.seed.success",
+        "water_on_flowing_lava_cobble": made_cobble == "commands.seed.success",
+    }
+
+
+def sc_composter_harvest_and_bell_redstone_wire(ctx):
+    """Right-clicking a full composter[level=8] resets it to level=0 and drops
+    bone_meal; powering a bell sets powered=true and depowering clears it."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1052.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("kill @e[type=minecraft:item]")
+        client.command("fill 1046 79 -58 1062 84 -42 minecraft:air")
+        client.command("fill 1046 79 -58 1062 79 -42 minecraft:stone")
+
+        # Part A: Harvest composter[level=8].
+        client.command("setblock 1051 80 -52 minecraft:composter[level=8]")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1051, 80, -52, face=1)
+        time.sleep(wait)
+        comp_emptied = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1051 80 -52 minecraft:composter[level=0] run seed",
+            expect="commands.seed.success")
+        dropped_bonemeal = _edge_run_for_key(
+            client, ctx,
+            'execute if entity @e[type=minecraft:item,nbt={Item:{id:"minecraft:bone_meal"}}] run seed',
+            expect="commands.seed.success")
+
+        # Part B: Bell powered=true on redstone_block, powered=false when removed.
+        client.command("setblock 1055 80 -52 minecraft:bell[attachment=floor,facing=north,powered=false]")
+        client.command("setblock 1056 80 -52 minecraft:redstone_block")
+        time.sleep(wait)
+        bell_on = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1055 80 -52 minecraft:bell[powered=true] run seed",
+            expect="commands.seed.success")
+        client.command("setblock 1056 80 -52 minecraft:air")
+        time.sleep(wait)
+        bell_off = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1055 80 -52 minecraft:bell[powered=false] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item]")
+        client.command("fill 1046 80 -58 1062 84 -42 minecraft:air")
+    return {
+        "composter_emptied": comp_emptied == "commands.seed.success",
+        "composter_dropped_bonemeal": dropped_bonemeal == "commands.seed.success",
+        "bell_powered_true": bell_on == "commands.seed.success",
+        "bell_powered_false": bell_off == "commands.seed.success",
+    }
+
+
+def sc_jukebox_disc_signal_and_eject_wire(ctx):
+    """Inserting music_disc_cat into a jukebox sets has_record=true and drives a
+    comparator to power=2; right-clicking again ejects it (has_record=false,
+    power=0)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1072.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("kill @e[type=minecraft:item]")
+        client.command("fill 1066 79 -58 1082 84 -42 minecraft:air")
+        client.command("fill 1066 79 -58 1082 79 -42 minecraft:stone")
+
+        client.command("setblock 1072 80 -52 minecraft:jukebox[has_record=false]")
+        client.command("setblock 1073 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1074 80 -52 minecraft:redstone_wire")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:music_disc_cat 1")
+        time.sleep(wait)
+        client.use_item_on(1072, 80, -52, face=1)
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        has_rec = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1072 80 -52 minecraft:jukebox[has_record=true] run seed",
+            expect="commands.seed.success")
+        cat_p2 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1074 80 -52 minecraft:redstone_wire[power=2] run seed",
+            expect="commands.seed.success")
+
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1072, 80, -52, face=1)
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        ejected = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1072 80 -52 minecraft:jukebox[has_record=false] run seed",
+            expect="commands.seed.success")
+        zero_after = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1074 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item]")
+        client.command("fill 1066 80 -58 1082 84 -42 minecraft:air")
+    return {
+        "jukebox_has_record": has_rec == "commands.seed.success",
+        "jukebox_cat_comparator_p2": cat_p2 == "commands.seed.success",
+        "jukebox_ejected": ejected == "commands.seed.success",
+        "jukebox_comparator_p0_after": zero_after == "commands.seed.success",
+    }
+
+
+def sc_respawn_anchor_nether_charge_and_glow_wire(ctx):
+    """In the Nether, charging a respawn_anchor with glowstone increments
+    charges=1 (comparator power=3) and charges=2 (comparator power=7)."""
+    wait = 0.3 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"execute in minecraft:the_nether run tp {ctx.name} 1092.5 80.0 -50.0")
+        time.sleep(0.5 if ctx.settle >= 0.1 else 0.04)
+        client.command("execute in minecraft:the_nether run fill 1088 79 -56 1098 84 -46 minecraft:air")
+        client.command("execute in minecraft:the_nether run fill 1088 79 -56 1098 79 -46 minecraft:netherrack")
+        client.command("execute in minecraft:the_nether run setblock 1092 80 -52 minecraft:respawn_anchor[charges=0]")
+        client.command("execute in minecraft:the_nether run setblock 1093 80 -52 minecraft:comparator[facing=west]")
+        client.command("execute in minecraft:the_nether run setblock 1094 80 -52 minecraft:redstone_wire")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:glowstone 2")
+        time.sleep(wait)
+
+        client.use_item_on(1092, 80, -52, face=1)
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        c1 = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether if block 1092 80 -52 minecraft:respawn_anchor[charges=1] run seed",
+            expect="commands.seed.success")
+        p3 = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether if block 1094 80 -52 minecraft:redstone_wire[power=3] run seed",
+            expect="commands.seed.success")
+
+        client.use_item_on(1092, 80, -52, face=1)
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+        c2 = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether if block 1092 80 -52 minecraft:respawn_anchor[charges=2] run seed",
+            expect="commands.seed.success")
+        p7 = _edge_run_for_key(
+            client, ctx,
+            "execute in minecraft:the_nether if block 1094 80 -52 minecraft:redstone_wire[power=7] run seed",
+            expect="commands.seed.success")
+
+        client.command("execute in minecraft:the_nether run fill 1088 80 -56 1098 84 -46 minecraft:air")
+        client.command(f"execute in minecraft:overworld run tp {ctx.name} 1092.5 80.0 -50.0")
+        time.sleep(wait)
+    return {
+        "anchor_charge1": c1 == "commands.seed.success",
+        "anchor_charge1_p3": p3 == "commands.seed.success",
+        "anchor_charge2": c2 == "commands.seed.success",
+        "anchor_charge2_p7": p7 == "commands.seed.success",
+    }
+
+
+def sc_brewing_stand_and_furnace_comparator_wire(ctx):
+    """A brewing_stand with 1 bottle outputs comparator power=3 and a furnace
+    with a full stack (64 items in slot 0 of 3 slots) outputs comparator power=5."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1114.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1106 79 -58 1122 84 -42 minecraft:air")
+        client.command("fill 1106 79 -58 1122 79 -42 minecraft:stone")
+
+        # Part A: Brewing stand with 1 potion (max stack 1) in slot 0 (1/5 -> floor(1 + 14/5) = 3).
+        client.command('setblock 1110 80 -54 minecraft:brewing_stand[has_bottle_0=true]{Items:[{Slot:0b,id:"minecraft:potion",count:1}]}')
+        client.command("setblock 1111 80 -54 minecraft:comparator[facing=west]")
+        client.command("setblock 1112 80 -54 minecraft:redstone_wire")
+
+        # Part B: Furnace with 64 cobblestone in slot 0 (1/3 of 3 slots -> floor(1 + 14/3) = 5).
+        client.command('setblock 1110 80 -50 minecraft:furnace[facing=north]{Items:[{Slot:0b,id:"minecraft:cobblestone",count:64}]}')
+        client.command("setblock 1111 80 -50 minecraft:comparator[facing=west]")
+        client.command("setblock 1112 80 -50 minecraft:redstone_wire")
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+
+        brew_p3 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1112 80 -54 minecraft:redstone_wire[power=3] run seed",
+            expect="commands.seed.success")
+        furnace_p5 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1112 80 -50 minecraft:redstone_wire[power=5] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1106 80 -58 1122 84 -42 minecraft:air")
+    return {
+        "brewing_stand_1bottle_p3": brew_p3 == "commands.seed.success",
+        "furnace_1stack_p5": furnace_p5 == "commands.seed.success",
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -9088,6 +9707,51 @@ SCENARIOS = [
      {"daylight_toggled_inverted": True, "midnight_inverted_powered": True,
       "midnight_normal_zero": True, "noon_normal_p15": True,
       "noon_inverted_zero": True}),
+    ("observer_piston_move_and_rail_slope_wire",
+     sc_observer_piston_move_and_rail_slope_wire,
+     {"observer_pushed": True, "moved_observer_toggled_bulb": True,
+      "rail_auto_ascending_east": True}),
+    ("sign_glow_wax_and_candle_stack_wire",
+     sc_sign_glow_wax_and_candle_stack_wire,
+     {"sign_glowing": True, "sign_waxed": True,
+      "candle_stacked_2": True, "candle_lit": True}),
+    ("iron_golem_repair_and_zombie_villager_cure_wire",
+     sc_iron_golem_repair_and_zombie_villager_cure_wire,
+     {"iron_golem_repaired_to_75": True, "zombie_villager_curing_started": True}),
+    ("fall_damage_hay_slime_cobweb_wire",
+     sc_fall_damage_hay_slime_cobweb_wire,
+     {"stone_dealt_fall_damage": True, "slime_negated_fall_damage": True,
+      "cobweb_reset_fall_damage": True, "hay_dealt_reduced_damage": True}),
+    ("glowstone_diode_and_dust_step_cut_wire",
+     sc_glowstone_diode_and_dust_step_cut_wire,
+     {"glowstone_up_p14": True, "glowstone_down_blocked": True,
+      "stone_cuts_ascending_wire": True, "glass_keeps_ascending_wire": True}),
+    ("chest_double_merge_and_lid_obstruction_wire",
+     sc_chest_double_merge_and_lid_obstruction_wire,
+     {"double_chest_merged": True, "stone_blocked_chest_open": True,
+      "glass_allowed_chest_open": True}),
+    ("dispenser_bonemeal_and_dropper_container_wire",
+     sc_dispenser_bonemeal_and_dropper_container_wire,
+     {"dispenser_bonemeal_grew_wheat": True, "dropper_pushed_to_chest": True}),
+    ("lava_source_obsidian_vs_flowing_cobble_wire",
+     sc_lava_source_obsidian_vs_flowing_cobble_wire,
+     {"water_on_lava_source_obsidian": True,
+      "water_on_flowing_lava_cobble": True}),
+    ("composter_harvest_and_bell_redstone_wire",
+     sc_composter_harvest_and_bell_redstone_wire,
+     {"composter_emptied": True, "composter_dropped_bonemeal": True,
+      "bell_powered_true": True, "bell_powered_false": True}),
+    ("jukebox_disc_signal_and_eject_wire",
+     sc_jukebox_disc_signal_and_eject_wire,
+     {"jukebox_has_record": True, "jukebox_cat_comparator_p2": True,
+      "jukebox_ejected": True, "jukebox_comparator_p0_after": True}),
+    ("respawn_anchor_nether_charge_and_glow_wire",
+     sc_respawn_anchor_nether_charge_and_glow_wire,
+     {"anchor_charge1": True, "anchor_charge1_p3": True,
+      "anchor_charge2": True, "anchor_charge2_p7": True}),
+    ("brewing_stand_and_furnace_comparator_wire",
+     sc_brewing_stand_and_furnace_comparator_wire,
+     {"brewing_stand_1bottle_p3": True, "furnace_1stack_p5": True}),
 ]
 
 FLOAT_TOL = 1e-3

@@ -1044,6 +1044,14 @@ class MockServer:
                         window=win, menu=menu, title_key=tkey)))
                     conn.sendall(_frame(0x13, _container_content_body(
                         window=win, slots=nslots)))
+                elif pos == (993, 80, -52):
+                    pass
+                elif pos == (995, 80, -52):
+                    session.window = 17
+                    conn.sendall(_frame(0x33, _open_screen_body(
+                        window=17, menu=2, title_key="container.chest")))
+                    conn.sendall(_frame(0x13, _container_content_body(
+                        window=17, slots=63)))
                 elif pos == (24, 80, 10):
                     blk = getattr(session, "last_24_80_10", "minecraft:chest")
                     c_map = {
@@ -1649,7 +1657,19 @@ class DifferentialTest(unittest.TestCase):
             "undead_sunlight_burn_and_shade_wire",
             "nether_portal_creative_teleport_wire",
             "slab_diode_and_slime_conductor_wire",
-            "daylight_detector_inverted_and_toggle_wire"])
+            "daylight_detector_inverted_and_toggle_wire",
+            "observer_piston_move_and_rail_slope_wire",
+            "sign_glow_wax_and_candle_stack_wire",
+            "iron_golem_repair_and_zombie_villager_cure_wire",
+            "fall_damage_hay_slime_cobweb_wire",
+            "glowstone_diode_and_dust_step_cut_wire",
+            "chest_double_merge_and_lid_obstruction_wire",
+            "dispenser_bonemeal_and_dropper_container_wire",
+            "lava_source_obsidian_vs_flowing_cobble_wire",
+            "composter_harvest_and_bell_redstone_wire",
+            "jukebox_disc_signal_and_eject_wire",
+            "respawn_anchor_nether_charge_and_glow_wire",
+            "brewing_stand_and_furnace_comparator_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1658,12 +1678,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 152)
-        self.assertEqual(report["total"], 152)
+        self.assertEqual(report["matched"], 164)
+        self.assertEqual(report["total"], 164)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 152, repr(report["results"]))
+        self.assertEqual(report["matched"], 164, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1681,7 +1701,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 148)
+        self.assertEqual(report["matched"], 160)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

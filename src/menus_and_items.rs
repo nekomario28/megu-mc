@@ -19177,13 +19177,32 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             }
         }
     }
-    if let Some(signal) = comparator_signal_at_be(dim, pos) {
-        return Some(signal);
-    }
     let fullness = |stack: &Stack| (u32::from(stack.1), stack_max_of(stack) as u32);
     let reg = breg()?;
     let state = block_at_dim(dim, x, y, z);
     let name = reg.name_of(state);
+    // Live brewing stands store their 5 slots in `live_brewing_stands()`
+    // (hydrated by `/setblock`, GUI clicks, hoppers, and brewing ticks), while
+    // `wbe_default_for` also seeds an empty `VanillaBlockEntity::BrewingStand`
+    // in `world_block_entities()`. Check the live store before W-BE so live
+    // stands are never shadowed by the empty default W-BE record.
+    if name == "minecraft:brewing_stand" {
+        let live_slots = {
+            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
+            stands
+                .get(&(dim, x, y, z))
+                .map(|entry| entry.menu.slots.iter().map(fullness).collect::<Vec<_>>())
+        };
+        if let Some(slots) = live_slots {
+            return Some(rs_comparator_signal(&RsAnalogSource::Container {
+                slots,
+                num_slots: 5,
+            }));
+        }
+    }
+    if let Some(signal) = comparator_signal_at_be(dim, pos) {
+        return Some(signal);
+    }
     let path = name.rsplit_once(':').map_or(name, |(_, p)| p);
     if is_detector_rail_name(name) {
         if reg.get_prop(state, "powered").as_deref() != Some("true") {

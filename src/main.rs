@@ -10420,7 +10420,12 @@ fn commit_live_mob_dimension(
                 }
             }
         } else {
-            m.vel.lock().unwrap_or_else(|e| e.into_inner()).fill(0.0);
+            // Preserve `vel[1]` so dry-air `mob_gravity_step` integrates
+            // Vanilla's accelerating fall (`vy = (vy - 0.08) * 0.98`) across
+            // ticks instead of resetting downward speed every tick.
+            let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+            vel[0] = 0.0;
+            vel[2] = 0.0;
         }
         let submerged = mob_env.submerged_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
             mob_drowning_submerged_dim(dim, m.etype, mp.0, mp.1, mp.2)
@@ -21907,8 +21912,36 @@ fn live_redstone_tick() {
             if reg.name_of(block_at_dim(dim, x, y, z)) != "minecraft:moving_piston" {
                 continue;
             }
-            if set_block_if_dim(dim, x, y, z, moving_piston_landing(reg, &be), None) {
+            let landed_state = moving_piston_landing(reg, &be);
+            if set_block_if_dim(dim, x, y, z, landed_state, None) {
                 note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+                // Vanilla `ObserverBlock.onPlace` when placed by a piston landing:
+                // an unpowered observer pushed/pulled into a new cell schedules
+                // its 2-game-tick arrival pulse.
+                if reg.name_of(landed_state) == "minecraft:observer"
+                    && reg.get_prop(landed_state, "powered").as_deref() != Some("true")
+                {
+                    if let Some(block_id) = reg.block_id_of(landed_state) {
+                        let mut dimensions =
+                            live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+                        let rs = dimensions.entry(dim).or_default();
+                        let key = (RsPos(x, y, z), block_id as u32);
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            rs.pending.entry(key)
+                        {
+                            let sequence = rs.sequence;
+                            rs.sequence += 1;
+                            entry.insert(sequence);
+                            rs.ticks.push(Reverse((
+                                now + server_ticks(2),
+                                RsTickPriority::Normal,
+                                sequence,
+                                RsPos(x, y, z),
+                                block_id as u32,
+                            )));
+                        }
+                    }
+                }
             }
         }
         for (dim, pos, be, delta) in sweep.flying {
