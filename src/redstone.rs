@@ -2026,6 +2026,7 @@ fn rs_push_block_of(block: RsBlock) -> RsPushBlock {
         | RsBlock::Torch(_)
         | RsBlock::WallTorch(_)
         | RsBlock::Lever { .. }
+        | RsBlock::Button { .. }
         | RsBlock::Repeater(_)
         | RsBlock::TripwireHook { .. }
         // Every `minecraft:doors` member — wood, iron, copper and the

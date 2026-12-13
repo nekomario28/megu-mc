@@ -19771,6 +19771,7 @@ fn commit_redstone_writes(
             None => {
                 set_block_if_inner_dim(dim, x, y, z, state, None);
                 note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
+                update_adjacent_copper_bulbs(dim, x, y, z);
             }
         }
     }
@@ -21679,6 +21680,48 @@ fn schedule_daylight_detector_tick(dim: DimId, pos: RsPos, state: u32) {
     }
 }
 
+/// Vanilla `Level.setBlock(..., 2)` still runs `updateNeighbourShapes` on state
+/// change, so observers facing a cell updated by `/setblock` with preserved
+/// self-redstone state (doors, trapdoors, daylight detectors, bubble columns)
+/// still schedule their 2-tick pulse without rewriting the placed block itself.
+fn notify_adjacent_observers_dim(dim: DimId, changed: RsPos) {
+    let Some(reg) = breg() else { return };
+    let mut to_schedule = Vec::new();
+    for dir in RS_NEIGHBOR_UPDATE_ORDER {
+        let obs = changed.relative(dir);
+        let state = block_at_dim(dim, obs.0, obs.1, obs.2);
+        let RsBlock::Observer { facing, powered } = rs_block_from_state(reg, state) else {
+            continue;
+        };
+        if !powered && obs.relative(facing) == changed {
+            if let Some(block_id) = reg.block_id_of(state) {
+                to_schedule.push((obs, block_id as u32));
+            }
+        }
+    }
+    if to_schedule.is_empty() {
+        return;
+    }
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let rs = dimensions.entry(dim).or_default();
+    for (obs, block_id) in to_schedule {
+        let key = (obs, block_id);
+        if let std::collections::btree_map::Entry::Vacant(entry) = rs.pending.entry(key) {
+            let sequence = rs.sequence;
+            rs.sequence += 1;
+            entry.insert(sequence);
+            rs.ticks.push(Reverse((
+                now + server_ticks(RS_OBSERVER_PULSE_TICKS),
+                RsTickPriority::Normal,
+                sequence,
+                obs,
+                block_id,
+            )));
+        }
+    }
+}
+
 fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
     let Some(reg) = breg() else { return };
     let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
@@ -21771,11 +21814,16 @@ fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
         rs_extend_neighborhood(&mut inspect, network.iter().copied());
         for pos in inspect {
             let block = adapter.redstone_block(pos);
-            // Vanilla `PistonBaseBlock.neighborChanged`: pistons only discover
-            // quasi-connectivity power when they receive a direct neighbor
-            // update (BUD behavior), never directly from a block placed 2
-            // blocks away across air.
-            if scheduled.is_none() && matches!(block, RsBlock::Piston { .. }) {
+            // Vanilla `PistonBaseBlock.neighborChanged` & `DispenserBlock.neighborChanged`:
+            // pistons, dispensers, and droppers only discover quasi-connectivity
+            // power when they receive a direct neighbor update (BUD behavior),
+            // never directly from a block placed 2 blocks away across air.
+            if scheduled.is_none()
+                && matches!(
+                    block,
+                    RsBlock::Piston { .. } | RsBlock::Dispenser { .. } | RsBlock::Dropper { .. }
+                )
+            {
                 let manhattan = |a: RsPos, b: RsPos| {
                     (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
                 };
@@ -25374,6 +25422,11 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
     // legacy immediate-flip helpers are gone — `redstone_component` lists them.
     // The remaining per-neighbor check (the copper bulb's POWERED/LIT latch)
     // still iterates the changed cell plus its 6 neighbors.
+    update_adjacent_copper_bulbs(dim, x, y, z);
+}
+
+fn update_adjacent_copper_bulbs(dim: DimId, x: i32, y: i32, z: i32) {
+    let Some(reg) = breg() else { return };
     for (dx, dy, dz) in [
         (0, 0, 0),
         (1, 0, 0),
@@ -25388,24 +25441,23 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         // CopperBulbBlock.neighborChanged: POWERED mirrors hasNeighborSignal;
         // the LIT bit toggles only on the rising edge. The plain variant's name
         // ends in ":copper_bulb", so the match must not require a leading '_'.
-        if let Some(reg) = breg() {
-            if reg.name_of(st).ends_with("copper_bulb") {
-                let powered = rs_neighbor_signal(
-                    &placement_world(reg, dim),
-                    RsPos(bx, by, bz),
-                    true,
-                ) != 0;
-                let was = reg.get_prop(st, "powered").as_deref() == Some("true");
-                if powered != was {
-                    let mut next =
-                        reg.with_prop(st, "powered", if powered { "true" } else { "false" });
-                    if powered {
-                        let lit = reg.get_prop(st, "lit").as_deref() == Some("true");
-                        next = reg.with_prop(next, "lit", if lit { "false" } else { "true" });
-                    }
-                    if set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
-                        note_block_update_dim(dim, bx, by, bz, next);
-                    }
+        if reg.name_of(st).ends_with("copper_bulb") {
+            let powered = rs_neighbor_signal(
+                &placement_world(reg, dim),
+                RsPos(bx, by, bz),
+                true,
+            ) != 0;
+            let was = reg.get_prop(st, "powered").as_deref() == Some("true");
+            if powered != was {
+                let mut next =
+                    reg.with_prop(st, "powered", if powered { "true" } else { "false" });
+                if powered {
+                    let lit = reg.get_prop(st, "lit").as_deref() == Some("true");
+                    next = reg.with_prop(next, "lit", if lit { "false" } else { "true" });
+                }
+                if set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
+                    note_block_update_dim(dim, bx, by, bz, next);
+                    wake_comparator_output_signal(dim, (bx, by, bz));
                 }
             }
         }

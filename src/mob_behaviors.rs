@@ -249,11 +249,12 @@ fn dimension_piglin_safe(dim: DimId) -> bool {
 #[derive(Default)]
 struct NetherConversion {
     unsafe_ticks: u16,
+    immune: bool,
 }
 
 impl NetherConversion {
     fn tick(&mut self, dimension_piglin_safe: bool) -> bool {
-        if self.converted() {
+        if self.immune || self.converted() {
             return false;
         }
         if dimension_piglin_safe {
@@ -262,6 +263,14 @@ impl NetherConversion {
         }
         self.unsafe_ticks += 1;
         self.converted()
+    }
+
+    fn set_unsafe_ticks(&mut self, ticks: u16) {
+        self.unsafe_ticks = ticks;
+    }
+
+    fn set_immune(&mut self, immune: bool) {
+        self.immune = immune;
     }
 
     fn converted(&self) -> bool {
@@ -2092,6 +2101,22 @@ enum MobBehaviorState {
 }
 
 impl MobBehaviorState {
+    fn set_time_in_overworld(&mut self, ticks: u16) {
+        match self {
+            Self::Piglin(piglin) => piglin.conversion.set_unsafe_ticks(ticks),
+            Self::Hoglin(hoglin) => hoglin.conversion.set_unsafe_ticks(ticks),
+            _ => {}
+        }
+    }
+
+    fn set_immune_to_zombification(&mut self, immune: bool) {
+        match self {
+            Self::Piglin(piglin) => piglin.conversion.set_immune(immune),
+            Self::Hoglin(hoglin) => hoglin.conversion.set_immune(immune),
+            _ => {}
+        }
+    }
+
     fn for_etype(etype: i64) -> Option<Self> {
         let name = entity_spec_by_id(etype)?.name;
         let bare = name.strip_prefix("minecraft:").unwrap_or(name);

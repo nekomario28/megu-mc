@@ -3150,6 +3150,31 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                     set_creeper_fuse_limit(mob.eid, (fuse.round() as i64).clamp(0, 32_767) as u64);
                 }
             }
+            "TimeInOverworld" if etype_any(mob.etype, &["piglin", "piglin_brute", "hoglin"]) => {
+                if let Some(ticks) = data_nbt_f64(value) {
+                    let ticks = (ticks.round() as i64).clamp(0, u16::MAX as i64) as u16;
+                    let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = states
+                        .entry(mob.eid)
+                        .or_insert_with(|| LiveMobState::new(mob.etype));
+                    if let Some(behavior) = entry.behavior.as_mut() {
+                        behavior.set_time_in_overworld(ticks);
+                    }
+                }
+            }
+            "IsImmuneToZombification"
+                if etype_any(mob.etype, &["piglin", "piglin_brute", "hoglin"]) =>
+            {
+                if let Some(flag) = data_nbt_f64(value) {
+                    let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = states
+                        .entry(mob.eid)
+                        .or_insert_with(|| LiveMobState::new(mob.etype));
+                    if let Some(behavior) = entry.behavior.as_mut() {
+                        behavior.set_immune_to_zombification(flag != 0.0);
+                    }
+                }
+            }
             "Owner" => {
                 let resolved_uuid: Option<[u8; 16]> = match value {
                     ExecTag::IntArray(words) if words.len() == 4 => {
@@ -13538,6 +13563,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 if preserve_self_redstone_state {
                     set_block_flight_dim(dim, x, y, z, st, None, false);
                     note_block_update_dim(dim, x, y, z, st);
+                    if st != old {
+                        notify_adjacent_observers_dim(dim, RsPos(x, y, z));
+                    }
                     if crate::block_registry::breg()
                         .is_some_and(|reg| reg.name_of(st) == "minecraft:daylight_detector")
                     {

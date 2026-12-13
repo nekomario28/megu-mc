@@ -4057,6 +4057,60 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             }
             return false;
         }
+        // Vanilla `BrewingStandBlockEntity`: `SLOTS_FOR_DOWN = [0, 1, 2, 3]`,
+        // where bottle slots 0..=2 are always extractable from below, slot 3
+        // (ingredient) is only extractable if it holds a `glass_bottle`, and
+        // slot 4 (blaze powder) is never extractable.
+        if src_name == "minecraft:brewing_stand" {
+            let key = (dim, src.0, src.1, src.2);
+            let candidate: Option<(usize, Stack)> = {
+                let stands = live_brewing_stands()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                stands.get(&key).and_then(|entry| {
+                    (0..4usize).find_map(|slot| {
+                        let st = &entry.menu.slots[slot];
+                        if st.1 == 0 {
+                            return None;
+                        }
+                        if slot == 3 && item_to_name(st.0) != Some("glass_bottle") {
+                            return None;
+                        }
+                        if hopper_can_accept_own(own_pos, st.0, &st.2) {
+                            Some((slot, (st.0, 1, st.2.clone())))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            let Some((slot, stack)) = candidate else {
+                return false;
+            };
+            let removed = {
+                let mut stands = live_brewing_stands()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                stands.get_mut(&key).is_some_and(|entry| {
+                    let st = &mut entry.menu.slots[slot];
+                    if st.1 == 0 || st.0 != stack.0 {
+                        return false;
+                    }
+                    st.1 -= 1;
+                    if st.1 == 0 {
+                        *st = (0, 0, Vec::new());
+                    }
+                    true
+                })
+            };
+            if removed {
+                if hopper_insert_own_one(own_pos, stack.0, stack.2) {
+                    update_brewing_bottles(key);
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     // A crafter above the hopper yields through its live block entity (the
@@ -4362,6 +4416,21 @@ pub(crate) enum DispenseKind {
     /// `GlassBottle` dispense (`kx$19`): fill into a water `minecraft:potion`
     /// when facing `#minecraft:water`, else eject.
     GlassBottle,
+    /// `MinecartDispenseItemBehavior`: place a minecart entity on a rail in the
+    /// front cell (or air above a rail), else eject.
+    Minecart,
+    /// `ArmorStand` dispense: place an `armor_stand` entity in the front cell.
+    ArmorStand,
+    /// `WitherSkeletonSkull` dispense (`OptionalDispenseItemBehavior`): place
+    /// the skull and summon a Wither when the pattern completes, else try
+    /// `dispense_armor`.
+    WitherSkeletonSkull,
+    /// `Glowstone` dispense (`OptionalDispenseItemBehavior`): charge a
+    /// `respawn_anchor` in front up to `charges=4`.
+    Glowstone,
+    /// `Potion` dispense: convert `#minecraft:convertible_to_mud` in front to
+    /// `mud` when dispensing a water bottle (`minecraft:water`), else eject.
+    WaterPotion,
 }
 
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
@@ -4384,6 +4453,16 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
             DispenseKind::Bucket
         }
         "glass_bottle" => DispenseKind::GlassBottle,
+        "potion" => DispenseKind::WaterPotion,
+        "glowstone" => DispenseKind::Glowstone,
+        "armor_stand" => DispenseKind::ArmorStand,
+        "wither_skeleton_skull" => DispenseKind::WitherSkeletonSkull,
+        "minecart"
+        | "chest_minecart"
+        | "furnace_minecart"
+        | "tnt_minecart"
+        | "hopper_minecart"
+        | "command_block_minecart" => DispenseKind::Minecart,
         "carved_pumpkin" => DispenseKind::CarvedPumpkin,
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
         name if name_to_item(name).is_some_and(|id| item_in_tag(id, "boats")) => {
@@ -4766,6 +4845,7 @@ fn dispense_ignite(dim: DimId, pos: BlockPos) -> bool {
 fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
     let sheep_etype = animal_etype("sheep");
     let mooshroom_etype = animal_etype("mooshroom");
+    let snow_golem_etype = animal_etype("snow_golem");
     let mut worked = false;
     let mobs_snapshot: Vec<Arc<Mob>> = mobs()
         .lock()
@@ -4773,7 +4853,9 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
         .iter()
         .filter(|mob| {
             mob.dim == dim
-                && (mob.etype == sheep_etype || mob.etype == mooshroom_etype)
+                && (mob.etype == sheep_etype
+                    || mob.etype == mooshroom_etype
+                    || mob.etype == snow_golem_etype)
                 && {
                     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                     mx >= f64::from(pos.0) - 0.5
@@ -4787,6 +4869,25 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
         .cloned()
         .collect();
     for mob in mobs_snapshot {
+        if mob.etype == snow_golem_etype {
+            if live_snow_golem_shear(mob.eid) {
+                broadcast_entity_sound(
+                    mob.eid,
+                    "minecraft:entity.snow_golem.shear",
+                    SOUND_SOURCE_PLAYERS,
+                );
+                let meta = encode_set_entity_data_checked(
+                    mob.eid,
+                    &[MetaEntry::new(
+                        META_INDEX_SNOW_GOLEM_PUMPKIN,
+                        MetaValue::Byte(0),
+                    )],
+                );
+                broadcast_seen(mob.eid, move |_| (0x58, meta.clone()));
+                worked = true;
+            }
+            continue;
+        }
         let already = sheared()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5141,7 +5242,7 @@ fn dispense_carved_pumpkin(dim: DimId, front: BlockPos) -> bool {
                 note_block_update_dim(dim, cx, cy, cz, 0);
             }
             let etype = name_to_etype("iron_golem").unwrap_or(0);
-            return spawn_live_mob_canonical(CanonicalMobSpawn {
+            if let Some(mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
                 etype,
                 dim,
                 pos: (f64::from(fx) + 0.5, f64::from(fy - 2), f64::from(fz) + 0.5, 0.0, 0.0),
@@ -5150,8 +5251,17 @@ fn dispense_carved_pumpkin(dim: DimId, front: BlockPos) -> bool {
                 nbt: None,
                 broadcast: true,
                 register_despawn: false,
-            })
-            .is_some();
+            }) {
+                live_native_utility_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        mob.eid,
+                        NativeUtilityState::Iron(IronGolemState { player_created: true }),
+                    );
+                return true;
+            }
+            return false;
         }
     }
     false
@@ -5260,6 +5370,182 @@ fn dispense_glass_bottle(dim: DimId, front: BlockPos) -> Option<Stack> {
     }
     let potion = name_to_item("potion")?;
     Some((potion, 1u8, vec![(COMP_POTION_CONTENTS, water_bottle_contents())]))
+}
+
+/// `MinecartDispenseItemBehavior`: spawn a minecart entity on a rail in the
+/// front cell (or air above a rail), returning `false` so the caller falls back
+/// to `DefaultDispenseItemBehavior`.
+fn dispense_minecart(dim: DimId, front: BlockPos, item_name: &str) -> bool {
+    let Some(reg) = breg() else { return false };
+    let is_rail = |st: u32| {
+        reg.in_tag(st, "minecraft:rails")
+            || matches!(
+                reg.name_of(st),
+                "minecraft:rail"
+                    | "minecraft:powered_rail"
+                    | "minecraft:detector_rail"
+                    | "minecraft:activator_rail"
+            )
+    };
+    let is_ascending = |st: u32| {
+        matches!(
+            reg.get_prop(st, "shape").as_deref(),
+            Some(
+                "ascending_east"
+                    | "ascending_west"
+                    | "ascending_north"
+                    | "ascending_south"
+            )
+        )
+    };
+    let front_st = block_at_dim(dim, front.0, front.1, front.2);
+    let below_st = block_at_dim(dim, front.0, front.1 - 1, front.2);
+    let y_offset = if is_rail(front_st) {
+        if is_ascending(front_st) { 0.5625 } else { 0.0625 }
+    } else if reg.is_air(front_st) && is_rail(below_st) {
+        if is_ascending(below_st) { -0.4375 } else { -0.9375 }
+    } else {
+        return false;
+    };
+    let Some(etype) = name_to_etype(item_name) else {
+        return false;
+    };
+    spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos: (
+            f64::from(front.0) + 0.5,
+            f64::from(front.1) + y_offset,
+            f64::from(front.2) + 0.5,
+            0.0,
+            0.0,
+        ),
+        hp: Some(1.0),
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: false,
+    })
+    .is_some()
+}
+
+/// `ArmorStand` dispense: place an `armor_stand` entity at the front cell.
+fn dispense_armor_stand(dim: DimId, front: BlockPos, facing: (i32, i32, i32)) -> bool {
+    let Some(etype) = name_to_etype("armor_stand") else {
+        return false;
+    };
+    let yaw = match facing {
+        (0, 0, 1) => 0.0f32,
+        (-1, 0, 0) => 90.0f32,
+        (0, 0, -1) => 180.0f32,
+        (1, 0, 0) => -90.0f32,
+        _ => 0.0f32,
+    };
+    spawn_live_mob_canonical(CanonicalMobSpawn {
+        etype,
+        dim,
+        pos: (
+            f64::from(front.0) + 0.5,
+            f64::from(front.1),
+            f64::from(front.2) + 0.5,
+            yaw,
+            0.0,
+        ),
+        hp: Some(1.0),
+        slime_size: None,
+        nbt: None,
+        broadcast: true,
+        register_despawn: false,
+    })
+    .is_some()
+}
+
+/// `WitherSkeletonSkull` dispense (`OptionalDispenseItemBehavior`): place a
+/// `wither_skeleton_skull` in the front replaceable cell when it completes a
+/// Wither pattern (summoning the Wither via `consume_wither_pattern_at`).
+fn dispense_wither_skeleton_skull(dim: DimId, front: BlockPos) -> bool {
+    if DIFFICULTY.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let Some(reg) = breg() else { return false };
+    let old = block_at_dim(dim, front.0, front.1, front.2);
+    if !(reg.is_air(old) || reg.is_replaceable(old)) {
+        return false;
+    }
+    let Some(skull) = name_to_state("wither_skeleton_skull") else {
+        return false;
+    };
+    set_block_dim(dim, front.0, front.1, front.2, skull);
+    if consume_wither_pattern_at(dim, front) {
+        return true;
+    }
+    set_block_dim(dim, front.0, front.1, front.2, old);
+    false
+}
+
+/// `Glowstone` dispense (`OptionalDispenseItemBehavior`): charge a facing
+/// `respawn_anchor` from `charges < 4` to `charges + 1`.
+fn dispense_glowstone(dim: DimId, front: BlockPos) -> bool {
+    let Some(reg) = breg() else { return false };
+    let state = block_at_dim(dim, front.0, front.1, front.2);
+    if reg.name_of(state) != "minecraft:respawn_anchor" {
+        return false;
+    }
+    let charges: u8 = reg
+        .get_prop(state, "charges")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if charges >= 4 {
+        return false;
+    }
+    let updated = reg.with_prop(state, "charges", &(charges + 1).to_string());
+    if updated == state {
+        return false;
+    }
+    set_block_dim(dim, front.0, front.1, front.2, updated);
+    note_block_update_dim(dim, front.0, front.1, front.2, updated);
+    wake_comparator_output_signal(dim, front);
+    true
+}
+
+/// `Potion` dispense: a water bottle (`minecraft:water`) converts a facing
+/// `#minecraft:convertible_to_mud` block into `minecraft:mud` and returns an
+/// empty `minecraft:glass_bottle`.
+fn dispense_water_potion(dim: DimId, front: BlockPos, stack: &Stack) -> Option<Stack> {
+    let is_water_bottle = match comp_get(&stack.2, COMP_POTION_CONTENTS) {
+        None => false,
+        Some(_) => live_potion_contents(stack).is_some_and(|contents| {
+            contents.kind == Some(PotionKind::Water) && contents.custom_effects.is_empty()
+        }),
+    };
+    if !is_water_bottle {
+        return None;
+    }
+    let reg = breg()?;
+    let target = block_at_dim(dim, front.0, front.1, front.2);
+    let convertible = reg.in_tag(target, "minecraft:convertible_to_mud")
+        || matches!(
+            reg.name_of(target),
+            "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:rooted_dirt"
+        );
+    if !convertible {
+        return None;
+    }
+    let mud = reg.state_of("minecraft:mud", None);
+    set_block_dim(dim, front.0, front.1, front.2, mud);
+    note_block_update_dim(dim, front.0, front.1, front.2, mud);
+    play_world_sound(
+        dim,
+        "entity.generic.splash",
+        SOUND_SOURCE_BLOCKS,
+        f64::from(front.0) + 0.5,
+        f64::from(front.1) + 0.5,
+        f64::from(front.2) + 0.5,
+        1.0,
+        1.0,
+    );
+    let bottle = name_to_item("glass_bottle")?;
+    Some((bottle, 1u8, Vec::new()))
 }
 
 /// `DispenserBlock.dispense`/`DropperBlock.dispense` equivalent for any
@@ -5430,6 +5716,49 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                         dispense_slot_write(key, slot, Some(shrunk));
                         if !dispense_container_insert(dim, (dx, dy, dz), &filled) {
                             dispense_eject(dim, front, fy != 0, &filled);
+                        }
+                    }
+                }
+            } else {
+                dispense_eject(dim, front, fy != 0, &stack);
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            }
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::Minecart => {
+            if !dispense_minecart(dim, front, item_name) {
+                dispense_eject(dim, front, fy != 0, &stack);
+            }
+            dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::ArmorStand => {
+            if !dispense_armor_stand(dim, front, (fx, fy, fz)) {
+                dispense_eject(dim, front, fy != 0, &stack);
+            }
+            dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::WitherSkeletonSkull => {
+            if dispense_wither_skeleton_skull(dim, front) || dispense_armor(dim, front, &stack) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
+            }
+        }
+        DispenseKind::Glowstone => {
+            if dispense_glowstone(dim, front) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
+            }
+        }
+        DispenseKind::WaterPotion => {
+            if let Some(remainder) = dispense_water_potion(dim, front, &stack) {
+                match dispense_consume_one(&stack) {
+                    None => dispense_slot_write(key, slot, Some(remainder)),
+                    Some(shrunk) => {
+                        dispense_slot_write(key, slot, Some(shrunk));
+                        if !dispense_container_insert(dim, (dx, dy, dz), &remainder) {
+                            dispense_eject(dim, front, fy != 0, &remainder);
                         }
                     }
                 }
