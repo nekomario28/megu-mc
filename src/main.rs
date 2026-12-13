@@ -380,7 +380,7 @@ fn mob_fall_damage_immune(etype: i64) -> bool {
         return false;
     };
     let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
-    if matches!(short, "ender_dragon" | "magma_cube") {
+    if matches!(short, "ender_dragon" | "magma_cube" | "vex") {
         return true;
     }
     if vanilla_datapack_loaded() {
@@ -443,15 +443,25 @@ fn mob_is_bed_block(name: &str) -> bool {
     })
 }
 
+fn mob_effect_amplifier(eid: i32, effect_name: &str) -> Option<i32> {
+    let eff_id = name_to_effect(effect_name)?;
+    lk(mob_effects())
+        .get(&eid)
+        .and_then(|rows| rows.iter().find(|e| e.id == eff_id && e.left > 0).map(|e| e.amp))
+}
+
 /// `LivingEntity.calculateFallDamage` including the landing block's `fallOn`
-/// damage overrides relevant to farm drop shafts. Mobs never sneak, so slime
-/// landings use the unsuppressed zero-damage branch.
-fn mob_calculate_fall_damage(etype: i64, distance: f32, support: u32) -> f32 {
+/// damage overrides relevant to farm drop shafts, `minecraft:jump_boost` safe
+/// fall bonus (`+ amp + 1`), and `Goat` (-10) / `Frog` (-5) class reductions.
+fn mob_calculate_fall_damage(eid: i32, etype: i64, distance: f32, support: u32) -> f32 {
     if mob_fall_damage_immune(etype) {
         return 0.0;
     }
+    let jump_bonus = mob_effect_amplifier(eid, "jump_boost")
+        .map_or(0.0, |amp| amp.saturating_add(1) as f32);
+    let safe_fall = 3.0 + jump_bonus;
     let Some(reg) = breg() else {
-        return ((distance - 3.0).ceil()).max(0.0);
+        return ((distance - safe_fall).ceil()).max(0.0);
     };
     let name = reg.name_of(support);
     let (scale, offset, multiplier) = match name {
@@ -466,7 +476,12 @@ fn mob_calculate_fall_damage(etype: i64, distance: f32, support: u32) -> f32 {
         _ if mob_is_bed_block(name) => (0.5, 0.0, 1.0),
         _ => (1.0, 0.0, 1.0),
     };
-    let damage = ((distance * scale + offset - 3.0) * multiplier).ceil();
+    let mut damage = ((distance * scale + offset - safe_fall) * multiplier).ceil();
+    if etype_is(etype, "goat") {
+        damage -= 10.0;
+    } else if etype_is(etype, "frog") {
+        damage -= 5.0;
+    }
     if damage.is_finite() && damage > 0.0 { damage } else { 0.0 }
 }
 
@@ -509,10 +524,10 @@ fn mob_apply_fall_landing(
         falls.remove(&m.eid);
         total
     };
-    if distance <= 3.0 {
+    if distance <= 0.0 {
         return;
     }
-    let damage = mob_calculate_fall_damage(m.etype, distance, support);
+    let damage = mob_calculate_fall_damage(m.eid, m.etype, distance, support);
     if damage <= 0.0 {
         return;
     }
@@ -540,6 +555,30 @@ fn mob_gravity_step(
     m: &Arc<Mob>,
     mp: &mut (f64, f64, f64, f32, f32),
 ) -> Option<((i32, i32, i32), f32)> {
+    // Vanilla 1.21.1 `LivingEntity.travel`: Levitation overrides gravity and
+    // lifts the mob at `(0.05 * (amp + 1) - vy) * 0.2`, resetting fall distance.
+    if let Some(lev_amp) = mob_effect_amplifier(m.eid, "levitation") {
+        let (w, h) = mob_dimensions(m.etype);
+        let vy = {
+            let mut vel = lk(&m.vel);
+            let target = 0.05 * f64::from(lev_amp.saturating_add(1));
+            let next_vy = (vel[1] + (target - vel[1]) * 0.2) * 0.98;
+            vel[1] = next_vy;
+            next_vy
+        };
+        let (next_pos, _) = step_entity_move_dim(
+            dim,
+            [mp.0, mp.1, mp.2],
+            w,
+            h,
+            [0.0, vy, 0.0],
+            false,
+            0.0,
+        );
+        mp.1 = next_pos[1];
+        mob_reset_fall_distance(m.eid);
+        return None;
+    }
     // A mob in water or lava has its vertical motion owned by `LivingEntity.travel`
     // (`mob_fluid_travel_tick`), so dry gravity does not run while submerged.
     if mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
@@ -617,9 +656,12 @@ fn mob_gravity_step(
             let falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
             falls.get(&m.eid).copied().unwrap_or(0.0)
         };
-        let total_fall = prior + descent;
+        let total_fall = prior;
         let landing_pos = (bx, (mp.1 - 0.2).floor() as i32, bz);
-        mob_apply_fall_landing(m, dim, mp.0, mp.1, mp.2, descent, false);
+        // Vanilla `Entity.checkFallDamage` only accumulates `fallDistance` on
+        // airborne ticks (`else if (y < 0.0)`); on the landing tick (`onGround`)
+        // it dispatches `fallOn` with the already-accumulated distance.
+        mob_apply_fall_landing(m, dim, mp.0, mp.1, mp.2, 0.0, false);
         return Some((landing_pos, total_fall));
     }
 
@@ -10024,7 +10066,10 @@ fn mob_collide_move_dim(
     mp.0 = next_pos[0];
     mp.1 = next_pos[1];
     mp.2 = next_pos[2];
-    if !res.stepped_up && !mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2) {
+    if !res.stepped_up
+        && (!mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2)
+            || mob_effect_amplifier(m.eid, "levitation").is_some())
+    {
         mob_gravity_step(dim, m, mp);
     }
 }
@@ -10777,11 +10822,45 @@ fn commit_live_mob_dimension(
                         })
                 })
             });
+        let freeze_immune =
+            etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"]) || wears_leather;
+        let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
+        let frozen_ticks = {
+            static MOB_TICKS_FROZEN: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+            let mut map = lk(MOB_TICKS_FROZEN.get_or_init(|| Mutex::new(HashMap::new())));
+            let cap = server_ticks(140) as u32;
+            let cur = match map.get(&m.eid).copied() {
+                Some(v) => v,
+                None => data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&format!("e:{}", m.eid))
+                    .and_then(|t| t.get("TicksFrozen"))
+                    .and_then(|t| match t {
+                        ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                        ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+                    .min(cap),
+            };
+            let next = if in_powder_snow && !freeze_immune {
+                (cur + 1).min(cap)
+            } else {
+                cur.saturating_sub(2)
+            };
+            if next == 0 {
+                map.remove(&m.eid);
+            } else {
+                map.insert(m.eid, next);
+            }
+            next
+        };
         if tick.is_multiple_of(server_ticks(40))
             && GR_FREEZE_DAMAGE.load(Ordering::Relaxed) != 0
-            && !etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"])
-            && !wears_leather
-            && reg.name_of(feet_state) == "minecraft:powder_snow"
+            && !freeze_immune
+            && in_powder_snow
+            && frozen_ticks >= server_ticks(140) as u32
         {
             // Vanilla `LivingEntity.aiStep`: `#minecraft:freeze_hurts_extra_types`
             // (blaze, magma_cube, strider) take 5.0 freeze damage per tick instead of 1.0.

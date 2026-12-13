@@ -2920,6 +2920,14 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                 left: ticks,
                             });
                         }
+                        if Some(effect) == name_to_effect("minecraft:absorption") {
+                            let grant = 4.0 * (amp.saturating_add(1) as f32);
+                            let mut abs = lk(mob_absorption_amounts());
+                            let entry = abs.entry(*eid).or_insert(0.0);
+                            if grant > *entry {
+                                *entry = grant;
+                            }
+                        }
                         applied.push((
                             *eid,
                             entity_effect_pkt_flags(
@@ -3026,6 +3034,9 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     removed
                 };
                 for id in gone {
+                    if Some(id) == name_to_effect("minecraft:absorption") {
+                        lk(mob_absorption_amounts()).remove(eid);
+                    }
                     broadcast_seen(*eid, move |_c| {
                         (0x43, remove_effect_pkt(*eid, id))
                     });

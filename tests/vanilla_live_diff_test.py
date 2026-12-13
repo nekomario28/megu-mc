@@ -747,6 +747,8 @@ def command_responses(text, session):
         return [(0x6C, _translate_chat("commands.setblock.success", ["40", "80", "0"]))]
     if text == "fill 40 80 1 41 80 1 minecraft:gold_block":
         return [(0x6C, _translate_chat("commands.fill.success", ["2"]))]
+    if text == "fill 5438 79 -54 5442 81 -50 minecraft:air replace minecraft:cobweb":
+        return [(0x6C, _translate_chat("commands.fill.success", ["2"]))]
     if text == "clone 40 80 1 41 80 1 40 80 3":
         return [(0x6C, _translate_chat("commands.clone.success", ["2"]))]
     if text == "kill @e[type=minecraft:pig]":
@@ -1861,7 +1863,31 @@ class DifferentialTest(unittest.TestCase):
             "allay_and_blaze_fall_damage_immunity_wire",
             "phantom_and_drowned_burn_in_sunlight_vs_cave_spider_wire",
             "wither_immune_to_poison_and_wither_effects_wire",
-            "snow_golem_immune_and_blaze_extra_freeze_damage_in_powder_snow_wire"])
+            "snow_golem_immune_and_blaze_extra_freeze_damage_in_powder_snow_wire",
+            "smoker_rejects_ore_and_blast_furnace_rejects_food_wire",
+            "hopper_locked_stops_chest_to_chest_transfer_wire",
+            "dropper_pushes_into_furnace_top_and_side_fuel_slot_wire",
+            "crafter_crafts_iron_nuggets_directly_into_chest_wire",
+            "comparator_reads_double_chest_vs_single_chest_fill_wire",
+            "dispenser_equips_carved_pumpkin_on_armor_stand_wire",
+            "instant_health_heals_and_instant_damage_hurts_living_mob_wire",
+            "absorption_effect_absorbs_damage_on_mob_wire",
+            "resistance_effect_reduces_mob_damage_by_20pct_per_level_wire",
+            "turtle_guardian_and_frog_do_not_drown_underwater_wire",
+            "salmon_pufferfish_and_tadpole_suffocate_out_of_water_wire",
+            "glow_squid_and_tropical_fish_suffocate_out_of_water_wire",
+            "strider_and_magma_cube_extra_freeze_damage_in_powder_snow_wire",
+            "enderman_immune_to_projectile_damage_wire",
+            "ghast_phantom_and_vex_fall_damage_immunity_wire",
+            "ocelot_snow_golem_and_breeze_fall_damage_immunity_wire",
+            "goat_and_frog_reduced_fall_damage_wire",
+            "wither_lava_immune_vs_ravager_burns_in_lava_wire",
+            "honey_block_and_bed_reduce_mob_fall_damage_wire",
+            "water_and_powder_snow_negate_mob_fall_damage_wire",
+            "mob_jump_boost_raises_safe_fall_distance_wire",
+            "mob_with_levitation_rises_upward_wire",
+            "mob_with_oozing_spawns_slimes_on_death_wire",
+            "mob_with_weaving_places_cobweb_on_death_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1870,12 +1896,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 356)
-        self.assertEqual(report["total"], 356)
+        self.assertEqual(report["matched"], 380)
+        self.assertEqual(report["total"], 380)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 356, repr(report["results"]))
+        self.assertEqual(report["matched"], 380, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1893,7 +1919,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 352)
+        self.assertEqual(report["matched"], 376)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

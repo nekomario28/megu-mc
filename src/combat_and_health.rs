@@ -4958,6 +4958,10 @@ static MOB_EFFECTS: OnceLock<Mutex<HashMap<i32, Vec<Eff>>>> = OnceLock::new();
 fn mob_effects() -> &'static Mutex<HashMap<i32, Vec<Eff>>> {
     MOB_EFFECTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
+static MOB_ABSORPTION_AMOUNTS: OnceLock<Mutex<HashMap<i32, f32>>> = OnceLock::new();
+fn mob_absorption_amounts() -> &'static Mutex<HashMap<i32, f32>> {
+    MOB_ABSORPTION_AMOUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 /// Hard ceiling on `MOB_LAST_HURT_AMOUNT` rows. Both side tables mirror live
 /// mobs, which `MOB_CAP` already bounds, and the per-tick retain drops ids the
 /// mob list no longer holds — so this is the defensive backstop for a burst of
@@ -5154,8 +5158,12 @@ fn tick_mob_effects_step() {
     }
 
     let glowing_id = name_to_effect("minecraft:glowing");
+    let absorption_id = name_to_effect("minecraft:absorption");
     for (eid, eff_id) in expired {
         broadcast_seen(eid, move |_c| (0x43, remove_effect_pkt(eid, eff_id)));
+        if Some(eff_id) == absorption_id {
+            lk(mob_absorption_amounts()).remove(&eid);
+        }
         if Some(eff_id) == glowing_id {
             if let Some(mob) = mob_snap.get(&eid) {
                 let fire_bit = u8::from(*lk(&mob.fire_ticks) > 0);
@@ -9734,12 +9742,33 @@ pub(crate) fn apply_mob_damage(
     } else {
         damage
     };
+    // Vanilla `LivingEntity.actuallyHurt`: drain absorption pool before touching HP.
+    let hp_damage = {
+        let mut abs_map = lk(mob_absorption_amounts());
+        if let Some(abs) = abs_map.get_mut(&mob.eid) {
+            if *abs > 0.0 {
+                let absorbed = damage.min(*abs);
+                *abs -= absorbed;
+                if *abs <= 0.0 {
+                    abs_map.remove(&mob.eid);
+                }
+                (damage - absorbed).max(0.0)
+            } else {
+                damage
+            }
+        } else {
+            damage
+        }
+    };
     let next_hp = {
         let mut h = lk(&mob.hp);
         if *h <= 0.0 {
             return None;
         }
-        *h = (*h - damage).max(0.0);
+        *h = (*h - hp_damage).max(0.0);
+        if *h <= 0.0 {
+            lk(mob_absorption_amounts()).remove(&mob.eid);
+        }
         *h
     };
     *lk(&mob.hurt_at) = Instant::now();

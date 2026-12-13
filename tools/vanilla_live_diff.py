@@ -16591,6 +16591,978 @@ def sc_snow_golem_immune_and_blaze_extra_freeze_damage_in_powder_snow_wire(ctx):
     }
 
 
+def sc_smoker_rejects_ore_and_blast_furnace_rejects_food_wire(ctx):
+    """Smoker does not smelt raw_iron and blast_furnace does not smelt beef even when fueled."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 4984.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 4976 78 -58 4994 85 -42 minecraft:air")
+        client.command("fill 4976 78 -58 4994 78 -42 minecraft:stone")
+
+        # Smoker with raw_iron + coal -> must stay unlit and not smelt
+        client.command("setblock 4980 79 -50 minecraft:smoker[facing=south]{Items:[{Slot:0b,id:\"minecraft:raw_iron\",count:1},{Slot:1b,id:\"minecraft:coal\",count:1}]}")
+        # Blast furnace with beef + coal -> must stay unlit and not smelt
+        client.command("setblock 4984 79 -50 minecraft:blast_furnace[facing=south]{Items:[{Slot:0b,id:\"minecraft:beef\",count:1},{Slot:1b,id:\"minecraft:coal\",count:1}]}")
+        time.sleep(1.0 if ctx.settle >= 0.1 else 0.04)
+
+        smoker_unlit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 4980 79 -50 minecraft:smoker[lit=false] run seed",
+            expect="commands.seed.success")
+        smoker_still_raw = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 4980 79 -50 {Items:[{Slot:0b,id:\"minecraft:raw_iron\"}]} run seed",
+            expect="commands.seed.success")
+        blast_unlit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 4984 79 -50 minecraft:blast_furnace[lit=false] run seed",
+            expect="commands.seed.success")
+        blast_still_beef = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 4984 79 -50 {Items:[{Slot:0b,id:\"minecraft:beef\"}]} run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 4976 79 -58 4994 85 -42 minecraft:air")
+    return {
+        "smoker_stayed_unlit_for_ore": smoker_unlit == "commands.seed.success",
+        "smoker_kept_raw_iron": smoker_still_raw == "commands.seed.success",
+        "blast_furnace_stayed_unlit_for_food": blast_unlit == "commands.seed.success",
+        "blast_furnace_kept_beef": blast_still_beef == "commands.seed.success",
+    }
+
+
+def sc_hopper_locked_stops_chest_to_chest_transfer_wire(ctx):
+    """A redstone-powered (enabled=false) hopper neither pulls from the chest above nor pushes into the chest below."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5004.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 4996 78 -58 5014 85 -42 minecraft:air")
+        client.command("fill 4996 78 -58 5014 78 -42 minecraft:stone")
+
+        client.command("setblock 5000 79 -50 minecraft:chest")
+        client.command("setblock 5001 80 -50 minecraft:redstone_block")
+        client.command("setblock 5000 80 -50 minecraft:hopper[facing=down,enabled=false]{Items:[{Slot:0b,id:\"minecraft:emerald\",count:1}]}")
+        client.command("setblock 5000 81 -50 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:diamond\",count:1}]}")
+        time.sleep(0.9 if ctx.settle >= 0.1 else 0.04)
+
+        top_kept = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 5000 81 -50 {Items:[{id:\"minecraft:diamond\"}]} run seed",
+            expect="commands.seed.success")
+        hopper_kept = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 5000 80 -50 {Items:[{id:\"minecraft:emerald\"}]} run seed",
+            expect="commands.seed.success")
+        bottom_empty = _edge_run_for_key(
+            client, ctx,
+            "execute unless data block 5000 79 -50 Items[0] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 4996 79 -58 5014 85 -42 minecraft:air")
+    return {
+        "locked_hopper_did_not_pull": top_kept == "commands.seed.success",
+        "locked_hopper_kept_item": hopper_kept == "commands.seed.success",
+        "bottom_chest_stayed_empty": bottom_empty == "commands.seed.success",
+    }
+
+
+def sc_dropper_pushes_into_furnace_top_and_side_fuel_slot_wire(ctx):
+    """Dropper facing down into a furnace fills slot 0 (input) and dropper facing sideways fills slot 1 (fuel)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5024.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5016 78 -58 5034 85 -42 minecraft:air")
+        client.command("fill 5016 78 -58 5034 78 -42 minecraft:stone")
+
+        client.command("setblock 5022 79 -50 minecraft:furnace[facing=south]")
+        # Top dropper with raw_iron -> slot 0
+        client.command("setblock 5022 80 -50 minecraft:dropper[facing=down]{Items:[{Slot:0b,id:\"minecraft:raw_iron\",count:1}]}")
+        # Side dropper with coal -> slot 1
+        client.command("setblock 5021 79 -50 minecraft:dropper[facing=east]{Items:[{Slot:0b,id:\"minecraft:coal\",count:1}]}")
+        time.sleep(wait)
+        client.command("setblock 5022 81 -50 minecraft:redstone_block")
+        client.command("setblock 5020 79 -50 minecraft:redstone_block")
+        time.sleep(0.45 if ctx.settle >= 0.1 else 0.03)
+
+        top_empty = _edge_run_for_key(
+            client, ctx,
+            "execute unless data block 5022 80 -50 Items[0] run seed",
+            expect="commands.seed.success")
+        side_empty = _edge_run_for_key(
+            client, ctx,
+            "execute unless data block 5021 79 -50 Items[0] run seed",
+            expect="commands.seed.success")
+        furnace_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 5022 79 -50 minecraft:furnace[lit=true] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 5016 79 -58 5034 85 -42 minecraft:air")
+    return {
+        "top_dropper_inserted_input": top_empty == "commands.seed.success",
+        "side_dropper_inserted_fuel": side_empty == "commands.seed.success",
+        "furnace_ignited_from_droppers": furnace_lit == "commands.seed.success",
+    }
+
+
+def sc_crafter_crafts_iron_nuggets_directly_into_chest_wire(ctx):
+    """Crafter facing into a chest crafts 1 iron_ingot into 9 iron_nuggets directly into the chest on redstone pulse."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5044.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5036 78 -58 5054 85 -42 minecraft:air")
+        client.command("fill 5036 78 -58 5054 78 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:item,x=5044,y=80,z=-50,distance=..14]")
+
+        client.command("setblock 5043 79 -50 minecraft:chest")
+        client.command("setblock 5042 79 -50 minecraft:crafter[orientation=east_up]{Items:[{Slot:0b,id:\"minecraft:iron_ingot\",count:1}]}")
+        time.sleep(wait)
+        client.command("setblock 5041 79 -50 minecraft:redstone_block")
+        time.sleep(0.45 if ctx.settle >= 0.1 else 0.03)
+
+        chest_got_nuggets = _edge_run_for_key(
+            client, ctx,
+            "execute if data block 5043 79 -50 {Items:[{id:\"minecraft:iron_nugget\",count:9}]} run seed",
+            expect="commands.seed.success")
+        no_dropped_item = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:item,x=5043.5,y=79.5,z=-49.5,distance=..5] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item,x=5044,y=80,z=-50,distance=..14]")
+        client.command("fill 5036 79 -58 5054 85 -42 minecraft:air")
+    return {
+        "crafter_deposited_9_nuggets_in_chest": chest_got_nuggets == "commands.seed.success",
+        "no_item_dropped_outside_chest": no_dropped_item == "commands.seed.success",
+    }
+
+
+def sc_comparator_reads_double_chest_vs_single_chest_fill_wire(ctx):
+    """Comparator behind a double chest averages across all 54 slots (1 stack -> power 1), vs half-full single chest (14 stacks -> power 8)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5064.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5056 78 -58 5074 85 -42 minecraft:air")
+        client.command("fill 5056 78 -58 5074 78 -42 minecraft:stone")
+
+        # Double chest at 5060 79 -50 (left) and 5060 79 -51 (right), facing east -> comparator at 5061 79 -50
+        # Put 27 stacks (full left half = 27/54 = 0.5 -> floor(1 + 14*0.5) = 8)
+        items_27 = ",".join(f"{{Slot:{i}b,id:\"minecraft:stone\",count:64}}" for i in range(27))
+        client.command("setblock 5060 79 -51 minecraft:chest[facing=east,type=left]")
+        client.command("setblock 5060 79 -50 minecraft:chest[facing=east,type=right]")
+        # Fill 9 stacks in right half via item replace (keeps command < 256 chars)
+        for i in range(9):
+            client.command(f"item replace block 5060 79 -50 container.{i} with minecraft:stone 64")
+        # 9/54 = 1/6 -> floor(1 + 14/6) = 3; single chest with 9/27 = 1/3 -> floor(1 + 14/3) = 5!
+        client.command("setblock 5061 79 -50 minecraft:comparator[facing=west,mode=compare]")
+        client.command("setblock 5062 79 -50 minecraft:redstone_wire")
+
+        # Single chest at 5066 79 -50 with same 9 stacks -> power 5
+        client.command("setblock 5066 79 -50 minecraft:chest[facing=east,type=single]")
+        for i in range(9):
+            client.command(f"item replace block 5066 79 -50 container.{i} with minecraft:stone 64")
+        client.command("setblock 5067 79 -50 minecraft:comparator[facing=west,mode=compare]")
+        client.command("setblock 5068 79 -50 minecraft:redstone_wire")
+        time.sleep(0.45 if ctx.settle >= 0.1 else 0.03)
+
+        double_p3 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 5062 79 -50 minecraft:redstone_wire[power=3] run seed",
+            expect="commands.seed.success")
+        single_p5 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 5068 79 -50 minecraft:redstone_wire[power=5] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 5056 79 -58 5074 85 -42 minecraft:air")
+    return {
+        "double_chest_9_stacks_power_3": double_p3 == "commands.seed.success",
+        "single_chest_9_stacks_power_5": single_p5 == "commands.seed.success",
+    }
+
+
+def sc_dispenser_equips_carved_pumpkin_on_armor_stand_wire(ctx):
+    """Dispenser firing a carved_pumpkin at an armor_stand equips it onto the head slot."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5084.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5076 78 -58 5094 85 -42 minecraft:air")
+        client.command("fill 5076 78 -58 5094 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5084,y=80,z=-50,distance=..16]")
+
+        client.command("summon minecraft:armor_stand 5083.5 79.0 -49.5 {NoGravity:1b}")
+        client.command("setblock 5082 79 -50 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:\"minecraft:carved_pumpkin\",count:1}]}")
+        time.sleep(wait)
+        client.command("setblock 5081 79 -50 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.02)
+
+        pumpkin_equipped = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:armor_stand,x=5083.5,y=79.5,z=-49.5,distance=..3,nbt={ArmorItems:[{},{},{},{id:\"minecraft:carved_pumpkin\"}]}] run seed",
+            expect="commands.seed.success")
+        dispenser_empty = _edge_run_for_key(
+            client, ctx,
+            "execute unless data block 5082 79 -50 Items[0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5084,y=80,z=-50,distance=..16]")
+        client.command("fill 5076 79 -58 5094 85 -42 minecraft:air")
+    return {
+        "armor_stand_equipped_pumpkin": pumpkin_equipped == "commands.seed.success",
+        "dispenser_consumed_pumpkin": dispenser_empty == "commands.seed.success",
+    }
+
+
+def sc_instant_health_heals_and_instant_damage_hurts_living_mob_wire(ctx):
+    """For a living mob (villager), instant_health heals +4 HP and instant_damage deals 6 HP."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5104.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5096 78 -58 5114 85 -42 minecraft:air")
+        client.command("fill 5096 78 -58 5114 78 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:villager,x=5104,y=80,z=-50,distance=..16]")
+
+        client.command("summon minecraft:villager 5100.5 79.0 -51.5 {NoAI:1b,Health:10.0f}")
+        client.command("summon minecraft:villager 5106.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        time.sleep(wait)
+        client.command("effect give @e[type=minecraft:villager,x=5100.5,y=79.5,z=-51.5,distance=..2] minecraft:instant_health 1 0 true")
+        client.command("effect give @e[type=minecraft:villager,x=5106.5,y=79.5,z=-51.5,distance=..2] minecraft:instant_damage 1 0 true")
+        time.sleep(0.45 if ctx.settle >= 0.1 else 0.03)
+
+        healed_14 = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5100.5,y=79.5,z=-51.5,distance=..3,nbt={Health:14.0f}] run seed",
+            expect="commands.seed.success")
+        hurt_14 = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5106.5,y=79.5,z=-51.5,distance=..3,nbt={Health:14.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:villager,x=5104,y=80,z=-50,distance=..16]")
+        client.command("fill 5096 79 -58 5114 85 -42 minecraft:air")
+    return {
+        "villager_healed_to_14": healed_14 == "commands.seed.success",
+        "villager_hurt_to_14": hurt_14 == "commands.seed.success",
+    }
+
+
+def sc_absorption_effect_absorbs_damage_on_mob_wire(ctx):
+    """A villager with absorption I (+4 absorption HP) absorbs a 4-damage hit with Health still 20.0f."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5124.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5116 78 -58 5134 85 -42 minecraft:air")
+        client.command("fill 5116 78 -58 5134 78 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:villager,x=5124,y=80,z=-50,distance=..16]")
+
+        client.command("summon minecraft:villager 5120.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("summon minecraft:villager 5126.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5120.5,y=79.5,z=-51.5,distance=..2] minecraft:absorption 30 0 true")
+        time.sleep(wait)
+        client.command("damage @e[type=minecraft:villager,x=5120.5,y=79.5,z=-51.5,distance=..2,limit=1] 4 minecraft:generic")
+        client.command("damage @e[type=minecraft:villager,x=5126.5,y=79.5,z=-51.5,distance=..2,limit=1] 4 minecraft:generic")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.02)
+
+        abs_full = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5120.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        plain_16 = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5126.5,y=79.5,z=-51.5,distance=..3,nbt={Health:16.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:villager,x=5124,y=80,z=-50,distance=..16]")
+        client.command("fill 5116 79 -58 5134 85 -42 minecraft:air")
+    return {
+        "absorption_villager_kept_20hp": abs_full == "commands.seed.success",
+        "plain_villager_dropped_to_16hp": plain_16 == "commands.seed.success",
+    }
+
+
+def sc_resistance_effect_reduces_mob_damage_by_20pct_per_level_wire(ctx):
+    """Resistance II reduces mob damage by 40% (10 -> 6, Health 14.0f) and Resistance V reduces by 100% (Health 20.0f)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5144.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5136 78 -58 5154 85 -42 minecraft:air")
+        client.command("fill 5136 78 -58 5154 78 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:villager,x=5144,y=80,z=-50,distance=..16]")
+
+        client.command("summon minecraft:villager 5140.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("summon minecraft:villager 5146.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5140.5,y=79.5,z=-51.5,distance=..2] minecraft:resistance 30 1 true")
+        client.command("effect give @e[type=minecraft:villager,x=5146.5,y=79.5,z=-51.5,distance=..2] minecraft:resistance 30 4 true")
+        time.sleep(wait)
+        client.command("damage @e[type=minecraft:villager,x=5140.5,y=79.5,z=-51.5,distance=..2,limit=1] 10 minecraft:generic")
+        client.command("damage @e[type=minecraft:villager,x=5146.5,y=79.5,z=-51.5,distance=..2,limit=1] 10 minecraft:generic")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.02)
+
+        res2_14 = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5140.5,y=79.5,z=-51.5,distance=..3,nbt={Health:14.0f}] run seed",
+            expect="commands.seed.success")
+        res5_20 = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5146.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:villager,x=5144,y=80,z=-50,distance=..16]")
+        client.command("fill 5136 79 -58 5154 85 -42 minecraft:air")
+    return {
+        "resistance_2_left_14hp": res2_14 == "commands.seed.success",
+        "resistance_5_left_20hp": res5_20 == "commands.seed.success",
+    }
+
+
+def sc_turtle_guardian_and_frog_do_not_drown_underwater_wire(ctx):
+    """Turtle, guardian, and frog with Air:0s submerged in water do not drown."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5164.0 85.0 -47.0")
+        time.sleep(wait)
+        client.command("fill 5156 78 -58 5174 85 -42 minecraft:air")
+        client.command("fill 5156 78 -58 5174 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5164,y=80,z=-50,distance=..18]")
+
+        # Wide glass water tank so turtle (width 1.2) never clips walls
+        client.command("fill 5157 79 -55 5171 81 -49 minecraft:glass")
+        client.command("fill 5158 79 -54 5170 81 -50 minecraft:water")
+
+        client.command("summon minecraft:turtle 5160.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:30.0f}")
+        client.command("summon minecraft:guardian 5164.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:30.0f}")
+        client.command("summon minecraft:frog 5168.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:10.0f}")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.06)
+
+        turtle_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:turtle,x=5160.5,y=79.5,z=-51.5,distance=..3,nbt={Health:30.0f}] run seed",
+            expect="commands.seed.success")
+        guardian_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:guardian,x=5164.5,y=79.5,z=-51.5,distance=..3,nbt={Health:30.0f}] run seed",
+            expect="commands.seed.success")
+        frog_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:frog,x=5168.5,y=79.5,z=-51.5,distance=..3,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5164,y=80,z=-50,distance=..18]")
+        client.command("fill 5156 79 -58 5174 85 -42 minecraft:air")
+    return {
+        "turtle_did_not_drown": turtle_ok == "commands.seed.success",
+        "guardian_did_not_drown": guardian_ok == "commands.seed.success",
+        "frog_did_not_drown": frog_ok == "commands.seed.success",
+    }
+
+
+def sc_salmon_pufferfish_and_tadpole_suffocate_out_of_water_wire(ctx):
+    """Salmon, pufferfish, and tadpole with Air:0s suffocate on dry stone."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5184.0 85.0 -47.0")
+        time.sleep(wait)
+        client.command("fill 5176 78 -58 5194 85 -42 minecraft:air")
+        client.command("fill 5176 78 -58 5194 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5184,y=80,z=-50,distance=..18]")
+
+        client.command("summon minecraft:salmon 5180.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:3.0f}")
+        client.command("summon minecraft:pufferfish 5184.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:3.0f}")
+        client.command("summon minecraft:tadpole 5188.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:6.0f}")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.06)
+
+        salmon_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:salmon,x=5180.5,y=79.5,z=-51.5,distance=..3,nbt={Health:3.0f}] run seed",
+            expect="commands.seed.success")
+        puffer_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:pufferfish,x=5184.5,y=79.5,z=-51.5,distance=..3,nbt={Health:3.0f}] run seed",
+            expect="commands.seed.success")
+        tadpole_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:tadpole,x=5188.5,y=79.5,z=-51.5,distance=..3,nbt={Health:6.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5184,y=80,z=-50,distance=..18]")
+        client.command("fill 5176 79 -58 5194 85 -42 minecraft:air")
+    return {
+        "salmon_suffocated_dry": salmon_hurt == "commands.seed.success",
+        "pufferfish_suffocated_dry": puffer_hurt == "commands.seed.success",
+        "tadpole_suffocated_dry": tadpole_hurt == "commands.seed.success",
+    }
+
+
+def sc_glow_squid_and_tropical_fish_suffocate_out_of_water_wire(ctx):
+    """Glow squid and tropical fish with Air:0s suffocate on dry stone while surviving in water."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5204.0 85.0 -47.0")
+        time.sleep(wait)
+        client.command("fill 5196 78 -58 5214 85 -42 minecraft:air")
+        client.command("fill 5196 78 -58 5214 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5204,y=80,z=-50,distance=..18]")
+
+        client.command("fill 5198 79 -54 5202 81 -50 minecraft:glass")
+        client.command("fill 5199 79 -53 5201 81 -51 minecraft:water")
+
+        client.command("summon minecraft:glow_squid 5200.5 79.5 -51.5 {NoAI:1b,Air:0s,Health:10.0f}")
+        client.command("summon minecraft:glow_squid 5205.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:10.0f}")
+        client.command("summon minecraft:tropical_fish 5209.5 79.0 -51.5 {NoAI:1b,Air:0s,Health:3.0f}")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.06)
+
+        wet_gs_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:glow_squid,x=5200.5,y=79.5,z=-51.5,distance=..3,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        dry_gs_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:glow_squid,x=5205.5,y=79.5,z=-51.5,distance=..3,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        dry_tf_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:tropical_fish,x=5209.5,y=79.5,z=-51.5,distance=..3,nbt={Health:3.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5204,y=80,z=-50,distance=..18]")
+        client.command("fill 5196 79 -58 5214 85 -42 minecraft:air")
+    return {
+        "wet_glow_squid_survived": wet_gs_ok == "commands.seed.success",
+        "dry_glow_squid_suffocated": dry_gs_hurt == "commands.seed.success",
+        "dry_tropical_fish_suffocated": dry_tf_hurt == "commands.seed.success",
+    }
+
+
+def sc_strider_and_magma_cube_extra_freeze_damage_in_powder_snow_wire(ctx):
+    """Strider and magma_cube take 5 HP extra freeze damage per tick in powder_snow (not 1 HP)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5224.0 85.0 -47.0")
+        time.sleep(wait)
+        client.command("fill 5216 78 -58 5234 85 -42 minecraft:air")
+        client.command("fill 5216 78 -58 5234 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5224,y=80,z=-50,distance=..18]")
+
+        client.command("fill 5219 79 -54 5223 81 -50 minecraft:glass")
+        client.command("fill 5220 79 -53 5222 80 -51 minecraft:powder_snow")
+        client.command("fill 5225 79 -54 5229 81 -50 minecraft:glass")
+        client.command("fill 5226 79 -53 5228 80 -51 minecraft:powder_snow")
+
+        client.command("summon minecraft:strider 5221.5 79.0 -51.5 {Health:20.0f,TicksFrozen:135}")
+        client.command("summon minecraft:magma_cube 5227.5 79.0 -51.5 {Size:3,Health:16.0f,TicksFrozen:135}")
+        time.sleep(2.5 if ctx.settle >= 0.1 else 0.08)
+
+        strider_froze = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:strider,x=5221.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        strider_not_19 = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:strider,x=5221.5,y=79.5,z=-51.5,distance=..3,nbt={Health:19.0f}] run seed",
+            expect="commands.seed.success")
+        magma_froze = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:magma_cube,x=5227.5,y=79.5,z=-51.5,distance=..3,nbt={Health:16.0f}] run seed",
+            expect="commands.seed.success")
+        magma_not_15 = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:magma_cube,x=5227.5,y=79.5,z=-51.5,distance=..3,nbt={Health:15.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5224,y=80,z=-50,distance=..18]")
+        client.command("fill 5216 79 -58 5234 85 -42 minecraft:air")
+    return {
+        "strider_froze": strider_froze == "commands.seed.success",
+        "strider_took_extra_freeze_dmg": strider_not_19 == "commands.seed.success",
+        "magma_cube_froze": magma_froze == "commands.seed.success",
+        "magma_cube_took_extra_freeze_dmg": magma_not_15 == "commands.seed.success",
+    }
+
+
+def sc_enderman_immune_to_projectile_damage_wire(ctx):
+    """Enderman takes 0 damage from projectile damage (arrow) while taking full damage from generic."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5244.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 5236 78 -58 5254 85 -42 minecraft:air")
+        client.command("fill 5236 78 -58 5254 78 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:enderman,x=5244,y=80,z=-50,distance=..20]")
+
+        client.command("weather clear")
+        client.command("summon minecraft:enderman 5241.5 79.0 -51.5 {NoAI:1b,PersistenceRequired:1b,Health:40.0f}")
+        client.command("summon minecraft:enderman 5247.5 79.0 -51.5 {NoAI:1b,PersistenceRequired:1b,Health:40.0f}")
+        time.sleep(wait)
+        client.command("damage @e[type=minecraft:enderman,x=5241.5,y=79.5,z=-51.5,distance=..2,limit=1] 10 minecraft:arrow")
+        client.command("damage @e[type=minecraft:enderman,x=5247.5,y=79.5,z=-51.5,distance=..2,limit=1] 10 minecraft:generic")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.02)
+
+        arrow_immune = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:enderman,x=5244.0,y=80.0,z=-51.5,distance=..200,nbt={Health:40.0f}] run seed",
+            expect="commands.seed.success")
+        generic_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:enderman,x=5244.0,y=80.0,z=-51.5,distance=..200,nbt={Health:30.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:enderman,x=5244,y=80,z=-50,distance=..200]")
+        client.command("fill 5236 79 -58 5254 85 -42 minecraft:air")
+    return {
+        "enderman_arrow_immune": arrow_immune == "commands.seed.success",
+        "enderman_generic_damaged": generic_hurt == "commands.seed.success",
+    }
+
+
+def sc_ghast_phantom_and_vex_fall_damage_immunity_wire(ctx):
+    """Ghast, phantom, and vex are fall-damage immune when dropped 14 blocks onto stone."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command("time set 18000")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5264.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5255 78 -59 5275 96 -42 minecraft:air")
+        client.command("fill 5255 78 -59 5275 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5264,y=84,z=-50,distance=..24]")
+
+        client.command("summon minecraft:ghast 5260.5 93.0 -51.5 {Health:10.0f}")
+        client.command("summon minecraft:phantom 5266.5 93.0 -51.5 {Health:20.0f}")
+        client.command("summon minecraft:vex 5271.5 93.0 -51.5 {Health:14.0f}")
+        time.sleep(2.0 if ctx.settle >= 0.1 else 0.06)
+
+        ghast_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:ghast,x=5260.5,y=93.0,z=-51.5,distance=..64,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        phantom_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:phantom,x=5266.5,y=85.0,z=-51.5,distance=..32,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        vex_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:vex,x=5271.5,y=85.0,z=-51.5,distance=..32,nbt={Health:14.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5264,y=84,z=-50,distance=..64]")
+        client.command("fill 5255 79 -59 5275 96 -42 minecraft:air")
+    return {
+        "ghast_fall_immune": ghast_ok == "commands.seed.success",
+        "phantom_fall_immune": phantom_ok == "commands.seed.success",
+        "vex_fall_immune": vex_ok == "commands.seed.success",
+    }
+
+
+def sc_ocelot_snow_golem_and_breeze_fall_damage_immunity_wire(ctx):
+    """Ocelot, snow_golem, and breeze are fall-damage immune when dropped 14 blocks onto stone."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command("weather clear")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5284.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5276 78 -58 5294 96 -42 minecraft:air")
+        client.command("fill 5276 78 -58 5294 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5284,y=84,z=-50,distance=..24]")
+
+        for cx in (5280, 5285, 5290):
+            client.command(f"fill {cx-1} 79 -53 {cx+1} 81 -51 minecraft:glass")
+            client.command(f"fill {cx} 79 -52 {cx} 81 -52 minecraft:air")
+        client.command("summon minecraft:ocelot 5280.5 93.0 -51.5 {Health:10.0f}")
+        client.command("summon minecraft:snow_golem 5285.5 93.0 -51.5 {Health:4.0f}")
+        client.command("summon minecraft:breeze 5290.5 93.0 -51.5 {Health:30.0f}")
+        time.sleep(2.2 if ctx.settle >= 0.1 else 0.06)
+
+        ocelot_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:ocelot,x=5280.5,y=80.0,z=-51.5,distance=..6,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        golem_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:snow_golem,x=5285.5,y=80.0,z=-51.5,distance=..6,nbt={Health:4.0f}] run seed",
+            expect="commands.seed.success")
+        breeze_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:breeze,x=5290.5,y=80.0,z=-51.5,distance=..6,nbt={Health:30.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5284,y=84,z=-50,distance=..24]")
+        client.command("fill 5276 79 -58 5294 96 -42 minecraft:air")
+    return {
+        "ocelot_fall_immune": ocelot_ok == "commands.seed.success",
+        "snow_golem_fall_immune": golem_ok == "commands.seed.success",
+        "breeze_fall_immune": breeze_ok == "commands.seed.success",
+    }
+
+
+def sc_goat_and_frog_reduced_fall_damage_wire(ctx):
+    """Goat subtracts 10 blocks from fall damage (11-block drop -> 0 dmg) and frog subtracts 5 (7-block drop -> 0 dmg)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5304.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5296 78 -58 5314 96 -42 minecraft:air")
+        client.command("fill 5296 78 -58 5314 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5304,y=84,z=-50,distance=..24]")
+
+        # Three 3x3 glass landing pens
+        for cx in (5300, 5305, 5310):
+            client.command(f"fill {cx-2} 79 -54 {cx+2} 81 -50 minecraft:glass")
+            client.command(f"fill {cx-1} 79 -53 {cx+1} 81 -51 minecraft:air")
+        client.command("summon minecraft:goat 5300.5 90.0 -51.5 {Health:10.0f}")
+        client.command("summon minecraft:frog 5305.5 86.0 -51.5 {Health:10.0f}")
+        client.command("summon minecraft:villager 5310.5 90.0 -51.5 {Health:20.0f}")
+        time.sleep(2.2 if ctx.settle >= 0.1 else 0.06)
+
+        goat_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:goat,x=5300.5,y=79.5,z=-51.5,distance=..4,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        frog_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:frog,x=5305.5,y=79.5,z=-51.5,distance=..4,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        villager_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:villager,x=5310.5,y=79.5,z=-51.5,distance=..4,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5304,y=84,z=-50,distance=..24]")
+        client.command("fill 5296 79 -58 5314 96 -42 minecraft:air")
+    return {
+        "goat_11_block_drop_zero_dmg": goat_ok == "commands.seed.success",
+        "frog_7_block_drop_zero_dmg": frog_ok == "commands.seed.success",
+        "villager_11_block_drop_hurt": villager_hurt == "commands.seed.success",
+    }
+
+
+def sc_wither_lava_immune_vs_ravager_burns_in_lava_wire(ctx):
+    """Wither is fire/lava-immune (keeps 300.0f in lava), whereas ravager is not and burns in lava."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5324.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5316 78 -58 5334 86 -42 minecraft:air")
+        client.command("fill 5316 78 -58 5334 78 -42 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5324,y=80,z=-50,distance=..20]")
+
+        client.command("fill 5318 79 -54 5322 79 -50 minecraft:stone")
+        client.command("fill 5319 79 -53 5321 79 -51 minecraft:lava")
+        client.command("fill 5325 79 -54 5331 79 -49 minecraft:stone")
+        client.command("fill 5326 79 -53 5330 79 -50 minecraft:lava")
+
+        client.command("summon minecraft:wither 5320.5 79.0 -51.5 {NoAI:1b,Health:300.0f}")
+        client.command("summon minecraft:ravager 5328.5 79.0 -51.5 {NoAI:1b,Health:100.0f}")
+        time.sleep(1.3 if ctx.settle >= 0.1 else 0.05)
+
+        wither_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:wither,x=5320.5,y=80.0,z=-51.5,distance=..3,nbt={Health:300.0f}] run seed",
+            expect="commands.seed.success")
+        ravager_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:ravager,x=5328.5,y=79.5,z=-51.5,distance=..3,nbt={Health:100.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5324,y=80,z=-50,distance=..20]")
+        client.command("fill 5316 79 -58 5334 86 -42 minecraft:air")
+    return {
+        "wither_lava_immune": wither_ok == "commands.seed.success",
+        "ravager_burned_in_lava": ravager_hurt == "commands.seed.success",
+    }
+
+
+def sc_honey_block_and_bed_reduce_mob_fall_damage_wire(ctx):
+    """Honey block (20%) and bed (50%) reduce mob fall damage vs stone (100%)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5342.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5336 78 -56 5348 96 -48 minecraft:air")
+        client.command("fill 5336 78 -56 5348 78 -48 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5342,y=84,z=-52,distance=..16]")
+
+        # Three 1x1 glass shafts at x=5338 (honey), x=5342 (red_bed), x=5346 (stone)
+        for bx in (5338, 5342, 5346):
+            client.command(f"fill {bx - 1} 79 -53 {bx + 1} 95 -51 minecraft:glass")
+            client.command(f"fill {bx} 79 -52 {bx} 95 -52 minecraft:air")
+        client.command("setblock 5338 78 -52 minecraft:honey_block")
+        # Bed needs 2 blocks (foot at -52, head at -53); clear -53 at y=79..80
+        client.command("setblock 5342 79 -53 minecraft:air")
+        client.command("setblock 5342 79 -52 minecraft:red_bed[facing=north,part=foot]")
+        client.command("setblock 5342 79 -53 minecraft:red_bed[facing=north,part=head]")
+        client.command("setblock 5346 78 -52 minecraft:stone")
+
+        # Drop 13 blocks onto honey (79->92), 13 blocks onto bed (79.5625->92.5625), 13 blocks onto stone (79->92)
+        client.command("summon minecraft:villager 5338.5 92.0 -51.5 {Health:20.0f}")
+        client.command("summon minecraft:villager 5342.5 92.5625 -51.5 {Health:20.0f}")
+        client.command("summon minecraft:villager 5346.5 92.0 -51.5 {Health:20.0f}")
+        time.sleep(1.8 if ctx.settle >= 0.1 else 0.05)
+
+        honey_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5338.5,y=79.5,z=-51.5,distance=..3,nbt={Health:18.0f}] run seed",
+            expect="commands.seed.success")
+        bed_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5342.5,y=80.0,z=-51.5,distance=..3,nbt={Health:16.0f}] run seed",
+            expect="commands.seed.success")
+        stone_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5346.5,y=79.5,z=-51.5,distance=..3,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5342,y=84,z=-52,distance=..16]")
+        client.command("fill 5336 79 -56 5348 96 -48 minecraft:air")
+    return {
+        "honey_block_reduced_fall_to_18hp": honey_ok == "commands.seed.success",
+        "bed_reduced_fall_to_16hp": bed_ok == "commands.seed.success",
+        "stone_full_fall_to_10hp": stone_ok == "commands.seed.success",
+    }
+
+
+def sc_water_and_powder_snow_negate_mob_fall_damage_wire(ctx):
+    """Landing in water or powder snow negates mob fall damage completely."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5360.0 86.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5356 78 -55 5366 96 -49 minecraft:air")
+        client.command("fill 5356 78 -55 5366 78 -49 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5360,y=84,z=-52,distance=..14]")
+
+        for bx in (5358, 5362):
+            client.command(f"fill {bx - 1} 79 -53 {bx + 1} 95 -51 minecraft:glass")
+            client.command(f"fill {bx} 79 -52 {bx} 95 -52 minecraft:air")
+        client.command("setblock 5358 79 -52 minecraft:water")
+        client.command("setblock 5362 79 -52 minecraft:powder_snow")
+
+        client.command("summon minecraft:villager 5358.5 93.0 -51.5 {Health:20.0f}")
+        client.command("summon minecraft:villager 5362.5 93.0 -51.5 {Health:20.0f}")
+        time.sleep(1.6 if ctx.settle >= 0.1 else 0.05)
+
+        water_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5358.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        snow_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5362.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5360,y=84,z=-52,distance=..14]")
+        client.command("fill 5356 79 -55 5366 96 -49 minecraft:air")
+    return {
+        "water_negated_fall_damage": water_ok == "commands.seed.success",
+        "powder_snow_negated_fall_damage": snow_ok == "commands.seed.success",
+    }
+
+
+def sc_mob_jump_boost_raises_safe_fall_distance_wire(ctx):
+    """Jump Boost V (amp 4) raises mob safe fall distance by +5, preventing 7-block fall damage."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5380.0 84.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5376 78 -55 5386 90 -49 minecraft:air")
+        client.command("fill 5376 78 -55 5386 78 -49 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5380,y=82,z=-52,distance=..14]")
+
+        for bx in (5378, 5382):
+            client.command(f"fill {bx - 1} 79 -53 {bx + 1} 89 -51 minecraft:glass")
+            client.command(f"fill {bx} 79 -52 {bx} 89 -52 minecraft:air")
+            client.command(f"setblock {bx} 85 -52 minecraft:stone")
+
+        client.command("summon minecraft:villager 5378.5 86.0 -51.5 {Health:20.0f}")
+        client.command("summon minecraft:villager 5382.5 86.0 -51.5 {Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5378.5,y=86.5,z=-51.5,distance=..2] minecraft:jump_boost 10 4 true")
+        time.sleep(wait)
+        client.command("setblock 5378 85 -52 minecraft:air")
+        client.command("setblock 5382 85 -52 minecraft:air")
+        time.sleep(1.4 if ctx.settle >= 0.1 else 0.05)
+
+        boost_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5378.5,y=79.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        plain_ok = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5382.5,y=79.5,z=-51.5,distance=..3,nbt={Health:16.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5380,y=82,z=-52,distance=..14]")
+        client.command("fill 5376 79 -55 5386 90 -49 minecraft:air")
+    return {
+        "jump_boost_villager_zero_dmg": boost_ok == "commands.seed.success",
+        "plain_villager_dropped_to_16hp": plain_ok == "commands.seed.success",
+    }
+
+
+def sc_mob_with_levitation_rises_upward_wire(ctx):
+    """Mob with Levitation II rises upward off the ground."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5400.0 84.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5398 78 -54 5402 96 -50 minecraft:air")
+        client.command("fill 5398 78 -54 5402 78 -50 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5400,y=84,z=-52,distance=..14]")
+
+        client.command("fill 5399 79 -53 5401 95 -51 minecraft:glass")
+        client.command("fill 5400 79 -52 5400 95 -52 minecraft:air")
+        client.command("summon minecraft:villager 5400.5 79.0 -51.5 {Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5400.5,y=79.5,z=-51.5,distance=..2] minecraft:levitation 5 1 true")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.05)
+
+        left_floor = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:villager,x=5400.5,y=79.5,z=-51.5,distance=..1.5] run seed",
+            expect="commands.seed.success")
+        rose_high = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=5400.5,y=84.0,z=-51.5,distance=..4.5] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5400,y=84,z=-52,distance=..14]")
+        client.command("fill 5398 79 -54 5402 96 -50 minecraft:air")
+    return {
+        "levitation_mob_left_floor": left_floor == "commands.seed.success",
+        "levitation_mob_rose_upward": rose_high == "commands.seed.success",
+    }
+
+
+def sc_mob_with_oozing_spawns_slimes_on_death_wire(ctx):
+    """Mob with Oozing effect spawns Size:1 slimes on death."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5420.0 84.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5417 78 -55 5423 84 -49 minecraft:air")
+        client.command("fill 5417 78 -55 5423 78 -49 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5420,y=80,z=-52,distance=..14]")
+
+        client.command("fill 5418 79 -54 5422 82 -50 minecraft:glass")
+        client.command("fill 5419 79 -53 5421 82 -51 minecraft:air")
+        client.command("summon minecraft:villager 5420.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5420.5,y=79.5,z=-51.5,distance=..2] minecraft:oozing 20 0 true")
+        time.sleep(wait)
+        client.command("damage @e[type=minecraft:villager,x=5420.5,y=79.5,z=-51.5,distance=..2,limit=1] 30 minecraft:generic")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.04)
+
+        slime_spawned = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:slime,x=5420.5,y=80.0,z=-51.5,distance=..5,nbt={Size:1}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5420,y=80,z=-52,distance=..14]")
+        client.command("fill 5417 79 -55 5423 84 -49 minecraft:air")
+    return {
+        "oozing_spawned_slimes_on_death": slime_spawned == "commands.seed.success",
+    }
+
+
+def sc_mob_with_weaving_places_cobweb_on_death_wire(ctx):
+    """Mob with Weaving effect places cobwebs around death position when mobGriefing is true."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command("difficulty normal")
+        client.command("gamerule mobGriefing true")
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 5440.0 84.0 -45.0")
+        time.sleep(wait)
+        client.command("fill 5437 78 -55 5443 84 -49 minecraft:air")
+        client.command("fill 5437 78 -55 5443 78 -49 minecraft:stone")
+        client.command("kill @e[type=!minecraft:player,x=5440,y=80,z=-52,distance=..14]")
+
+        client.command("summon minecraft:villager 5440.5 79.0 -51.5 {NoAI:1b,Health:20.0f}")
+        client.command("effect give @e[type=minecraft:villager,x=5440.5,y=79.5,z=-51.5,distance=..2] minecraft:weaving 20 0 true")
+        time.sleep(wait)
+        client.command("damage @e[type=minecraft:villager,x=5440.5,y=79.5,z=-51.5,distance=..2,limit=1] 30 minecraft:generic")
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.04)
+
+        cobweb_placed = _edge_run_for_key(
+            client, ctx,
+            "fill 5438 79 -54 5442 81 -50 minecraft:air replace minecraft:cobweb",
+            expect="commands.fill.success")
+
+        client.command("kill @e[type=!minecraft:player,x=5440,y=80,z=-52,distance=..14]")
+        client.command("fill 5437 79 -55 5443 84 -49 minecraft:air")
+    return {
+        "weaving_placed_cobweb_on_death": cobweb_placed == "commands.fill.success",
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -18002,6 +18974,117 @@ SCENARIOS = [
      {"snow_golem_freeze_immune": True,
       "blaze_froze_in_powder_snow": True,
       "blaze_took_extra_freeze_damage": True}),
+    # Wave 43 (x=4980..5080)
+    ("smoker_rejects_ore_and_blast_furnace_rejects_food_wire",
+     sc_smoker_rejects_ore_and_blast_furnace_rejects_food_wire,
+     {"smoker_stayed_unlit_for_ore": True,
+      "smoker_kept_raw_iron": True,
+      "blast_furnace_stayed_unlit_for_food": True,
+      "blast_furnace_kept_beef": True}),
+    ("hopper_locked_stops_chest_to_chest_transfer_wire",
+     sc_hopper_locked_stops_chest_to_chest_transfer_wire,
+     {"locked_hopper_did_not_pull": True,
+      "locked_hopper_kept_item": True,
+      "bottom_chest_stayed_empty": True}),
+    ("dropper_pushes_into_furnace_top_and_side_fuel_slot_wire",
+     sc_dropper_pushes_into_furnace_top_and_side_fuel_slot_wire,
+     {"top_dropper_inserted_input": True,
+      "side_dropper_inserted_fuel": True,
+      "furnace_ignited_from_droppers": True}),
+    ("crafter_crafts_iron_nuggets_directly_into_chest_wire",
+     sc_crafter_crafts_iron_nuggets_directly_into_chest_wire,
+     {"crafter_deposited_9_nuggets_in_chest": True,
+      "no_item_dropped_outside_chest": True}),
+    ("comparator_reads_double_chest_vs_single_chest_fill_wire",
+     sc_comparator_reads_double_chest_vs_single_chest_fill_wire,
+     {"double_chest_9_stacks_power_3": True,
+      "single_chest_9_stacks_power_5": True}),
+    ("dispenser_equips_carved_pumpkin_on_armor_stand_wire",
+     sc_dispenser_equips_carved_pumpkin_on_armor_stand_wire,
+     {"armor_stand_equipped_pumpkin": True,
+      "dispenser_consumed_pumpkin": True}),
+    # Wave 44 (x=5100..5200)
+    ("instant_health_heals_and_instant_damage_hurts_living_mob_wire",
+     sc_instant_health_heals_and_instant_damage_hurts_living_mob_wire,
+     {"villager_healed_to_14": True,
+      "villager_hurt_to_14": True}),
+    ("absorption_effect_absorbs_damage_on_mob_wire",
+     sc_absorption_effect_absorbs_damage_on_mob_wire,
+     {"absorption_villager_kept_20hp": True,
+      "plain_villager_dropped_to_16hp": True}),
+    ("resistance_effect_reduces_mob_damage_by_20pct_per_level_wire",
+     sc_resistance_effect_reduces_mob_damage_by_20pct_per_level_wire,
+     {"resistance_2_left_14hp": True,
+      "resistance_5_left_20hp": True}),
+    ("turtle_guardian_and_frog_do_not_drown_underwater_wire",
+     sc_turtle_guardian_and_frog_do_not_drown_underwater_wire,
+     {"turtle_did_not_drown": True,
+      "guardian_did_not_drown": True,
+      "frog_did_not_drown": True}),
+    ("salmon_pufferfish_and_tadpole_suffocate_out_of_water_wire",
+     sc_salmon_pufferfish_and_tadpole_suffocate_out_of_water_wire,
+     {"salmon_suffocated_dry": True,
+      "pufferfish_suffocated_dry": True,
+      "tadpole_suffocated_dry": True}),
+    ("glow_squid_and_tropical_fish_suffocate_out_of_water_wire",
+     sc_glow_squid_and_tropical_fish_suffocate_out_of_water_wire,
+     {"wet_glow_squid_survived": True,
+      "dry_glow_squid_suffocated": True,
+      "dry_tropical_fish_suffocated": True}),
+    # Wave 45 (x=5220..5320)
+    ("strider_and_magma_cube_extra_freeze_damage_in_powder_snow_wire",
+     sc_strider_and_magma_cube_extra_freeze_damage_in_powder_snow_wire,
+     {"strider_froze": True,
+      "strider_took_extra_freeze_dmg": True,
+      "magma_cube_froze": True,
+      "magma_cube_took_extra_freeze_dmg": True}),
+    ("enderman_immune_to_projectile_damage_wire",
+     sc_enderman_immune_to_projectile_damage_wire,
+     {"enderman_arrow_immune": True,
+      "enderman_generic_damaged": True}),
+    ("ghast_phantom_and_vex_fall_damage_immunity_wire",
+     sc_ghast_phantom_and_vex_fall_damage_immunity_wire,
+     {"ghast_fall_immune": True,
+      "phantom_fall_immune": True,
+      "vex_fall_immune": True}),
+    ("ocelot_snow_golem_and_breeze_fall_damage_immunity_wire",
+     sc_ocelot_snow_golem_and_breeze_fall_damage_immunity_wire,
+     {"ocelot_fall_immune": True,
+      "snow_golem_fall_immune": True,
+      "breeze_fall_immune": True}),
+    ("goat_and_frog_reduced_fall_damage_wire",
+     sc_goat_and_frog_reduced_fall_damage_wire,
+     {"goat_11_block_drop_zero_dmg": True,
+      "frog_7_block_drop_zero_dmg": True,
+      "villager_11_block_drop_hurt": True}),
+    ("wither_lava_immune_vs_ravager_burns_in_lava_wire",
+     sc_wither_lava_immune_vs_ravager_burns_in_lava_wire,
+     {"wither_lava_immune": True,
+      "ravager_burned_in_lava": True}),
+    # Wave 46 (x=5340..5440)
+    ("honey_block_and_bed_reduce_mob_fall_damage_wire",
+     sc_honey_block_and_bed_reduce_mob_fall_damage_wire,
+     {"honey_block_reduced_fall_to_18hp": True,
+      "bed_reduced_fall_to_16hp": True,
+      "stone_full_fall_to_10hp": True}),
+    ("water_and_powder_snow_negate_mob_fall_damage_wire",
+     sc_water_and_powder_snow_negate_mob_fall_damage_wire,
+     {"water_negated_fall_damage": True,
+      "powder_snow_negated_fall_damage": True}),
+    ("mob_jump_boost_raises_safe_fall_distance_wire",
+     sc_mob_jump_boost_raises_safe_fall_distance_wire,
+     {"jump_boost_villager_zero_dmg": True,
+      "plain_villager_dropped_to_16hp": True}),
+    ("mob_with_levitation_rises_upward_wire",
+     sc_mob_with_levitation_rises_upward_wire,
+     {"levitation_mob_left_floor": True,
+      "levitation_mob_rose_upward": True}),
+    ("mob_with_oozing_spawns_slimes_on_death_wire",
+     sc_mob_with_oozing_spawns_slimes_on_death_wire,
+     {"oozing_spawned_slimes_on_death": True}),
+    ("mob_with_weaving_places_cobweb_on_death_wire",
+     sc_mob_with_weaving_places_cobweb_on_death_wire,
+     {"weaving_placed_cobweb_on_death": True}),
 ]
 
 FLOAT_TOL = 1e-3
