@@ -2917,13 +2917,6 @@ fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
     };
     use crate::generation_payload::ContainerKind;
     let name = reg.name_of(state);
-    // `DecoratedPotBlockEntity` stores one item but does not implement
-    // `Container`/`WorldlyContainer`, so `HopperBlockEntity.getContainerAt`
-    // never resolves a pot — its `chests()` entry is loot/state storage,
-    // not a hopper target.
-    if name == "minecraft:decorated_pot" {
-        return None;
-    }
     match ContainerKind::for_block(name) {
         Some(ContainerKind::Chest) => Some(27),
         Some(ContainerKind::BlockContainer(size)) => Some(i16::from(size)),
@@ -4437,6 +4430,15 @@ pub(crate) enum DispenseKind {
     /// `Saddle` dispense (`OptionalDispenseItemBehavior`): equip a saddle onto an
     /// alive, adult, unsaddled saddleable mob in the front block AABB.
     Saddle,
+    /// `Chest` dispense (`OptionalDispenseItemBehavior`): equip a chest onto an
+    /// alive, adult, tamed, unchested `AbstractChestedHorse` in front, else eject.
+    Chest,
+    /// Horse armor dispense (`OptionalDispenseItemBehavior`): equip onto an
+    /// alive, adult, tamed `minecraft:horse` with empty body armor slot, else eject.
+    HorseArmor,
+    /// Wool carpet dispense (`OptionalDispenseItemBehavior`): equip onto an
+    /// alive, adult, tamed `minecraft:llama` or `minecraft:trader_llama`, else eject.
+    Carpet,
 }
 
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
@@ -4463,6 +4465,11 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         "glowstone" => DispenseKind::Glowstone,
         "honeycomb" => DispenseKind::Honeycomb,
         "saddle" => DispenseKind::Saddle,
+        "chest" => DispenseKind::Chest,
+        "leather_horse_armor"
+        | "iron_horse_armor"
+        | "golden_horse_armor"
+        | "diamond_horse_armor" => DispenseKind::HorseArmor,
         "armor_stand" => DispenseKind::ArmorStand,
         "wither_skeleton_skull" => DispenseKind::WitherSkeletonSkull,
         "minecart"
@@ -4475,6 +4482,11 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         name if shulker_box_item_named(name) => DispenseKind::ShulkerBox,
         name if name_to_item(name).is_some_and(|id| item_in_tag(id, "boats")) => {
             DispenseKind::Boat
+        }
+        name if name_to_item(name).is_some_and(|id| item_in_tag(id, "wool_carpets"))
+            || (name.ends_with("_carpet") && name != "moss_carpet") =>
+        {
+            DispenseKind::Carpet
         }
         name if matches!(item_equipment_slot(name), Some("head" | "chest" | "legs" | "feet")) => {
             DispenseKind::Armor
@@ -4854,6 +4866,7 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
     let sheep_etype = animal_etype("sheep");
     let mooshroom_etype = animal_etype("mooshroom");
     let snow_golem_etype = animal_etype("snow_golem");
+    let bogged_etype = name_to_etype("bogged").unwrap_or(-1);
     let mut worked = false;
     let mobs_snapshot: Vec<Arc<Mob>> = mobs()
         .lock()
@@ -4863,7 +4876,8 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
             mob.dim == dim
                 && (mob.etype == sheep_etype
                     || mob.etype == mooshroom_etype
-                    || mob.etype == snow_golem_etype)
+                    || mob.etype == snow_golem_etype
+                    || (bogged_etype >= 0 && mob.etype == bogged_etype))
                 && {
                     let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
                     mx >= f64::from(pos.0) - 0.5
@@ -4877,6 +4891,32 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
         .cloned()
         .collect();
     for mob in mobs_snapshot {
+        if bogged_etype >= 0 && mob.etype == bogged_etype {
+            if let Some(stacks) = shear_bogged(&mob) {
+                let (mx, my, mz) = mob_xyz(&mob);
+                for (item, count, comps) in stacks {
+                    drop_spawn_scattered(
+                        dim,
+                        mx,
+                        my + 0.5,
+                        mz,
+                        item,
+                        count,
+                        comps,
+                        0,
+                        None,
+                        None,
+                    );
+                }
+                broadcast_entity_sound(
+                    mob.eid,
+                    "minecraft:entity.bogged.shear",
+                    SOUND_SOURCE_PLAYERS,
+                );
+                worked = true;
+            }
+            continue;
+        }
         if mob.etype == snow_golem_etype {
             if live_snow_golem_shear(mob.eid) {
                 broadcast_entity_sound(
@@ -5559,6 +5599,160 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
     false
 }
 
+/// Shared helper: alive adult mobs in the dispenser front block AABB.
+fn dispense_front_adult_mobs(dim: DimId, front: BlockPos) -> Vec<Arc<Mob>> {
+    let (fx0, fy0, fz0) = (front.0 as f64, front.1 as f64, front.2 as f64);
+    let (fx1, fy1, fz1) = (fx0 + 1.0, fy0 + 1.0, fz0 + 1.0);
+    let ages = live_mob_ages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    mobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| {
+            if m.dim != dim {
+                return false;
+            }
+            if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                return false;
+            }
+            if ages.get(&m.eid).is_some_and(|&age| age < 0) {
+                return false;
+            }
+            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            mx >= fx0 - 0.5
+                && mx <= fx1 + 0.5
+                && my >= fy0 - 0.5
+                && my <= fy1 + 0.5
+                && mz >= fz0 - 0.5
+                && mz <= fz1 + 0.5
+        })
+        .cloned()
+        .collect()
+}
+
+fn equine_mob_is_tamed(eid: i32) -> bool {
+    let extra_tamed = {
+        let key = format!("e:{eid}");
+        data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|tag| tag.get("Tame"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0)
+    };
+    let equine_tamed = live_native_utility_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&eid)
+        .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));
+    extra_tamed || equine_tamed
+}
+
+/// `Chest` dispenser behavior (`OptionalDispenseItemBehavior`): equip a chest
+/// onto an alive, adult, tamed, unchested `AbstractChestedHorse` in front.
+fn dispense_horse_chest(dim: DimId, front: BlockPos) -> bool {
+    for mob in dispense_front_adult_mobs(dim, front) {
+        let Some(kind) = equine_kind_of(mob.etype).filter(|k| k.can_carry_chest()) else {
+            continue;
+        };
+        if !equine_mob_is_tamed(mob.eid) {
+            continue;
+        }
+        let equipped = {
+            let mut states = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(mob.eid).or_insert_with(|| {
+                let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
+                let mut eq = EquineState::spawned(
+                    kind,
+                    [roll(), roll(), roll()],
+                    [roll(), roll(), roll()],
+                    [roll(), roll()],
+                );
+                eq.tamed = true;
+                NativeUtilityState::Equine(eq)
+            });
+            match state {
+                NativeUtilityState::Equine(eq) => {
+                    eq.tamed = true;
+                    eq.equip_chest()
+                }
+                _ => false,
+            }
+        };
+        if !equipped {
+            continue;
+        }
+        broadcast_mob_meta(mob.eid, 19, MetaValue::Boolean(true));
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        play_world_sound(dim, "entity.donkey.chest", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+        return true;
+    }
+    false
+}
+
+/// Horse armor dispenser behavior (`OptionalDispenseItemBehavior`): equip onto
+/// an alive, adult, tamed `minecraft:horse` with an empty body armor slot.
+fn dispense_horse_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
+    for mob in dispense_front_adult_mobs(dim, front) {
+        if entity_spec_by_id(mob.etype).map(|s| s.name) != Some("minecraft:horse") {
+            continue;
+        }
+        if !equine_mob_is_tamed(mob.eid) || live_wolf_body_armor(mob.eid).is_some() {
+            continue;
+        }
+        let single: Stack = (stack.0, 1, stack.2.clone());
+        {
+            let mut map = lk(wolf_body_armor());
+            if map.len() >= MAX_WOLF_BODY_ARMOR_ENTRIES && !map.contains_key(&mob.eid) {
+                continue;
+            }
+            map.insert(mob.eid, single.clone());
+        }
+        let pkt = wolf_body_armor_packet(mob.eid, &single);
+        broadcast_seen(mob.eid, move |_| (0x5B, pkt.clone()));
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        play_world_sound(dim, "entity.horse.armor", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+        return true;
+    }
+    false
+}
+
+/// Wool carpet dispenser behavior (`OptionalDispenseItemBehavior`): equip onto
+/// an alive, adult, tamed `minecraft:llama` or `minecraft:trader_llama`.
+fn dispense_llama_carpet(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
+    for mob in dispense_front_adult_mobs(dim, front) {
+        let Some(spec_name) = entity_spec_by_id(mob.etype).map(|s| s.name) else {
+            continue;
+        };
+        if !matches!(spec_name, "minecraft:llama" | "minecraft:trader_llama") {
+            continue;
+        }
+        if !equine_mob_is_tamed(mob.eid) || live_wolf_body_armor(mob.eid).is_some() {
+            continue;
+        }
+        let single: Stack = (stack.0, 1, stack.2.clone());
+        {
+            let mut map = lk(wolf_body_armor());
+            if map.len() >= MAX_WOLF_BODY_ARMOR_ENTRIES && !map.contains_key(&mob.eid) {
+                continue;
+            }
+            map.insert(mob.eid, single.clone());
+        }
+        let pkt = wolf_body_armor_packet(mob.eid, &single);
+        broadcast_seen(mob.eid, move |_| (0x5B, pkt.clone()));
+        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        play_world_sound(dim, "entity.llama.swag", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+        return true;
+    }
+    false
+}
+
 /// `MinecartDispenseItemBehavior`: spawn a minecart entity on a rail in the
 /// front cell (or air above a rail), returning `false` so the caller falls back
 /// to `DefaultDispenseItemBehavior`.
@@ -5949,6 +6143,33 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
                 changed.push((dx, dy, dz));
             }
+        }
+        DispenseKind::Chest => {
+            if dispense_horse_chest(dim, front) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            } else {
+                dispense_eject(dim, front, fy != 0, &stack);
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            }
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::HorseArmor => {
+            if dispense_horse_armor(dim, front, &stack) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            } else {
+                dispense_eject(dim, front, fy != 0, &stack);
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            }
+            changed.push((dx, dy, dz));
+        }
+        DispenseKind::Carpet => {
+            if dispense_llama_carpet(dim, front, &stack) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            } else {
+                dispense_eject(dim, front, fy != 0, &stack);
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+            }
+            changed.push((dx, dy, dz));
         }
         DispenseKind::WaterPotion => {
             if let Some(remainder) = dispense_water_potion(dim, front, &stack) {
@@ -38158,11 +38379,11 @@ mod stage12_lane2_wiring_tests {
         cells.set(dim, hx, PY, 0, facing_state("hopper", "east"));
         // Stone: not a container, no store entry, no endpoint -> skip.
         cells.set(dim, hx + 1, PY, 0, name_to_state("stone").unwrap());
-        // Decorated pot is explicitly not a hopper target either.
+        // Decorated pot is a 1-slot `ContainerSingleItem` in Vanilla 1.21.1.
         cells.set(dim, hx + 2, PY, 0, name_to_state("decorated_pot").unwrap());
         put_container(dim, (hx, PY, 0), 0, (dirt, 2, Vec::new()));
         assert!(!hopper_push_dim(dim, hx, PY, 0, (hx + 1, PY, 0)));
-        assert!(!hopper_push_dim(dim, hx, PY, 0, (hx + 2, PY, 0)));
+        assert_eq!(hopper_container_slots(dim, (hx + 2, PY, 0)), Some(1));
         assert_eq!(
             container_at(dim, (hx, PY, 0)),
             vec![(0, dirt, 2)],

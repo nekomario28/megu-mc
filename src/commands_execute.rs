@@ -2452,7 +2452,15 @@ fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             .and_then(|full| vanilla_block_entity_defaults().get(full))
             .cloned()
             .unwrap_or_default();
-        fields.insert(NbtString::text("Items"), stacks_to_items_nbt(slots));
+        if block_full_name.as_deref() == Some("minecraft:decorated_pot") {
+            if let Some(stack) = slots.get(&0).filter(|s| s.1 > 0) {
+                if let Some(item_tag) = data_item_nbt(Some(stack)) {
+                    fields.insert(NbtString::text("item"), item_tag);
+                }
+            }
+        } else {
+            fields.insert(NbtString::text("Items"), stacks_to_items_nbt(slots));
+        }
         return Some(ExecTag::Compound(fields));
     }
     // Live block entities (beacon, lectern, banner, ...) snapshot through the same
@@ -2924,6 +2932,70 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                         ExecTag::Byte(i8::from(is_mob_saddled(mob.eid))),
                     );
                 }
+                "minecraft:wolf" => {
+                    if let Some(armor) = live_wolf_body_armor(mob.eid) {
+                        if let Some(tag) = data_item_nbt(Some(&armor)) {
+                            fields.insert(NbtString::text("body_armor_item"), tag);
+                        }
+                    }
+                }
+                spec_name @ ("minecraft:horse"
+                | "minecraft:donkey"
+                | "minecraft:mule"
+                | "minecraft:camel"
+                | "minecraft:skeleton_horse"
+                | "minecraft:zombie_horse"
+                | "minecraft:llama"
+                | "minecraft:trader_llama") => {
+                    let equine_flags = live_native_utility_states()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&mob.eid)
+                        .and_then(|state| match state {
+                            NativeUtilityState::Equine(eq) => {
+                                Some((eq.tamed, eq.saddled, eq.chested))
+                            }
+                            _ => None,
+                        });
+                    if let Some((tamed, _, _)) = equine_flags {
+                        fields.insert(NbtString::text("Tame"), ExecTag::Byte(i8::from(tamed)));
+                    }
+                    let saddled = is_mob_saddled(mob.eid)
+                        || equine_flags.is_some_and(|(_, s, _)| s);
+                    if saddled && !matches!(spec_name, "minecraft:llama" | "minecraft:trader_llama")
+                    {
+                        fields.insert(
+                            NbtString::text("SaddleItem"),
+                            execute_nbt_compound([
+                                ("count", ExecTag::Int(1)),
+                                ("id", ExecTag::String(NbtString::text("minecraft:saddle"))),
+                            ]),
+                        );
+                    }
+                    if matches!(
+                        spec_name,
+                        "minecraft:llama"
+                            | "minecraft:trader_llama"
+                            | "minecraft:donkey"
+                            | "minecraft:mule"
+                    ) {
+                        let chested = equine_flags.is_some_and(|(_, _, c)| c);
+                        fields.insert(
+                            NbtString::text("ChestedHorse"),
+                            ExecTag::Byte(i8::from(chested)),
+                        );
+                    }
+                    if matches!(
+                        spec_name,
+                        "minecraft:horse" | "minecraft:llama" | "minecraft:trader_llama"
+                    ) {
+                        if let Some(armor) = live_wolf_body_armor(mob.eid) {
+                            if let Some(tag) = data_item_nbt(Some(&armor)) {
+                                fields.insert(NbtString::text("body_armor_item"), tag);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2954,7 +3026,9 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         .cloned()
     {
         for (k, v) in extra {
-            fields.insert(k, v);
+            if !fields.contains_key(&k) {
+                fields.insert(k, v);
+            }
         }
     }
     ExecTag::Compound(fields)

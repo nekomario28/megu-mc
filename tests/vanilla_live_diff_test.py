@@ -1813,7 +1813,31 @@ class DifferentialTest(unittest.TestCase):
             "snow_golem_leaves_snow_layer_trail_wire",
             "creeper_struck_by_lightning_becomes_charged_wire",
             "pig_struck_by_lightning_becomes_zombified_piglin_wire",
-            "villager_struck_by_lightning_becomes_witch_wire"])
+            "villager_struck_by_lightning_becomes_witch_wire",
+            "dispenser_shears_bogged_drops_mushrooms_wire",
+            "dispenser_equips_chest_on_tamed_donkey_wire",
+            "dispenser_equips_horse_armor_on_tamed_horse_wire",
+            "dispenser_equips_wolf_armor_on_tamed_wolf_wire",
+            "lava_and_water_make_obsidian_cobblestone_and_stone_wire",
+            "hopper_inserts_into_and_pulls_from_decorated_pot_wire",
+            "comparator_reads_end_portal_frame_and_respawn_anchor_wire",
+            "dispenser_equips_carpet_on_tamed_llama_wire",
+            "piston_pushes_rail_and_breaks_redstone_wire",
+            "hopper_pulls_only_fuel_empty_bucket_from_furnace_wire",
+            "crafter_disabled_slots_skipped_by_hopper_and_comparator_wire",
+            "dropper_pushes_into_crafter_and_decorated_pot_wire",
+            "mooshroom_struck_by_lightning_toggles_red_and_brown_wire",
+            "turtle_struck_by_lightning_dies_and_drops_bowl_wire",
+            "husk_does_not_burn_in_sunlight_vs_zombie_wire",
+            "undead_mob_healed_by_instant_damage_and_hurt_by_instant_health_wire",
+            "undead_and_spider_immune_to_poison_vs_villager_wire",
+            "wither_skeleton_immune_to_wither_effect_vs_villager_wire",
+            "polar_bear_and_stray_immune_to_powder_snow_freeze_wire",
+            "witch_85_percent_magic_damage_resistance_wire",
+            "cod_suffocates_out_of_water_vs_survives_in_water_wire",
+            "strider_takes_damage_in_water_wire",
+            "bee_and_parrot_fall_damage_immunity_wire",
+            "skeleton_wearing_helmet_protected_from_sunlight_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1822,12 +1846,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 308)
-        self.assertEqual(report["total"], 308)
+        self.assertEqual(report["matched"], 332)
+        self.assertEqual(report["total"], 332)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 308, repr(report["results"]))
+        self.assertEqual(report["matched"], 332, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1845,7 +1869,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 304)
+        self.assertEqual(report["matched"], 328)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

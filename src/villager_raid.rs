@@ -3118,13 +3118,15 @@ fn live_equine_tamed(eid: i32) -> bool {
 /// 1.21.1 entity ids for the `AbstractHorse` family — skeleton and zombie
 /// horses share the horse kind's food/temper table in vanilla.
 fn equine_kind_of(etype: i64) -> Option<EquineKind> {
-    Some(match etype {
-        53 | 92 | 125 => EquineKind::Horse,
-        25 => EquineKind::Donkey,
-        71 => EquineKind::Mule,
-        65 | 108 => EquineKind::Llama,
-        _ => return None,
-    })
+    match entity_spec_by_id(etype)?.name {
+        "minecraft:horse" | "minecraft:skeleton_horse" | "minecraft:zombie_horse" => {
+            Some(EquineKind::Horse)
+        }
+        "minecraft:donkey" => Some(EquineKind::Donkey),
+        "minecraft:mule" => Some(EquineKind::Mule),
+        "minecraft:llama" | "minecraft:trader_llama" => Some(EquineKind::Llama),
+        _ => None,
+    }
 }
 
 fn live_native_utility_states() -> &'static Mutex<HashMap<i32, NativeUtilityState>> {

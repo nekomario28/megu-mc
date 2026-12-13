@@ -10574,7 +10574,30 @@ fn commit_live_mob_dimension(
                 }
             }
         }
-        if !etype_any(
+        if etype_any(
+            m.etype,
+            &[
+                "cod",
+                "salmon",
+                "pufferfish",
+                "tropical_fish",
+                "squid",
+                "glow_squid",
+                "tadpole",
+            ],
+        ) {
+            // Vanilla `WaterAnimal.handleAirSupply`: breathe in water, suffocate out of water.
+            let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
+            if in_water || submerged {
+                *air = server_ticks(AIR_SUPPLY_GT) as i32;
+            } else if *air > 0 {
+                *air -= 1;
+            } else if tick.is_multiple_of(server_ticks(20))
+                && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
+            {
+                damage += 2.0;
+            }
+        } else if !etype_any(
             m.etype,
             &[
                 "zombie",
@@ -10594,6 +10617,10 @@ fn commit_live_mob_dimension(
                 "zombie_horse",
                 "warden",
                 "breeze",
+                "guardian",
+                "elder_guardian",
+                "turtle",
+                "frog",
             ],
         ) {
             let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
