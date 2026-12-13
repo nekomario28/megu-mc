@@ -4534,15 +4534,25 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     ExecuteEntity::Mob(mob) => {
                         let hp = if etype_is(mob.etype, "magma_cube") || etype_is(mob.etype, "slime")
                         {
-                            let size = data_entity_extras()
+                            let max_hp = data_entity_extras()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get(&entity.tag_key())
                                 .and_then(|t| t.get("Size"))
                                 .and_then(data_nbt_f64)
-                                .map(|n| (n as i32 + 1).clamp(1, 127))
-                                .unwrap_or(1);
-                            let max_hp = (size * size) as f32;
+                                .map(|n| {
+                                    let s = (n as i32 + 1).clamp(1, 127);
+                                    (s * s) as f32
+                                })
+                                .or_else(|| {
+                                    attrs()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&entity.tag_key())
+                                        .and_then(|m| m.get("generic.max_health"))
+                                        .map(|&v| v as f32)
+                                })
+                                .unwrap_or(1.0);
                             (hp as f32).clamp(0.0, max_hp)
                         } else {
                             hp as f32

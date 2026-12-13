@@ -4431,6 +4431,12 @@ pub(crate) enum DispenseKind {
     /// `Potion` dispense: convert `#minecraft:convertible_to_mud` in front to
     /// `mud` when dispensing a water bottle (`minecraft:water`), else eject.
     WaterPotion,
+    /// `HoneycombItem` dispense (`OptionalDispenseItemBehavior`): wax an unwaxed
+    /// copper block in the front cell via `tool_block_transform("honeycomb", ...)`.
+    Honeycomb,
+    /// `Saddle` dispense (`OptionalDispenseItemBehavior`): equip a saddle onto an
+    /// alive, adult, unsaddled saddleable mob in the front block AABB.
+    Saddle,
 }
 
 /// The vanilla `DispenseItemBehavior` bootstrap table (`kx` static init).
@@ -4455,6 +4461,8 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
         "glass_bottle" => DispenseKind::GlassBottle,
         "potion" => DispenseKind::WaterPotion,
         "glowstone" => DispenseKind::Glowstone,
+        "honeycomb" => DispenseKind::Honeycomb,
+        "saddle" => DispenseKind::Saddle,
         "armor_stand" => DispenseKind::ArmorStand,
         "wither_skeleton_skull" => DispenseKind::WitherSkeletonSkull,
         "minecart"
@@ -5365,11 +5373,190 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
 fn dispense_glass_bottle(dim: DimId, front: BlockPos) -> Option<Stack> {
     let reg = breg()?;
     let target = block_at_dim(dim, front.0, front.1, front.2);
+    if matches!(reg.name_of(target), "minecraft:beehive" | "minecraft:bee_nest")
+        && reg.get_prop(target, "honey_level").as_deref() == Some("5")
+    {
+        let next = reg.with_prop(target, "honey_level", "0");
+        set_block_dim(dim, front.0, front.1, front.2, next);
+        note_block_update_dim(dim, front.0, front.1, front.2, next);
+        wake_comparator_output_signal(dim, front);
+        play_world_sound(
+            dim,
+            "item.bottle.fill",
+            SOUND_SOURCE_BLOCKS,
+            front.0 as f64 + 0.5,
+            front.1 as f64 + 0.5,
+            front.2 as f64 + 0.5,
+            1.0,
+            1.0,
+        );
+        let honey = name_to_item("honey_bottle")?;
+        return Some((honey, 1u8, Vec::new()));
+    }
     if !reg.has_water(target) {
         return None;
     }
     let potion = name_to_item("potion")?;
     Some((potion, 1u8, vec![(COMP_POTION_CONTENTS, water_bottle_contents())]))
+}
+
+/// `HoneycombItem` dispenser behavior (`OptionalDispenseItemBehavior`): wax an
+/// unwaxed copper block in the front cell, preserving shared block properties.
+fn dispense_honeycomb(dim: DimId, front: BlockPos) -> bool {
+    use megu_core::dye_and_items::{tool_block_transform, ToolAction};
+    let Some(reg) = breg() else { return false };
+    let target = block_at_dim(dim, front.0, front.1, front.2);
+    let Some(result) = tool_block_transform("honeycomb", reg.name_of(target)) else {
+        return false;
+    };
+    if result.action != ToolAction::WaxCopper {
+        return false;
+    }
+    let Some(waxed_name) = result.result_block else {
+        return false;
+    };
+    let Some(mut next) = name_to_state(waxed_name) else {
+        return false;
+    };
+    if let (Some(old_props), Some(new_props)) =
+        (reg.properties_of(target), reg.properties_of(next))
+    {
+        let kept: std::collections::HashSet<&str> =
+            new_props.iter().map(|(k, _)| k.as_str()).collect();
+        for (k, v) in old_props {
+            if kept.contains(k.as_str()) {
+                next = reg.with_prop(next, &k, &v);
+            }
+        }
+    }
+    set_block_dim(dim, front.0, front.1, front.2, next);
+    note_block_update_dim(dim, front.0, front.1, front.2, next);
+    play_world_sound(
+        dim,
+        "item.honeycomb.wax_on",
+        SOUND_SOURCE_BLOCKS,
+        front.0 as f64 + 0.5,
+        front.1 as f64 + 0.5,
+        front.2 as f64 + 0.5,
+        1.0,
+        1.0,
+    );
+    true
+}
+
+/// `Saddle` dispenser behavior (`OptionalDispenseItemBehavior`): equip a saddle
+/// onto an alive, adult, unsaddled saddleable mob inside the front block AABB.
+fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
+    let (fx0, fy0, fz0) = (front.0 as f64, front.1 as f64, front.2 as f64);
+    let (fx1, fy1, fz1) = (fx0 + 1.0, fy0 + 1.0, fz0 + 1.0);
+    let candidates: Vec<Arc<Mob>> = {
+        let guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|m| {
+                if m.dim != dim {
+                    return false;
+                }
+                if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                    return false;
+                }
+                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                mx >= fx0 - 0.5
+                    && mx <= fx1 + 0.5
+                    && my >= fy0 - 0.5
+                    && my <= fy1 + 0.5
+                    && mz >= fz0 - 0.5
+                    && mz <= fz1 + 0.5
+            })
+            .cloned()
+            .collect()
+    };
+    for mob in candidates {
+        let Some(spec_name) = entity_spec_by_id(mob.etype).map(|s| s.name) else {
+            continue;
+        };
+        let is_baby = live_mob_ages()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mob.eid)
+            .is_some_and(|&age| age < 0);
+        if is_baby {
+            continue;
+        }
+        if let Some((meta_idx, sound)) = match spec_name {
+            "minecraft:pig" => Some((17u8, "entity.pig.saddle")),
+            "minecraft:strider" => Some((19u8, "entity.strider.saddle")),
+            _ => None,
+        } {
+            let newly_saddled = {
+                let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&mob.eid) {
+                    continue;
+                }
+                guard.insert(mob.eid)
+            };
+            if !newly_saddled {
+                continue;
+            }
+            broadcast_mob_meta(mob.eid, meta_idx, MetaValue::Boolean(true));
+            let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            play_world_sound(dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
+            return true;
+        }
+        if matches!(
+            spec_name,
+            "minecraft:horse"
+                | "minecraft:donkey"
+                | "minecraft:mule"
+                | "minecraft:camel"
+                | "minecraft:skeleton_horse"
+                | "minecraft:zombie_horse"
+        ) {
+            let is_camel = spec_name == "minecraft:camel";
+            let extra_tamed = {
+                let key = format!("e:{}", mob.eid);
+                data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .and_then(|tag| tag.get("Tame"))
+                    .and_then(data_nbt_f64)
+                    .is_some_and(|v| v != 0.0)
+            };
+            let equine_tamed = live_native_utility_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mob.eid)
+                .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));
+            if !(is_camel || extra_tamed || equine_tamed) {
+                continue;
+            }
+            let newly_saddled = {
+                let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&mob.eid) {
+                    continue;
+                }
+                guard.insert(mob.eid)
+            };
+            if !newly_saddled {
+                continue;
+            }
+            broadcast_mob_meta(mob.eid, 17, MetaValue::Byte(0x06));
+            let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            play_world_sound(
+                dim,
+                "entity.horse.saddle",
+                SOUND_SOURCE_NEUTRAL,
+                mx,
+                my,
+                mz,
+                0.5,
+                1.0,
+            );
+            return true;
+        }
+    }
+    false
 }
 
 /// `MinecartDispenseItemBehavior`: spawn a minecart entity on a rail in the
@@ -5747,6 +5934,18 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         }
         DispenseKind::Glowstone => {
             if dispense_glowstone(dim, front) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
+            }
+        }
+        DispenseKind::Honeycomb => {
+            if dispense_honeycomb(dim, front) {
+                dispense_slot_write(key, slot, dispense_consume_one(&stack));
+                changed.push((dx, dy, dz));
+            }
+        }
+        DispenseKind::Saddle => {
+            if dispense_saddle(dim, front) {
                 dispense_slot_write(key, slot, dispense_consume_one(&stack));
                 changed.push((dx, dy, dz));
             }

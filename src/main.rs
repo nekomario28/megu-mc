@@ -380,7 +380,7 @@ fn mob_fall_damage_immune(etype: i64) -> bool {
         return false;
     };
     let short = spec.name.strip_prefix("minecraft:").unwrap_or(spec.name);
-    if short == "ender_dragon" {
+    if matches!(short, "ender_dragon" | "magma_cube") {
         return true;
     }
     if vanilla_datapack_loaded() {
@@ -10574,7 +10574,28 @@ fn commit_live_mob_dimension(
                 }
             }
         }
-        if !etype_any(m.etype, &["zombie", "skeleton"]) {
+        if !etype_any(
+            m.etype,
+            &[
+                "zombie",
+                "skeleton",
+                "iron_golem",
+                "drowned",
+                "husk",
+                "stray",
+                "bogged",
+                "wither_skeleton",
+                "zombified_piglin",
+                "zombie_villager",
+                "zoglin",
+                "wither",
+                "phantom",
+                "skeleton_horse",
+                "zombie_horse",
+                "warden",
+                "breeze",
+            ],
+        ) {
             let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
             if !submerged {
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;

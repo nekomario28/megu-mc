@@ -2913,6 +2913,10 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                         NbtString::text("ignited"),
                         ExecTag::Byte(i8::from(is_creeper_ignited(mob.eid))),
                     );
+                    fields.insert(
+                        NbtString::text("powered"),
+                        ExecTag::Byte(i8::from(creeper_powered(mob.eid))),
+                    );
                 }
                 "minecraft:pig" | "minecraft:strider" => {
                     fields.insert(
