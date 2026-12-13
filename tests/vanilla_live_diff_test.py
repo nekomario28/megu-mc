@@ -1509,7 +1509,7 @@ class DifferentialTest(unittest.TestCase):
     def _run(self, megu, vanilla):
         return vld.run_differential(
             megu.endpoint(), vanilla.endpoint() if vanilla else None,
-            timeout=60, per_wait=0.5, command_delay=0.005, settle=0.02,
+            timeout=180, per_wait=0.5, command_delay=0.005, settle=0.02,
             tail=0.02)
 
     def test_all_21_scenarios_registered(self):
@@ -1669,7 +1669,31 @@ class DifferentialTest(unittest.TestCase):
             "composter_harvest_and_bell_redstone_wire",
             "jukebox_disc_signal_and_eject_wire",
             "respawn_anchor_nether_charge_and_glow_wire",
-            "brewing_stand_and_furnace_comparator_wire"])
+            "brewing_stand_and_furnace_comparator_wire",
+            "piston_retract_glued_slime_and_honey_detach_wire",
+            "redstone_repeater_side_ignore_and_nonlock_wire",
+            "fire_charge_dispenser_and_campfire_shovel_wire",
+            "cauldron_bucket_and_bottle_transitions_wire",
+            "flower_pot_insert_and_extract_wire",
+            "cake_candle_and_comparator_bites_wire",
+            "iron_trapdoor_hand_refusal_and_redstone_wire",
+            "end_portal_frame_eye_and_comparator_wire",
+            "hopper_side_push_and_furnace_output_pull_wire",
+            "lava_immunity_blaze_vs_zombie_wire",
+            "lectern_single_vs_multipage_comparator_wire",
+            "weighted_pressure_plate_multi_entity_wire",
+            "piston_slime_lshape_12_vs_13_wire",
+            "redstone_torch_tower_inversion_wire",
+            "observer_crop_growth_and_door_toggle_wire",
+            "comparator_compare_equal_vs_greater_side_wire",
+            "basalt_generator_soul_soil_blue_ice_wire",
+            "copper_axe_scrape_and_wax_strip_order_wire",
+            "log_strip_axis_and_pumpkin_carve_wire",
+            "dispenser_lava_place_and_bucket_scoop_wire",
+            "hopper_unlock_resumes_transfer_wire",
+            "sweet_berry_and_cave_vines_harvest_wire",
+            "beehive_shears_and_bottle_harvest_wire",
+            "snow_golem_nether_heat_vs_overworld_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1678,12 +1702,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 164)
-        self.assertEqual(report["total"], 164)
+        self.assertEqual(report["matched"], 188)
+        self.assertEqual(report["total"], 188)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 164, repr(report["results"]))
+        self.assertEqual(report["matched"], 188, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1701,7 +1725,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 160)
+        self.assertEqual(report["matched"], 184)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

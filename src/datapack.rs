@@ -1944,10 +1944,29 @@ fn effective_biome_name(dim: DimId, qx: i32, qy: i32, qz: i32) -> Option<String>
     {
         return Some(name.clone());
     }
-    worldgen::biome_at(qx, qy, qz)
-        .and_then(|id| usize::try_from(id).ok())
-        .and_then(|i| worldgen::BIOME64.get(i))
-        .map(|n| format!("minecraft:{n}"))
+    if let Some(name) = worldgen::try_with_gen_dim(dim, |g| {
+        g.biome_name_at(
+            qx.saturating_mul(4),
+            qy.saturating_mul(4),
+            qz.saturating_mul(4),
+        )
+    })
+    .flatten()
+    {
+        return Some(if name.contains(':') {
+            name
+        } else {
+            format!("minecraft:{name}")
+        });
+    }
+    match dim {
+        DimId::Nether => Some("minecraft:nether_wastes".to_string()),
+        DimId::End => Some("minecraft:the_end".to_string()),
+        _ => worldgen::biome_at(qx, qy, qz)
+            .and_then(|id| usize::try_from(id).ok())
+            .and_then(|i| worldgen::BIOME64.get(i))
+            .map(|n| format!("minecraft:{n}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
