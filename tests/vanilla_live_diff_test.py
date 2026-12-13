@@ -863,6 +863,10 @@ def command_responses(text, session):
             (0x09, _pos_body(276, 80, -52) + vld.vint(0)),
             (0x01, _add_entity_body(713, 106)),
         ]
+    if text.startswith("summon minecraft:lightning_bolt 410.5 80.5 -53.5"):
+        return [(0x09, _pos_body(410, 80, -54) + vld.vint(20660))]
+    if text.startswith("execute positioned ") and text.endswith(" run seed"):
+        return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
     if text.startswith("execute if ") and text.endswith(" run seed"):
         return [(0x6C, _translate_chat("commands.seed.success", ["0"]))]
     if text.startswith("execute unless ") and text.endswith(" run seed"):
@@ -1608,7 +1612,25 @@ class DifferentialTest(unittest.TestCase):
             "dispenser_tnt_and_flint_wire",
             "concrete_powder_sponge_and_nether_dry_wire",
             "golem_ignores_creeper_and_fox_hunts_chicken_wire",
-            "redstone_tnt_block_ignition_wire"])
+            "redstone_tnt_block_ignition_wire",
+            "comparator_subtract_and_solid_read_wire",
+            "sticky_piston_1tick_spit_and_cut_wire",
+            "water_infinite_source_and_lava_stone_wire",
+            "bed_nether_explosion_and_portal_break_wire",
+            "golem_block_summon_wire",
+            "hopper_redstone_lock_and_copper_wax_wire",
+            "lightning_rod_and_cauldron_comparator_wire",
+            "rail_detector_and_powered_rail_wire",
+            "sculk_sensor_and_wool_occlusion_wire",
+            "waterlogging_and_redstone_torch_burnout_wire",
+            "sheep_shearing_and_cow_milking_wire",
+            "analog_comparator_and_target_redirect_wire",
+            "farmland_bonemeal_and_path_wire",
+            "noteblock_instruments_and_tune_wire",
+            "campfire_hay_and_dispenser_shear_wire",
+            "tripwire_and_weighted_plate_wire",
+            "dripstone_fall_and_powder_snow_wire",
+            "chiseled_bookshelf_and_lectern_comparator_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1617,12 +1639,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 122)
-        self.assertEqual(report["total"], 122)
+        self.assertEqual(report["matched"], 140)
+        self.assertEqual(report["total"], 140)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 122, repr(report["results"]))
+        self.assertEqual(report["matched"], 140, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1640,7 +1662,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 118)
+        self.assertEqual(report["matched"], 136)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

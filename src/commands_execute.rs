@@ -2875,6 +2875,53 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     .unwrap_or(-1);
                 fields.insert(NbtString::text("TNTFuse"), ExecTag::Int(fuse));
             }
+            match kind {
+                "minecraft:sheep" => {
+                    if let Some(color) = w1_wool_colors()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&mob.eid)
+                        .copied()
+                    {
+                        fields.insert(NbtString::text("Color"), ExecTag::Byte(color as i8));
+                    }
+                    let is_sheared = sheared()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&mob.eid);
+                    fields.insert(NbtString::text("Sheared"), ExecTag::Byte(i8::from(is_sheared)));
+                }
+                "minecraft:mooshroom" => {
+                    let is_brown = is_mooshroom_brown(mob.eid);
+                    fields.insert(
+                        NbtString::text("Type"),
+                        ExecTag::String(NbtString::text(if is_brown { "brown" } else { "red" })),
+                    );
+                }
+                "minecraft:snow_golem" => {
+                    let has_pumpkin = snow_golem_pumpkin_byte(mob.eid) != 0;
+                    fields.insert(NbtString::text("Pumpkin"), ExecTag::Byte(i8::from(has_pumpkin)));
+                }
+                "minecraft:bogged" => {
+                    fields.insert(
+                        NbtString::text("sheared"),
+                        ExecTag::Byte(i8::from(is_bogged_sheared(mob.eid))),
+                    );
+                }
+                "minecraft:creeper" => {
+                    fields.insert(
+                        NbtString::text("ignited"),
+                        ExecTag::Byte(i8::from(is_creeper_ignited(mob.eid))),
+                    );
+                }
+                "minecraft:pig" | "minecraft:strider" => {
+                    fields.insert(
+                        NbtString::text("Saddle"),
+                        ExecTag::Byte(i8::from(is_mob_saddled(mob.eid))),
+                    );
+                }
+                _ => {}
+            }
         }
         ExecuteEntity::Other {
             id,
