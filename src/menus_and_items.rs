@@ -3672,6 +3672,78 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
         });
     }
 
+    // Vanilla `ComposterBlock.InputContainer` (top face only) & `JukeboxBlockEntity`
+    // (any face when empty): hoppers feed compostables into composters and insert
+    // music discs into empty jukeboxes.
+    if let Some(reg) = breg() {
+        let dst_state = block_at_dim(dim, dst.0, dst.1, dst.2);
+        let dst_name = reg.name_of(dst_state);
+        if dst_name == "minecraft:composter" && hy == dst.1 + 1 {
+            let level = reg
+                .get_prop(dst_state, "level")
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0);
+            if level < 7 {
+                return hopper_push_from_own_slots(source_pos, |stack| {
+                    let Some(item_name) = item_to_name(stack.0) else {
+                        return false;
+                    };
+                    let roll = f64::from(world_rng::next_below(1_000_000)) / 1_000_000.0;
+                    match composter_insert(level, &format!("minecraft:{item_name}"), roll) {
+                        ComposterInsert::Rejected => false,
+                        ComposterInsert::ConsumedNoAdvance => true,
+                        ComposterInsert::Advanced { new_level, .. } => {
+                            let new_state =
+                                reg.with_prop(dst_state, "level", &new_level.to_string());
+                            if set_block_if_dim(dim, dst.0, dst.1, dst.2, new_state, Some(dst_state))
+                            {
+                                note_block_update_dim(dim, dst.0, dst.1, dst.2, new_state);
+                                if new_level == 7 {
+                                    schedule_composter_ready(
+                                        dim,
+                                        dst.0,
+                                        dst.1,
+                                        dst.2,
+                                        reg.state_of("minecraft:composter", None),
+                                    );
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                });
+            }
+            return false;
+        }
+        if dst_name == "minecraft:jukebox" {
+            if reg.get_prop(dst_state, "has_record").as_deref() == Some("true") {
+                return false;
+            }
+            return hopper_push_from_own_slots(source_pos, |stack| {
+                let mut single = BlockEntityItem::from_stack(&(stack.0, 1, stack.2.clone()));
+                let inserted = {
+                    let mut store = live_block_entities()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match store.at(reg, (dim, dst.0, dst.1, dst.2), dst_state) {
+                        Some(LiveBlockEntity::Jukebox(jb)) => {
+                            jb.record.is_none() && jb.insert(&mut single, jukebox_song_for)
+                        }
+                        _ => false,
+                    }
+                };
+                if inserted {
+                    let lit = reg.with_prop(dst_state, "has_record", "true");
+                    set_block_dim(dim, dst.0, dst.1, dst.2, lit);
+                    note_block_update_dim(dim, dst.0, dst.1, dst.2, lit);
+                }
+                inserted
+            });
+        }
+    }
+
     // A capability-bus endpoint at the destination wins over the generic
     // container path: under `mod-suite` the mod block entity's own handler
     // owns the transfer (face semantics included). Without an endpoint the
@@ -4443,7 +4515,13 @@ fn dispense_eject(dim: DimId, pos: BlockPos, vertical: bool, stack: &Stack) {
 /// the entity at the front face and `Projectile.shoot`s it along the facing
 /// with `DispenseConfig` power 1.1 / uncertainty 6.0 (the `cvm$a` builder
 /// defaults verified in the 1.21.1 jar).
-fn dispense_launch_projectile(dim: DimId, pos: BlockPos, facing: (i32, i32, i32), entity: &str) {
+fn dispense_launch_projectile(
+    dim: DimId,
+    pos: BlockPos,
+    facing: (i32, i32, i32),
+    entity: &str,
+    stack: &Stack,
+) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, dim);
     let [x, y, z] = [
@@ -4524,6 +4602,29 @@ fn dispense_launch_projectile(dim: DimId, pos: BlockPos, facing: (i32, i32, i32)
                     power: 0.0,
                     age: 0,
                 });
+        }
+        "potion" => {
+            if let Some(contents) = live_potion_contents(stack) {
+                let projectile = LivePotionProjectile {
+                    eid,
+                    owner: -1,
+                    dim,
+                    lingering: contents.form == PotionForm::Lingering,
+                    contents,
+                    x,
+                    y,
+                    z,
+                    dx: velocity[0],
+                    dy: velocity[1],
+                    dz: velocity[2],
+                    age: 0,
+                };
+                live_potion_projectiles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(projectile);
+            }
+            broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
         }
         // `wind_charge` has no server-side flight model in this port; the
         // spawn packet still streams the entity to clients.
@@ -4778,6 +4879,20 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         _ => return None,
     };
     if let Some(fluid_name) = fluid {
+        if fluid_name == "minecraft:water"
+            && reg.get_prop(target, "waterlogged").as_deref() == Some("false")
+        {
+            if dim_ultrawarm(dim) {
+                evaporate_water_in_ultrawarm(dim, pos);
+                return name_to_item("bucket");
+            }
+            let logged = reg.with_prop(target, "waterlogged", "true");
+            if logged != target {
+                set_block_dim(dim, pos.0, pos.1, pos.2, logged);
+                note_block_update_dim(dim, pos.0, pos.1, pos.2, logged);
+                return name_to_item("bucket");
+            }
+        }
         if !(reg.is_air(target) || reg.is_replaceable(target)) {
             return None;
         }
@@ -4795,7 +4910,15 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         note_block_update_dim(dim, pos.0, pos.1, pos.2, source);
         return name_to_item("bucket");
     }
-    // Empty bucket: scoop a source fluid or powder snow.
+    // Empty bucket: drain a waterlogged block or scoop a source fluid / powder snow.
+    if reg.get_prop(target, "waterlogged").as_deref() == Some("true") {
+        let drained = reg.with_prop(target, "waterlogged", "false");
+        if drained != target {
+            set_block_dim(dim, pos.0, pos.1, pos.2, drained);
+            note_block_update_dim(dim, pos.0, pos.1, pos.2, drained);
+            return name_to_item("water_bucket");
+        }
+    }
     let is_source = reg.get_prop(target, "level").as_deref() == Some("0")
         || matches!(target_name, "minecraft:water" | "minecraft:lava")
             && reg.get_prop(target, "level").is_none();
@@ -5138,7 +5261,7 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
             changed.push((dx, dy, dz));
         }
         DispenseKind::Projectile(entity) => {
-            dispense_launch_projectile(dim, front, (fx, fy, fz), entity);
+            dispense_launch_projectile(dim, front, (fx, fy, fz), entity, &stack);
             dispense_slot_write(key, slot, dispense_consume_one(&stack));
             changed.push((dx, dy, dz));
         }
@@ -5702,16 +5825,33 @@ fn drop_tick() {
                 burned.extend(
                     dp.iter()
                         .filter(|d| {
-                            !drop_fireproof(d.item, &d.comps)
+                            let dim = drop_dim_in(&dims, d.eid);
+                            let bx = d.x.floor() as i32;
+                            let by = d.y.floor() as i32;
+                            let bz = d.z.floor() as i32;
+                            let in_fire_or_lava = !drop_fireproof(d.item, &d.comps)
                                 && is_hot(d.x as i32, d.z as i32)
                                 && breg().is_some_and(|reg| {
-                                    drop_burns_at(reg.name_of(block_at_dim(
-                                        drop_dim_in(&dims, d.eid),
-                                        d.x.floor() as i32,
-                                        d.y.floor() as i32,
-                                        d.z.floor() as i32,
-                                    )))
-                                })
+                                    drop_burns_at(reg.name_of(block_at_dim(dim, bx, by, bz)))
+                                });
+                            if in_fire_or_lava {
+                                return true;
+                            }
+                            // Vanilla `CactusBlock.entityInside`: any item entity
+                            // intersecting or resting on a cactus is destroyed
+                            // (even fire-resistant netherite items).
+                            breg().is_some_and(|reg| {
+                                let at_cactus = |cx, cy, cz| {
+                                    reg.name_of(block_at_dim(dim, cx, cy, cz))
+                                        == "minecraft:cactus"
+                                };
+                                at_cactus(bx, by, bz)
+                                    || at_cactus(bx, (d.y - 0.05).floor() as i32, bz)
+                                    || ((d.x - f64::from(bx)) < 0.15 && at_cactus(bx - 1, by, bz))
+                                    || ((d.x - f64::from(bx)) > 0.85 && at_cactus(bx + 1, by, bz))
+                                    || ((d.z - f64::from(bz)) < 0.15 && at_cactus(bx, by, bz - 1))
+                                    || ((d.z - f64::from(bz)) > 0.85 && at_cactus(bx, by, bz + 1))
+                            })
                         })
                         .map(|d| d.eid),
                 );

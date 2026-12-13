@@ -8239,8 +8239,36 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     arrow_tick();
     let Some(reg) = breg() else { return };
     let mut burning_cells: Vec<(DimId, [i32; 3])> = Vec::new();
+    let mut wooden_button_hits: Vec<(DimId, [i32; 3])> = Vec::new();
     {
         let after = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        for a in after.iter() {
+            let dim = entity_dim_of(a.eid);
+            let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
+            // Vanilla `ButtonBlock.entityInside` / `checkPressed`: arrows press
+            // and hold `#minecraft:wooden_buttons` (not stone/metal buttons).
+            // An arrow sticking into the block face behind a wall button can
+            // sit right on the adjacent boundary, so check `cell` and any
+            // face-adjacent neighbor within 0.25 blocks of the arrow tip.
+            let candidates = [
+                cell,
+                [(a.x - 0.25).floor() as i32, cell[1], cell[2]],
+                [(a.x + 0.25).floor() as i32, cell[1], cell[2]],
+                [cell[0], (a.y - 0.25).floor() as i32, cell[2]],
+                [cell[0], (a.y + 0.25).floor() as i32, cell[2]],
+                [cell[0], cell[1], (a.z - 0.25).floor() as i32],
+                [cell[0], cell[1], (a.z + 0.25).floor() as i32],
+            ];
+            for c in candidates {
+                let st = block_at_dim(dim, c[0], c[1], c[2]);
+                if reg.in_tag(st, "minecraft:wooden_buttons")
+                    && reg.get_prop(st, "powered").as_deref() != Some("true")
+                    && !wooden_button_hits.contains(&(dim, c))
+                {
+                    wooden_button_hits.push((dim, c));
+                }
+            }
+        }
         for (eid, (prev, was_stuck)) in before.drain() {
             // `landed` covers the plain-arrow stick and the trident path, which
             // dies on block impact and leaves the list entirely.
@@ -8304,6 +8332,17 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     }
     for (dim, cell) in burning_cells {
         ignite_block_from_burning_projectile(reg, dim, cell[0], cell[1], cell[2]);
+    }
+    for (dim, cell) in wooden_button_hits {
+        let st = block_at_dim(dim, cell[0], cell[1], cell[2]);
+        if reg.in_tag(st, "minecraft:wooden_buttons")
+            && reg.get_prop(st, "powered").as_deref() != Some("true")
+        {
+            let next = reg.with_prop(st, "powered", "true");
+            if next != st && set_block_if_dim(dim, cell[0], cell[1], cell[2], next, Some(st)) {
+                note_block_update_dim(dim, cell[0], cell[1], cell[2], next);
+            }
+        }
     }
 }
 
@@ -10433,6 +10472,7 @@ fn commit_live_mob_dimension(
         let mut damage = 0.0;
         let mut campfire_hit = false;
         let mut magma_hit = false;
+        let mut lava_cauldron_hit = false;
         if tick.is_multiple_of(server_ticks(10)) {
             if !etype_is(m.etype, "ender_dragon")
                 && mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
@@ -10443,6 +10483,9 @@ fn commit_live_mob_dimension(
             }
             if !mob_fire_immune(m.etype) && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
                 if in_lava {
+                    damage += 4.0;
+                } else if reg.name_of(feet_state) == "minecraft:lava_cauldron" {
+                    lava_cauldron_hit = true;
                     damage += 4.0;
                 }
                 if reg.in_tag(feet_state, "minecraft:campfires")
@@ -10580,13 +10623,23 @@ fn commit_live_mob_dimension(
         {
             damage += 1.0;
         }
+        // Vanilla `WitherRoseBlock.entityInside`: applies Wither I (1 dmg / 40t)
+        // to non-immune living mobs standing inside a wither rose.
+        let wither_rose_hit = tick.is_multiple_of(server_ticks(40))
+            && !etype_any(m.etype, &["wither", "wither_skeleton"])
+            && reg.name_of(feet_state) == "minecraft:wither_rose";
+        if wither_rose_hit {
+            damage += 1.0;
+        }
         if damage > 0.0 {
-            let env_src = if in_lava {
+            let env_src = if in_lava || lava_cauldron_hit {
                 "lava"
             } else if campfire_hit {
                 "campfire"
             } else if magma_hit {
                 "hot_floor"
+            } else if wither_rose_hit {
+                "wither"
             } else if submerged {
                 "drown"
             } else if reg.name_of(feet_state) == "minecraft:powder_snow" {
@@ -20752,11 +20805,39 @@ impl LiveRedstoneWorld<'_> {
                 }
             }
             RsBlock::Button { powered: true, .. } => {
-                self.apply_redstone_change(
-                    pos,
-                    self.reg.with_prop(state, "powered", "false"),
-                    None,
-                );
+                // Vanilla `ButtonBlock.checkPressed`: a wooden button stays
+                // pressed and re-schedules for 30 ticks while an arrow remains
+                // intersecting it.
+                let held_by_arrow = self.reg.in_tag(state, "minecraft:wooden_buttons") && {
+                    let bx0 = f64::from(pos.0) - 0.25;
+                    let bx1 = f64::from(pos.0) + 1.25;
+                    let by0 = f64::from(pos.1) - 0.25;
+                    let by1 = f64::from(pos.1) + 1.25;
+                    let bz0 = f64::from(pos.2) - 0.25;
+                    let bz1 = f64::from(pos.2) + 1.25;
+                    arrows()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|a| {
+                            entity_dim_of(a.eid) == self.dim
+                                && a.x >= bx0
+                                && a.x <= bx1
+                                && a.y >= by0
+                                && a.y <= by1
+                                && a.z >= bz0
+                                && a.z <= bz1
+                        })
+                };
+                if held_by_arrow {
+                    self.schedule_component(pos, 30);
+                } else {
+                    self.apply_redstone_change(
+                        pos,
+                        self.reg.with_prop(state, "powered", "false"),
+                        None,
+                    );
+                }
             }
             _ => {}
         }
