@@ -5603,12 +5603,35 @@ fn live_zombie_drown_states() -> &'static Mutex<HashMap<i32, ZombieDrownState>> 
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Per-tick driver for the zombie drowning conversion. Conversion runs to
-/// completion once started even if the zombie leaves the water, matching
-/// vanilla's `isUnderWaterConverting` latch.
+fn live_skeleton_stray_states() -> &'static Mutex<HashMap<i32, u32>> {
+    static STATES: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn set_zombie_drown_conversion_ticks(eid: i32, ticks: u32) {
+    let mut states = live_zombie_drown_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = states.entry(eid).or_insert(ZombieDrownState {
+        submerged: 0,
+        converting: 0,
+    });
+    entry.converting = ticks;
+}
+
+pub(crate) fn set_skeleton_stray_conversion_ticks(eid: i32, ticks: u32) {
+    let mut states = live_skeleton_stray_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    states.insert(eid, ticks);
+}
+
+/// Per-tick driver for the zombie drowning conversion and skeleton->stray freeze
+/// conversion. Conversion runs to completion once started, matching vanilla's
+/// `isUnderWaterConverting` / `isFreezeConverting` latches.
 pub(crate) fn live_zombie_drown_tick() {
     type MobPos = (f64, f64, f64, f32, f32);
-    let mut converted: Vec<(i32, DimId, MobPos)> = Vec::new();
+    let mut converted: Vec<(i32, DimId, MobPos, &'static str)> = Vec::new();
     {
         let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
         let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
@@ -5616,12 +5639,29 @@ pub(crate) fn live_zombie_drown_tick() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         states.retain(|eid, _| alive.contains(eid));
+        let mut stray_states = live_skeleton_stray_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stray_states.retain(|eid, _| alive.contains(eid));
         for mob in mobs_guard.iter() {
-            let is_zombie = entity_spec_by_id(mob.etype)
-                .is_some_and(|spec| matches!(spec.name, "minecraft:zombie" | "minecraft:husk"));
-            if !is_zombie {
+            let spec_name = entity_spec_by_id(mob.etype).map(|spec| spec.name);
+            if spec_name == Some("minecraft:skeleton") {
+                if let Some(rem) = stray_states.get_mut(&mob.eid) {
+                    if *rem > 0 {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            let pos = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            converted.push((mob.eid, mob.dim, pos, "stray"));
+                        }
+                    }
+                }
                 continue;
             }
+            let target_kind = match spec_name {
+                Some("minecraft:zombie") => "drowned",
+                Some("minecraft:husk") => "zombie",
+                _ => continue,
+            };
             let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
             let state = states.entry(mob.eid).or_insert(ZombieDrownState {
                 submerged: 0,
@@ -5630,7 +5670,7 @@ pub(crate) fn live_zombie_drown_tick() {
             if state.converting > 0 {
                 state.converting -= 1;
                 if state.converting == 0 {
-                    converted.push((mob.eid, mob.dim, (x, y, z, yaw, pitch)));
+                    converted.push((mob.eid, mob.dim, (x, y, z, yaw, pitch), target_kind));
                 }
                 continue;
             }
@@ -5645,9 +5685,9 @@ pub(crate) fn live_zombie_drown_tick() {
             }
         }
     }
-    for (eid, dim, pos) in converted {
+    for (eid, dim, pos, target_kind) in converted {
         if remove_live_mob(eid).is_some() {
-            let _ = live_spawn_named(dim, "drowned", pos);
+            let _ = live_spawn_named(dim, target_kind, pos);
         }
     }
 }

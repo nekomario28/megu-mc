@@ -2353,7 +2353,28 @@ fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtStrin
         .by_block
 }
 
-fn execute_block_data(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
+fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> {
+    let ov = data_block_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dim, x, y, z))
+        .cloned();
+    let live = execute_block_data_live(dim, pos);
+    match (ov, live) {
+        (Some(mut base), Some(ExecTag::Compound(live_fields))) => {
+            if let ExecTag::Compound(base_fields) = &mut base {
+                for (k, v) in live_fields {
+                    base_fields.insert(k, v);
+                }
+            }
+            Some(base)
+        }
+        (Some(base), _) => Some(base),
+        (None, live) => live,
+    }
+}
+
+fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tag) = generated.spawners.get(&(dim, (x, y, z))) {
         let mut tag = tag.clone();

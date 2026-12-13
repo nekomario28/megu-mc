@@ -2867,6 +2867,11 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .find(|m| m.eid == *eid)
                     .cloned();
                 let Some(mob) = mob else { continue };
+                // Vanilla `WitherBoss.canBeAffected` / `EnderDragon.canBeAffected`:
+                // both bosses reject all status effects.
+                if etype_is(mob.etype, "wither") || etype_is(mob.etype, "ender_dragon") {
+                    continue;
+                }
                 match effect {
                     // `HealOrHarmMobEffect`: `4 << amp` heal / `6 << amp`
                     // `magic` damage, the pair swapped on `#minecraft:undead`
@@ -3163,6 +3168,28 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                     set_creeper_fuse_limit(mob.eid, (fuse.round() as i64).clamp(0, 32_767) as u64);
                 }
             }
+            "DrownedConversionTime" if etype_any(mob.etype, &["zombie", "husk"]) => {
+                if let Some(ticks) = data_nbt_f64(value) {
+                    let ticks = ticks.round() as i64;
+                    if ticks > 0 {
+                        set_zombie_drown_conversion_ticks(
+                            mob.eid,
+                            ticks.min(i64::from(u32::MAX)) as u32,
+                        );
+                    }
+                }
+            }
+            "StrayConversionTime" if etype_is(mob.etype, "skeleton") => {
+                if let Some(ticks) = data_nbt_f64(value) {
+                    let ticks = ticks.round() as i64;
+                    if ticks > 0 {
+                        set_skeleton_stray_conversion_ticks(
+                            mob.eid,
+                            ticks.min(i64::from(u32::MAX)) as u32,
+                        );
+                    }
+                }
+            }
             "TimeInOverworld" if etype_any(mob.etype, &["piglin", "piglin_brute", "hoglin"]) => {
                 if let Some(ticks) = data_nbt_f64(value) {
                     let ticks = (ticks.round() as i64).clamp(0, u16::MAX as i64) as u16;
@@ -3264,6 +3291,23 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             _ => {}
         }
         data_apply_entity_field(&entity, &name, value);
+    }
+    // Vanilla `/summon minecraft:wither` defaults `Invul` to 0 (only soul-sand
+    // construction invokes `makeInvulnerable()` with 220 ticks).
+    if etype_is(mob.etype, "wither") {
+        let invul = tag
+            .get("Invul")
+            .and_then(data_nbt_f64)
+            .map(|v| (v.round() as i64).clamp(0, i64::from(u16::MAX)) as u16)
+            .unwrap_or(0);
+        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = states
+            .entry(mob.eid)
+            .or_insert_with(|| LiveMobState::new(mob.etype));
+        if let Some(MobBehaviorState::Wither(wither)) = &mut entry.behavior {
+            wither.spawn_ticks = invul;
+            wither.hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        }
     }
     if etype_is(mob.etype, "villager")
         && (tag.get("VillagerData").is_some()
@@ -14385,6 +14429,24 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             let src_tgts = resolve_selector_in(ctx, args[6]);
                             let s_slot_sp = args[7];
                             src_tgts.first().and_then(|st| {
+                                if let Some(mob_eid) =
+                                    st.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
+                                {
+                                    let eq_slot = match s_slot_sp {
+                                        "weapon.mainhand" | "weapon" => Some(EquipmentSlot::MainHand),
+                                        "weapon.offhand" => Some(EquipmentSlot::OffHand),
+                                        "armor.feet" => Some(EquipmentSlot::Feet),
+                                        "armor.legs" => Some(EquipmentSlot::Legs),
+                                        "armor.chest" => Some(EquipmentSlot::Chest),
+                                        "armor.head" => Some(EquipmentSlot::Head),
+                                        _ => None,
+                                    }?;
+                                    return mob_equipment()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&mob_eid)
+                                        .map(|eq| eq.get(eq_slot).clone());
+                                }
                                 let cls = client_snapshot();
                                 cls.iter()
                                     .find(|c| c.eid.to_string() == *st)
@@ -14404,9 +14466,60 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             None
                         };
                         let (item, cnt, comps) = src_stack.unwrap_or((0, 0, Vec::new()));
+                        let mob_eq_slot = match dst_slot_sp {
+                            "weapon.mainhand" | "weapon" => Some(EquipmentSlot::MainHand),
+                            "weapon.offhand" => Some(EquipmentSlot::OffHand),
+                            "armor.feet" => Some(EquipmentSlot::Feet),
+                            "armor.legs" => Some(EquipmentSlot::Legs),
+                            "armor.chest" => Some(EquipmentSlot::Chest),
+                            "armor.head" => Some(EquipmentSlot::Head),
+                            _ => None,
+                        };
                         let mut done = 0;
                         let cls = client_snapshot();
                         for t in &tgts {
+                            if let Some(mob_eid) =
+                                t.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
+                            {
+                                let Some(eq_slot) = mob_eq_slot else { continue };
+                                let mob = mobs()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .find(|m| m.eid == mob_eid)
+                                    .cloned();
+                                let Some(mob) = mob else { continue };
+                                let spec_name = entity_spec_by_id(mob.etype)
+                                    .map(|spec| spec.name)
+                                    .unwrap_or("");
+                                let new_stack = if item == 0 || cnt == 0 {
+                                    (0, 0, Vec::new())
+                                } else {
+                                    (item, cnt, comps.clone())
+                                };
+                                let (before, after) = {
+                                    let mut equipment = mob_equipment()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let entry = equipment.entry(mob.eid).or_insert_with(|| {
+                                        default_mob_equipment(
+                                            spec_name,
+                                            DIFFICULTY.load(Ordering::Relaxed),
+                                            world_rng::next_u64(),
+                                        )
+                                    });
+                                    let before = entry.clone();
+                                    entry.set(eq_slot, new_stack);
+                                    (before, entry.clone())
+                                };
+                                if let Some(pkt) =
+                                    encode_set_equipment_changes(mob.eid, &before, &after)
+                                {
+                                    broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                                }
+                                done += 1;
+                                continue;
+                            }
                             let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else {
                                 continue;
                             };
@@ -14435,6 +14548,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                             done += 1;
                         }
+                        record_command_result(done);
                         return format!("Replaced item on {} target(s)", done);
                     }
                     if args.get(1) == Some(&"entity") && args.len() >= 6 {
@@ -14567,6 +14681,24 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             let s_tgts = resolve_selector_in(ctx, args[8]);
                             let s_slot_sp = args[9];
                             s_tgts.first().and_then(|t| {
+                                if let Some(mob_eid) =
+                                    t.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
+                                {
+                                    let eq_slot = match s_slot_sp {
+                                        "weapon.mainhand" | "weapon" => Some(EquipmentSlot::MainHand),
+                                        "weapon.offhand" => Some(EquipmentSlot::OffHand),
+                                        "armor.feet" => Some(EquipmentSlot::Feet),
+                                        "armor.legs" => Some(EquipmentSlot::Legs),
+                                        "armor.chest" => Some(EquipmentSlot::Chest),
+                                        "armor.head" => Some(EquipmentSlot::Head),
+                                        _ => None,
+                                    }?;
+                                    return mob_equipment()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&mob_eid)
+                                        .map(|eq| eq.get(eq_slot).clone());
+                                }
                                 client_snapshot().into_iter().find(|c| c.eid.to_string() == *t).and_then(|c| {
                                     let slot = slot_of(s_slot_sp, *c.held.lock().unwrap_or_else(|e| e.into_inner()))?;
                                     c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).cloned()
@@ -15133,6 +15265,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     .unwrap_or_else(|| rules.get(canonical).copied()
                         .unwrap_or_else(|| gamerule_default_value(canonical).unwrap_or(0)))
             };
+            record_command_result(value);
             let value = match id.kind() {
                 megu_core::gamerules::GameruleKind::Bool => (value != 0).to_string(),
                 megu_core::gamerules::GameruleKind::Int => value.to_string(),
@@ -16208,7 +16341,13 @@ fn command_reply_is_error(reply: &str) -> bool {
         "too many ",
         "mob cap ",
         "unsupported ",
+        "not supported",
         "already exists",
+        "is locked",
+        "is not a trigger",
+        "is read-only",
+        "is too long",
+        "nothing changed",
         "must be an integer",
         "failed",
         "error",

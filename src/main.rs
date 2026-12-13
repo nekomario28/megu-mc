@@ -10707,6 +10707,7 @@ fn commit_live_mob_dimension(
                 "breeze",
                 "guardian",
                 "elder_guardian",
+                "axolotl",
                 "turtle",
                 "frog",
             ],
@@ -15020,9 +15021,11 @@ fn mob_passable(st: u32) -> bool {
         | 22800..=22927 | 24748..=24901 | 26572..=26572)
 }
 fn mob_cell_solid_dim(dim: DimId, x: f64, y: f64, z: f64) -> bool {
-    // feet cell solid?
+    // Vanilla `Entity.isInWall`: suffocates only inside non-passable, light-blocking blocks
+    // (not transparent glass/leaves/ice where `isSuffocating` is false).
     let [cx, cy, cz] = [x, y, z].map(|v| v.floor() as i32);
-    !mob_passable(block_at_cached_dim(dim, cx, cy, cz))
+    let st = block_at_cached_dim(dim, cx, cy, cz);
+    !mob_passable(st) && breg().is_none_or(|reg| reg.opacity_of(st) > 0)
 }
 
 fn mob_fluid_travel_tick_dim(
@@ -25054,6 +25057,17 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
                 _ => None,
             };
             behind == Some(toward) && !reg.is_solid(support)
+        }
+        // `LadderBlock.updateShape`: pops off when the block behind `facing` loses full sturdy support.
+        "minecraft:ladder" => {
+            let behind = match reg.get_prop(state, "facing").as_deref() {
+                Some("north") => Some(3u8),
+                Some("south") => Some(2u8),
+                Some("west") => Some(5u8),
+                Some("east") => Some(4u8),
+                _ => None,
+            };
+            behind == Some(toward) && !reg.is_face_sturdy(support, toward ^ 1, Support::Full)
         }
         _ if reg.in_tag(state, "minecraft:flowers")
             || reg.in_tag(state, "minecraft:saplings")

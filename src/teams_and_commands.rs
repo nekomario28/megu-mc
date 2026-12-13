@@ -2450,7 +2450,10 @@ fn random_command(ctx: &CmdCtx, args: &[&str]) -> String {
 /// dispatcher so the executed command's reply becomes this command's result.
 fn return_command(ctx: &CmdCtx, args: &[&str], s: &mut Option<&Client>) -> String {
     match parse_return_command(args) {
-        Ok(FunctionReturn::Value(v)) => format!("Return value: {v}"),
+        Ok(FunctionReturn::Value(v)) => {
+            record_command_result(v);
+            format!("Return value: {v}")
+        }
         Ok(FunctionReturn::Fail) => "Command failed".to_owned(),
         Ok(FunctionReturn::Run(command)) => {
             let msg = format!("/{}", command.trim_start_matches('/'));
@@ -4580,6 +4583,28 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     _ => extra(entity, name, value),
                 }
             }
+        }
+        "DrownedConversionTime" => {
+            if let (ExecuteEntity::Mob(mob), Some(ticks)) = (entity, data_nbt_f64(value)) {
+                if etype_any(mob.etype, &["zombie", "husk"]) && ticks.round() as i64 > 0 {
+                    set_zombie_drown_conversion_ticks(
+                        mob.eid,
+                        (ticks.round() as i64).min(i64::from(u32::MAX)) as u32,
+                    );
+                }
+            }
+            extra(entity, name, value);
+        }
+        "StrayConversionTime" => {
+            if let (ExecuteEntity::Mob(mob), Some(ticks)) = (entity, data_nbt_f64(value)) {
+                if etype_is(mob.etype, "skeleton") && ticks.round() as i64 > 0 {
+                    set_skeleton_stray_conversion_ticks(
+                        mob.eid,
+                        (ticks.round() as i64).min(i64::from(u32::MAX)) as u32,
+                    );
+                }
+            }
+            extra(entity, name, value);
         }
         "Invulnerable" => {
             if let ExecuteEntity::Player(player) = entity {
@@ -8076,7 +8101,12 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
         .get(2)
         .map(|d| d.trim_start_matches("minecraft:"))
         .unwrap_or("generic");
-    let source = DamageSource::new(dtype);
+    let cause_eid_num = attacker_eid
+        .as_deref()
+        .and_then(|eid| eid.strip_prefix("m:").unwrap_or(eid).parse::<i32>().ok());
+    let mut source = DamageSource::new(dtype);
+    source.cause = cause_eid_num;
+    source.direct = cause_eid_num;
     let profile = damage_type_profile(dtype);
     let flags = damage_type_flags(dtype);
     let scaling = damage_scaling_of(dtype, profile.as_ref());
@@ -8163,6 +8193,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // `damage_type` tag. One chain means `/damage` cannot drift from
             // the live combat path.
             let hh = player_hurt_apply(c, scaled, &source, Some(scaled));
+            if let Some(att) = cause_eid_num {
+                execute_note_last_attacker(c.eid, att);
+            }
             // Vanilla `showDeathMessages`: a typed player death reports the
             // registry message for the declared source, filtered by the
             // victim's team `deathMessageVisibility`.

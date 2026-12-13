@@ -23369,6 +23369,11 @@ SCENARIOS = [
      {"item_copied_between_chests": True}),
 ]
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from vanilla_edge_suite_67_91 import build_scenarios_67_91 as _build_scenarios_67_91
+SCENARIOS.extend(_build_scenarios_67_91(_play, _edge_run_for_key))
+
 FLOAT_TOL = 1e-3
 
 # Per-field comparison tolerances: `/time set 6000` pins day_time to exactly

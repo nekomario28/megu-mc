@@ -290,11 +290,16 @@ def command_responses(text, session):
     if text.startswith("tp "):
         # Live 1.21.1 centres integer x/z coordinates on block centres.
         parts = text.split()
-        if len(parts) == 7:
-            x, y, z, yaw, pitch = (float(t) for t in parts[2:7])
-        else:
-            x, y, z = (float(t) for t in parts[-3:])
-            yaw, pitch = 0.0, 0.0
+        if len(parts) < 4:
+            return []
+        try:
+            if len(parts) == 7:
+                x, y, z, yaw, pitch = (float(t) for t in parts[2:7])
+            else:
+                x, y, z = (float(t) for t in parts[-3:])
+                yaw, pitch = 0.0, 0.0
+        except ValueError:
+            return []
         out = [(0x40, struct.pack(
             ">dddff",
             x + 0.5 if x.is_integer() else x, y,
@@ -1511,7 +1516,7 @@ class DifferentialTest(unittest.TestCase):
     def _run(self, megu, vanilla):
         return vld.run_differential(
             megu.endpoint(), vanilla.endpoint() if vanilla else None,
-            timeout=180, per_wait=0.5, command_delay=0.005, settle=0.02,
+            timeout=360, per_wait=0.5, command_delay=0.005, settle=0.02,
             tail=0.02)
 
     def test_all_21_scenarios_registered(self):
@@ -2007,7 +2012,207 @@ class DifferentialTest(unittest.TestCase):
             "shulker_box_dispenser_places_shulker_box_block_wire",
             "jukebox_comparator_signal_for_music_disc_wire",
             "loot_insert_populates_chest_from_loot_table_wire",
-            "item_replace_block_from_block_copies_slot_wire"])
+            "item_replace_block_from_block_copies_slot_wire",
+            "execute_as_at_self_position_and_rotation_wire",
+            "execute_anchored_eyes_vs_feet_offset_wire",
+            "execute_facing_entity_and_block_wire",
+            "execute_rotated_as_entity_wire",
+            "execute_positioned_as_entity_wire",
+            "execute_if_score_lt_le_eq_ge_gt_operators_wire",
+            "execute_store_result_storage_byte_short_int_double_wire",
+            "execute_store_result_entity_nbt_scale_wire",
+            "execute_store_result_bossbar_value_and_max_wire",
+            "data_modify_storage_set_append_prepend_insert_merge_wire",
+            "data_remove_storage_key_and_list_index_wire",
+            "data_modify_from_entity_to_storage_wire",
+            "data_modify_string_substring_wire",
+            "scoreboard_operation_add_sub_mul_div_mod_min_max_swap_wire",
+            "scoreboard_negative_modulo_and_div_by_zero_wire",
+            "selector_scores_range_and_negated_tag_wire",
+            "selector_dx_dy_dz_bounding_box_wire",
+            "selector_gamemode_and_negated_gamemode_wire",
+            "selector_level_range_after_xp_set_wire",
+            "selector_x_rotation_and_y_rotation_filter_wire",
+            "selector_sort_arbitrary_and_random_limit_wire",
+            "execute_on_attacker_and_target_and_owner_wire",
+            "execute_summon_binds_self_to_new_entity_wire",
+            "return_command_inside_execute_store_result_wire",
+            "tag_list_add_remove_and_selector_multiple_tags_wire",
+            "damage_type_bypasses_armor_magic_vs_mob_attack_wire",
+            "damage_type_bypasses_armor_starve_and_drown_wire",
+            "damage_type_bypasses_armor_sonic_boom_wire",
+            "damage_type_bypasses_armor_freeze_and_wither_wire",
+            "damage_type_bypasses_armor_fall_and_fly_into_wall_wire",
+            "damage_type_out_of_world_bypasses_resistance_5_wire",
+            "damage_type_generic_kill_bypasses_creative_and_invuln_wire",
+            "damage_type_cactus_and_sweet_berry_bush_mitigated_by_armor_wire",
+            "damage_type_thorns_and_lightning_bolt_mitigated_by_armor_wire",
+            "damage_type_explosion_reduced_by_blast_protection_wire",
+            "damage_type_in_fire_reduced_by_fire_protection_wire",
+            "damage_type_arrow_reduced_by_projectile_protection_wire",
+            "damage_type_fall_reduced_by_feather_falling_wire",
+            "damage_type_all_reduced_by_generic_protection_wire",
+            "armor_toughness_reduces_high_damage_more_than_diamond_vs_iron_wire",
+            "witch_85_percent_resistant_to_magic_damage_wire",
+            "mob_invulnerable_tag_blocks_normal_damage_allows_out_of_world_wire",
+            "instant_health_heals_living_damages_undead_wire",
+            "instant_damage_hurts_living_heals_undead_wire",
+            "poison_effect_cannot_kill_leaves_1hp_wire",
+            "wither_effect_can_kill_mob_wire",
+            "regeneration_effect_heals_damaged_mob_wire",
+            "health_boost_effect_increases_max_health_wire",
+            "fire_resistance_negates_lava_and_in_fire_damage_wire",
+            "turtle_helmet_or_water_breathing_prevents_drowning_wire",
+            "undead_zombie_skeleton_immune_to_poison_and_regen_wire",
+            "spider_and_cave_spider_immune_to_poison_wire",
+            "snow_golem_immune_to_freeze_damage_wire",
+            "enderman_takes_damage_in_water_wire",
+            "strider_fire_immune_to_lava_damage_wire",
+            "nether_mobs_zombified_piglin_ghast_magma_cube_fire_immune_wire",
+            "chicken_cat_blaze_ghast_phantom_bee_fall_immune_wire",
+            "drowned_guardian_axolotl_squid_water_breathing_wire",
+            "skeleton_in_powder_snow_converts_to_stray_wire",
+            "piglin_in_overworld_zombifies_to_zombified_piglin_wire",
+            "hoglin_in_overworld_zombifies_to_zoglin_wire",
+            "zombie_underwater_converts_to_drowned_wire",
+            "husk_underwater_converts_to_zombie_wire",
+            "attribute_base_set_and_get_max_health_wire",
+            "attribute_modifier_add_and_remove_add_value_wire",
+            "attribute_modifier_add_multiplied_base_and_total_wire",
+            "entity_scale_attribute_persists_wire",
+            "mob_persistence_required_and_silent_and_glowing_nbt_wire",
+            "baby_mob_isbaby_and_age_negative_nbt_wire",
+            "sheep_color_and_sheared_nbt_roundtrip_wire",
+            "villager_profession_and_level_nbt_roundtrip_wire",
+            "armor_stand_immune_to_mob_attack_killed_by_arrow_and_out_of_world_wire",
+            "iron_golem_and_warden_high_knockback_resistance_wire",
+            "slime_size_sets_max_health_squared_wire",
+            "wither_boss_immune_to_wither_and_undead_healed_by_harming_wire",
+            "observer_emits_pulse_on_block_place_and_break_wire",
+            "observer_chain_propagates_pulse_wire",
+            "sticky_piston_extends_and_retracts_stone_block_wire",
+            "regular_piston_extends_and_leaves_stone_block_behind_wire",
+            "piston_cannot_push_obsidian_or_bedrock_wire",
+            "piston_cannot_push_block_entity_chest_or_furnace_wire",
+            "piston_breaks_torch_and_flower_when_pushing_wire",
+            "slime_block_pulls_adjacent_block_with_sticky_piston_wire",
+            "honey_block_does_not_stick_to_slime_block_wire",
+            "glazed_terracotta_pushed_but_not_pulled_by_sticky_piston_wire",
+            "comparator_subtract_mode_computes_rear_minus_side_wire",
+            "comparator_compare_mode_blocks_when_side_exceeds_rear_wire",
+            "comparator_reads_furnace_and_hopper_and_dispenser_fill_wire",
+            "comparator_reads_lectern_page_signal_wire",
+            "comparator_reads_chiseled_bookshelf_last_slot_wire",
+            "comparator_reads_end_portal_frame_eye_signal_15_wire",
+            "comparator_reads_bee_nest_honey_level_wire",
+            "comparator_reads_decorated_pot_fill_signal_wire",
+            "redstone_wire_signal_decays_by_1_per_block_to_0_wire",
+            "redstone_repeater_delay_1_vs_4_and_diode_direction_wire",
+            "powered_rail_propagates_power_up_to_8_blocks_wire",
+            "activator_rail_and_detector_rail_redstone_state_wire",
+            "note_block_powered_state_and_instrument_below_wire",
+            "dispenser_places_water_bucket_and_picks_up_water_wire",
+            "dropper_transfers_item_into_facing_chest_wire",
+            "sand_and_red_sand_fall_onto_solid_floor_wire",
+            "concrete_powder_falls_into_water_and_solidifies_wire",
+            "anvil_falls_and_lands_on_floor_wire",
+            "falling_sand_breaks_into_item_on_torch_wire",
+            "scaffolding_distance_0_to_6_survives_and_7_breaks_wire",
+            "water_flows_7_blocks_horizontally_on_flat_floor_wire",
+            "infinite_water_source_2x2_and_1x3_reforms_source_wire",
+            "water_washes_away_torch_and_redstone_wire_not_sign_wire",
+            "lava_flowing_into_water_creates_stone_or_cobblestone_wire",
+            "water_flowing_into_lava_source_creates_obsidian_wire",
+            "lava_over_soul_soil_next_to_blue_ice_creates_basalt_wire",
+            "wet_sponge_does_not_absorb_water_in_overworld_wire",
+            "wet_sponge_dries_instantly_in_nether_wire",
+            "concrete_powder_adjacent_to_water_solidifies_all_colors_wire",
+            "campfire_extinguished_by_water_bucket_or_splash_wire",
+            "farmland_hydrates_within_4_blocks_of_water_wire",
+            "torch_breaks_when_supporting_block_removed_wire",
+            "ladder_and_wall_sign_break_when_wall_removed_wire",
+            "rail_breaks_when_block_below_removed_wire",
+            "carpet_and_pressure_plate_break_when_floor_removed_wire",
+            "door_upper_half_breaks_when_lower_removed_wire",
+            "bed_foot_breaks_when_head_removed_wire",
+            "double_plant_upper_breaks_when_lower_removed_wire",
+            "pointed_dripstone_breaks_when_anchor_removed_wire",
+            "snow_layer_breaks_when_floor_removed_wire",
+            "hopper_pulls_from_chest_above_and_pushes_to_side_chest_wire",
+            "hopper_respects_stack_limit_and_merges_partial_stacks_wire",
+            "hopper_feeds_furnace_top_input_and_side_fuel_wire",
+            "hopper_extracts_only_furnace_output_slot_2_wire",
+            "furnace_smelts_iron_ore_with_coal_into_iron_ingot_wire",
+            "furnace_keeps_empty_bucket_when_fueled_by_lava_bucket_wire",
+            "brewing_stand_brews_nether_wart_into_awkward_potion_wire",
+            "composter_fills_levels_0_to_7_and_matures_to_8_wire",
+            "item_replace_entity_armor_and_hand_slots_wire",
+            "item_replace_block_chest_slot_with_count_wire",
+            "item_replace_entity_from_block_and_block_from_entity_wire",
+            "item_replace_with_custom_components_and_enchantments_wire",
+            "clear_command_max_count_0_counts_without_removing_wire",
+            "clear_command_removes_exact_max_count_partial_wire",
+            "give_command_stacks_items_and_reports_count_wire",
+            "loot_give_populates_player_inventory_from_table_wire",
+            "loot_replace_block_populates_chest_slots_wire",
+            "loot_spawn_drops_item_entities_in_world_wire",
+            "chest_nbt_merge_and_read_slot_id_and_count_wire",
+            "barrel_and_shulker_box_nbt_items_persistence_wire",
+            "crafter_redstone_pulse_crafts_planks_from_oak_log_wire",
+            "dispenser_fires_arrow_entity_when_powered_wire",
+            "dispenser_ignites_tnt_entity_when_powered_wire",
+            "dispenser_bonemeals_crop_or_grass_in_front_wire",
+            "dispenser_shears_sheep_in_front_when_powered_wire",
+            "fill_replace_filter_only_replaces_matching_blocks_wire",
+            "fill_keep_only_fills_air_blocks_wire",
+            "fill_hollow_creates_air_interior_and_solid_shell_wire",
+            "fill_outline_leaves_interior_untouched_wire",
+            "fill_destroy_drops_items_and_replaces_blocks_wire",
+            "clone_replace_copies_blocks_and_block_entities_wire",
+            "clone_masked_skips_air_blocks_wire",
+            "clone_filtered_copies_only_matching_block_wire",
+            "clone_move_clears_source_region_after_copy_wire",
+            "setblock_keep_refuses_non_air_and_succeeds_on_air_wire",
+            "setblock_destroy_replaces_and_drops_item_wire",
+            "setblock_preserves_exact_block_state_properties_wire",
+            "gamerule_do_daylight_cycle_false_freezes_time_wire",
+            "gamerule_do_mob_spawning_toggle_and_query_wire",
+            "gamerule_do_tile_drops_false_suppresses_block_drops_wire",
+            "gamerule_keep_inventory_true_vs_false_query_wire",
+            "gamerule_fall_damage_false_negates_player_fall_wire",
+            "gamerule_fire_damage_and_drowning_damage_false_wire",
+            "gamerule_random_tick_speed_set_and_query_wire",
+            "worldborder_center_damage_warning_and_size_get_wire",
+            "time_set_add_and_query_daytime_gametime_day_wire",
+            "weather_clear_rain_thunder_transitions_wire",
+            "difficulty_peaceful_removes_hostile_mobs_keeps_passive_wire",
+            "setworldspawn_and_spawnpoint_command_success_wire",
+            "fillbiome_overwrites_multiple_biomes_and_queries_accurately_wire",
+            "team_add_remove_empty_list_and_member_count_wire",
+            "team_modify_friendly_fire_and_color_and_prefix_wire",
+            "team_friendly_fire_false_blocks_teammate_pvp_or_policy_wire",
+            "bossbar_add_set_color_style_visible_max_value_remove_wire",
+            "bossbar_players_and_list_count_wire",
+            "trigger_objective_enable_add_set_and_auto_relock_wire",
+            "effect_give_infinite_duration_and_clear_specific_vs_all_wire",
+            "effect_amplifier_override_stronger_vs_weaker_wire",
+            "xp_add_points_levels_up_and_set_points_levels_wire",
+            "enchant_rejects_incompatible_enchantments_on_item_wire",
+            "enchant_rejects_level_above_max_level_wire",
+            "tp_relative_and_local_caret_coordinates_wire",
+            "tp_with_facing_coordinates_and_facing_entity_wire",
+            "tp_entity_to_entity_preserves_target_position_wire",
+            "ride_mount_chain_and_dismount_updates_passengers_nbt_wire",
+            "execute_in_nether_and_end_and_overworld_block_ops_wire",
+            "kill_selector_count_stored_to_score_wire",
+            "summon_with_passengers_spawns_stacked_rider_wire",
+            "summon_with_custom_name_and_hand_items_and_armor_items_wire",
+            "damage_by_entity_sets_last_attacker_for_execute_on_attacker_wire",
+            "damage_at_position_applies_knockback_away_from_origin_wire",
+            "spreadplayers_under_respects_ceiling_height_wire",
+            "scoreboard_objectives_modify_displayname_and_setdisplay_wire",
+            "scoreboard_players_add_remove_set_and_reset_all_wire",
+            "data_merge_block_updates_sign_or_chest_nbt_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -2016,12 +2221,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 500)
-        self.assertEqual(report["total"], 500)
+        self.assertEqual(report["matched"], 700)
+        self.assertEqual(report["total"], 700)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 500, repr(report["results"]))
+        self.assertEqual(report["matched"], 700, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -2039,7 +2244,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 496)
+        self.assertEqual(report["matched"], 696)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
