@@ -4088,10 +4088,11 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
     let mut selector = GoalSelector::default();
     selector.add_goal(Box::new(FloatGoal { priority: 0 }));
     match spec.name {
-        // MeleeAttackGoal so the new mob-vs-mob target goals feed an attack.
+        // MeleeAttackGoal must outrank WaterAvoidingRandomStrollGoal (6) so
+        // mob-vs-mob target goals preempt idle strolling, matching Vanilla.
         "minecraft:iron_golem" => selector.add_goal(Box::new(MeleeAttackGoal::new(1))),
         "minecraft:fox" => selector.add_goal(Box::new(MeleeAttackGoal::new(4))),
-        "minecraft:wolf" => selector.add_goal(Box::new(MeleeAttackGoal::new(7))),
+        "minecraft:wolf" => selector.add_goal(Box::new(MeleeAttackGoal::new(5))),
         _ => {}
     }
     selector.add_goal(Box::new(WaterAvoidingRandomStrollGoal::new(6, seed)));

@@ -24125,7 +24125,17 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
     {
         let mut reader = DimFluidReader(dim);
         let mut cells = Vec::new();
-        for origin in [(wx, wy + 1, wz), (wx, wy, wz)] {
+        // Walk down through any contiguous bubble_column so placing water on
+        // top of an existing bubble column resolves its drag from the
+        // underlying soul_sand / magma_block base (`BubbleColumnBlock.updateColumn`).
+        let mut base_y = wy;
+        let min_y = dim.min_y();
+        while base_y > min_y
+            && reg.name_of(block_at_dim(dim, wx, base_y - 1, wz)) == "minecraft:bubble_column"
+        {
+            base_y -= 1;
+        }
+        for origin in [(wx, wy + 1, wz), (wx, base_y, wz)] {
             if let Ok(Some(col)) = flowing_fluid::bubble_column_update(&mut reader, origin, &mut cells)
             {
                 let target = match col {
