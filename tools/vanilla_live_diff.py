@@ -10160,6 +10160,1046 @@ def sc_snow_golem_nether_heat_vs_overworld_wire(ctx):
     }
 
 
+def sc_redstone_dust_solid_cut_vs_glass_up_wire(ctx):
+    """Redstone wire climbing a 1-block step is cut by a solid stone block above
+    the lower wire, whereas transparent glass above does not cut upward power."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1614.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1606 79 -58 1622 84 -42 minecraft:air")
+        client.command("fill 1606 79 -58 1622 79 -42 minecraft:stone")
+
+        # Lane A (z=-55): solid stone at (1611,81,-55) cuts diagonal climb.
+        client.command("setblock 1612 80 -55 minecraft:stone")
+        client.command("setblock 1611 80 -55 minecraft:redstone_wire")
+        client.command("setblock 1612 81 -55 minecraft:redstone_wire")
+        client.command("setblock 1611 81 -55 minecraft:stone")
+        client.command("setblock 1610 80 -55 minecraft:redstone_block")
+
+        # Lane B (z=-51): glass at (1611,81,-51) allows diagonal climb.
+        client.command("setblock 1612 80 -51 minecraft:stone")
+        client.command("setblock 1611 80 -51 minecraft:redstone_wire")
+        client.command("setblock 1612 81 -51 minecraft:redstone_wire")
+        client.command("setblock 1611 81 -51 minecraft:glass")
+        client.command("setblock 1610 80 -51 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        stone_cut = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1612 81 -55 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+        glass_passed = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1612 81 -51 minecraft:redstone_wire[power=14] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1606 80 -58 1622 84 -42 minecraft:air")
+    return {
+        "stone_cut_upward_wire": stone_cut == "commands.seed.success",
+        "glass_passed_upward_wire": glass_passed == "commands.seed.success",
+    }
+
+
+def sc_piston_push_sand_over_pit_falls_wire(ctx):
+    """Pushing sand horizontally over an empty pit causes it to fall and land
+    at the bottom of the pit."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1634.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1626 75 -58 1642 84 -42 minecraft:air")
+        client.command("fill 1626 79 -58 1642 79 -42 minecraft:stone")
+        client.command("setblock 1632 79 -52 minecraft:air")
+        client.command("setblock 1632 75 -52 minecraft:stone")
+
+        client.command("setblock 1630 80 -52 minecraft:piston[facing=east]")
+        client.command("setblock 1631 80 -52 minecraft:sand")
+        client.command("setblock 1630 81 -52 minecraft:redstone_block")
+        time.sleep(0.8 if ctx.settle >= 0.1 else 0.05)
+
+        top_air = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1632 80 -52 minecraft:air run seed",
+            expect="commands.seed.success")
+        bottom_sand = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1632 76 -52 minecraft:sand run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1626 75 -58 1642 84 -42 minecraft:air")
+    return {
+        "sand_left_top": top_air == "commands.seed.success",
+        "sand_landed_in_pit": bottom_sand == "commands.seed.success",
+    }
+
+
+def sc_jukebox_disc_comparator_and_eject_wire(ctx):
+    """Inserting music_disc_13 sets jukebox comparator=1, empty-hand click
+    ejects it to comparator=0, and music_disc_cat sets comparator=2."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1652.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1646 79 -58 1662 84 -42 minecraft:air")
+        client.command("fill 1646 79 -58 1662 79 -42 minecraft:stone")
+
+        client.command("setblock 1652 80 -52 minecraft:jukebox")
+        client.command("setblock 1653 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1654 80 -52 minecraft:redstone_wire")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:music_disc_13 1")
+        time.sleep(wait)
+        client.use_item_on(1652, 80, -52, face=3)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        disc13_p1 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1654 80 -52 minecraft:redstone_wire[power=1] run seed",
+            expect="commands.seed.success")
+
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1652, 80, -52, face=3)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        ejected_p0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1654 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:music_disc_cat 1")
+        time.sleep(wait)
+        client.use_item_on(1652, 80, -52, face=3)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        cat_p2 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1654 80 -52 minecraft:redstone_wire[power=2] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item,x=1652,y=80,z=-52,distance=..10]")
+        client.command("fill 1646 80 -58 1662 84 -42 minecraft:air")
+    return {
+        "jukebox_disc13_p1": disc13_p1 == "commands.seed.success",
+        "jukebox_ejected_p0": ejected_p0 == "commands.seed.success",
+        "jukebox_cat_p2": cat_p2 == "commands.seed.success",
+    }
+
+
+def sc_composter_fill_levels_and_bonemeal_wire(ctx):
+    """Composting a cake into composter[level=6] advances it to level=7 then
+    auto-matures to level=8 (comparator=8), and right-clicking harvests it to 0."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1672.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1666 79 -58 1682 84 -42 minecraft:air")
+        client.command("fill 1666 79 -58 1682 79 -42 minecraft:stone")
+
+        client.command("setblock 1672 80 -52 minecraft:composter[level=6]")
+        client.command("setblock 1673 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1674 80 -52 minecraft:redstone_wire")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:cake 1")
+        time.sleep(wait)
+        client.use_item_on(1672, 80, -52, face=1)
+        time.sleep(1.4 if ctx.settle >= 0.1 else 0.06)
+
+        matured_p8 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1674 80 -52 minecraft:redstone_wire[power=8] run seed",
+            expect="commands.seed.success")
+
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1672, 80, -52, face=1)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        harvested_p0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1674 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item,x=1672,y=80,z=-52,distance=..10]")
+        client.command("fill 1666 80 -58 1682 84 -42 minecraft:air")
+    return {
+        "composter_matured_p8": matured_p8 == "commands.seed.success",
+        "composter_harvested_p0": harvested_p0 == "commands.seed.success",
+    }
+
+
+def sc_decorated_pot_insert_item_comparator_wire(ctx):
+    """An empty decorated_pot outputs comparator=0, and right-clicking with a
+    diamond inserts it and outputs comparator=1."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1692.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1686 79 -58 1702 84 -42 minecraft:air")
+        client.command("fill 1686 79 -58 1702 79 -42 minecraft:stone")
+
+        client.command("setblock 1692 80 -52 minecraft:decorated_pot")
+        client.command("setblock 1693 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1694 80 -52 minecraft:redstone_wire")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        empty_p0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1694 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:diamond 1")
+        time.sleep(wait)
+        client.use_item_on(1692, 80, -52, face=3)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        inserted_p1 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1694 80 -52 minecraft:redstone_wire[power=1] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1686 80 -58 1702 84 -42 minecraft:air")
+    return {
+        "decorated_pot_empty_p0": empty_p0 == "commands.seed.success",
+        "decorated_pot_inserted_p1": inserted_p1 == "commands.seed.success",
+    }
+
+
+def sc_crafter_redstone_craft_and_comparator_wire(ctx):
+    """A 1.21 crafter with 8 disabled slots + 1 oak_log outputs comparator=9;
+    pulsing it crafts oak_planks into the facing chest and drops comparator to 8."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1714.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1706 79 -58 1722 84 -42 minecraft:air")
+        client.command("fill 1706 79 -58 1722 79 -42 minecraft:stone")
+
+        client.command("setblock 1711 80 -52 minecraft:chest")
+        client.command("setblock 1710 80 -52 minecraft:comparator[facing=east]")
+        client.command("setblock 1709 80 -52 minecraft:redstone_wire")
+        client.command('setblock 1712 80 -52 minecraft:crafter[orientation=west_up]{Items:[{Slot:0b,id:"minecraft:oak_log",count:1}],disabled_slots:[I;1,2,3,4,5,6,7,8]}')
+        client.command("setblock 1713 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1714 80 -52 minecraft:redstone_wire")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        before_p9 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1714 80 -52 minecraft:redstone_wire[power=9] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1712 81 -52 minecraft:redstone_block")
+        time.sleep(0.5 if ctx.settle >= 0.1 else 0.05)
+
+        chest_received = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1709 80 -52 minecraft:redstone_wire[power=1] run seed",
+            expect="commands.seed.success")
+        after_p8 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1714 80 -52 minecraft:redstone_wire[power=8] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1706 80 -58 1722 84 -42 minecraft:air")
+    return {
+        "crafter_before_p9": before_p9 == "commands.seed.success",
+        "crafter_crafted_into_chest": chest_received == "commands.seed.success",
+        "crafter_after_p8": after_p8 == "commands.seed.success",
+    }
+
+
+def sc_copper_bulb_toggle_and_comparator_wire(ctx):
+    """A 1.21 copper_bulb acts as a T-flip-flop: first pulse latches lit=true
+    (comparator=15 even after power removed), second pulse resets lit=false (0)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1734.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1726 79 -58 1742 84 -42 minecraft:air")
+        client.command("fill 1726 79 -58 1742 79 -42 minecraft:stone")
+
+        client.command("setblock 1731 80 -52 minecraft:copper_bulb[lit=false,powered=false]")
+        client.command("setblock 1732 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1733 80 -52 minecraft:redstone_wire")
+        time.sleep(wait)
+
+        # Pulse 1: latch lit=true.
+        client.command("setblock 1731 81 -52 minecraft:redstone_block")
+        time.sleep(0.25 if ctx.settle >= 0.1 else 0.03)
+        client.command("setblock 1731 81 -52 minecraft:air")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        latched_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1731 80 -52 minecraft:copper_bulb[lit=true,powered=false] run seed",
+            expect="commands.seed.success")
+        latched_p15 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1733 80 -52 minecraft:redstone_wire[power=15] run seed",
+            expect="commands.seed.success")
+
+        # Pulse 2: toggle back to lit=false.
+        client.command("setblock 1731 81 -52 minecraft:redstone_block")
+        time.sleep(0.25 if ctx.settle >= 0.1 else 0.03)
+        client.command("setblock 1731 81 -52 minecraft:air")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        unlatched_p0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1733 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1726 80 -58 1742 84 -42 minecraft:air")
+    return {
+        "copper_bulb_latched_lit": latched_lit == "commands.seed.success",
+        "copper_bulb_latched_p15": latched_p15 == "commands.seed.success",
+        "copper_bulb_toggled_off_p0": unlatched_p0 == "commands.seed.success",
+    }
+
+
+def sc_dispenser_bone_meal_and_water_bucket_wire(ctx):
+    """A dispenser with bone_meal grows wheat[age=0], and a dispenser with
+    water_bucket places water on pulse 1 then scoops it back to air on pulse 2."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1754.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1746 79 -58 1762 84 -42 minecraft:air")
+        client.command("fill 1746 79 -58 1762 79 -42 minecraft:stone")
+
+        # Part A: bone_meal dispenser facing wheat[age=0].
+        client.command("setblock 1751 79 -55 minecraft:farmland[moisture=7]")
+        client.command("setblock 1751 80 -55 minecraft:wheat[age=0]")
+        client.command('setblock 1750 80 -55 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:bone_meal",count:1}]}')
+        client.command("setblock 1750 81 -55 minecraft:redstone_block")
+
+        # Part B: water_bucket dispenser place then scoop.
+        client.command("fill 1750 80 -52 1752 80 -50 minecraft:stone")
+        client.command("setblock 1751 80 -51 minecraft:air")
+        client.command('setblock 1750 80 -51 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:water_bucket",count:1}]}')
+        client.command("setblock 1750 81 -51 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        wheat_grew = _edge_run_for_key(
+            client, ctx,
+            "execute unless block 1751 80 -55 minecraft:wheat[age=0] run seed",
+            expect="commands.seed.success")
+        water_placed = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1751 80 -51 minecraft:water[level=0] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1750 81 -51 minecraft:air")
+        time.sleep(0.25 if ctx.settle >= 0.1 else 0.03)
+        client.command("setblock 1750 81 -51 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        water_scooped = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1751 80 -51 minecraft:air run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1746 80 -58 1762 84 -42 minecraft:air")
+    return {
+        "dispenser_bonemeal_grew_wheat": wheat_grew == "commands.seed.success",
+        "dispenser_placed_water": water_placed == "commands.seed.success",
+        "dispenser_scooped_water": water_scooped == "commands.seed.success",
+    }
+
+
+def sc_dropper_into_chest_vs_dispenser_arrow_wire(ctx):
+    """A dropper facing a chest transfers an arrow item into the chest, while a
+    dispenser facing air shoots an arrow projectile entity."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1774.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1766 79 -58 1782 84 -42 minecraft:air")
+        client.command("fill 1766 79 -58 1782 79 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:arrow,x=1774,y=80,z=-51,distance=..15]")
+
+        # Part A: dropper into chest.
+        client.command("setblock 1771 80 -55 minecraft:chest")
+        client.command("setblock 1772 80 -55 minecraft:comparator[facing=west]")
+        client.command("setblock 1773 80 -55 minecraft:redstone_wire")
+        client.command('setblock 1770 80 -55 minecraft:dropper[facing=east]{Items:[{Slot:0b,id:"minecraft:arrow",count:1}]}')
+        client.command("setblock 1770 81 -55 minecraft:redstone_block")
+
+        # Part B: dispenser shooting arrow into stone wall.
+        client.command("setblock 1774 80 -51 minecraft:stone")
+        client.command('setblock 1770 80 -51 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:arrow",count:1}]}')
+        client.command("setblock 1770 81 -51 minecraft:redstone_block")
+        time.sleep(0.45 if ctx.settle >= 0.1 else 0.04)
+
+        dropper_stored = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1773 80 -55 minecraft:redstone_wire[power=1] run seed",
+            expect="commands.seed.success")
+        dispenser_shot_arrow = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:arrow,x=1773,y=80,z=-51,distance=..5] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:arrow,x=1774,y=80,z=-51,distance=..15]")
+        client.command("fill 1766 80 -58 1782 84 -42 minecraft:air")
+    return {
+        "dropper_pushed_into_chest": dropper_stored == "commands.seed.success",
+        "dispenser_shot_arrow_entity": dispenser_shot_arrow == "commands.seed.success",
+    }
+
+
+def sc_shulker_box_piston_breaks_and_comparator_wire(ctx):
+    """A shulker_box with an item outputs comparator=1, and pushing it with a
+    piston breaks it (push_reaction=DESTROY) unlike immovable chests."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1794.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1786 79 -58 1802 84 -42 minecraft:air")
+        client.command("fill 1786 79 -58 1802 79 -42 minecraft:stone")
+
+        client.command('setblock 1791 80 -52 minecraft:shulker_box{Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}')
+        client.command("setblock 1792 80 -52 minecraft:comparator[facing=west]")
+        client.command("setblock 1793 80 -52 minecraft:redstone_wire")
+        client.command("setblock 1790 80 -52 minecraft:piston[facing=east]")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        before_p1 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1793 80 -52 minecraft:redstone_wire[power=1] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1790 81 -52 minecraft:redstone_block")
+        time.sleep(0.4 if ctx.settle >= 0.1 else 0.04)
+
+        piston_extended = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1791 80 -52 minecraft:piston_head run seed",
+            expect="commands.seed.success")
+        after_p0 = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1793 80 -52 minecraft:redstone_wire[power=0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:item,x=1791,y=80,z=-52,distance=..10]")
+        client.command("fill 1786 80 -58 1802 84 -42 minecraft:air")
+    return {
+        "shulker_box_comparator_p1": before_p1 == "commands.seed.success",
+        "piston_broke_shulker_box": piston_extended == "commands.seed.success",
+        "shulker_box_comparator_p0_after": after_p0 == "commands.seed.success",
+    }
+
+
+def sc_piston_retract_glazed_terracotta_nonpull_wire(ctx):
+    """A sticky_piston pushes white_glazed_terracotta forward, but does not pull
+    it back upon retraction."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1814.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1806 79 -58 1822 84 -42 minecraft:air")
+        client.command("fill 1806 79 -58 1822 79 -42 minecraft:stone")
+
+        client.command("setblock 1810 80 -52 minecraft:sticky_piston[facing=east]")
+        client.command("setblock 1811 80 -52 minecraft:white_glazed_terracotta")
+        client.command("setblock 1810 81 -52 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        pushed = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1812 80 -52 minecraft:white_glazed_terracotta run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1810 81 -52 minecraft:air")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        left_behind = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1812 80 -52 minecraft:white_glazed_terracotta run seed",
+            expect="commands.seed.success")
+        gap_air = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1811 80 -52 minecraft:air run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1806 80 -58 1822 84 -42 minecraft:air")
+    return {
+        "glazed_terracotta_pushed": pushed == "commands.seed.success",
+        "glazed_terracotta_stayed_on_retract": left_behind == "commands.seed.success",
+        "glazed_terracotta_gap_air": gap_air == "commands.seed.success",
+    }
+
+
+def sc_nether_portal_flint_and_steel_ignite_wire(ctx):
+    """Using flint_and_steel on the inner bottom obsidian of a 4x5 obsidian
+    frame fills the 2x3 interior with nether_portal[axis=x]."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1832.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1826 79 -58 1842 86 -42 minecraft:air")
+        client.command("fill 1826 79 -58 1842 79 -42 minecraft:stone")
+
+        client.command("fill 1831 80 -52 1834 84 -52 minecraft:obsidian")
+        client.command("fill 1832 81 -52 1833 83 -52 minecraft:air")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:flint_and_steel 1")
+        time.sleep(wait)
+        client.use_item_on(1832, 80, -52, face=1)
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        bottom_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1832 81 -52 minecraft:nether_portal[axis=x] run seed",
+            expect="commands.seed.success")
+        top_lit = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1833 83 -52 minecraft:nether_portal[axis=x] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1826 80 -58 1842 86 -42 minecraft:air")
+    return {
+        "nether_portal_bottom_lit": bottom_lit == "commands.seed.success",
+        "nether_portal_top_lit": top_lit == "commands.seed.success",
+    }
+
+
+def sc_minecart_powered_rail_launch_and_stop_wire(ctx):
+    """A minecart stays stationary on an unpowered powered_rail, then launches
+    eastward along the track when the powered_rail is powered next to a bumper."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1854.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1846 79 -58 1864 84 -42 minecraft:air")
+        client.command("fill 1846 79 -58 1864 79 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:minecart,x=1854,y=80,z=-52,distance=..15]")
+
+        client.command("setblock 1850 80 -52 minecraft:stone")
+        client.command("fill 1851 80 -52 1855 80 -52 minecraft:powered_rail[shape=east_west]")
+        client.command("fill 1856 80 -52 1860 80 -52 minecraft:rail[shape=east_west]")
+        client.command("setblock 1861 80 -52 minecraft:stone")
+        client.command("summon minecraft:minecart 1851.5 80.1 -51.5")
+        time.sleep(0.5 if ctx.settle >= 0.1 else 0.04)
+
+        stayed_unpowered = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:minecart,x=1851.5,y=80.5,z=-51.5,distance=..1.2] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1851 79 -52 minecraft:redstone_block")
+        time.sleep(1.2 if ctx.settle >= 0.1 else 0.06)
+
+        launched_east = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:minecart,x=1858.0,y=80.5,z=-51.5,distance=..4.0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:minecart,x=1854,y=80,z=-52,distance=..15]")
+        client.command("fill 1846 80 -58 1864 84 -42 minecraft:air")
+    return {
+        "minecart_stayed_unpowered": stayed_unpowered == "commands.seed.success",
+        "minecart_launched_east": launched_east == "commands.seed.success",
+    }
+
+
+def sc_tnt_minecart_activator_rail_explode_wire(ctx):
+    """A tnt_minecart on a powered activator_rail ignites and explodes after
+    its 4-second fuse, while one on an unpowered activator_rail stays intact."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1874.0 85.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1866 79 -58 1882 84 -42 minecraft:air")
+        client.command("fill 1866 79 -58 1882 79 -42 minecraft:obsidian")
+        client.command("kill @e[type=minecraft:tnt_minecart,x=1874,y=80,z=-52,distance=..15]")
+
+        # Lane A (z=-56): unpowered activator_rail.
+        client.command("setblock 1871 80 -56 minecraft:activator_rail[shape=east_west]")
+        client.command("summon minecraft:tnt_minecart 1871.5 80.1 -55.5")
+
+        # Lane B (z=-49): powered activator_rail.
+        client.command("setblock 1876 79 -49 minecraft:redstone_block")
+        client.command("setblock 1876 80 -49 minecraft:activator_rail[shape=east_west]")
+        client.command("summon minecraft:tnt_minecart 1876.5 80.1 -48.5")
+        time.sleep(4.6 if ctx.settle >= 0.1 else 0.08)
+
+        unpowered_intact = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:tnt_minecart,x=1871.5,y=80.5,z=-55.5,distance=..2.0] run seed",
+            expect="commands.seed.success")
+        powered_exploded = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:tnt_minecart,x=1876.5,y=80.5,z=-48.5,distance=..3.0] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:tnt_minecart,x=1874,y=80,z=-52,distance=..15]")
+        client.command("fill 1866 80 -58 1882 84 -42 minecraft:air")
+    return {
+        "unpowered_tnt_minecart_intact": unpowered_intact == "commands.seed.success",
+        "powered_tnt_minecart_exploded": powered_exploded == "commands.seed.success",
+    }
+
+
+def sc_ender_chest_piston_immovable_wire(ctx):
+    """An ender_chest cannot be pushed by a piston (immovable block entity)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1894.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1886 79 -58 1902 84 -42 minecraft:air")
+        client.command("fill 1886 79 -58 1902 79 -42 minecraft:stone")
+
+        client.command("setblock 1890 80 -52 minecraft:piston[facing=east]")
+        client.command("setblock 1891 80 -52 minecraft:ender_chest")
+        client.command("setblock 1890 81 -52 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        stayed = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1891 80 -52 minecraft:ender_chest run seed",
+            expect="commands.seed.success")
+        piston_unextended = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1890 80 -52 minecraft:piston[extended=false] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1886 80 -58 1902 84 -42 minecraft:air")
+    return {
+        "ender_chest_immovable": stayed == "commands.seed.success",
+        "piston_did_not_extend": piston_unextended == "commands.seed.success",
+    }
+
+
+def sc_iron_door_vs_oak_door_both_halves_wire(ctx):
+    """Right-clicking oak_door opens both lower and upper halves; iron_door
+    refuses hand interaction and opens both halves only when redstone-powered."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1912.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1906 79 -58 1922 84 -42 minecraft:air")
+        client.command("fill 1906 79 -58 1922 79 -42 minecraft:stone")
+
+        client.command("setblock 1911 80 -52 minecraft:oak_door[facing=south,half=lower,open=false]")
+        client.command("setblock 1911 81 -52 minecraft:oak_door[facing=south,half=upper,open=false]")
+        client.command("setblock 1913 80 -52 minecraft:iron_door[facing=south,half=lower,open=false]")
+        client.command("setblock 1913 81 -52 minecraft:iron_door[facing=south,half=upper,open=false]")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1911, 80, -52, face=3)
+        client.use_item_on(1913, 80, -52, face=3)
+        time.sleep(wait)
+
+        oak_upper_open = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1911 81 -52 minecraft:oak_door[open=true] run seed",
+            expect="commands.seed.success")
+        iron_hand_refused = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1913 80 -52 minecraft:iron_door[open=false] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1914 80 -52 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+        iron_upper_open = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1913 81 -52 minecraft:iron_door[open=true] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1906 80 -58 1922 84 -42 minecraft:air")
+    return {
+        "oak_door_hand_opened_both_halves": oak_upper_open == "commands.seed.success",
+        "iron_door_hand_refused": iron_hand_refused == "commands.seed.success",
+        "iron_door_redstone_opened_both_halves": iron_upper_open == "commands.seed.success",
+    }
+
+
+def sc_fence_gate_hand_and_redstone_toggle_wire(ctx):
+    """An oak_fence_gate toggles via hand click and opens/closes with redstone."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1931.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1926 79 -58 1942 84 -42 minecraft:air")
+        client.command("fill 1926 79 -58 1942 79 -42 minecraft:stone")
+
+        client.command("setblock 1931 80 -52 minecraft:oak_fence_gate[open=false,powered=false]")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:air")
+        time.sleep(wait)
+        client.use_item_on(1931, 80, -52, face=3)
+        time.sleep(wait)
+        hand_opened = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1931 80 -52 minecraft:oak_fence_gate[open=true] run seed",
+            expect="commands.seed.success")
+
+        client.use_item_on(1931, 80, -52, face=3)
+        time.sleep(wait)
+        client.command("setblock 1932 80 -52 minecraft:redstone_block")
+        time.sleep(0.3 if ctx.settle >= 0.1 else 0.04)
+        rs_opened = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1931 80 -52 minecraft:oak_fence_gate[open=true,powered=true] run seed",
+            expect="commands.seed.success")
+
+        client.command("setblock 1932 80 -52 minecraft:air")
+        time.sleep(0.3 if ctx.settle >= 0.1 else 0.04)
+        rs_closed = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1931 80 -52 minecraft:oak_fence_gate[open=false,powered=false] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 1926 80 -58 1942 84 -42 minecraft:air")
+    return {
+        "fence_gate_hand_opened": hand_opened == "commands.seed.success",
+        "fence_gate_redstone_opened": rs_opened == "commands.seed.success",
+        "fence_gate_redstone_closed": rs_closed == "commands.seed.success",
+    }
+
+
+def sc_tnt_flint_and_steel_player_and_dispenser_wire(ctx):
+    """Both player flint_and_steel right-click and a flint_and_steel dispenser
+    ignite an adjacent TNT block into air + primed tnt entity."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1951.5 80.0 -50.0")
+        time.sleep(wait)
+        client.command("fill 1946 79 -58 1962 84 -42 minecraft:air")
+        client.command("fill 1946 79 -58 1962 79 -42 minecraft:obsidian")
+        client.command("kill @e[type=minecraft:tnt,x=1954,y=80,z=-52,distance=..15]")
+
+        # Part A: player flint_and_steel right-click on TNT.
+        client.command("setblock 1951 80 -52 minecraft:tnt")
+        client.command(f"item replace entity {ctx.name} weapon.mainhand with minecraft:flint_and_steel 1")
+        time.sleep(wait)
+        client.use_item_on(1951, 80, -52, face=3)
+
+        # Part B: dispenser with flint_and_steel facing TNT.
+        client.command("setblock 1956 80 -52 minecraft:tnt")
+        client.command('setblock 1955 80 -52 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:flint_and_steel",count:1}]}')
+        client.command("setblock 1955 81 -52 minecraft:redstone_block")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        player_ignited = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1951 80 -52 minecraft:air if entity @e[type=minecraft:tnt,x=1951.5,y=80.5,z=-51.5,distance=..3] run seed",
+            expect="commands.seed.success")
+        dispenser_ignited = _edge_run_for_key(
+            client, ctx,
+            "execute if block 1956 80 -52 minecraft:air if entity @e[type=minecraft:tnt,x=1956.5,y=80.5,z=-51.5,distance=..3] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:tnt,x=1954,y=80,z=-52,distance=..15]")
+        client.command("fill 1946 80 -58 1962 84 -42 minecraft:air")
+    return {
+        "player_flint_ignited_tnt": player_ignited == "commands.seed.success",
+        "dispenser_flint_ignited_tnt": dispenser_ignited == "commands.seed.success",
+    }
+
+
+def sc_blaze_water_damage_vs_dry_wire(ctx):
+    """A blaze standing in water takes water damage (health drops below 20.0f),
+    while a dry blaze stays at full 20.0f health."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1974.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1966 79 -58 1982 84 -42 minecraft:air")
+        client.command("fill 1966 79 -58 1982 79 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:blaze,x=1974,y=80,z=-52,distance=..15]")
+
+        # Lane A: dry blaze.
+        client.command('summon minecraft:blaze 1971.5 80.1 -51.5 {NoAI:1b,PersistenceRequired:1b}')
+
+        # Lane B: blaze in water basin.
+        client.command("fill 1974 80 -53 1976 80 -51 minecraft:stone")
+        client.command("setblock 1975 80 -52 minecraft:water[level=0]")
+        client.command('summon minecraft:blaze 1975.5 80.1 -51.5 {NoAI:1b,PersistenceRequired:1b}')
+        time.sleep(1.2 if ctx.settle >= 0.1 else 0.05)
+
+        dry_healthy = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:blaze,x=1971.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        wet_damaged = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:blaze,x=1975.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:blaze,x=1974,y=80,z=-52,distance=..15]")
+        client.command("fill 1966 80 -58 1982 84 -42 minecraft:air")
+    return {
+        "dry_blaze_healthy": dry_healthy == "commands.seed.success",
+        "wet_blaze_damaged": wet_damaged == "commands.seed.success",
+    }
+
+
+def sc_iron_golem_no_fall_damage_vs_zombie_wire(ctx):
+    """Dropping 12 blocks onto stone deals 0 fall damage to an iron_golem
+    (stays 100.0f HP) while damaging a shaded zombie (drops below 20.0f HP)."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 1994.0 85.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 1986 79 -58 2002 96 -42 minecraft:air")
+        client.command("fill 1986 79 -58 2002 79 -42 minecraft:stone")
+        # Glass shafts (3x3 interior for 1.4-wide iron_golem, 1x1 for zombie).
+        client.command("fill 1989 80 -54 1993 94 -50 minecraft:glass")
+        client.command("fill 1990 80 -53 1992 94 -51 minecraft:air")
+        client.command("fill 1994 80 -53 1996 94 -51 minecraft:glass")
+        client.command("fill 1995 80 -52 1995 94 -52 minecraft:air")
+        client.command("fill 1993 95 -54 1997 95 -50 minecraft:stone")
+        client.command("kill @e[type=minecraft:iron_golem,x=1994,y=85,z=-52,distance=..20]")
+        client.command("kill @e[type=minecraft:zombie,x=1994,y=85,z=-52,distance=..20]")
+
+        client.command('summon minecraft:iron_golem 1991.5 92.0 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:zombie 1995.5 92.0 -51.5 {PersistenceRequired:1b}')
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.06)
+
+        golem_unhurt = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:iron_golem,x=1991.5,y=80.5,z=-51.5,distance=..3,nbt={Health:100.0f}] run seed",
+            expect="commands.seed.success")
+        zombie_hurt = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:zombie,x=1995.5,y=80.5,z=-51.5,distance=..3] unless entity @e[type=minecraft:zombie,x=1995.5,y=80.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:iron_golem,x=1994,y=85,z=-52,distance=..20]")
+        client.command("kill @e[type=minecraft:zombie,x=1994,y=85,z=-52,distance=..20]")
+        client.command("fill 1986 80 -58 2002 96 -42 minecraft:air")
+    return {
+        "iron_golem_took_no_fall_damage": golem_unhurt == "commands.seed.success",
+        "zombie_took_fall_damage": zombie_hurt == "commands.seed.success",
+    }
+
+
+def sc_slime_and_hay_block_fall_damage_wire(ctx):
+    """Dropping a 10-HP pig 13 blocks onto slime_block deals 0 damage, onto
+    hay_block reduces damage by 80% (survives), and onto stone kills it."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 2014.0 85.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 2006 79 -58 2022 96 -42 minecraft:air")
+        client.command("fill 2006 79 -58 2022 79 -42 minecraft:stone")
+        # 1x1 glass shafts so pigs fall straight without NoAI:1b.
+        for sx in (2011, 2014, 2017):
+            client.command(f"fill {sx - 1} 80 -53 {sx + 1} 95 -51 minecraft:glass")
+            client.command(f"fill {sx} 80 -52 {sx} 95 -52 minecraft:air")
+        client.command("setblock 2011 79 -52 minecraft:slime_block")
+        client.command("setblock 2014 79 -52 minecraft:hay_block")
+        client.command("kill @e[type=minecraft:pig,x=2014,y=85,z=-52,distance=..20]")
+
+        client.command('summon minecraft:pig 2011.5 93.0 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:pig 2014.5 93.0 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:pig 2017.5 93.0 -51.5 {PersistenceRequired:1b}')
+        time.sleep(2.0 if ctx.settle >= 0.1 else 0.08)
+
+        slime_unhurt = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:pig,x=2011.5,y=81.0,z=-51.5,distance=..4,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        hay_survived = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:pig,x=2014.5,y=80.5,z=-51.5,distance=..3] unless entity @e[type=minecraft:pig,x=2014.5,y=80.5,z=-51.5,distance=..3,nbt={Health:10.0f}] run seed",
+            expect="commands.seed.success")
+        stone_fatal = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:pig,x=2017.5,y=80.5,z=-51.5,distance=..3] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:pig,x=2014,y=85,z=-52,distance=..20]")
+        client.command("kill @e[type=minecraft:item,x=2014,y=82,z=-52,distance=..20]")
+        client.command("fill 2006 80 -58 2022 96 -42 minecraft:air")
+    return {
+        "slime_zero_fall_damage": slime_unhurt == "commands.seed.success",
+        "hay_reduced_fall_damage": hay_survived == "commands.seed.success",
+        "stone_fatal_fall_damage": stone_fatal == "commands.seed.success",
+    }
+
+
+def sc_observer_water_flow_and_redstone_wire_detect_wire(ctx):
+    """An observer detects both redstone_wire power change and flowing water
+    entering air, each latching an adjacent copper_bulb to lit=true."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 2034.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 2026 79 -58 2042 84 -42 minecraft:air")
+        client.command("fill 2026 79 -58 2042 79 -42 minecraft:stone")
+
+        # Lane A (z=-55): observer watching redstone_wire -> copper_bulb latch.
+        client.command("setblock 2030 80 -55 minecraft:redstone_wire")
+        client.command("setblock 2031 80 -55 minecraft:observer[facing=west]")
+        client.command("setblock 2032 80 -55 minecraft:copper_bulb[lit=false,powered=false]")
+
+        # Lane B (z=-51): observer watching air -> copper_bulb latch, water channel.
+        client.command("fill 2028 80 -52 2031 80 -50 minecraft:stone")
+        client.command("setblock 2029 80 -51 minecraft:air")
+        client.command("setblock 2030 80 -51 minecraft:air")
+        client.command("setblock 2031 80 -51 minecraft:observer[facing=west]")
+        client.command("setblock 2032 80 -51 minecraft:copper_bulb[lit=false,powered=false]")
+        time.sleep(0.35 if ctx.settle >= 0.1 else 0.04)
+
+        # Trigger both.
+        client.command("setblock 2029 80 -55 minecraft:redstone_block")
+        client.command("setblock 2029 80 -51 minecraft:water[level=0]")
+        time.sleep(0.6 if ctx.settle >= 0.1 else 0.05)
+
+        wire_latched = _edge_run_for_key(
+            client, ctx,
+            "execute if block 2032 80 -55 minecraft:copper_bulb[lit=true] run seed",
+            expect="commands.seed.success")
+        water_latched = _edge_run_for_key(
+            client, ctx,
+            "execute if block 2032 80 -51 minecraft:copper_bulb[lit=true] run seed",
+            expect="commands.seed.success")
+
+        client.command("fill 2026 80 -58 2042 84 -42 minecraft:air")
+    return {
+        "observer_detected_wire_power": wire_latched == "commands.seed.success",
+        "observer_detected_water_flow": water_latched == "commands.seed.success",
+    }
+
+
+def sc_anvil_falling_damages_mob_wire(ctx):
+    """A falling anvil dropped 6 blocks onto a shaded zombie deals crush damage,
+    while falling sand landing at the zombie's feet deals no crush damage."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 2054.0 84.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 2046 79 -58 2062 92 -42 minecraft:air")
+        client.command("fill 2046 79 -58 2062 79 -42 minecraft:stone")
+        client.command("fill 2049 90 -54 2057 90 -50 minecraft:stone")
+        client.command("kill @e[type=minecraft:zombie,x=2054,y=82,z=-52,distance=..15]")
+
+        client.command('summon minecraft:zombie 2051.5 80.1 -51.5 {NoAI:1b,PersistenceRequired:1b}')
+        client.command('summon minecraft:zombie 2055.5 80.1 -51.5 {NoAI:1b,PersistenceRequired:1b}')
+        time.sleep(wait)
+        client.command("setblock 2051 86 -52 minecraft:anvil")
+        client.command("setblock 2055 86 -52 minecraft:sand")
+        time.sleep(1.2 if ctx.settle >= 0.1 else 0.06)
+
+        anvil_damaged = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:zombie,x=2051.5,y=80.5,z=-51.5,distance=..3] unless entity @e[type=minecraft:zombie,x=2051.5,y=80.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        sand_no_crush = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:zombie,x=2055.5,y=80.5,z=-51.5,distance=..3,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:zombie,x=2054,y=82,z=-52,distance=..15]")
+        client.command("fill 2046 80 -58 2062 92 -42 minecraft:air")
+    return {
+        "falling_anvil_damaged_zombie": anvil_damaged == "commands.seed.success",
+        "falling_sand_no_crush_damage": sand_no_crush == "commands.seed.success",
+    }
+
+
+def sc_campfire_and_magma_block_damage_wire(ctx):
+    """A lit campfire damages a villager while an unlit campfire does not;
+    a magma_block damages a villager while a fire-immune zombified_piglin is unhurt."""
+    wait = 0.25 if ctx.settle >= 0.1 else 0.02
+    with _play(ctx) as client:
+        client.settled_baseline(ctx.settle)
+        client.command(f"gamemode creative {ctx.name}")
+        client.command(f"tp {ctx.name} 2074.0 83.0 -48.0")
+        time.sleep(wait)
+        client.command("fill 2066 79 -58 2082 84 -42 minecraft:air")
+        client.command("fill 2066 79 -58 2082 79 -42 minecraft:stone")
+        client.command("kill @e[type=minecraft:villager,x=2074,y=81,z=-52,distance=..15]")
+        client.command("kill @e[type=minecraft:zombified_piglin,x=2074,y=81,z=-52,distance=..15]")
+
+        # 1x1 glass pens so mobs stay on target block without NoAI:1b.
+        for sx in (2070, 2073, 2076, 2079):
+            client.command(f"fill {sx - 1} 80 -53 {sx + 1} 82 -51 minecraft:glass")
+            client.command(f"fill {sx} 80 -52 {sx} 82 -52 minecraft:air")
+        client.command("setblock 2070 80 -52 minecraft:campfire[lit=true]")
+        client.command("setblock 2073 80 -52 minecraft:campfire[lit=false]")
+        client.command("setblock 2076 79 -52 minecraft:magma_block")
+        client.command("setblock 2079 79 -52 minecraft:magma_block")
+        client.command('summon minecraft:villager 2070.5 80.5 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:villager 2073.5 80.5 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:villager 2076.5 80.1 -51.5 {PersistenceRequired:1b}')
+        client.command('summon minecraft:zombified_piglin 2079.5 80.1 -51.5 {PersistenceRequired:1b}')
+        time.sleep(1.5 if ctx.settle >= 0.1 else 0.05)
+
+        lit_damaged = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:villager,x=2070.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        unlit_safe = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:villager,x=2073.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        magma_damaged = _edge_run_for_key(
+            client, ctx,
+            "execute unless entity @e[type=minecraft:villager,x=2076.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+        piglin_immune = _edge_run_for_key(
+            client, ctx,
+            "execute if entity @e[type=minecraft:zombified_piglin,x=2079.5,y=80.5,z=-51.5,distance=..2,nbt={Health:20.0f}] run seed",
+            expect="commands.seed.success")
+
+        client.command("kill @e[type=minecraft:villager,x=2074,y=81,z=-52,distance=..15]")
+        client.command("kill @e[type=minecraft:zombified_piglin,x=2074,y=81,z=-52,distance=..15]")
+        client.command("fill 2066 80 -58 2082 84 -42 minecraft:air")
+    return {
+        "lit_campfire_damaged_villager": lit_damaged == "commands.seed.success",
+        "unlit_campfire_safe": unlit_safe == "commands.seed.success",
+        "magma_damaged_villager": magma_damaged == "commands.seed.success",
+        "magma_piglin_immune": piglin_immune == "commands.seed.success",
+    }
+
+
 SCENARIOS = [
     ("status_ping", sc_status_ping,
      {"protocol_version": 767, "pong_echo": True}),
@@ -10893,6 +11933,113 @@ SCENARIOS = [
      sc_snow_golem_nether_heat_vs_overworld_wire,
      {"overworld_snow_golem_healthy": True,
       "nether_snow_golem_heat_damaged": True}),
+    ("redstone_dust_solid_cut_vs_glass_up_wire",
+     sc_redstone_dust_solid_cut_vs_glass_up_wire,
+     {"stone_cut_upward_wire": True,
+      "glass_passed_upward_wire": True}),
+    ("piston_push_sand_over_pit_falls_wire",
+     sc_piston_push_sand_over_pit_falls_wire,
+     {"sand_left_top": True,
+      "sand_landed_in_pit": True}),
+    ("jukebox_disc_comparator_and_eject_wire",
+     sc_jukebox_disc_comparator_and_eject_wire,
+     {"jukebox_disc13_p1": True,
+      "jukebox_ejected_p0": True,
+      "jukebox_cat_p2": True}),
+    ("composter_fill_levels_and_bonemeal_wire",
+     sc_composter_fill_levels_and_bonemeal_wire,
+     {"composter_matured_p8": True,
+      "composter_harvested_p0": True}),
+    ("decorated_pot_insert_item_comparator_wire",
+     sc_decorated_pot_insert_item_comparator_wire,
+     {"decorated_pot_empty_p0": True,
+      "decorated_pot_inserted_p1": True}),
+    ("crafter_redstone_craft_and_comparator_wire",
+     sc_crafter_redstone_craft_and_comparator_wire,
+     {"crafter_before_p9": True,
+      "crafter_crafted_into_chest": True,
+      "crafter_after_p8": True}),
+    ("copper_bulb_toggle_and_comparator_wire",
+     sc_copper_bulb_toggle_and_comparator_wire,
+     {"copper_bulb_latched_lit": True,
+      "copper_bulb_latched_p15": True,
+      "copper_bulb_toggled_off_p0": True}),
+    ("dispenser_bone_meal_and_water_bucket_wire",
+     sc_dispenser_bone_meal_and_water_bucket_wire,
+     {"dispenser_bonemeal_grew_wheat": True,
+      "dispenser_placed_water": True,
+      "dispenser_scooped_water": True}),
+    ("dropper_into_chest_vs_dispenser_arrow_wire",
+     sc_dropper_into_chest_vs_dispenser_arrow_wire,
+     {"dropper_pushed_into_chest": True,
+      "dispenser_shot_arrow_entity": True}),
+    ("shulker_box_piston_breaks_and_comparator_wire",
+     sc_shulker_box_piston_breaks_and_comparator_wire,
+     {"shulker_box_comparator_p1": True,
+      "piston_broke_shulker_box": True,
+      "shulker_box_comparator_p0_after": True}),
+    ("piston_retract_glazed_terracotta_nonpull_wire",
+     sc_piston_retract_glazed_terracotta_nonpull_wire,
+     {"glazed_terracotta_pushed": True,
+      "glazed_terracotta_stayed_on_retract": True,
+      "glazed_terracotta_gap_air": True}),
+    ("nether_portal_flint_and_steel_ignite_wire",
+     sc_nether_portal_flint_and_steel_ignite_wire,
+     {"nether_portal_bottom_lit": True,
+      "nether_portal_top_lit": True}),
+    ("minecart_powered_rail_launch_and_stop_wire",
+     sc_minecart_powered_rail_launch_and_stop_wire,
+     {"minecart_stayed_unpowered": True,
+      "minecart_launched_east": True}),
+    ("tnt_minecart_activator_rail_explode_wire",
+     sc_tnt_minecart_activator_rail_explode_wire,
+     {"unpowered_tnt_minecart_intact": True,
+      "powered_tnt_minecart_exploded": True}),
+    ("ender_chest_piston_immovable_wire",
+     sc_ender_chest_piston_immovable_wire,
+     {"ender_chest_immovable": True,
+      "piston_did_not_extend": True}),
+    ("iron_door_vs_oak_door_both_halves_wire",
+     sc_iron_door_vs_oak_door_both_halves_wire,
+     {"oak_door_hand_opened_both_halves": True,
+      "iron_door_hand_refused": True,
+      "iron_door_redstone_opened_both_halves": True}),
+    ("fence_gate_hand_and_redstone_toggle_wire",
+     sc_fence_gate_hand_and_redstone_toggle_wire,
+     {"fence_gate_hand_opened": True,
+      "fence_gate_redstone_opened": True,
+      "fence_gate_redstone_closed": True}),
+    ("tnt_flint_and_steel_player_and_dispenser_wire",
+     sc_tnt_flint_and_steel_player_and_dispenser_wire,
+     {"player_flint_ignited_tnt": True,
+      "dispenser_flint_ignited_tnt": True}),
+    ("blaze_water_damage_vs_dry_wire",
+     sc_blaze_water_damage_vs_dry_wire,
+     {"dry_blaze_healthy": True,
+      "wet_blaze_damaged": True}),
+    ("iron_golem_no_fall_damage_vs_zombie_wire",
+     sc_iron_golem_no_fall_damage_vs_zombie_wire,
+     {"iron_golem_took_no_fall_damage": True,
+      "zombie_took_fall_damage": True}),
+    ("slime_and_hay_block_fall_damage_wire",
+     sc_slime_and_hay_block_fall_damage_wire,
+     {"slime_zero_fall_damage": True,
+      "hay_reduced_fall_damage": True,
+      "stone_fatal_fall_damage": True}),
+    ("observer_water_flow_and_redstone_wire_detect_wire",
+     sc_observer_water_flow_and_redstone_wire_detect_wire,
+     {"observer_detected_wire_power": True,
+      "observer_detected_water_flow": True}),
+    ("anvil_falling_damages_mob_wire",
+     sc_anvil_falling_damages_mob_wire,
+     {"falling_anvil_damaged_zombie": True,
+      "falling_sand_no_crush_damage": True}),
+    ("campfire_and_magma_block_damage_wire",
+     sc_campfire_and_magma_block_damage_wire,
+     {"lit_campfire_damaged_villager": True,
+      "unlit_campfire_safe": True,
+      "magma_damaged_villager": True,
+      "magma_piglin_immune": True}),
 ]
 
 FLOAT_TOL = 1e-3

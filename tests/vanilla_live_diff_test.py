@@ -1693,7 +1693,31 @@ class DifferentialTest(unittest.TestCase):
             "hopper_unlock_resumes_transfer_wire",
             "sweet_berry_and_cave_vines_harvest_wire",
             "beehive_shears_and_bottle_harvest_wire",
-            "snow_golem_nether_heat_vs_overworld_wire"])
+            "snow_golem_nether_heat_vs_overworld_wire",
+            "redstone_dust_solid_cut_vs_glass_up_wire",
+            "piston_push_sand_over_pit_falls_wire",
+            "jukebox_disc_comparator_and_eject_wire",
+            "composter_fill_levels_and_bonemeal_wire",
+            "decorated_pot_insert_item_comparator_wire",
+            "crafter_redstone_craft_and_comparator_wire",
+            "copper_bulb_toggle_and_comparator_wire",
+            "dispenser_bone_meal_and_water_bucket_wire",
+            "dropper_into_chest_vs_dispenser_arrow_wire",
+            "shulker_box_piston_breaks_and_comparator_wire",
+            "piston_retract_glazed_terracotta_nonpull_wire",
+            "nether_portal_flint_and_steel_ignite_wire",
+            "minecart_powered_rail_launch_and_stop_wire",
+            "tnt_minecart_activator_rail_explode_wire",
+            "ender_chest_piston_immovable_wire",
+            "iron_door_vs_oak_door_both_halves_wire",
+            "fence_gate_hand_and_redstone_toggle_wire",
+            "tnt_flint_and_steel_player_and_dispenser_wire",
+            "blaze_water_damage_vs_dry_wire",
+            "iron_golem_no_fall_damage_vs_zombie_wire",
+            "slime_and_hay_block_fall_damage_wire",
+            "observer_water_flow_and_redstone_wire_detect_wire",
+            "anvil_falling_damages_mob_wire",
+            "campfire_and_magma_block_damage_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1702,12 +1726,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 188)
-        self.assertEqual(report["total"], 188)
+        self.assertEqual(report["matched"], 212)
+        self.assertEqual(report["total"], 212)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 188, repr(report["results"]))
+        self.assertEqual(report["matched"], 212, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1725,7 +1749,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 184)
+        self.assertEqual(report["matched"], 208)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

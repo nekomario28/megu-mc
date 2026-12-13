@@ -10431,6 +10431,8 @@ fn commit_live_mob_dimension(
             mob_drowning_submerged_dim(dim, m.etype, mp.0, mp.1, mp.2)
         });
         let mut damage = 0.0;
+        let mut campfire_hit = false;
+        let mut magma_hit = false;
         if tick.is_multiple_of(server_ticks(10)) {
             if !etype_is(m.etype, "ender_dragon")
                 && mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
@@ -10439,8 +10441,26 @@ fn commit_live_mob_dimension(
             {
                 damage += 1.0;
             }
-            if in_lava && !mob_fire_immune(m.etype) && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
-                damage += 4.0;
+            if !mob_fire_immune(m.etype) && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+                if in_lava {
+                    damage += 4.0;
+                }
+                if reg.in_tag(feet_state, "minecraft:campfires")
+                    && reg.get_prop(feet_state, "lit").as_deref() == Some("true")
+                {
+                    campfire_hit = true;
+                    damage += if reg.name_of(feet_state) == "minecraft:soul_campfire" {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                }
+                let underfoot_st =
+                    block_at_loaded_dim(dim, bx, (mp.1 - 0.5).floor() as i32, bz).unwrap_or(0);
+                if reg.name_of(underfoot_st) == "minecraft:magma_block" {
+                    magma_hit = true;
+                    damage += 1.0;
+                }
             }
         }
         if !etype_any(m.etype, &["zombie", "skeleton"]) {
@@ -10563,6 +10583,10 @@ fn commit_live_mob_dimension(
         if damage > 0.0 {
             let env_src = if in_lava {
                 "lava"
+            } else if campfire_hit {
+                "campfire"
+            } else if magma_hit {
+                "hot_floor"
             } else if submerged {
                 "drown"
             } else if reg.name_of(feet_state) == "minecraft:powder_snow" {
