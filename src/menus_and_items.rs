@@ -3742,6 +3742,77 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 inserted
             });
         }
+        // Vanilla `BrewingStandBlockEntity`: top hopper feeds brewing ingredients
+        // into slot 3 (`SLOTS_FOR_UP`); side hoppers feed `blaze_powder` into
+        // fuel slot 4 and potion/glass bottles into empty bottle slots 0..3
+        // (`SLOTS_FOR_SIDES`), updating `has_bottle_0..2` and waking the stand.
+        if dst_name == "minecraft:brewing_stand" {
+            let from_top = hy == dst.1 + 1;
+            let from_side = hy == dst.1;
+            if !from_top && !from_side {
+                return false;
+            }
+            let key = (dim, dst.0, dst.1, dst.2);
+            let pushed = hopper_push_from_own_slots(source_pos, |stack| {
+                let Some(item_name) = item_to_name(stack.0) else {
+                    return false;
+                };
+                let mut stands = live_brewing_stands()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = stands.entry(key).or_default();
+                let inserted = if from_top {
+                    if BrewingIngredient::from_item(item_name).is_none() {
+                        false
+                    } else {
+                        let slot = &mut entry.menu.slots[3];
+                        let max = item_stack_max(stack.0, &stack.2) as u8;
+                        if slot.1 == 0 {
+                            *slot = (stack.0, 1, stack.2.clone());
+                            true
+                        } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
+                            slot.1 += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else if item_name == "blaze_powder" {
+                    let slot = &mut entry.menu.slots[4];
+                    let max = item_stack_max(stack.0, &stack.2) as u8;
+                    if slot.1 == 0 {
+                        *slot = (stack.0, 1, stack.2.clone());
+                        true
+                    } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
+                        slot.1 += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if matches!(
+                    item_name,
+                    "potion" | "splash_potion" | "lingering_potion" | "glass_bottle"
+                ) {
+                    if let Some(empty) = entry.menu.slots[..3].iter_mut().find(|s| s.1 == 0) {
+                        *empty = (stack.0, 1, stack.2.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                inserted
+            });
+            if pushed {
+                brewing_sleep()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                update_brewing_bottles(key);
+            }
+            return pushed;
+        }
     }
 
     // A capability-bus endpoint at the destination wins over the generic
@@ -4644,7 +4715,15 @@ fn dispense_ignite(dim: DimId, pos: BlockPos) -> bool {
     if reg.is_air(state) || reg.is_replaceable(state) {
         let below = block_at_dim(dim, pos.0, pos.1 - 1, pos.2);
         if below != 0 {
-            if let Some(fire) = name_to_state("fire") {
+            let fire_name = if matches!(
+                reg.name_of(below),
+                "minecraft:soul_sand" | "minecraft:soul_soil"
+            ) {
+                "soul_fire"
+            } else {
+                "fire"
+            };
+            if let Some(fire) = name_to_state(fire_name) {
                 set_block_dim(dim, pos.0, pos.1, pos.2, fire);
                 note_block_update_dim(dim, pos.0, pos.1, pos.2, fire);
                 return true;
@@ -4739,6 +4818,31 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
                     None,
                     None,
                 );
+            }
+        } else if mob.etype == mooshroom_etype {
+            // Vanilla `MushroomCow.shear`: converts the mooshroom into a cow
+            // and drops 5 red (or brown) mushrooms.
+            let mushroom = if is_mooshroom_brown(mob.eid) {
+                name_to_item("brown_mushroom")
+            } else {
+                name_to_item("red_mushroom")
+            };
+            let _ = convert_live_mob(&mob, dim, animal_etype("cow"));
+            if let Some(mush_item) = mushroom {
+                for _ in 0..5 {
+                    drop_spawn_scattered(
+                        dim,
+                        mx,
+                        my + 0.5,
+                        mz,
+                        mush_item,
+                        1,
+                        Vec::new(),
+                        0,
+                        None,
+                        None,
+                    );
+                }
             }
         }
         worked = true;
@@ -5764,16 +5868,56 @@ fn drop_tick() {
         };
         let mut settled: Vec<(i32, f64)> = Vec::new();
         for (eid, ddim, bx, y, bz) in falling {
-            let next_y = y - 0.04;
-            let below_y = next_y.floor() as i32;
-            if below_y < -64 {
-                continue;
-            }
-            let target_y = if reg.blocks_motion(block_at_dim(ddim, bx, below_y, bz)) {
-                let floor_y = f64::from(below_y + 1);
-                if y > floor_y { floor_y } else { y }
+            let cur_y = y.floor() as i32;
+            let cur_state = block_at_dim(ddim, bx, cur_y, bz);
+            let target_y = if reg.name_of(cur_state) == "minecraft:bubble_column" {
+                let drag_down = reg.get_prop(cur_state, "drag").as_deref() == Some("true");
+                if drag_down {
+                    let next_y = y - 0.12;
+                    let below_y = next_y.floor() as i32;
+                    let below_state = block_at_dim(ddim, bx, below_y, bz);
+                    if reg.blocks_motion(below_state) {
+                        let top_y = reg
+                            .collision_boxes(below_state)
+                            .map(|(_, hi)| f64::from(hi[1]))
+                            .fold(0.0_f64, f64::max);
+                        let floor_y = f64::from(below_y) + if top_y > 0.0 { top_y } else { 1.0 };
+                        if y > floor_y { floor_y } else { y }
+                    } else {
+                        next_y
+                    }
+                } else {
+                    // Upward soul_sand bubble column floats items up to the
+                    // water surface (capped below any motion-blocking ceiling).
+                    let next_y = y + 0.12;
+                    let ceil_y = (next_y + 0.25).floor() as i32;
+                    if reg.blocks_motion(block_at_dim(ddim, bx, ceil_y, bz)) {
+                        f64::from(ceil_y) - 0.25
+                    } else {
+                        next_y
+                    }
+                }
             } else {
-                next_y
+                let next_y = y - 0.04;
+                let below_y = next_y.floor() as i32;
+                if below_y < -64 {
+                    continue;
+                }
+                let below_state = block_at_dim(ddim, bx, below_y, bz);
+                if reg.blocks_motion(below_state) {
+                    let top_y = reg
+                        .collision_boxes(below_state)
+                        .map(|(_, hi)| f64::from(hi[1]))
+                        .fold(0.0_f64, f64::max);
+                    let floor_y = f64::from(below_y) + if top_y > 0.0 { top_y } else { 1.0 };
+                    if next_y < floor_y {
+                        if y >= floor_y { floor_y } else { y }
+                    } else {
+                        next_y
+                    }
+                } else {
+                    next_y
+                }
             };
             if (target_y - y).abs() > 1e-9 {
                 settled.push((eid, target_y));
@@ -23650,6 +23794,46 @@ fn potion_effect_area_apply(
     lingering: bool,
     players: &[Arc<Client>],
 ) {
+    // Vanilla `ThrownPotion.applyWater` / `dowseFire`: splash water bottles
+    // extinguish fire, soul_fire, lit campfires, and lit candles at the impact
+    // block and its immediate cardinal neighbors.
+    if contents.kind == Some(PotionKind::Water)
+        && contents.custom_effects.is_empty()
+        && !lingering
+    {
+        if let Some(reg) = breg() {
+            let bx = pos[0].floor() as i32;
+            let by = pos[1].floor() as i32;
+            let bz = pos[2].floor() as i32;
+            for (dx, dy, dz) in [
+                (0, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
+                let (cx, cy, cz) = (bx + dx, by + dy, bz + dz);
+                let state = block_at_dim(dim, cx, cy, cz);
+                let name = reg.name_of(state);
+                if matches!(name, "minecraft:fire" | "minecraft:soul_fire") {
+                    if set_block_if_dim(dim, cx, cy, cz, 0, Some(state)) {
+                        note_block_update_dim(dim, cx, cy, cz, 0);
+                    }
+                } else if (matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
+                    || name.ends_with("candle")
+                    || name.ends_with("candle_cake"))
+                    && reg.get_prop(state, "lit").as_deref() == Some("true")
+                {
+                    let doused = reg.with_prop(state, "lit", "false");
+                    if set_block_if_dim(dim, cx, cy, cz, doused, Some(state)) {
+                        note_block_update_dim(dim, cx, cy, cz, doused);
+                    }
+                }
+            }
+        }
+    }
     let pvp_enabled = effective_pvp_enabled(dim.dimension_id());
     for player in players.iter().filter(|player| {
         *player.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim && !player.is_spectator()
@@ -30816,7 +31000,10 @@ fn drop_fireproof(item: i64, comps: &Comps) -> bool {
 fn drop_burns_at(state_name: &str) -> bool {
     matches!(
         state_name,
-        "minecraft:fire" | "minecraft:soul_fire" | "minecraft:lava"
+        "minecraft:fire"
+            | "minecraft:soul_fire"
+            | "minecraft:lava"
+            | "minecraft:lava_cauldron"
     )
 }
 

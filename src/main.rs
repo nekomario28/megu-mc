@@ -4834,6 +4834,9 @@ fn actor_tick() {
 // grass family + seagrass, flowers + mushrooms, torches, crops, snow
 // layers, sugar cane
 fn water_washable(st: u32) -> bool {
+    if let Some(reg) = breg() {
+        return fluid_washes_away(reg, st);
+    }
     matches!(st, 2005..=2016 | 2075..=2090 | 2355..=2359 | 4278..=4285 | 5772..=5779 | 5799..=5814)
 }
 fn water_intoable(st: u32) -> bool {
@@ -7010,21 +7013,82 @@ fn live_mob_projectile_impact(
                     DamageSource::new("fireball").with_direct(projectile.eid)
                 };
                 live_mob_damage_player_typed(player.client, pos, diff_mob_dmg(5.0), &source, None);
-            } else if GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0 {
-                let p = mob_behavior_delta(projectile.velocity.map(|axis| axis * 1e-4), pos);
-                let [x, y, z] = p.map(|axis| axis.floor() as i32);
-                if block_at_dim(projectile.dim, x, y, z) == 0 {
-                    place_block_dim(
-                        projectile.dim,
-                        x,
-                        y,
-                        z,
-                        name_to_state("fire").expect("block registry has fire"),
-                    );
-                    // vanilla: a fireball-lit fire inside a complete obsidian
-                    // frame ignites the portal (ghast re-light works the same).
-                    if let Some(reg) = crate::block_registry::breg() {
-                        try_ignite_nether_portal(reg, projectile.dim, x, y, z);
+            } else if projectile.owner < 0 || GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0 {
+                // Vanilla `CampfireBlock.onProjectileHit` / `TntBlock.onProjectileHit`:
+                // an on-fire `SmallFireball` lights unlit campfires/candles and
+                // ignites TNT blocks it strikes.
+                let mut ignited_target = false;
+                if let Some(reg) = crate::block_registry::breg() {
+                    let step = mob_behavior_unit(projectile.velocity);
+                    let candidates = [
+                        [
+                            (pos[0] + step[0] * 0.05).floor() as i32,
+                            (pos[1] + step[1] * 0.05).floor() as i32,
+                            (pos[2] + step[2] * 0.05).floor() as i32,
+                        ],
+                        [
+                            pos[0].floor() as i32,
+                            pos[1].floor() as i32,
+                            pos[2].floor() as i32,
+                        ],
+                    ];
+                    for [tx, ty, tz] in candidates {
+                        let st = block_at_dim(projectile.dim, tx, ty, tz);
+                        let name = reg.name_of(st);
+                        if (matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
+                            || name.ends_with("candle")
+                            || name.ends_with("candle_cake"))
+                            && reg.get_prop(st, "lit").as_deref() != Some("true")
+                        {
+                            let lit = reg.with_prop(st, "lit", "true");
+                            if lit != st {
+                                set_block_dim(projectile.dim, tx, ty, tz, lit);
+                                note_block_update_dim(projectile.dim, tx, ty, tz, lit);
+                            }
+                            ignited_target = true;
+                            break;
+                        }
+                        if name == "minecraft:tnt" {
+                            set_block_dim(projectile.dim, tx, ty, tz, 0);
+                            note_block_update_dim(projectile.dim, tx, ty, tz, 0);
+                            dispense_spawn_primed_tnt(
+                                projectile.dim,
+                                f64::from(tx) + 0.5,
+                                f64::from(ty),
+                                f64::from(tz) + 0.5,
+                            );
+                            ignited_target = true;
+                            break;
+                        }
+                    }
+                }
+                if !ignited_target {
+                    let p = mob_behavior_delta(projectile.velocity.map(|axis| axis * 1e-4), pos);
+                    let [x, y, z] = p.map(|axis| axis.floor() as i32);
+                    if block_at_dim(projectile.dim, x, y, z) == 0 {
+                        let below = block_at_dim(projectile.dim, x, y - 1, z);
+                        let fire_name = if crate::block_registry::breg().is_some_and(|reg| {
+                            matches!(
+                                reg.name_of(below),
+                                "minecraft:soul_sand" | "minecraft:soul_soil"
+                            )
+                        }) {
+                            "soul_fire"
+                        } else {
+                            "fire"
+                        };
+                        place_block_dim(
+                            projectile.dim,
+                            x,
+                            y,
+                            z,
+                            name_to_state(fire_name).expect("block registry has fire"),
+                        );
+                        // vanilla: a fireball-lit fire inside a complete obsidian
+                        // frame ignites the portal (ghast re-light works the same).
+                        if let Some(reg) = crate::block_registry::breg() {
+                            try_ignite_nether_portal(reg, projectile.dim, x, y, z);
+                        }
                     }
                 }
             }
@@ -10447,6 +10511,10 @@ fn commit_live_mob_dimension(
                 sync_entity_fire_flag(m.eid, false);
             }
         }
+        let pre_horiz_vel = {
+            let v = *m.vel.lock().unwrap_or_else(|e| e.into_inner());
+            v[0].abs().max(v[2].abs())
+        };
         // GP-1 hands vertical travel in fluids to LivingEntity.travel.
         if in_water || in_lava {
             if let Some(travel) = mob_fluid_travel_tick_dim(dim, m, &mut mp) {
@@ -10615,12 +10683,50 @@ fn commit_live_mob_dimension(
         // env-tick arm — blazes are in `WATER_SENSITIVE_ETYPES`.
         // Powder snow freeze damage for mobs; the vanilla
         // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
-        // wither) is exempt.
+        // wither) and any worn leather armor (`#minecraft:freeze_immune_wearables`)
+        // are exempt.
+        let wears_leather = mob_equipment()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&m.eid)
+            .is_some_and(|eq| {
+                [
+                    EquipmentSlot::Head,
+                    EquipmentSlot::Chest,
+                    EquipmentSlot::Legs,
+                    EquipmentSlot::Feet,
+                    EquipmentSlot::Body,
+                ]
+                .into_iter()
+                .any(|slot| {
+                    let st = eq.get(slot);
+                    st.1 > 0
+                        && item_to_name(st.0).is_some_and(|n| {
+                            matches!(
+                                n,
+                                "leather_helmet"
+                                    | "leather_chestplate"
+                                    | "leather_leggings"
+                                    | "leather_boots"
+                                    | "leather_horse_armor"
+                            )
+                        })
+                })
+            });
         if tick.is_multiple_of(server_ticks(40))
             && GR_FREEZE_DAMAGE.load(Ordering::Relaxed) != 0
             && !etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"])
+            && !wears_leather
             && reg.name_of(feet_state) == "minecraft:powder_snow"
         {
+            damage += 1.0;
+        }
+        // Vanilla `SweetBerryBushBlock.entityInside`: damages non-fox/non-bee
+        // living mobs moving horizontally inside a sweet berry bush (1.0 dmg).
+        let berry_bush_hit = !etype_any(m.etype, &["fox", "bee"])
+            && reg.name_of(feet_state) == "minecraft:sweet_berry_bush"
+            && pre_horiz_vel >= 0.003;
+        if berry_bush_hit {
             damage += 1.0;
         }
         // Vanilla `WitherRoseBlock.entityInside`: applies Wither I (1 dmg / 40t)
@@ -10638,6 +10744,8 @@ fn commit_live_mob_dimension(
                 "campfire"
             } else if magma_hit {
                 "hot_floor"
+            } else if berry_bush_hit {
+                "sweet_berry_bush"
             } else if wither_rose_hit {
                 "wither"
             } else if submerged {
