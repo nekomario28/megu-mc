@@ -14,7 +14,7 @@ fn fluid_solidification_state(reaction: flowing_fluid::Solidification) -> Option
 /// Empty-collision hosts that water replaces instead of waterlogging. Rails and other
 /// SimpleWaterloggedBlocks retain their host and therefore stay out of this set.
 fn fluid_washes_away(reg: &crate::block_registry::BReg, state: u32) -> bool {
-    !reg.is_air(state) && crate::structure_template::holds_fluid(reg, state)
+    !reg.is_air(state) && !reg.is_liquid(state) && crate::structure_template::holds_fluid(reg, state)
 }
 
 /// One live mob as the tick's block-entity passes see it. The conduit's hunt

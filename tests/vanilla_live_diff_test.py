@@ -1959,7 +1959,55 @@ class DifferentialTest(unittest.TestCase):
             "execute_in_dimension_and_if_dimension_wire",
             "ride_mount_and_dismount_mob_wire",
             "spreadplayers_places_mob_within_range_wire",
-            "data_merge_entity_custom_name_and_silent_wire"])
+            "data_merge_entity_custom_name_and_silent_wire",
+            "iron_trapdoor_opens_and_closes_with_redstone_wire",
+            "oak_fence_gate_opens_and_closes_with_redstone_wire",
+            "copper_bulb_toggles_lit_on_rising_redstone_edge_wire",
+            "comparator_reads_cauldron_water_level_wire",
+            "comparator_reads_composter_level_wire",
+            "comparator_reads_cake_bites_signal_wire",
+            "comparator_reads_barrel_fill_level_wire",
+            "comparator_reads_item_frame_rotation_wire",
+            "comparator_reads_respawn_anchor_charges_wire",
+            "hopper_locked_by_redstone_stops_transfer_wire",
+            "redstone_repeater_delays_and_restores_signal_15_wire",
+            "piston_pushes_12_blocks_but_stops_at_13_wire",
+            "coral_block_dies_out_of_water_wire",
+            "coral_block_stays_alive_next_to_water_wire",
+            "sugar_cane_breaks_when_adjacent_water_removed_wire",
+            "cactus_breaks_when_adjacent_solid_block_placed_wire",
+            "soul_sand_under_water_creates_upward_bubble_column_wire",
+            "magma_block_under_water_creates_downward_bubble_column_wire",
+            "end_crystal_explodes_when_damaged_wire",
+            "lightning_bolt_charges_creeper_wire",
+            "lightning_bolt_converts_pig_to_zombified_piglin_wire",
+            "lightning_bolt_converts_villager_to_witch_wire",
+            "wither_skeleton_immune_to_wither_effect_wire",
+            "blaze_takes_damage_in_water_wire",
+            "iron_golem_immune_to_fall_and_drowning_wire",
+            "shulker_closed_has_extra_armor_vs_generic_damage_wire",
+            "slime_splits_into_smaller_slimes_on_death_wire",
+            "magma_cube_splits_and_is_fire_immune_wire",
+            "absorption_effect_absorbs_mob_damage_before_health_wire",
+            "resistance_5_makes_mob_immune_to_generic_damage_wire",
+            "random_value_within_bounds_stored_to_score_wire",
+            "forceload_add_query_and_remove_wire",
+            "fillbiome_changes_biome_detected_by_execute_if_biome_wire",
+            "clear_command_counts_and_removes_matching_items_wire",
+            "enchant_command_applies_sharpness_to_held_sword_wire",
+            "experience_query_levels_and_points_store_score_wire",
+            "execute_if_blocks_all_and_masked_comparison_wire",
+            "execute_positioned_and_align_xyz_wire",
+            "execute_store_success_score_captures_1_and_0_wire",
+            "selector_sort_nearest_and_furthest_limit_1_wire",
+            "execute_on_vehicle_and_passengers_roundtrip_wire",
+            "scoreboard_players_reset_clears_score_wire",
+            "blast_furnace_accepts_raw_iron_rejects_beef_wire",
+            "smoker_accepts_beef_rejects_raw_iron_wire",
+            "shulker_box_dispenser_places_shulker_box_block_wire",
+            "jukebox_comparator_signal_for_music_disc_wire",
+            "loot_insert_populates_chest_from_loot_table_wire",
+            "item_replace_block_from_block_copies_slot_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1968,12 +2016,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 452)
-        self.assertEqual(report["total"], 452)
+        self.assertEqual(report["matched"], 500)
+        self.assertEqual(report["total"], 500)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 452, repr(report["results"]))
+        self.assertEqual(report["matched"], 500, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1991,7 +2039,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 448)
+        self.assertEqual(report["matched"], 496)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

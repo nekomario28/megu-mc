@@ -653,7 +653,6 @@ impl ShulkerBehavior {
         }
     }
 
-    #[cfg(test)]
     fn rejects_projectile(&self) -> bool {
         self.peek() == 0
     }

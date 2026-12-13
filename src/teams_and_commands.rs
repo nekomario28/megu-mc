@@ -1754,6 +1754,7 @@ fn exec_random_command(
             let sequence = p3b_ns(sequence);
             let span = (i64::from(max) - i64::from(min) + 1) as u64;
             let v = (store.draw(&sequence, world_seed) % span) as i64 + i64::from(min);
+            record_command_result(v as i32);
             if roll {
                 command_feedback_translate(
                     "commands.random.roll",

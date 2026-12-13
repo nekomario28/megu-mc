@@ -1425,13 +1425,20 @@ fn execute_condition(
         }
         Biome { pos, biome } => {
             let (x, y, z) = source.block_position(*pos)?;
-            let actual = worldgen::custom_biome_name_dim(source.dimension).or_else(|| {
-                worldgen::with_gen_dim(source.dimension, |gen| {
-                    let (_, leaf) = gen.biome_blended(x, y, z)?;
-                    gen.biome_name_of_leaf(leaf)
-                })
-                .flatten()
-            });
+            let actual = biome_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&source.dimension)
+                .and_then(|m| m.get(&(x >> 2, y >> 2, z >> 2)))
+                .cloned()
+                .or_else(|| worldgen::custom_biome_name_dim(source.dimension))
+                .or_else(|| {
+                    worldgen::with_gen_dim(source.dimension, |gen| {
+                        let (_, leaf) = gen.biome_blended(x, y, z)?;
+                        gen.biome_name_of_leaf(leaf)
+                    })
+                    .flatten()
+                });
             execute_biome_condition(actual, biome)
         }
         Function { id } => execute_if_function(id, source, s).then_some(1),
@@ -3871,19 +3878,40 @@ fn execute_run(
                 return Ok(1);
             }
         }
-        ("data", ["get", target @ .., path]) => {
-            let target = match target {
-                ["storage", id] => ExecuteDataTarget::Storage(block_registry::ns_name(id)),
-                ["entity", selector] => ExecuteDataTarget::Entity((*selector).into()),
-                ["block", x, y, z] => ExecuteDataTarget::Block(ExecutePosition {
-                    x: ExecuteCoordinate::parse(x)?,
-                    y: ExecuteCoordinate::parse(y)?,
-                    z: ExecuteCoordinate::parse(z)?,
-                }),
+        ("data", ["get", rest @ ..]) => {
+            let (target, tail) = match rest {
+                ["storage", id, tail @ ..] => {
+                    (ExecuteDataTarget::Storage(block_registry::ns_name(id)), tail)
+                }
+                ["entity", selector, tail @ ..] => {
+                    (ExecuteDataTarget::Entity((*selector).into()), tail)
+                }
+                ["block", x, y, z, tail @ ..] => (
+                    ExecuteDataTarget::Block(ExecutePosition {
+                        x: ExecuteCoordinate::parse(x)?,
+                        y: ExecuteCoordinate::parse(y)?,
+                        z: ExecuteCoordinate::parse(z)?,
+                    }),
+                    tail,
+                ),
+                _ => return Err("Expected a data target and path".into()),
+            };
+            let (path, scale) = match tail {
+                [path] => (*path, None),
+                [path, raw_scale] => (
+                    *path,
+                    Some(
+                        raw_scale
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .ok_or("Invalid data get scale")?,
+                    ),
+                ),
                 _ => return Err("Expected a data target and path".into()),
             };
             let data = execute_read_data(source, &target)?.ok_or("No data target found")?;
-            return execute_data_result(&ExecuteNbtPath::parse(path)?, &data);
+            return execute_data_result(&ExecuteNbtPath::parse(path)?, &data, scale);
         }
         _ => {}
     }
@@ -4038,11 +4066,19 @@ fn execute_run_scoreboard(
     Ok(result)
 }
 
-fn execute_data_result(path: &ExecuteNbtPath, data: &ExecTag) -> Result<i32, String> {
+fn execute_data_result(
+    path: &ExecuteNbtPath,
+    data: &ExecTag,
+    scale: Option<f64>,
+) -> Result<i32, String> {
     let values = path.get(data);
     let [value] = values.as_slice() else {
         return Err("Expected one NBT value".into());
     };
+    if let Some(factor) = scale {
+        let num = execute_nbt_number(value.as_ref()).ok_or("Expected a numeric NBT value")?;
+        return Ok((num * factor).floor() as i32);
+    }
     Ok(match value.as_ref() {
         ExecTag::List(_, values) => values.len() as i32,
         ExecTag::Compound(values) => values.len() as i32,

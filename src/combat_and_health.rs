@@ -5968,6 +5968,29 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     if etype_is(m.etype, "enderman") {
         return ArrowStrike::Enderman;
     }
+    // Vanilla `Shulker.hurt`: a closed shulker (`peek == 0`) rejects any
+    // `AbstractArrow` projectile and takes the deflect branch (`hurt == false`).
+    if etype_is(m.etype, "shulker") {
+        let closed = lk(live_mob_states())
+            .get(&m.eid)
+            .and_then(|st| match &st.behavior {
+                Some(MobBehaviorState::Shulker(shulker)) => Some(shulker.rejects_projectile()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&format!("e:{}", m.eid))
+                    .and_then(|tag| tag.get("Peek"))
+                    .and_then(data_nbt_f64)
+                    .unwrap_or(0.0)
+                    <= 0.0
+            });
+        if closed {
+            return ArrowStrike::Failed;
+        }
+    }
     let (mx, my, mz, ..) = *lk(&m.pos);
     let kind = match a.kind {
         0 | 2 => BossHit::Arrow,
@@ -9753,6 +9776,10 @@ pub(crate) fn apply_mob_damage(
             ArmorStandDamage::Damage => damage,
             ArmorStandDamage::Kill => (*lk(&mob.hp)).max(damage),
         }
+    } else if etype_is(mob.etype, "end_crystal") {
+        // Vanilla `EndCrystal.hurt`: any accepted non-zero damage immediately
+        // destroys the crystal (and `kill_mob` detonates it at power 6.0).
+        (*lk(&mob.hp)).max(damage)
     } else {
         damage
     };

@@ -15055,7 +15055,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         );
                         format!("Chunk [{}, {}] in {dim_id} is marked for force loading", chunk.0, chunk.1)
                     } else {
-                        record_command_result(0);
                         command_feedback_translate(
                             "commands.forceload.query.failure",
                             vec![
@@ -16214,6 +16213,7 @@ fn command_reply_is_error(reply: &str) -> bool {
         "failed",
         "error",
         "permission",
+        "is not marked for force loading",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

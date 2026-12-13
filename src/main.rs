@@ -16684,6 +16684,21 @@ fn liquid_wakes_on_neighbour_change(
 }
 
 fn fluid_from_block(st: u32) -> Option<flowing_fluid::Fluid> {
+    if let Some(reg) = crate::block_registry::breg() {
+        if let Some(lvl) = fluid_cell_level(reg, st, "minecraft:water") {
+            return Some(flowing_fluid::Fluid {
+                kind: flowing_fluid::Kind::Water,
+                level: lvl as u8,
+            });
+        }
+        if let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") {
+            return Some(flowing_fluid::Fluid {
+                kind: flowing_fluid::Kind::Lava,
+                level: lvl as u8,
+            });
+        }
+        return None;
+    }
     if (80..=95).contains(&st) {
         Some(flowing_fluid::Fluid {
             kind: flowing_fluid::Kind::Water,
@@ -25280,7 +25295,6 @@ fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
         let is_kelp = matches!(qname, "minecraft:kelp" | "minecraft:kelp_plant");
         let loses = neighbor_loses_support(reg, state, toward, support)
             || (qname == "minecraft:sugar_cane"
-                && toward == 0
                 && !sugar_cane_can_survive(reg, dim, q.0, q.1, q.2))
             || (qname == "minecraft:cactus"
                 && !cactus_can_survive(reg, dim, q.0, q.1, q.2))
