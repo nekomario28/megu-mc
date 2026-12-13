@@ -8568,6 +8568,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 Err(e) => return e,
             };
             let val = attr_effective_of(&key, &attr) * scale;
+            record_command_result(val as i32);
             command_feedback_translate(
                 "commands.attribute.value.get.success",
                 vec![
@@ -8587,6 +8588,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 Err(e) => return e,
             };
             let val = attr_base_of(&key, &attr) * scale;
+            record_command_result(val as i32);
             command_feedback_translate(
                 "commands.attribute.base_value.get.success",
                 vec![
@@ -8610,6 +8612,18 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 .entry(key.clone())
                 .or_default()
                 .insert(attr.clone(), value);
+            if attr == "generic.max_health" {
+                let eff_max = (attr_effective_of(&key, &attr) as f32).max(1.0);
+                if let Some(eid) = key.strip_prefix("e:").and_then(|s| s.parse::<i32>().ok()) {
+                    let mob = lk(mobs()).iter().find(|m| m.eid == eid).cloned();
+                    if let Some(mob) = mob {
+                        let mut hp = lk(&mob.hp);
+                        if *hp > eff_max {
+                            *hp = eff_max;
+                        }
+                    }
+                }
+            }
             broadcast_attr(target, value);
             command_feedback_translate(
                 "commands.attribute.base_value.set.success",
@@ -8697,10 +8711,11 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 .and_then(|m| m.get(&attr))
                 .and_then(|m| m.get(*id))
             {
-                Some((amount, _)) => format!(
-                    "Value of modifier {id} on attribute {aname} for entity {who} is {}",
-                    amount * scale
-                ),
+                Some((amount, _)) => {
+                    let val = amount * scale;
+                    record_command_result(val as i32);
+                    format!("Value of modifier {id} on attribute {aname} for entity {who} is {val}")
+                }
                 None => {
                     format!("Attribute {aname} on entity {who} has no modifier {id}")
                 }

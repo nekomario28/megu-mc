@@ -1033,15 +1033,21 @@ pub(super) fn apply_effect_death_at(
     }
     // Cobwebs only take over open cells; the air check is the conservative
     // core of vanilla's `canBeReplaced` and never overwrites another block.
-    if let Some(web) = name_to_state("cobweb") {
-        for (dx, dy, dz) in weaving_on_death_cobweb_offsets(seed, summary.has_weaving) {
-            let (bx, by, bz) = (
-                x.floor() as i32 + dx,
-                y.floor() as i32 + dy,
-                z.floor() as i32 + dz,
-            );
-            if block_at_dim(dim, bx, by, bz) == 0 {
-                set_block_dim(dim, bx, by, bz, web);
+    // Vanilla `WeavingMobEffect.onMobRemoved`: non-player mobs require
+    // `gamerule mobGriefing true` to place cobwebs on death.
+    let allow_weaving_cobwebs = GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0
+        || client_snapshot().iter().any(|c| c.eid == eid);
+    if allow_weaving_cobwebs {
+        if let Some(web) = name_to_state("cobweb") {
+            for (dx, dy, dz) in weaving_on_death_cobweb_offsets(seed, summary.has_weaving) {
+                let (bx, by, bz) = (
+                    x.floor() as i32 + dx,
+                    y.floor() as i32 + dy,
+                    z.floor() as i32 + dz,
+                );
+                if block_at_dim(dim, bx, by, bz) == 0 {
+                    set_block_dim(dim, bx, by, bz, web);
+                }
             }
         }
     }

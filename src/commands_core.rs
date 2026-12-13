@@ -2880,11 +2880,13 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                             1.0,
                         );
                         if delta > 0.0 {
-                            // `LivingEntity.heal` caps at max health and is a
-                            // no-op on a dead mob.
-                            let max = entity_spec_by_id(mob.etype)
-                                .map(|spec| spec.max_health)
-                                .unwrap_or(20.0);
+                            // `LivingEntity.heal` caps at effective `generic.max_health`
+                            // and is a no-op on a dead mob.
+                            let max = (attr_effective_of(
+                                &format!("e:{}", mob.eid),
+                                "generic.max_health",
+                            ) as f32)
+                                .max(1.0);
                             let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
                             if *hp > 0.0 {
                                 *hp = (*hp + delta).min(max);

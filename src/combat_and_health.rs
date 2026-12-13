@@ -9725,6 +9725,20 @@ pub(crate) fn apply_mob_damage(
     if damage <= 0.0 {
         return None;
     }
+    // Vanilla `Entity.isInvulnerableTo`: `Invulnerable:1b` blocks all damage
+    // except `#minecraft:bypasses_invulnerability` (e.g. `out_of_world`, `generic_kill`).
+    if !damage_source_flags(source).bypasses_invulnerability {
+        let invuln = data_entity_extras()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("e:{}", mob.eid))
+            .and_then(|tag| tag.get("Invulnerable"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0);
+        if invuln {
+            return None;
+        }
+    }
     let damage = if etype_is(mob.etype, "armor_stand") {
         match armor_stand_damage_disposition(source) {
             ArmorStandDamage::Immune => return None,

@@ -509,7 +509,6 @@ fn mob_apply_fall_landing(
             .is_some_and(|rows| rows.iter().any(|e| e.id == sf_id && e.left > 0))
     });
     if resets_fall
-        || GR_FALL_DAMAGE.load(Ordering::Relaxed) == 0
         || mob_block_resets_fall_distance(feet)
         || mob_block_resets_fall_distance(support)
         || mob_fall_damage_immune(m.etype)
@@ -10578,12 +10577,45 @@ fn commit_live_mob_dimension(
                 }
             }
         } else {
-            // Preserve `vel[1]` so dry-air `mob_gravity_step` integrates
-            // Vanilla's accelerating fall (`vy = (vy - 0.08) * 0.98`) across
-            // ticks instead of resetting downward speed every tick.
-            let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
-            vel[0] = 0.0;
-            vel[2] = 0.0;
+            // Preserve `vel[1]` for dry-air `mob_gravity_step` and integrate
+            // horizontal knockback velocity (`vel[0]`, `vel[2]`) with Vanilla's
+            // air drag (0.91) / ground friction (0.546) so wind-burst and
+            // explosion impulses carry mobs across ticks.
+            let (vx, vz) = {
+                let vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                (vel[0], vel[2])
+            };
+            if vx.abs() > 0.003 || vz.abs() > 0.003 {
+                let (w, h) = mob_dimensions(m.etype);
+                let on_ground = mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2);
+                let (next, _) = step_entity_move_dim(
+                    dim,
+                    [mp.0, mp.1, mp.2],
+                    w,
+                    h,
+                    [vx, 0.0, vz],
+                    on_ground,
+                    0.6,
+                );
+                let moved = (next[0] - mp.0).abs() > 1e-6 || (next[2] - mp.2).abs() > 1e-6;
+                mp.0 = next[0];
+                mp.2 = next[2];
+                let drag = if on_ground { 0.546 } else { 0.91 };
+                let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                vel[0] = if (vx * drag).abs() < 0.003 { 0.0 } else { vx * drag };
+                vel[2] = if (vz * drag).abs() < 0.003 { 0.0 } else { vz * drag };
+                if moved {
+                    let (x, y, z, yaw, pitch) = *mp;
+                    let grounded = mob_has_support_dim(dim, m.etype, x, y, z);
+                    broadcast_seen(m.eid, |_| {
+                        (0x70, entity_teleport(m.eid, x, y, z, yaw, pitch, grounded))
+                    });
+                }
+            } else {
+                let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                vel[0] = 0.0;
+                vel[2] = 0.0;
+            }
         }
         let submerged = mob_env.submerged_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
             mob_drowning_submerged_dim(dim, m.etype, mp.0, mp.1, mp.2)
@@ -10600,7 +10632,7 @@ fn commit_live_mob_dimension(
             {
                 damage += 1.0;
             }
-            if !mob_fire_immune(m.etype) && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+            if !mob_fire_immune(m.etype) {
                 if in_lava {
                     damage += 4.0;
                 } else if reg.name_of(feet_state) == "minecraft:lava_cauldron" {
@@ -10643,9 +10675,7 @@ fn commit_live_mob_dimension(
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;
             } else if *air > 0 {
                 *air -= 1;
-            } else if tick.is_multiple_of(server_ticks(20))
-                && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
-            {
+            } else if tick.is_multiple_of(server_ticks(20)) {
                 damage += 2.0;
             }
         } else if !etype_any(
@@ -10689,9 +10719,7 @@ fn commit_live_mob_dimension(
                 // keeps air supply intact and prevents drowning damage.
             } else if *air > 0 {
                 *air -= 1;
-            } else if tick.is_multiple_of(server_ticks(20))
-                && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
-            {
+            } else if tick.is_multiple_of(server_ticks(20)) {
                 damage += 2.0;
             }
         }
@@ -10783,7 +10811,7 @@ fn commit_live_mob_dimension(
             if extinguished {
                 sync_entity_fire_flag(m.eid, false);
             }
-            if fire_damage && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
+            if fire_damage {
                 damage += 1.0;
             }
         }
@@ -10857,7 +10885,6 @@ fn commit_live_mob_dimension(
             next
         };
         if tick.is_multiple_of(server_ticks(40))
-            && GR_FREEZE_DAMAGE.load(Ordering::Relaxed) != 0
             && !freeze_immune
             && in_powder_snow
             && frozen_ticks >= server_ticks(140) as u32

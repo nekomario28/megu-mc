@@ -1887,7 +1887,31 @@ class DifferentialTest(unittest.TestCase):
             "mob_jump_boost_raises_safe_fall_distance_wire",
             "mob_with_levitation_rises_upward_wire",
             "mob_with_oozing_spawns_slimes_on_death_wire",
-            "mob_with_weaving_places_cobweb_on_death_wire"])
+            "mob_with_weaving_places_cobweb_on_death_wire",
+            "gamerule_fall_damage_false_negates_mob_fall_damage_wire",
+            "gamerule_fire_damage_false_negates_mob_lava_damage_wire",
+            "gamerule_drowning_damage_false_negates_mob_drowning_wire",
+            "gamerule_freeze_damage_false_negates_mob_freeze_damage_wire",
+            "gamerule_mob_griefing_false_blocks_weaving_cobweb_wire",
+            "gamerule_do_mob_loot_false_suppresses_mob_drops_wire",
+            "dispenser_equips_armor_chestplate_on_armor_stand_wire",
+            "hopper_pulls_only_result_slot_from_furnace_bottom_wire",
+            "hopper_pulls_empty_bucket_from_furnace_fuel_slot_wire",
+            "hopper_pushes_into_brewing_stand_top_and_side_wire",
+            "dispenser_equips_zombie_head_on_armor_stand_wire",
+            "dropper_drops_item_into_air_when_no_container_wire",
+            "mob_with_wind_charged_bursts_on_death_wire",
+            "zombie_and_skeleton_do_not_burn_in_rain_wire",
+            "cave_spider_immune_to_poison_effect_wire",
+            "mob_in_cobweb_negates_fall_damage_wire",
+            "mob_landing_on_slime_block_negates_fall_damage_wire",
+            "mob_landing_on_pointed_dripstone_takes_double_fall_damage_wire",
+            "attribute_max_health_caps_and_heals_mob_wire",
+            "attribute_scale_base_set_and_store_score_wire",
+            "damage_command_in_fire_vs_out_of_world_on_blaze_wire",
+            "invulnerable_mob_immune_to_generic_but_hurt_by_out_of_world_wire",
+            "scoreboard_players_operation_arithmetic_and_swap_wire",
+            "execute_store_result_score_captures_entity_count_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1896,12 +1920,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 380)
-        self.assertEqual(report["total"], 380)
+        self.assertEqual(report["matched"], 404)
+        self.assertEqual(report["total"], 404)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 380, repr(report["results"]))
+        self.assertEqual(report["matched"], 404, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1919,7 +1943,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 376)
+        self.assertEqual(report["matched"], 400)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
