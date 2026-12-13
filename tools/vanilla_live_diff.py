@@ -23373,6 +23373,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vanilla_edge_suite_67_91 import build_scenarios_67_91 as _build_scenarios_67_91
 SCENARIOS.extend(_build_scenarios_67_91(_play, _edge_run_for_key))
+from vanilla_edge_suite_92_116 import build_scenarios_92_116 as _build_scenarios_92_116
+SCENARIOS.extend(_build_scenarios_92_116(_play, _edge_run_for_key))
 
 FLOAT_TOL = 1e-3
 

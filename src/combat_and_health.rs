@@ -5204,10 +5204,36 @@ fn mob_natural_armor(etype: i64) -> f64 {
 /// Resolve the four armor slots through the same item rows and explicit
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
-    let base_armor = mob_natural_armor(mob.etype);
+    let key = format!("e:{}", mob.eid);
+    let has_armor_attr = lk(attrs())
+        .get(&key)
+        .is_some_and(|m| m.contains_key("generic.armor"))
+        || attr_modifiers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|m| m.contains_key("generic.armor"));
+    let base_armor = if has_armor_attr {
+        attr_effective_of(&key, "generic.armor")
+    } else {
+        mob_natural_armor(mob.etype)
+    };
+    let has_tough_attr = lk(attrs())
+        .get(&key)
+        .is_some_and(|m| m.contains_key("generic.armor_toughness"))
+        || attr_modifiers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|m| m.contains_key("generic.armor_toughness"));
+    let base_toughness = if has_tough_attr {
+        attr_effective_of(&key, "generic.armor_toughness")
+    } else {
+        0.0
+    };
     let equipment = lk(mob_equipment());
     let Some(eq) = equipment.get(&mob.eid) else {
-        return (base_armor, 0.0);
+        return (base_armor, base_toughness);
     };
     let slot_rows = [
         (EquipmentSlot::Feet, ItemAttrSlotGroup::Feet),
@@ -5227,7 +5253,7 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         owned.iter().map(|(group, stack)| (*group, stack)).collect();
     (
         apply_item_attribute_modifiers(base_armor, &pairs, ATTR_ARMOR),
-        apply_item_attribute_modifiers(0.0, &pairs, ATTR_ARMOR_TOUGHNESS),
+        apply_item_attribute_modifiers(base_toughness, &pairs, ATTR_ARMOR_TOUGHNESS),
     )
 }
 

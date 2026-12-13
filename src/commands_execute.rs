@@ -2713,7 +2713,10 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 ExecTag::Int(i32::from(held)),
             );
             let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
-            fields.insert(NbtString::text("Inventory"), stacks_to_items_nbt(&inv));
+            fields.insert(
+                NbtString::text("Inventory"),
+                stacks_to_items_nbt(&playerdata_slots_to_vanilla(&inv)),
+            );
             let held_slot = 36 + held.clamp(0, 8);
             if let Some(sel_tag) = inv
                 .get(&held_slot)

@@ -3619,7 +3619,37 @@ fn clear_item_filter(arg: &str) -> Result<(i64, Vec<ClearCompTest>), String> {
     };
     let mut tests = Vec::new();
     if let Some(body) = predicate {
-        for part in body.split(',') {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut start = 0usize;
+        for (i, ch) in body.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&body[start..]);
+        for part in parts {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -3692,6 +3722,18 @@ fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
                         (Some(id), Ok(lvl)) => have.contains(&(id, lvl)),
                         _ => false,
                     }
+                })
+            }
+            "custom_data" => {
+                let mut reader = brigadier::StringReader::new(value);
+                let Some(pattern) = execute_read_snbt(&mut reader, 0) else {
+                    return false;
+                };
+                comp_get(&stack.2, COMP_CUSTOM_DATA).is_some_and(|data| {
+                    let mut rest = data;
+                    crate::nbt::read_network_nbt(&mut rest)
+                        .ok()
+                        .is_some_and(|stored| execute_nbt_matches(&pattern, &stored))
                 })
             }
             _ => present(key),
@@ -4995,6 +5037,20 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
 }
 
 fn scoreboard_holders(holder: &str, source: Option<&Arc<Client>>) -> Vec<String> {
+    if holder == "*" {
+        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = board
+            .scores
+            .values()
+            .flat_map(|entries| entries.keys().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if names.is_empty() {
+            names = Vec::new();
+        }
+        return names;
+    }
     if holder.starts_with('@') {
         let (x, y, z) = source.map_or((0.0, 0.0, 0.0), |c| {
             let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -15241,13 +15297,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             Err(_) => return format!("usage: /gamerule {canonical} <int>") }
                     }
                 };
-                // `spawnChunkRadius` is the only bounded int rule: vanilla registers
-                // it as `IntegerValue(2, 0, 32)` and clamps on read.
-                let value = if id == megu_core::gamerules::GameruleId::SpawnChunkRadius {
-                    megu_core::gamerules::clamp_spawn_chunk_radius(value)
-                } else {
-                    value
-                };
+                // `spawnChunkRadius` is registered in Vanilla 1.21.1 with
+                // `IntegerArgumentType.integer(0, 32)`, which rejects values
+                // outside `0..=32` instead of silently clamping.
+                if id == megu_core::gamerules::GameruleId::SpawnChunkRadius
+                    && !(0..=32).contains(&value)
+                {
+                    return format!(
+                        "Invalid spawnChunkRadius: must be between 0 and 32, found {value}"
+                    );
+                }
                 gamerule_atomic_store(canonical, value);
                 rules.insert(canonical, value);
                 note_world_persist_dirty();
@@ -16336,6 +16395,10 @@ fn command_reply_is_error(reply: &str) -> bool {
         "no entity",
         "no item",
         "no block",
+        "no advancement",
+        "no new recipes",
+        "no recipes",
+        "not riding",
         "not found",
         "outside the world",
         "too many ",
@@ -20030,13 +20093,13 @@ mod stage12_lane1_gamerule_tests {
             run(&ctx, "/gamerule randomTickSpeed"),
             "Gamerule randomTickSpeed is currently set to: 17"
         );
-        assert_eq!(
-            run(&ctx, "/gamerule spawnChunkRadius 99"),
-            "Gamerule spawnChunkRadius is now set to: 32"
+        assert!(
+            command_reply_is_error(&run(&ctx, "/gamerule spawnChunkRadius 99")),
+            "out-of-range spawnChunkRadius must be rejected"
         );
         assert_eq!(
             run(&ctx, "/gamerule spawnChunkRadius"),
-            "Gamerule spawnChunkRadius is currently set to: 32"
+            "Gamerule spawnChunkRadius is currently set to: 2"
         );
         run(&ctx, "/gamerule randomTickSpeed 3");
         run(&ctx, "/gamerule spawnChunkRadius 2");

@@ -130,7 +130,7 @@ const META_SERIALIZER_REGISTRATION: &[(u8, &str)] = &[
     (25, "OptionalGlobalPos"),
     (META_SERIALIZER_PAINTING_VARIANT, "PaintingVariant"),
     (27, "SnifferState"),
-    (28, "ArmadilloState"),
+    (META_SERIALIZER_ARMADILLO_STATE, "ArmadilloState"),
     (META_SERIALIZER_VECTOR3, "Vector3"),
     (META_SERIALIZER_QUATERNION, "Quaternion"),
 ];
@@ -429,6 +429,8 @@ const META_FIELD_TABLE: &[(u8, u8)] = &[
     // and rotation `int` at 9.
     (8, META_SERIALIZER_ITEM_STACK),
     (9, META_SERIALIZER_INT),
+    // Armadillo state at 17 (`armadillo_state` serializer 28).
+    (17, META_SERIALIZER_ARMADILLO_STATE),
 ];
 
 /// A complete `set_entity_data` body: the entity id, each entry's
