@@ -792,7 +792,7 @@ impl ExecuteSource {
             entities
                 .iter()
                 .map(|entity| {
-                    brigadier::SelectorNbt::parse(&execute_tag_snbt(&execute_entity_data(entity)))
+                    brigadier::SelectorNbt::parse(&execute_tag_snbt(&data_entity_root(entity)))
                         .ok()
                 })
                 .collect()
@@ -3070,7 +3070,7 @@ fn execute_read_data(
         ExecuteDataTarget::Entity(target) => {
             let selected = source.select(target)?;
             match selected.as_slice() {
-                [entity] => Some(execute_entity_data(entity)),
+                [entity] => Some(data_entity_root(entity)),
                 [] => actors().lock().unwrap_or_else(|e| e.into_inner()).get(target).map(|actor| {
                     execute_nbt_compound([(
                         "Inventory",

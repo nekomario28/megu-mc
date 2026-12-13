@@ -4280,7 +4280,12 @@ fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
         ("commands.worldborder.set.grow" | "commands.worldborder.set.shrink", [size, seconds]) => {
             format!("Resizing the world border to {size} blocks over {seconds} seconds")
         }
-        ("commands.worldborder.get", [size]) => format!("The world border is {size} blocks wide"),
+        ("commands.worldborder.get", [size]) => {
+            if let Ok(v) = size.parse::<f64>() {
+                record_command_result(v.round() as i32);
+            }
+            format!("The world border is {size} blocks wide")
+        }
         ("commands.worldborder.center.success", [x, z]) => {
             format!("Set the world border center to {x}, {z}")
         }

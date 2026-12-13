@@ -1911,7 +1911,31 @@ class DifferentialTest(unittest.TestCase):
             "damage_command_in_fire_vs_out_of_world_on_blaze_wire",
             "invulnerable_mob_immune_to_generic_but_hurt_by_out_of_world_wire",
             "scoreboard_players_operation_arithmetic_and_swap_wire",
-            "execute_store_result_score_captures_entity_count_wire"])
+            "execute_store_result_score_captures_entity_count_wire",
+            "mob_silent_and_no_gravity_nbt_preserved_wire",
+            "mob_glowing_effect_give_and_clear_wire",
+            "mob_regeneration_heals_over_time_wire",
+            "mob_wither_effect_damages_and_kills_mob_wire",
+            "mob_poison_effect_stops_at_1hp_never_kills_wire",
+            "mob_tags_add_select_and_remove_wire",
+            "worldborder_set_and_get_store_score_wire",
+            "time_query_daytime_and_day_store_score_wire",
+            "difficulty_peaceful_despawns_hostile_keeps_passive_wire",
+            "gamerule_do_daylight_cycle_false_freezes_daytime_wire",
+            "clone_masked_preserves_dest_under_air_wire",
+            "fill_replace_only_swaps_target_block_wire",
+            "sticky_piston_extends_and_retracts_stone_wire",
+            "piston_cannot_push_obsidian_wire",
+            "slime_block_pushed_by_piston_carries_adjacent_block_wire",
+            "observer_detects_block_placement_triggers_dropper_wire",
+            "comparator_subtract_mode_computes_difference_wire",
+            "tnt_ignited_by_redstone_explodes_dirt_wire",
+            "data_modify_storage_append_and_get_wire",
+            "data_remove_storage_key_clears_entry_wire",
+            "execute_if_score_comparisons_lt_gt_eq_wire",
+            "execute_as_at_checks_block_under_entity_wire",
+            "item_replace_block_container_sets_slot_wire",
+            "item_replace_entity_armor_stand_head_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1920,12 +1944,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 404)
-        self.assertEqual(report["total"], 404)
+        self.assertEqual(report["matched"], 428)
+        self.assertEqual(report["total"], 428)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 404, repr(report["results"]))
+        self.assertEqual(report["matched"], 428, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1943,7 +1967,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 400)
+        self.assertEqual(report["matched"], 424)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)

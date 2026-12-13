@@ -554,6 +554,13 @@ fn mob_gravity_step(
     m: &Arc<Mob>,
     mp: &mut (f64, f64, f64, f32, f32),
 ) -> Option<((i32, i32, i32), f32)> {
+    // Vanilla `Entity.isNoGravity`: mobs with `NoGravity:1b` skip gravity
+    // and fall-distance accumulation.
+    if mob_has_no_gravity(m.eid) {
+        lk(&m.vel)[1] = 0.0;
+        mob_reset_fall_distance(m.eid);
+        return None;
+    }
     // Vanilla 1.21.1 `LivingEntity.travel`: Levitation overrides gravity and
     // lifts the mob at `(0.05 * (amp + 1) - vy) * 0.2`, resetting fall distance.
     if let Some(lev_amp) = mob_effect_amplifier(m.eid, "levitation") {
