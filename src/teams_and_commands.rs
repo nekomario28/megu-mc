@@ -4899,6 +4899,14 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             let normalized = match value {
                 ExecTag::String(raw) => match raw.to_utf8() {
                     Ok(text) => {
+                        if let ExecuteEntity::Mob(mob) = entity {
+                            let plain = component_literal_text(&text);
+                            mob_custom_names()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(mob.eid, plain.clone());
+                            broadcast_mob_custom_name(mob.eid, &plain);
+                        }
                         let canonical = match crate::json::jparse(text.as_bytes()) {
                             Some(crate::json::J::Obj(entries)) if entries.len() == 1 => {
                                 match entries.first() {

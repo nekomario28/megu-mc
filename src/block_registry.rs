@@ -1536,7 +1536,8 @@ impl BReg {
                 | "minecraft:red_sand"
                 | "minecraft:gravel"
                 | "minecraft:suspicious_sand"
-                | "minecraft:suspicious_gravel" => B_FALLING,
+                | "minecraft:suspicious_gravel"
+                | "minecraft:dragon_egg" => B_FALLING,
                 n if n.ends_with("_concrete_powder") => B_FALLING,
                 _ => B_NONE,
             });
