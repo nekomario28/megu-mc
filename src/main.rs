@@ -20095,14 +20095,11 @@ fn dim_lava_tick(dim: DimId) {
     let Some(reg) = breg() else {
         return;
     };
+    let ultra_warm = dim_ultrawarm(dim);
+    let lava_delay = server_ticks(u64::from(flowing_fluid::lava_tick_delay(ultra_warm)));
     for (x, y, z) in due {
         if !region.is_warm(x, z) || !sched_ready_dim(dim, x, y, z) {
-            requeue_fluid_dim(
-                dim_lava_queues(),
-                dim,
-                (x, y, z),
-                server_ticks(FLUID_TICK_GT),
-            );
+            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
         let st = block_at_dim(dim, x, y, z);
@@ -20127,12 +20124,7 @@ fn dim_lava_tick(dim: DimId) {
                 note_block_update_dim(dim, x, y - 1, z, stone);
             }
             sched_result_dim(dim, x, y, z, true);
-            requeue_fluid_dim(
-                dim_lava_queues(),
-                dim,
-                (x, y, z),
-                server_ticks(FLUID_TICK_GT),
-            );
+            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
         if water_intoable(below) {
@@ -20144,35 +20136,19 @@ fn dim_lava_tick(dim: DimId) {
                 }
             }
             sched_result_dim(dim, x, y, z, true);
-            requeue_fluid_dim(
-                dim_lava_queues(),
-                dim,
-                (x, y, z),
-                server_ticks(FLUID_TICK_GT),
-            );
+            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
         if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
             sched_result_dim(dim, x, y, z, false);
-            requeue_fluid_dim(
-                dim_lava_queues(),
-                dim,
-                (x, y, z),
-                server_ticks(FLUID_TICK_GT),
-            );
+            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
-        let ultra_warm = dim_ultrawarm(dim);
         let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
         let next_lvl = lvl + drop_off;
         if next_lvl > 7 || (8..=15).contains(&lvl) {
             sched_result_dim(dim, x, y, z, false);
-            requeue_fluid_dim(
-                dim_lava_queues(),
-                dim,
-                (x, y, z),
-                server_ticks(FLUID_TICK_GT),
-            );
+            requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
         let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
@@ -20202,12 +20178,7 @@ fn dim_lava_tick(dim: DimId) {
             }
         }
         sched_result_dim(dim, x, y, z, spread);
-        requeue_fluid_dim(
-            dim_lava_queues(),
-            dim,
-            (x, y, z),
-            server_ticks(FLUID_TICK_GT),
-        );
+        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
     }
 }
 
@@ -20264,16 +20235,19 @@ fn dim_hopper_tick(dim: DimId) {
 }
 
 /// Water + hoppers for every non-Overworld dimension; lava joins on its
-/// `FLUID_TICK_GT` cadence just like the Overworld stage.
+/// dimension-specific cadence (`lava_tick_delay(ultrawarm)`: 10 GT in the
+/// Nether, 30 GT otherwise).
 fn dim_fluid_hopper_tick() {
-    let lava_period = server_ticks(FLUID_TICK_GT);
-    let lava_now = TICK_IDX.load(Ordering::Relaxed).is_multiple_of(lava_period);
+    let tick_idx = TICK_IDX.load(Ordering::Relaxed);
     for dim in DimId::all_registered() {
         if dim == DimId::Overworld {
             continue;
         }
         dim_water_tick(dim);
-        if lava_now {
+        let lava_period = server_ticks(u64::from(flowing_fluid::lava_tick_delay(
+            dim_ultrawarm(dim),
+        )));
+        if tick_idx.is_multiple_of(lava_period) {
             dim_lava_tick(dim);
         }
         dim_hopper_tick(dim);
@@ -24156,6 +24130,41 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
             }
         }
     }
+    if placed_name == "minecraft:scaffolding" {
+        let cur_state = block_at_dim(dim, wx, wy, wz);
+        if reg.name_of(cur_state) == "minecraft:scaffolding" {
+            let new_dist = scaffolding_distance(reg, dim, wx, wy, wz);
+            if new_dist >= 7 {
+                let waterlogged =
+                    reg.get_prop(cur_state, "waterlogged").as_deref() == Some("true");
+                let repl = if waterlogged {
+                    reg.state_of("minecraft:water", None)
+                } else {
+                    0
+                };
+                if set_block_if_dim(dim, wx, wy, wz, repl, Some(cur_state)) {
+                    note_block_update_dim(dim, wx, wy, wz, block_at_dim(dim, wx, wy, wz));
+                    if let Some(item) = reg
+                        .block_drop(cur_state)
+                        .filter(|_| GR_DO_TILE_DROPS.load(Ordering::Relaxed) != 0)
+                    {
+                        drop_spawn_scattered(
+                            dim,
+                            wx as f64 + 0.5,
+                            wy as f64 + 0.5,
+                            wz as f64 + 0.5,
+                            item,
+                            1,
+                            Vec::new(),
+                            0,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn place_block_dim(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
@@ -24376,18 +24385,38 @@ fn falling_tick() {
             // Revalidate and replace the landing cell atomically: a connection thread can
             // place a block after the check, and `set_block` would overwrite it.
             let current = block_at_dim(dim, bx, top, bz);
+            let support_state = block_at_dim(dim, bx, top - 1, bz);
+            let half_height_support = breg().is_some_and(|reg| {
+                let mut boxes = reg.collision_boxes(support_state);
+                if let Some((_, hi)) = boxes.next() {
+                    let mut max_y = hi[1];
+                    for (_, bmax) in boxes {
+                        if bmax[1] > max_y {
+                            max_y = bmax[1];
+                        }
+                    }
+                    max_y <= 0.5
+                } else {
+                    false
+                }
+            });
             let landed_state = breg()
                 .map(|reg| falling_land_state(reg, place_state, current))
                 .unwrap_or(place_state);
-            if fallable_state(current)
+            if !half_height_support
+                && fallable_state(current)
                 && set_block_if_dim(dim, bx, top, bz, landed_state, Some(current))
             {
                 note_block_update_dim(dim, bx, top, bz, landed_state);
                 clear_entity_dim(fa.eid);
                 broadcast_seen_destroy(fa.eid);
-            } else if breg().is_some_and(|reg| reg.collision_boxes(current).next().is_none()) {
-                // Non-solid non-replaceable cell (e.g., torch, rail, button): vanilla
-                // crushes the falling block into an item drop instead of placing it.
+            } else if half_height_support
+                || breg().is_some_and(|reg| reg.collision_boxes(current).next().is_none())
+            {
+                // Non-solid non-replaceable cell (e.g., torch, rail, button) or half-height
+                // support block (e.g., bottom slab, carpet, daylight detector where
+                // `max_y <= 0.5`): vanilla crushes the falling block into an item drop
+                // instead of placing it.
                 if let Some(item) = block_drop(place_state).filter(|_| gr_do_entity_drops()) {
                     drop_spawn_scattered(
                         dim,

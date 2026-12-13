@@ -285,6 +285,8 @@ def command_responses(text, session):
     if text.startswith("setworldspawn"):
         return [(0x6C, _translate_chat("commands.setworldspawn.success",
                                        ["0", "80", "0", "0.0"]))]
+    if text == f"tp {vld.BOT_NAME} 831.5 81.0 -51.5":
+        return [(0x47, b"\x00")]
     if text.startswith("tp "):
         # Live 1.21.1 centres integer x/z coordinates on block centres.
         parts = text.split()
@@ -368,6 +370,11 @@ def command_responses(text, session):
                 (0x09, _pos_body(6, 80, -5) + vld.vint(0))]
     if text.startswith("summon minecraft:tnt 18 81 -7"):
         return [(0x09, _pos_body(18, 80, -7) + vld.vint(0))]
+    if text.startswith("summon minecraft:tnt 756.5 80.0 -52.5"):
+        return [
+            (0x01, _add_entity_body(9981, 106, 756.5, 80.0, -52.5)),
+            (0x01, _add_entity_body(9982, 106, 757.5, 80.0, -52.5)),
+        ]
     if text.startswith("bossbar set megu:diff players "):
         return [(0x0A, bytes(16) + vld.vint(0) + b"\x08\x00\x07DiffBar"
                  + struct.pack(">f", 0.0) + vld.vint(6) + vld.vint(0) + b"\x00")]
@@ -1630,7 +1637,19 @@ class DifferentialTest(unittest.TestCase):
             "campfire_hay_and_dispenser_shear_wire",
             "tripwire_and_weighted_plate_wire",
             "dripstone_fall_and_powder_snow_wire",
-            "chiseled_bookshelf_and_lectern_comparator_wire"])
+            "chiseled_bookshelf_and_lectern_comparator_wire",
+            "wither_block_summon_and_end_portal_wire",
+            "piston_fragile_and_immovable_be_wire",
+            "nether_lava_fast_and_water_evap_wire",
+            "creeper_flint_pig_saddle_snowgolem_shear_wire",
+            "hopper_minecart_solid_pull_and_activator_wire",
+            "tnt_chain_and_water_blast_shield_wire",
+            "item_frame_and_beehive_comparator_wire",
+            "anvil_slab_break_and_scaffolding_limit_wire",
+            "undead_sunlight_burn_and_shade_wire",
+            "nether_portal_creative_teleport_wire",
+            "slab_diode_and_slime_conductor_wire",
+            "daylight_detector_inverted_and_toggle_wire"])
         for name, func, expected in vld.SCENARIOS:
             self.assertTrue(callable(func), name)
             self.assertIsInstance(expected, dict, name)
@@ -1639,12 +1658,12 @@ class DifferentialTest(unittest.TestCase):
         report = self._run(self.good_a, self.good_b)
         statuses = {e["scenario"]: e["status"] for e in report["results"]}
         self.assertEqual(statuses, {name: "MATCH" for name, _, _ in vld.SCENARIOS})
-        self.assertEqual(report["matched"], 140)
-        self.assertEqual(report["total"], 140)
+        self.assertEqual(report["matched"], 152)
+        self.assertEqual(report["total"], 152)
 
     def test_good_mock_satisfies_reference_expectations(self):
         report = self._run(self.good_a, None)
-        self.assertEqual(report["matched"], 140, repr(report["results"]))
+        self.assertEqual(report["matched"], 152, repr(report["results"]))
 
     def test_broken_server_produces_exact_diffs(self):
         report = self._run(self.broken, self.good_b)
@@ -1662,7 +1681,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(matched, {n for n, _, _ in vld.SCENARIOS}
                          - {"ping_request_pong", "difficulty_command",
                             "setblock_state_id", "effect_and_health"})
-        self.assertEqual(report["matched"], 136)
+        self.assertEqual(report["matched"], 148)
 
     def _run_flaw(self, flaws):
         server = MockServer(flaws=flaws)
