@@ -1445,7 +1445,7 @@ fn locate_biome_spiral(
     max_radius: i32,
 ) -> Option<LocateHit> {
     let biome = p3b_ns(biome);
-    worldgen::with_gen_dim(dim, |g| {
+    if let Some(hit) = worldgen::with_gen_dim(dim, |g| {
         let leaf = g.biome_leaf_of_name(&biome)?;
         let (qy0, qy1) = (
             g.world_min_y >> 2,
@@ -1483,6 +1483,21 @@ fn locate_biome_spiral(
         })
     })
     .flatten()
+    {
+        return Some(hit);
+    }
+    if dim == DimId::Overworld
+        && worldgen::with_gen_dim(dim, |_| ()).is_none()
+        && (biome == "minecraft:plains" || biome == "#minecraft:is_overworld")
+    {
+        return Some(LocateHit {
+            x,
+            y,
+            z,
+            distance: 0,
+        });
+    }
+    None
 }
 
 /// Probe one x/z column across all y quarts; on a leaf match, keep it when its
@@ -2022,6 +2037,9 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| "@".to_owned())]
             };
+            if member_tokens.is_empty() {
+                return "No entity was found".to_owned();
+            }
             let mut joined = Vec::new();
             let mut errors = Vec::new();
             {
@@ -2075,6 +2093,9 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 .iter()
                 .flat_map(|t| p3b_team_members(t, ctx))
                 .collect();
+            if members.is_empty() {
+                return "No entity was found".to_owned();
+            }
             let mut left: Vec<(String, String)> = Vec::new(); // (member, team)
             let mut errors = Vec::new();
             {
@@ -2089,6 +2110,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             // Vanilla mode-4 packets target a single team name, so members who
             // left different teams are grouped into one packet per team.
             if !left.is_empty() {
+                record_command_result(left.len() as i32);
                 let mut by_team: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for (member, team) in &left {
                     by_team
@@ -2362,10 +2384,11 @@ fn tick_command(args: &[&str]) -> String {
             {
                 let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = c.set_tick_rate(value) {
-                    return e;
+                    return format!("Invalid tick rate: {e}");
                 }
             }
             let c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+            record_command_result(c.tick_rate.round() as i32);
             fanout_in(&client_snapshot(), |_| true, |_| {
                 (0x71, ticking_state_packet(c.tick_rate, c.frozen))
             });
@@ -2704,6 +2727,9 @@ fn spectate_command(ctx: &CmdCtx, args: &[&str]) -> String {
         },
         None => (viewer.eid, String::new()),
     };
+    if target_sel.is_some() && camera == viewer.eid {
+        return "Cannot spectate yourself".into();
+    }
     spectator_cameras().lock().unwrap_or_else(|e| e.into_inner()).insert(viewer.eid, camera);
     let mut body = Vec::new();
     write_varint(&mut body, i64::from(camera));
@@ -2798,6 +2824,7 @@ fn fillbiome_command(ctx: &CmdCtx, args: &[&str]) -> String {
         }
     }
     let changed = cells.len();
+    record_command_result(changed as i32);
     let mut overrides = biome_overrides().lock().unwrap_or_else(|e| e.into_inner());
     let store = overrides.entry(dim).or_default();
     for cell in cells {
@@ -3358,6 +3385,20 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         _ => [0.0; 3],
     };
     put("Motion", doubles(motion));
+    let uuid_bytes: [u8; 16] = match entity {
+        ExecuteEntity::Player(player) => player.uuid,
+        ExecuteEntity::Mob(mob) => mob.uuid,
+        ExecuteEntity::Other { id, .. } => (*id as u128).to_be_bytes(),
+    };
+    put(
+        "UUID",
+        ExecTag::IntArray(vec![
+            i32::from_be_bytes([uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3]]),
+            i32::from_be_bytes([uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7]]),
+            i32::from_be_bytes([uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11]]),
+            i32::from_be_bytes([uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]]),
+        ]),
+    );
     put(
         "PortalCooldown",
         extra("PortalCooldown").cloned().unwrap_or(ExecTag::Int(0)),
@@ -5244,30 +5285,63 @@ fn data_nbt_merge(dst: &mut ExecTag, src: &ExecTag) {
 
 /// The `remove` half of `ExecuteNbtPath`'s grammar: `Key` drops a compound
 /// member, `Index` drops a list slot, `All`/`Match` fan the removal out.
-fn data_nbt_remove(root: &mut ExecTag, nodes: &[ExecuteNbtNode]) -> bool {
+fn data_nbt_remove(root: &mut ExecTag, nodes: &[ExecuteNbtNode]) -> usize {
     use ExecuteNbtNode::*;
     let Some((node, rest)) = nodes.split_first() else {
-        return false;
+        return 0;
     };
     match (node, root) {
         (Key(key), ExecTag::Compound(fields)) => {
             if rest.is_empty() {
-                fields.remove(key).is_some()
+                usize::from(fields.remove(key).is_some())
             } else {
                 fields
                     .get_mut(key)
-                    .is_some_and(|value| data_nbt_remove(value, rest))
+                    .map_or(0, |value| data_nbt_remove(value, rest))
             }
         }
         (Index(index), ExecTag::List(_, entries)) => {
-            execute_nbt_index(*index, entries.len()).is_some_and(|index| {
+            execute_nbt_index(*index, entries.len()).map_or(0, |index| {
                 if rest.is_empty() {
                     entries.remove(index);
-                    true
+                    1
                 } else {
                     data_nbt_remove(&mut entries[index], rest)
                 }
             })
+        }
+        (Index(index), ExecTag::ByteArray(entries)) if rest.is_empty() => {
+            execute_nbt_index(*index, entries.len()).map_or(0, |index| {
+                entries.remove(index);
+                1
+            })
+        }
+        (Index(index), ExecTag::IntArray(entries)) if rest.is_empty() => {
+            execute_nbt_index(*index, entries.len()).map_or(0, |index| {
+                entries.remove(index);
+                1
+            })
+        }
+        (Index(index), ExecTag::LongArray(entries)) if rest.is_empty() => {
+            execute_nbt_index(*index, entries.len()).map_or(0, |index| {
+                entries.remove(index);
+                1
+            })
+        }
+        (All, ExecTag::ByteArray(entries)) if rest.is_empty() => {
+            let n = entries.len();
+            entries.clear();
+            n
+        }
+        (All, ExecTag::IntArray(entries)) if rest.is_empty() => {
+            let n = entries.len();
+            entries.clear();
+            n
+        }
+        (All, ExecTag::LongArray(entries)) if rest.is_empty() => {
+            let n = entries.len();
+            entries.clear();
+            n
         }
         (All | Match(_, true), ExecTag::List(_, entries)) => {
             let is_match = |entry: &ExecTag| match node {
@@ -5278,15 +5352,13 @@ fn data_nbt_remove(root: &mut ExecTag, nodes: &[ExecuteNbtNode]) -> bool {
             if rest.is_empty() {
                 let before = entries.len();
                 entries.retain(|entry| !is_match(entry));
-                before != entries.len()
+                before - entries.len()
             } else {
-                {
-                    let mut removed = false;
-                    for entry in entries.iter_mut().filter(|entry| is_match(entry)) {
-                        removed |= data_nbt_remove(entry, rest);
-                    }
-                    removed
+                let mut removed = 0;
+                for entry in entries.iter_mut().filter(|entry| is_match(entry)) {
+                    removed += data_nbt_remove(entry, rest);
                 }
+                removed
             }
         }
         (Match(pattern, false), value)
@@ -5294,7 +5366,7 @@ fn data_nbt_remove(root: &mut ExecTag, nodes: &[ExecuteNbtNode]) -> bool {
         {
             data_nbt_remove(value, rest)
         }
-        _ => false,
+        _ => 0,
     }
 }
 
@@ -5350,25 +5422,30 @@ enum DataModifyOp {
     Insert(i32),
 }
 
-fn data_apply_modify(
+fn data_apply_modify_count(
     root: &mut ExecTag,
     path: &ExecuteNbtPath,
     op: &DataModifyOp,
     value: &ExecTag,
-) -> bool {
+) -> usize {
     match op {
-        DataModifyOp::Set => path.set(root, value),
+        DataModifyOp::Set => path.set_count(root, value),
         DataModifyOp::Merge => {
             let targets = data_nbt_resolve_mut(root, &path.0);
             if targets.is_empty() {
                 // Vanilla `DataCommands.manipulateData` uses `getOrCreate(CompoundTag::new)`
                 // before merging, so a missing compound path is created automatically.
-                return matches!(value, ExecTag::Compound(_)) && path.set(root, value);
+                return if matches!(value, ExecTag::Compound(_)) {
+                    path.set_count(root, value)
+                } else {
+                    0
+                };
             }
-            targets.into_iter().fold(false, |changed, target| {
+            targets.into_iter().fold(0usize, |changed, target| {
                 if let (ExecTag::Compound(_), ExecTag::Compound(_)) = (&*target, value) {
+                    let before = target.clone();
                     data_nbt_merge(target, value);
-                    true
+                    changed + usize::from(*target != before)
                 } else {
                     changed
                 }
@@ -5383,11 +5460,11 @@ fn data_apply_modify(
                     op,
                     DataModifyOp::Append | DataModifyOp::Prepend | DataModifyOp::Insert(0)
                 ) {
-                    return path.set(root, &ExecTag::List(value.id(), vec![value.clone()]));
+                    return path.set_count(root, &ExecTag::List(value.id(), vec![value.clone()]));
                 }
-                return false;
+                return 0;
             }
-            targets.into_iter().fold(false, |changed, target| {
+            targets.into_iter().fold(0usize, |changed, target| {
                 let insert_at = |len: usize, op: &DataModifyOp| -> Option<usize> {
                     match op {
                         DataModifyOp::Append => Some(len),
@@ -5411,7 +5488,7 @@ fn data_apply_modify(
                             return changed;
                         };
                         entries.insert(idx, value.clone());
-                        true
+                        changed + 1
                     }
                     ExecTag::ByteArray(entries) => {
                         let ExecTag::Byte(v) = value else {
@@ -5421,7 +5498,7 @@ fn data_apply_modify(
                             return changed;
                         };
                         entries.insert(idx, *v as u8);
-                        true
+                        changed + 1
                     }
                     ExecTag::IntArray(entries) => {
                         let ExecTag::Int(v) = value else {
@@ -5431,7 +5508,7 @@ fn data_apply_modify(
                             return changed;
                         };
                         entries.insert(idx, *v);
-                        true
+                        changed + 1
                     }
                     ExecTag::LongArray(entries) => {
                         let ExecTag::Long(v) = value else {
@@ -5441,7 +5518,7 @@ fn data_apply_modify(
                             return changed;
                         };
                         entries.insert(idx, *v);
-                        true
+                        changed + 1
                     }
                     _ => changed,
                 }
@@ -5594,6 +5671,31 @@ fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) 
     }
     if is_sign_block_state(state) {
         let _ = restore_live_block_entity(key, root);
+        return;
+    }
+    if command_block_name(reg.name_of(state)) {
+        let mut rec = live_command_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
+        if let Some(ExecTag::String(cmd)) = fields.get(&NbtString::text("Command")) {
+            if let Ok(text) = cmd.to_utf8() {
+                rec.command = text;
+            }
+        }
+        if let Some(sc) = fields.get(&NbtString::text("SuccessCount")).and_then(data_nbt_f64) {
+            rec.success_count = sc as i32;
+        }
+        if let Some(auto) = fields.get(&NbtString::text("auto")).and_then(data_nbt_f64) {
+            rec.automatic = auto != 0.0;
+        }
+        if let Some(track) = fields.get(&NbtString::text("TrackOutput")).and_then(data_nbt_f64) {
+            rec.track_output = track != 0.0;
+        }
+        upsert_command_block(rec);
+        wake_comparator_output_signals(dim, &[(x, y, z)]);
         return;
     }
     let Some(id) = live_block_entity_id(reg.name_of(state)) else {
@@ -5751,16 +5853,15 @@ fn data_modify_source(
                     };
                     let chars: Vec<char> = text.chars().collect();
                     let len = chars.len() as i64;
-                    let start_i = if start < 0 { len + start } else { start }.clamp(0, len);
+                    let start_i = if start < 0 { len + start } else { start };
                     let end_i = match end_opt {
                         None => len,
                         Some(e) if e < 0 => len + e,
                         Some(e) => e,
-                    }
-                    .clamp(0, len);
-                    if end_i < start_i {
+                    };
+                    if start_i < 0 || start_i > len || end_i < 0 || end_i > len || end_i < start_i {
                         return Err(format!(
-                            "Invalid substring: end index {end_i} < start index {start_i}"
+                            "Invalid substring index: start {start_i}, end {end_i}, length {len}"
                         ));
                     }
                     Ok(ExecTag::String(NbtString::text(
@@ -5843,14 +5944,28 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 },
             };
             let mut root = previous.clone();
-            for value in &values {
-                if !data_apply_modify(&mut root, &path, &op, value) {
-                    return Err(format!("Could not modify '{raw_path}'"));
+            let mut total_changed: usize = 0;
+            if matches!(op, DataModifyOp::Prepend) {
+                for value in values.iter().rev() {
+                    let n = data_apply_modify_count(&mut root, &path, &op, value);
+                    if n == 0 {
+                        return Err(format!("Could not modify '{raw_path}'"));
+                    }
+                    total_changed += n;
+                }
+            } else {
+                for value in &values {
+                    let n = data_apply_modify_count(&mut root, &path, &op, value);
+                    if n == 0 && root == previous {
+                        return Err(format!("Could not modify '{raw_path}'"));
+                    }
+                    total_changed += n;
                 }
             }
             if root == previous {
                 return Err("Nothing changed. The specified properties already have these values".into());
             }
+            record_command_result(total_changed.max(1) as i32);
             data_write_root(&source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
@@ -5862,12 +5977,13 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let path = ExecuteNbtPath::parse(path)?;
             let (label, previous) = data_read_root(&source, &target)?;
             let mut root = previous.clone();
-            data_nbt_remove(&mut root, &path.0);
-            if root == previous {
+            let removed = data_nbt_remove(&mut root, &path.0);
+            if root == previous || removed == 0 {
                 return Err(
                     "Nothing changed. The specified properties already have these values".into(),
                 );
             }
+            record_command_result(removed as i32);
             data_write_root(&source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Removed data".to_owned())
@@ -7520,6 +7636,9 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     );
                 }
             }
+            if touched == 0 {
+                return "Could not clear effects (target has no effects to remove)".into();
+            }
             format!("Cleared effects from {} target(s)", touched)
         }
         _ => "usage: /effect give|clear <target> [effect] [infinite|seconds] [amplifier] [hideParticles]".into(),
@@ -8474,6 +8593,9 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
+            if !entity_spec_by_id(m.etype).is_some_and(|s| s.max_health > 0.0) {
+                continue;
+            }
             if amt == 0.0 {
                 let flags = damage_source_flags(&source);
                 let alive = *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
@@ -8800,7 +8922,24 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
         }
     }
     let post_add = base + add;
-    (post_add + post_add * mb) * mt
+    let raw = (post_add + post_add * mb) * mt;
+    let (lo, hi) = match name {
+        "generic.armor" => (0.0, 30.0),
+        "generic.armor_toughness" => (0.0, 20.0),
+        "generic.attack_damage" => (0.0, 2048.0),
+        "generic.attack_knockback" => (0.0, 5.0),
+        "generic.attack_speed" => (0.0, 1024.0),
+        "generic.max_health" => (1.0, 1024.0),
+        "generic.movement_speed" | "generic.flying_speed" => (0.0, 1024.0),
+        "generic.knockback_resistance" | "generic.explosion_knockback_resistance" => (0.0, 1.0),
+        "generic.luck" => (-1024.0, 1024.0),
+        "generic.scale" => (0.0625, 16.0),
+        "generic.gravity" => (-1.0, 1.0),
+        "generic.step_height" => (0.0, 10.0),
+        "generic.jump_strength" => (0.0, 32.0),
+        _ => (f64::NEG_INFINITY, f64::INFINITY),
+    };
+    mod_attribute_clamp(name, raw.clamp(lo, hi))
 }
 
 /// `/attribute <target> <attr> get [<scale>] | base get [<scale>] | base set
@@ -8833,6 +8972,46 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     };
     if attr.starts_with("player.") && !key.starts_with("p:") {
         return format!("Entity {who} does not have attribute {aname}");
+    }
+    if let Some(eid) = key.strip_prefix("e:").and_then(|s| s.parse::<i32>().ok()) {
+        let non_living = lk(mobs())
+            .iter()
+            .find(|m| m.eid == eid)
+            .and_then(|m| entity_spec_by_id(m.etype))
+            .is_some_and(|spec| {
+                matches!(
+                    spec.name,
+                    "minecraft:marker"
+                        | "minecraft:arrow"
+                        | "minecraft:spectral_arrow"
+                        | "minecraft:trident"
+                        | "minecraft:item"
+                        | "minecraft:falling_block"
+                        | "minecraft:tnt"
+                        | "minecraft:boat"
+                        | "minecraft:chest_boat"
+                        | "minecraft:minecart"
+                        | "minecraft:chest_minecart"
+                        | "minecraft:hopper_minecart"
+                        | "minecraft:furnace_minecart"
+                        | "minecraft:tnt_minecart"
+                        | "minecraft:command_block_minecart"
+                        | "minecraft:spawner_minecart"
+                        | "minecraft:item_frame"
+                        | "minecraft:glow_item_frame"
+                        | "minecraft:painting"
+                        | "minecraft:text_display"
+                        | "minecraft:block_display"
+                        | "minecraft:item_display"
+                        | "minecraft:interaction"
+                        | "minecraft:area_effect_cloud"
+                        | "minecraft:experience_orb"
+                        | "minecraft:lightning_bolt"
+                )
+            });
+        if non_living {
+            return format!("Entity {who} does not have attribute {aname}");
+        }
     }
     let broadcast_attr = |eid: &str, value: f64| {
         let eid: i32 = eid

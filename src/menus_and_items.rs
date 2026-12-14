@@ -16100,15 +16100,22 @@ impl Vault {
         if now < self.state_updating_resumes_at {
             return None;
         }
-        self.state_updating_resumes_at = now.saturating_add(20);
         match self.phase {
-            VaultPhase::Unlocking => self.phase = VaultPhase::Ejecting,
+            VaultPhase::Unlocking => {
+                self.state_updating_resumes_at = now.saturating_add(20);
+                self.phase = VaultPhase::Ejecting;
+            }
             VaultPhase::Ejecting if !self.items_to_eject.is_empty() => {
+                self.state_updating_resumes_at = now.saturating_add(20);
                 let item = self.items_to_eject.pop();
                 self.display_item = self.items_to_eject.last().cloned();
                 return item;
             }
             _ => {
+                if now % 20 != 0 {
+                    return None;
+                }
+                self.state_updating_resumes_at = now.saturating_add(20);
                 let range = if self.phase == VaultPhase::Inactive {
                     self.config.activation_range
                 } else {
@@ -16229,11 +16236,7 @@ impl LiveBlockEntity {
         match family {
             LiveBlockEntityFamily::Beacon => Self::Beacon(Beacon::from_nbt(tag)),
             LiveBlockEntityFamily::Campfire => Self::Campfire(Campfire::from_nbt(tag)),
-            LiveBlockEntityFamily::Lectern => Self::Lectern(
-                Lectern::from_nbt(tag),
-                (reg.get_prop(state, "powered").as_deref() == Some("true"))
-                    .then(|| live_block_entity_time().saturating_add(2)),
-            ),
+            LiveBlockEntityFamily::Lectern => Self::Lectern(Lectern::from_nbt(tag), None),
             LiveBlockEntityFamily::ChiseledBookshelf => {
                 Self::ChiseledBookshelf(ChiseledBookshelf::from_nbt(tag))
             }
@@ -17490,7 +17493,7 @@ fn tick_live_trial_spawner(
     let ominous = reg.get_prop(state, "ominous").as_deref() == Some("true");
     spawner.ensure_spawn_data(ominous, world_rng::next_u64());
     let Some(spawn) = spawner.spawn_data.as_ref() else {
-        return reg.with_prop(state, property, "inactive");
+        return state;
     };
     let Some(spec) = spawn
         .get("entity")
@@ -17728,20 +17731,24 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                             }
                         }
                         LiveBlockEntity::Crafter(crafter, due) => {
+                            let was_crafting = crafter.crafting_ticks_remaining > 0;
                             crafter.tick();
-                            if crafter.crafting_ticks_remaining == 0 {
+                            if was_crafting && crafter.crafting_ticks_remaining == 0 {
                                 after = reg.with_prop(after, "crafting", "false");
                             }
                             if now == game_time {
                                 let powered = crafter_powered.get(&key).copied().unwrap_or(false);
+                                let was_powered = crafter.triggered;
                                 if let Some(delay) = crafter.set_powered(powered) {
                                     due.get_or_insert(now.saturating_add(i64::from(delay)));
                                 }
-                                after = reg.with_prop(
-                                    after,
-                                    "triggered",
-                                    if powered { "true" } else { "false" },
-                                );
+                                if powered != was_powered {
+                                    after = reg.with_prop(
+                                        after,
+                                        "triggered",
+                                        if powered { "true" } else { "false" },
+                                    );
+                                }
                             }
                             if due.is_some_and(|time| now >= time) {
                                 *due = None;

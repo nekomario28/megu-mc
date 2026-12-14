@@ -373,14 +373,61 @@ impl ExecuteEntity {
     /// answer means the relation has no target, so the clause forks no source.
     fn related(&self, relation: ExecuteRelation) -> Vec<i32> {
         use ExecuteRelation::*;
+        let nbt_owner_eid = |eid: i32| -> Option<i32> {
+            let owner_from = |tag: &ExecTag| -> Option<[u8; 16]> {
+                match tag {
+                    ExecTag::IntArray(a) if a.len() == 4 => {
+                        let mut bytes = [0u8; 16];
+                        for (i, w) in a.iter().enumerate() {
+                            bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+                        }
+                        Some(bytes)
+                    }
+                    _ => None,
+                }
+            };
+            let bytes = {
+                let extra = execute_entity_extra_nbt()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                extra
+                    .get(&eid)
+                    .and_then(|fields| fields.get(&NbtString::text("Owner")))
+                    .and_then(owner_from)
+            }
+            .or_else(|| {
+                let extras = data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                extras
+                    .get(&self.tag_key())
+                    .or_else(|| extras.get(&format!("e:{eid}")))
+                    .and_then(|t| t.get("Owner"))
+                    .and_then(owner_from)
+            })?;
+            if let Some(p) = client_snapshot().iter().find(|c| c.uuid == bytes) {
+                return Some(p.eid);
+            }
+            mobs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|m| m.uuid == bytes)
+                .map(|m| m.eid)
+        };
         match relation {
             Origin => match self {
                 Self::Other {
                     owner: Some(owner), ..
-                } => vec![*owner],
+                } if *owner > 0 => vec![*owner],
+                Self::Other { .. } | Self::Mob(_) => nbt_owner_eid(self.id()).into_iter().collect(),
                 _ => Vec::new(),
             },
-            Owner => self.pet_owner().into_iter().collect(),
+            Owner => self
+                .pet_owner()
+                .or_else(|| nbt_owner_eid(self.id()))
+                .into_iter()
+                .collect(),
             Target => self.mob_target().into_iter().collect(),
             // `LivingEntity#getLastHurtByMob`: resolves the most recent living
             // attacker recorded in `LAST_HURT_BY` (empty before any hurt lands).
@@ -498,6 +545,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     }
     add_entities!(drops, "item", |_: &Drop| None);
     add_entities!(primed, "tnt", |_: &Primed| None);
+    add_entities!(falling, "falling_block", |_: &Fall| None);
     add_entities!(pearls, "ender_pearl", |p: &Pearl| Some(p.owner));
     add_entities!(bobbers, "fishing_bobber", |b: &Bobber| Some(b.owner));
     add_entities!(xps, "experience_orb", |_: &Xp| None);
@@ -1408,7 +1456,45 @@ fn execute_function_run(
 fn execute_biome_condition(actual: Option<String>, biome: &str) -> Option<i32> {
     actual
         .is_some_and(|actual| {
-            actual.trim_start_matches("minecraft:") == biome.trim_start_matches("minecraft:")
+            let act = actual.trim_start_matches("minecraft:");
+            if let Some(tag) = biome.strip_prefix('#') {
+                let tag = tag.trim_start_matches("minecraft:");
+                match tag {
+                    "is_overworld" => !matches!(
+                        act,
+                        "nether_wastes"
+                            | "soul_sand_valley"
+                            | "crimson_forest"
+                            | "warped_forest"
+                            | "basalt_deltas"
+                            | "the_end"
+                            | "small_end_islands"
+                            | "end_midlands"
+                            | "end_highlands"
+                            | "end_barrens"
+                            | "the_void"
+                    ),
+                    "is_nether" => matches!(
+                        act,
+                        "nether_wastes"
+                            | "soul_sand_valley"
+                            | "crimson_forest"
+                            | "warped_forest"
+                            | "basalt_deltas"
+                    ),
+                    "is_end" => matches!(
+                        act,
+                        "the_end"
+                            | "small_end_islands"
+                            | "end_midlands"
+                            | "end_highlands"
+                            | "end_barrens"
+                    ),
+                    _ => false,
+                }
+            } else {
+                act == biome.trim_start_matches("minecraft:")
+            }
         })
         .then_some(1)
 }
@@ -1504,6 +1590,11 @@ fn execute_condition(
                         gen.biome_name_of_leaf(leaf)
                     })
                     .flatten()
+                })
+                .or_else(|| {
+                    (source.dimension == DimId::Overworld
+                        && worldgen::with_gen_dim(source.dimension, |_| ()).is_none())
+                    .then(|| "minecraft:plains".to_owned())
                 });
             execute_biome_condition(actual, biome)
         }
@@ -1577,64 +1668,15 @@ fn parse_execute_item_predicate(
         };
         return Ok((target, tests));
     };
-    let mut tests = Vec::new();
-    if let Some(body) = body {
-        for part in body.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(key) = part.strip_prefix('!') {
-                tests.push(ClearCompTest::Lacks(clear_component_key(key)?));
-            } else if let Some((key, value)) = part.split_once('=') {
-                tests.push(ClearCompTest::Equals(
-                    clear_component_key(key)?,
-                    value.trim().trim_matches(['\'', '"']).to_owned(),
-                ));
-            } else {
-                tests.push(ClearCompTest::Has(clear_component_key(part)?));
-            }
-        }
-    }
+    let tests = match body {
+        Some(body) => parse_clear_comp_tests(body)?,
+        None => Vec::new(),
+    };
     Ok((target, tests))
 }
 
 fn execute_item_in_tag(item_id: i64, tag: &str) -> bool {
-    let Some(name) = item_to_name(item_id) else {
-        return false;
-    };
-    let bare = tag.strip_prefix("minecraft:").unwrap_or(tag);
-    let canon = if tag.contains(':') {
-        tag.to_owned()
-    } else {
-        format!("minecraft:{tag}")
-    };
-    let in_builtin = {
-        let tags = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-        tags.get(&canon)
-            .or_else(|| tags.get(bare))
-            .is_some_and(|members| {
-                members.iter().any(|m| {
-                    m == name
-                        || m.strip_prefix("minecraft:") == name.strip_prefix("minecraft:")
-                })
-            })
-    };
-    if in_builtin {
-        return true;
-    }
-    datapack_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .tags
-        .get("item")
-        .and_then(|map| map.get(&canon).or_else(|| map.get(bare)))
-        .is_some_and(|members| {
-            members.iter().any(|m| {
-                m == name
-                    || m.strip_prefix("minecraft:") == name.strip_prefix("minecraft:")
-            })
-        })
+    item_in_tag(item_id, tag)
 }
 
 fn execute_item_matches_predicate(
@@ -1673,7 +1715,7 @@ fn execute_mob_equipment_slots(slot: &str) -> Vec<EquipmentSlot> {
         "armor.legs" => vec![EquipmentSlot::Legs],
         "armor.chest" => vec![EquipmentSlot::Chest],
         "armor.head" => vec![EquipmentSlot::Head],
-        "armor.body" => vec![EquipmentSlot::Body],
+        "armor.body" | "horse.armor" => vec![EquipmentSlot::Body],
         "armor.*" => vec![
             EquipmentSlot::Feet,
             EquipmentSlot::Legs,
@@ -1706,26 +1748,76 @@ fn execute_items_condition(
     match target {
         ExecuteItemsTarget::Block(pos) => {
             let (x, y, z) = source.block_position(*pos)?;
-            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let Some(slots) = store.get(&ContainerKey::at(source.dimension, (x, y, z))) else {
+            let key = (source.dimension, x, y, z);
+            let want_all = matches!(slot, "container.*" | "contents");
+            let want_idx = slot.strip_prefix("container.").and_then(|n| n.parse::<i16>().ok());
+            if !want_all && want_idx.is_none() {
                 return Ok(None);
-            };
-            if matches!(slot, "container.*" | "contents") {
-                for stack in slots.values() {
-                    if execute_item_matches_predicate(stack, &item_target, &tests) {
-                        total = total.saturating_add(i32::from(stack.1));
+            }
+            let mut checked_special = false;
+            if is_furnace_at_dim(source.dimension, x, y, z) {
+                checked_special = true;
+                if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                    let stacks = [(0i16, &f.input), (1, &f.fuel), (2, &f.output)];
+                    for (idx, stack) in stacks {
+                        if (want_all || want_idx == Some(idx))
+                            && execute_item_matches_predicate(stack, &item_target, &tests)
+                        {
+                            total = total.saturating_add(i32::from(stack.1));
+                        }
                     }
                 }
-            } else if let Some(idx) =
-                slot.strip_prefix("container.").and_then(|n| n.parse::<i16>().ok())
-            {
-                if let Some(stack) = slots.get(&idx) {
-                    if execute_item_matches_predicate(stack, &item_target, &tests) {
-                        total = total.saturating_add(i32::from(stack.1));
+            } else if breg().is_some_and(|reg| {
+                reg.name_of(block_at_dim(source.dimension, x, y, z)) == "minecraft:crafter"
+            }) {
+                checked_special = true;
+                if let Some(reg) = breg() {
+                    let st = block_at_dim(source.dimension, x, y, z);
+                    let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(LiveBlockEntity::Crafter(crafter, _)) = store.at(reg, key, st) {
+                        for (idx, item_opt) in crafter.slots.iter().enumerate() {
+                            if want_all || want_idx == Some(idx as i16) {
+                                if let Some(stack) = item_opt.as_ref().and_then(|it| it.to_stack()) {
+                                    if execute_item_matches_predicate(&stack, &item_target, &tests) {
+                                        total = total.saturating_add(i32::from(stack.1));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                return Ok(None);
+            } else if breg().is_some_and(|reg| {
+                reg.name_of(block_at_dim(source.dimension, x, y, z)) == "minecraft:brewing_stand"
+            }) {
+                checked_special = true;
+                if let Some(entry) = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                    for (idx, stack) in entry.menu.slots.iter().enumerate() {
+                        if (want_all || want_idx == Some(idx as i16))
+                            && execute_item_matches_predicate(stack, &item_target, &tests)
+                        {
+                            total = total.saturating_add(i32::from(stack.1));
+                        }
+                    }
+                }
+            }
+            if !checked_special {
+                let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(slots) = store.get(&ContainerKey::at(source.dimension, (x, y, z))) else {
+                    return Ok(None);
+                };
+                if want_all {
+                    for stack in slots.values() {
+                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                            total = total.saturating_add(i32::from(stack.1));
+                        }
+                    }
+                } else if let Some(idx) = want_idx {
+                    if let Some(stack) = slots.get(&idx) {
+                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                            total = total.saturating_add(i32::from(stack.1));
+                        }
+                    }
+                }
             }
         }
         ExecuteItemsTarget::Entity(selector) => {
@@ -1733,6 +1825,28 @@ fn execute_items_condition(
             for entity in &entities {
                 match entity {
                     ExecuteEntity::Player(player) => {
+                        if slot == "enderchest.*" || slot.starts_with("enderchest.") {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ec) = store.get(&ender_container_key(&player.uuid)) {
+                                if slot == "enderchest.*" {
+                                    for stack in ec.values() {
+                                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                            total = total.saturating_add(i32::from(stack.1));
+                                        }
+                                    }
+                                } else if let Some(idx) = slot
+                                    .strip_prefix("enderchest.")
+                                    .and_then(|n| n.parse::<i16>().ok())
+                                {
+                                    if let Some(stack) = ec.get(&idx) {
+                                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                            total = total.saturating_add(i32::from(stack.1));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
                         let indices = execute_player_slot_indices(slot, held);
                         let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
@@ -1745,6 +1859,33 @@ fn execute_items_condition(
                         }
                     }
                     ExecuteEntity::Mob(mob) => {
+                        if slot == "horse.saddle" {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(stack) = store
+                                .get(&ContainerKey::Cart(mob.uuid))
+                                .and_then(|m| m.get(&400))
+                            {
+                                if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                    total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(c_idx) = slot
+                            .strip_prefix("container.")
+                            .and_then(|n| n.parse::<i16>().ok())
+                        {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(stack) = store
+                                .get(&ContainerKey::Cart(mob.uuid))
+                                .and_then(|m| m.get(&c_idx))
+                            {
+                                if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                    total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                            continue;
+                        }
                         let eq_slots = execute_mob_equipment_slots(slot);
                         if !eq_slots.is_empty() {
                             let eq = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
@@ -1979,17 +2120,23 @@ impl ExecuteNbtPath {
     }
 
     fn set(&self, root: &mut ExecTag, value: &ExecTag) -> bool {
-        fn set_at(root: &mut ExecTag, path: &[ExecuteNbtNode], value: &ExecTag) -> bool {
+        self.set_count(root, value) > 0
+    }
+
+    fn set_count(&self, root: &mut ExecTag, value: &ExecTag) -> usize {
+        fn set_at(root: &mut ExecTag, path: &[ExecuteNbtNode], value: &ExecTag) -> usize {
             use ExecuteNbtNode::*;
             let Some((node, rest)) = path.split_first() else {
+                let changed = usize::from(root != value);
                 *root = value.clone();
-                return true;
+                return changed;
             };
             match (node, root) {
                 (Key(key), ExecTag::Compound(fields)) => {
                     if rest.is_empty() {
+                        let changed = usize::from(fields.get(key) != Some(value));
                         fields.insert(key.clone(), value.clone());
-                        return true;
+                        return changed;
                     }
                     let child = fields.entry(key.clone()).or_insert_with(|| match rest[0] {
                         Index(_) | All | Match(_, true) => ExecTag::List(0, Vec::new()),
@@ -2001,37 +2148,80 @@ impl ExecuteNbtPath {
                     if !rest.is_empty() || *kind == value.id() =>
                 {
                     execute_nbt_index(*index, entries.len())
-                        .is_some_and(|i| set_at(&mut entries[i], rest, value))
+                        .map_or(0, |i| set_at(&mut entries[i], rest, value))
+                }
+                (Index(index), ExecTag::ByteArray(entries)) if rest.is_empty() => {
+                    let ExecTag::Byte(v) = value else { return 0 };
+                    execute_nbt_index(*index, entries.len()).map_or(0, |i| {
+                        let b = *v as u8;
+                        let changed = usize::from(entries[i] != b);
+                        entries[i] = b;
+                        changed
+                    })
+                }
+                (Index(index), ExecTag::IntArray(entries)) if rest.is_empty() => {
+                    let ExecTag::Int(v) = value else { return 0 };
+                    execute_nbt_index(*index, entries.len()).map_or(0, |i| {
+                        let changed = usize::from(entries[i] != *v);
+                        entries[i] = *v;
+                        changed
+                    })
+                }
+                (Index(index), ExecTag::LongArray(entries)) if rest.is_empty() => {
+                    let ExecTag::Long(v) = value else { return 0 };
+                    execute_nbt_index(*index, entries.len()).map_or(0, |i| {
+                        let changed = usize::from(entries[i] != *v);
+                        entries[i] = *v;
+                        changed
+                    })
                 }
                 (All, ExecTag::List(kind, entries)) if rest.is_empty() => {
-                    entries.fill(value.clone());
                     if entries.is_empty() {
                         entries.push(value.clone());
+                        *kind = value.id();
+                        return 1;
+                    }
+                    let mut changed = 0;
+                    for entry in entries.iter_mut() {
+                        if entry != value {
+                            *entry = value.clone();
+                            changed += 1;
+                        }
                     }
                     *kind = value.id();
-                    true
+                    changed
                 }
                 (All, ExecTag::List(_, entries)) => {
-                    let mut changed = false;
+                    let mut changed = 0;
                     for entry in entries {
-                        // Every matching element must be updated, even after the first change.
-                        changed = set_at(entry, rest, value) || changed;
+                        changed += set_at(entry, rest, value);
                     }
                     changed
                 }
-                (Match(pattern, true), ExecTag::List(_, entries)) if !rest.is_empty() => {
-                    let mut changed = false;
+                (Match(pattern, true), ExecTag::List(kind, entries)) if !rest.is_empty() => {
+                    let mut changed = 0;
+                    let mut matched = false;
                     for entry in entries.iter_mut().filter(|entry| execute_nbt_matches(pattern, entry)) {
-                        changed = set_at(entry, rest, value) || changed;
+                        matched = true;
+                        changed += set_at(entry, rest, value);
+                    }
+                    if !matched && matches!(pattern, ExecTag::Compound(_)) && (*kind == 0 || *kind == 10) {
+                        let mut created = pattern.clone();
+                        let c = set_at(&mut created, rest, value);
+                        if c > 0 {
+                            entries.push(created);
+                            *kind = 10;
+                            changed += c;
+                        }
                     }
                     changed
-                },
+                }
                 (Match(pattern, false), entry)
                     if !rest.is_empty() && execute_nbt_matches(pattern, entry) =>
                 {
                     set_at(entry, rest, value)
                 }
-                _ => false,
+                _ => 0,
             }
         }
         set_at(root, &self.0, value)
@@ -2586,6 +2776,31 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     if is_sign_block_state(state) {
         return Some(execute_sign_block_data(dim, (x, y, z), state));
     }
+    if block_full_name.as_deref().is_some_and(command_block_name) {
+        let rec = live_command_blocks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(dim, x, y, z))
+            .cloned()
+            .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
+        return Some(execute_nbt_compound([
+            ("id", ExecTag::String(NbtString::text("minecraft:command_block"))),
+            ("Command", ExecTag::String(NbtString::text(&rec.command))),
+            ("SuccessCount", ExecTag::Int(rec.success_count)),
+            ("auto", ExecTag::Byte(i8::from(rec.automatic))),
+            ("TrackOutput", ExecTag::Byte(i8::from(rec.track_output))),
+            ("powered", ExecTag::Byte(i8::from(rec.powered))),
+            ("conditionMet", ExecTag::Byte(i8::from(rec.condition_met))),
+            (
+                "UpdateLastExecution",
+                ExecTag::Byte(i8::from(rec.update_last_execution)),
+            ),
+            ("LastExecution", ExecTag::Long(rec.last_execution)),
+            ("x", ExecTag::Int(x)),
+            ("y", ExecTag::Int(y)),
+            ("z", ExecTag::Int(z)),
+        ]));
+    }
     if block_full_name.as_deref() == Some("minecraft:comparator") {
         let sig = live_redstone()
             .lock()
@@ -2724,6 +2939,20 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         NbtString::text("id"),
         ExecTag::String(NbtString::text(entity.kind())),
     );
+    let uuid_bytes: [u8; 16] = match entity {
+        ExecuteEntity::Player(player) => player.uuid,
+        ExecuteEntity::Mob(mob) => mob.uuid,
+        ExecuteEntity::Other { id, .. } => (*id as u128).to_be_bytes(),
+    };
+    fields.insert(
+        NbtString::text("UUID"),
+        ExecTag::IntArray(vec![
+            i32::from_be_bytes([uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3]]),
+            i32::from_be_bytes([uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7]]),
+            i32::from_be_bytes([uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11]]),
+            i32::from_be_bytes([uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]]),
+        ]),
+    );
     fields.insert(
         NbtString::text("Pos"),
         ExecTag::List(6, pos.map(|n| ExecTag::Double(n.to_bits())).into()),
@@ -2827,7 +3056,8 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter_map(|eff| {
-                    let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
+                    let eff_name =
+                        crate::effects::effect_registry_name(effect_wire_id(eff.id) as i32 + 1)?;
                     let full_id = format!("minecraft:{eff_name}");
                     let mut tag = execute_nbt_compound([
                         ("id", ExecTag::String(NbtString::text(&full_id))),
@@ -2923,7 +3153,9 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     .map(|list| {
                         list.iter()
                             .filter_map(|eff| {
-                                let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
+                                let eff_name = crate::effects::effect_registry_name(
+                                    effect_wire_id(eff.id) as i32 + 1,
+                                )?;
                                 let full_id = format!("minecraft:{eff_name}");
                                 let duration = if eff.left == i32::MAX {
                                     -1
@@ -3413,7 +3645,17 @@ fn execute_write_extra_entity_path(
         if store.len() >= MAX_EXECUTE_ENTITY_EXTRA_NBT && !store.contains_key(&eid) {
             return Err("Entity NBT override store is full".to_owned());
         }
-        store.insert(eid, fields);
+        store.insert(eid, fields.clone());
+        drop(store);
+        let mut extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = extras
+            .entry(format!("e:{eid}"))
+            .or_insert_with(|| ExecTag::Compound(Default::default()));
+        if let ExecTag::Compound(ext_fields) = entry {
+            for (k, v) in fields {
+                ext_fields.insert(k, v);
+            }
+        }
     }
     Ok(())
 }
@@ -3440,7 +3682,7 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
                     *mob.air.lock().unwrap_or_else(|e| e.into_inner()) =
-                        number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
+                        number as i16 as i32;
                     Ok(())
                 }
                 "Fire" => {
@@ -3596,6 +3838,7 @@ fn execute_write_block_data(
             *data = updated;
             return Ok(());
         }
+        drop(generated);
         let (x, y, z) = pos;
         if is_furnace_at_dim(dim, x, y, z) {
             let mut fm = furnaces().lock().unwrap_or_else(|e| e.into_inner());
@@ -3641,6 +3884,16 @@ fn execute_write_block_data(
                 return Ok(());
             }
             return Err(unsupported());
+        }
+        if let Some(mut data) = execute_block_data(dim, (x, y, z)) {
+            if path.set(&mut data, value) {
+                data_block_overrides()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((dim, x, y, z), data.clone());
+                data_sync_live_block_entity(dim, (x, y, z), &data);
+                return Ok(());
+            }
         }
         Err(unsupported())
     })
@@ -3958,6 +4211,28 @@ fn execute_run(
     let parts: Vec<&str> = args.iter().map(String::as_str).collect();
     match (name, parts.as_slice()) {
         ("scoreboard", ["players", _, _, ..]) => return execute_run_scoreboard(source, &parts, s),
+        ("return", ["run", sub_cmd @ ..]) if !sub_cmd.is_empty() => {
+            return execute_run(source, &sub_cmd.join(" "), s);
+        }
+        ("trigger", ..) if !matches!(source.entity, Some(ExecuteEntity::Player(_))) => {
+            return Err("Only players can use /trigger".into());
+        }
+        ("tag", [target, "list"]) => {
+            let entities = source.select(target)?;
+            if entities.is_empty() {
+                return Err("No entity was found".into());
+            }
+            let tags = tags().lock().unwrap_or_else(|e| e.into_inner());
+            let mut unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for entity in &entities {
+                if let Some(set) = tags.get(&entity.tag_key()) {
+                    for t in set {
+                        unique.insert(t.as_str());
+                    }
+                }
+            }
+            return Ok(unique.len() as i32);
+        }
         ("tag", [target, action @ ("add" | "remove"), tag]) => {
             let entities = source.select(target)?;
             let mut tags = tags().lock().unwrap_or_else(|e| e.into_inner());

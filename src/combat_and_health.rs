@@ -10417,6 +10417,40 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                     return kb_res;
                 }
             }
+        } else if name == "generic.attack_damage" {
+            if let Some(eid) = key
+                .strip_prefix("e:")
+                .or_else(|| key.strip_prefix("m:"))
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                if let Some(atk) = lk(mobs())
+                    .iter()
+                    .find(|m| m.eid == eid)
+                    .and_then(|m| entity_spec_by_id(m.etype))
+                    .and_then(|spec| match spec.name {
+                        "minecraft:zombie"
+                        | "minecraft:husk"
+                        | "minecraft:drowned"
+                        | "minecraft:zombie_villager"
+                        | "minecraft:zombified_piglin" => Some(3.0),
+                        "minecraft:iron_golem" => Some(15.0),
+                        "minecraft:warden" => Some(30.0),
+                        "minecraft:ravager" => Some(12.0),
+                        "minecraft:hoglin"
+                        | "minecraft:zoglin"
+                        | "minecraft:polar_bear"
+                        | "minecraft:blaze"
+                        | "minecraft:panda" => Some(6.0),
+                        "minecraft:enderman" | "minecraft:piglin_brute" => Some(7.0),
+                        "minecraft:vindicator" | "minecraft:piglin" => Some(5.0),
+                        "minecraft:wolf" | "minecraft:wither_skeleton" => Some(4.0),
+                        "minecraft:silverfish" => Some(1.0),
+                        _ => None,
+                    })
+                {
+                    return atk;
+                }
+            }
         }
         if let Some(spec) = vanilla_attr_spec(name) {
             return spec.default;

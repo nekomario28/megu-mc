@@ -524,8 +524,13 @@ fn parse_item_comps(arg: &str) -> Comps {
             }
             "ominous_bottle_amplifier" => {
                 if let Ok(n) = v.trim().parse::<i64>() {
-                    comp_set_varint(&mut out, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
+                    if (0..=4).contains(&n) {
+                        comp_set_varint(&mut out, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
+                    }
                 }
+            }
+            "intangible_projectile" => {
+                comp_set(&mut out, 19, vec![0x0a, 0x00]);
             }
             "enchantment_glint_override" => {
                 let flag = match v.trim() {
@@ -3642,17 +3647,100 @@ fn summon_apply_mob_effects(eid: i32, value: &ExecTag) {
 
 // ----------------------------------------------------------- /clear (#225)
 /// One `/clear` component test — `[k]` requires the component, `[!k]` forbids
+/// Validate Vanilla 1.21.1 numeric bounds on item component specs for `/give`
+/// and `/item replace` (`max_stack_size` 1..=99, `damage` >= 0,
+/// `ominous_bottle_amplifier` 0..=4).
+fn validate_item_comp_spec(arg: &str) -> Result<(), String> {
+    let Some(lb) = arg.find('[') else {
+        return Ok(());
+    };
+    let Some(body) = arg[lb + 1..].strip_suffix(']') else {
+        return Err(format!("Invalid item component syntax '{arg}'"));
+    };
+    for kv in split_top_level_commas(body) {
+        let kv = kv.trim();
+        if kv.is_empty() || kv.starts_with('!') {
+            continue;
+        }
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        let kn = k.trim().trim_start_matches("minecraft:");
+        let val = v.trim();
+        match kn {
+            "max_stack_size" => match val.parse::<i64>() {
+                Ok(n) if (1..=99).contains(&n) => {}
+                _ => return Err(format!("Invalid max_stack_size '{val}' (must be 1..=99)")),
+            },
+            "damage" => match val.parse::<i64>() {
+                Ok(n) if n >= 0 => {}
+                _ => return Err(format!("Invalid damage '{val}' (must be >= 0)")),
+            },
+            "ominous_bottle_amplifier" => match val.parse::<i64>() {
+                Ok(n) if (0..=4).contains(&n) => {}
+                _ => return Err(format!("Invalid ominous_bottle_amplifier '{val}' (must be 0..=4)")),
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn split_top_level_delim(body: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            c if c == delim && depth == 0 => {
+                parts.push(&body[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[start..]);
+    parts
+}
+
+fn split_top_level_commas(body: &str) -> Vec<&str> {
+    split_top_level_delim(body, ',')
+}
+
 /// it, `[k=v]` compares it.
 enum ClearCompTest {
     Has(String),
     Lacks(String),
     Equals(String, String),
+    Sub(String, String),
+    Not(Box<ClearCompTest>),
+    Or(Vec<ClearCompTest>),
 }
 
 /// The component names the inventory model can store and therefore compare;
 /// `/clear` fails closed on any other key instead of over-matching.
 fn clear_component_key(raw: &str) -> Result<String, String> {
     let key = raw.trim().trim_start_matches("minecraft:");
+    if key == "count" {
+        return Ok("count".to_owned());
+    }
     clear_component_type(key)
         .map(|_| key.to_owned())
         .ok_or_else(|| format!("Unknown component '{key}'"))
@@ -3686,14 +3774,94 @@ fn clear_component_type(key: &str) -> Option<i64> {
         "damage" => COMP_DAMAGE,
         "max_damage" => COMP_MAX_DAMAGE,
         "potion_contents" => COMP_POTION_CONTENTS,
+        "food" => COMP_FOOD,
+        "ominous_bottle_amplifier" => COMP_OMINOUS_BOTTLE_AMPLIFIER,
+        "intangible_projectile" => 19,
         "repair_cost" => 16,
         "max_stack_size" => 1,
         _ => return None,
     })
 }
 
+fn find_top_level_op(part: &str) -> Option<(usize, char)> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in part.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            '=' | '~' if depth == 0 => return Some((i, ch)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_single_comp_test(part: &str) -> Result<ClearCompTest, String> {
+    let part = part.trim();
+    if let Some(rest) = part.strip_prefix('!') {
+        let rest = rest.trim();
+        if let Some((idx, op)) = find_top_level_op(rest) {
+            let key = clear_component_key(&rest[..idx])?;
+            let val = rest[idx + 1..].trim().trim_matches(['\'', '"']).to_owned();
+            let inner = if op == '~' {
+                ClearCompTest::Sub(key, val)
+            } else {
+                ClearCompTest::Equals(key, val)
+            };
+            return Ok(ClearCompTest::Not(Box::new(inner)));
+        }
+        return Ok(ClearCompTest::Lacks(clear_component_key(rest)?));
+    }
+    if let Some((idx, op)) = find_top_level_op(part) {
+        let key = clear_component_key(&part[..idx])?;
+        let val = part[idx + 1..].trim().trim_matches(['\'', '"']).to_owned();
+        return Ok(if op == '~' {
+            ClearCompTest::Sub(key, val)
+        } else {
+            ClearCompTest::Equals(key, val)
+        });
+    }
+    Ok(ClearCompTest::Has(clear_component_key(part)?))
+}
+
+fn parse_clear_comp_tests(body: &str) -> Result<Vec<ClearCompTest>, String> {
+    let mut tests = Vec::new();
+    for part in split_top_level_commas(body) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let alts = split_top_level_delim(part, '|');
+        if alts.len() > 1 {
+            let mut branches = Vec::with_capacity(alts.len());
+            for alt in alts {
+                branches.push(parse_single_comp_test(alt)?);
+            }
+            tests.push(ClearCompTest::Or(branches));
+        } else {
+            tests.push(parse_single_comp_test(part)?);
+        }
+    }
+    Ok(tests)
+}
+
 /// Parse the `item[predicate]` argument of `/clear`: the item id plus the
-/// component tests the `[k=v,!k,k]` body names.
+/// component tests the `[k=v,!k,k,k~v,a|b]` body names.
 fn clear_item_filter(arg: &str) -> Result<(Option<i64>, Vec<ClearCompTest>), String> {
     let (name, predicate) = match arg.split_once('[') {
         Some((name, rest)) => match rest.strip_suffix(']') {
@@ -3710,55 +3878,10 @@ fn clear_item_filter(arg: &str) -> Result<(Option<i64>, Vec<ClearCompTest>), Str
         };
         Some(id)
     };
-    let mut tests = Vec::new();
-    if let Some(body) = predicate {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut depth = 0usize;
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        let mut start = 0usize;
-        for (i, ch) in body.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if let Some(q) = quote {
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
-                }
-                continue;
-            }
-            match ch {
-                '"' | '\'' => quote = Some(ch),
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    parts.push(&body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&body[start..]);
-        for part in parts {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(key) = part.strip_prefix('!') {
-                tests.push(ClearCompTest::Lacks(clear_component_key(key)?));
-            } else if let Some((key, value)) = part.split_once('=') {
-                tests.push(ClearCompTest::Equals(
-                    clear_component_key(key)?,
-                    value.trim().trim_matches(['\'', '"']).to_owned(),
-                ));
-            } else {
-                tests.push(ClearCompTest::Has(clear_component_key(part)?));
-            }
-        }
-    }
+    let tests = match predicate {
+        Some(body) => parse_clear_comp_tests(body)?,
+        None => Vec::new(),
+    };
     Ok((item, tests))
 }
 
@@ -3775,15 +3898,111 @@ fn decode_comp_name(data: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&data[3..3 + len]).into_owned())
 }
 
-/// Whether one stored stack satisfies every `/clear` component test.
-fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
+fn clear_int_range_matches(value: i64, spec: &str) -> bool {
+    let spec = spec.trim();
+    if let Ok(exact) = spec.parse::<i64>() {
+        return value == exact;
+    }
+    let mut reader = brigadier::StringReader::new(spec);
+    let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) else {
+        return false;
+    };
+    let as_i64 = |tag: &ExecTag| match tag {
+        ExecTag::Byte(v) => Some(i64::from(*v)),
+        ExecTag::Short(v) => Some(i64::from(*v)),
+        ExecTag::Int(v) => Some(i64::from(*v)),
+        ExecTag::Long(v) => Some(*v),
+        _ => None,
+    };
+    if let Some(min) = fields.get(&NbtString::text("min")).and_then(as_i64) {
+        if value < min {
+            return false;
+        }
+    }
+    if let Some(max) = fields.get(&NbtString::text("max")).and_then(as_i64) {
+        if value > max {
+            return false;
+        }
+    }
+    true
+}
+
+fn clear_single_test_matches(stack: &Stack, test: &ClearCompTest) -> bool {
     let present = |key: &str| {
+        if key == "count" {
+            return stack.1 > 0;
+        }
         clear_component_type(key).is_some_and(|ty| comp_get(&stack.2, ty).is_some())
     };
-    tests.iter().all(|test| match test {
+    match test {
         ClearCompTest::Has(key) => present(key),
         ClearCompTest::Lacks(key) => !present(key),
+        ClearCompTest::Not(inner) => !clear_single_test_matches(stack, inner),
+        ClearCompTest::Or(branches) => branches.iter().any(|b| clear_single_test_matches(stack, b)),
+        ClearCompTest::Sub(key, value) => match key.as_str() {
+            "count" => clear_int_range_matches(i64::from(stack.1), value),
+            "damage" => comp_varint(&stack.2, COMP_DAMAGE)
+                .map_or(false, |d| {
+                    let mut reader = brigadier::StringReader::new(value);
+                    if let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) {
+                        if let Some(dmg) = fields.get(&NbtString::text("damage")) {
+                            return clear_int_range_matches(d, &execute_tag_snbt(dmg));
+                        }
+                    }
+                    clear_int_range_matches(d, value)
+                }),
+            "custom_data" => {
+                let mut reader = brigadier::StringReader::new(value);
+                let Some(pattern) = execute_read_snbt(&mut reader, 0) else {
+                    return false;
+                };
+                comp_get(&stack.2, COMP_CUSTOM_DATA).is_some_and(|data| {
+                    let mut rest = data;
+                    crate::nbt::read_network_nbt(&mut rest)
+                        .ok()
+                        .is_some_and(|stored| execute_nbt_matches(&pattern, &stored))
+                })
+            }
+            "enchantments" | "stored_enchantments" => {
+                let have = if key == "stored_enchantments" {
+                    wm_stored_enchantments_get(&stack.2)
+                } else {
+                    enchantments_get(&stack.2)
+                };
+                let mut reader = brigadier::StringReader::new(value);
+                let Some(ExecTag::List(_, preds)) = execute_read_snbt(&mut reader, 0) else {
+                    return false;
+                };
+                preds.iter().all(|pred| {
+                    let ExecTag::Compound(fields) = pred else { return false };
+                    let ench_ok = match fields.get(&NbtString::text("enchantments")) {
+                        Some(ExecTag::String(s)) => s
+                            .to_utf8()
+                            .ok()
+                            .and_then(|n| enchant_id(&n))
+                            .map(|id| vec![id])
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    have.iter().any(|(id, lvl)| {
+                        if !ench_ok.is_empty() && !ench_ok.contains(id) {
+                            return false;
+                        }
+                        if let Some(lv) = fields.get(&NbtString::text("levels")) {
+                            clear_int_range_matches(*lvl, &execute_tag_snbt(lv))
+                        } else {
+                            true
+                        }
+                    })
+                })
+            }
+            _ => clear_single_test_matches(
+                stack,
+                &ClearCompTest::Equals(key.clone(), value.clone()),
+            ),
+        },
         ClearCompTest::Equals(key, value) => match key.as_str() {
+            "count" => value.trim().parse::<i64>().ok() == Some(i64::from(stack.1)),
             "custom_name" => comp_get(&stack.2, COMP_CUSTOM_NAME)
                 .is_some_and(|data| {
                     decode_comp_name(data).is_some_and(|stored| {
@@ -3791,7 +4010,7 @@ fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
                     })
                 }),
             "damage" | "max_damage" | "repair_cost" | "max_stack_size" | "custom_model_data"
-            | "map_id" => value
+            | "map_id" | "ominous_bottle_amplifier" => value
                 .parse::<i64>()
                 .ok()
                 .is_some_and(|v| {
@@ -3811,7 +4030,38 @@ fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
             }
             "enchantments" => {
                 let have = enchantments_get(&stack.2);
-                let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+                let raw = value.trim();
+                if raw.starts_with('{') {
+                    let mut reader = brigadier::StringReader::new(raw);
+                    if let Some(ref tag @ ExecTag::Compound(ref root)) =
+                        execute_read_snbt(&mut reader, 0)
+                    {
+                        if !reader.can_read() {
+                            let entries = match tag.get("levels") {
+                                Some(ExecTag::Compound(levels)) => levels,
+                                _ => root,
+                            };
+                            if entries.is_empty() {
+                                return present(key);
+                            }
+                            return entries.iter().all(|(name, val)| {
+                                let k = String::from_utf16_lossy(&name.0);
+                                let lvl = match val {
+                                    ExecTag::Int(n) => Some(i64::from(*n)),
+                                    ExecTag::Byte(n) => Some(i64::from(*n)),
+                                    ExecTag::Short(n) => Some(i64::from(*n)),
+                                    ExecTag::Long(n) => Some(*n),
+                                    _ => None,
+                                };
+                                match (enchant_id(&k), lvl) {
+                                    (Some(id), Some(l)) => have.contains(&(id, l)),
+                                    _ => false,
+                                }
+                            });
+                        }
+                    }
+                }
+                let inner = raw.trim_start_matches('{').trim_end_matches('}');
                 if inner.trim().is_empty() {
                     return present(key);
                 }
@@ -3844,7 +4094,12 @@ fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
             }
             _ => present(key),
         },
-    })
+    }
+}
+
+/// Whether one stored stack satisfies every `/clear` component test.
+fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
+    tests.iter().all(|test| clear_single_test_matches(stack, test))
 }
 
 /// `/clear [<targets>] [<item>[predicate]] [<maxCount>]` (#225): the item
@@ -5859,6 +6114,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
     let now = advancement_time_ms();
     let mut replies = Vec::new();
     let mut succeeded = 0usize;
+    let mut total_changed = 0usize;
     let mut resolved = args.to_vec();
     for c in targets.iter() {
         resolved[1] = &c.name;
@@ -5891,6 +6147,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
         {
             let mut done = adv_done().lock().unwrap_or_else(|e| e.into_inner());
             let earned = done.entry(c.name.clone()).or_default();
+            let before_len = earned.len();
             if reply.is_ok() {
                 let progress = tracker.progress.get(&c.name);
                 for definition in tracker.definitions {
@@ -5919,6 +6176,8 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
                     earned.remove(id);
                 }
             }
+            let after_len = earned.len();
+            total_changed += after_len.abs_diff(before_len);
         }
         send_advancement_delta(&mut tracker, c, false);
         if ok_for_target || !datapack_ids.is_empty() {
@@ -5930,6 +6189,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
         });
     }
     if succeeded > 0 {
+        record_command_result(total_changed.max(succeeded) as i32);
         let single_adv = matches!(scope, ["only", _] | ["only", _, _]);
         let single_target = targets.len() == 1;
         let key = match (*action, single_adv, single_target) {
@@ -6098,6 +6358,7 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 send(player, 1, None);
             }
             bars.remove(&id);
+            record_command_result(bars.len() as i32);
             command_feedback_translate(
                 "commands.bossbar.remove.success",
                 vec![ExecTag::String(NbtString::text(&id))],
@@ -6174,6 +6435,7 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 };
             }
             bar.visible = visible;
+            record_command_result(0);
             for player in online.iter().filter(|p| bar.players.contains(&p.uuid)) {
                 send(player, if visible { 0 } else { 1 }, Some(bar));
             }
@@ -6203,7 +6465,11 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
             }
         }
         ("set", ["name", name @ ..]) if !name.is_empty() => {
-            bar.name = name.join(" ");
+            let new_name = name.join(" ");
+            if bar.name == new_name {
+                return "Nothing changed. That is already the name of the bossbar".into();
+            }
+            bar.name = new_name;
             for player in online.iter().filter(|p| bar.shown_to(p)) {
                 send(player, 3, Some(bar));
             }
@@ -7037,6 +7303,7 @@ fn neoforge_block_state(name: &str) -> Option<u32> {
 }
 
 fn modification_block_state(argument: &str) -> Option<u32> {
+    let argument = argument.split_once('{').map_or(argument, |(head, _)| head);
     let Some(registry) = breg() else {
         return state_from_arg(argument);
     };
@@ -7082,6 +7349,16 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         .clamp(1, i32::MAX) as usize;
     with_save_guard(|| {
         let mut cloned_block_entities: Vec<((i32, i32, i32), ExecTag)> = Vec::new();
+        let fill_nbt: Option<ExecTag> = if cmd == "fill" {
+            args.get(6)
+                .and_then(|spec| spec.split_once('{').map(|(_, body)| format!("{{{body}")))
+                .and_then(|snbt| {
+                    let mut reader = brigadier::StringReader::new(&snbt);
+                    execute_read_snbt(&mut reader, 0)
+                })
+        } else {
+            None
+        };
         let changes = if cmd == "fill" {
             let fill = parse_fill_command(args, origin, modification_block_state)?;
             check_modification_bounds(dim, fill.from)?;
@@ -7235,9 +7512,29 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             );
         }
         for (dest_pos, tag) in cloned_block_entities {
+            data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((dim, dest_pos.0, dest_pos.1, dest_pos.2), tag.clone());
             data_sync_block_items(dim, dest_pos, &tag);
             data_sync_live_block_entity(dim, dest_pos, &tag);
             update_neighbour_for_output_signal(dim, dest_pos);
+        }
+        if let Some(ref tag) = fill_nbt {
+            for &((x, y, z), _) in &written {
+                let mut cell_tag = tag.clone();
+                if let ExecTag::Compound(fields) = &mut cell_tag {
+                    fields.insert(NbtString::text("x"), ExecTag::Int(x));
+                    fields.insert(NbtString::text("y"), ExecTag::Int(y));
+                    fields.insert(NbtString::text("z"), ExecTag::Int(z));
+                }
+                data_block_overrides()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((dim, x, y, z), cell_tag.clone());
+                data_sync_block_items(dim, (x, y, z), &cell_tag);
+                data_sync_live_block_entity(dim, (x, y, z), &cell_tag);
+            }
         }
         // Vanilla FillCommand/CloneCommand run blockUpdated in a second pass
         // after all cells in the box have been written. `updateShape` /
@@ -10558,6 +10855,7 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
     } else {
         0.0
     };
+    record_command_result(piles.len() as i32);
     command_feedback_translate(
         if respect_teams {
             "commands.spreadplayers.success.teams"
@@ -10699,6 +10997,27 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                     _ => 0,
                 };
                 write_varint(&mut out, i64::from(delay));
+            }
+            "item" => {
+                let iname = match get("item") {
+                    Some(ExecTag::String(s)) => s.to_utf8().unwrap_or_default(),
+                    Some(ExecTag::Compound(itf)) => itf
+                        .iter()
+                        .find(|(k, _)| k.to_utf8().ok().as_deref() == Some("id"))
+                        .and_then(|(_, v)| match v {
+                            ExecTag::String(s) => s.to_utf8().ok(),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let Some(iid) = item_id_by_name(&iname) else {
+                    return format!("Invalid particle options for '{name}'");
+                };
+                write_varint(&mut out, 1);
+                write_varint(&mut out, i64::from(iid));
+                write_varint(&mut out, 0);
+                write_varint(&mut out, 0);
             }
             _ => return format!("Invalid particle options for '{name}'"),
         }
@@ -13387,9 +13706,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     "usage: /time add <ticks>".into()
                 }
             } else if args.first() == Some(&"set") {
-                let v = match args.get(1).copied().unwrap_or("") {
-                    "day" => 1000, "night" => 13000, "noon" => 6000, "midnight" => 18000,
-                    n => n.parse::<u64>().unwrap_or(1000),
+                let raw = args.get(1).copied().unwrap_or("");
+                let v = match raw {
+                    "day" => 1000,
+                    "night" => 13000,
+                    "noon" => 6000,
+                    "midnight" => 18000,
+                    n => match time_argument_ticks(n) {
+                        Some(ticks) if ticks >= 0 => ticks as u64,
+                        _ => return format!("Invalid time '{n}'"),
+                    },
                 };
                 WORLD_TIME.store(v, Ordering::Relaxed);
                 broadcast_world_time();
@@ -13494,12 +13820,19 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if name.is_empty() || !command_allowed_for_source(name, level) {
                 "Unknown command or insufficient permissions".into()
             } else {
-                command_usage(name)
+                record_command_result(1);
+                format!(
+                    "Help: {}",
+                    command_usage(name)
+                        .trim_start_matches("usage: ")
+                        .trim_start_matches("Usage: ")
+                )
             }
         }
         "help" | "?" => {
             let names = command_tree_at_level(level).children().into_iter()
                 .map(|node| node.name().to_owned()).collect::<Vec<_>>();
+            record_command_result(names.len() as i32);
             format!("commands: {}", names.join(" "))
         }
         "spawnpoint" => {
@@ -13755,6 +14088,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if args.first().copied() == Some("@e") {
                 killed += sweep_remaining_non_mob_entities();
             }
+            if killed == 0 {
+                return "No entity was found".into();
+            }
             record_command_result(killed);
             if killed == 1 {
                 command_feedback_translate(
@@ -13985,9 +14321,18 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // and explicit `powered` on `#minecraft:doors` / `#minecraft:trapdoors`
             // are preserved rather than immediately overwritten by a redstone pass.
             let preserve_self_redstone_state = crate::block_registry::breg().is_some_and(|reg| {
-                reg.name_of(st) == "minecraft:daylight_detector"
-                    || reg.name_of(st) == "minecraft:bubble_column"
-                    || reg.in_tag(st, "minecraft:doors")
+                matches!(
+                    reg.name_of(st),
+                    "minecraft:daylight_detector"
+                        | "minecraft:bubble_column"
+                        | "minecraft:bell"
+                        | "minecraft:dispenser"
+                        | "minecraft:dropper"
+                        | "minecraft:crafter"
+                        | "minecraft:lectern"
+                        | "minecraft:trial_spawner"
+                        | "minecraft:vault"
+                ) || reg.in_tag(st, "minecraft:doors")
                     || reg.in_tag(st, "minecraft:trapdoors")
             });
             let write_setblock = || {
@@ -14016,6 +14361,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if let Some(reg) = crate::block_registry::breg() {
                 if reg.name_of(st) == "minecraft:fire" {
                     try_ignite_nether_portal(reg, dim, x, y, z);
+                }
+                if reg.behaviour_of(st) == crate::block_registry::B_FALLING {
+                    schedule_block_tick_gt(dim, x, y, z, st, 2);
                 }
                 if let Some(lb) = leaf_block(reg, st) {
                     schedule_block_tick_gt(dim, x, y, z, lb, 1);
@@ -14576,6 +14924,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             };
             {
             let item_name = item_arg.split('[').next().unwrap_or(item_arg);
+            if let Err(e) = validate_item_comp_spec(item_arg) {
+                return e;
+            }
             let comps = parse_item_comps(item_arg);
             let mut gave_names: Vec<String> = Vec::new();
             {
@@ -14681,7 +15032,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 },
                 _ => return "Usage: /enchant <target> <enchantment> [level]".into(),
             };
-            if lvl < 1 || lvl > enchant_max_level(eid) {
+            if lvl < 0 || lvl > enchant_max_level(eid) {
                 return format!("Level {} not supported for {} (max {})", lvl, en_name, enchant_max_level(eid))
             }
             let mut resync: Vec<Arc<Client>> = Vec::new();
@@ -14955,7 +15306,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let tgts = resolve_selector_in(ctx, args[2]);
                         let (slot_sp, item_arg) = (args[3], args[5]);
                         let item_name = item_arg.split('[').next().unwrap_or(item_arg);
-                        let comps = parse_item_comps(item_arg);
+                        if let Err(e) = validate_item_comp_spec(item_arg) {
+                return e;
+            }
+            let comps = parse_item_comps(item_arg);
                         let Some(item) = name_to_item(item_name) else {
                             return format!("Unknown item: {}", item_name)
                         };
@@ -14982,6 +15336,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             "armor.legs" => Some(EquipmentSlot::Legs),
                             "armor.chest" => Some(EquipmentSlot::Chest),
                             "armor.head" => Some(EquipmentSlot::Head),
+                            "armor.body" | "horse.armor" => Some(EquipmentSlot::Body),
                             _ => None,
                         };
                         {
@@ -14990,7 +15345,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 if let Some(mob_eid) =
                                     t.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
                                 {
-                                    let Some(eq_slot) = mob_eq_slot else { continue };
                                     let mob = mobs()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -15006,6 +15360,54 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     } else {
                                         (item, cnt, comps.clone())
                                     };
+                                    if slot_sp == "horse.saddle"
+                                        && matches!(
+                                            spec_name,
+                                            "minecraft:horse"
+                                                | "minecraft:donkey"
+                                                | "minecraft:mule"
+                                                | "minecraft:camel"
+                                                | "minecraft:skeleton_horse"
+                                                | "minecraft:zombie_horse"
+                                        )
+                                    {
+                                        let mut map =
+                                            chests().lock().unwrap_or_else(|e| e.into_inner());
+                                        let entry =
+                                            map.entry(ContainerKey::Cart(mob.uuid)).or_default();
+                                        if item == 0 || cnt == 0 {
+                                            entry.remove(&400);
+                                        } else {
+                                            entry.insert(400, new_stack);
+                                        }
+                                        done += 1;
+                                        continue;
+                                    }
+                                    if let Some(c_slot) = slot_sp
+                                        .strip_prefix("container.")
+                                        .and_then(|s| s.parse::<i16>().ok())
+                                    {
+                                        let max_c = match spec_name {
+                                            "minecraft:hopper_minecart" => 5,
+                                            "minecraft:chest_minecart" | "minecraft:chest_boat" => 27,
+                                            _ => 0,
+                                        };
+                                        if c_slot >= 0 && c_slot < max_c {
+                                            let mut map =
+                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let entry = map
+                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .or_default();
+                                            if item == 0 || cnt == 0 {
+                                                entry.remove(&c_slot);
+                                            } else {
+                                                entry.insert(c_slot, new_stack);
+                                            }
+                                            done += 1;
+                                            continue;
+                                        }
+                                    }
+                                    let Some(eq_slot) = mob_eq_slot else { continue };
                                     let (before, after) = {
                                         let mut equipment = mob_equipment()
                                             .lock()
@@ -15060,6 +15462,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 done += 1;
                             }
                         }
+                        if done == 0 {
+                            return format!("Target doesn't have slot {slot_sp}");
+                        }
+                        record_command_result(done);
                         format!("Replaced item on {} target(s)", done)
                     } else if args.get(1) == Some(&"block") && args.get(6) == Some(&"from") && args.len() >= 10 {
                         let dim = cmd_dim(ctx);
@@ -15139,7 +15545,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let slot: i16 = args[5].strip_prefix("container.").and_then(|v| v.parse().ok()).unwrap_or(0);
                         let item_arg = args.get(7).copied().unwrap_or("");
                         let item_name = item_arg.split('[').next().unwrap_or(item_arg);
-                        let comps = parse_item_comps(item_arg);
+                        if let Err(e) = validate_item_comp_spec(item_arg) {
+                return e;
+            }
+            let comps = parse_item_comps(item_arg);
                         let item = name_to_item(item_name).unwrap_or(0);
                         let raw_cnt = match args.get(8) {
                             Some(raw) => match raw.parse::<u32>() {
@@ -15595,6 +16004,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         if add { n += f.insert((cx, cz)) as usize } else { n += f.remove(&(cx, cz)) as usize }
                     }}
                     let dim_id = cmd_dim(ctx).dimension_id();
+                    if n == 0 {
+                        return if add {
+                            "Nothing changed. Chunks are already force loaded".into()
+                        } else {
+                            "Nothing changed. Chunks are not marked for force loading".into()
+                        };
+                    }
                     record_command_result(n as i32);
                     if n == 1 {
                         let key = if add {
@@ -15758,6 +16174,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 } else if args.len() == 2 {
                     let mut scheduled = sched_fns().lock().unwrap_or_else(|e| e.into_inner());
                     let removed = clear_scheduled_functions(&mut scheduled, Some(args[1]));
+                    if removed == 0 {
+                        return format!("Nothing changed. No scheduled function '{}' found", args[1]);
+                    }
+                    record_command_result(removed as i32);
                     format!("Removed {} scheduled function(s)", removed)
                 } else {
                     "usage: /schedule clear [<function>]".into()
@@ -16729,6 +17149,9 @@ fn run_recipe_command(ctx: &CmdCtx, args: &[&str]) -> String {
     }
     let single = targets.len() == 1;
     let name = targets[0].name.as_str();
+    if total_changed > 0 {
+        record_command_result(total_changed as i32);
+    }
     match (verb, total_changed, single) {
         (RecipeCommandVerb::Give, 0, _) => "No new recipes could be given".into(),
         (RecipeCommandVerb::Give, n, true) => {
@@ -16793,6 +17216,9 @@ fn command_reply_is_error(reply: &str) -> bool {
         "could not",
         "no player",
         "no entity",
+        "only players ",
+        "only one ",
+        "found no elements",
         "no item",
         "no block",
         "no team",

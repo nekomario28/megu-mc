@@ -2376,6 +2376,18 @@ fn sheep_wool_color(eid: i32) -> u8 {
         .get(&eid)
         .copied()
         .or_else(|| {
+            data_entity_extras()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("e:{eid}"))
+                .and_then(|tag| tag.get("Color"))
+                .and_then(|v| match v {
+                    ExecTag::Byte(b) => Some((*b as u8) & 0x0f),
+                    ExecTag::Int(n) => Some((*n as u8) & 0x0f),
+                    _ => None,
+                })
+        })
+        .or_else(|| {
             mob_meta_rolls()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

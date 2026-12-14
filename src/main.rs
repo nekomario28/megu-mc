@@ -24569,6 +24569,25 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
             }
         }
     }
+    if placed_name == "minecraft:lava" {
+        // `LiquidBlock.shouldSpreadLiquid` basalt arm: lava above `soul_soil`
+        // touching `blue_ice` on any horizontal or top face solidifies to `basalt`.
+        if reg.name_of(block_at_dim(dim, wx, wy - 1, wz)) == "minecraft:soul_soil" {
+            let touches_blue_ice = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
+                .into_iter()
+                .any(|(dx, dy, dz)| {
+                    reg.name_of(block_at_dim(dim, wx + dx, wy + dy, wz + dz))
+                        == "minecraft:blue_ice"
+                });
+            if touches_blue_ice {
+                let basalt = reg.state_of("minecraft:basalt", None);
+                if reg.name_of(basalt) == "minecraft:basalt" {
+                    set_block_dim(dim, wx, wy, wz, basalt);
+                    note_block_update_dim(dim, wx, wy, wz, basalt);
+                }
+            }
+        }
+    }
     if reg.has_water(st) {
         // Water placed/flowing next to or above existing `*_concrete_powder`
         // solidifies those neighboring powder blocks immediately.
@@ -24747,6 +24766,21 @@ fn falling_tick() {
                 continue;
             }
             f.time += 1;
+            let no_gravity = {
+                let extras = data_entity_extras()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                extras
+                    .get(&format!("o:{}", f.eid))
+                    .or_else(|| extras.get(&format!("e:{}", f.eid)))
+                    .and_then(|t| t.get("NoGravity"))
+                    .and_then(data_nbt_f64)
+                    .is_some_and(|v| v != 0.0)
+            };
+            if no_gravity {
+                keep.push(f);
+                continue;
+            }
             // Vanilla `FallingBlockEntity.tick`: gravity (-0.04), move, then drag (* 0.98).
             f.dy -= 0.04;
             let new_y = f.y + f.dy;
