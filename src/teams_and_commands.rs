@@ -5881,21 +5881,24 @@ fn data_modify_source(
 
 fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let source = ExecuteSource::new(ctx);
-    let reply = match args {
+    run_data_command_with_source(&source, args).unwrap_or_else(|error| error)
+}
+
+fn run_data_command_with_source(source: &ExecuteSource, args: &[&str]) -> Result<String, String> {
+    match args {
         ["get", rest @ ..] => {
-            let parsed = data_parse_target(&source, rest)
+            data_parse_target(source, rest)
                 .and_then(|(target, rest)| match rest {
-                    [] => data_get(&source, &target, None, None),
-                    [path] => data_get(&source, &target, Some(path), None),
-                    [path, scale] => data_get(&source, &target, Some(path), Some(scale)),
+                    [] => data_get(source, &target, None, None),
+                    [path] => data_get(source, &target, Some(path), None),
+                    [path, scale] => data_get(source, &target, Some(path), Some(scale)),
                     _ => Err(
                         "usage: /data get block <x> <y> <z>|entity <t>|storage <id> [<path>] [<scale>]"
                             .into(),
                     ),
-                });
-            parsed
+                })
         }
-        ["merge", rest @ ..] => data_parse_target(&source, rest).and_then(|(target, rest)| {
+        ["merge", rest @ ..] => data_parse_target(source, rest).and_then(|(target, rest)| {
             let [snbt] = rest else {
                 return Err("usage: /data merge <target> <nbt>".into());
             };
@@ -5904,7 +5907,7 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => tag,
                 _ => return Err(format!("Expected a compound, got '{snbt}'")),
             };
-            let (label, previous) = match data_read_root(&source, &target) {
+            let (label, previous) = match data_read_root(source, &target) {
                 Ok(read) => read,
                 Err(error) => match &target {
                     DataTarget::Storage(id) => (id.clone(), execute_nbt_compound([])),
@@ -5918,11 +5921,11 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     "Nothing changed. The specified properties already have these values".into(),
                 );
             }
-            data_write_root(&source, &target, &previous, &root)?;
+            data_write_root(source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
         }),
-        ["modify", rest @ ..] => data_parse_target(&source, rest).and_then(|(target, rest)| {
+        ["modify", rest @ ..] => data_parse_target(source, rest).and_then(|(target, rest)| {
             let [raw_path, rest @ ..] = rest else {
                 return Err("usage: /data modify <target> <path> <op> <source>".into());
             };
@@ -5938,8 +5941,8 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 },
                 _ => return Err("usage: /data modify <target> <path> <op> <source>".into()),
             };
-            let values = data_modify_source(&source, rest)?;
-            let (label, previous) = match data_read_root(&source, &target) {
+            let values = data_modify_source(source, rest)?;
+            let (label, previous) = match data_read_root(source, &target) {
                 Ok(read) => read,
                 Err(error) => match &target {
                     DataTarget::Storage(id) => (id.clone(), execute_nbt_compound([])),
@@ -5969,16 +5972,16 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 return Err("Nothing changed. The specified properties already have these values".into());
             }
             record_command_result(total_changed.max(1) as i32);
-            data_write_root(&source, &target, &previous, &root)?;
+            data_write_root(source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
         }),
-        ["remove", rest @ ..] => data_parse_target(&source, rest).and_then(|(target, rest)| {
+        ["remove", rest @ ..] => data_parse_target(source, rest).and_then(|(target, rest)| {
             let [path] = rest else {
                 return Err("usage: /data remove <target> <path>".into());
             };
             let path = ExecuteNbtPath::parse(path)?;
-            let (label, previous) = data_read_root(&source, &target)?;
+            let (label, previous) = data_read_root(source, &target)?;
             let mut root = previous.clone();
             let removed = data_nbt_remove(&mut root, &path.0);
             if root == previous || removed == 0 {
@@ -5987,7 +5990,7 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 );
             }
             record_command_result(removed as i32);
-            data_write_root(&source, &target, &previous, &root)?;
+            data_write_root(source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Removed data".to_owned())
         }),
@@ -5995,8 +5998,7 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
             "usage: /data get|merge|modify|remove block <x> <y> <z>|entity <t>|storage <id> ..."
                 .into(),
         ),
-    };
-    reply.unwrap_or_else(|error| error)
+    }
 }
 
 fn data_emit_modified_feedback(target: &DataTarget, label: &str) {
@@ -9006,14 +9008,52 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     if attr.starts_with("player.") && !key.starts_with("p:") {
         return format!("Entity {who} does not have attribute {aname}");
     }
+    if (attr == "generic.flying_speed" || attr == "zombie.spawn_reinforcements") && key.starts_with("p:") {
+        return format!("Entity {who} does not have attribute {aname}");
+    }
     if let Some(eid) = key.strip_prefix("e:").and_then(|s| s.parse::<i32>().ok()) {
-        let non_living = lk(mobs())
+        let mob_name = lk(mobs())
             .iter()
             .find(|m| m.eid == eid)
             .and_then(|m| entity_spec_by_id(m.etype))
-            .is_some_and(|spec| {
-                matches!(
-                    spec.name,
+            .map(|spec| spec.name);
+        if attr == "generic.flying_speed"
+            && !matches!(
+                mob_name,
+                Some(
+                    "minecraft:bee"
+                        | "minecraft:parrot"
+                        | "minecraft:allay"
+                        | "minecraft:ghast"
+                        | "minecraft:phantom"
+                        | "minecraft:blaze"
+                        | "minecraft:ender_dragon"
+                        | "minecraft:wither"
+                        | "minecraft:bat"
+                        | "minecraft:vex"
+                        | "minecraft:breeze"
+                )
+            )
+        {
+            return format!("Entity {who} does not have attribute {aname}");
+        }
+        if attr == "zombie.spawn_reinforcements"
+            && !matches!(
+                mob_name,
+                Some(
+                    "minecraft:zombie"
+                        | "minecraft:zombie_villager"
+                        | "minecraft:husk"
+                        | "minecraft:drowned"
+                        | "minecraft:zombified_piglin"
+                )
+            )
+        {
+            return format!("Entity {who} does not have attribute {aname}");
+        }
+        let non_living = mob_name.is_some_and(|name| {
+            matches!(
+                name,
                     "minecraft:marker"
                         | "minecraft:arrow"
                         | "minecraft:spectral_arrow"

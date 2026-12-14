@@ -4372,6 +4372,10 @@ fn execute_run(
             let data = execute_read_data(source, &target)?.ok_or("No data target found")?;
             return execute_data_result(&ExecuteNbtPath::parse(path)?, &data, scale);
         }
+        ("data", ["merge" | "modify" | "remove", ..]) => {
+            run_data_command_with_source(source, &parts)?;
+            return Ok(1);
+        }
         _ => {}
     }
 
@@ -4419,23 +4423,66 @@ fn execute_run(
                 args[3].parse::<f64>(),
             ) {
                 if tx.is_finite() && ty.is_finite() && tz.is_finite() {
-                    let (yaw, pitch) = {
-                        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        p.0 = tx;
-                        p.1 = ty;
-                        p.2 = tz;
-                        (p.3, p.4)
+                    let explicit_rot: Option<(f32, f32)> = if args.len() == 4 {
+                        None
+                    } else if args.len() == 6 {
+                        let cur = {
+                            let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            (p.3, p.4)
+                        };
+                        let parse_ang = |tok: &str, base: f32| -> Option<f32> {
+                            if let Some(rest) = tok.strip_prefix('~') {
+                                let off = if rest.is_empty() { 0.0 } else { rest.parse::<f32>().ok()? };
+                                Some(base + off)
+                            } else {
+                                tok.parse::<f32>().ok()
+                            }
+                        };
+                        match (parse_ang(&args[4], cur.0), parse_ang(&args[5], cur.1)) {
+                            (Some(y), Some(p)) if y.is_finite() && p.is_finite() => {
+                                Some((tp_wrap_degrees(y), p.clamp(-90.0, 90.0)))
+                            }
+                            _ => None,
+                        }
+                    } else if args.get(4).map(String::as_str) == Some("facing") && args.len() == 8 {
+                        if let (Ok(fx), Ok(fy), Ok(fz)) = (
+                            ExecuteCoordinate::parse(&args[5]),
+                            ExecuteCoordinate::parse(&args[6]),
+                            ExecuteCoordinate::parse(&args[7]),
+                        ) {
+                            source
+                                .resolve_position(ExecutePosition { x: fx, y: fy, z: fz })
+                                .ok()
+                                .map(|target| tp_look_angles([tx, ty, tz], target))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     };
-                    let mut tp_pkt = Vec::new();
-                    write_varint(&mut tp_pkt, i64::from(mob.eid));
-                    tp_pkt.extend_from_slice(&tx.to_be_bytes());
-                    tp_pkt.extend_from_slice(&ty.to_be_bytes());
-                    tp_pkt.extend_from_slice(&tz.to_be_bytes());
-                    tp_pkt.push((yaw * 256.0 / 360.0) as i8 as u8);
-                    tp_pkt.push((pitch * 256.0 / 360.0) as i8 as u8);
-                    tp_pkt.push(1);
-                    broadcast_seen(mob.eid, |_| (0x70, tp_pkt.clone()));
-                    return Ok(1);
+                    if args.len() == 4 || explicit_rot.is_some() {
+                        let (yaw, pitch) = {
+                            let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            p.0 = tx;
+                            p.1 = ty;
+                            p.2 = tz;
+                            if let Some((ny, np)) = explicit_rot {
+                                p.3 = ny;
+                                p.4 = np;
+                            }
+                            (p.3, p.4)
+                        };
+                        let mut tp_pkt = Vec::new();
+                        write_varint(&mut tp_pkt, i64::from(mob.eid));
+                        tp_pkt.extend_from_slice(&tx.to_be_bytes());
+                        tp_pkt.extend_from_slice(&ty.to_be_bytes());
+                        tp_pkt.extend_from_slice(&tz.to_be_bytes());
+                        tp_pkt.push((yaw * 256.0 / 360.0) as i8 as u8);
+                        tp_pkt.push((pitch * 256.0 / 360.0) as i8 as u8);
+                        tp_pkt.push(1);
+                        broadcast_seen(mob.eid, |_| (0x70, tp_pkt.clone()));
+                        return Ok(1);
+                    }
                 }
             }
         }

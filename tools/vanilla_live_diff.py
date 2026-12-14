@@ -23427,6 +23427,38 @@ from vanilla_edge_suite_863_893 import register_waves_863_893 as _register_waves
 _register_waves_863_893(SCENARIOS, _edge_run_for_key, _play)
 from vanilla_edge_suite_894_926 import register_waves_894_926 as _register_waves_894_926
 _register_waves_894_926(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_927_957 import register_waves_927_957 as _register_waves_927_957
+_register_waves_927_957(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_958_988 import register_waves_958_988 as _register_waves_958_988
+_register_waves_958_988(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_989_1019 import register_waves_989_1019 as _register_waves_989_1019
+_register_waves_989_1019(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1020_1050 import register_waves_1020_1050 as _register_waves_1020_1050
+_register_waves_1020_1050(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1051_1081 import register_waves_1051_1081 as _register_waves_1051_1081
+_register_waves_1051_1081(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1082_1112 import register_waves_1082_1112 as _register_waves_1082_1112
+_register_waves_1082_1112(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1113_1143 import register_waves_1113_1143 as _register_waves_1113_1143
+_register_waves_1113_1143(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1144_1174 import register_waves_1144_1174 as _register_waves_1144_1174
+_register_waves_1144_1174(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1175_1205 import register_waves_1175_1205 as _register_waves_1175_1205
+_register_waves_1175_1205(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1206_1236 import register_waves_1206_1236 as _register_waves_1206_1236
+_register_waves_1206_1236(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1237_1267 import register_waves_1237_1267 as _register_waves_1237_1267
+_register_waves_1237_1267(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1268_1298 import register_waves_1268_1298 as _register_waves_1268_1298
+_register_waves_1268_1298(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1299_1329 import register_waves_1299_1329 as _register_waves_1299_1329
+_register_waves_1299_1329(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1330_1360 import register_waves_1330_1360 as _register_waves_1330_1360
+_register_waves_1330_1360(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1361_1391 import register_waves_1361_1391 as _register_waves_1361_1391
+_register_waves_1361_1391(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_1392_1426 import register_waves_1392_1426 as _register_waves_1392_1426
+_register_waves_1392_1426(SCENARIOS, _edge_run_for_key, _play)
 
 FLOAT_TOL = 1e-3
 

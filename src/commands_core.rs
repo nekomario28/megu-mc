@@ -4094,7 +4094,7 @@ fn clear_single_test_matches(stack: &Stack, test: &ClearCompTest) -> bool {
                     let mut rest = data;
                     crate::nbt::read_network_nbt(&mut rest)
                         .ok()
-                        .is_some_and(|stored| execute_nbt_matches(&pattern, &stored))
+                        .is_some_and(|stored| stored == pattern)
                 })
             }
             _ => present(key),
@@ -6350,6 +6350,8 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
             "commands.bossbar.create.success",
             vec![ExecTag::String(NbtString::text(&id))],
         );
+        // Vanilla BossBarCommands.createBar returns total custom bossbar count.
+        record_command_result(bars.len() as i32);
         return format!("Created bossbar {id}");
     }
     let Some(bar) = bars.get_mut(&id) else {
@@ -15594,6 +15596,51 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     1 => f.fuel.clone(),
                                     _ => f.output.clone(),
                                 })
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, sx, sy, sz)) == "minecraft:crafter"
+                            }) && (0..9).contains(&s_slot)
+                            {
+                                breg().and_then(|reg| {
+                                    let st = block_at_dim(dim, sx, sy, sz);
+                                    let mut store = live_block_entities()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                        store.at(reg, (dim, sx, sy, sz), st)
+                                    {
+                                        crafter.slots[s_slot as usize]
+                                            .as_ref()
+                                            .and_then(|it| it.to_stack())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, sx, sy, sz)) == "minecraft:brewing_stand"
+                            }) && (0..5).contains(&s_slot)
+                            {
+                                live_brewing_stands()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&(dim, sx, sy, sz))
+                                    .map(|entry| entry.menu.slots[s_slot as usize].clone())
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, sx, sy, sz)) == "minecraft:decorated_pot"
+                            }) && s_slot == 0
+                            {
+                                breg().and_then(|reg| {
+                                    let st = block_at_dim(dim, sx, sy, sz);
+                                    let mut store = live_block_entities()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                        store.at(reg, (dim, sx, sy, sz), st)
+                                    {
+                                        pot.item.as_ref().and_then(|it| it.to_stack())
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
                                 chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::at(dim, (sx, sy, sz))).and_then(|m| m.get(&s_slot)).cloned()
                             }
@@ -15637,6 +15684,64 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 _ => f.output = stack,
                             }
                             f.dirty = true;
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:crafter"
+                        }) && (0..9).contains(&dst_slot)
+                        {
+                            if let Some(reg) = breg() {
+                                let st = block_at_dim(dim, bx, by, bz);
+                                let mut store = live_block_entities()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                    store.at(reg, (dim, bx, by, bz), st)
+                                {
+                                    crafter.slots[dst_slot as usize] = if stack.0 == 0 || stack.1 == 0 {
+                                        None
+                                    } else {
+                                        BlockEntityItem::from_stack(&stack)
+                                    };
+                                }
+                            }
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
+                        }) && (0..5).contains(&dst_slot)
+                        {
+                            {
+                                let mut stands = live_brewing_stands()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let entry = stands.entry((dim, bx, by, bz)).or_default();
+                                entry.menu.slots[dst_slot as usize] = if stack.0 == 0 || stack.1 == 0 {
+                                    (0, 0, Vec::new())
+                                } else {
+                                    stack
+                                };
+                            }
+                            brewing_sleep()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&(dim, bx, by, bz));
+                            update_brewing_bottles((dim, bx, by, bz));
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:decorated_pot"
+                        }) && dst_slot == 0
+                        {
+                            if let Some(reg) = breg() {
+                                let st = block_at_dim(dim, bx, by, bz);
+                                let mut store = live_block_entities()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                    store.at(reg, (dim, bx, by, bz), st)
+                                {
+                                    pot.item = if stack.0 == 0 || stack.1 == 0 {
+                                        None
+                                    } else {
+                                        BlockEntityItem::from_stack(&stack)
+                                    };
+                                }
+                            }
                         } else {
                             let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
                             let map = ch.entry(ContainerKey::at(dim, (bx, by, bz))).or_default();

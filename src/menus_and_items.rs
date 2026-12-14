@@ -529,7 +529,9 @@ fn comp_set(c: &mut Comps, ty: i64, data: Vec<u8>) {
     }
 }
 fn comp_varint(c: &Comps, ty: i64) -> Option<i64> {
-    comp_get(c, ty).map(|d| read_varint_at(d, 0).0)
+    // Wire VarInt components are 32-bit signed integers; sign-extend from i32
+    // so negative values like custom_model_data=-1 round-trip cleanly.
+    comp_get(c, ty).map(|d| i64::from(read_varint_at(d, 0).0 as i32))
 }
 fn comp_set_varint(c: &mut Comps, ty: i64, v: i64) {
     let mut d = Vec::new();

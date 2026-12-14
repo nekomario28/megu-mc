@@ -7485,8 +7485,10 @@ fn particle_id(n: &str) -> Option<i32> {
         // `SimpleParticleType` and therefore carry no payload.
         ("block", 1),
         ("block_marker", 2),
+        ("bubble", 3),
         ("dust", 13),
         ("dust_color_transition", 14),
+        ("enchant", 18),
         ("entity_effect", 20),
         ("falling_dust", 28),
         ("sculk_charge", 35),
@@ -7495,6 +7497,7 @@ fn particle_id(n: &str) -> Option<i32> {
         ("item_slime", 46),
         ("item_cobweb", 47),
         ("item_snowball", 48),
+        ("lava", 50),
         ("shriek", 99),
         ("dust_pillar", 105),
     ] {
