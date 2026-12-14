@@ -25037,6 +25037,16 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
             toward == 0 && !(below_sturdy(support) || reg.name_of(support) == "minecraft:hopper")
         }
         _ if name.ends_with("_carpet") => toward == 0 && !below_sturdy(support),
+        // `DoorBlock.updateShape`: lower half pops off when the cell below loses full sturdy support;
+        // upper half pops off when the cell below is no longer the same door's lower half.
+        _ if reg.in_tag(state, "minecraft:doors") && toward == 0 => {
+            if reg.get_prop(state, "half").as_deref() == Some("upper") {
+                reg.name_of(support) != name
+                    || reg.get_prop(support, "half").as_deref() != Some("lower")
+            } else {
+                !below_sturdy(support)
+            }
+        }
         // AttachFace blocks (lever, buttons, grindstone): face picks the support
         // direction — floor attaches below, ceiling above, wall behind `facing`.
         _ if (is_lever_name(name) || name == "minecraft:grindstone")

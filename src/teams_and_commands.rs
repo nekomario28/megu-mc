@@ -1751,6 +1751,9 @@ fn exec_random_command(
                 Err(e) => return e,
             };
             let sequence = args.get(1 + used).copied().unwrap_or("minecraft:default");
+            if max <= min {
+                return "Range cannot be less than 2 values".to_owned();
+            }
             if !p3b_sequence_name(sequence) || sequence == "*" {
                 return format!("Invalid sequence name '{sequence}'");
             }
@@ -7260,6 +7263,12 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     ],
                 );
             }
+            if targets.is_empty() {
+                return "No entity was found".into();
+            }
+            if touched == 0 {
+                return "Unable to apply this effect (target is either immune to effects, or has something stronger)".into();
+            }
             format!("Applied effect to {} target(s)", touched)
         }
         "clear" => {
@@ -10317,10 +10326,11 @@ mod teams_and_commands_tests {
         let a3 = exec_random_command(&mut store, 42, &["value", "1..10"], "Tester");
         assert_eq!(a1, a3, "reset replays the deterministic sequence");
 
-        // roll: broadcast phrasing
+        // roll: broadcast phrasing (and single-value range rejects like Vanilla)
         exec_random_command(&mut store, 42, &["reset", "*"], "Tester");
-        let roll = exec_random_command(&mut store, 42, &["roll", "5..5"], "Tester");
-        assert_eq!(roll, "Tester rolled a 5 between 5 and 5");
+        let roll = exec_random_command(&mut store, 42, &["roll", "5..6"], "Tester");
+        assert!(roll == "Tester rolled a 5 between 5 and 6" || roll == "Tester rolled a 6 between 5 and 6");
+        assert!(exec_random_command(&mut store, 42, &["roll", "5..5"], "Tester").contains("cannot be less than 2"));
 
         // named sequences are independent of the default stream
         exec_random_command(&mut store, 42, &["reset", "*"], "Tester");

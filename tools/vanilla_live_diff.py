@@ -23383,6 +23383,10 @@ from vanilla_edge_suite_179_209 import register_waves_179_209 as _register_waves
 _register_waves_179_209(SCENARIOS, _edge_run_for_key, _play)
 from vanilla_edge_suite_210_240 import register_waves_210_240 as _register_waves_210_240
 _register_waves_210_240(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_241_271 import register_waves_241_271 as _register_waves_241_271
+_register_waves_241_271(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_272_302 import register_waves_272_302 as _register_waves_272_302
+_register_waves_272_302(SCENARIOS, _edge_run_for_key, _play)
 
 FLOAT_TOL = 1e-3
 

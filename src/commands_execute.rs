@@ -4112,6 +4112,11 @@ fn execute_run_scoreboard(
                 "set" | "add" | "remove" | "get" | "operation" => {
                     board.get(holder, objective).unwrap_or(0)
                 }
+                "list" => board
+                    .scores
+                    .values()
+                    .filter(|scores| scores.contains_key(holder.as_str()))
+                    .count() as i32,
                 // The board accepted the action (`?` above), so its result is
                 // Vanilla's default of one changed entry.
                 _ => 1,

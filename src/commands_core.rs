@@ -4914,6 +4914,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                 .collect();
             holders.sort_unstable();
             holders.dedup();
+            record_command_result(holders.len() as i32);
             format!("{} score holders: {}", holders.len(), holders.join(", "))
         }
         ["players", "list", holder] => {
@@ -4925,6 +4926,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                 })
                 .collect();
             entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            record_command_result(entries.len() as i32);
             format!(
                 "{} scores for {holder}: {}",
                 entries.len(),
@@ -6083,11 +6085,16 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         }
         ("set", ["visible", "true" | "false"]) => {
             let visible = rest[1] == "true";
-            if bar.visible != visible {
-                bar.visible = visible;
-                for player in online.iter().filter(|p| bar.players.contains(&p.uuid)) {
-                    send(player, if visible { 0 } else { 1 }, Some(bar));
-                }
+            if bar.visible == visible {
+                return if visible {
+                    "Nothing changed. The bossbar is already visible".into()
+                } else {
+                    "Nothing changed. The bossbar is already hidden".into()
+                };
+            }
+            bar.visible = visible;
+            for player in online.iter().filter(|p| bar.players.contains(&p.uuid)) {
+                send(player, if visible { 0 } else { 1 }, Some(bar));
             }
         }
         ("set", [field @ ("value" | "max"), number]) => {
@@ -6125,6 +6132,9 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 let Some(color) = colors.iter().position(|name| name == value) else {
                     return "Unknown bossbar color".into();
                 };
+                if bar.color == color as u8 {
+                    return "Nothing changed. That is already the color of the bossbar".into();
+                }
                 bar.color = color as u8;
             } else {
                 let styles = [
@@ -6137,6 +6147,9 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 let Some(style) = styles.iter().position(|name| name == value) else {
                     return "Unknown bossbar style".into();
                 };
+                if bar.style == style as u8 {
+                    return "Nothing changed. That is already the style of the bossbar".into();
+                }
                 bar.style = style as u8;
             }
             for player in online.iter().filter(|p| bar.shown_to(p)) {
@@ -7667,6 +7680,16 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
                 update_neighbour_for_output_signal(dim, (x, y, z));
             }
         }
+    }
+    if !fields.is_empty()
+        && block_name
+            .as_deref()
+            .is_some_and(|full| vanilla_block_entity_defaults().contains_key(full))
+    {
+        data_block_overrides()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, ExecTag::Compound(fields));
     }
 }
 
@@ -13822,6 +13845,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 st,
                 TICK.load(Ordering::Relaxed),
             );
+            data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(dim, x, y, z));
             if let Some(tag) = nbt {
                 setblock_attach_nbt(dim, x, y, z, tag);
             } else if let Some(reg) = breg() {
@@ -14981,6 +15008,32 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             update_brewing_bottles((dim, bx, by, bz));
                             wake_comparator_output_signal(dim, (bx, by, bz));
                         } else {
+                            let is_container_block = breg().is_some_and(|reg| {
+                                let name = reg.name_of(block_at_dim(dim, bx, by, bz));
+                                matches!(
+                                    name,
+                                    "minecraft:chest"
+                                        | "minecraft:trapped_chest"
+                                        | "minecraft:barrel"
+                                        | "minecraft:hopper"
+                                        | "minecraft:dispenser"
+                                        | "minecraft:dropper"
+                                        | "minecraft:chiseled_bookshelf"
+                                        | "minecraft:decorated_pot"
+                                        | "minecraft:jukebox"
+                                        | "minecraft:lectern"
+                                        | "minecraft:campfire"
+                                        | "minecraft:soul_campfire"
+                                        | "minecraft:suspicious_sand"
+                                        | "minecraft:suspicious_gravel"
+                                ) || name.ends_with("shulker_box")
+                            });
+                            if !is_container_block {
+                                return format!(
+                                    "The target block at {}, {}, {} is not a container",
+                                    bx, by, bz
+                                );
+                            }
                             unpack_block_loot_if_needed((dim, bx, by, bz));
                             {
                                 let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
@@ -16513,6 +16566,8 @@ fn command_reply_is_error(reply: &str) -> bool {
         "no recipes",
         "not riding",
         "not found",
+        "not a container",
+        "unable to apply",
         "outside the world",
         "too many ",
         "mob cap ",

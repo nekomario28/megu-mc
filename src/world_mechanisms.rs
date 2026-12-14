@@ -11085,7 +11085,7 @@ mod world_mechanisms_tests {
             limit,
         });
         assert_eq!(
-            eval_fill(from, to, 1, mode, limit, |_| panic!(
+            eval_fill(from, to, 1, mode.clone(), limit, |_| panic!(
                 "read on rejected fill"
             )),
             volume_error
@@ -11103,13 +11103,13 @@ mod world_mechanisms_tests {
             volume_error
         );
         assert_eq!(
-            eval_fill(from, (32_767, 0, 0), 1, mode, limit, |_| 0)
+            eval_fill(from, (32_767, 0, 0), 1, mode.clone(), limit, |_| 0)
                 .unwrap()
                 .len(),
             limit
         );
         assert_eq!(
-            eval_fill(from, to, 1, mode, limit + 1, |_| 1).unwrap(),
+            eval_fill(from, to, 1, mode.clone(), limit + 1, |_| 1).unwrap(),
             vec![]
         );
         assert!(matches!(
