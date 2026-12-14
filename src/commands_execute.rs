@@ -913,6 +913,28 @@ impl ExecuteSource {
                     ]
                 });
                 let health = entity.health();
+                let advancements = match entity {
+                    ExecuteEntity::Player(player) => {
+                        let tracker = player_advancements()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut map = HashMap::new();
+                        if let Some(rows) = tracker.progress.get(&player.name) {
+                            for (&adv_id, crit_map) in rows {
+                                let done = tracker
+                                    .definition(adv_id)
+                                    .is_some_and(|def| tracker.criteria_complete(&player.name, def));
+                                let criteria = crit_map.keys().map(|&c| (c, true)).collect();
+                                map.insert(
+                                    adv_id,
+                                    brigadier::SelectorAdvancementProgress { done, criteria },
+                                );
+                            }
+                        }
+                        map
+                    }
+                    _ => HashMap::new(),
+                };
                 brigadier::SelectorCandidate {
                     id: entity.id(),
                     name,
@@ -932,6 +954,7 @@ impl ExecuteSource {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]),
                     scores,
+                    advancements,
                     nbt: entity_nbt.get(index).and_then(Option::as_ref),
                     team: entity_teams
                         .get(index)

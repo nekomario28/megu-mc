@@ -3406,12 +3406,62 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             );
             let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
             let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+            put("SelectedItemSlot", ExecTag::Int(i32::from(held)));
             if let Some(selected) = data_item_nbt(inv.get(&(36 + held))) {
                 put("SelectedItem", selected);
             }
             put("ArmorItems", data_armor_items(&inv));
             put("HandItems", data_hand_items(&inv, held));
             drop(inv);
+            let (xp_level, xp_p) = player_mechanism_sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&player.eid)
+                .map(|s| s.xp_bar)
+                .unwrap_or((0, 0.0));
+            put("XpLevel", ExecTag::Int(xp_level));
+            put("XpP", ExecTag::Float(xp_p.to_bits()));
+            let xp_total = (0..xp_level.max(0))
+                .map(|l| {
+                    if l >= 30 {
+                        112 + (l - 30) * 9
+                    } else if l >= 15 {
+                        37 + (l - 15) * 5
+                    } else {
+                        7 + l * 2
+                    }
+                })
+                .sum::<i32>()
+                + (xp_p
+                    * (if xp_level >= 30 {
+                        112 + (xp_level - 30) * 9
+                    } else if xp_level >= 15 {
+                        37 + (xp_level - 15) * 5
+                    } else {
+                        7 + xp_level.max(0) * 2
+                    }) as f32)
+                    .floor() as i32;
+            put("XpTotal", ExecTag::Int(xp_total));
+            put(
+                "playerGameType",
+                ExecTag::Int(i32::from(
+                    *player.gm.lock().unwrap_or_else(|e| e.into_inner()),
+                )),
+            );
+            if let Some((sx, sy, sz, syaw)) =
+                *player.spawn_pt.lock().unwrap_or_else(|e| e.into_inner())
+            {
+                let sdim = *player.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+                put("SpawnX", ExecTag::Int(sx.floor() as i32));
+                put("SpawnY", ExecTag::Int(sy.floor() as i32));
+                put("SpawnZ", ExecTag::Int(sz.floor() as i32));
+                put("SpawnAngle", ExecTag::Float(syaw.to_bits()));
+                put(
+                    "SpawnDimension",
+                    ExecTag::String(NbtString::text(sdim.dimension_id())),
+                );
+                put("SpawnForced", ExecTag::Byte(1));
+            }
             let ender_items = chests()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5338,26 +5388,63 @@ fn data_apply_modify(
                 return false;
             }
             targets.into_iter().fold(false, |changed, target| {
-                let ExecTag::List(kind, entries) = target else {
-                    return changed;
+                let insert_at = |len: usize, op: &DataModifyOp| -> Option<usize> {
+                    match op {
+                        DataModifyOp::Append => Some(len),
+                        DataModifyOp::Prepend => Some(0),
+                        DataModifyOp::Insert(index) => {
+                            let len_i = len as i32;
+                            let idx = if *index < 0 { len_i + index + 1 } else { *index };
+                            (0..=len_i).contains(&idx).then_some(idx as usize)
+                        }
+                        _ => None,
+                    }
                 };
-                if entries.is_empty() {
-                    *kind = value.id();
-                }
-                match op {
-                    DataModifyOp::Append => entries.push(value.clone()),
-                    DataModifyOp::Prepend => entries.insert(0, value.clone()),
-                    DataModifyOp::Insert(index) => {
-                        let len = entries.len() as i32;
-                        let index = if *index < 0 { len + index } else { *index };
-                        if !(0..=len).contains(&index) {
+                match target {
+                    ExecTag::List(kind, entries) => {
+                        if entries.is_empty() {
+                            *kind = value.id();
+                        } else if *kind != value.id() {
                             return changed;
                         }
-                        entries.insert(index as usize, value.clone());
+                        let Some(idx) = insert_at(entries.len(), op) else {
+                            return changed;
+                        };
+                        entries.insert(idx, value.clone());
+                        true
                     }
-                    _ => {}
+                    ExecTag::ByteArray(entries) => {
+                        let ExecTag::Byte(v) = value else {
+                            return changed;
+                        };
+                        let Some(idx) = insert_at(entries.len(), op) else {
+                            return changed;
+                        };
+                        entries.insert(idx, *v as u8);
+                        true
+                    }
+                    ExecTag::IntArray(entries) => {
+                        let ExecTag::Int(v) = value else {
+                            return changed;
+                        };
+                        let Some(idx) = insert_at(entries.len(), op) else {
+                            return changed;
+                        };
+                        entries.insert(idx, *v);
+                        true
+                    }
+                    ExecTag::LongArray(entries) => {
+                        let ExecTag::Long(v) = value else {
+                            return changed;
+                        };
+                        let Some(idx) = insert_at(entries.len(), op) else {
+                            return changed;
+                        };
+                        entries.insert(idx, *v);
+                        true
+                    }
+                    _ => changed,
                 }
-                true
             })
         }
     }
@@ -5655,7 +5742,7 @@ fn data_modify_source(
             if rest.len() > 2 {
                 return Err(usage());
             }
-            Ok(values
+            values
                 .iter()
                 .map(|value| {
                     let text = match value {
@@ -5664,16 +5751,25 @@ fn data_modify_source(
                     };
                     let chars: Vec<char> = text.chars().collect();
                     let len = chars.len() as i64;
-                    let start = if start < 0 { len + start } else { start }.clamp(0, len) as usize;
-                    let end = match end_opt {
+                    let start_i = if start < 0 { len + start } else { start }.clamp(0, len);
+                    let end_i = match end_opt {
                         None => len,
                         Some(e) if e < 0 => len + e,
                         Some(e) => e,
                     }
-                    .clamp(start as i64, len) as usize;
-                    ExecTag::String(NbtString::text(&chars[start..end].iter().collect::<String>()))
+                    .clamp(0, len);
+                    if end_i < start_i {
+                        return Err(format!(
+                            "Invalid substring: end index {end_i} < start index {start_i}"
+                        ));
+                    }
+                    Ok(ExecTag::String(NbtString::text(
+                        &chars[start_i as usize..end_i as usize]
+                            .iter()
+                            .collect::<String>(),
+                    )))
                 })
-                .collect())
+                .collect()
         }
         _ => Err(usage()),
     }
@@ -8378,7 +8474,23 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
-            if apply_mob_damage_mitigated(
+            if amt == 0.0 {
+                let flags = damage_source_flags(&source);
+                let alive = *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+                let invuln = !flags.bypasses_invulnerability
+                    && data_entity_extras()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&format!("e:{}", m.eid))
+                        .and_then(|tag| tag.get("Invulnerable"))
+                        .and_then(data_nbt_f64)
+                        .is_some_and(|v| v != 0.0);
+                let immune = (flags.is_fire && mob_fire_immune(m.etype))
+                    || (etype_is(m.etype, "armor_stand") && !flags.bypasses_invulnerability);
+                if alive && !invuln && !immune {
+                    n += 1;
+                }
+            } else if apply_mob_damage_mitigated(
                 &m,
                 amt,
                 &source,

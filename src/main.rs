@@ -24594,6 +24594,7 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
             | "minecraft:water"
             | "minecraft:bubble_column"
     ) || reg.is_air(st)
+        || reg.name_of(block_at_dim(dim, wx, wy + 1, wz)) == "minecraft:bubble_column"
     {
         let mut reader = DimFluidReader(dim);
         let mut cells = Vec::new();

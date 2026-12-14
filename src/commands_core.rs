@@ -298,6 +298,11 @@ fn parse_item_comps(arg: &str) -> Comps {
             "fire_resistant" => {
                 comp_set(&mut out, COMP_FIRE_RESISTANT, Vec::new());
             }
+            "custom_model_data" => {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    comp_set_varint(&mut out, COMP_CUSTOM_MODEL_DATA, n);
+                }
+            }
             "map_color" => {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     comp_set(&mut out, COMP_MAP_COLOR, n.to_be_bytes().to_vec());
@@ -3656,10 +3661,28 @@ fn clear_component_key(raw: &str) -> Result<String, String> {
 fn clear_component_type(key: &str) -> Option<i64> {
     Some(match key {
         "custom_name" => COMP_CUSTOM_NAME,
+        "item_name" => COMP_ITEM_NAME,
         "enchantments" => COMP_ENCHANTMENTS,
+        "stored_enchantments" => COMP_STORED_ENCHANTMENTS,
         "unbreakable" => COMP_UNBREAKABLE,
         "lore" => COMP_LORE,
         "custom_data" => COMP_CUSTOM_DATA,
+        "custom_model_data" => COMP_CUSTOM_MODEL_DATA,
+        "enchantment_glint_override" => COMP_ENCHANTMENT_GLINT_OVERRIDE,
+        "fire_resistant" => COMP_FIRE_RESISTANT,
+        "rarity" => COMP_RARITY,
+        "hide_tooltip" => COMP_HIDE_TOOLTIP,
+        "hide_additional_tooltip" => COMP_HIDE_ADDITIONAL_TOOLTIP,
+        "map_id" => COMP_MAP_ID,
+        "map_color" => COMP_MAP_COLOR,
+        "base_color" => COMP_BASE_COLOR,
+        "note_block_sound" => COMP_NOTE_BLOCK_SOUND,
+        "attribute_modifiers" => COMP_ATTRIBUTE_MODIFIERS,
+        "dyed_color" => COMP_DYED_COLOR,
+        "jukebox_playable" => COMP_JUKEBOX_PLAYABLE,
+        "bundle_contents" => COMP_BUNDLE_CONTENTS,
+        "charged_projectiles" => COMP_CHARGED_PROJECTILES,
+        "container" => COMP_CONTAINER,
         "damage" => COMP_DAMAGE,
         "max_damage" => COMP_MAX_DAMAGE,
         "potion_contents" => COMP_POTION_CONTENTS,
@@ -3767,12 +3790,25 @@ fn clear_stack_matches(stack: &Stack, tests: &[ClearCompTest]) -> bool {
                         component_literal_text(&stored) == component_literal_text(value)
                     })
                 }),
-            "damage" | "max_damage" | "repair_cost" | "max_stack_size" => value
+            "damage" | "max_damage" | "repair_cost" | "max_stack_size" | "custom_model_data"
+            | "map_id" => value
                 .parse::<i64>()
                 .ok()
                 .is_some_and(|v| {
                     clear_component_type(key).and_then(|ty| comp_varint(&stack.2, ty)) == Some(v)
                 }),
+            "rarity" => encode_rarity_name(value.trim().trim_matches(['\'', '"']))
+                .is_some_and(|id| comp_varint(&stack.2, COMP_RARITY) == Some(id)),
+            "enchantment_glint_override" => {
+                let expected = match value.trim() {
+                    "true" | "1" | "1b" | "1B" => Some(1u8),
+                    "false" | "0" | "0b" | "0B" => Some(0u8),
+                    _ => None,
+                };
+                expected.is_some_and(|b| {
+                    comp_get(&stack.2, COMP_ENCHANTMENT_GLINT_OVERRIDE) == Some(&[b][..])
+                })
+            }
             "enchantments" => {
                 let have = enchantments_get(&stack.2);
                 let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
@@ -3819,7 +3855,7 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
     // The component-aware path is only needed for `item[predicate]` item
     // arguments or an item-shaped first token; the plain grammar delegates
     // to the shared implementation unchanged.
-    let has_predicate = args.iter().any(|a| a.contains('['));
+    let has_predicate = args.iter().any(|a| a.contains('[') || *a == "*");
     let item_shaped_first = args
         .first()
         .map(|a| {
@@ -4408,8 +4444,10 @@ fn border_now_ms() -> u64 {
 
 fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let mut border = world_border().lock().unwrap_or_else(|e| e.into_inner());
+    let now_ms = border_now_ms();
+    let old_size = border.current_size(now_ms);
     let result = WorldBorderCommand::parse(args, ctx.x, ctx.z)
-        .and_then(|cmd| cmd.execute(&mut border, None, border_now_ms()));
+        .and_then(|cmd| cmd.execute(&mut border, None, now_ms));
     let feedback = match result {
         Ok(result) => {
             if let Some((id, body)) = result.packet {
@@ -4433,9 +4471,15 @@ fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
     );
     match (feedback.key, feedback.arguments.as_slice()) {
         ("commands.worldborder.set.immediate", [size]) => {
+            if let Ok(v) = size.parse::<f64>() {
+                record_command_result((v - old_size).abs().round() as i32);
+            }
             format!("Set the world border to {size} blocks wide")
         }
         ("commands.worldborder.set.grow" | "commands.worldborder.set.shrink", [size, seconds]) => {
+            if let Ok(v) = size.parse::<f64>() {
+                record_command_result((v - old_size).abs().round() as i32);
+            }
             format!("Resizing the world border to {size} blocks over {seconds} seconds")
         }
         ("commands.worldborder.get", [size]) => {
@@ -4445,6 +4489,7 @@ fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
             format!("The world border is {size} blocks wide")
         }
         ("commands.worldborder.center.success", [x, z]) => {
+            record_command_result(0);
             format!("Set the world border center to {x}, {z}")
         }
         ("commands.worldborder.warning.distance.success", [blocks]) => {
@@ -5382,6 +5427,7 @@ fn run_trigger_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
     match board.trigger_add(&player.name, objective, delta) {
         Ok(value) => {
             broadcast_score(&board, &player.name, objective);
+            record_command_result(value);
             format!("Triggered {objective}: now {value}")
         }
         Err(error) => scoreboard_command_error(error),
@@ -6101,6 +6147,9 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
             } else {
                 HashSet::new()
             };
+            if bar.players == players {
+                return "Nothing changed. Those players are already on the bossbar".into();
+            }
             let old = std::mem::replace(&mut bar.players, players);
             if bar.visible {
                 for player in &online {
@@ -6146,6 +6195,7 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
             } else {
                 bar.value = number;
             }
+            record_command_result(number);
             if bar.progress() != previous {
                 for player in online.iter().filter(|p| bar.shown_to(p)) {
                     send(player, 2, Some(bar));
@@ -10534,18 +10584,126 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
     let Some(name) = args.first() else {
         return USAGE.into();
     };
-    let bare_name = name.trim_start_matches("minecraft:");
+    let (raw_name, inline_snbt) = match name.split_once('{') {
+        Some((n, body)) => (n, Some(format!("{{{body}"))),
+        None => (*name, None),
+    };
+    let bare_name = raw_name.trim_start_matches("minecraft:");
     let Some(pid) = particle_id(bare_name) else {
         return format!("Unknown particle '{name}'");
     };
-    // The particle's own `ParticleOptions` body comes first, exactly like the
-    // `{...}` compound vanilla's `ParticleArgument` decodes before the position
-    // arguments. A wrong arity or an unparsable token is a syntax error: the
-    // packet must never be truncated mid-record, because the client then reads
-    // the next packet's bytes as this particle's payload.
     let arity = particle_option_arity(bare_name);
     let mut rest = &args[1..];
-    let options = if arity > 0 {
+    let options = if let Some(snbt) = inline_snbt {
+        let mut reader = brigadier::StringReader::new(&snbt);
+        let Some(ExecTag::Compound(fields)) = execute_read_snbt(&mut reader, 0) else {
+            return format!("Invalid particle options for '{name}'");
+        };
+        let get = |k: &str| {
+            fields
+                .iter()
+                .find(|(fk, _)| fk.to_utf8().ok().as_deref() == Some(k))
+                .map(|(_, v)| v)
+        };
+        let as_f32 = |t: &ExecTag| -> Option<f32> {
+            match *t {
+                ExecTag::Float(b) => Some(f32::from_bits(b)),
+                ExecTag::Double(b) => Some(f64::from_bits(b) as f32),
+                ExecTag::Int(n) => Some(n as f32),
+                ExecTag::Byte(n) => Some(f32::from(n)),
+                ExecTag::Short(n) => Some(f32::from(n)),
+                ExecTag::Long(n) => Some(n as f32),
+                _ => None,
+            }
+        };
+        let rgb_from = |t: &ExecTag| -> Option<[f32; 3]> {
+            if let ExecTag::List(_, items) = t {
+                if items.len() == 3 {
+                    return Some([as_f32(&items[0])?, as_f32(&items[1])?, as_f32(&items[2])?]);
+                }
+            }
+            if let ExecTag::Int(c) = *t {
+                return Some([
+                    (((c >> 16) & 0xFF) as f32) / 255.0,
+                    (((c >> 8) & 0xFF) as f32) / 255.0,
+                    ((c & 0xFF) as f32) / 255.0,
+                ]);
+            }
+            None
+        };
+        let mut out = Vec::new();
+        match bare_name {
+            "dust" => {
+                let Some(rgb) = get("color").and_then(rgb_from) else {
+                    return format!("Invalid particle options for '{name}'");
+                };
+                let scale = get("scale").and_then(as_f32).unwrap_or(1.0);
+                for v in [rgb[0], rgb[1], rgb[2], scale] {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            "dust_color_transition" => {
+                let (Some(from), Some(to)) = (
+                    get("from_color").and_then(rgb_from),
+                    get("to_color").and_then(rgb_from),
+                ) else {
+                    return format!("Invalid particle options for '{name}'");
+                };
+                let scale = get("scale").and_then(as_f32).unwrap_or(1.0);
+                for v in [from[0], from[1], from[2], to[0], to[1], to[2], scale] {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            "block" | "block_marker" | "falling_dust" | "dust_pillar" => {
+                let bname = match get("block_state") {
+                    Some(ExecTag::String(s)) => s.to_utf8().unwrap_or_default(),
+                    Some(ExecTag::Compound(bf)) => bf
+                        .iter()
+                        .find(|(k, _)| k.to_utf8().ok().as_deref() == Some("Name"))
+                        .and_then(|(_, v)| match v {
+                            ExecTag::String(s) => s.to_utf8().ok(),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let Some(state) = name_to_state(&bname) else {
+                    return format!("Invalid particle options for '{name}'");
+                };
+                write_varint(&mut out, i64::from(state));
+            }
+            "entity_effect" => {
+                let argb = match get("color") {
+                    Some(ExecTag::Int(c)) => *c,
+                    Some(ExecTag::List(_, items)) if items.len() >= 3 => {
+                        let r = (as_f32(&items[0]).unwrap_or(1.0).clamp(0.0, 1.0) * 255.0) as i32;
+                        let g = (as_f32(&items[1]).unwrap_or(1.0).clamp(0.0, 1.0) * 255.0) as i32;
+                        let b = (as_f32(&items[2]).unwrap_or(1.0).clamp(0.0, 1.0) * 255.0) as i32;
+                        let a = items
+                            .get(3)
+                            .and_then(as_f32)
+                            .map_or(255, |v| (v.clamp(0.0, 1.0) * 255.0) as i32);
+                        (a << 24) | (r << 16) | (g << 8) | b
+                    }
+                    _ => -1,
+                };
+                out.extend_from_slice(&argb.to_be_bytes());
+            }
+            "sculk_charge" => {
+                let roll = get("roll").and_then(as_f32).unwrap_or(0.0);
+                out.extend_from_slice(&roll.to_be_bytes());
+            }
+            "shriek" => {
+                let delay = match get("delay") {
+                    Some(ExecTag::Int(d)) if *d >= 0 => *d,
+                    _ => 0,
+                };
+                write_varint(&mut out, i64::from(delay));
+            }
+            _ => return format!("Invalid particle options for '{name}'"),
+        }
+        out
+    } else if arity > 0 {
         if rest.len() < arity {
             return USAGE.into();
         }
@@ -11273,9 +11431,12 @@ fn loot_source_tool(tool: Option<&str>, me: Option<&Arc<Client>>) -> Option<Stac
             // for every condition that reads it.
             stack.filter(|stack| stack.0 != 0)
         }
-        id => name_to_item(id.trim_start_matches("minecraft:"))
-            .filter(|&item| item != 0)
-            .map(|item| (item, 1, Vec::new())),
+        id => {
+            let base = id.split('[').next().unwrap_or(id);
+            name_to_item(base.trim_start_matches("minecraft:"))
+                .filter(|&item| item != 0)
+                .map(|item| (item, 1, parse_item_comps(id)))
+        }
     }
 }
 
@@ -11577,8 +11738,9 @@ fn loot_roll_source(
                 coord(rest[2], ctx.z) as i32,
             );
             if let Some(&tool) = rest.get(3) {
+                let base = tool.split('[').next().unwrap_or(tool);
                 let known = matches!(tool, "mainhand" | "offhand")
-                    || name_to_item(tool.trim_start_matches("minecraft:")).is_some();
+                    || name_to_item(base.trim_start_matches("minecraft:")).is_some();
                 if !known {
                     return Err(format!("Unknown item '{tool}'"));
                 }
@@ -14470,6 +14632,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             drop(cls);
             for n in &gave_names { adv_event(n, "inventory_changed", None); }
             record_command_result(gave);
+            if gave == 0 {
+                return "No player was found".into();
+            }
             let qty = args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1);
             if gave == 1 {
                 command_feedback_translate(
@@ -14530,7 +14695,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let Some(st) = inv.get_mut(&slot) else { continue };
                     if !enchant_applicable(st.0, eid) { continue }
                     let cur = enchantments_get(&st.2);
-                    if cur.iter().any(|(o, _)| enchant_conflicts(eid, *o)) { continue }
+                    if cur.iter().any(|(o, _)| *o == eid || enchant_conflicts(eid, *o)) { continue }
                     let mut list = cur; list.retain(|(x, _)| *x != eid); list.push((eid, lvl));
                     comp_set(&mut st.2, COMP_ENCHANTMENTS, enchantments_data(&list, true));
                     drop(inv);
@@ -15233,6 +15398,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 return "usage: /title <targets> title|subtitle|actionbar|times|clear|reset ...".into();
             };
             let targets = resolve_selector_in(ctx, sel);
+            if targets.is_empty() {
+                return "No player was found".into();
+            }
             let send_to = |packet: i64, payload: &[u8]| -> usize {
                 let mut n = 0;
                 let mut shared = None;
@@ -16661,6 +16829,8 @@ fn command_reply_is_error(reply: &str) -> bool {
         "no blocks were ",
         "target doesn't have",
         "must be an integer",
+        "exceeds maximum stack size",
+        "reversed",
         "failed",
         "error",
         "permission",

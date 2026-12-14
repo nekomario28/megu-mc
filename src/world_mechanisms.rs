@@ -2154,6 +2154,7 @@ enum ScoreboardError {
     ReadOnlyObjective,
     NotTrigger,
     TriggerLocked,
+    TriggerAlreadyEnabled,
     DivisionByZero,
     TooManyScores,
     NameTooLong,
@@ -2277,7 +2278,11 @@ impl ScoreboardEngine {
 
     fn enable_trigger(&mut self, player: &str, objective: &str) -> Result<(), ScoreboardError> {
         self.require_trigger(objective)?;
-        self.score_mut(player, objective)?.trigger_enabled = true;
+        let score = self.score_mut(player, objective)?;
+        if score.trigger_enabled {
+            return Err(ScoreboardError::TriggerAlreadyEnabled);
+        }
+        score.trigger_enabled = true;
         Ok(())
     }
 
@@ -2393,6 +2398,7 @@ fn scoreboard_command_error(error: ScoreboardError) -> String {
         ScoreboardError::ReadOnlyObjective => "Objective is read-only",
         ScoreboardError::NotTrigger => "Objective is not a trigger",
         ScoreboardError::TriggerLocked => "Trigger is locked",
+        ScoreboardError::TriggerAlreadyEnabled => "Nothing changed. That trigger is already enabled",
         ScoreboardError::DivisionByZero => "Cannot divide by zero",
         ScoreboardError::TooManyScores => "Too many scores for objective",
         ScoreboardError::NameTooLong => "Score holder name is too long",
