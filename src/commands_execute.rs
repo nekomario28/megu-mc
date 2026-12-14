@@ -2361,9 +2361,9 @@ fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> 
         .cloned();
     let live = execute_block_data_live(dim, pos);
     match (ov, live) {
-        (Some(mut base), Some(ExecTag::Compound(live_fields))) => {
+        (Some(ExecTag::Compound(ov_fields)), Some(mut base)) => {
             if let ExecTag::Compound(base_fields) = &mut base {
-                for (k, v) in live_fields {
+                for (k, v) in ov_fields {
                     base_fields.insert(k, v);
                 }
             }
@@ -3075,9 +3075,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         .cloned()
     {
         for (k, v) in extra {
-            if !fields.contains_key(&k) {
-                fields.insert(k, v);
-            }
+            fields.insert(k, v);
         }
     }
     ExecTag::Compound(fields)

@@ -23375,6 +23375,10 @@ from vanilla_edge_suite_67_91 import build_scenarios_67_91 as _build_scenarios_6
 SCENARIOS.extend(_build_scenarios_67_91(_play, _edge_run_for_key))
 from vanilla_edge_suite_92_116 import build_scenarios_92_116 as _build_scenarios_92_116
 SCENARIOS.extend(_build_scenarios_92_116(_play, _edge_run_for_key))
+from vanilla_edge_suite_117_147 import build_scenarios_117_147 as _build_scenarios_117_147
+SCENARIOS.extend(_build_scenarios_117_147(_play, _edge_run_for_key))
+from vanilla_edge_suite_148_178 import build_scenarios_148_178 as _build_scenarios_148_178
+SCENARIOS.extend(_build_scenarios_148_178(_play, _edge_run_for_key))
 
 FLOAT_TOL = 1e-3
 

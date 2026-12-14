@@ -2518,6 +2518,9 @@ fn execute_scoreboard_command(
             let display_slot = ScoreboardDisplaySlot::parse(slot)
                 .ok_or_else(|| format!("Unknown scoreboard display slot: {slot}"))?;
             let objective = objective.first().copied();
+            if engine.display(display_slot) == objective {
+                return Err("Nothing changed. That display slot is already showing that objective".into());
+            }
             engine
                 .set_display(display_slot, objective)
                 .map_err(scoreboard_command_error)?;
@@ -2694,9 +2697,10 @@ const MODIFICATION_BLOCK_LIMIT: usize = 32_768;
 
 const COMMAND_AIR_STATE: u32 = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FillMode {
     Replace { filter: Option<u32> },
+    ReplaceTag(String),
     Outline,
     Hollow,
     Keep,
@@ -2717,7 +2721,7 @@ enum CloneMode {
     Move,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedFillCommand {
     from: BlockPos,
     to: BlockPos,
@@ -2769,6 +2773,15 @@ fn parse_fill_command(
     let state = resolve_block(block).ok_or_else(|| format!("Unknown block: {block}"))?;
     let mode = match mode {
         [] | ["replace"] => FillMode::Replace { filter: None },
+        ["replace", tag] if tag.starts_with('#') => {
+            let raw = tag.trim_start_matches('#');
+            let full = if raw.contains(':') {
+                raw.to_string()
+            } else {
+                format!("minecraft:{raw}")
+            };
+            FillMode::ReplaceTag(full)
+        }
         ["replace", block] => FillMode::Replace {
             filter: Some(resolve_block(block).ok_or_else(|| format!("Unknown block: {block}"))?),
         },
@@ -2914,16 +2927,21 @@ fn eval_fill(
     region.check_volume(block_limit)?;
     let mut changes = Vec::new();
     for pos in region.positions() {
-        let state = match mode {
+        let state = match &mode {
             FillMode::Outline if !region.boundary(pos) => continue,
             FillMode::Hollow if !region.boundary(pos) => COMMAND_AIR_STATE,
             _ => state,
         };
         let previous = read(pos);
-        match mode {
+        match &mode {
             FillMode::Replace {
                 filter: Some(filter),
-            } if previous != filter => continue,
+            } if previous != *filter => continue,
+            FillMode::ReplaceTag(tag)
+                if !breg().is_some_and(|reg| reg.in_tag(previous, tag)) =>
+            {
+                continue;
+            }
             FillMode::Keep
                 if !breg().map_or(previous == COMMAND_AIR_STATE, |reg| reg.is_air(previous)) =>
             {

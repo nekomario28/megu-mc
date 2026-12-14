@@ -3287,6 +3287,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     }
     let existing_armor = fields.get(&NbtString::text("ArmorItems")).cloned();
     let existing_hand = fields.get(&NbtString::text("HandItems")).cloned();
+    let existing_invuln = fields.get(&NbtString::text("Invulnerable")).cloned();
     let mut put = |name: &str, value: ExecTag| {
         fields.insert(NbtString::text(name), value);
     };
@@ -3407,13 +3408,21 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
             put(
                 "Invulnerable",
-                extra("Invulnerable").cloned().unwrap_or(ExecTag::Byte(0)),
+                extra("Invulnerable")
+                    .cloned()
+                    .or(existing_invuln)
+                    .unwrap_or(ExecTag::Byte(0)),
             );
             if is_living {
+                let live_absorb = match entity {
+                    ExecuteEntity::Mob(mob) => lk(mob_absorption_amounts()).get(&mob.eid).copied(),
+                    _ => None,
+                };
                 put(
                     "AbsorptionAmount",
-                    extra("AbsorptionAmount")
-                        .cloned()
+                    live_absorb
+                        .map(|v| ExecTag::Float(v.to_bits()))
+                        .or_else(|| extra("AbsorptionAmount").cloned())
                         .unwrap_or_else(|| ExecTag::Float(0.0f32.to_bits())),
                 );
                 put(
@@ -5589,7 +5598,13 @@ fn data_modify_source(
                 }
             };
             let start = to_index(rest.first(), 0)?;
-            let end = to_index(rest.get(1), -1)?;
+            let end_opt: Option<i64> = match rest.get(1) {
+                None => None,
+                Some(raw) => Some(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("Invalid index '{raw}'"))?,
+                ),
+            };
             if rest.len() > 2 {
                 return Err(usage());
             }
@@ -5603,7 +5618,12 @@ fn data_modify_source(
                     let chars: Vec<char> = text.chars().collect();
                     let len = chars.len() as i64;
                     let start = if start < 0 { len + start } else { start }.clamp(0, len) as usize;
-                    let end = if end < 0 { len + end + 1 } else { end }.clamp(start as i64, len) as usize;
+                    let end = match end_opt {
+                        None => len,
+                        Some(e) if e < 0 => len + e,
+                        Some(e) => e,
+                    }
+                    .clamp(start as i64, len) as usize;
                     ExecTag::String(NbtString::text(&chars[start..end].iter().collect::<String>()))
                 })
                 .collect())
@@ -5679,6 +5699,9 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 if !data_apply_modify(&mut root, &path, &op, value) {
                     return Err(format!("Could not modify '{raw_path}'"));
                 }
+            }
+            if root == previous {
+                return Err("Nothing changed. The specified properties already have these values".into());
             }
             data_write_root(&source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
@@ -8246,18 +8269,22 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                     continue;
                 }
             }
-            let _ = apply_mob_damage_mitigated(
+            if apply_mob_damage_mitigated(
                 &m,
                 amt,
                 &source,
                 None,
                 MobDeathMode::Kill(MobLootCredit::MemoryOnly),
-            );
-            n += 1;
+            )
+            .is_some()
+            {
+                n += 1;
+            }
         }
     }
     if n == 0 && !tgts.is_empty() {
         command_feedback_translate("commands.damage.invulnerable", Vec::new());
+        return "Could not apply damage to target (entity is invulnerable)".into();
     } else if n > 0 {
         command_feedback_translate(
             "commands.damage.success",
@@ -8372,6 +8399,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             // (`@a`) instead of the target it was reporting.
             let mut lines: Vec<String> = Vec::new();
             let mut first_target: Option<(String, Vec<String>)> = None;
+            let mut total_tags: usize = 0;
             for t in &tgts {
                 let key = if let Some(e) = t.strip_prefix("m:") {
                     format!("e:{}", e)
@@ -8392,6 +8420,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 let mut tags: Vec<String> =
                     st.map(|s| s.iter().cloned().collect()).unwrap_or_default();
                 tags.sort();
+                total_tags += tags.len();
                 if first_target.is_none() {
                     first_target = Some((who.clone(), tags.clone()));
                 }
@@ -8401,6 +8430,9 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     tags.len(),
                     tags.join(", ")
                 ));
+            }
+            if !lines.is_empty() {
+                record_command_result(total_tags as i32);
             }
             if lines.len() == 1 {
                 if let Some((who, tags)) = first_target {
@@ -8578,6 +8610,9 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             }
         }
     };
+    if attr.starts_with("player.") && !key.starts_with("p:") {
+        return format!("Entity {who} does not have attribute {aname}");
+    }
     let broadcast_attr = |eid: &str, value: f64| {
         let eid: i32 = eid
             .strip_prefix("m:")

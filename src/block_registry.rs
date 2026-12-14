@@ -1535,6 +1535,9 @@ impl BReg {
                 "minecraft:sand"
                 | "minecraft:red_sand"
                 | "minecraft:gravel"
+                | "minecraft:anvil"
+                | "minecraft:chipped_anvil"
+                | "minecraft:damaged_anvil"
                 | "minecraft:suspicious_sand"
                 | "minecraft:suspicious_gravel"
                 | "minecraft:dragon_egg" => B_FALLING,

@@ -10632,9 +10632,11 @@ fn commit_live_mob_dimension(
         let mut magma_hit = false;
         let mut lava_cauldron_hit = false;
         if tick.is_multiple_of(server_ticks(10)) {
+            let eye_h = entity_spec_by_id(m.etype)
+                .map_or(1.0, |s| (f64::from(s.height) * 0.85).max(0.1));
             if !etype_is(m.etype, "ender_dragon")
                 && mob_env.cell_solid_or(plans.epoch_fresh(), (mp.0, mp.1, mp.2), || {
-                    mob_cell_solid_dim(dim, mp.0, mp.1 + 1.0, mp.2)
+                    mob_cell_solid_dim(dim, mp.0, mp.1 + eye_h, mp.2)
                 })
             {
                 damage += 1.0;

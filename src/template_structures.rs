@@ -2376,7 +2376,7 @@ pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
             | "minecraft:large_fern"
             | "minecraft:short_grass"
             | "minecraft:tall_grass"
-    ) {
+    ) || name.ends_with("_carpet") {
         return true;
     }
     reg.is_collision_empty(state) && !reg.blocks_motion(state)

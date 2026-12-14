@@ -2867,9 +2867,26 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .find(|m| m.eid == *eid)
                     .cloned();
                 let Some(mob) = mob else { continue };
-                // Vanilla `WitherBoss.canBeAffected` / `EnderDragon.canBeAffected`:
-                // both bosses reject all status effects.
+                // Vanilla `WitherBoss.canBeAffected` / `EnderDragon.canBeAffected` /
+                // `Spider.canBeAffected` / `WitherSkeleton.canBeAffected` /
+                // `LivingEntity.canBeAffected` (`#minecraft:undead`).
                 if etype_is(mob.etype, "wither") || etype_is(mob.etype, "ender_dragon") {
+                    continue;
+                }
+                if (etype_is(mob.etype, "spider") || etype_is(mob.etype, "cave_spider"))
+                    && Some(effect) == name_to_effect("minecraft:poison")
+                {
+                    continue;
+                }
+                if etype_is(mob.etype, "wither_skeleton")
+                    && Some(effect) == name_to_effect("minecraft:wither")
+                {
+                    continue;
+                }
+                if enchantment_targets_undead(mob.etype)
+                    && (Some(effect) == name_to_effect("minecraft:poison")
+                        || Some(effect) == name_to_effect("minecraft:regeneration"))
+                {
                     continue;
                 }
                 match effect {
@@ -2983,6 +3000,9 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                 broadcast_seen(*eid, |_c| (0x76, pkt.clone()));
             }
             let applied_count = player_touched + touched;
+            if applied_count == 0 {
+                return "Unable to apply effect to any targets (nothing changed)".into();
+            }
             record_command_result(applied_count as i32);
             if applied_count == 1 {
                 let single_target = targets
@@ -3040,9 +3060,31 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     list.retain(|e| want.map(|w| w != e.id).unwrap_or(false));
                     removed
                 };
+                if gone.is_empty() {
+                    continue;
+                }
                 for id in gone {
                     if Some(id) == name_to_effect("minecraft:absorption") {
                         lk(mob_absorption_amounts()).remove(eid);
+                    }
+                    if Some(id) == name_to_effect("minecraft:health_boost") {
+                        let mob_opt = mobs()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .find(|m| m.eid == *eid)
+                            .cloned();
+                        if let Some(m) = mob_opt {
+                            let max_hp = (attr_effective_of(
+                                &format!("e:{}", m.eid),
+                                "generic.max_health",
+                            ) as f32)
+                                .max(1.0);
+                            let mut hp = m.hp.lock().unwrap_or_else(|e| e.into_inner());
+                            if *hp > max_hp {
+                                *hp = max_hp;
+                            }
+                        }
                     }
                     broadcast_seen(*eid, move |_c| {
                         (0x43, remove_effect_pkt(*eid, id))
@@ -3057,6 +3099,9 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                 .filter(|t| cls.iter().any(|c| c.eid.to_string() == **t))
                 .count();
             let cleared_count = player_touched + touched;
+            if cleared_count == 0 {
+                return "Target doesn't have the requested effect".into();
+            }
             record_command_result(cleared_count as i32);
             if cleared_count == 1 {
                 let single_target = targets
@@ -6052,6 +6097,9 @@ fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
                 return format!("{field} must be an integer of at least {min}");
             }
             let previous = bar.progress();
+            if (*field == "max" && bar.max == number) || (*field == "value" && bar.value == number) {
+                return "Nothing changed. That is already the value of the bossbar".into();
+            }
             if *field == "max" {
                 bar.max = number;
             } else {
@@ -7187,6 +7235,9 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
             }
         }
         let action = if cmd == "fill" { "filled" } else { "cloned" };
+        if count == 0 {
+            return Err(format!("No blocks were {action}"));
+        }
         // Vanilla's `/fill` (`commands.fill.success`) and `/clone`
         // (`commands.clone.success`) report the number of blocks they changed;
         // that count is the command's result.
@@ -13654,6 +13705,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             if mode == "keep" && !old_is_air {
                 return "Could not set the block".into();
             }
+            if mode == "replace" && old == st && nbt.is_none() {
+                return "Could not set the block".into();
+            }
             if mode == "destroy" && !old_is_air {
                 set_block_dim(dim, x, y, z, COMMAND_AIR_STATE);
                 // vanilla destroyBlock: LevelEvent 2001 (break particles + sound)
@@ -13848,6 +13902,55 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let entity = ExecuteEntity::Other {
                         id: eid,
                         kind: "minecraft:tnt",
+                        pos: [x, y, z],
+                        owner: None,
+                        dimension: dim,
+                    };
+                    for (key, value) in fields {
+                        if let Ok(name) = key.to_utf8() {
+                            data_apply_entity_field(&entity, &name, value);
+                        }
+                    }
+                }
+            } else if entity_spec_by_id(etype)
+                .is_some_and(|spec| spec.name == "minecraft:falling_block")
+            {
+                let block_name = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("BlockState"))
+                    .and_then(|bs| bs.get("Name"))
+                    .and_then(crate::nbt::Tag::string)
+                    .and_then(|s| s.to_utf8().ok())
+                    .unwrap_or_else(|| "minecraft:sand".to_owned());
+                let st = breg()
+                    .map(|reg| reg.state_of(&block_name, None))
+                    .filter(|&s| s != 0)
+                    .or_else(|| breg().map(|reg| reg.state_of("minecraft:sand", None)))
+                    .unwrap_or(1);
+                let time = nbt
+                    .as_ref()
+                    .and_then(|tag| tag.get("Time"))
+                    .and_then(data_nbt_f64)
+                    .map_or(0i32, |v| v as i32);
+                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+                set_entity_dim(eid, dim);
+                note_fall_start_y(eid, y);
+                falling()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Fall {
+                        eid,
+                        x,
+                        y,
+                        z,
+                        dy: 0.0,
+                        state: st,
+                        time,
+                    });
+                if let Some(ExecTag::Compound(fields)) = &nbt {
+                    let entity = ExecuteEntity::Other {
+                        id: eid,
+                        kind: "minecraft:falling_block",
                         pos: [x, y, z],
                         owner: None,
                         dimension: dim,
@@ -16411,6 +16514,15 @@ fn command_reply_is_error(reply: &str) -> bool {
         "is read-only",
         "is too long",
         "nothing changed",
+        "cleared 0 ",
+        "is already present",
+        "is not present",
+        "has no modifier ",
+        "does not have attribute",
+        "experience points must be below",
+        "clone regions overlap",
+        "no blocks were ",
+        "target doesn't have",
         "must be an integer",
         "failed",
         "error",
