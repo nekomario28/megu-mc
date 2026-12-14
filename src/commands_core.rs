@@ -4009,7 +4009,12 @@ fn clear_single_test_matches(stack: &Stack, test: &ClearCompTest) -> bool {
                         component_literal_text(&stored) == component_literal_text(value)
                     })
                 }),
-            "damage" | "max_damage" | "repair_cost" | "max_stack_size" | "custom_model_data"
+            "max_stack_size" => value
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .is_some_and(|v| item_stack_max(stack.0, &stack.2) == v),
+            "damage" | "max_damage" | "repair_cost" | "custom_model_data"
             | "map_id" | "ominous_bottle_amplifier" => value
                 .parse::<i64>()
                 .ok()
@@ -4748,9 +4753,15 @@ fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
             format!("Set the world border center to {x}, {z}")
         }
         ("commands.worldborder.warning.distance.success", [blocks]) => {
+            if let Ok(v) = blocks.parse::<i32>() {
+                record_command_result(v);
+            }
             format!("Set the world border warning distance to {blocks} blocks")
         }
         ("commands.worldborder.warning.time.success", [seconds]) => {
+            if let Ok(v) = seconds.parse::<i32>() {
+                record_command_result(v);
+            }
             format!("Set the world border warning time to {seconds} seconds")
         }
         ("commands.worldborder.damage.amount.success", [amount]) => {
@@ -15168,7 +15179,47 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .get(&(dim, bx, by, bz))
                                     .map(|entry| entry.menu.slots[s_slot as usize].clone())
+                            } else if breg().is_some_and(|reg| {
+                                reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:decorated_pot"
+                            }) && s_slot == 0
+                            {
+                                breg().and_then(|reg| {
+                                    let st = block_at_dim(dim, bx, by, bz);
+                                    let mut store = live_block_entities()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                        store.at(reg, (dim, bx, by, bz), st)
+                                    {
+                                        pot.item.as_ref().and_then(|it| it.to_stack())
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
+                                let src_bname = breg()
+                                    .map(|reg| reg.name_of(block_at_dim(dim, bx, by, bz)))
+                                    .unwrap_or("");
+                                let src_cap: Option<i16> = match src_bname {
+                                    "minecraft:chest"
+                                    | "minecraft:trapped_chest"
+                                    | "minecraft:barrel" => Some(27),
+                                    "minecraft:hopper" => Some(5),
+                                    "minecraft:dispenser" | "minecraft:dropper" => Some(9),
+                                    "minecraft:chiseled_bookshelf" => Some(6),
+                                    "minecraft:jukebox"
+                                    | "minecraft:lectern"
+                                    | "minecraft:suspicious_sand"
+                                    | "minecraft:suspicious_gravel" => Some(1),
+                                    n if n.ends_with("shulker_box") => Some(27),
+                                    _ => None,
+                                };
+                                let Some(cap) = src_cap else {
+                                    return format!("Target block at {}, {}, {} is not a container", bx, by, bz);
+                                };
+                                if s_slot < 0 || s_slot >= cap {
+                                    return format!("Target block has no slot container.{s_slot}");
+                                }
                                 unpack_block_loot_if_needed((dim, bx, by, bz));
                                 chests()
                                     .lock()
@@ -15382,6 +15433,69 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         }
                                         done += 1;
                                         continue;
+                                    }
+                                    if slot_sp == "contents"
+                                        && matches!(
+                                            spec_name,
+                                            "minecraft:item_frame" | "minecraft:glow_item_frame"
+                                        )
+                                    {
+                                        let mut map =
+                                            chests().lock().unwrap_or_else(|e| e.into_inner());
+                                        let entry =
+                                            map.entry(ContainerKey::Cart(mob.uuid)).or_default();
+                                        if item == 0 || cnt == 0 {
+                                            entry.remove(&499);
+                                        } else {
+                                            entry.insert(499, new_stack);
+                                        }
+                                        done += 1;
+                                        continue;
+                                    }
+                                    if let Some(v_slot) = slot_sp
+                                        .strip_prefix("villager.")
+                                        .and_then(|s| s.parse::<i16>().ok())
+                                    {
+                                        if spec_name == "minecraft:villager" && (0..8).contains(&v_slot) {
+                                            let mut map =
+                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let entry = map
+                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .or_default();
+                                            if item == 0 || cnt == 0 {
+                                                entry.remove(&(300 + v_slot));
+                                            } else {
+                                                entry.insert(300 + v_slot, new_stack);
+                                            }
+                                            done += 1;
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(h_slot) = slot_sp
+                                        .strip_prefix("horse.")
+                                        .and_then(|s| s.parse::<i16>().ok())
+                                    {
+                                        if matches!(
+                                            spec_name,
+                                            "minecraft:donkey"
+                                                | "minecraft:mule"
+                                                | "minecraft:llama"
+                                                | "minecraft:trader_llama"
+                                        ) && (0..15).contains(&h_slot)
+                                        {
+                                            let mut map =
+                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let entry = map
+                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .or_default();
+                                            if item == 0 || cnt == 0 {
+                                                entry.remove(&(500 + h_slot));
+                                            } else {
+                                                entry.insert(500 + h_slot, new_stack);
+                                            }
+                                            done += 1;
+                                            continue;
+                                        }
                                     }
                                     if let Some(c_slot) = slot_sp
                                         .strip_prefix("container.")
@@ -17242,6 +17356,7 @@ fn command_reply_is_error(reply: &str) -> bool {
         "is not a trigger",
         "is read-only",
         "is too long",
+        "is too large",
         "nothing changed",
         "already set to ",
         "already empty",

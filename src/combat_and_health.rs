@@ -10397,6 +10397,29 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                     return max_hp;
                 }
             }
+        } else if name == "generic.armor" {
+            if let Some(eid) = key
+                .strip_prefix("e:")
+                .or_else(|| key.strip_prefix("m:"))
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                if let Some(armor) = lk(mobs())
+                    .iter()
+                    .find(|m| m.eid == eid)
+                    .and_then(|m| entity_spec_by_id(m.etype))
+                    .and_then(|spec| match spec.name {
+                        "minecraft:zombie"
+                        | "minecraft:husk"
+                        | "minecraft:drowned"
+                        | "minecraft:zombie_villager"
+                        | "minecraft:zombified_piglin" => Some(2.0),
+                        "minecraft:wither" => Some(4.0),
+                        _ => None,
+                    })
+                {
+                    return armor;
+                }
+            }
         } else if name == "generic.knockback_resistance" {
             if let Some(eid) = key
                 .strip_prefix("e:")

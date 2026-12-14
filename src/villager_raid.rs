@@ -3748,7 +3748,9 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
         } else if equine.age_ticks > 0 {
             equine.age_ticks -= 1;
         }
-        let buck = if equine.tamed || rider.is_none() {
+        // `RunAroundLikeCrazyGoal` only bucks off `Player` riders (never mobs
+        // mounted via `/ride`), matching Vanilla's `entity instanceof Player`.
+        let buck = if equine.tamed || rider_info.is_none() {
             None
         } else {
             let roll = world_rng::next_below(equine.kind.max_temper().max(1) as u32);

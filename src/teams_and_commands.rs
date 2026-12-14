@@ -1769,6 +1769,9 @@ fn exec_random_command(
             if max <= min {
                 return "Range cannot be less than 2 values".to_owned();
             }
+            if i64::from(max) - i64::from(min) >= i64::from(i32::MAX) {
+                return "Range is too large".to_owned();
+            }
             if !p3b_sequence_name(sequence) || sequence == "*" {
                 return format!("Invalid sequence name '{sequence}'");
             }
@@ -7491,6 +7494,34 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                             apply_signed_health_delta(c, -6.0 * (amp + 1) as f32);
                         }
                         22 => {
+                            let ticks = if infinite { i32::MAX } else { secs };
+                            {
+                                let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(existing) = ef.iter().find(|e| e.id == eid2 && e.left > 0) {
+                                    if amp < existing.amp
+                                        || (amp == existing.amp && ticks <= existing.left)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                ef.retain(|e| e.id != eid2);
+                                ef.push(Eff {
+                                    id: eid2,
+                                    amp,
+                                    left: ticks,
+                                });
+                            }
+                            effect_set_particles_hidden(c.eid, eid2, hide);
+                            fx.push((
+                                (*c).clone(),
+                                entity_effect_pkt_flags(
+                                    c.eid,
+                                    eid2,
+                                    amp,
+                                    if infinite { -1 } else { ticks },
+                                    hide,
+                                ),
+                            ));
                             let mut f = c.food.lock().unwrap_or_else(|e| e.into_inner());
                             *f = (*f + amp + 1).min(20);
                             drop(f);
@@ -7594,11 +7625,13 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                         ef.retain(|e| want.map(|w| w != e.id).unwrap_or(false));
                         g
                     };
-                    effect_clear_particles_hidden(c.eid, want);
-                    for id in gone {
-                        rx.push(((*c).clone(), remove_effect_pkt(c.eid, id)));
+                    if !gone.is_empty() {
+                        effect_clear_particles_hidden(c.eid, want);
+                        for id in gone {
+                            rx.push(((*c).clone(), remove_effect_pkt(c.eid, id)));
+                        }
+                        touched += 1;
                     }
-                    touched += 1;
                 }
             }
             if touched == 1 {

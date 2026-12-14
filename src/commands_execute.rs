@@ -1799,6 +1799,23 @@ fn execute_items_condition(
                         }
                     }
                 }
+            } else if breg().is_some_and(|reg| {
+                reg.name_of(block_at_dim(source.dimension, x, y, z)) == "minecraft:decorated_pot"
+            }) {
+                checked_special = true;
+                if want_all || want_idx == Some(0) {
+                    if let Some(reg) = breg() {
+                        let st = block_at_dim(source.dimension, x, y, z);
+                        let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(LiveBlockEntity::DecoratedPot(pot)) = store.at(reg, key, st) {
+                            if let Some(stack) = pot.item.as_ref().and_then(|it| it.to_stack()) {
+                                if execute_item_matches_predicate(&stack, &item_target, &tests) {
+                                    total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if !checked_special {
                 let store = chests().lock().unwrap_or_else(|e| e.into_inner());
@@ -1867,6 +1884,66 @@ fn execute_items_condition(
                             {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
                                     total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                            continue;
+                        }
+                        if slot == "contents" {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(stack) = store
+                                .get(&ContainerKey::Cart(mob.uuid))
+                                .and_then(|m| m.get(&499))
+                            {
+                                if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                    total = total.saturating_add(i32::from(stack.1));
+                                }
+                            }
+                            continue;
+                        }
+                        if slot == "villager.*" || slot.starts_with("villager.") {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(m) = store.get(&ContainerKey::Cart(mob.uuid)) {
+                                if slot == "villager.*" {
+                                    for idx in 300..308i16 {
+                                        if let Some(stack) = m.get(&idx) {
+                                            if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                                total = total.saturating_add(i32::from(stack.1));
+                                            }
+                                        }
+                                    }
+                                } else if let Some(v_idx) = slot
+                                    .strip_prefix("villager.")
+                                    .and_then(|n| n.parse::<i16>().ok())
+                                {
+                                    if let Some(stack) = m.get(&(300 + v_idx)) {
+                                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                            total = total.saturating_add(i32::from(stack.1));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if slot == "horse.*" || slot.starts_with("horse.") {
+                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(m) = store.get(&ContainerKey::Cart(mob.uuid)) {
+                                if slot == "horse.*" {
+                                    for idx in 500..515i16 {
+                                        if let Some(stack) = m.get(&idx) {
+                                            if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                                total = total.saturating_add(i32::from(stack.1));
+                                            }
+                                        }
+                                    }
+                                } else if let Some(h_idx) = slot
+                                    .strip_prefix("horse.")
+                                    .and_then(|n| n.parse::<i16>().ok())
+                                {
+                                    if let Some(stack) = m.get(&(500 + h_idx)) {
+                                        if execute_item_matches_predicate(stack, &item_target, &tests) {
+                                            total = total.saturating_add(i32::from(stack.1));
+                                        }
+                                    }
                                 }
                             }
                             continue;
