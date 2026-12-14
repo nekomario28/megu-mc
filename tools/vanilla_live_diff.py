@@ -23379,6 +23379,10 @@ from vanilla_edge_suite_117_147 import build_scenarios_117_147 as _build_scenari
 SCENARIOS.extend(_build_scenarios_117_147(_play, _edge_run_for_key))
 from vanilla_edge_suite_148_178 import build_scenarios_148_178 as _build_scenarios_148_178
 SCENARIOS.extend(_build_scenarios_148_178(_play, _edge_run_for_key))
+from vanilla_edge_suite_179_209 import register_waves_179_209 as _register_waves_179_209
+_register_waves_179_209(SCENARIOS, _edge_run_for_key, _play)
+from vanilla_edge_suite_210_240 import register_waves_210_240 as _register_waves_210_240
+_register_waves_210_240(SCENARIOS, _edge_run_for_key, _play)
 
 FLOAT_TOL = 1e-3
 

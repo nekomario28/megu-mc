@@ -757,6 +757,45 @@ impl ExecuteSource {
                     .collect()
             })
             .collect();
+        let requested_type_tags: Vec<String> = spec
+            .filters()
+            .iter()
+            .filter_map(|filter| match filter {
+                brigadier::SelectorFilter::Type { id, tag: true, .. } => {
+                    Some(canonical_resource_id(id))
+                }
+                _ => None,
+            })
+            .collect();
+        let resolved_type_tags: Vec<(String, HashSet<String>)> = requested_type_tags
+            .iter()
+            .map(|tag_id| {
+                let members: Vec<String> = datapack_tag_members_loaded("entity_type", tag_id)
+                    .or_else(|| datapack_tag_members_loaded("entity_types", tag_id))
+                    .unwrap_or_else(|| builtin_entity_type_tag_members(tag_id));
+                let set = members
+                    .into_iter()
+                    .map(|m| canonical_resource_id(&m))
+                    .collect();
+                (tag_id.clone(), set)
+            })
+            .collect();
+        let entity_type_tags: Vec<Vec<&str>> = if resolved_type_tags.is_empty() {
+            Vec::new()
+        } else {
+            entities
+                .iter()
+                .map(|entity| {
+                    let kind = canonical_resource_id(entity.kind());
+                    resolved_type_tags
+                        .iter()
+                        .filter_map(|(tag_id, members)| {
+                            members.contains(&kind).then_some(tag_id.as_str())
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         let score_filters: Vec<_> = spec
             .filters()
             .iter()
@@ -888,6 +927,10 @@ impl ExecuteSource {
                     level,
                     gamemode,
                     tags,
+                    type_tags: entity_type_tags
+                        .get(index)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     scores,
                     nbt: entity_nbt.get(index).and_then(Option::as_ref),
                     team: entity_teams
@@ -4124,21 +4167,105 @@ fn predicates() -> &'static Mutex<HashMap<String, String>> {
     crate::chest_loot::predicate_bodies()
 }
 
+/// Vanilla 1.21.1 core `#minecraft:*` entity-type tags used as a fallback when
+/// no datapack supplies `tags/entity_type/<name>.json`.
+fn builtin_entity_type_tag_members(tag: &str) -> Vec<String> {
+    let raw: &[&str] = match tag {
+        "minecraft:skeletons" => &[
+            "minecraft:skeleton",
+            "minecraft:stray",
+            "minecraft:wither_skeleton",
+            "minecraft:skeleton_horse",
+            "minecraft:bogged",
+        ],
+        "minecraft:zombies" => &[
+            "minecraft:zombie_horse",
+            "minecraft:zombie",
+            "minecraft:zombie_villager",
+            "minecraft:zombified_piglin",
+            "minecraft:zoglin",
+            "minecraft:drowned",
+            "minecraft:husk",
+        ],
+        "minecraft:undead" => &[
+            "minecraft:skeleton",
+            "minecraft:stray",
+            "minecraft:wither_skeleton",
+            "minecraft:skeleton_horse",
+            "minecraft:bogged",
+            "minecraft:zombie_horse",
+            "minecraft:zombie",
+            "minecraft:zombie_villager",
+            "minecraft:zombified_piglin",
+            "minecraft:zoglin",
+            "minecraft:drowned",
+            "minecraft:husk",
+            "minecraft:wither",
+            "minecraft:phantom",
+        ],
+        "minecraft:arthropod" => &[
+            "minecraft:bee",
+            "minecraft:endermite",
+            "minecraft:silverfish",
+            "minecraft:spider",
+            "minecraft:cave_spider",
+        ],
+        "minecraft:illager" => &[
+            "minecraft:evoker",
+            "minecraft:illusioner",
+            "minecraft:pillager",
+            "minecraft:vindicator",
+        ],
+        "minecraft:raiders" => &[
+            "minecraft:evoker",
+            "minecraft:pillager",
+            "minecraft:ravager",
+            "minecraft:vindicator",
+            "minecraft:illusioner",
+            "minecraft:witch",
+        ],
+        "minecraft:aquatic" => &[
+            "minecraft:turtle",
+            "minecraft:axolotl",
+            "minecraft:guardian",
+            "minecraft:elder_guardian",
+            "minecraft:cod",
+            "minecraft:pufferfish",
+            "minecraft:salmon",
+            "minecraft:tropical_fish",
+            "minecraft:dolphin",
+            "minecraft:squid",
+            "minecraft:glow_squid",
+            "minecraft:tadpole",
+        ],
+        "minecraft:arrows" => &["minecraft:arrow", "minecraft:spectral_arrow"],
+        "minecraft:boat" => &["minecraft:boat", "minecraft:chest_boat"],
+        _ => &[],
+    };
+    raw.iter().map(|s| (*s).to_owned()).collect()
+}
+
 fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
     if depth > 8 {
         return false;
     }
-    let members = block_tags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(tag)
-        .cloned()
-        .unwrap_or_default();
+    let members = {
+        let map = block_tags().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(tag).cloned()
+    };
+    let Some(members) = members else {
+        return breg().is_some_and(|reg| reg.in_tag(st, tag));
+    };
     for m in members {
         if let Some(inner) = m.strip_prefix('#') {
             if block_tag_has(inner, st, depth + 1) {
                 return true;
             }
+        } else if breg().is_some_and(|reg| {
+            reg.name_of(st).trim_start_matches("minecraft:")
+                == m.trim_start_matches("minecraft:")
+        }) {
+            return true;
         } else if let Some((lo, hi)) = block_family_range(&m) {
             if (lo..=hi).contains(&st) {
                 return true;

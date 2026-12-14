@@ -5235,7 +5235,9 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
                 }
             }
             ["players", "get", _, objective] => {
-                let score = board.get(first_holder, objective).unwrap_or(0).to_string();
+                let score_val = board.get(first_holder, objective).unwrap_or(0);
+                record_command_result(score_val);
+                let score = score_val.to_string();
                 command_feedback_translate(
                     "commands.scoreboard.players.get.success",
                     vec![
@@ -13212,6 +13214,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         "hard" => (3, "Hard"),
                         _ => (2, "Normal"),
                     };
+                    if DIFFICULTY.load(Ordering::Relaxed) == d {
+                        command_feedback_translate(
+                            "commands.difficulty.failure",
+                            vec![ExecTag::String(NbtString::text(label))],
+                        );
+                        return format!("The difficulty did not change; it is already set to {label}");
+                    }
                     set_difficulty(d);
                     record_command_result(i32::from(d));
                     command_feedback_translate(
@@ -16498,6 +16507,7 @@ fn command_reply_is_error(reply: &str) -> bool {
         "no entity",
         "no item",
         "no block",
+        "no team",
         "no advancement",
         "no new recipes",
         "no recipes",
@@ -16514,6 +16524,8 @@ fn command_reply_is_error(reply: &str) -> bool {
         "is read-only",
         "is too long",
         "nothing changed",
+        "already set to ",
+        "already empty",
         "cleared 0 ",
         "is already present",
         "is not present",

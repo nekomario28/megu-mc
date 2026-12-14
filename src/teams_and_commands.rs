@@ -126,6 +126,9 @@ impl TeamRegistry {
             .teams
             .get_mut(name)
             .ok_or_else(|| format!("No team with name '{name}'"))?;
+        if team.members.is_empty() {
+            return Err("Nothing changed. The team is already empty".to_owned());
+        }
         let members: Vec<String> = team.members.iter().cloned().collect();
         for member in &members {
             self.member_team.remove(member);
@@ -1988,6 +1991,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             };
             match registry.lock().unwrap_or_else(|e| e.into_inner()).empty(name) {
                 Ok(members) => {
+                    record_command_result(members.len() as i32);
                     p3b_broadcast_team_packet(set_player_team_packet(
                         name,
                         TEAM_MODE_REMOVE_ENTITIES,
@@ -2027,6 +2031,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 }
             }
             if !joined.is_empty() {
+                record_command_result(joined.len() as i32);
                 p3b_broadcast_team_packet(set_player_team_packet(
                     name,
                     TEAM_MODE_ADD_ENTITIES,
@@ -2098,6 +2103,9 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 }
             }
             let left: Vec<String> = left.into_iter().map(|(m, _)| m).collect();
+            if !left.is_empty() {
+                record_command_result(left.len() as i32);
+            }
             match (left.len(), errors.len()) {
                 (1, 0) => {
                     command_feedback_translate(
@@ -2122,6 +2130,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             match args.get(1) {
                 None => {
                     let names: Vec<&str> = reg.list().iter().map(|t| t.name.as_str()).collect();
+                    record_command_result(names.len() as i32);
                     if names.is_empty() {
                         "There are no teams".to_owned()
                     } else {
@@ -2132,6 +2141,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     Some(team) => {
                         let members: Vec<&str> =
                             team.members.iter().map(String::as_str).collect();
+                        record_command_result(members.len() as i32);
                         format!(
                             "Team {} has {} members: {}",
                             team.name,

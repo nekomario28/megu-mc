@@ -2368,6 +2368,8 @@ pub(crate) fn holds_fluid(reg: &BReg, state: u32) -> bool {
             | "minecraft:pink_petals"
             | "minecraft:cobweb"
             | "minecraft:redstone_wire"
+            | "minecraft:repeater"
+            | "minecraft:comparator"
             | "minecraft:lever"
             | "minecraft:tripwire"
             | "minecraft:tripwire_hook"
