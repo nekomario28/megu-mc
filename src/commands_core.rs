@@ -2867,6 +2867,12 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .find(|m| m.eid == *eid)
                     .cloned();
                 let Some(mob) = mob else { continue };
+                // Vanilla `EffectCommands.giveEffect`: only `LivingEntity`
+                // targets can receive mob effects (`boat`, `minecart`, etc. are
+                // non-living and rejected).
+                if !entity_spec_by_id(mob.etype).is_some_and(|s| s.max_health > 0.0) {
+                    continue;
+                }
                 // Vanilla `WitherBoss.canBeAffected` / `EnderDragon.canBeAffected` /
                 // `Spider.canBeAffected` / `WitherSkeleton.canBeAffected` /
                 // `LivingEntity.canBeAffected` (`#minecraft:undead`).
@@ -2937,6 +2943,15 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             let list = store.entry(*eid).or_default();
+                            if let Some(existing) =
+                                list.iter().find(|e| e.id == effect && e.left > 0)
+                            {
+                                if amp < existing.amp
+                                    || (amp == existing.amp && ticks <= existing.left)
+                                {
+                                    continue;
+                                }
+                            }
                             list.retain(|e| e.id != effect);
                             list.push(Eff {
                                 id: effect,
@@ -2944,6 +2959,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                                 left: ticks,
                             });
                         }
+                        effect_set_particles_hidden(*eid, effect, hide);
                         if Some(effect) == name_to_effect("minecraft:absorption") {
                             let grant = 4.0 * (amp.saturating_add(1) as f32);
                             let mut abs = lk(mob_absorption_amounts());
@@ -3025,6 +3041,9 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     ],
                 );
             }
+            if applied_count == 0 {
+                return "Unable to apply this effect (target is either immune to effects, or has something stronger)".into();
+            }
             format!("Applied effect to {} target(s)", applied_count)
         }
         "clear" => {
@@ -3060,6 +3079,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     list.retain(|e| want.map(|w| w != e.id).unwrap_or(false));
                     removed
                 };
+                effect_clear_particles_hidden(*eid, want);
                 if gone.is_empty() {
                     continue;
                 }
@@ -3651,7 +3671,7 @@ fn clear_component_type(key: &str) -> Option<i64> {
 
 /// Parse the `item[predicate]` argument of `/clear`: the item id plus the
 /// component tests the `[k=v,!k,k]` body names.
-fn clear_item_filter(arg: &str) -> Result<(i64, Vec<ClearCompTest>), String> {
+fn clear_item_filter(arg: &str) -> Result<(Option<i64>, Vec<ClearCompTest>), String> {
     let (name, predicate) = match arg.split_once('[') {
         Some((name, rest)) => match rest.strip_suffix(']') {
             Some(body) => (name, Some(body)),
@@ -3659,8 +3679,13 @@ fn clear_item_filter(arg: &str) -> Result<(i64, Vec<ClearCompTest>), String> {
         },
         None => (arg, None),
     };
-    let Some(item) = name_to_item(name) else {
-        return Err(format!("Unknown item '{name}'"));
+    let item = if name == "*" {
+        None
+    } else {
+        let Some(id) = name_to_item(name) else {
+            return Err(format!("Unknown item '{name}'"));
+        };
+        Some(id)
     };
     let mut tests = Vec::new();
     if let Some(body) = predicate {
@@ -3870,7 +3895,9 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 .filter(|(_, stack)| {
                     want.as_ref()
                         .map(|(item, tests)| {
-                            stack.0 == *item && clear_stack_matches(stack, tests)
+                            item.is_none_or(|id| stack.0 == id)
+                                && stack.0 > 0
+                                && clear_stack_matches(stack, tests)
                         })
                         .unwrap_or(true)
                 })
@@ -4936,6 +4963,11 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                     .collect::<Vec<_>>()
                     .join(", ")
             )
+        }
+        ["objectives", "list"] => {
+            let reply = execute_scoreboard_command(board, args)?;
+            record_command_result(board.objectives.len() as i32);
+            reply
         }
         _ => execute_scoreboard_command(board, args)?,
     };
@@ -7031,6 +7063,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 dest_box.min.1 - source.min.1,
                 dest_box.min.2 - source.min.2,
             );
+            let is_masked = clone.filter == CloneFilter::Masked;
             let evaluated = eval_clone(
                 clone.from,
                 clone.to,
@@ -7040,9 +7073,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 mod_limit,
                 |pos| {
                     let state = read(pos);
-                    if clone.filter == CloneFilter::Masked
-                        && breg().is_some_and(|reg| reg.is_air(state))
-                    {
+                    if is_masked && breg().is_some_and(|reg| reg.is_air(state)) {
                         COMMAND_AIR_STATE
                     } else {
                         state
@@ -13591,9 +13622,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 let mut last_name = String::new();
                 for tid in &target_ids {
                     if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *tid) {
-                        apply_player_gamemode(c, mode);
-                        last_name = c.name.clone();
-                        updated += 1;
+                        if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != mode {
+                            apply_player_gamemode(c, mode);
+                            last_name = c.name.clone();
+                            updated += 1;
+                        }
                     }
                 }
                 record_command_result(updated);
@@ -13613,8 +13646,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         );
                     }
                 }
+                if target_ids.is_empty() {
+                    return "No player found".into();
+                }
                 return match updated {
-                    0 => "No player found".into(),
+                    0 => format!("Nothing changed. Game mode is already {gm}"),
                     1 => format!("Set {}'s gamemode to {}", last_name, gm),
                     n => format!("Set gamemode to {} for {} player(s)", gm, n),
                 };
@@ -13631,6 +13667,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             } else { me.cloned() };
             match target {
                 Some(c) => {
+                    if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == mode {
+                        record_command_result(0);
+                        return format!("Game mode is already {gm}");
+                    }
                     apply_player_gamemode(&c, mode);
                     record_command_result(1);
                     if me.is_some_and(|m| m.eid == c.eid) {
@@ -15007,32 +15047,55 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 .remove(&(dim, bx, by, bz));
                             update_brewing_bottles((dim, bx, by, bz));
                             wake_comparator_output_signal(dim, (bx, by, bz));
+                        } else if breg().is_some_and(|reg| {
+                            reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:decorated_pot"
+                        }) {
+                            if slot != 0 {
+                                return format!("Target block has no slot container.{slot}");
+                            }
+                            if let Some(reg) = breg() {
+                                let st = block_at_dim(dim, bx, by, bz);
+                                let mut store = live_block_entities()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                    store.at(reg, (dim, bx, by, bz), st)
+                                {
+                                    pot.item = if item == 0 || cnt == 0 {
+                                        None
+                                    } else {
+                                        BlockEntityItem::from_stack(&(item, cnt, comps))
+                                    };
+                                }
+                            }
+                            wake_comparator_output_signal(dim, (bx, by, bz));
                         } else {
-                            let is_container_block = breg().is_some_and(|reg| {
-                                let name = reg.name_of(block_at_dim(dim, bx, by, bz));
-                                matches!(
-                                    name,
-                                    "minecraft:chest"
-                                        | "minecraft:trapped_chest"
-                                        | "minecraft:barrel"
-                                        | "minecraft:hopper"
-                                        | "minecraft:dispenser"
-                                        | "minecraft:dropper"
-                                        | "minecraft:chiseled_bookshelf"
-                                        | "minecraft:decorated_pot"
-                                        | "minecraft:jukebox"
-                                        | "minecraft:lectern"
-                                        | "minecraft:campfire"
-                                        | "minecraft:soul_campfire"
-                                        | "minecraft:suspicious_sand"
-                                        | "minecraft:suspicious_gravel"
-                                ) || name.ends_with("shulker_box")
-                            });
-                            if !is_container_block {
+                            let block_name = breg()
+                                .map(|reg| reg.name_of(block_at_dim(dim, bx, by, bz)))
+                                .unwrap_or("");
+                            let capacity: Option<i16> = match block_name {
+                                "minecraft:chest"
+                                | "minecraft:trapped_chest"
+                                | "minecraft:barrel" => Some(27),
+                                "minecraft:hopper" => Some(5),
+                                "minecraft:dispenser" | "minecraft:dropper" => Some(9),
+                                "minecraft:chiseled_bookshelf" => Some(6),
+                                "minecraft:jukebox"
+                                | "minecraft:lectern"
+                                | "minecraft:suspicious_sand"
+                                | "minecraft:suspicious_gravel" => Some(1),
+                                "minecraft:campfire" | "minecraft:soul_campfire" => Some(4),
+                                n if n.ends_with("shulker_box") => Some(27),
+                                _ => None,
+                            };
+                            let Some(cap) = capacity else {
                                 return format!(
                                     "The target block at {}, {}, {} is not a container",
                                     bx, by, bz
                                 );
+                            };
+                            if slot < 0 || slot >= cap {
+                                return format!("Target block has no slot container.{slot}");
                             }
                             unpack_block_loot_if_needed((dim, bx, by, bz));
                             {
@@ -15268,7 +15331,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 }
             }
             record_command_result(n);
-            format!("Sent to {} player(s)", n)
+            if n == 0 {
+                "No player was found".into()
+            } else {
+                format!("Sent to {} player(s)", n)
+            }
         }
         "stopsound" => {
             // /stopsound <targets> [*|<source>] [<sound>] — flags byte:
@@ -16567,7 +16634,10 @@ fn command_reply_is_error(reply: &str) -> bool {
         "not riding",
         "not found",
         "not a container",
+        "not a block entity",
         "unable to apply",
+        "unable to modify",
+        "has no slot ",
         "outside the world",
         "too many ",
         "mob cap ",

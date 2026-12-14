@@ -2707,11 +2707,12 @@ enum FillMode {
     Destroy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CloneFilter {
     Replace,
     Masked,
     Filtered(u32),
+    FilteredTag(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2729,7 +2730,7 @@ struct ParsedFillCommand {
     mode: FillMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedCloneCommand {
     from: BlockPos,
     to: BlockPos,
@@ -2815,8 +2816,13 @@ fn parse_clone_command(
         ["replace", mode @ ..] => (CloneFilter::Replace, mode),
         ["masked", mode @ ..] => (CloneFilter::Masked, mode),
         ["filtered", block, mode @ ..] => {
-            let state = resolve_block(block).ok_or_else(|| format!("Unknown block: {block}"))?;
-            (CloneFilter::Filtered(state), mode)
+            if let Some(tag) = block.strip_prefix('#') {
+                (CloneFilter::FilteredTag(tag.to_owned()), mode)
+            } else {
+                let state =
+                    resolve_block(block).ok_or_else(|| format!("Unknown block: {block}"))?;
+                (CloneFilter::Filtered(state), mode)
+            }
         }
         _ => return Err("Expected replace, masked or filtered <block>".into()),
     };
@@ -2988,10 +2994,11 @@ fn eval_clone(
         .zip(target.positions())
         .filter_map(|(source, destination)| {
             let state = read(source);
-            let selected = match filter {
+            let selected = match &filter {
                 CloneFilter::Replace => true,
                 CloneFilter::Masked => state != COMMAND_AIR_STATE,
-                CloneFilter::Filtered(filter_state) => state == filter_state,
+                CloneFilter::Filtered(filter_state) => state == *filter_state,
+                CloneFilter::FilteredTag(tag) => block_tag_has(tag, state, 0),
             };
             selected.then_some((source, destination, state))
         })

@@ -2174,48 +2174,76 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     }
                     "color" => match team_color_id(&value) {
                         Some(id) => {
-                            team.color = id;
-                            Ok(format!("Updated color for team {name} to {value}"))
+                            if team.color == id {
+                                Err("Nothing changed. The team already has that color".into())
+                            } else {
+                                team.color = id;
+                                Ok(format!("Updated color for team {name} to {value}"))
+                            }
                         }
                         None => Err(format!("Invalid color '{value}'")),
                     },
                     "friendlyFire" | "seeFriendlyInvisibles" => match value.as_str() {
                         "true" | "false" => {
                             let v = value == "true";
-                            if option == "friendlyFire" {
-                                team.friendly_fire = v;
+                            let prev = if option == "friendlyFire" {
+                                team.friendly_fire
                             } else {
-                                team.see_friendly_invisibles = v;
+                                team.see_friendly_invisibles
+                            };
+                            if prev == v {
+                                Err(format!(
+                                    "Nothing changed. {option} is already set to {value} for team {name}"
+                                ))
+                            } else {
+                                if option == "friendlyFire" {
+                                    team.friendly_fire = v;
+                                } else {
+                                    team.see_friendly_invisibles = v;
+                                }
+                                Ok(format!("Updated {option} for team {name} to {value}"))
                             }
-                            Ok(format!("Updated {option} for team {name} to {value}"))
                         }
                         _ => Err(format!("Expected true or false, got '{value}'")),
                     },
                     "nametagVisibility" => {
                         if TEAM_NAMETAG_VISIBILITIES.contains(&value.as_str()) {
-                            team.nametag_visibility = value.clone();
-                            Ok(format!("Updated nametag visibility for team {name} to {value}"))
+                            if team.nametag_visibility == value {
+                                Err("Nothing changed. The nametag visibility is already set to that value".into())
+                            } else {
+                                team.nametag_visibility = value.clone();
+                                Ok(format!("Updated nametag visibility for team {name} to {value}"))
+                            }
                         } else {
                             Err(format!("Invalid nametag visibility '{value}'"))
                         }
                     }
                     "deathMessageVisibility" => {
                         if TEAM_DEATH_MESSAGE_VISIBILITIES.contains(&value.as_str()) {
-                            team_death_message_visibilities()
+                            let mut vis = team_death_message_visibilities()
                                 .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(name.to_owned(), value.clone());
-                            Ok(format!(
-                                "Updated death message visibility for team {name} to {value}"
-                            ))
+                                .unwrap_or_else(|e| e.into_inner());
+                            let current = vis.get(name).map(|s| s.as_str()).unwrap_or("always");
+                            if current == value {
+                                Err("Nothing changed. The death message visibility is already set to that value".into())
+                            } else {
+                                vis.insert(name.to_owned(), value.clone());
+                                Ok(format!(
+                                    "Updated death message visibility for team {name} to {value}"
+                                ))
+                            }
                         } else {
                             Err(format!("Invalid death message visibility '{value}'"))
                         }
                     }
                     "collisionRule" => {
                         if TEAM_COLLISION_RULES.contains(&value.as_str()) {
-                            team.collision_rule = value.clone();
-                            Ok(format!("Updated collision rule for team {name} to {value}"))
+                            if team.collision_rule == value {
+                                Err("Nothing changed. The collision rule is already set to that value".into())
+                            } else {
+                                team.collision_rule = value.clone();
+                                Ok(format!("Updated collision rule for team {name} to {value}"))
+                            }
                         } else {
                             Err(format!("Invalid collision rule '{value}'"))
                         }
@@ -2513,6 +2541,9 @@ fn ride_vehicle_kind(entity: &ExecuteEntity) -> (VehicleKind, [f64; 3]) {
 }
 
 fn ride_mount(target: &ExecuteEntity, vehicle: &ExecuteEntity) -> String {
+    if matches!(vehicle, ExecuteEntity::Player(_)) {
+        return "Players cannot be ridden".into();
+    }
     let (t, v) = (target.id(), vehicle.id());
     let (kind, vpos) = ride_vehicle_kind(vehicle);
     let seat = {
@@ -5530,6 +5561,9 @@ fn data_write_root(
                     "Expected a single entity".into()
                 });
             };
+            if matches!(entity, ExecuteEntity::Player(_)) {
+                return Err("Unable to modify player data".into());
+            }
             if let ExecTag::Compound(fields) = root {
                 for (key, value) in fields {
                     if let Ok(name) = key.to_utf8() {
@@ -5679,6 +5713,11 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
             };
             let mut root = previous.clone();
             data_nbt_merge(&mut root, &patch);
+            if root == previous {
+                return Err(
+                    "Nothing changed. The specified properties already have these values".into(),
+                );
+            }
             data_write_root(&source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Modified data".to_owned())
@@ -5728,6 +5767,11 @@ fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let (label, previous) = data_read_root(&source, &target)?;
             let mut root = previous.clone();
             data_nbt_remove(&mut root, &path.0);
+            if root == previous {
+                return Err(
+                    "Nothing changed. The specified properties already have these values".into(),
+                );
+            }
             data_write_root(&source, &target, &previous, &root)?;
             data_emit_modified_feedback(&target, &label);
             Ok("Removed data".to_owned())
@@ -7133,6 +7177,43 @@ fn entity_effect_pkt_flags(
 /// [<hideParticles>]` and `/effect clear [<targets>] [<effect>]`. `infinite`
 /// stores a never-expiring `left` (the tick loop only ends an effect when it
 /// counts to zero) and reports Vanilla's wire duration of `-1`.
+fn effect_hidden_particles() -> &'static Mutex<HashSet<(i32, i32)>> {
+    static HIDDEN: OnceLock<Mutex<HashSet<(i32, i32)>>> = OnceLock::new();
+    HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
+    let mut set = effect_hidden_particles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if hide {
+        set.insert((eid, eff_id));
+    } else {
+        set.remove(&(eid, eff_id));
+    }
+}
+
+fn effect_particles_hidden(eid: i32, eff_id: i32) -> bool {
+    effect_hidden_particles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(eid, eff_id))
+}
+
+fn effect_clear_particles_hidden(eid: i32, want: Option<i32>) {
+    let mut set = effect_hidden_particles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match want {
+        Some(id) => {
+            set.remove(&(eid, id));
+        }
+        None => {
+            set.retain(|(e, _)| *e != eid);
+        }
+    }
+}
+
 fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     let sub = args.first().copied().unwrap_or("");
     let sel = args.get(1).copied().unwrap_or("@s");
@@ -7220,6 +7301,13 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                             };
                             {
                                 let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(existing) = ef.iter().find(|e| e.id == eid2 && e.left > 0) {
+                                    if amp < existing.amp
+                                        || (amp == existing.amp && ticks <= existing.left)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 ef.retain(|e| e.id != eid2);
                                 ef.push(Eff {
                                     id: eid2,
@@ -7227,6 +7315,7 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                                     left: ticks,
                                 });
                             }
+                            effect_set_particles_hidden(c.eid, eid2, hide);
                             fx.push((
                                 (*c).clone(),
                                 entity_effect_pkt_flags(
@@ -7293,6 +7382,7 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                         ef.retain(|e| want.map(|w| w != e.id).unwrap_or(false));
                         g
                     };
+                    effect_clear_particles_hidden(c.eid, want);
                     for id in gone {
                         rx.push(((*c).clone(), remove_effect_pkt(c.eid, id)));
                     }

@@ -1548,7 +1548,11 @@ fn parse_execute_item_predicate(
         ExecuteItemPredTarget::Tag(canonical)
     } else {
         let (item, tests) = clear_item_filter(arg)?;
-        return Ok((ExecuteItemPredTarget::Item(item), tests));
+        let target = match item {
+            Some(id) => ExecuteItemPredTarget::Item(id),
+            None => ExecuteItemPredTarget::Any,
+        };
+        return Ok((target, tests));
     };
     let mut tests = Vec::new();
     if let Some(body) = body {
@@ -2802,7 +2806,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 .filter_map(|eff| {
                     let eff_name = crate::effects::effect_registry_name(eff.id + 1)?;
                     let full_id = format!("minecraft:{eff_name}");
-                    Some(execute_nbt_compound([
+                    let mut tag = execute_nbt_compound([
                         ("id", ExecTag::String(NbtString::text(&full_id))),
                         ("amplifier", ExecTag::Byte(eff.amp as i8)),
                         (
@@ -2813,7 +2817,13 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                                 eff.left * GAME_TICKS_PER_TICK as i32
                             }),
                         ),
-                    ]))
+                    ]);
+                    if effect_particles_hidden(player.eid, eff.id) {
+                        if let ExecTag::Compound(ref mut map) = tag {
+                            map.insert(NbtString::text("show_particles"), ExecTag::Byte(0));
+                        }
+                    }
+                    Some(tag)
                 })
                 .collect();
             if !eff_list.is_empty() {
@@ -2897,11 +2907,20 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                                 } else {
                                     eff.left.saturating_mul(GAME_TICKS_PER_TICK as i32)
                                 };
-                                Some(execute_nbt_compound([
+                                let mut tag = execute_nbt_compound([
                                     ("id", ExecTag::String(NbtString::text(&full_id))),
                                     ("amplifier", ExecTag::Byte(eff.amp as i8)),
                                     ("duration", ExecTag::Int(duration)),
-                                ]))
+                                ]);
+                                if effect_particles_hidden(mob.eid, eff.id) {
+                                    if let ExecTag::Compound(ref mut map) = tag {
+                                        map.insert(
+                                            NbtString::text("show_particles"),
+                                            ExecTag::Byte(0),
+                                        );
+                                    }
+                                }
+                                Some(tag)
                             })
                             .collect()
                     })
