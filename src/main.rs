@@ -10864,8 +10864,15 @@ fn commit_live_mob_dimension(
             etype_any(m.etype, &["polar_bear", "snow_golem", "stray", "wither"]) || wears_leather;
         let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
         let frozen_ticks = {
+            const MAX_MOB_TICKS_FROZEN: usize = 8192;
             static MOB_TICKS_FROZEN: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
             let mut map = lk(MOB_TICKS_FROZEN.get_or_init(|| Mutex::new(HashMap::new())));
+            if map.len() >= MAX_MOB_TICKS_FROZEN {
+                map.retain(|_, v| *v > 0);
+                if map.len() >= MAX_MOB_TICKS_FROZEN {
+                    map.clear();
+                }
+            }
             let cap = server_ticks(140) as u32;
             let cur = match map.get(&m.eid).copied() {
                 Some(v) => v,

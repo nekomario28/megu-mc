@@ -3391,6 +3391,11 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
     {
         summon_apply_villager_nbt(mob, tag);
     }
+    if etype_is(mob.etype, "bogged") {
+        if let Some(v) = tag.get("sheared").and_then(data_nbt_f64) {
+            set_bogged_sheared(mob.eid, v != 0.0);
+        }
+    }
     if let Some(kind) = equine_kind_of(mob.etype) {
         let tamed = tag
             .get("Tame")
@@ -3776,6 +3781,10 @@ fn clear_component_type(key: &str) -> Option<i64> {
         "potion_contents" => COMP_POTION_CONTENTS,
         "food" => COMP_FOOD,
         "ominous_bottle_amplifier" => COMP_OMINOUS_BOTTLE_AMPLIFIER,
+        "instrument" => COMP_INSTRUMENT,
+        "tool" => COMP_TOOL,
+        "trim" => COMP_TRIM,
+        "bees" => COMP_BEES,
         "intangible_projectile" => 19,
         "repair_cost" => 16,
         "max_stack_size" => 1,
@@ -4009,6 +4018,47 @@ fn clear_single_test_matches(stack: &Stack, test: &ClearCompTest) -> bool {
                         component_literal_text(&stored) == component_literal_text(value)
                     })
                 }),
+            "item_name" => comp_get(&stack.2, COMP_ITEM_NAME)
+                .is_some_and(|data| {
+                    decode_comp_name(data).is_some_and(|stored| {
+                        component_literal_text(&stored) == component_literal_text(value)
+                    })
+                }),
+            "dyed_color" => {
+                let mut reader = brigadier::StringReader::new(value.trim());
+                let Some(tag) = execute_read_snbt(&mut reader, 0) else {
+                    return false;
+                };
+                let Some(expected) = encode_dyed_color_nbt(&tag) else {
+                    return false;
+                };
+                comp_get(&stack.2, COMP_DYED_COLOR).is_some_and(|data| {
+                    data.len() >= 4 && expected.len() >= 4 && data[..4] == expected[..4]
+                })
+            }
+            "map_color" => value.trim().parse::<i32>().ok().is_some_and(|n| {
+                comp_get(&stack.2, COMP_MAP_COLOR) == Some(&n.to_be_bytes()[..])
+            }),
+            "instrument" => {
+                let raw = value.trim();
+                let mut reader = brigadier::StringReader::new(raw);
+                let parsed = execute_read_snbt(&mut reader, 0)
+                    .filter(|_| !reader.can_read())
+                    .unwrap_or_else(|| ExecTag::String(NbtString::text(raw)));
+                let Some(expected) = encode_instrument_nbt(&parsed) else {
+                    return false;
+                };
+                comp_get(&stack.2, COMP_INSTRUMENT) == Some(expected.as_slice())
+            }
+            "potion_contents" => {
+                let mut reader = brigadier::StringReader::new(value.trim());
+                let Some(pattern) = execute_read_snbt(&mut reader, 0) else {
+                    return false;
+                };
+                comp_get(&stack.2, COMP_POTION_CONTENTS)
+                    .and_then(potion_contents_nbt)
+                    .is_some_and(|stored| execute_nbt_matches(&pattern, &stored))
+            }
             "max_stack_size" => value
                 .trim()
                 .parse::<i64>()
@@ -7372,6 +7422,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         } else {
             None
         };
+        let mut clone_reported_count: Option<usize> = None;
         let changes = if cmd == "fill" {
             let fill = parse_fill_command(args, origin, modification_block_state)?;
             check_modification_bounds(dim, fill.from)?;
@@ -7421,6 +7472,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                 },
             );
             if let Ok(ref mods) = evaluated {
+                let mut dest_placed = 0usize;
                 for m in mods {
                     let (dx, dy, dz) = m.pos;
                     let in_dest = (dest_box.min.0..=dest_box.max.0).contains(&dx)
@@ -7429,6 +7481,7 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     if !in_dest {
                         continue;
                     }
+                    dest_placed += 1;
                     let src_pos = (
                         dx - clone_offset.0,
                         dy - clone_offset.1,
@@ -7463,12 +7516,15 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                         cloned_block_entities.push((m.pos, tag));
                     }
                 }
+                if clone.mode == CloneMode::Move {
+                    clone_reported_count = Some(dest_placed);
+                }
             }
             evaluated
         }
         .map_err(block_modification_error)?;
-        let count = changes.len();
-        let mut written: Vec<((i32, i32, i32), u32)> = Vec::with_capacity(count);
+        let count = clone_reported_count.unwrap_or(changes.len());
+        let mut written: Vec<((i32, i32, i32), u32)> = Vec::with_capacity(changes.len());
         for BlockModification {
             pos: (x, y, z),
             state,
@@ -7935,10 +7991,50 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
     let block_name = breg().map(|reg| reg.name_of(state).to_string());
     if block_name.as_deref() == Some("minecraft:brewing_stand") {
         hydrate_live_brewing_stand_from_nbt(key, &fields);
+        let extras: std::collections::BTreeMap<NbtString, ExecTag> = fields
+            .into_iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_utf8().ok().as_deref(),
+                    Some("Items" | "BrewTime" | "Fuel" | "id" | "x" | "y" | "z")
+                )
+            })
+            .collect();
+        if !extras.is_empty() {
+            data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, ExecTag::Compound(extras));
+        }
         return;
     }
     if furnace_named(state) {
         hydrate_furnace_from_nbt(key, &fields);
+        let extras: std::collections::BTreeMap<NbtString, ExecTag> = fields
+            .into_iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_utf8().ok().as_deref(),
+                    Some(
+                        "Items"
+                            | "BurnTime"
+                            | "CookTime"
+                            | "CookTimeTotal"
+                            | "RecipesUsed"
+                            | "id"
+                            | "x"
+                            | "y"
+                            | "z"
+                    )
+                )
+            })
+            .collect();
+        if !extras.is_empty() {
+            data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, ExecTag::Compound(extras));
+        }
         return;
     }
     if matches!(
@@ -8052,12 +8148,25 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
     }
     let Some(reg) = breg() else { return };
     if let Some(id) = live_block_entity_id(reg.name_of(state)) {
+        let mut extras: std::collections::BTreeMap<NbtString, ExecTag> =
+            std::collections::BTreeMap::new();
+        for keep in ["Lock", "CustomName", "triggered"] {
+            if let Some(v) = fields.get(&NbtString::text(keep)) {
+                extras.insert(NbtString::text(keep), v.clone());
+            }
+        }
         block_entity_put(&mut fields, "id", block_entity_string(id));
         for (k, value) in [("x", x), ("y", y), ("z", z)] {
             block_entity_put(&mut fields, k, ExecTag::Int(value));
         }
         if restore_live_block_entity(key, &ExecTag::Compound(fields)) {
             update_neighbour_for_output_signal(dim, (x, y, z));
+        }
+        if !extras.is_empty() {
+            data_block_overrides()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, ExecTag::Compound(extras));
         }
         return;
     }
@@ -12347,9 +12456,57 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                         Err(e) => return e,
                     };
                     let limit = count.unwrap_or(1).min(items.len());
+                    let mob_eq_slot = match slot_spec {
+                        "weapon.mainhand" | "weapon" => Some(EquipmentSlot::MainHand),
+                        "weapon.offhand" => Some(EquipmentSlot::OffHand),
+                        "armor.feet" => Some(EquipmentSlot::Feet),
+                        "armor.legs" => Some(EquipmentSlot::Legs),
+                        "armor.chest" => Some(EquipmentSlot::Chest),
+                        "armor.head" => Some(EquipmentSlot::Head),
+                        _ => None,
+                    };
                     let mut n = 0usize;
                     let cls = client_snapshot();
-                    for eid in resolve_selector(selector, me) {
+                    for eid in resolve_selector_in(ctx, selector) {
+                        if let Some(mob_eid) =
+                            eid.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
+                        {
+                            let Some(eq_slot) = mob_eq_slot else { continue };
+                            let Some(st) = items.first().filter(|_| limit > 0) else { continue };
+                            let mob = mobs()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .find(|m| m.eid == mob_eid)
+                                .cloned();
+                            let Some(mob) = mob else { continue };
+                            let spec_name = entity_spec_by_id(mob.etype)
+                                .map(|spec| spec.name)
+                                .unwrap_or("");
+                            let clamped = make_clamped_stack(st.0, u32::from(st.1), st.2.clone());
+                            let (before, after) = {
+                                let mut equipment = mob_equipment()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let entry = equipment.entry(mob.eid).or_insert_with(|| {
+                                    default_mob_equipment(
+                                        spec_name,
+                                        DIFFICULTY.load(Ordering::Relaxed),
+                                        world_rng::next_u64(),
+                                    )
+                                });
+                                let before = entry.clone();
+                                entry.set(eq_slot, clamped);
+                                (before, entry.clone())
+                            };
+                            if let Some(pkt) =
+                                encode_set_equipment_changes(mob.eid, &before, &after)
+                            {
+                                broadcast_seen_packet(mob.eid, 0x5b, &pkt);
+                            }
+                            n += 1;
+                            continue;
+                        }
                         let Ok(id) = eid.parse::<i32>() else { continue };
                         let Some(c) = cls.iter().find(|c| c.eid == id) else { continue };
                         for (i, st) in items.iter().take(limit).enumerate() {
@@ -12380,6 +12537,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                             n += 1;
                         }
                     }
+                    record_command_result(n as i32);
                     format!("Replaced {} slot(s)", n)
                 }
                 _ => USAGE.into(),
@@ -13856,30 +14014,49 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 (args[0].to_string(), &args[1..])
             } else if args.len() >= 3 { (ctx.me.as_ref().map(|c| c.name.clone()).unwrap_or_default(), &args[0..]) }
               else { (args.first().copied().unwrap_or("").to_string(), &args[0..0]) };
-            let t: Option<Arc<Client>> = if nm.is_empty() { ctx.me.clone() }
-                else { clients().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.name == nm).cloned() };
-            match t {
-                None => format!("unknown player '{nm}'"),
-                Some(c) => {
+            let targets: Vec<Arc<Client>> = if nm.is_empty() {
+                ctx.me.clone().into_iter().collect()
+            } else if nm.starts_with('@') {
+                let cls = client_snapshot();
+                resolve_selector_in(ctx, &nm)
+                    .into_iter()
+                    .filter_map(|eid| eid.parse::<i32>().ok())
+                    .filter_map(|id| cls.iter().find(|c| c.eid == id).cloned())
+                    .collect()
+            } else {
+                clients()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|c| c.name == nm)
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            };
+            if targets.is_empty() {
+                format!("unknown player '{nm}'")
+            } else {
+                let Some(yaw) = spawn_yaw(xyz.get(3).copied(), me) else {
+                    return "Invalid spawn angle".into();
+                };
+                let dim = cmd_dim(ctx);
+                let mut last_msg = String::new();
+                for c in &targets {
                     let (x, y, z) = if xyz.len() >= 3 {
-                        (coord(xyz[0], ctx.x), coord(xyz[1], ctx.y), coord(xyz[2], ctx.z))
-                    } else { let p = c.pos.lock().unwrap_or_else(|e| e.into_inner()); (p.0, p.1, p.2) };
-                    let Some(yaw) = spawn_yaw(xyz.get(3).copied(), me) else {
-                        return "Invalid spawn angle".into();
+                        (
+                            coord(xyz[0], ctx.x).floor(),
+                            coord(xyz[1], ctx.y).floor(),
+                            coord(xyz[2], ctx.z).floor(),
+                        )
+                    } else {
+                        let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        (p.0.floor(), p.1.floor(), p.2.floor())
                     };
-                    let dim = cmd_dim(ctx);
-                    // `SetSpawnCommand`: `setRespawnPosition(dimension, pos,
-                    // angle, true, false)` — forced, with the command's own
-                    // success line standing in for vanilla's
-                    // `block.minecraft.set_spawn`. The saved row carries the
-                    // target so a respawn, and the playerdata `Spawn*` tags,
-                    // see it; the bed/anchor role is resolved from the block at
-                    // those coordinates when the player respawns, never stored.
                     *c.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, z, yaw));
                     *c.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
                     {
                         let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let mut snapshot = PlayerSave::capture(&c, client_dim_pos(&c), &inventory);
+                        let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
                         snapshot.respawn = Some(SpawnTarget {
                             kind: SpawnTargetKind::Legacy,
                             dim,
@@ -13892,19 +14069,45 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(c.uuid, snapshot);
                     }
+                    last_msg = format!("Set spawn point to {x}, {y}, {z} facing {yaw} for {}", c.name);
+                    if targets.len() == 1 {
+                        command_feedback_translate(
+                            "commands.spawnpoint.success.single",
+                            vec![
+                                ExecTag::String(NbtString::text(&x.to_string())),
+                                ExecTag::String(NbtString::text(&y.to_string())),
+                                ExecTag::String(NbtString::text(&z.to_string())),
+                                ExecTag::String(NbtString::text(&yaw.to_string())),
+                                ExecTag::String(NbtString::text(dim.dimension_id())),
+                                ExecTag::String(NbtString::text(&c.name)),
+                            ],
+                        );
+                    }
+                }
+                if targets.len() > 1 {
+                    let (x, y, z) = if xyz.len() >= 3 {
+                        (
+                            coord(xyz[0], ctx.x).floor(),
+                            coord(xyz[1], ctx.y).floor(),
+                            coord(xyz[2], ctx.z).floor(),
+                        )
+                    } else {
+                        (ctx.x.floor(), ctx.y.floor(), ctx.z.floor())
+                    };
                     command_feedback_translate(
-                        "commands.spawnpoint.success.single",
+                        "commands.spawnpoint.success.multiple",
                         vec![
                             ExecTag::String(NbtString::text(&x.to_string())),
                             ExecTag::String(NbtString::text(&y.to_string())),
                             ExecTag::String(NbtString::text(&z.to_string())),
                             ExecTag::String(NbtString::text(&yaw.to_string())),
                             ExecTag::String(NbtString::text(dim.dimension_id())),
-                            ExecTag::String(NbtString::text(&c.name)),
+                            ExecTag::String(NbtString::text(&targets.len().to_string())),
                         ],
                     );
-                    format!("Set spawn point to {x}, {y}, {z} facing {yaw} for {}", c.name)
                 }
+                record_command_result(targets.len() as i32);
+                last_msg
             }
         }
         "setworldspawn" => {
@@ -17462,6 +17665,7 @@ fn command_reply_is_error(reply: &str) -> bool {
         "is read-only",
         "is too long",
         "is too large",
+        "is too small",
         "nothing changed",
         "already set to ",
         "already empty",

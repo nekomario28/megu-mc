@@ -5042,6 +5042,70 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             }
             extra(entity, name, value);
         }
+        "VillagerData" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "villager") {
+                    let mut guard = live_villagers()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let v = guard
+                        .entry(mob.eid)
+                        .or_insert_with(|| Villager::new(mob.uuid, VillagerProfession::None));
+                    if let Some(raw_prof) = value
+                        .get("profession")
+                        .and_then(ExecTag::string)
+                        .and_then(|s| s.to_utf8().ok())
+                    {
+                        if let Some(parsed) = VillagerProfession::from_id(&raw_prof) {
+                            v.profession = parsed;
+                        }
+                    }
+                    if let Some(lvl) = value.get("level").and_then(data_nbt_f64) {
+                        let level = (lvl as i32).clamp(1, 5);
+                        v.villager_xp = match level {
+                            ..=1 => 0,
+                            2 => 10,
+                            3 => 70,
+                            4 => 150,
+                            _ => 250,
+                        };
+                    }
+                    drop(guard);
+                }
+            }
+            extra(entity, name, value);
+        }
+        "sheared" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if etype_is(mob.etype, "bogged") {
+                    if let Some(v) = data_nbt_f64(value) {
+                        set_bogged_sheared(mob.eid, v != 0.0);
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
+        "Tame" => {
+            if let ExecuteEntity::Mob(mob) = entity {
+                if let Some(kind) = equine_kind_of(mob.etype) {
+                    if let Some(v) = data_nbt_f64(value) {
+                        let tamed = v != 0.0;
+                        let mut states = live_native_utility_states()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let state = states
+                            .entry(mob.eid)
+                            .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
+                        if let NativeUtilityState::Equine(eq) = state {
+                            eq.tamed = tamed;
+                        }
+                    }
+                    return;
+                }
+            }
+            extra(entity, name, value);
+        }
         "ChestedHorse" => {
             if let ExecuteEntity::Mob(mob) = entity {
                 let equine_kind = match entity.kind() {

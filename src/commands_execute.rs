@@ -3083,6 +3083,20 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 NbtString::text("playerGameType"),
                 ExecTag::Int(i32::from(*player.gm.lock().unwrap_or_else(|e| e.into_inner()))),
             );
+            if let Some((sx, sy, sz, yaw)) =
+                *player.spawn_pt.lock().unwrap_or_else(|e| e.into_inner())
+            {
+                let sdim = *player.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+                fields.insert(NbtString::text("SpawnX"), ExecTag::Int(sx.floor() as i32));
+                fields.insert(NbtString::text("SpawnY"), ExecTag::Int(sy.floor() as i32));
+                fields.insert(NbtString::text("SpawnZ"), ExecTag::Int(sz.floor() as i32));
+                fields.insert(NbtString::text("SpawnAngle"), ExecTag::Float(yaw.to_bits()));
+                fields.insert(
+                    NbtString::text("SpawnDimension"),
+                    ExecTag::String(NbtString::text(sdim.dimension_id())),
+                );
+                fields.insert(NbtString::text("SpawnForced"), ExecTag::Byte(1));
+            }
             let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
             fields.insert(
                 NbtString::text("SelectedItemSlot"),

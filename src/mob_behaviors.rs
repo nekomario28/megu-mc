@@ -5598,20 +5598,25 @@ struct ZombieDrownState {
     converting: u32,
 }
 
+const MAX_MOB_CONVERSION_STATES: usize = 8192;
+
 fn live_zombie_drown_states() -> &'static Mutex<HashMap<i32, ZombieDrownState>> {
     static STATES: OnceLock<Mutex<HashMap<i32, ZombieDrownState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+    STATES.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
 }
 
 fn live_skeleton_stray_states() -> &'static Mutex<HashMap<i32, u32>> {
     static STATES: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+    STATES.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
 }
 
 pub(crate) fn set_zombie_drown_conversion_ticks(eid: i32, ticks: u32) {
     let mut states = live_zombie_drown_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if states.len() >= MAX_MOB_CONVERSION_STATES && !states.contains_key(&eid) {
+        states.retain(|_, s| s.converting > 0 || s.submerged > 0);
+    }
     let entry = states.entry(eid).or_insert(ZombieDrownState {
         submerged: 0,
         converting: 0,
@@ -5623,6 +5628,9 @@ pub(crate) fn set_skeleton_stray_conversion_ticks(eid: i32, ticks: u32) {
     let mut states = live_skeleton_stray_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if states.len() >= MAX_MOB_CONVERSION_STATES && !states.contains_key(&eid) {
+        states.retain(|_, rem| *rem > 0);
+    }
     states.insert(eid, ticks);
 }
 
