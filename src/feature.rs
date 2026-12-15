@@ -11833,16 +11833,6 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
     grid
 }
 
-/// The prefetched base state of one cell: the owner generator a worker carves for, else the
-/// generator being carved (`None`).
-#[inline]
-fn prefetched_cell(g: &Gen, pref: Option<&Gen>, x: i32, y: i32, z: i32) -> Option<u32> {
-    match pref {
-        Some(pref) => pref.prefetched_cell(x, y, z),
-        None => g.prefetched_cell(x, y, z),
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test-side proof that the prefetch fast path in [`CarveRun::read`] answered at least one
@@ -11915,7 +11905,7 @@ thread_local! {
 /// One target chunk's carving state: a borrowed [`CarveScratch`] holding the shared mask and the
 /// cells written so far, plus the `CarvingContext` facts the carve reads (world bounds, floor
 /// level) and the block states resolved once per run instead of once per candidate cell.
-struct CarveRun<'a, 's> {
+struct CarveRun<'s> {
     tx: i32,
     tz: i32,
     min_y: i32,
@@ -11927,10 +11917,6 @@ struct CarveRun<'a, 's> {
     /// [`CarveRun::read`] for why the prefetch fast path refuses a cell at or below it.
     lava: i32,
     scratch: &'s mut CarveScratch,
-    /// The generator whose prefetched base rows answer a cell this run has not written
-    /// (`None`: the generator being carved). A worker's scratch generator has no prefetch of
-    /// its own, so its owner supplies the answers (see [`prefetched_cell`]).
-    pref: Option<&'a Gen>,
     pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>>,
     /// Probe mode: pretend every cell is stone and every aquifer sample is cave
     /// air, and print the writes. That is the world `CarverProbe.java` gives
@@ -11964,11 +11950,11 @@ fn surface_tops(br: &BReg) -> (i32, i32) {
     )
 }
 
-impl<'a, 's> CarveRun<'a, 's> {
+impl<'s> CarveRun<'s> {
     /// An empty run for `(tx, tz)`: no writes, no mask bits, probe off.
     fn empty(
         g: &Gen,
-        pref: Option<&'a Gen>,
+        pref: Option<&Gen>,
         tx: i32,
         tz: i32,
         scratch: &'s mut CarveScratch,
@@ -11994,7 +11980,6 @@ impl<'a, 's> CarveRun<'a, 's> {
             // the first `carve_block` sets it before its first read.
             lava: min_y - 1,
             scratch,
-            pref,
             pref_secs,
             probe: false,
             probe_air: br.map_or(12959, |b| b.state_of("minecraft:cave_air", None)),
@@ -12261,12 +12246,14 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
         // Take a shared reference outside the loop: a `move` worker closure captures it by copy,
         // while capturing `grid` itself would try to move the same value into every worker.
         let grid_ref: &OriginGrid = &grid;
-        let per = claims.len().div_ceil(jobs).max(1);
-        let mut start = 0usize;
+        let claims_ref: &[(i32, i32)] = &claims;
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let mut worker_outs: Vec<Vec<(usize, CarveSlot)>> = (0..jobs)
+            .map(|_| Vec::with_capacity(claims.len().div_ceil(jobs)))
+            .collect();
         bg_scope!(|s| {
-            for slice in results.chunks_mut(per) {
-                let cslice = &claims[start..start + slice.len()];
-                start += slice.len();
+            for out_vec in &mut worker_outs {
+                let next_idx = &next_idx;
                 s.spawn(move || {
                     #[cfg(test)]
                     CARVE_RING_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12290,9 +12277,19 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                         gen.set_beard_resolver(resolver);
                     }
                     let mut carve_scratch = CarveScratch::new();
-                    for (slot, &(tx, tz)) in slice.iter_mut().zip(cslice) {
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= claims_ref.len() {
+                            break;
+                        }
+                        let (tx, tz) = claims_ref[idx];
                         let t0 = crate::worldgen::m3_start();
                         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let biomes = if owner.chunk_biome_set_readonly(tx, tz).is_none() {
+                                Some(gen.chunk_biome_set(tx, tz))
+                            } else {
+                                None
+                            };
                             match owner.cached_cols(tx, tz).or_else(|| gen.cols(tx, tz)) {
                                 Some(cc) => {
                                     let out = compute_carve_chunk(
@@ -12304,7 +12301,7 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                                         tz,
                                         &mut carve_scratch,
                                     );
-                                    Some((out, cc))
+                                    Some((out, cc, biomes))
                                 }
                                 // No columns for this chunk: the serial body returns before
                                 // claiming it, and a carve of it writes nothing either way.
@@ -12317,8 +12314,10 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                             t0,
                         );
                         match got {
-                            Ok(Some((out, cc))) => *slot = Some(CarveSlot::Carved(out, cc)),
-                            Ok(None) => *slot = Some(CarveSlot::NoColumns),
+                            Ok(Some((out, cc, biomes))) => {
+                                out_vec.push((idx, CarveSlot::Carved(out, cc, biomes)))
+                            }
+                            Ok(None) => out_vec.push((idx, CarveSlot::NoColumns)),
                             // The claim is already made, so a panicking worker leaves its
                             // chunk to the owner (re-run after the scope). Both the generator
                             // and the scratch buffer can hold half-updated state after a panic,
@@ -12342,15 +12341,24 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
                 });
             }
         });
+        for out_vec in worker_outs {
+            for (idx, slot) in out_vec {
+                results[idx] = Some(slot);
+            }
+        }
     }
     // The commit order is the claim order, so the writes, the marks and the WG heightmaps
     // land exactly where the serial ring put them.
+    let mut pre_biomes: Vec<((i32, i32), std::sync::Arc<Vec<String>>)> = Vec::new();
     for (i, &(tx, tz)) in claims.iter().enumerate() {
         match results[i].take() {
-            Some(CarveSlot::Carved(out, cc)) => {
+            Some(CarveSlot::Carved(out, cc, biomes)) => {
                 // The worker built this chunk's columns; land them so the owner does not
                 // rebuild what the ring already has (a no-op if it holds them).
                 g.install_cols(vec![((tx, tz), cc)]);
+                if let Some(b) = biomes {
+                    pre_biomes.push(((tx, tz), b));
+                }
                 commit_carve(g, out)
             }
             Some(CarveSlot::NoColumns) => {}
@@ -12358,11 +12366,18 @@ pub(crate) fn carve_batch(g: &mut Gen, order: &[(i32, i32)], jobs: usize) {
             None => carve_claimed(g, tx, tz),
         }
     }
+    if !pre_biomes.is_empty() {
+        g.merge_chunk_biomes(pre_biomes);
+    }
 }
 
 /// What a worker left in its slot: the carve, or the chunk it could not build columns for.
 enum CarveSlot {
-    Carved(CarveOutput, std::sync::Arc<ChunkCols>),
+    Carved(
+        CarveOutput,
+        std::sync::Arc<ChunkCols>,
+        Option<std::sync::Arc<Vec<String>>>,
+    ),
     NoColumns,
 }
 
@@ -12761,9 +12776,7 @@ fn commit_populate(g: &mut Gen, sx: i32, sz: i32, res: PopulateWorkerResult) -> 
     let mut ctx = FC::new_commit(g, wr, shape_marks, payloads);
     promote_full_chunks(&mut ctx, sx, sz);
     let mut staged_payloads = std::mem::take(&mut ctx.payloads);
-    for (&(x, y, z), &st) in ctx.wr.iter() {
-        ctx.g.feat_write(x, y, z, st);
-    }
+    ctx.g.feat_write_flat_map(&ctx.wr);
     ctx.g.stage_payloads((sx, sz), &mut staged_payloads);
     ctx.g.publish_pop_done(sx, sz);
     ctx.g.suppress_generated_ticks = false;
@@ -12799,10 +12812,6 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let n = pending.len();
     let spacing = pop_wave_spacing();
     let levels = wave_levels(pending, spacing);
-    // The commit order the per-wave schedule produced: stable-sort by level
-    // keeps each wave's index order and orders whole waves ascending.
-    let mut commit_seq: Vec<usize> = (0..n).collect();
-    commit_seq.sort_by_key(|&i| levels[i]);
     // The DAG edges: `j -> i` when `j` is an earlier chunk whose write window
     // overlaps `i`'s. `dep_left[i]` counts the predecessors not yet committed.
     let mut dep_left = vec![0usize; n];
@@ -12815,8 +12824,6 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             }
         }
     }
-    let mut results: Vec<Option<PopulateWorkerResult>> = (0..n).map(|_| None).collect();
-    let mut arrived = vec![false; n];
     let mut ticks: Vec<Option<TickBatch>> = (0..n).map(|_| None).collect();
     // Ticks filed by the pre-carve stay in front of the feature ticks, as they do in the
     // serial arm (CARVERS precede FEATURES for every chunk).
@@ -12841,8 +12848,17 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
     let queue = std::sync::Mutex::new(std::collections::VecDeque::<usize>::new());
     let queue_cv = std::sync::Condvar::new();
     let queue_closed = std::sync::atomic::AtomicBool::new(false);
+    let queued_count = std::sync::atomic::AtomicUsize::new(0);
     let mut ready: std::collections::VecDeque<usize> =
         (0..n).filter(|&i| dep_left[i] == 0).collect();
+
+    let prof_on = crate::worldgen::m3_on();
+    let w_lock_ns = std::sync::atomic::AtomicU64::new(0);
+    let w_work_ns = std::sync::atomic::AtomicU64::new(0);
+    let mut c_wait_ns: u128 = 0;
+    let mut c_commit_ns: u128 = 0;
+    let mut c_batches: usize = 0;
+    let mut c_chunks: usize = 0;
 
     bg_scope!(|s| {
         for _ in 0..workers {
@@ -12851,9 +12867,12 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
             let queue = &queue;
             let queue_cv = &queue_cv;
             let queue_closed = &queue_closed;
+            let queued_count = &queued_count;
             let commit_pending = &commit_pending;
             let shared = &shared;
             let order = &order;
+            let w_lock_ns = &w_lock_ns;
+            let w_work_ns = &w_work_ns;
             s.spawn(move || {
                 let _m3w = crate::worldgen::M3WorkerScope::enter();
                 // Reuse one scratch generator per resident pool thread across batches
@@ -12885,6 +12904,7 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(i) = q.pop_front() {
+                                queued_count.store(q.len(), std::sync::atomic::Ordering::Release);
                                 break Some(i);
                             }
                             if queue_closed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12894,28 +12914,48 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                         }
                     };
                     let Some(i) = i else { break };
+                    let tw0 = if prof_on {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
                     while commit_pending.load(std::sync::atomic::Ordering::Acquire) {
                         std::thread::yield_now();
                     }
                     let guard = shared.read().unwrap_or_else(|e| e.into_inner());
+                    let tw1 = tw0.map(|t| {
+                        let now = std::time::Instant::now();
+                        w_lock_ns.fetch_add(
+                            now.duration_since(t).as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        now
+                    });
                     let owner: &Gen = &guard;
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // Results are indexed by the chunk's place in `pending`, so a
                         // worker finishing early cannot change the commit order.
                         populate_worker(&mut scratch, owner, pending[i], order, i)
                     }));
-                    drop(guard);
-                    let res = match out {
-                        Ok(r) => Some(r),
+                    if let Some(t) = tw1 {
+                        w_work_ns.fetch_add(
+                            t.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    // Send before dropping `guard` so any owner waiting in `shared.write()`
+                    // immediately sees this completion in its post-lock `try_recv()` drain.
+                    match out {
+                        Ok(r) => {
+                            let _ = rtx.send((i, Some(r)));
+                            drop(guard);
+                        }
                         Err(payload) => {
-                            // Unblock the owner before the panic reaches the scope's
-                            // latch; an uncommitted chunk is skipped exactly as a
-                            // missing wave result was.
                             let _ = rtx.send((i, None));
+                            drop(guard);
                             std::panic::resume_unwind(payload);
                         }
-                    };
-                    let _ = rtx.send((i, res));
+                    }
                 }
                 POP_WORKER_GEN.with(|cell| {
                     *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
@@ -12923,12 +12963,17 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 crate::worldgen::m3_flush();
             });
         }
-        // The owner event loop: feed the ready queue, land results, and commit
-        // in the fixed (level, index) order, draining all already-arrived
-        // completions so each contiguous prefix commits under one `shared.write()`.
-        let mut next_commit = 0usize;
+        // The owner event loop: every dispatched chunk already has all conflicting
+        // predecessors committed (`dep_left == 0`), so any arrived chunk is immediately
+        // pairwise non-conflicting and committable without head-of-line blocking on a
+        // slow straggler elsewhere in the grid. We defer `shared.write()` while the
+        // ready queue still keeps workers busy, then commit all arrived completions
+        // together in one lock acquisition.
+        let mut committed = 0usize;
+        let mut dispatched = 0usize;
+        let mut pending_commit: Vec<(usize, Option<PopulateWorkerResult>)> = Vec::with_capacity(32);
         loop {
-            if next_commit >= n {
+            if committed >= n {
                 break;
             }
             if !ready.is_empty() {
@@ -12937,6 +12982,8 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 while let Some(i) = ready.pop_front() {
                     q.push_back(i);
                 }
+                queued_count.store(q.len(), std::sync::atomic::Ordering::Release);
+                dispatched += pushed;
                 drop(q);
                 if pushed == 1 {
                     queue_cv.notify_one();
@@ -12945,46 +12992,71 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
                 }
             }
             let Ok((i, res)) = rrx.recv() else { break };
-            arrived[i] = true;
-            results[i] = res;
-            // Drain any additional already-completed worker results without
-            // blocking so a contiguous ready prefix commits under a single
-            // `shared.write()` lock instead of stalling all workers per chunk.
+            pending_commit.push((i, res));
+            dispatched = dispatched.saturating_sub(1);
             while let Ok((j, rj)) = rrx.try_recv() {
-                arrived[j] = true;
-                results[j] = rj;
+                pending_commit.push((j, rj));
+                dispatched = dispatched.saturating_sub(1);
             }
-            let run_start = next_commit;
-            let mut any_res = false;
-            while next_commit < n {
-                let ci = commit_seq[next_commit];
-                if !arrived[ci] {
-                    break;
-                }
-                if results[ci].is_some() {
-                    any_res = true;
-                }
-                next_commit += 1;
-            }
-            if run_start < next_commit {
+            let should_commit = !pending_commit.is_empty()
+                && (committed + pending_commit.len() >= n
+                    || dispatched == 0
+                    || (queued_count.load(std::sync::atomic::Ordering::Acquire) == 0
+                        && dispatched <= (workers / 2).max(1))
+                    || pending_commit.len() >= 32);
+            if should_commit {
+                let any_res = pending_commit.iter().any(|(_, r)| r.is_some());
                 if any_res {
+                    let tc0 = if prof_on {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
                     commit_pending.store(true, std::sync::atomic::Ordering::Release);
                     {
                         let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
-                        for &ci in &commit_seq[run_start..next_commit] {
-                            if let Some(res) = results[ci].take() {
+                        let tc1 = tc0.map(|t| {
+                            let now = std::time::Instant::now();
+                            c_wait_ns += now.duration_since(t).as_nanos();
+                            now
+                        });
+                        // Workers send before dropping `shared.read()`, so drain every
+                        // result that finished while we waited for the write lock.
+                        while let Ok((j, rj)) = rrx.try_recv() {
+                            pending_commit.push((j, rj));
+                            dispatched = dispatched.saturating_sub(1);
+                        }
+                        pending_commit.sort_unstable_by_key(|&(ci, _)| (levels[ci], ci));
+                        c_batches += 1;
+                        for &(ci, _) in &pending_commit {
+                            for &d in &dependents[ci] {
+                                dep_left[d] -= 1;
+                                if dep_left[d] == 0 {
+                                    ready.push_back(d);
+                                }
+                            }
+                        }
+                        for (ci, res) in pending_commit.drain(..) {
+                            committed += 1;
+                            if let Some(res) = res {
                                 let (sx, sz) = pending[ci];
                                 ticks[ci] = Some(commit_populate(&mut guard, sx, sz, res));
+                                c_chunks += 1;
                             }
+                        }
+                        if let Some(t) = tc1 {
+                            c_commit_ns += t.elapsed().as_nanos();
                         }
                     }
                     commit_pending.store(false, std::sync::atomic::Ordering::Release);
-                }
-                for &ci in &commit_seq[run_start..next_commit] {
-                    for &d in &dependents[ci] {
-                        dep_left[d] -= 1;
-                        if dep_left[d] == 0 {
-                            ready.push_back(d);
+                } else {
+                    for (ci, _) in pending_commit.drain(..) {
+                        committed += 1;
+                        for &d in &dependents[ci] {
+                            dep_left[d] -= 1;
+                            if dep_left[d] == 0 {
+                                ready.push_back(d);
+                            }
                         }
                     }
                 }
@@ -12993,6 +13065,15 @@ pub(crate) fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize
         queue_closed.store(true, std::sync::atomic::Ordering::Relaxed);
         queue_cv.notify_all();
     });
+    if prof_on {
+        eprintln!(
+            "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_wait={:.1}ms c_commit={:.1}ms w_lock_cpu={:.1}ms w_work_cpu={:.1}ms",
+            c_wait_ns as f64 / 1e6,
+            c_commit_ns as f64 / 1e6,
+            w_lock_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+            w_work_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+        );
+    }
     // Replay every tick queue in the caller's order. The commit order can
     // differ from `order` for independent chunks; the tick queue is the one
     // global observable where that difference would be visible.
@@ -13266,7 +13347,7 @@ fn wg_heightmaps_after_carve_run(
     cc: &ChunkCols,
     tx: i32,
     tz: i32,
-    run: &CarveRun<'_, '_>,
+    run: &CarveRun<'_>,
 ) -> Box<[i32; 512]> {
     let reg = breg();
     let Some(reg) = reg else {
@@ -13299,17 +13380,23 @@ fn wg_heightmaps_after_carve_run(
                 // A column with no carve writes has nothing for `written` to find, so skip
                 // that lookup entirely there — the base/terrain answer is identical.
                 let st = if ct == i32::MIN {
-                    match prefetched_cell(g, run.pref, wx, y, wz) {
-                        Some(st) => st,
-                        None => g.terrain_cell(cc, wx, y, wz),
+                    let si = ((y - min_y) >> 4) as usize;
+                    if let Some(Some(rows)) = run.pref_secs.get(si) {
+                        rows[(((y & 15) << 8) | ((lz as i32) << 4) | (lx as i32)) as usize]
+                    } else {
+                        g.terrain_cell(cc, wx, y, wz)
                     }
                 } else {
                     match run.written(lx as i32, y, lz as i32) {
                         Some(st) => st,
-                        None => match prefetched_cell(g, run.pref, wx, y, wz) {
-                            Some(st) => st,
-                            None => g.terrain_cell(cc, wx, y, wz),
-                        },
+                        None => {
+                            let si = ((y - min_y) >> 4) as usize;
+                            if let Some(Some(rows)) = run.pref_secs.get(si) {
+                                rows[(((y & 15) << 8) | ((lz as i32) << 4) | (lx as i32)) as usize]
+                            } else {
+                                g.terrain_cell(cc, wx, y, wz)
+                            }
+                        }
                     }
                 };
                 if surface.is_none() && reg.heightmap_counts(st, HeightmapKind::WorldSurfaceWg) {
@@ -13331,7 +13418,7 @@ fn wg_heightmaps_after_carve_run(
     tops
 }
 
-impl CarveRun<'_, '_> {
+impl CarveRun<'_> {
     /// `CaveWorldCarver.carve`.
     fn cave(&mut self, g: &mut Gen, cc: &ChunkCols, c: &CarverDef, r: &mut Lcg, ox: i32, oz: i32) {
         // nextInt(nextInt(nextInt(getRange()) + 1) + 1); getRange() is 15 here
@@ -13920,9 +14007,26 @@ pub(crate) fn populate(g: &mut Gen, sx: i32, sz: i32) {
     if let Some(pending) = g.a3a_dispatch.take() {
         if !populate_diag_env() {
             let jobs = crate::worldgen::worldgen_parallel_jobs();
+            let t0 = if crate::worldgen::m3_on() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             precarve_order(g, &pending, jobs);
+            let t1 = t0.map(|_| std::time::Instant::now());
             if pending.len() >= 4 {
+                prewarm_starts(g, &pending, jobs);
+                let t2 = t0.map(|_| std::time::Instant::now());
                 let _ = populate_parallel(g, &pending, jobs);
+                if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+                    eprintln!(
+                        "[pop-prof] n={} precarve={:.1}ms prewarm_starts={:.1}ms pop_parallel={:.1}ms",
+                        pending.len(),
+                        t1.duration_since(t0).as_secs_f64() * 1e3,
+                        t2.duration_since(t1).as_secs_f64() * 1e3,
+                        t2.elapsed().as_secs_f64() * 1e3,
+                    );
+                }
                 return;
             }
         }

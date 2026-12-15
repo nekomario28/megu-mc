@@ -16769,6 +16769,11 @@ impl Gen {
         self.feat_c.get(&(x >> 4, z >> 4))?.get(&k).copied()
     }
 
+    #[inline]
+    pub(crate) fn feat_c_bucket(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
+        self.feat_c.get(&(cx, cz))
+    }
+
     /// Every FEATURES-layer write this generator still holds for one chunk, decoded back to
     /// positions and states: `(pos, state)` for each entry of the chunk's bucket, in the
     /// bucket's own order.
@@ -17399,6 +17404,9 @@ impl Gen {
         }
         let key = (x >> 4, z >> 4);
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+        if !self.promoted_chunks.contains(&key) {
+            self.sky_light_sources.remove(&key);
+        }
         if !self.feat_c.contains_key(&key) {
             self.feat_ord.push_back(key);
         }
@@ -17415,6 +17423,9 @@ impl Gen {
         let key = (tx, tz);
         let mut fallback_from = writes.len();
         {
+            if !self.promoted_chunks.contains(&key) {
+                self.sky_light_sources.remove(&key);
+            }
             if !self.feat_c.contains_key(&key) {
                 self.feat_ord.push_back(key);
             }
@@ -17436,6 +17447,44 @@ impl Gen {
         }
         for &(x, y, z, st) in &writes[fallback_from..] {
             self.feat_write(x, y, z, st);
+        }
+    }
+
+    pub(crate) fn feat_write_flat_map(
+        &mut self,
+        wr: &crate::generation_context::FlatChunkWriteMap,
+    ) {
+        let min_y = self.world_min_y;
+        let top = min_y + self.world_height;
+        let gen_min_y = self.min_y;
+        let mut iter = wr.iter().peekable();
+        while let Some((&(x, y, z), &st)) = iter.next() {
+            if y < min_y || y >= top {
+                continue;
+            }
+            let key = (x >> 4, z >> 4);
+            if !self.promoted_chunks.contains(&key) {
+                self.sky_light_sources.remove(&key);
+            }
+            if !self.feat_c.contains_key(&key) {
+                self.feat_ord.push_back(key);
+            }
+            let bucket = self.feat_c.entry(key).or_default();
+            let k =
+                ((y - gen_min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
+            bucket.insert(k, st);
+            while let Some(&(&(nx, ny, nz), &nst)) = iter.peek() {
+                if (nx >> 4, nz >> 4) != key {
+                    break;
+                }
+                iter.next();
+                if ny >= min_y && ny < top {
+                    let nk = ((ny - gen_min_y) as u32) << 8
+                        | (((nz & 15) as u32) << 4)
+                        | (nx & 15) as u32;
+                    bucket.insert(nk, nst);
+                }
+            }
         }
     }
     pub(crate) fn stage_payloads(

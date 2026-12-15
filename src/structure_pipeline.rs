@@ -2172,6 +2172,89 @@ fn starts_cached(g: &mut Gen, cx: i32, cz: i32) -> std::sync::Arc<Vec<Start>> {
     fallback_starts().get_or_build(fkey, token, || std::sync::Arc::new(starts_uncached_reusing(g, cx, cz)))
 }
 
+/// Pre-warm `starts_cached` across all `jobs` workers for every admitted chunk in the
+/// ±8 reference window of `pending` so `populate_parallel` workers never stall on a
+/// cold structure start inside the dependency-DAG critical path.
+pub(crate) fn prewarm_starts(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) {
+    if pending.is_empty() || jobs <= 1 {
+        return;
+    }
+    let Some(d) = defs() else {
+        return;
+    };
+    let active_sets = preset_masks(d, g)
+        .map(|p| p.all_valid_sets.as_slice())
+        .unwrap_or(&d.all_sets);
+    let mut coords: Vec<(i32, i32)> = Vec::new();
+    for &(sx, sz) in pending {
+        coords.extend(window_admitted_chunks(d, g, active_sets, sx, sz));
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    if coords.is_empty() {
+        return;
+    }
+    let seed = g.wseed();
+    let preset = preset_tag(g.preset);
+    let round = g.starts_round.and_then(round_cache);
+    let data_ptr = std::sync::Arc::as_ptr(&g.data) as usize;
+    coords.retain(|&(cx, cz)| {
+        if let Some(ref cache) = round {
+            cache.starts.peek(&(seed, preset, cx, cz)).is_none()
+        } else {
+            fallback_starts()
+                .peek(&(data_ptr, seed, preset, cx, cz))
+                .is_none()
+        }
+    });
+    if coords.is_empty() {
+        return;
+    }
+    let data = g.data.clone();
+    let starts_round = g.starts_round;
+    let resolver = g.beard_resolver();
+    let workers = jobs.min(coords.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let coords_ref: &[(i32, i32)] = &coords;
+    crate::worldgen::bg_scope!(|s| {
+        for _ in 0..workers {
+            let data = data.clone();
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                let _m3w = crate::worldgen::M3WorkerScope::enter();
+                let gen_seq = crate::current_gen_seq();
+                thread_local! {
+                    static STARTS_WORKER_GEN: std::cell::RefCell<Option<(usize, u64, Gen)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let mut scratch = STARTS_WORKER_GEN.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    match slot.take() {
+                        Some((ptr, seq, g)) if ptr == data_ptr && seq == gen_seq => g,
+                        _ => Gen::fresh_scratch(data.clone()),
+                    }
+                });
+                scratch.starts_round = starts_round;
+                if let Some(resolver) = resolver {
+                    scratch.set_beard_resolver(resolver);
+                }
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= coords_ref.len() {
+                        break;
+                    }
+                    let (cx, cz) = coords_ref[idx];
+                    let _ = starts_cached(&mut scratch, cx, cz);
+                }
+                STARTS_WORKER_GEN.with(|cell| {
+                    *cell.borrow_mut() = Some((data_ptr, gen_seq, scratch));
+                });
+                crate::worldgen::m3_flush();
+            });
+        }
+    });
+}
+
 /// `(seed, preset, structure idx, start chunk)` — the vanilla slot a start's mutated piece
 /// lives in, spelled the way the start cache keys on it.
 ///

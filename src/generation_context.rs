@@ -1306,7 +1306,10 @@ impl<'a> FC<'a> {
         if self.test_default_air {
             return;
         }
-        if self.g.chunk_promoted(cx, cz) && self.g.has_sky_light_sources(cx, cz) {
+        if self.g.has_sky_light_sources(cx, cz)
+            && (self.g.chunk_promoted(cx, cz)
+                || self.wr.chunk_max_y(cx, cz, self.g.world_min_y) < self.g.world_min_y)
+        {
             return;
         }
         if self.owner.is_none() {
@@ -1372,22 +1375,43 @@ impl<'a> FC<'a> {
         }
         // Upper bound of any write in `wr` targeting `(cx, cz)` in O(24).
         let wr_top_y = wr.chunk_max_y(cx, cz, min_y);
+        let has_wr = wr_top_y >= min_y;
+        let feat_bucket = g.feat_c_bucket(cx, cz);
+        let gen_min_y = g.min_y;
         let mut sources = Box::new([min_y as i16; 256]);
         for lz in 0..16i32 {
             let wz = cz * 16 + lz;
+            let lz_bits = ((lz & 15) as u32) << 4;
             for lx in 0..16i32 {
                 let wx = cx * 16 + lx;
                 let fh = g.feature_height(wx, wz, 0) - 1;
                 let mut yy = base_top_y.max(fh).max(wr_top_y).min(top);
                 let mut lowest = min_y;
+                let xz_bits = lz_bits | (lx & 15) as u32;
+                let cell_xz = (lz << 4) | lx;
                 while yy >= min_y {
-                    let st = if let Some(&s) = wr.get(&(wx, yy, wz)) {
-                        s
-                    } else if let Some(s) = g.feature_override(wx, yy, wz) {
-                        s
+                    let st = if has_wr && yy <= wr_top_y {
+                        if let Some(&s) = wr.get(&(wx, yy, wz)) {
+                            s
+                        } else if let Some(b) = feat_bucket {
+                            let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
+                            b.get(&k).copied().unwrap_or_else(|| {
+                                let si = ((yy - min_y) >> 4) as usize;
+                                secs[si][(((yy & 15) << 8) | cell_xz) as usize]
+                            })
+                        } else {
+                            let si = ((yy - min_y) >> 4) as usize;
+                            secs[si][(((yy & 15) << 8) | cell_xz) as usize]
+                        }
+                    } else if let Some(b) = feat_bucket {
+                        let k = ((yy - gen_min_y) as u32) << 8 | xz_bits;
+                        b.get(&k).copied().unwrap_or_else(|| {
+                            let si = ((yy - min_y) >> 4) as usize;
+                            secs[si][(((yy & 15) << 8) | cell_xz) as usize]
+                        })
                     } else {
                         let si = ((yy - min_y) >> 4) as usize;
-                        secs[si][(((yy & 15) << 8) | (lz << 4) | lx) as usize]
+                        secs[si][(((yy & 15) << 8) | cell_xz) as usize]
                     };
                     if reg.opacity_of(st) > 0 {
                         lowest = yy + 1;
